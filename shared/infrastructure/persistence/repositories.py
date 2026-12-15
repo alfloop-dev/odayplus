@@ -1700,6 +1700,7 @@ class DurableLearningHubRepository:
     _CARDS = "learninghub.model_cards"
     _VALIDATIONS = "learninghub.validation_runs"
     _BACKTEST_RECEIPTS = "learninghub.backtest_receipts"
+    _BACKTEST_RECEIPTS_BY_ID = "learninghub.backtest_receipts_by_id"
     _ALIASES = "learninghub.aliases"
     _RELEASES = "learninghub.release_decisions"
     _RELEASE_SAGAS = "learninghub.release_sagas"
@@ -1793,6 +1794,9 @@ class DurableLearningHubRepository:
     # -- backtest receipts ------------------------------------------------
 
     def save_backtest_receipt(self, receipt: BacktestReceipt) -> BacktestReceipt:
+        # The latest pointer and the receipt-ID history live in separate
+        # collections: a caller-chosen ID such as "<model>:<version>" must not
+        # overwrite, or be read back as, another receipt's latest pointer.
         with self.release_recovery_guard(receipt.model_name):
             self._store.put(
                 self._BACKTEST_RECEIPTS,
@@ -1801,7 +1805,7 @@ class DurableLearningHubRepository:
                 group_key=receipt.model_name,
             )
             self._store.put(
-                self._BACKTEST_RECEIPTS,
+                self._BACKTEST_RECEIPTS_BY_ID,
                 receipt.receipt_id,
                 receipt,
                 group_key=receipt.model_name,
@@ -1812,15 +1816,26 @@ class DurableLearningHubRepository:
         return self._store.get(self._BACKTEST_RECEIPTS, f"{model_name}:{version}")
 
     def get_backtest_receipt_by_id(self, receipt_id: str) -> BacktestReceipt | None:
-        return self._store.get(self._BACKTEST_RECEIPTS, receipt_id)
+        receipt = self._store.get(self._BACKTEST_RECEIPTS_BY_ID, receipt_id)
+        if receipt is not None:
+            return receipt
+        # Rows written before the split share the latest-pointer collection.
+        # Accept one only when it really is that receipt, never a pointer.
+        legacy = self._store.get(self._BACKTEST_RECEIPTS, receipt_id)
+        if isinstance(legacy, BacktestReceipt) and legacy.receipt_id == receipt_id:
+            return legacy
+        return None
 
     def list_backtest_receipts(
         self, model_name: str | None = None
     ) -> list[BacktestReceipt]:
-        if model_name is None:
-            records = self._store.list_all(self._BACKTEST_RECEIPTS)
-        else:
-            records = self._store.list_by_group(self._BACKTEST_RECEIPTS, model_name)
+        records: list[Any] = []
+        # Legacy rows first: they were all written before the split.
+        for collection in (self._BACKTEST_RECEIPTS, self._BACKTEST_RECEIPTS_BY_ID):
+            if model_name is None:
+                records.extend(self._store.list_all(collection))
+            else:
+                records.extend(self._store.list_by_group(collection, model_name))
         seen: set[str] = set()
         unique: list[BacktestReceipt] = []
         for r in records:
@@ -1999,6 +2014,11 @@ class DurableLearningHubRepository:
                         "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
                         (f"learninghub.release:{model_name}",),
                     )
+                elif not engine._conn.in_transaction:
+                    # SQLite has no advisory key; the instance locks above do
+                    # not span connections. Take the database write lock before
+                    # any read so check-then-write cannot interleave.
+                    engine.execute("BEGIN IMMEDIATE")
                 yield
 
     def _guard_release_revision(

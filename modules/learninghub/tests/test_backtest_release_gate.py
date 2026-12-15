@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal
@@ -2504,6 +2505,224 @@ def test_registration_uses_snapshot_when_horizon_metrics_mutate_while_waiting_fo
             service.register_backtest_receipt(replace(receipt))
         assert len(audit_log.list_events(correlation_id=receipt.receipt_id)) == 1
         assert repo.get_backtest_receipt_by_id(saved.receipt_id) == saved
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def _release_kwargs(name, version, release_type, approval_id):
+    return dict(
+        model_name=name,
+        version=version,
+        release_type=release_type,
+        reason="check latest backtest",
+        approval_id=approval_id,
+        rollback_target=version,
+        monitoring_window="48h",
+        success_criteria=("low error",),
+        fail_criteria=("drift",),
+        affected_modules=("ForecastOps",),
+    )
+
+
+@pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])
+def test_durable_replay_check_and_write_cannot_interleave_across_connections(
+    tmp_path, monkeypatch, release_type
+):
+    engine_a, audit_a, service_a, repo_a = _setup_backend_service(tmp_path, True)
+    engine_b, _audit_b, service_b, repo_b = _setup_backend_service(tmp_path, True)
+    try:
+        enable_model_publish(service_a, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service_a, "1.1.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        passed = BacktestReceipt(
+            receipt_id="backtest-cross-connection-pass",
+            model_name=name,
+            model_version=version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy_version_id=policy.policy_version_id,
+            status=ValidationStatus.PASSED,
+            metrics={"w4_smape": 0.11, "p80_coverage": 0.82, "normalized_mae": 0.11},
+            baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78, "normalized_mae": 0.15},
+            horizon_metrics={4: {"mae": 0.1}},
+            calibration_summary={"p80_coverage": 0.82},
+        )
+        looked_up, resume = Event(), Event()
+        lookup = repo_b.get_backtest_receipt_by_id
+
+        def pause_after_lookup(receipt_id):
+            found = lookup(receipt_id)
+            if receipt_id == passed.receipt_id:
+                looked_up.set()
+                assert resume.wait(5)
+            return found
+
+        monkeypatch.setattr(repo_b, "get_backtest_receipt_by_id", pause_after_lookup)
+
+        def replay_then_fail():
+            replay = service_a.register_backtest_receipt(passed)
+            failed = _submit_backtest_via_entry(
+                service_a,
+                entry="evaluate_backtest",
+                model_name=name,
+                model_version=version,
+                dataset_snapshot_id=candidate.dataset_snapshot_id,
+                code_version=candidate.git_sha,
+                decision_policy=policy,
+                receipt_id="failed-1",
+                horizon_metrics={4: {"mae": math.nan}},
+            )
+            return replay, failed
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            b_future = pool.submit(service_b.register_backtest_receipt, passed)
+            assert looked_up.wait(5)
+            a_future = pool.submit(replay_then_fail)
+            time.sleep(0.5)
+            # B holds the database write lock from lookup to save.
+            assert not a_future.done()
+            resume.set()
+            registered = b_future.result(timeout=10)
+            replay, failed = a_future.result(timeout=10)
+
+        assert replay == registered
+        assert failed.status is ValidationStatus.FAILED
+        assert len(audit_a.list_events(correlation_id=passed.receipt_id)) == 1
+        assert len(audit_a.list_events(correlation_id=failed.receipt_id)) == 1
+        latest = repo_a.get_backtest_receipt(name, version)
+        assert latest.receipt_id == failed.receipt_id and not latest.passed
+        with pytest.raises(LearningHubError, match="backtest gate failed"):
+            _request_release(
+                service_a, **_release_kwargs(name, version, release_type, "approval-cross")
+            )
+        for alias in (ModelAlias.PRODUCTION, ModelAlias.CANARY):
+            current = repo_a.get_alias(name, alias)
+            assert current is None or current.version != version
+    finally:
+        engine_a.close()
+        engine_b.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("entry", ["evaluate_backtest", "register_backtest_receipt"])
+@pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])
+def test_receipt_id_shaped_like_latest_pointer_key_is_kept_separate(
+    tmp_path, durable, entry, release_type
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        old = repo.get_backtest_receipt(name, version)
+        assert old.passed
+        pointer_shaped_id = f"{name}:{version}"
+        assert repo.get_backtest_receipt_by_id(pointer_shaped_id) is None
+
+        failed = _submit_backtest_via_entry(
+            service,
+            entry=entry,
+            model_name=name,
+            model_version=version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            receipt_id=pointer_shaped_id,
+            horizon_metrics={4: {"mae": math.nan}},
+        )
+
+        assert failed.status is ValidationStatus.FAILED
+        (event,) = audit_log.list_events(correlation_id=pointer_shaped_id)
+        assert event.outcome == "failed" and event.event_id == failed.audit_event_id
+        assert len(audit_log.list_events(correlation_id=old.receipt_id)) == 1
+        stored = repo.get_backtest_receipt_by_id(pointer_shaped_id)
+        assert stored.receipt_id == pointer_shaped_id and not stored.passed
+        assert stored.audit_event_id == failed.audit_event_id
+        assert repo.get_backtest_receipt_by_id(old.receipt_id) == old
+        latest = repo.get_backtest_receipt(name, version)
+        assert latest.receipt_id == pointer_shaped_id and not latest.passed
+        listed = {r.receipt_id for r in repo.list_backtest_receipts(name)}
+        assert pointer_shaped_id in listed
+        with pytest.raises(LearningHubError, match="backtest gate failed"):
+            _request_release(
+                service, **_release_kwargs(name, version, release_type, "approval-pointer-id")
+            )
+        for alias in (ModelAlias.PRODUCTION, ModelAlias.CANARY):
+            current = repo.get_alias(name, alias)
+            assert current is None or current.version != version
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def test_durable_receipt_lookup_reads_legacy_id_rows_but_not_latest_pointers(tmp_path):
+    engine, _audit_log, _service, repo = _setup_backend_service(tmp_path, True)
+    try:
+        legacy = BacktestReceipt(
+            receipt_id="legacy-receipt",
+            model_name=DEFAULT_MODEL_NAME,
+            model_version="1.0.0",
+            dataset_snapshot_id="snapshot",
+            code_version="abc",
+            decision_policy_version_id="v1",
+        )
+        # Pre-split layout: both keys in the latest-pointer collection.
+        store = repo._store
+        for key in (f"{DEFAULT_MODEL_NAME}:1.0.0", legacy.receipt_id):
+            store.put(repo._BACKTEST_RECEIPTS, key, legacy, group_key=DEFAULT_MODEL_NAME)
+
+        assert repo.get_backtest_receipt_by_id(legacy.receipt_id) == legacy
+        assert repo.get_backtest_receipt_by_id(f"{DEFAULT_MODEL_NAME}:1.0.0") is None
+        assert repo.get_backtest_receipt(DEFAULT_MODEL_NAME, "1.0.0") == legacy
+        assert [r.receipt_id for r in repo.list_backtest_receipts(DEFAULT_MODEL_NAME)] == [
+            legacy.receipt_id
+        ]
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize(
+    "rewritten",
+    [math.inf, -math.inf, None, 0.0],
+    ids=["positive-inf", "negative-inf", "none", "zero"],
+)
+def test_same_id_replay_keeps_nan_idempotent_and_rejects_other_non_finite_evidence(
+    tmp_path, durable, rewritten
+):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        failed = _submit_backtest_via_entry(
+            service,
+            entry="evaluate_backtest",
+            model_name=name,
+            model_version=version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            receipt_id="failed-1",
+            horizon_metrics={4: {"mae": math.nan}},
+        )
+        assert failed.status is ValidationStatus.FAILED
+
+        # A byte-for-byte replay with a fresh NaN object stays idempotent.
+        nan_replay = replace(failed, audit_event_id=None, horizon_metrics={4: {"mae": float("nan")}})
+        assert service.register_backtest_receipt(nan_replay).receipt_id == failed.receipt_id
+
+        with pytest.raises(LearningHubConflictError, match="different evidence"):
+            service.register_backtest_receipt(
+                replace(failed, audit_event_id=None, horizon_metrics={4: {"mae": rewritten}})
+            )
+        assert len(audit_log.list_events(correlation_id=failed.receipt_id)) == 1
+        stored = repo.get_backtest_receipt_by_id(failed.receipt_id)
+        assert math.isnan(stored.horizon_metrics[4]["mae"])
+        assert stored.audit_event_id == failed.audit_event_id
     finally:
         if engine is not None:
             engine.close()

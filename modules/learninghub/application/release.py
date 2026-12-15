@@ -25,7 +25,10 @@ from models.shared_ml import (
     SegmentMetricThreshold,
 )
 from models.shared_ml.artifact_store import compute_content_digest
-from models.shared_ml.backtest import enforce_backtest_receipt_horizon_rules
+from models.shared_ml.backtest import (
+    backtest_receipts_match,
+    enforce_backtest_receipt_horizon_rules,
+)
 from models.shared_ml.model_card import ModelCard
 from models.shared_ml.registry import ModelAlias, ModelRegistryError, ModelStage, ModelVersion
 from models.shared_ml.validation import (
@@ -481,9 +484,9 @@ class LearningHubService:
                 # (re-promoting a superseded pass) or record another audit event.
                 if receipt.audit_event_id is None:
                     receipt = replace(receipt, audit_event_id=existing.audit_event_id)
-                # Compare the audited canonical form: durable readback does not
-                # keep NaN identity, so dataclass equality would misreport replays.
-                if receipt.to_dict() != existing.to_dict():
+                # Compare raw evidence: the JSON form folds NaN and infinities
+                # together, and durable readback does not keep NaN identity.
+                if not backtest_receipts_match(receipt, existing):
                     raise LearningHubConflictError(
                         f"backtest receipt {receipt.receipt_id!r} already registered with different evidence"
                     )

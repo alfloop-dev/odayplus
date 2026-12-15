@@ -98,7 +98,7 @@ def run_rolling_backtest(
 
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -427,6 +427,51 @@ def _serialize_horizon_metrics(horizon_metrics: Any) -> Any:
     return serialized
 
 
+def _is_nan_value(value: Any) -> bool:
+    if _is_bool_value(value) or not isinstance(value, (numbers.Number, Decimal)):
+        return False
+    if isinstance(value, Decimal):
+        return value.is_nan()
+    try:
+        return math.isnan(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _same_backtest_value(left: Any, right: Any) -> bool:
+    if _is_nan_value(left) or _is_nan_value(right):
+        return _is_nan_value(left) and _is_nan_value(right)
+    if is_dataclass(left) and not isinstance(left, type):
+        return type(left) is type(right) and all(
+            _same_backtest_value(getattr(left, f.name), getattr(right, f.name))
+            for f in fields(left)
+        )
+    if isinstance(left, Mapping):
+        return (
+            isinstance(right, Mapping)
+            and left.keys() == right.keys()
+            and all(_same_backtest_value(left[key], right[key]) for key in left)
+        )
+    if isinstance(left, (list, tuple)):
+        return (
+            type(left) is type(right)
+            and len(left) == len(right)
+            and all(_same_backtest_value(a, b) for a, b in zip(left, right, strict=True))
+        )
+    return bool(left == right)
+
+
+def backtest_receipts_match(left: BacktestReceipt, right: BacktestReceipt) -> bool:
+    """Compare stored receipt evidence without the lossy JSON form.
+
+    ``to_dict`` maps NaN and infinities to ``None`` for strict JSON audit, so it
+    cannot tell a NaN replay from an infinity rewrite. Durable readback also
+    yields a fresh NaN object, which breaks dataclass equality. Compare the raw
+    values instead: NaN matches only NaN, and every other value keeps ``==``.
+    """
+    return _same_backtest_value(left, right)
+
+
 def enforce_backtest_receipt_horizon_rules(receipt: BacktestReceipt) -> BacktestReceipt:
     """Apply shared horizon_metrics validation rules to a BacktestReceipt."""
     horizon_failures = _collect_horizon_metric_failures(receipt.horizon_metrics)
@@ -593,6 +638,7 @@ def evaluate_backtest_run(
 
 __all__ = [
     "BacktestReceipt",
+    "backtest_receipts_match",
     "calculate_mae",
     "calculate_mape",
     "calculate_rmse",
