@@ -1521,6 +1521,19 @@ def _elapsed_seconds(earlier: datetime, later: datetime) -> float:
     return (_normalize_utc(later) - _normalize_utc(earlier)).total_seconds()
 
 
+def _oldest_stated_age(
+    age_seconds: Any, knowledge_as_of: Any, evaluated: datetime | None
+) -> float | None:
+    """The greatest age, in seconds, that an age or a timestamp states; None when neither does."""
+    ages: list[float] = []
+    if isinstance(age_seconds, int) and not isinstance(age_seconds, bool):
+        ages.append(age_seconds)
+    known = _parse_iso_timestamp(knowledge_as_of) if knowledge_as_of is not None else None
+    if known is not None and evaluated is not None:
+        ages.append(_elapsed_seconds(known, evaluated))
+    return max(ages, default=None)
+
+
 def _validate_component_manifest_refs(
     refs: Sequence[Any],
     violations: list[str],
@@ -4319,13 +4332,15 @@ class DataPlatformClient:
         return True if verdicts and not names_evidence else None
 
     @staticmethod
-    def _withdrawn_evidence_violations(surface: CoverageSurface, *, unpublished: int) -> list[str]:
+    def _withdrawn_evidence_violations(
+        surface: CoverageSurface, *, require_unlisted: Callable[[str, int, str], None]
+    ) -> list[str]:
         """Find cells still offered although a gap or reason withdraws their evidence.
 
         Each declaration is followed to the cells it concerns; how many cells
         are blocked for other reasons says nothing about it. One that leaves the
-        cell open must be borne by cells it may mean, of which at most
-        ``unpublished`` are counted by the surface without being listed.
+        cell open must be borne by cells it may mean; what the listed ones cannot
+        bear is handed to ``require_unlisted(reason code, cells, violation)``.
         """
         try:
             timezone = ZoneInfo(surface.store_timezone)
@@ -4368,10 +4383,14 @@ class DataPlatformClient:
             concerned = concerned_by(gap)
             if any(cell.readiness == "ready" for cell in concerned):
                 violations.append("cells.readiness:contradicts_declared_gap")
-            elif not unpublished and not concerned and gap.cell_id is None:
+            elif not concerned and gap.cell_id is None:
                 possible = [cell for cell in surface.cells if verdict(gap, cell) is None]
                 if possible and all(cell.readiness == "ready" for cell in possible):
-                    violations.append("cells.readiness:unattributed_declared_gap")
+                    require_unlisted(
+                        _STALE_REASON_CODE if gap.gap_kind == "stale" else gap.reason_code,
+                        1,
+                        "cells.readiness:unattributed_declared_gap",
+                    )
 
         def bears(code: str, cell: CoverageCell) -> bool:
             if code == _STALE_REASON_CODE:
@@ -4417,14 +4436,81 @@ class DataPlatformClient:
                 ]
                 possible = [cell for cell in surface.cells if may_concern(reason, cell)]
                 bearing = [cell for cell in possible if cell in affected]
-                if len(bearing) == len(possible):
+                needed = reason.affected_cell_count
+                if len(bearing) < len(possible):
+                    needed = max(needed, 1)
+                elif possible:
                     # No cell on offer is in question; the count alone must add up.
-                    needed = reason.affected_cell_count
                     bearing = affected
-                else:
-                    needed = max(reason.affected_cell_count, 1)
-                if needed > len(bearing) + unpublished:
-                    violations.append(_UNATTRIBUTED_REASON_VIOLATIONS[reason.code])
+                require_unlisted(
+                    reason.code,
+                    needed - len(bearing),
+                    _UNATTRIBUTED_REASON_VIOLATIONS[reason.code],
+                )
+        return list(dict.fromkeys(violations))
+
+    @staticmethod
+    def _unattributed_cell_violations(
+        surface: CoverageSurface,
+        *,
+        unpublished: int,
+        oldest_age: float | None,
+        proven_expired: bool,
+    ) -> list[str]:
+        """Find statements that no set of cells with the published totals can fit.
+
+        A surface may list only some of the cells it counts. Counts, summary
+        state, observed ages, reasons and gaps each say that some cells are
+        expired, undated or withdrawn. What the listed cells do not bear must fit
+        in the ``unpublished`` others, or a cell on offer would be one of them.
+        A cell has one freshness state, so an undated cell never accounts for an
+        expired one and no unlisted cell counts as both; either may be quarantined.
+        """
+        unseen: dict[str, dict[str, int]] = {code: {} for code in _UNATTRIBUTED_REASON_VIOLATIONS}
+
+        def require_unlisted(code: str, count: int, violation: str) -> None:
+            if count > 0:
+                # A gap may withdraw evidence for a cause that has no tally of its own.
+                facts = unseen.get(code, unseen[_QUARANTINED_REASON_CODE])
+                facts[violation] = max(facts.get(violation, 0), count)
+
+        violations = DataPlatformClient._withdrawn_evidence_violations(
+            surface, require_unlisted=require_unlisted
+        )
+        freshness = surface.freshness
+        stale = [cell for cell in surface.cells if cell.freshness_state == "stale"]
+        unknown = [cell for cell in surface.cells if cell.freshness_state == "unknown"]
+        evaluated_dt = _parse_iso_timestamp(freshness.evaluated_at)
+
+        def may_be_oldest(cell: CoverageCell) -> bool:
+            age = _oldest_stated_age(cell.age_seconds, cell.knowledge_as_of, evaluated_dt)
+            # Ages are published in whole seconds.
+            return oldest_age is None or age is None or abs(age - oldest_age) <= 1
+
+        # Without any verdict on a listed cell, nothing observed may be the cause.
+        dated_or_offered = any(
+            cell.readiness == "ready" or cell.freshness_state in ("fresh", "stale")
+            for cell in surface.cells
+        )
+        for code, listed, needed in (
+            (_STALE_REASON_CODE, stale, freshness.stale_cell_count),
+            (_STALE_REASON_CODE, stale, int(freshness.state == "stale")),
+            (_STALE_REASON_CODE, list(filter(may_be_oldest, stale)), int(proven_expired)),
+            (_UNKNOWN_FRESHNESS_REASON_CODE, unknown, freshness.unknown_cell_count),
+            (
+                _UNKNOWN_FRESHNESS_REASON_CODE,
+                unknown,
+                int(freshness.state == "unknown" and dated_or_offered),
+            ),
+        ):
+            require_unlisted(code, needed - len(listed), _UNATTRIBUTED_REASON_VIOLATIONS[code])
+
+        for codes in (
+            (_STALE_REASON_CODE, _UNKNOWN_FRESHNESS_REASON_CODE),
+            (_QUARANTINED_REASON_CODE,),
+        ):
+            if sum(max(unseen[code].values(), default=0) for code in codes) > unpublished:
+                violations.extend(violation for code in codes for violation in unseen[code])
         return list(dict.fromkeys(violations))
 
     def validate_coverage_surface(
@@ -4556,48 +4642,29 @@ class DataPlatformClient:
         # The producer may state that evidence expired without leaving a timestamp
         # or SLA that proves it; the statement binds whatever its severity.
         # A cell may be the one stating it, for itself and for others.
-        declared_counts: dict[str, list[int]] = {
-            code: [
-                reason.affected_cell_count
-                for reasons in (surface.readiness_reasons, *(cell.reasons for cell in surface.cells))
-                for reason in reasons
-                if reason.code == code
-            ]
-            for code in (_STALE_REASON_CODE, _UNKNOWN_FRESHNESS_REASON_CODE)
-        }
-        declared_stale_counts = declared_counts[_STALE_REASON_CODE]
-        surface_exceeds_sla = bool(declared_stale_counts)
-        newest_exceeds_sla = False
-        if sla_seconds is not None:
-            if (
-                isinstance(freshness.max_age_seconds, int)
-                and not isinstance(freshness.max_age_seconds, bool)
-                and freshness.max_age_seconds > sla_seconds
-            ):
-                surface_exceeds_sla = True
-            if (
-                oldest_dt is not None
-                and evaluated_dt is not None
-                and _elapsed_seconds(oldest_dt, evaluated_dt) > sla_seconds
-            ):
-                surface_exceeds_sla = True
-            if (
-                newest_dt is not None
-                and evaluated_dt is not None
-                and _elapsed_seconds(newest_dt, evaluated_dt) > sla_seconds
-            ):
-                newest_exceeds_sla = True
-                surface_exceeds_sla = True
-            # The envelope cutoff bounds every observation, so once it is past
-            # the SLA no cell can be fresh even if no finer timestamp was published.
-            if (
-                surface_knowledge_dt is not None
-                and evaluated_dt is not None
-                and _elapsed_seconds(surface_knowledge_dt, evaluated_dt) > sla_seconds
-            ):
-                newest_exceeds_sla = True
-                surface_exceeds_sla = True
-        if surface_exceeds_sla:
+        declared_stale_counts = [
+            reason.affected_cell_count
+            for reasons in (surface.readiness_reasons, *(cell.reasons for cell in surface.cells))
+            for reason in reasons
+            if reason.code == _STALE_REASON_CODE
+        ]
+        oldest_age = _oldest_stated_age(
+            freshness.max_age_seconds, freshness.oldest_knowledge_as_of, evaluated_dt
+        )
+        newest_age = _oldest_stated_age(None, freshness.newest_knowledge_as_of, evaluated_dt)
+        # The envelope cutoff bounds every observation, so once it is past the SLA
+        # no cell can be fresh even if no finer timestamp was published.
+        cutoff_age = _oldest_stated_age(None, surface.knowledge_as_of, evaluated_dt)
+
+        def exceeds_sla(*ages: float | None) -> bool:
+            return sla_seconds is not None and any(
+                age is not None and age > sla_seconds for age in ages
+            )
+
+        newest_exceeds_sla = exceeds_sla(newest_age, cutoff_age)
+        # Unlike the cutoff, these are the ages of cells that were observed.
+        proven_expired = exceeds_sla(oldest_age, newest_age)
+        if declared_stale_counts or proven_expired or newest_exceeds_sla:
             if freshness_state in ("fresh", "not_applicable"):
                 violations.append("freshness.state:exceeds_sla")
             if surface_readiness == "ready":
@@ -4675,24 +4742,15 @@ class DataPlatformClient:
                         )
 
             cell_exceeds_sla = any(reason.code == _STALE_REASON_CODE for reason in cell.reasons)
-            if sla_seconds is not None:
-                if (
-                    isinstance(cell.age_seconds, int)
-                    and not isinstance(cell.age_seconds, bool)
-                    and cell.age_seconds > sla_seconds
-                ):
-                    cell_exceeds_sla = True
-                if (
-                    cell_k_dt is not None
-                    and evaluated_dt is not None
-                    and _elapsed_seconds(cell_k_dt, evaluated_dt) > sla_seconds
-                ):
-                    cell_exceeds_sla = True
-                # A cell that was never observed has no age; one on offer has.
-                if newest_exceeds_sla and (
-                    cell_freshness != "not_applicable" or cell_readiness == "ready"
-                ):
-                    cell_exceeds_sla = True
+            if exceeds_sla(
+                _oldest_stated_age(cell.age_seconds, cell.knowledge_as_of, evaluated_dt)
+            ):
+                cell_exceeds_sla = True
+            # A cell that was never observed has no age; one on offer has.
+            if newest_exceeds_sla and (
+                cell_freshness != "not_applicable" or cell_readiness == "ready"
+            ):
+                cell_exceeds_sla = True
             if cell_exceeds_sla:
                 if cell_freshness != "stale":
                     violations.append("cells.freshness_state:exceeds_sla")
@@ -4770,9 +4828,8 @@ class DataPlatformClient:
             violations.append("freshness.state:contradicts_stale_cells")
         if freshness.stale_cell_count < stated_stale_cells:
             violations.append("freshness.stale_cell_count:understates_stale_cells")
-        # A surface may list only some of the cells it counts. What it reports as
-        # unusable beyond the listed ones must fit in the rest, or an expired cell
-        # would be read as fresh.
+        if freshness.unknown_cell_count < actual_unknown_cells:
+            violations.append("freshness.unknown_cell_count:understates_unknown_cells")
         breakdown = surface.state_breakdown
         unpublished = 0
         for name in _COVERAGE_STATE_COUNT_FIELDS:
@@ -4780,31 +4837,14 @@ class DataPlatformClient:
             if unlisted < 0:
                 violations.append(f"state_breakdown.{name}:understates_published_cells")
             unpublished += max(unlisted, 0)
-        withdrawn = self._withdrawn_evidence_violations(surface, unpublished=unpublished)
-        # Usable evidence is on offer and no listed cell admits to being the one in doubt.
-        offered_as_fresh = any(cell.readiness == "ready" for cell in surface.cells) and all(
-            cell.freshness_state in ("fresh", "not_applicable") for cell in surface.cells
+        violations.extend(
+            self._unattributed_cell_violations(
+                surface,
+                unpublished=unpublished,
+                oldest_age=oldest_age,
+                proven_expired=proven_expired,
+            )
         )
-        unseen = {
-            # A cell has one freshness state, so no unlisted cell counts for both.
-            _STALE_REASON_CODE: max(
-                freshness.stale_cell_count,
-                *declared_stale_counts,
-                int(freshness_state == "stale" or (surface_exceeds_sla and offered_as_fresh)),
-            )
-            - actual_stale_cells,
-            _UNKNOWN_FRESHNESS_REASON_CODE: max(
-                freshness.unknown_cell_count,
-                *declared_counts[_UNKNOWN_FRESHNESS_REASON_CODE],
-                int(freshness_state == "unknown" and offered_as_fresh),
-            )
-            - actual_unknown_cells,
-        }
-        if sum(max(count, 0) for count in unseen.values()) > unpublished:
-            withdrawn.extend(
-                _UNATTRIBUTED_REASON_VIOLATIONS[code] for code, count in unseen.items() if count > 0
-            )
-        violations.extend(dict.fromkeys(withdrawn))
         if surface_readiness == "ready":
             if freshness_state in ("stale", "unknown"):
                 violations.append(f"freshness.state:{freshness_state}_when_ready")

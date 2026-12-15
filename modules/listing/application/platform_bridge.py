@@ -245,9 +245,10 @@ class AssistedListingPlatformBridge:
         """Hold evidence to one rule wherever it enters an odayplus record.
 
         Parts may have been read separately, so each must belong to the tenant
-        of the record and be about the listing observed; that listing must be
-        neither contradicted nor withdrawn, also not by the document it came
-        with. Returns the effective status of the listing.
+        of the record, or to one tenant if the record states none, and be about
+        the listing observed; that listing must be neither contradicted nor
+        withdrawn, also not by the document it came with. Returns the effective
+        status of the listing.
         """
         details: dict[str, Any] = {
             "contract_id": "emgi.property-observation.v1",
@@ -256,9 +257,9 @@ class AssistedListingPlatformBridge:
         stated_tenants = extract_envelope_tenants(
             (observation, property_entity, benchmark, status_history, document)
         )
-        if any(stated_tenants - {tenant_id} for tenant_id in tenant_ids):
+        if stated_tenants and len(stated_tenants.union(tenant_ids)) > 1:
             raise MarketDataAuthorizationError(
-                "Evidence belongs to another tenant than the record it is meant for",
+                "Evidence belongs to another tenant than the record or evidence it would join",
                 code="cross_tenant_access_denied",
                 details={**details, "integrity_violations": ["tenant_id:conflict"]},
             )
@@ -318,8 +319,11 @@ class AssistedListingPlatformBridge:
     ) -> CandidateSiteDraft:
         """Enrich a candidate site draft with platform observation metadata and rent benchmarks.
 
-        The draft is left untouched when the evidence may not be used for it.
+        Evidence may arrive in steps, so it must also fit what the draft holds
+        from earlier ones: the same property, and the same tenant. The draft is
+        left untouched when the evidence may not be used for it.
         """
+        held_metadata = getattr(draft, "observation_metadata", None) or {}
         self._require_admissible_evidence(
             enrichment.listing_observation,
             property_entity=enrichment.property_entity,
@@ -327,10 +331,26 @@ class AssistedListingPlatformBridge:
             status_history=enrichment.status_history,
             # A draft that states no tenant contradicts none.
             tenant_ids=extract_envelope_tenants(
-                (getattr(draft, "listing", None), getattr(draft, "address", None))
+                (getattr(draft, "listing", None), getattr(draft, "address", None), held_metadata)
             ),
             document=enrichment.observation_document,
         )
+        # A listing held without its property cannot vouch for a property read alone.
+        held_property_id = draft.property_entity_id
+        unplaced_listing = draft.listing_observation_id and not enrichment.listing_obs_id
+        if enrichment.property_id and (
+            enrichment.property_id != held_property_id
+            if held_property_id
+            else unplaced_listing
+        ):
+            raise MarketDataValidationError(
+                "Evidence describes another property than the one the draft is about",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "listing_obs_id": enrichment.listing_obs_id or draft.listing_observation_id,
+                    "integrity_violations": ["properties.property_id:mismatch"],
+                },
+            )
         if not enrichment.is_evidentiary:
             raise MarketDataValidationError(
                 "Cannot enrich candidate site from a non-evidentiary listing observation",
@@ -361,6 +381,9 @@ class AssistedListingPlatformBridge:
             "is_evidentiary": enrichment.is_evidentiary,
             "reconciled_at": enrichment.reconciled_at.isoformat(),
         }
+        # Whose evidence the draft now holds, so that later evidence is held to it.
+        for tenant_id in extract_envelope_tenants((held_metadata, enrichment)):
+            draft.observation_metadata["tenant_id"] = tenant_id
         return draft
 
     def create_evidentiary_intake_payload(
