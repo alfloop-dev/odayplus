@@ -61,7 +61,7 @@
       "priority": "P0",
       "responsible_role": "資料工程 / ForecastOps",
       "canonical_task_id": "ODP-SIM-FORECAST-COMPLETE-001",
-      "observed_status": "#1960 已於 2026-12-15T04:56:58Z 合併，交付 Forecast 24 週、觀測狀態與分群資料品質修正；核心工程完成，待原母卡 owner 核對證據並結案。",
+      "observed_status": "母卡 #1960 已於 2026-12-15T04:56:58Z 合併，並於 04:59:11Z 結案；#1941、#1955 已先合併部分修正。",
       "entrypoint_and_owner": "DataPlaneRunner → ModelReadyViewInstaller → PostgresModelReadySource → expand_forecast_horizon_rows → 既有 Forecast 訓練入口",
       "owned_paths": [
         "product_ops/modeling/forecast_training.py",
@@ -71,18 +71,14 @@
         "tests/integration/test_model_ready_materialization.py",
         "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py"
       ],
-      "current_gap": "依 #1960 交付範圍，24w horizon、成熟期、空來源與零收入/缺觀測語意已補齊；本次未發現需另開程式工作的剩餘缺口。只剩原 canonical task 證據讀回與 owner 結案，不得重開第二套 Forecast pipeline。",
+      "current_gap": "四週期資料與觀測語意已交付並結案，不重開。唯一剩餘問題：歷史中段訂單更正會觸發標籤成熟度拒絕，使整批 Forecast 載入失敗；處理方式待原 owner 決定。另僅驗 SIMULATED 資料，未驗真實資料與模型品質。",
       "implementation_steps": [
-        "核對 #1960 合併後程式與測試，確認 maturity、空來源、24w horizon 及觀測狀態修正落在原訓練入口。",
-        "由原母卡 owner 讀回合併後 SIMULATED dataset/horizon 結果與 CI 收據，確認四週期合格/排除分母與原因。",
-        "確認有效淨額零、全退款/僅失敗、未營業、停機、缺傳與未觀測明確區別；不得把未知觀測補成零。",
-        "完成原 canonical task 證據補齊與結案；若讀回發現具體反例未覆蓋，只在原卡列明精確缺口。"
+        "讀回 PR #1960 留言 7722659611 的結案收據，供 W21 引用，不重跑已通過的交付。",
+        "由原 owner 決定歷史中段訂單更正的處理方式；需要改程式時登記精確切片，不重開母卡。"
       ],
       "acceptance_criteria": [
-        "合併後 SQL → ModelReadySource → horizon expansion 入口對 4/8/12/24 週均有正確成熟度與合格/排除原因。",
-        "24w 不靠放寬門檻或偽造日期達成；保留原 180 日不足資料反例。",
-        "零值、退款/失敗、停業、停機、缺傳與未觀測不混淆；feature/label 可用時間與 row/source lineage 可讀回。",
-        "原母卡 owner 讀回合併後 CI/runtime evidence 並完成 canonical task 結案。"
+        "W21 能引用結案收據中的四週期合格列數與資料限制。",
+        "歷史中段訂單更正有明確決定；若修改程式，須有更正後仍能載入其餘合格資料的反例測試，且不放寬成熟度門檻。"
       ],
       "depends_on": [
         "W01"
@@ -91,7 +87,7 @@
         "uv run --frozen pytest -q tests/integration/test_forecastops_train_runtime_contract.py tests/integration/test_model_ready_materialization.py"
       ],
       "evidence_refs": [
-        "https://github.com/alfloop-dev/odayplus/pull/1960",
+        "https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611",
         "https://github.com/alfloop-dev/odayplus/pull/1941",
         "https://github.com/alfloop-dev/odayplus/pull/1955"
       ],
@@ -933,7 +929,7 @@
     {
       "work_item_id": "W17",
       "title": "完成財務假設到 Site Economics／AVM／NetPlan 的同版讀回",
-      "priority": "P1",
+      "priority": "P0",
       "responsible_role": "財務模型 / 決策整合",
       "canonical_task_id": "ODP-ECONOMICS-AVM-BASIS-261213",
       "observed_status": "#1939 已合併財務基準修正；剩餘是完整產品情境與跨模組引用證據",
@@ -1214,7 +1210,7 @@
         "https://github.com/alfloop-dev/odayplus/issues/1433",
         "https://github.com/alfloop-dev/odayplus/pull/1953"
       ],
-      "consolidation_and_retirement": "FeatureFlagGuard 孤立檔已於本 PR W27 刪除；全 UI 是否依旗標守門仍須逐項驗收。",
+      "consolidation_and_retirement": "已實作的五項 MUST 管理/通知/附件能力先驗收，失敗才修原 owner；FeatureFlagGuard 孤立檔已於 W27 刪除；全 UI 是否依旗標守門仍須逐項驗收。",
       "required_handoff": [
         "提交 SHA、實際修改檔及入口到 owner 的呼叫鏈",
         "原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列",
@@ -1809,7 +1805,7 @@
       "priority": "P1",
       "responsible_role": "Release、Platform/Ops、各閘門 owner",
       "canonical_task_id": null,
-      "observed_status": "Production 23959badb6e5；f2a97f430890 只有 staging build/GO。新候選 b357fcc760 的 CI 49467054557、Deploy Dev 49470683296 成功，但沒有 gate receipts；gate-1/4 blocked、gate-3/5/6 無收據、gate-2 舊偏離不可沿用。dev 比 production 多 279 commits/328 files，含 migration 0033 與 Terraform 變更。",
+      "observed_status": "Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。",
       "entrypoint_and_owner": "deploy-dev.yml Runtime Release → RELEASE_GATE_REGISTRY / RELEASE_MANIFEST → 既有 lease/admission",
       "owned_paths": [
         ".github/workflows/deploy-dev.yml",
@@ -1823,19 +1819,21 @@
         "tests/ops/test_ephemeral_staging_lifecycle.py",
         "tests/ops/test_bluegreen_release.py"
       ],
-      "current_gap": "Production 23959badb6e5；f2a97f430890 只有 staging build/GO。新候選 b357fcc760 的 CI 49467054557、Deploy Dev 49470683296 成功，但沒有 gate receipts；gate-1/4 blocked、gate-3/5/6 無收據、gate-2 舊偏離不可沿用。dev 比 production 多 279 commits/328 files，含 migration 0033 與 Terraform 變更。",
+      "current_gap": "新候選沒有任何閘門收據。registry 上 gate-1、gate-4 為 blocked，gate-3、5、6 無收據，gate-2 只有限 staging 的偏離核准，均不得沿用。migration 0033 套用後能否退回 23959badb6e5 尚未驗證。",
       "implementation_steps": [
-        "與 ODP-STAGING-ADMISSION-*、ODP-PRODUCTION-ADMISSION-* 去重，沿用原 gate owners/lease。",
-        "取啟動時 dev tip 且 push CI/Dev deploy 成功的候選；build 前後讀回 tip，候選選定後只准 evidence 類變更，凍結由負責人宣布。",
-        "以新 SHA/digest build 並改綁 registry/manifest；舊 f2a97 收據移歷史，各 gate 補同 SHA 收據，rollback 綁 23959badb6e5。",
-        "驗 migration 0033 套用後 rollback 相容性；不相容提出已驗證 restore/forward-fix。",
-        "走既有 staging、live E2E、backup/restore、rollback；具名 production GO 後才 deploy，WATCH_PASSED 後才清 staging。",
-        "讀回 odp-9de70f949915 交負責人決定去留。"
+        "先與 ODP-STAGING-ADMISSION-*、ODP-PRODUCTION-ADMISSION-* 系列去重，接回既有 Runtime Release、gate owners 與 lease，不另建准入流程。",
+        "取工作啟動當下的 dev tip，且該 SHA 的 push CI 與自動 Dev deploy 都成功；build 前後各確認一次 dev tip。候選選定後到部署完成前，dev 只合併 evidence 類變更，否則候選祖先檢查失效；凍結期間由負責人宣布。",
+        "以選定 SHA 重新 build，將 registry/manifest 綁定 exact SHA 與 digest；f2a97f430890 收據移到歷史，不得沿用。",
+        "逐閘門補齊綁定同一 SHA 的收據；rollback 目標綁 23959badb6e5。",
+        "確認 migration 0033 套用後退回 23959badb6e5 的相容性；若不能直接回退，寫明已驗證的還原步驟。",
+        "跑既有 staging deploy、live E2E、備份還原與 rollback 演練；取得具名 production GO 後才部署，WATCH_PASSED 後才清理 staging。",
+        "讀回 12/8 保留的 odp-9de70f949915 是否仍在，交負責人決定去留。"
       ],
       "acceptance_criteria": [
-        "同 SHA/manifest digest 貫穿 build/staging/production/gates/rollback。",
-        "production runtime、DB target、watch、rollback 有收據；watch 以 WATCH_PASSED 為準。",
-        "core-ops 如實標示模型未就緒，不宣稱 full acceptance。"
+        "同一 SHA／manifest digest 貫穿 build、staging、production 與各閘門收據。",
+        "production 讀回版本、資料庫目標、觀察期與 rollback 目標均有收據。",
+        "觀察期以 WATCH_PASSED 收據為準；workflow 的「Verify production watch」在延後處理時也顯示 success（run 47809053296 即是），不能當作通過。",
+        "core-ops 如實標示模型未就緒，不宣稱 full 產品驗收。"
       ],
       "depends_on": [],
       "verification_commands": [
@@ -1864,7 +1862,7 @@
       "priority": "P2",
       "responsible_role": "Release",
       "canonical_task_id": null,
-      "observed_status": "負責人決定 main 代表 production，不跟隨 dev。main 574dde52b569 是 production 23959badb6e5 祖先，落後 5,329 commits，無 main-only commits。現 workflow 在 dev CI 成功後嘗試 dev→main；--require-go 只檢查 registry 當前 admission_target，單一槽位不能證明歷史 production GO/WATCH。",
+      "observed_status": "main 停在 2026-08-07 的 574dde52b5，是 production 23959badb6e5 的祖先，落後 5,329 個 commit，沒有 main 獨有的 commit。現行 workflow 在每次 dev CI 成功後嘗試把 dev tip 提升到 main，最近查到的執行全部失敗。負責人已決定 main 代表 production，不跟隨 dev。",
       "entrypoint_and_owner": "promote-dev-to-main.yml → check_product_release_gate.py → check_release_gate_registry.py",
       "owned_paths": [
         ".github/workflows/promote-dev-to-main.yml",
@@ -1872,7 +1870,7 @@
         "delivery_toolchain/e2e/check_release_gate_registry.py",
         "tests/e2e/test_release_gate_registry.py"
       ],
-      "current_gap": "負責人決定 main 代表 production，不跟隨 dev。main 574dde52b569 是 production 23959badb6e5 祖先，落後 5,329 commits，無 main-only commits。現 workflow 在 dev CI 成功後嘗試 dev→main；--require-go 只檢查 registry 當前 admission_target，單一槽位不能證明歷史 production GO/WATCH。",
+      "current_gap": "觸發時機與對象錯誤；--require-go 只看 registry 當前的 admission_target，staging GO 也會通過；registry 只有一個槽位，改綁後不能證明 production 版本，須讀該次 production 的 GO 與 WATCH_PASSED 收據；失敗時 log 看不到原因（run 49470692571）。",
       "implementation_steps": [
         "與既有 release/promote 任務去重，保持單一 workflow/checker。",
         "首次 main fast-forward 至 23959badb6e5 需負責人明確同意；push 是否接受尚未驗證。",

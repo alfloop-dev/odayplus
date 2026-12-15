@@ -116,11 +116,13 @@
 
 ## 第二輪複查補充 — A0～A5、W35/W36（2026-12-15）
 
-- A0：核對 #1960 merged_at `2026-12-15T04:56:58Z`，交付 Forecast 24w、觀測狀態與分群品質；W02 改為核心工程完成、待原母卡 owner 證據讀回並結案。未重跑其 tests/runtime。
+原審查只涵蓋 W01～W34；本段是作者自述的修改紀錄，不是獨立審查。W35、W36 尚待獨立審查。
+
+- A0：核對 #1960 merged_at `2026-12-15T04:56:58Z`，交付 Forecast 24w、觀測狀態與分群品質；W02 改為已結案；唯一待決問題為歷史中段訂單更正觸發成熟度拒絕、使整批 Forecast 載入失敗，交原 owner 決定處理方式。未重跑其 tests/runtime。
 - A1：W22 移除已刪 apps/web/src/components owned_paths；FeatureFlagGuard 已刪，全 UI 旗標守門仍逐 route/API/job 驗收。
 - A2：W21 移除 W32，因 runner Intake 接受 approved listing source 或 authorized manual assisted entry；W32 加入 W26；W18/W19 改 P0。
 - A3：W11 加 geocoderClient.ts、HeatZoneMap.tsx、geocoderClient.test.ts 及測試命令；程式碼核對環境變數與 map config 呼叫。
-- A4：同步指定 full-index SHA 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73 / 70,060 bytes；本次無法本機重算，須 reviewer 重跑。
+- A4：同步指定 full-index SHA 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73 / 70,060 bytes；複查方已於 2026-12-15 在完整 clone 重算一致：SHA-256 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73、70,060 bytes。
 - A5：WEB_API_BINDING_MATRIX 不再把 DataSourceBadge 列為 active；各 feature binding region 顯示來源狀態。
 - W35/W36：新增 core-ops staging→production 與 main follows production 工作卡；只新增文件，沒有執行部署/GO/main promotion。
 - 去重：補列 #1806、23959 closeout、Terraform IAM、#137/#138 原 owner 判斷。

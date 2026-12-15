@@ -11,5 +11,5 @@
   "changed_files": 18,
   "insertions": 7,
   "deletions": 1781,
-  "source": "指定命令：git diff --binary --full-index 33a04ad810 67694885da755795916a0c4408356b97f628f7b9 -- <code_scope paths>。複查提供 SHA-256 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73、70,060 bytes；本次無法本機獨立重算，合併前 reviewer 必須重跑確認。"
+  "source": "指定命令：git diff --binary --full-index 33a04ad810 67694885da755795916a0c4408356b97f628f7b9 -- <同範圍路徑>。複查方已於 2026-12-15 在完整 clone 重算一致：SHA-256 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73，70,060 bytes。"
 }

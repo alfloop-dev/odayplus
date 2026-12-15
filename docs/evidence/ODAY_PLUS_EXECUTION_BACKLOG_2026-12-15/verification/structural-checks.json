@@ -7,7 +7,7 @@
   "unique_ids": true,
   "all_local_paths_links_valid": true,
   "dependency_graph": "acyclic",
-  "readme_json_card_content": "matched after W02/W11/W18/W19/W21/W22/W26/W35/W36 synchronization",
+  "readme_json_card_content": "matched",
   "checks": [
     {
       "name": "diff-check",
@@ -62,12 +62,11 @@
         "modules/site_economics/domain/format_conversion.py",
         "tests/domain/test_canonical_measurement_nullable.py"
       ],
-      "exit_code": null,
-      "stdout": "Expected SHA-256 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73; expected size 70060 bytes.",
-      "stderr": "Not independently executed here: no local Git clone and GitHub DNS resolution failed. Reviewer must rerun before merge."
+      "exit_code": 0,
+      "stdout": "SHA-256: 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73\nBytes: 70060",
+      "stderr": "",
+      "executed_by": "PR #1963 複查方，完整 clone，2026-12-15"
     }
   ],
-  "problems": [
-    "Supplied full-index diff SHA/70,060-byte size recorded but not independently recomputed in this runtime; reviewer must rerun before merge."
-  ]
+  "problems": []
 }

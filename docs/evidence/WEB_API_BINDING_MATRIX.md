@@ -15,18 +15,9 @@ as non-product fallback."*
   `ODP_API_BASE_URL` / `NEXT_PUBLIC_ODP_API_BASE_URL`; returns `null` when
   unconfigured so the product still renders. All reads use `cache: "no-store"`
   so a backend state change always reaches the UI.
-- **`apps/web/src/lib/api/binding.ts`** — `loadApiBinding()` runs in server
-  components and never throws. It classifies the result into one of four
-  states and chooses the data source accordingly:
+- `loadApiBinding()` is used only by the Network find-areas loader; every non-ready state returns `source: "unavailable"` with no rows.
 
-  | State | Meaning | Rendered source |
-  | --- | --- | --- |
-  | `ready` | API returned ≥1 row | **api** (live rows) |
-  | `empty` | API reachable, store cold | fixture (documented fallback) |
-  | `error` | API unreachable / non-2xx | fixture (documented fallback) |
-  | `unconfigured` | no API base URL set | fixture (documented fallback) |
-
-- **Historical component removed in PR #1963:** `apps/web/src/components/DataSourceBadge.tsx` had no live caller and is no longer active. The four binding states (`ready` / `empty` / `error` / `unconfigured`) are rendered by each feature's existing binding region; stale/permission details remain in corresponding per-feature state/fixtures. Do not recreate a shared DataSourceBadge.
+Data availability is now surfaced by the operator workspaces through operatorDataMode and OperatorDataUnavailableGate; loadApiBinding() is used only by the Network find-areas loader, where every non-ready state returns source "unavailable" with no rows. `apps/web/src/components/DataSourceBadge.tsx` was removed in PR #1963 and is not an active component.
 
 This covers the *loading / error / empty / stale / permission* contract:
 `error`/`empty`/`unconfigured` are explicit states; permission masking and the
