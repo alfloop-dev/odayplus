@@ -1162,7 +1162,8 @@
       ],
       "evidence_refs": [
         "https://github.com/alfloop-dev/odayplus/pull/1930",
-        "https://github.com/alfloop-dev/odayplus/pull/1926"
+        "https://github.com/alfloop-dev/odayplus/pull/1926",
+        "https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611"
       ],
       "consolidation_and_retirement": "沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。",
       "required_handoff": [
@@ -1805,7 +1806,7 @@
       "priority": "P1",
       "responsible_role": "Release、Platform/Ops、各閘門 owner",
       "canonical_task_id": null,
-      "observed_status": "Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。",
+      "observed_status": "Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。目前 dev tip 已前進至 dab2c2d4ee（push CI run 49511692000、Deploy Dev run 49513548402）；此 SHA 僅為目前觀察到的 tip，不代表 W35 已選定候選，實際候選仍須在工作啟動當下重新讀取並按規則確認。",
       "entrypoint_and_owner": "deploy-dev.yml Runtime Release → RELEASE_GATE_REGISTRY / RELEASE_MANIFEST → 既有 lease/admission",
       "owned_paths": [
         ".github/workflows/deploy-dev.yml",

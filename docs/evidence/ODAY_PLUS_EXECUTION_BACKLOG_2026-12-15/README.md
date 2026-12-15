@@ -1027,9 +1027,11 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 ### W21｜真正跑通六組 SIMULATED 業務旅程並讀回每筆結果
 
-**優先級／責任：** P0／QA / 產品整合 / 各流程 owner。  
-**接回任務：** `ODP-BUSINESS-SIM-E2E-001`。  
-**現況：** #1930 尚開啟；目前新增 evidence class/缺件診斷與離線回歸，不是六旅程已重跑成功。
+**優先級／責任：** P0／QA / 產品整合 / 各流程 owner。
+**接回任務：** ODP-BUSINESS-SIM-E2E-001。
+
+
+**現況：** #1930 尚開啟；目前新增 evidence class/缺件診斷與離線回歸，不是六旅程已重跑成功
 
 **未完成內容與原因：** 歷史 #1891 缺 audit_refs 等；#1930 的缺 manifest 診斷是未執行業務請求的 BLOCKED。SIMULATED 標籤本身不提供執行准入，不能以六條被選中就說六條已執行。 Intake runner 接受 approved listing source 或 authorized manual assisted entry；W32 跨主機外部鏈不是六旅程 SIMULATED 驗收前置。
 
@@ -1067,9 +1069,9 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1930)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1926)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1930)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1926)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：** 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈；原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列；適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據；剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態。
 
 <a id="w22"></a>
 
@@ -1683,7 +1685,7 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 **接回任務：** 原 owner 先去重並接回既有任務；不另建重複任務。
 **負責人決定（2026-12-15）：** 下一候選改選工作啟動當下符合條件的較新 dev tip，不沿用 f2a97f430890；這不代表 staging 或 production GO。
 
-**現況：** Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。
+**現況：** Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。目前 dev tip 已前進至 dab2c2d4ee（push CI run 49511692000、Deploy Dev run 49513548402）；此 SHA 僅為目前觀察到的 tip，不代表 W35 已選定候選，實際候選仍須在工作啟動當下重新讀取並按規則確認。
 
 **未完成內容與原因：** 新候選沒有任何閘門收據。registry 上 gate-1、gate-4 為 blocked，gate-3、5、6 無收據，gate-2 只有限 staging 的偏離核准，均不得沿用。migration 0033 套用後能否退回 23959badb6e5 尚未驗證。
 
