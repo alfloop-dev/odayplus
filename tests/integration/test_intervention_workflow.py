@@ -4513,6 +4513,8 @@ def test_priceops_evaluate_collects_observed_revenue_then_sweep_uses_source_matu
     payload = response.json()
     assert payload["intervention_ids"] == [iid]
     source = c.repository.get_evaluation("durable-plan")
+    assert source.store_ids == ("native-store-a",)
+    assert source.store_results[0].incremental_revenue == 127.5
     case = c.workflow.get(iid)
     assert case.status is InterventionStatus.OBSERVING
     assert case.outcome.incremental_revenue == 127.5
@@ -4658,7 +4660,10 @@ def _priceops_store_actuals(c):
 
 def test_priceops_store_actuals_api_persists_unequal_values_and_replays_once(priceops_native_handoff):
     from shared.infrastructure.persistence.audit_log import DurableAuditLog
-    from shared.infrastructure.persistence.repositories import DurableLabelRegistry, DurablePriceOpsRepository
+    from shared.infrastructure.persistence.repositories import (
+        DurableLabelRegistry,
+        DurablePriceOpsRepository,
+    )
     from tests.integration.test_priceops_activation_feature_flag import PLAN, headers
     from tests.integration.test_priceops_atomic_commands import effects
 
@@ -4755,7 +4760,7 @@ def test_priceops_store_actuals_invalid_sets_and_second_write_are_atomic(priceop
         else:
             invalid["incremental_revenue"] += 1
         denied = c.client.post(PLAN + "/evaluate", json=invalid, headers={"Idempotency-Key": "store-atomic"})
-        assert denied.status_code == 422, (fault, denied.text)
+        assert denied.status_code == (422 if fault in {"no_revenue", "no_lineage"} else 400), (fault, denied.text)
         assert effects(c.engine) == before
         assert c.repository.get_evaluation("durable-plan") is None
         assert all(c.workflow.get(iid).outcome is None for iid in ids)

@@ -12886,6 +12886,20 @@
               }
             ],
             "title": "Outcome Window Start"
+          },
+          "store_actuals": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PriceOpsStoreActualsPayload"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Store Actuals"
           }
         },
         "required": [
@@ -13544,6 +13558,39 @@
           }
         },
         "title": "PriceOpsScenarioSimulationPayload",
+        "type": "object"
+      },
+      "PriceOpsStoreActualsPayload": {
+        "properties": {
+          "actual_gross_margin": {
+            "title": "Actual Gross Margin",
+            "type": "number"
+          },
+          "incremental_revenue": {
+            "title": "Incremental Revenue",
+            "type": "number"
+          },
+          "source_snapshot_ids": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Source Snapshot Ids",
+            "type": "array"
+          },
+          "store_id": {
+            "minLength": 1,
+            "title": "Store Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "store_id",
+          "actual_gross_margin",
+          "incremental_revenue",
+          "source_snapshot_ids"
+        ],
+        "title": "PriceOpsStoreActualsPayload",
         "type": "object"
       },
       "PriceOpsSubmitPayload": {
