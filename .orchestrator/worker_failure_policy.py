@@ -4302,7 +4302,7 @@ def manual_pending_inbox_can_auto_redeliver(
     # the existing read-only adapter probe before discarding its pending inbox
     # delivery and resetting the queue event. A probe never records login
     # copies or starts work; those remain the launcher's responsibility.
-    agent = (config.get("agents") or {}).get(request.agent_id) or {}
+    agent = agent_config_for(config, request.agent_id)
     if agent.get("adapter") == "claude_cli":
         adapter = build_adapter(agent["adapter"], config=config, provider_capabilities=provider_report)
         return adapter.capability(request.agent_id).can_auto_deliver
