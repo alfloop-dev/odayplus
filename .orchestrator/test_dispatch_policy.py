@@ -6427,3 +6427,228 @@ def test_approved_pr_with_unfinished_dependency_is_not_admitted() -> None:
 
     assert changed is True and task["status"] == "in_progress"
     assert [e["type"] for e in logged] == ["ci_repair_requeued"]
+
+
+# --- Preemption shares the dispatcher's worktree takeover judgement ----------
+#
+# A P0 card whose worktree lease kept being refused for uncommitted changes
+# never reached a worker, yet `higher_priority_ready_task_exists` kept counting
+# it as ready, so a clean P1 finalize worker on the same agent was ended again
+# and again for a slot the P0 could not take. Preemption now asks the same
+# `unrepaired_worktree_lease_block` question the dispatcher's lease gate asks.
+
+DIRTY_P0_TASK_ID = "P0-DIRTY-WORKTREE"
+DIRTY_P0_REASON = REASON_OWNED_IN_PROGRESS
+DIRTY_P0_HEAD = "c0ffee00" * 5
+
+
+def _dirty_p0_candidate(owner: str = "Codex2") -> dict:
+    return {
+        "id": DIRTY_P0_TASK_ID,
+        "status": "in_progress",
+        "owner": owner,
+        "reviewer": "Claude",
+        "priority": "P0",
+        "depends_on": [],
+    }
+
+
+def _codex2_finalize_worker(run_id: str = "run-codex2-finalize") -> dict:
+    now_iso = supervisor.utc_now()
+    return {
+        "run_id": run_id,
+        "task_id": "P1-FINALIZE-001",
+        "provider": "codex",
+        "agent_id": "codex2_slot_1",
+        "logical_agent_id": "codex2",
+        "status": "running",
+        "queue_event_id": f"evt-{run_id}",
+        "pid": 4244,
+        "last_event_at": now_iso,
+        "last_heartbeat_at": now_iso,
+        "request_snapshot": {"reason": REASON_OWNED_FINALIZE},
+    }
+
+
+def _finalize_task() -> dict:
+    return {
+        "id": "P1-FINALIZE-001",
+        "status": "review_approved",
+        "owner": "Codex2",
+        "reviewer": "Claude",
+        "priority": "P1",
+        "depends_on": [],
+        "approved_head": PREEMPT_REVIEW_HEAD,
+    }
+
+
+def _refuse_dirty_lease(config: dict, state: dict, task: dict, task_map: dict, repo: Path) -> None:
+    """One lease refusal, recorded the way `prepare_worker_workspace` and the
+    queue preflight record it."""
+    worker_workspace._record_worktree_lease_block(
+        config,
+        state,
+        task_id=task["id"],
+        refresh_status="skipped_dirty_worktree: 1 dirty change (1 untracked): wip.py",
+        message="Cannot lease isolated worker worktree: dirty changes",
+        worktree_path=repo,
+    )
+    entry = state["worker_worktree_lease_blocks"][supervisor.normalize_agent_id(task["id"])]
+    entry["dispatch_signature"] = dispatch_engine.ready_dispatch_signature(task, DIRTY_P0_REASON, task_map)
+
+
+def _dispatch_round(cfg: dict, task_map: dict, lease_blocks: dict) -> list[dict]:
+    """One real `dispatch_ready_tasks` tick for Codex2 with a free slot."""
+    idle_state = {"workers": {}, "queue": {"events": {}}, "worker_worktree_lease_blocks": lease_blocks}
+    queued: list[dict] = []
+    with (
+        mock.patch.object(supervisor, "load_status", return_value={"tasks": list(task_map.values())}),
+        mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+        mock.patch.object(supervisor, "commit_canonical_task_transition", return_value=True),
+        mock.patch.object(supervisor, "write_activity_log"),
+        mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None),
+        mock.patch.object(
+            supervisor, "queue_delivery_event", side_effect=lambda _c, evt: queued.append(evt) or True
+        ),
+    ):
+        supervisor.dispatch_ready_tasks(cfg, idle_state, agent_ids_override=["codex2"])
+    return [evt for evt in queued if evt.get("task_id") == DIRTY_P0_TASK_ID]
+
+
+def _lease_block_fixture(tmp_path: Path, slot_count: int = 1):
+    cfg = _preemption_config(slot_count=slot_count)
+    cfg["worker_runtime"]["lease_block_escalate_after"] = 5
+    repo = tmp_path / "p0-dirty-worktree"
+    _init_test_git_repo(repo)
+    (repo / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    candidate = _dirty_p0_candidate()
+    task_map = {"P1-FINALIZE-001": _finalize_task(), DIRTY_P0_TASK_ID: candidate}
+    worker = _codex2_finalize_worker()
+    state = _codex2_state(worker)
+    return cfg, repo, candidate, task_map, worker, state
+
+
+def _set_block_age(state: dict, seconds: float) -> None:
+    entry = state["worker_worktree_lease_blocks"][supervisor.normalize_agent_id(DIRTY_P0_TASK_ID)]
+    entry["last_at"] = (datetime.now(UTC) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_unrepaired_worktree_block_never_preempts_a_finalize_across_rounds_retry_or_reassignment(
+    tmp_path: Path,
+) -> None:
+    cfg, repo, candidate, task_map, worker, state = _lease_block_fixture(tmp_path)
+
+    with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD):
+        # Positive control: with no lease block on record the P0 outranks the
+        # P1 finalize and the native dispatcher hands it out, so a refusal below
+        # is the lease block and nothing else.
+        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
+            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is True
+        assert len(_dispatch_round(cfg, task_map, {})) == 1
+
+        identity_before = worker_workspace.compute_worktree_state_identity(repo)
+        assert identity_before.startswith("owner_dirty:")
+
+        # The incident shape: consecutive lease refusals until escalation, each
+        # round both dispatching for real and asking whether to preempt.
+        for _round in range(6):
+            _refuse_dirty_lease(cfg, state, candidate, task_map, repo)
+            assert _dispatch_round(cfg, task_map, state["worker_worktree_lease_blocks"]) == []
+            with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
+                assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
+        entry = state["worker_worktree_lease_blocks"][supervisor.normalize_agent_id(DIRTY_P0_TASK_ID)]
+        assert entry["escalated"] is True
+        recorded = json.loads(json.dumps(entry))
+
+        # Reaching the retry time lets dispatch re-attempt the lease on a free
+        # slot, but it repairs nothing, so it is still no reason to end a worker.
+        _set_block_age(state, 3 * 3600)
+        recorded["last_at"] = entry["last_at"]
+        assert not dispatch_engine.worktree_block_still_matches_dispatch(
+            state, candidate, DIRTY_P0_REASON, task_map
+        )
+        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
+            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
+
+        # A reassignment changes the dispatch signature, not the worktree.
+        _set_block_age(state, 10)
+        recorded["last_at"] = entry["last_at"]
+        entry["dispatch_signature"] = dispatch_engine.ready_dispatch_signature(
+            _dirty_p0_candidate(owner="Antigravity7"), DIRTY_P0_REASON, task_map
+        )
+        recorded["dispatch_signature"] = entry["dispatch_signature"]
+        assert not dispatch_engine.worktree_block_still_matches_dispatch(
+            state, candidate, DIRTY_P0_REASON, task_map
+        )
+        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
+            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
+
+    # The checks only read: the candidate worktree and its lease block are
+    # exactly as the refusal left them.
+    assert worker_workspace.compute_worktree_state_identity(repo) == identity_before
+    assert state["worker_worktree_lease_blocks"][supervisor.normalize_agent_id(DIRTY_P0_TASK_ID)] == recorded
+
+
+def test_repaired_worktree_restores_preemption_only_when_the_slot_is_needed(tmp_path: Path) -> None:
+    cfg, repo, candidate, task_map, worker, state = _lease_block_fixture(tmp_path)
+
+    with mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD):
+        for _round in range(5):
+            _refuse_dirty_lease(cfg, state, candidate, task_map, repo)
+        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
+            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
+
+        # The candidate's owner commits the work; nothing else changes - not the
+        # retry clock, not the task record, not the block entry.
+        subprocess.run(["git", "add", "wip.py"], cwd=repo, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "save wip"], cwd=repo, capture_output=True, check=True)
+        key = supervisor.normalize_agent_id(DIRTY_P0_TASK_ID)
+        assert key in state["worker_worktree_lease_blocks"]
+
+        # Re-checked without touching the running worker, the P0 regains its
+        # normal priority, and the native dispatcher hands it out again.
+        with mock.patch.object(supervisor, "load_event_queue", return_value=[]):
+            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is True
+        assert len(_dispatch_round(cfg, task_map, state["worker_worktree_lease_blocks"])) == 1
+        assert worker["status"] == "running"
+        assert key in state["worker_worktree_lease_blocks"]
+
+        # Already being served by a queued wake: nothing to free a slot for.
+        queued_wake = {
+            "event_id": "evt-p0-queued",
+            "task_id": DIRTY_P0_TASK_ID,
+            "target_agent": "codex2",
+            "target_display_name": "Codex2",
+            "reason": DIRTY_P0_REASON,
+        }
+        with mock.patch.object(supervisor, "load_event_queue", return_value=[queued_wake]):
+            assert supervisor.higher_priority_ready_task_exists(cfg, worker, task_map, state) is False
+
+    # A free slot takes it before a running worker is ended.
+    cfg2, _repo2, _c2, task_map2, worker2, state2 = _lease_block_fixture(tmp_path / "free-slot", slot_count=2)
+    with (
+        mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD),
+        mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+    ):
+        assert supervisor.higher_priority_ready_task_exists(cfg2, worker2, task_map2, state2) is False
+
+    # Already being served by another running worker of the same agent, with
+    # no slot left: the P0 is not waiting, so the finalize keeps its slot.
+    cfg3, _repo3, _c3, task_map3, worker3, state3 = _lease_block_fixture(tmp_path / "served")
+    serving = _codex2_finalize_worker(run_id="run-codex2-p0")
+    serving.update(
+        {
+            "task_id": DIRTY_P0_TASK_ID,
+            "agent_id": "codex2_slot_2",
+            "pid": 4245,
+            "request_snapshot": {"reason": DIRTY_P0_REASON},
+        }
+    )
+    state3["workers"][serving["run_id"]] = serving
+    state3["queue"]["events"][serving["queue_event_id"]] = {"status": "started", "run_id": serving["run_id"]}
+    with (
+        mock.patch.object(supervisor, "resolve_task_progress_head", return_value=DIRTY_P0_HEAD),
+        mock.patch.object(supervisor, "load_event_queue", return_value=[]),
+        mock.patch.object(supervisor, "pid_is_alive", return_value=True),
+    ):
+        assert supervisor.higher_priority_ready_task_exists(cfg3, worker3, task_map3, state3) is False

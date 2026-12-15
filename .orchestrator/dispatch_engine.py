@@ -2648,6 +2648,16 @@ def higher_priority_ready_task_exists(
                 and candidate_task_rank >= current_task_rank
             ):
                 continue
+            # The worktree half of the dispatcher's gate. A candidate whose
+            # worktree lease was refused (uncommitted changes, an unfinished git
+            # operation, a missing checkout) is refused again at launch, so
+            # ending a worker for it only frees a slot nobody fills -- the same
+            # card then re-dispatches and is preempted again. Only a verified
+            # repair lifts this; reaching the dispatch retry time or reassigning
+            # the card does not touch the worktree. Checked last because it is
+            # the one condition here that reads the filesystem.
+            if unrepaired_worktree_lease_block(state, task) is not None:
+                continue
             higher_priority_task_ids.add(str(task_id))
 
     if not higher_priority_task_ids:
@@ -2985,6 +2995,36 @@ def lease_block_retry_after_seconds(config: dict[str, Any]) -> float:
 
 
 @_entrypoint
+def unrepaired_worktree_lease_block(
+    state: dict[str, Any] | None,
+    task: dict[str, Any],
+) -> dict[str, Any] | None:
+    """The recorded lease block on this task's worktree that is not verified repaired.
+
+    This is the one worktree-takeover judgement shared by dispatch and by
+    priority preemption. The repair check reads the recorded worktree directly
+    (`is_worktree_lease_block_repaired`), so it can be re-run every poll without
+    stopping whichever worker currently holds a slot, and it is the only thing
+    that lifts the block here: an elapsed retry window or a changed owner,
+    reviewer or status alters nothing about the worktree the lease refused.
+
+    Dispatch layers its retry window and dispatch signature on top of this so a
+    free slot can still re-attempt the lease. Preemption does not: ending a
+    running worker for a candidate whose worktree is still refused only empties
+    a slot the candidate cannot take.
+    """
+    task_id = str(task.get("id") or "")
+    entry = ((state or {}).get("worker_worktree_lease_blocks") or {}).get(
+        normalize_agent_id(task_id) or task_id
+    )
+    if not isinstance(entry, dict):
+        return None
+    if worker_workspace.is_worktree_lease_block_repaired(entry):
+        return None
+    return entry
+
+
+@_entrypoint
 def worktree_block_still_matches_dispatch(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -3008,13 +3048,10 @@ def worktree_block_still_matches_dispatch(
     back on its own while a genuinely stuck one still costs one attempt per
     window rather than one per tick.
     """
-    task_id = str(task.get("id") or "")
-    entry = (state.get("worker_worktree_lease_blocks") or {}).get(normalize_agent_id(task_id) or task_id)
-    if not isinstance(entry, dict):
+    entry = unrepaired_worktree_lease_block(state, task)
+    if entry is None:
         return False
     if str(entry.get("dispatch_signature") or "") != ready_dispatch_signature(task, reason, task_map):
-        return False
-    if worker_workspace.is_worktree_lease_block_repaired(entry):
         return False
     if entry.get("escalated"):
         # An escalated block retries on a much longer window -- it does not stop.
