@@ -457,7 +457,16 @@ class ClaudeAuthTests(unittest.TestCase):
             FileNotFoundError("claude"),
         ):
             with self.subTest(error=type(error).__name__), mock.patch.object(common, "run_command", side_effect=error):
+                env = common.ClaudeRuntimeEnv(self._env())
+                self.assertFalse(common.claude_auth_ready("claude", env=env))
+                # No answer about the login, which is not the same as logged out.
+                self.assertTrue(env.login_status_unanswered)
                 self.assertFalse(common.claude_auth_ready("claude", env=self._env()))
+        # The next check that answers clears it, whatever the answer.
+        for status, ready in ((self._status({"loggedIn": False}), False), (self._status(), True)):
+            with self.subTest(answered=ready), mock.patch.object(common, "run_command", return_value=status):
+                self.assertEqual(common.claude_auth_ready("claude", env=env), ready)
+                self.assertFalse(env.login_status_unanswered)
 
     def test_logged_in_status_without_stored_credentials_is_not_ready(self) -> None:
         with mock.patch.object(common, "run_command", return_value=self._status()):

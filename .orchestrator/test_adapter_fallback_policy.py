@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import common
 import provider_permissions
 from adapters.base import BaseAdapter, DeliveryCapability, DeliveryRequest
-from adapters.claude_cli import ClaudeCLIAdapter
+from adapters.claude_cli import LOGIN_RECORD_HELD_BACK, LOGIN_STATUS_UNANSWERED, ClaudeCLIAdapter
 from adapters.codex import CodexAdapter
 from adapters.file_inbox import FileInboxAdapter
 from common import delivery_runtime_env
@@ -1633,11 +1634,23 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                         # A slot that is not going to run records nothing.
                         self.assertFalse(self._copy_record(status_root).exists())
 
-    def _queue_rounds(self, config: dict, events: list[dict], state: dict, rounds: int) -> list[dict]:
+    def _queue_rounds(
+        self,
+        config: dict,
+        events: list[dict],
+        state: dict,
+        rounds: int,
+        *,
+        cached_report: bool = False,
+        pid_alive: bool | None = True,
+    ) -> list[dict]:
         """Run the supervisor's queue cycle `rounds` times, each on a fresh capability probe.
 
         Only the board, the event source and workspace preparation are stood
         in; capability, delivery, failure handling and polling are the real ones.
+        With `cached_report` each round instead runs the supervisor's own tick
+        order on the report `load_provider_report()` returns, and with
+        `pid_alive=None` worker liveness is the real check.
         """
         import runtime_state
         import supervisor
@@ -1664,17 +1677,40 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
             mock.patch.object(supervisor, "queue_event_is_orphaned", return_value=False),
             mock.patch.object(supervisor, "sync_dispatched_task_status"),
             mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
-            mock.patch.object(supervisor, "pid_is_alive", return_value=True),
+            (
+                contextlib.nullcontext()
+                if pid_alive is None
+                else mock.patch.object(supervisor, "pid_is_alive", return_value=pid_alive)
+            ),
             mock.patch("adapters.base.spawn_background_process", side_effect=self._fake_spawn),
         ):
             for _ in range(rounds):
-                capability = ClaudeCLIAdapter(config=config, provider_capabilities={}).capability("claude")
-                report = {"agent_adapters": {"claude": capability.as_dict()}}
-                reports.append(report["agent_adapters"]["claude"])
-                supervisor.process_queue(config, state, report)
-                supervisor.poll_workers(config, state, report)
+                if cached_report:
+                    report = supervisor.load_provider_report(config)
+                    reports.append(report["agent_adapters"]["claude"])
+                    supervisor.poll_workers(config, state, report)
+                    supervisor.process_queue(config, state, report)
+                else:
+                    capability = ClaudeCLIAdapter(config=config, provider_capabilities={}).capability("claude")
+                    report = {"agent_adapters": {"claude": capability.as_dict()}}
+                    reports.append(report["agent_adapters"]["claude"])
+                    supervisor.process_queue(config, state, report)
+                    supervisor.poll_workers(config, state, report)
                 runtime_state.save_runtime_state(config, state)
         return reports
+
+    def _cache_ready_report(self, config: dict, status_root: Path) -> None:
+        """Store this slot's ready capability as the report, and stop refreshing it."""
+        capability = ClaudeCLIAdapter(config=config, provider_capabilities={}).capability("claude")
+        self.assertTrue(capability.can_auto_deliver)
+        path = status_root / ".orchestrator" / "provider-capabilities.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"agent_adapters": {"claude": capability.as_dict()}}), encoding="utf-8")
+        config["paths"]["provider_capabilities"] = str(path)
+        config["supervisor"] = {"auto_refresh_provider_capabilities": False}
+
+    def _status_checks(self, config_dir: Path) -> int:
+        return sum(1 for call in self._cli_calls(config_dir) if call["argv"] == ["auth", "status"])
 
     def _queue_case(self, status_root: Path, *, renewed: bool) -> tuple[dict, Path, list[dict], dict]:
         config, config_dir = self._copy_case(status_root, renewed=renewed)
@@ -1730,6 +1766,92 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
             started = [entry for entry in self._activity(config) if entry["type"] == "worker_started"]
             self.assertEqual(len(started), 1)
             self.assertEqual(len(list(self._copy_record(status_root).iterdir())), 1)
+
+    def test_hung_login_status_fails_the_wake_once_then_delivers_once_after_it_answers(self) -> None:
+        """A status check that hangs is no missing login, so the wake-up is not cycled through the inbox.
+
+        The report was taken while the slot was ready and is not refreshed, so
+        every tick still sees it ready; only the launch finds the check hanging.
+        """
+        with tempfile.TemporaryDirectory(dir=self.root) as tmpdir:
+            status_root = Path(tmpdir)
+            config, config_dir, events, state = self._queue_case(status_root, renewed=False)
+            self._cache_ready_report(config, status_root)
+            (config_dir / "mode").write_text("hang", encoding="utf-8")
+            checks_before = self._status_checks(config_dir)
+            with mock.patch.object(common, "CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS", 0.5):
+                reports = self._queue_rounds(config, events, state, rounds=4, cached_report=True, pid_alive=None)
+
+            self.assertTrue(all(report["can_auto_deliver"] for report in reports))
+            record = state["queue"]["events"]["wake-1"]
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["attempt_count"], 1)
+            self.assertIn(LOGIN_STATUS_UNANSWERED, record["error"])
+            self.assertEqual(state["workers"], {})
+            self.assertEqual(self._status_checks(config_dir), checks_before + 1)
+            self.assertEqual(self.runs, [])
+            self.assertEqual(self._work_runs(config_dir), 0)
+            self.assertFalse((status_root / ".llm-inbox").exists())
+            activity = self._activity(config)
+            self.assertEqual([entry["type"] for entry in activity], ["worker_failed"])
+            self.assertNotIn("not authenticated", json.dumps(activity))
+            self.assertNotIn("sk-ant-oat01-old", json.dumps(activity) + json.dumps(state))
+
+            # Once the check answers, the next wake-up runs the CLI once.
+            (config_dir / "mode").write_text("renew", encoding="utf-8")
+            events.append(dict(events[0], event_id="wake-2"))
+            self._queue_rounds(config, events, state, rounds=3, cached_report=True)
+
+            self.assertEqual(state["queue"]["events"]["wake-1"]["status"], "failed")
+            self.assertEqual(state["queue"]["events"]["wake-2"]["status"], "started")
+            self.assertEqual(len(self.runs), 1)
+            self.assertEqual(self._work_runs(config_dir), 1)
+            self.assertIn('"result": "work done"', self.runs[0]["output"])
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", self.runs[0]["env"])
+            [worker] = state["workers"].values()
+            self.assertEqual((worker["mode"], worker["queue_event_id"]), ("claude_cli", "wake-2"))
+            types = [entry["type"] for entry in self._activity(config)]
+            self.assertEqual(types.count("worker_started"), 1)
+            self.assertNotIn("worker_requeued", types)
+            self.assertFalse((status_root / ".llm-inbox").exists())
+
+    def test_held_back_slot_reads_as_unavailable_to_its_account_pool(self) -> None:
+        """Neither held-back reason is read as an inbox fallback or a missing login."""
+        import supervisor
+
+        expected = {
+            "record_unreadable": (LOGIN_RECORD_HELD_BACK, "unavailable"),
+            "status_unanswered": (LOGIN_STATUS_UNANSWERED, "unavailable"),
+            # A real missing login keeps its own lifecycle and inbox policy.
+            "logged_out": ("not authenticated", "auth_blocked"),
+        }
+        for case, (reason, lifecycle) in expected.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as tmpdir:
+                status_root = Path(tmpdir)
+                config, config_dir, _, _ = self._queue_case(status_root, renewed=case == "record_unreadable")
+                config["account_pools"] = {"claude_main": {"max_concurrent": 1, "state": "healthy"}}
+                config["agents"]["claude"]["account_pool"] = "claude_main"
+                restore = None
+                if case == "record_unreadable":
+                    restore = self._break_copy_record(status_root, "lookup")
+                else:
+                    (config_dir / "mode").write_text("hang" if case == "status_unanswered" else "logged_out", encoding="utf-8")
+                try:
+                    with mock.patch.object(common, "CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS", 0.5):
+                        capability = ClaudeCLIAdapter(config=config, provider_capabilities={}).capability("claude")
+                finally:
+                    if restore is not None:
+                        restore.chmod(0o755)
+                report = {"agent_adapters": {"claude": capability.as_dict()}}
+
+                self.assertFalse(capability.can_auto_deliver)
+                self.assertIn(reason, capability.notes)
+                self.assertEqual(capability.delivery_mode, "file_inbox" if case == "logged_out" else "claude_cli")
+                state_name, entry = supervisor.account_pool_runtime_state(
+                    config, {"workers": {}}, "claude", provider_report=report
+                )
+                self.assertEqual(state_name, lifecycle)
+                self.assertEqual(entry["effective_concurrency"], 0)
 
     def test_unreadable_copy_record_is_reported_apart_from_a_missing_login(self) -> None:
         for case in ("record_unreadable", "logged_out"):
@@ -1825,6 +1947,80 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                 self.assertEqual([entry["type"] for entry in activity], ["worker_resume_login_unavailable"])
                 self.assertNotIn("sk-ant-oat01-old", json.dumps(activity))
 
+    def test_approved_resume_refused_by_the_launch_gate_is_failed_not_reported_resumed(self) -> None:
+        """The poll that resumes an approved worker reports a resume only when one started."""
+        import supervisor
+        import worker_failure_policy
+
+        for fault in ("write", "none"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.root) as tmpdir:
+                status_root = Path(tmpdir)
+                config, config_dir = self._copy_case(status_root, renewed=False)
+                status = {"tasks": [{"id": "RES-1", "owner": "claude", "status": "in_progress"}]}
+                (status_root / "ai-status.json").write_text(json.dumps(status), encoding="utf-8")
+                worker = {
+                    "run_id": "run-1",
+                    "status": "waiting_approval",
+                    "session_id": "sess-1",
+                    "provider": "claude",
+                    "agent_id": "claude",
+                    "task_id": "RES-1",
+                    "queue_event_id": "evt-1",
+                    "retry_count": 0,
+                    "attempt_count": 1,
+                    "request_snapshot": {
+                        "metadata": {"workspace_path": str(status_root), "status_root": str(status_root)}
+                    },
+                }
+                state = {
+                    "workers": {"run-1": worker},
+                    "queue": {"events": {"evt-1": {"status": "manual_pending"}}},
+                    "provider_guardrails": {"dispatch_pauses": {}, "task_failure_streaks": {}},
+                }
+                approvals = {
+                    "pending": [],
+                    "history": [
+                        {"approval_id": "ap-1", "worker_run_id": "run-1", "decision": "allow", "status": "resolved"}
+                    ],
+                }
+                restore = self._break_copy_record(status_root, fault)
+                try:
+                    with (
+                        mock.patch.object(supervisor, "load_approval_state", return_value=approvals),
+                        mock.patch.object(supervisor, "load_status", return_value=status),
+                        mock.patch.object(supervisor, "worker_matches_current_assignment", return_value=True),
+                        mock.patch.object(supervisor, "higher_priority_ready_task_exists", return_value=False),
+                        mock.patch.object(supervisor, "supersede_worker_without_execution_authority", return_value=False),
+                        mock.patch.object(supervisor, "console_log"),
+                        mock.patch.object(
+                            worker_failure_policy, "spawn_background_process", return_value=(mock.Mock(pid=77), None)
+                        ) as spawn,
+                    ):
+                        supervisor.poll_workers(config, state, {})
+                finally:
+                    if restore is not None:
+                        restore.chmod(0o755)
+
+                types = [entry["type"] for entry in self._activity(config)]
+                if fault == "none":
+                    spawn.assert_called_once()
+                    self.assertEqual(state["workers"]["run-1"]["status"], "running")
+                    self.assertIn("worker_resumed", types)
+                    self.assertNotIn("worker_failed", types)
+                    continue
+                spawn.assert_not_called()
+                self.assertEqual(self._work_runs(config_dir), 0)
+                settled = state["workers"]["run-1"]
+                self.assertEqual(settled["status"], "failed")
+                self.assertNotIn("protected_resume_refused", settled)
+                self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "failed")
+                self.assertNotIn("worker_resumed", types)
+                self.assertEqual(
+                    [t for t in types if t.startswith("worker_")],
+                    ["worker_resume_login_unavailable", "worker_failed"],
+                )
+                self.assertNotIn("sk-ant-oat01-old", json.dumps(self._activity(config)) + json.dumps(state))
+
     def test_malformed_login_file_reaches_the_unavailable_flow(self) -> None:
         for content in ("[1]", "not json", '{"claudeAiOauth": [1]}'):
             for case, mode, cli in (
@@ -1882,15 +2078,29 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                 self._assert_no_secret(result)
 
     def test_hung_auth_status_is_not_ready_and_starts_no_work(self) -> None:
-        config_dir = self._slot(
-            "claude", mode="hang", accessToken="sk-ant-oat01-fresh", expiresAt=self.now_ms + 3_600_000
-        )
-        with mock.patch.object(common, "CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS", 0.5):
-            capability, result, spawn = self._deliver(self._config({"claude": config_dir}), "claude")
-        self.assertFalse(capability.can_auto_deliver)
-        self.assertFalse(result.ok)
-        spawn.assert_not_called()
-        self.assertEqual(self._work_runs(config_dir), 0)
+        for inbox_fallback in (False, True):
+            with self.subTest(inbox_fallback=inbox_fallback):
+                config_dir = self._slot(
+                    f"claude-{inbox_fallback}",
+                    mode="hang",
+                    accessToken="sk-ant-oat01-fresh",
+                    expiresAt=self.now_ms + 3_600_000,
+                )
+                config = self._config({"claude": config_dir}, inbox_fallback=inbox_fallback)
+                with mock.patch.object(common, "CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS", 0.5):
+                    capability, result, spawn = self._deliver(config, "claude")
+                self.assertFalse(capability.can_auto_deliver)
+                self.assertFalse(result.ok)
+                spawn.assert_not_called()
+                self.assertEqual(self._work_runs(config_dir), 0)
+                # Unavailable, not logged out: no inbox run, whatever the policy.
+                for text in (capability.notes, result.error):
+                    self.assertIn(LOGIN_STATUS_UNANSWERED, text)
+                    self.assertNotIn("not authenticated", text)
+                self.assertEqual(capability.delivery_mode, "claude_cli")
+                self.assertEqual(result.mode, "claude_cli")
+                self.assertIsNone(result.payload_path)
+                self._assert_no_secret(result)
 
     def test_inbox_only_delivery_is_not_reported_as_started_work(self) -> None:
         config_dir = self._slot("claude", accessToken="sk-ant-oat01-old", expiresAt=self.now_ms - 60_000)

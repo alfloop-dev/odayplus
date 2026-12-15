@@ -666,6 +666,10 @@ class ClaudeRuntimeEnv(dict):
     - `login_copy_marker`: a dropped token was a copy of the stored login that
       is not yet on record; a launch records it first (see
       `claude_login_launchable`).
+
+    `claude_auth_ready()` adds one more: `login_status_unanswered`, set when
+    `auth status` hung or could not run. That is no answer about the login,
+    so the slot is unavailable rather than logged out.
     """
 
     def __init__(self, *args: Any, login_copies_dir: Path | None = None, **kwargs: Any) -> None:
@@ -673,6 +677,7 @@ class ClaudeRuntimeEnv(dict):
         self.login_copies_dir = login_copies_dir
         self.login_unsettled = False
         self.login_copy_marker: Path | None = None
+        self.login_status_unanswered = False
 
 
 def _known_claude_login_copy(env: dict[str, str], token: str, stored: dict[str, Any] | None) -> bool | None:
@@ -825,7 +830,14 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) 
     is a login of its own, so the stored one is not consulted. A token that
     could not be settled leaves the slot not ready. Launchers follow a ready
     answer with `claude_login_launchable()`.
+
+    A status check that hangs or cannot run is not ready either, but it says
+    nothing about the login: it is marked `login_status_unanswered` on `env`
+    so callers keep it apart from a missing login, whose inbox policy does not
+    apply to it.
     """
+    if isinstance(env, ClaudeRuntimeEnv):
+        env.login_status_unanswered = False
     if not binary:
         return False
     if getattr(env, "login_unsettled", False):
@@ -838,6 +850,8 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) 
         )
     except (subprocess.TimeoutExpired, OSError):
         # A hung or vanished CLI is not a login this slot can run on.
+        if isinstance(env, ClaudeRuntimeEnv):
+            env.login_status_unanswered = True
         return False
     if status.returncode != 0 or not status.stdout:
         return False

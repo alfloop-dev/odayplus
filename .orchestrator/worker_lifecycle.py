@@ -1599,22 +1599,24 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                         changed = True
                         continue
                     resumed = resume_claude_worker(config, worker, provider_report, approval=latest)
-                    write_activity_log(
-                        config,
-                        {
-                            "type": "worker_resumed",
-                            "provider": worker.get("provider"),
-                            "task_id": worker.get("task_id"),
-                            "message": f"Resumed worker after approval {latest.get('approval_id')}",
-                            "worker_run_id": worker["run_id"],
-                            "approval_id": latest.get("approval_id"),
-                            "command": resumed.get("command") if resumed else None,
-                            "log_path": resumed.get("log_path") if resumed else None,
-                            "allowed_tools": resumed.get("allowed_tools") if resumed else None,
-                        },
-                    )
                     changed = True
                     if resumed:
+                        # Only a session that actually started again is reported
+                        # as resumed; a refused one is failed below instead.
+                        write_activity_log(
+                            config,
+                            {
+                                "type": "worker_resumed",
+                                "provider": worker.get("provider"),
+                                "task_id": worker.get("task_id"),
+                                "message": f"Resumed worker after approval {latest.get('approval_id')}",
+                                "worker_run_id": worker["run_id"],
+                                "approval_id": latest.get("approval_id"),
+                                "command": resumed.get("command"),
+                                "log_path": resumed.get("log_path"),
+                                "allowed_tools": resumed.get("allowed_tools"),
+                            },
+                        )
                         continue
                     refused = worker.pop("protected_resume_refused", None)
                     if refused:
