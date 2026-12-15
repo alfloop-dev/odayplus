@@ -2560,7 +2560,12 @@ def diagnose_infeasible(
                     )
                 )
 
-    if floors.joint_resource_conflicts:
+    diagnosed_resource_caps = {diagnosis.violated_constraint for diagnosis in diagnostics}
+    if "DIAG_BUDGET_EXCEEDED_BY_LEASE_PENALTY" in diagnosed_resource_caps:
+        # The existing budget owner distinguishes base CapEx from a measured
+        # lease surcharge. Do not relabel that same proven overrun as CapEx.
+        diagnosed_resource_caps.add("max_budget")
+    if floors.joint_resource_conflicts and not set(floors.joint_resource_conflicts).issubset(diagnosed_resource_caps):
         conflicts = ", ".join(floors.joint_resource_conflicts)
         policy_parts = [
             f"min_action_counts.{action.value}={minimum}"
