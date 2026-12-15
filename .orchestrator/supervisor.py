@@ -588,6 +588,7 @@ from watch_events import (
     is_role_notification,
     pending_handoffs,
     queue_delivery_event,
+    render_wakeup_message,
     run_scan,
     stale_role_notification_reason,
     trim_seen_events,
@@ -2084,6 +2085,12 @@ def build_request(
     *,
     agent_id_override: str | None = None,
 ) -> DeliveryRequest:
+    if is_role_notification(config, str(event.get("reason") or "")):
+        task_map = task_index_from_status(config, load_status(config))
+        refusal = stale_dispatch_skip_message(config, event, task_map)
+        if refusal:
+            raise ValueError(refusal)
+        event = role_notification_execution_event(config, event, task_map)
     logical_agent = agent_config_for(config, event["target_agent"])
     agent = agent_config_for(config, agent_id_override or event["target_agent"])
     # A dispatch slot is only a process-capacity lease. Provider identity is
@@ -5851,6 +5858,43 @@ def worker_matches_current_assignment(
     return dispatch_ops.worker_matches_current_assignment(config, worker, task_map)
 
 
+def role_notification_execution_event(
+    config: dict[str, Any],
+    event: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Use the existing dispatch contract for a notification that starts role work.
+
+    Both the launch gate and build_request use this envelope. Queue identity and
+    the original handoff remain intact; execution gets the dispatcher's reason,
+    immutable version and read-only instructions, not the generic wake message.
+    """
+    task = task_map.get(str(event.get("task_id") or "")) or {}
+    settings = ready_dispatch_settings(config)
+    status = str(task.get("status") or "").lower()
+    if status in normalized_status_set(settings.get("review_statuses"), ["review"]):
+        reason, head_field = REASON_REVIEW_READY, "review_head"
+    elif status in normalized_status_set(settings.get("finalize_statuses"), ["review_approved"]):
+        reason, head_field = REASON_OWNED_FINALIZE, "approved_head"
+    else:
+        return event
+    target = display_name_for(config, str(event.get("target_agent") or ""))
+    dispatch = build_dispatch_event(task, target, reason, task_map)
+    metadata = dict(event.get("metadata") or {})
+    queued_task = metadata.get("task") or {}
+    # Never fill a missing observed version from today's submission.
+    dispatch["task"][head_field] = queued_task.get(head_field)
+    metadata.update(task=dispatch["task"], notification_reason=event.get("reason"))
+    return {
+        **event,
+        "event_key": dispatch["key"],
+        "reason": reason,
+        "message": render_wakeup_message(config, dispatch, target),
+        "target_files": dispatch["task"].get("artifacts") or [],
+        "metadata": metadata,
+    }
+
+
 def stale_dispatch_skip_message(
     config: dict[str, Any],
     event: dict[str, Any],
@@ -5867,16 +5911,22 @@ def stale_dispatch_skip_message(
             config, event, task_map, getattr(task_map, "pending_handoff_keys", frozenset())
         )
         task = task_map.get(str(event.get("task_id") or "")) or {}
-        if not stale_reason and str(task.get("status") or "").lower() in normalized_status_set(
-            ready_dispatch_settings(config).get("review_statuses"), ["review"]
-        ):
-            # Starting this wake starts a review, so it needs what a review dispatch
-            # needs: one the dispatcher would not start now (a head already reviewed
-            # provisionally, CI not green) is left to it. The wake's own key is not a
-            # dispatch signature and is not compared as one.
-            return stale_dispatch_skip_message(
-                config, {**event, "reason": REASON_REVIEW_READY, "event_key": ""}, task_map
-            )
+        if not stale_reason:
+            execution = role_notification_execution_event(config, event, task_map)
+            if execution is not event:
+                queued_task = (event.get("metadata") or {}).get("task") or {}
+                schema = config.get("schema") or {}
+                for field, snapshot_field in (
+                    (schema.get("assignee_field", "owner"), "owner"),
+                    (schema.get("reviewer_field", "reviewer"), "reviewer"),
+                ):
+                    if normalize_agent_id(str(queued_task.get(snapshot_field) or "")) != normalize_agent_id(
+                        str(task.get(field) or "")
+                    ):
+                        stale_reason = f"task {field} changed since this notification was queued."
+                        break
+                if not stale_reason:
+                    return stale_dispatch_skip_message(config, execution, task_map)
         # A pending handoff can outlive its addressee's role. `poll_workers` ends a
         # run by this same predicate, so starting one it rejects only wakes the
         # wrong agent.
@@ -5889,6 +5939,21 @@ def stale_dispatch_skip_message(
         if stale_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {stale_reason}"
         return None
+    metadata = event.get("metadata") or {}
+    dispatched = metadata.get("task") or {}
+    task = task_map.get(str(event.get("task_id") or "")) or {}
+    head_field = {REASON_REVIEW_READY: "review_head", REASON_OWNED_FINALIZE: "approved_head"}.get(reason)
+    if head_field and (head_field in dispatched or metadata.get("notification_reason")):
+        current_head = (
+            (task.get("review_submission") or {}).get("remote_sha")
+            if reason == REASON_REVIEW_READY else task.get("approved_head")
+        )
+        if not dispatched.get(head_field) or dispatched[head_field] != current_head:
+            return f"Skipped stale queued wake event for {event.get('task_id')}: missing or changed {head_field}."
+    if reason == REASON_OWNED_FINALIZE and metadata.get("notification_reason"):
+        target = display_name_for(config, str(event.get("target_agent") or ""))
+        if dispatch_ops.dispatch_priority_for_task(config, task, target, task_map=task_map) != 1:
+            return f"Skipped stale queued wake event for {event.get('task_id')}: finalization is not eligible before merge."
     skip_message = dispatch_ops.stale_dispatch_skip_message(config, event, task_map)
     if skip_message:
         return skip_message

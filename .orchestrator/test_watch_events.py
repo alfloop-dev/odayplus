@@ -335,6 +335,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         # range backs it, so only those three readers are stood in for.
         patches += [
             mock.patch.object(ai_status, "resolve_task_sha", return_value=self.HEAD),
+            mock.patch.object(ai_status, "resolve_task_checkout_sha", return_value=self.HEAD),
             mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
             mock.patch.object(
                 dispatch_policy, "immutable_review_source_authors",
@@ -542,7 +543,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 for replay in (False, False, True):
                     self.sync()
                     self.tick(runtime, replay=replay)
-                self.assertEqual([row for row in self.launched if row[0] == self.TASK], [(self.TASK, self.OLD, reason)])
+                self.assertEqual([row for row in self.launched if row[0] == self.TASK], [(self.TASK, self.OLD, "review_ready_dispatch")])
                 run = next(w for w in runtime["workers"].values() if w["task_id"] == self.TASK)
                 self.assertEqual((run["status"], self.terminated), ("running", []))
 
@@ -581,7 +582,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                             retained_events=[first, *(e for e in events if e is not first)],
                         )
                     self.tick(runtime)
-                    started = [(self.TASK, reviewer, started_by)]
+                    started = [(self.TASK, reviewer, "review_ready_dispatch")]
                     self.assertEqual([row for row in self.launched if row[0] == self.TASK], started)
 
                     # The note ends the need for another run, not the run that wrote it.

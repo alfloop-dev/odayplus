@@ -92,6 +92,10 @@ def stale_role_notification_reason(
             return "event carries no original handoff."
         if handoff_key(handoff) not in pending_handoff_keys:
             return "the handoff it was queued for is no longer pending."
+        if str(handoff.get("task_id") or "") != str(event.get("task_id") or "") or normalize_agent_id(
+            str(handoff.get("to") or "")
+        ) != normalize_agent_id(str(event.get("target_agent") or "")):
+            return "event does not address its original handoff."
         return None
     task_id = str(event.get("task_id") or "")
     task = task_map.get(task_id)
@@ -119,6 +123,17 @@ def build_snapshot(config: dict[str, Any], status: dict[str, Any]) -> dict[str, 
         for task in status.get(tasks_path, [])
         if task.get(schema["task_id_field"])
     }
+    # Role notifications carry the version they observed, including handoffs.
+    # A later submission by the same people cannot authorize an old wake/retry.
+    for task in status.get(tasks_path, []):
+        snapshot = tasks.get(task.get(schema["task_id_field"]))
+        if snapshot is None:
+            continue
+        submission = task.get("review_submission")
+        if isinstance(submission, dict):
+            snapshot["review_head"] = submission.get("remote_sha")
+        if task.get("approved_head"):
+            snapshot["approved_head"] = task["approved_head"]
     pending = pending_handoffs(config, status)
     recent_limit = int(config.get("watcher", {}).get("recent_terminal_limit", DEFAULT_RECENT_LIMIT))
     return {
@@ -204,8 +219,8 @@ def compute_replay_events(current: dict[str, Any], config: dict[str, Any]) -> li
                     "target_agent": handoff.get("to"),
                     "reason": HANDOFF_REASON,
                     "task": {
+                        **current.get("tasks", {}).get(handoff.get("task_id"), {}),
                         "id": handoff.get("task_id"),
-                        "artifacts": [],
                         "next": handoff.get("message"),
                     },
                     "handoff": handoff,
@@ -267,8 +282,8 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
                     "target_agent": handoff.get("to"),
                     "reason": HANDOFF_REASON,
                     "task": {
+                        **current.get("tasks", {}).get(handoff.get("task_id"), {}),
                         "id": handoff.get("task_id"),
-                        "artifacts": [],
                         "next": handoff.get("message"),
                     },
                     "handoff": handoff,
