@@ -21,6 +21,18 @@ from provider_runtime import (
 from adapters.base import DeliveryCapability, DeliveryRequest, DeliveryResult
 from adapters.file_inbox import FileInboxAdapter
 
+# A slot whose login-copy record cannot be read or written is not missing a
+# login, so the inbox fallback meant for a missing login does not apply: an
+# inbox run would leave the slot looking ready and the supervisor would requeue
+# the same wake-up into the inbox again. The probe and the launch both report
+# this one reason and leave the slot to the existing unavailable flow. The
+# wording avoids "slot", which auto_dispatch_block_is_temporary_capacity()
+# reads as a capacity wait that keeps the wake-up pending.
+LOGIN_RECORD_HELD_BACK = (
+    "Claude CLI is held back because its login-copy record could not be read or written; "
+    "it stays unavailable and inbox fallback is not used until that record works"
+)
+
 
 class ClaudeCLIAdapter(FileInboxAdapter):
     name = "claude_cli"
@@ -30,7 +42,8 @@ class ClaudeCLIAdapter(FileInboxAdapter):
         cli = configured_provider_binary(
             self.config, provider_id=provider_id, section="runtime", default="claude"
         )
-        auth_ready = claude_auth_ready(cli, env=claude_runtime_env(self.config, provider_id))
+        env = claude_runtime_env(self.config, provider_id)
+        auth_ready = claude_auth_ready(cli, env=env)
         if cli and auth_ready:
             return DeliveryCapability(
                 adapter=self.name,
@@ -42,6 +55,20 @@ class ClaudeCLIAdapter(FileInboxAdapter):
                 verified="verified",
                 host="Claude Code CLI",
                 notes="Uses non-interactive Claude CLI sessions with the local approval broker hooks.",
+            )
+        if cli and getattr(env, "login_unsettled", False):
+            # The read-only probe sees only an unreadable record; one that
+            # cannot be written shows up when deliver() tries to record.
+            return DeliveryCapability(
+                adapter=self.name,
+                supported=True,
+                requires_manual_confirmation=False,
+                can_auto_deliver=False,
+                can_auto_approve_edits=False,
+                delivery_mode="claude_cli",
+                verified="partial",
+                host="Claude Code CLI",
+                notes=f"{LOGIN_RECORD_HELD_BACK}.",
             )
         missing_reason = "Claude CLI is not installed" if not cli else "Claude CLI is installed but not authenticated"
         if not inbox_fallback_enabled(self.config, default="claude", provider_id=provider_id):
@@ -79,17 +106,27 @@ class ClaudeCLIAdapter(FileInboxAdapter):
         env = claude_runtime_env(self.config, provider_id)
         # Same offline rule as capability(): no token refresh happens here. The
         # CLI renews its own login during the one run launched below, so a
-        # copy of that login the env dropped is recorded first; a slot that
-        # cannot record it takes the not-ready path like one without a login.
+        # copy of that login the env dropped is recorded first. A slot that
+        # cannot record it, or whose token could not be settled, starts
+        # nothing and fails explicitly whatever the inbox policy says.
         auth_ready = claude_auth_ready(cli, env=env)
-        launchable = auth_ready and claude_login_launchable(env)
-        if not cli or not launchable:
-            if not cli:
-                state = "unavailable"
-            elif auth_ready or getattr(env, "login_unsettled", False):
-                state = "held back because this slot's login-copy record could not be read or written"
-            else:
-                state = "not authenticated"
+        if (
+            cli
+            and (auth_ready or getattr(env, "login_unsettled", False))
+            and not claude_login_launchable(env)
+        ):
+            return DeliveryResult(
+                ok=False,
+                adapter=self.name,
+                mode="claude_cli",
+                target=request.agent_id,
+                auto_delivered=False,
+                manual_confirmation_required=False,
+                error=f"{LOGIN_RECORD_HELD_BACK}.",
+                notes=f"{LOGIN_RECORD_HELD_BACK}.",
+            )
+        if not cli or not auth_ready:
+            state = "unavailable" if not cli else "not authenticated"
             if not inbox_fallback_enabled(self.config, default="claude", provider_id=provider_id):
                 reason = f"Claude CLI is {state}; inbox fallback is disabled for this provider."
                 return DeliveryResult(

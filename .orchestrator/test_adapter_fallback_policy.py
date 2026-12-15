@@ -1631,6 +1631,154 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                         # A slot that is not going to run records nothing.
                         self.assertFalse(self._copy_record(status_root).exists())
 
+    def _queue_rounds(self, config: dict, events: list[dict], state: dict, rounds: int) -> list[dict]:
+        """Run the supervisor's queue cycle `rounds` times, each on a fresh capability probe.
+
+        Only the board, the event source and workspace preparation are stood
+        in; capability, delivery, failure handling and polling are the real ones.
+        """
+        import runtime_state
+        import supervisor
+
+        status_root = Path(config["paths"]["status_file"]).parent
+        reports = []
+
+        def request_for(_config, event, agent_id_override=None):
+            return DeliveryRequest(
+                agent_id="claude",
+                provider="claude",
+                delivery_mode="claude_cli",
+                message="do the task",
+                task_id=event["task_id"],
+                reason=event["reason"],
+                metadata={"workspace_path": str(status_root)},
+            )
+
+        with (
+            mock.patch.object(supervisor, "load_event_queue", return_value=events),
+            mock.patch.object(supervisor, "build_request", side_effect=request_for),
+            mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
+            mock.patch.object(supervisor, "stale_dispatch_skip_message", return_value=None),
+            mock.patch.object(supervisor, "queue_event_is_orphaned", return_value=False),
+            mock.patch.object(supervisor, "sync_dispatched_task_status"),
+            mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
+            mock.patch.object(supervisor, "pid_is_alive", return_value=True),
+            mock.patch("adapters.base.spawn_background_process", side_effect=self._fake_spawn),
+        ):
+            for _ in range(rounds):
+                capability = ClaudeCLIAdapter(config=config, provider_capabilities={}).capability("claude")
+                report = {"agent_adapters": {"claude": capability.as_dict()}}
+                reports.append(report["agent_adapters"]["claude"])
+                supervisor.process_queue(config, state, report)
+                supervisor.poll_workers(config, state, report)
+                runtime_state.save_runtime_state(config, state)
+        return reports
+
+    def _queue_case(self, status_root: Path, *, renewed: bool) -> tuple[dict, Path, list[dict], dict]:
+        config, config_dir = self._copy_case(status_root, renewed=renewed)
+        # The provider default: inbox fallback on (provider_runtime.inbox_fallback_enabled).
+        config["providers"]["claude"].pop("allow_inbox_fallback")
+        config["paths"]["approval_queue"] = str(status_root / ".orchestrator" / "approval-queue.json")
+        (status_root / "ai-status.json").write_text(
+            json.dumps({"tasks": [{"id": "Q-1", "owner": "claude", "status": "in_progress"}]}), encoding="utf-8"
+        )
+        events = [
+            {"event_id": "wake-1", "target_agent": "claude", "provider": "claude", "task_id": "Q-1", "reason": "owned_in_progress_dispatch"}
+        ]
+        return config, config_dir, events, {"workers": {}, "queue": {"events": {}}}
+
+    def test_unwritable_copy_record_fails_the_wake_once_then_delivers_once_after_repair(self) -> None:
+        with tempfile.TemporaryDirectory(dir=self.root) as tmpdir:
+            status_root = Path(tmpdir)
+            config, config_dir, events, state = self._queue_case(status_root, renewed=False)
+            restore = self._break_copy_record(status_root, "write")
+            try:
+                reports = self._queue_rounds(config, events, state, rounds=4)
+            finally:
+                restore.chmod(0o755)
+
+            # The read-only probe cannot see an unwritable record, so the
+            # launch is where it fails: once, explicitly, never into the inbox.
+            self.assertTrue(all(report["can_auto_deliver"] for report in reports))
+            record = state["queue"]["events"]["wake-1"]
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["attempt_count"], 1)
+            self.assertIn("login-copy record could not be read or written", record["error"])
+            self.assertEqual(state["workers"], {})
+            self.assertEqual(self.runs, [])
+            self.assertEqual(self._work_runs(config_dir), 0)
+            self.assertFalse((status_root / ".llm-inbox").exists())
+            activity = self._activity(config)
+            self.assertEqual([entry["type"] for entry in activity], ["worker_failed"])
+            self.assertNotIn("not authenticated", json.dumps(activity))
+            self.assertNotIn("sk-ant-oat01-old", json.dumps(activity) + json.dumps(state))
+
+            # Once the record can be written, the next wake-up runs the CLI once.
+            events.append(dict(events[0], event_id="wake-2"))
+            self._queue_rounds(config, events, state, rounds=3)
+
+            self.assertEqual(state["queue"]["events"]["wake-1"]["status"], "failed")
+            self.assertEqual(state["queue"]["events"]["wake-2"]["status"], "started")
+            self.assertEqual(len(self.runs), 1)
+            self.assertEqual(self._work_runs(config_dir), 1)
+            self.assertIn('"result": "work done"', self.runs[0]["output"])
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", self.runs[0]["env"])
+            [worker] = state["workers"].values()
+            self.assertEqual((worker["mode"], worker["queue_event_id"]), ("claude_cli", "wake-2"))
+            started = [entry for entry in self._activity(config) if entry["type"] == "worker_started"]
+            self.assertEqual(len(started), 1)
+            self.assertEqual(len(list(self._copy_record(status_root).iterdir())), 1)
+
+    def test_unreadable_copy_record_is_reported_apart_from_a_missing_login(self) -> None:
+        for case in ("record_unreadable", "logged_out"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as tmpdir:
+                status_root = Path(tmpdir)
+                config, config_dir, events, state = self._queue_case(
+                    status_root, renewed=case == "record_unreadable"
+                )
+                runs_before = self._work_runs(config_dir)
+                self.runs.clear()
+                restore = None
+                if case == "record_unreadable":
+                    restore = self._break_copy_record(status_root, "lookup")
+                else:
+                    (config_dir / "mode").write_text("logged_out", encoding="utf-8")
+                try:
+                    [report] = self._queue_rounds(config, events, state, rounds=1)
+                    adapter = ClaudeCLIAdapter(config=config, provider_capabilities={})
+                    request = DeliveryRequest(agent_id="claude", provider="claude", delivery_mode="claude_cli", message="do the task")
+                    with mock.patch("adapters.base.spawn_background_process", side_effect=self._fake_spawn):
+                        result = adapter.deliver(request)
+                finally:
+                    if restore is not None:
+                        restore.chmod(0o755)
+
+                self.assertFalse(report["can_auto_deliver"])
+                record = state["queue"]["events"]["wake-1"]
+                self.assertEqual(record["status"], "failed")
+                [skipped] = self._activity(config)
+                self.assertEqual(skipped["type"], "wake_skipped")
+                self.assertEqual(self.runs, [])
+                self.assertEqual(self._work_runs(config_dir), runs_before)
+                if case == "record_unreadable":
+                    # Probe, queue record and delivery all name the record, and
+                    # none of them claims an inbox delivery that never happens.
+                    for text in (report["notes"], record["error"], result.error):
+                        self.assertIn("login-copy record could not be read or written", text)
+                        self.assertNotIn("not authenticated", text)
+                        self.assertNotIn("falls back to the workspace inbox", text)
+                    self.assertEqual(report["delivery_mode"], "claude_cli")
+                    self.assertFalse(result.ok)
+                    self.assertIsNone(result.payload_path)
+                else:
+                    # A real missing login keeps its legitimate inbox policy.
+                    self.assertIn("not authenticated", record["error"])
+                    self.assertEqual(report["delivery_mode"], "file_inbox")
+                    self.assertTrue(result.ok)
+                    self.assertEqual(result.mode, "file_inbox")
+                    self.assertIn("not authenticated, so inbox fallback was used", result.notes)
+                self.assertNotIn("sk-ant-oat01-old", json.dumps(report) + json.dumps(state) + repr(result))
+
     def test_resume_takes_the_same_launch_gate_as_delivery(self) -> None:
         import worker_failure_policy
 
