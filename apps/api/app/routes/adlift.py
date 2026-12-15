@@ -73,6 +73,7 @@ else:
         require_durable_jobs: bool | None = None,
         runtime_mode: str | None = None,
         campaign_budget_authority: Any = None,
+        intervention_workflow: Any = None,
         campaign_repository: Any = None,
         store_repository: Any = None,
         brand_repository: Any = None,
@@ -238,7 +239,7 @@ else:
                         payload, created = campaign_budget_authority.bound_job(principal=trusted,
                             campaigns=body.campaigns, generated_at=body.generated_at,
                             idempotency_key=effective_key, correlation_id=request.state.correlation_id,
-                            receipts=candidate_receipts,
+                            receipts=candidate_receipts, intervention_workflow=intervention_workflow,
                             compute=lambda: compute_campaigns(body, request, trusted))
                         return finalized_payload(payload, created, request, effective_key, len(body.campaigns), trusted.tenant_id)
                 except CampaignForbidden as exc:
@@ -359,6 +360,8 @@ else:
                     campaign_id=campaign_id, evidence_level=evidence_level)
             except CampaignForbidden as exc:
                 raise HTTPException(403, detail="CAMPAIGN_REPORT_SCOPE_DENIED") from exc
+            except CampaignConflict as exc:
+                raise HTTPException(409, detail="CAMPAIGN_REPORT_CONTEXT_CHANGED") from exc
             except CampaignUnavailable as exc:
                 raise HTTPException(503, detail="CAMPAIGN_REPORT_OWNER_UNAVAILABLE") from exc
 

@@ -172,7 +172,7 @@ def _priceops_payload(tenant_id: str, *, current_price: float = 4.0) -> dict:
         "tenant_id": tenant_id,
         "items": [
             {
-                "store_id": "store-priceops",
+                "store_id": f"store-priceops-{tenant_id}",
                 "machine_type": "washer",
                 "unit_cost": 3.0,
                 "current_price": current_price,
@@ -344,6 +344,18 @@ def test_priceops_command_replays_after_app_restart_and_rejects_payload_change(
     db_path = tmp_path / "priceops-command-receipts.sqlite3"
     bundle = _durable_bundle(db_path)
     try:
+        # The real router requires canonical store/brand ownership, even for
+        # receipt replay. Each tenant has its own synthetic master data.
+        for tenant in (TENANT_A, TENANT_B):
+            bundle.tenant_repository.save_tenant(Tenant(tenant_id=tenant, tenant_name=tenant))
+            bundle.brand_repository.save_brand(Brand(brand_id=f"brand-{tenant}",
+                tenant_id=tenant, brand_code=tenant, brand_name=tenant))
+            bundle.address_location_repository.save_address(AddressLocation(
+                address_id=f"address-{tenant}", tenant_id=tenant,
+                raw_address="Explicit synthetic receipt fixture address"))
+            bundle.store_repository.save_store(Store(store_id=f"store-priceops-{tenant}",
+                tenant_id=tenant, brand_id=f"brand-{tenant}", store_name=tenant,
+                address_id=f"address-{tenant}"))
         client = TestClient(create_app(persistence=bundle))
         first = client.post(
             "/priceops/plans",
@@ -375,6 +387,13 @@ def test_priceops_command_replays_after_app_restart_and_rejects_payload_change(
         )
         assert conflict.status_code == 409
         assert conflict.json()["error"]["code"] == "idempotency_conflict"
+
+        denied = client.post(
+            "/priceops/plans",
+            headers=_headers(PRICEOPS_HEADERS, TENANT_B, "foreign-store"),
+            json={**_priceops_payload(TENANT_B), "items": _priceops_payload(TENANT_A)["items"]},
+        )
+        assert denied.status_code == 403, denied.text
 
         other_tenant = client.post(
             "/priceops/plans",
