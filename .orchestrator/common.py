@@ -591,13 +591,18 @@ def claude_credentials_path(env: dict[str, str] | None = None) -> Path:
     return config_dir / ".credentials.json"
 
 
-def load_claude_oauth_tokens(env: dict[str, str] | None = None) -> tuple[dict[str, Any], dict[str, Any], Path] | None:
-    credentials_path = claude_credentials_path(env)
-    payload = load_json(credentials_path, default={}) or {}
-    oauth = payload.get("claudeAiOauth")
-    if not isinstance(oauth, dict):
+def load_claude_oauth_tokens(env: dict[str, str] | None = None) -> dict[str, Any] | None:
+    """The stored login of the profile `env` selects, or None without one.
+
+    A credentials file that cannot be read or is not shaped like one is no
+    login, not an error: the slot has to reach the unavailable/reroute flow.
+    """
+    try:
+        payload = load_json(claude_credentials_path(env))
+    except (OSError, ValueError):
         return None
-    return payload, oauth, credentials_path
+    oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
+    return oauth if isinstance(oauth, dict) else None
 
 
 def claude_oauth_token_expired(oauth: dict[str, Any], *, skew_seconds: int = 300) -> bool:
@@ -608,7 +613,7 @@ def claude_oauth_token_expired(oauth: dict[str, Any], *, skew_seconds: int = 300
         return False
     try:
         expires_at_ms = int(expires_at)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return True
     return expires_at_ms <= int(time.time() * 1000) + (skew_seconds * 1000)
 
@@ -629,7 +634,7 @@ def claude_oauth_refreshable(oauth: dict[str, Any], *, skew_seconds: int = 300) 
         return True
     try:
         expires_at_ms = int(expires_at)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return expires_at_ms > int(time.time() * 1000) + (skew_seconds * 1000)
 
@@ -649,29 +654,39 @@ def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) 
     """Settle which `CLAUDE_CODE_OAUTH_TOKEN`, if any, belongs to this slot.
 
     `env` is the supervisor's process env with the slot's runtime settings
-    applied. A token the slot configures itself, in `runtime.env` or in
-    `oauth_token_file`, is a legitimate long-lived login and wins. A token
-    only inherited from the supervisor's env belongs to the supervisor's own
-    Claude profile, so it is removed when this slot runs on a different one.
-    On the same profile it is still only as old as the supervisor process:
-    after the CLI has renewed the stored login it is a stale copy that cannot
-    be told from a long-lived token, so it also yields to a stored login the
-    CLI can use or renew, and is kept only when there is none.
+    applied. The variable overrides the CLI's stored login and cannot be
+    renewed by it, so it is kept only when it is a login of its own:
+
+    - A copy of the slot's stored access token adds nothing and goes stale, so
+      it is removed and the CLI uses, and renews, the stored login.
+    - Any other token the slot configures itself, in `runtime.env` or in
+      `oauth_token_file`, is a legitimate long-lived login and always wins.
+    - A token only inherited from the supervisor's env belongs to the
+      supervisor's own Claude profile, so it is removed when this slot runs on
+      a different one. On the same profile it is as old as the supervisor
+      process and cannot be told from a stale copy, so it also yields to a
+      stored login the CLI can use or renew.
     """
-    if str((runtime.get("env", {}) or {}).get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip():
-        return env
+    configured = bool(str((runtime.get("env", {}) or {}).get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip())
     token_file = str(runtime.get("oauth_token_file") or runtime.get("oauth_token_path") or "").strip()
-    if token_file:
+    if token_file and not configured:
         try:
-            token = Path(os.path.expanduser(token_file)).read_text(encoding="utf-8").strip()
-        except OSError:
-            token = ""
-        if token:
-            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-            return env
-    loaded = load_claude_oauth_tokens(env)
-    if claude_credentials_path(env) != claude_credentials_path(dict(os.environ)) or (
-        loaded and _claude_stored_login_usable(loaded[1])
+            file_token = Path(os.path.expanduser(token_file)).read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            file_token = ""
+        if file_token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = file_token
+            configured = True
+    token = str(env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
+    if not token:
+        return env
+    if not configured and claude_credentials_path(env) != claude_credentials_path(dict(os.environ)):
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        return env
+    stored = load_claude_oauth_tokens(env)
+    if stored and (
+        str(stored.get("accessToken") or "").strip() == token
+        or (not configured and _claude_stored_login_usable(stored))
     ):
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     return env
@@ -706,13 +721,6 @@ def claude_model_selection_args(runtime: dict[str, Any]) -> list[str]:
 CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS = 30
 
 
-def _drop_mirrored_claude_env_token(env: dict[str, str] | None) -> None:
-    # Only a caller-owned env is edited; `env=None` reads os.environ, which
-    # belongs to the supervisor process and must not change under it.
-    if env is not None:
-        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-
-
 def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) -> bool:
     """Whether this Claude slot's own CLI login can run a worker.
 
@@ -724,26 +732,13 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) 
     refresh the server rejects (revoked login) fails that single run, and the
     worker-failure classifier hands it to the existing unavailable/reroute flow.
 
-    `CLAUDE_CODE_OAUTH_TOKEN` overrides the CLI's stored login and cannot be
-    renewed by it. When the env token is the stored access token, or the
-    stored login is still fresh, the variable is removed from the caller's env
-    so the CLI uses, and renews, the slot's own credentials; a distinct
-    long-lived token stays the login when the stored one has lapsed. Which
-    token reaches this check is settled by `apply_claude_oauth_token_file`:
-    one inherited from the supervisor's env never displaces a usable login.
+    `env` comes from `claude_runtime_env()`, which has already settled the
+    slot's profile and token; a `CLAUDE_CODE_OAUTH_TOKEN` still present there
+    is a login of its own, so the stored one is not consulted.
     """
     if not binary:
         return False
-    loaded = load_claude_oauth_tokens(env)
-    oauth = loaded[1] if loaded else None
-    env_token = claude_oauth_token_from_env(env)
-    if env_token:
-        stored_token = str((oauth or {}).get("accessToken") or "").strip()
-        if oauth is not None and stored_token == env_token:
-            _drop_mirrored_claude_env_token(env)
-            return _claude_stored_login_usable(oauth)
-        if oauth is not None and stored_token and not claude_oauth_token_expired(oauth):
-            _drop_mirrored_claude_env_token(env)
+    if claude_oauth_token_from_env(env):
         return True
     try:
         status = run_command(
@@ -758,12 +753,11 @@ def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) 
         payload = json.loads(status.stdout)
     except json.JSONDecodeError:
         return False
-    if not payload.get("loggedIn"):
+    if not isinstance(payload, dict) or not payload.get("loggedIn"):
         return False
-    if oauth is None:
-        # `loggedIn` alone is not proof of credentials this slot can renew.
-        return False
-    return _claude_stored_login_usable(oauth)
+    # `loggedIn` alone is not proof of credentials this slot can renew.
+    stored = load_claude_oauth_tokens(env)
+    return stored is not None and _claude_stored_login_usable(stored)
 
 
 # Every provider wrapper in `.orchestrator/bin/` reports a missing target with

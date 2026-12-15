@@ -14,6 +14,17 @@ from provider_permissions import ROOT, _verified_claude_hooks
 
 
 class ProviderPermissionsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Capability reports resolve a Claude profile even when its auth check
+        # is mocked; keep that off the login of whoever runs the tests.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = mock.patch.dict(os.environ, {"HOME": home.name}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"):
+            os.environ.pop(key, None)
+
     def test_shared_provider_binary_resolves_nested_cli(self) -> None:
         config = {"providers": {"copilot": {"cloud": {"cli": "/opt/bin/gh"}}}}
         with mock.patch.object(provider_runtime, "command_exists", return_value="/opt/bin/gh") as exists:

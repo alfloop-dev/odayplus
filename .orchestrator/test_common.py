@@ -436,6 +436,7 @@ class ClaudeAuthTests(unittest.TestCase):
         self._write_credentials(accessToken="sk-ant-oat01-new", expiresAt=self.now_ms + 3_600_000)
         for status in (
             self._status({"loggedIn": False}),
+            self._status([1]),
             self._status(returncode=1),
             mock.Mock(returncode=0, stdout=""),
             mock.Mock(returncode=0, stdout="not json"),
@@ -469,25 +470,35 @@ class ClaudeAuthTests(unittest.TestCase):
             expiresAt=self.now_ms - 60_000,
             refreshTokenExpiresAt=self.now_ms + 86_400_000,
         )
-        env = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-old")
-        with mock.patch.object(common, "run_command") as run_command:
-            self.assertTrue(common.claude_auth_ready("claude", env=env))
-        run_command.assert_not_called()
-        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        # Even one the slot configures itself: a copy of the stored access token
+        # is not a login of its own.
+        for runtime in ({}, {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}):
+            with self.subTest(runtime=runtime):
+                env = common.apply_claude_oauth_token_file(
+                    self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-old"), runtime
+                )
+                self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+                with mock.patch.object(common, "run_command", return_value=self._status()):
+                    self.assertTrue(common.claude_auth_ready("claude", env=env))
 
     def test_env_token_mirroring_unrenewable_login_is_not_ready(self) -> None:
         self._write_credentials(accessToken="sk-ant-oat01-old", expiresAt=self.now_ms - 60_000)
-        env = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-old")
-        self.assertFalse(common.claude_auth_ready("claude", env=env))
+        runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}
+        env = common.apply_claude_oauth_token_file(self._env(**runtime["env"]), runtime)
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertFalse(common.claude_auth_ready("claude", env=env))
 
     def test_fresh_stored_login_wins_over_stale_env_token_without_copying_it(self) -> None:
         self._write_credentials(
             accessToken="sk-ant-oat01-new", refreshToken="new-refresh", expiresAt=self.now_ms + 3_600_000
         )
-        env = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-stale")
-        self.assertTrue(common.claude_auth_ready("claude", env=env))
+        parent = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-stale")
+        with mock.patch.dict(os.environ, parent, clear=True):
+            env = common.apply_claude_oauth_token_file(dict(parent), {})
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertTrue(common.claude_auth_ready("claude", env=env))
         self.assertNotIn("sk-ant-oat01-new", env.values())
         self.assertNotIn("new-refresh", env.values())
 
@@ -498,6 +509,24 @@ class ClaudeAuthTests(unittest.TestCase):
         env = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-long-lived")
         self.assertTrue(common.claude_auth_ready("claude", env=env))
         self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-long-lived")
+
+    def test_malformed_credentials_are_no_login_instead_of_an_error(self) -> None:
+        path = self.config_dir / ".credentials.json"
+        overflow = b'{"claudeAiOauth": {"accessToken": "sk-ant-oat01-old", "expiresAt": 1e999}}'
+        for content in (b"[1]", b'"text"', b"not json", b"\xff\xfe", b'{"claudeAiOauth": [1]}', overflow):
+            with self.subTest(content=content), mock.patch.object(common.time, "sleep"):
+                path.write_bytes(content)
+                with mock.patch.object(common, "run_command", return_value=self._status()):
+                    self.assertFalse(common.claude_auth_ready("claude", env=self._env()))
+                # A configured long-lived token does not depend on that file.
+                runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-explicit"}}
+                env = common.apply_claude_oauth_token_file(self._env(**runtime["env"]), runtime)
+                self.assertTrue(common.claude_auth_ready("claude", env=env))
+                self.assertEqual(path.read_bytes(), content)
+        path.unlink()
+        path.mkdir()
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertFalse(common.claude_auth_ready("claude", env=self._env()))
 
     def test_env_none_reads_process_env_without_mutating_it(self) -> None:
         self._write_credentials(

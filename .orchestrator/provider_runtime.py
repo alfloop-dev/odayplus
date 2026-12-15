@@ -179,7 +179,14 @@ def claude_runtime_env(
     config: dict[str, Any] | None,
     provider_id: str = "claude",
 ) -> dict[str, str]:
-    """Build the one process environment used by Claude probes and workers."""
+    """Build the one complete process environment used by Claude probes and workers.
+
+    `CLAUDE_CONFIG_DIR` outranks HOME in the CLI, so one inherited from the
+    supervisor would run a slot that only configures its home on the
+    supervisor's profile instead of its own. It is dropped for such a slot; a
+    directory the slot configures itself stays. Launchers must not merge
+    variables missing here back in from `os.environ`.
+    """
     base_env = dict(os.environ)
     env = dict(base_env)
     runtime = provider_section(config, provider_id=provider_id, section="runtime", default="claude")
@@ -189,6 +196,9 @@ def claude_runtime_env(
     for key, value in (runtime.get("env", {}) or {}).items():
         if value is not None:
             env[str(key)] = os.path.expanduser(str(value))
+    slot_env = runtime.get("env", {}) or {}
+    if (home or slot_env.get("HOME")) and not str(slot_env.get("CLAUDE_CONFIG_DIR") or "").strip():
+        env.pop("CLAUDE_CONFIG_DIR", None)
     preserve_github_cli_auth_env(env, base_env)
     apply_claude_oauth_token_file(env, runtime)
     return env

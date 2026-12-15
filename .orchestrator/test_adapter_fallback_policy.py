@@ -27,7 +27,22 @@ from adapters.file_inbox import FileInboxAdapter
 from common import delivery_runtime_env
 
 
+def isolate_claude_profile(test: unittest.TestCase) -> Path:
+    """Point this process at an empty home, so no test reads the user's login."""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    env = mock.patch.dict(os.environ, {"HOME": tmp.name}, clear=False)
+    env.start()
+    test.addCleanup(env.stop)
+    for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"):
+        os.environ.pop(key, None)
+    return Path(tmp.name)
+
+
 class AdapterFallbackPolicyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        isolate_claude_profile(self)
+
     def test_delivery_runtime_env_registers_authorized_actor_and_preserves_existing_extras(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -935,12 +950,14 @@ class ClaudeAuthProbeRefreshTests(unittest.TestCase):
 
 
 # Isolated stand-in for the official Claude CLI. It only ever touches the
-# CLAUDE_CONFIG_DIR it is launched with, never prints a credential, and plays
-# the CLI's own login lifecycle: `-p` renews a lapsed access token from the
-# stored refresh token itself, the way the real CLI does on its next run.
+# profile it is launched with (CLAUDE_CONFIG_DIR, else HOME/.claude), never
+# prints a credential, and plays the CLI's own login lifecycle: `-p` renews a
+# lapsed access token from the stored refresh token itself, the way the real
+# CLI does on its next run, unless an env token overrides the stored login.
 FAKE_CLAUDE_CLI = """#!{python}
 import json, os, pathlib, sys, time
-cfg = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
+cfg = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ["HOME"], ".claude"))
+cfg.mkdir(parents=True, exist_ok=True)
 argv = sys.argv[1:]
 mode_file = cfg / "mode"
 mode = mode_file.read_text().strip() if mode_file.exists() else "renew"
@@ -950,7 +967,7 @@ creds_path = cfg / ".credentials.json"
 if argv[:2] == ["auth", "status"]:
     if mode == "hang":
         time.sleep(30)
-    print(json.dumps({{"loggedIn": creds_path.exists()}}))
+    print(json.dumps({{"loggedIn": mode != "logged_out" and creds_path.exists()}}))
     sys.exit(0)
 if mode == "revoked":
     print('Failed to authenticate. API Error: 401 {{"type":"error","error":{{"type":"authentication_error","message":"OAuth token has been revoked"}}}}')
@@ -958,12 +975,13 @@ if mode == "revoked":
 if mode == "quota":
     print("You've hit your limit - resets later")
     sys.exit(1)
-data = json.loads(creds_path.read_text())
-oauth = data["claudeAiOauth"]
-if oauth.get("expiresAt", 0) <= time.time() * 1000:
-    oauth["accessToken"] = "sk-ant-oat01-renewed-by-cli"
-    oauth["expiresAt"] = int(time.time() * 1000) + 3_600_000
-    creds_path.write_text(json.dumps(data))
+if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+    data = json.loads(creds_path.read_text())
+    oauth = data["claudeAiOauth"]
+    if oauth.get("expiresAt", 0) <= time.time() * 1000:
+        oauth["accessToken"] = "sk-ant-oat01-renewed-by-cli"
+        oauth["expiresAt"] = int(time.time() * 1000) + 3_600_000
+        creds_path.write_text(json.dumps(data))
 print(json.dumps({{"type": "result", "subtype": "success", "result": "work done"}}))
 """
 
@@ -974,6 +992,7 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
     SECRETS = ("sk-ant-oat01-old", "sk-ant-oat01-fresh", "old-refresh", "fresh-refresh", "sk-ant-oat01-renewed-by-cli")
 
     def setUp(self) -> None:
+        isolate_claude_profile(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -1035,7 +1054,7 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
 
     def _fake_spawn(self, command, *, cwd, log_path, env, **_kwargs):
         """Run the stand-in CLI to completion so its work report is observable."""
-        config_dir = Path(env["CLAUDE_CONFIG_DIR"])
+        config_dir = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env["HOME"]) / ".claude")
         credentials = config_dir / ".credentials.json"
         before = credentials.read_bytes() if credentials.exists() else None
         completed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
@@ -1246,6 +1265,174 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                 )
                 self.assertNotIn(expected[slot], blob)
                 self.assertNotIn("sk-ant-oat01-parent", blob)
+
+    def _home_slot(self, name: str, **oauth: object) -> tuple[Path, Path]:
+        """A slot configured through `runtime.home` alone, as (home, profile)."""
+        home = self.root / f"{name}-home"
+        profile = home / ".claude"
+        profile.mkdir(parents=True)
+        if oauth:
+            (profile / ".credentials.json").write_text(json.dumps({"claudeAiOauth": oauth}), encoding="utf-8")
+        return home, profile
+
+    def _home_config(self, homes: dict[str, Path]) -> dict:
+        config = self._config(homes)
+        for name, home in homes.items():
+            runtime = config["providers"][name]["runtime"]
+            runtime["env"].pop("CLAUDE_CONFIG_DIR")
+            runtime["home"] = str(home)
+        return config
+
+    def _lapsed(self, label: str) -> dict[str, object]:
+        return {
+            "accessToken": f"sk-ant-oat01-{label}",
+            "refreshToken": f"{label}-refresh",
+            "expiresAt": self.now_ms - 3_600_000,
+        }
+
+    def test_logged_out_home_slot_never_runs_on_the_supervisors_profile(self) -> None:
+        parent_profile = self._slot("parent", **self._lapsed("old"))
+        before = (parent_profile / ".credentials.json").read_bytes()
+        home, profile = self._home_slot("claude2")
+        capability, result, spawn = self._deliver(
+            self._home_config({"claude2": home}),
+            "claude2",
+            os_env={"CLAUDE_CONFIG_DIR": str(parent_profile), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"},
+        )
+
+        self.assertFalse(capability.can_auto_deliver)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.auto_delivered)
+        self.assertIn("not authenticated", result.error or "")
+        spawn.assert_not_called()
+        # Not even the offline probe looked at the supervisor's profile.
+        self.assertEqual(self._cli_calls(parent_profile), [])
+        self.assertEqual(self._work_runs(profile), 0)
+        self.assertEqual((parent_profile / ".credentials.json").read_bytes(), before)
+        self._assert_no_secret(result)
+
+    def test_two_renewable_home_slots_each_run_once_on_their_own_profile(self) -> None:
+        parent_profile = self._slot("parent", **self._lapsed("parent"))
+        parent_before = (parent_profile / ".credentials.json").read_bytes()
+        homes, profiles = {}, {}
+        for name, label in (("claude", "old"), ("claude2", "fresh")):
+            homes[name], profiles[name] = self._home_slot(name, **self._lapsed(label))
+        config = self._home_config(homes)
+        parent = {"CLAUDE_CONFIG_DIR": str(parent_profile), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
+        for slot, other in (("claude", "claude2"), ("claude2", "claude")):
+            with self.subTest(slot=slot):
+                self.runs.clear()
+                other_before = (profiles[other] / ".credentials.json").read_bytes()
+                capability, result, spawn = self._deliver(config, slot, os_env=parent)
+
+                self.assertTrue(capability.can_auto_deliver)
+                self.assertTrue(result.ok)
+                spawn.assert_called_once()
+                run = self.runs[0]
+                self.assertEqual(run["env"]["HOME"], str(homes[slot]))
+                self.assertFalse("CLAUDE_CONFIG_DIR" in run["env"], "worker env carries the supervisor's profile")
+                self.assertFalse("CLAUDE_CODE_OAUTH_TOKEN" in run["env"], "worker env carries an OAuth token")
+                self.assertIn('"result": "work done"', run["output"])
+                self.assertEqual(self._work_runs(profiles[slot]), 1)
+                self.assertEqual((profiles[other] / ".credentials.json").read_bytes(), other_before)
+                renewed = json.loads((profiles[slot] / ".credentials.json").read_text(encoding="utf-8"))
+                self.assertEqual(renewed["claudeAiOauth"]["accessToken"], "sk-ant-oat01-renewed-by-cli")
+                self._assert_no_secret(result)
+        self.assertEqual(self._cli_calls(parent_profile), [])
+        self.assertEqual((parent_profile / ".credentials.json").read_bytes(), parent_before)
+
+    def test_config_dir_the_slot_sets_itself_stays_next_to_its_home(self) -> None:
+        parent_profile = self._slot("parent", **self._lapsed("parent"))
+        own_profile = self._slot("claude2", **self._lapsed("old"))
+        home, home_profile = self._home_slot("claude2")
+        config = self._config({"claude2": own_profile}, runtime_extra={"claude2": {"home": str(home)}})
+        capability, result, spawn = self._deliver(
+            config, "claude2", os_env={"CLAUDE_CONFIG_DIR": str(parent_profile)}
+        )
+
+        self.assertTrue(capability.can_auto_deliver)
+        self.assertTrue(result.ok)
+        spawn.assert_called_once()
+        self.assertEqual(self.runs[0]["env"]["CLAUDE_CONFIG_DIR"], str(own_profile))
+        self.assertEqual(self.runs[0]["env"]["HOME"], str(home))
+        self.assertEqual(self._work_runs(own_profile), 1)
+        self.assertEqual(self._cli_calls(home_profile) + self._cli_calls(parent_profile), [])
+
+    def test_slot_without_profile_settings_keeps_the_supervisors_profile(self) -> None:
+        parent_profile = self._slot("parent", **self._lapsed("old"))
+        config = self._config({"claude": parent_profile})
+        config["providers"]["claude"]["runtime"]["env"] = {}
+        capability, result, spawn = self._deliver(
+            config, "claude", os_env={"CLAUDE_CONFIG_DIR": str(parent_profile)}
+        )
+
+        self.assertTrue(capability.can_auto_deliver)
+        self.assertTrue(result.ok)
+        spawn.assert_called_once()
+        self.assertEqual(self._work_runs(parent_profile), 1)
+
+    def test_configured_long_lived_token_wins_over_a_fresh_stored_login(self) -> None:
+        token_file = self.root / "slot-token"
+        token_file.write_text("sk-ant-oat01-configured\n", encoding="utf-8")
+        for name, extra in (
+            ("runtime_env", {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-configured"}}),
+            ("token_file", {"oauth_token_file": str(token_file)}),
+        ):
+            with self.subTest(configured_in=name):
+                self.runs.clear()
+                config_dir = self._slot(
+                    name,
+                    accessToken="sk-ant-oat01-fresh",
+                    refreshToken="fresh-refresh",
+                    expiresAt=self.now_ms + 3_600_000,
+                )
+                before = (config_dir / ".credentials.json").read_bytes()
+                capability, result, spawn = self._deliver(
+                    self._config({"claude": config_dir}, runtime_extra={"claude": extra}),
+                    "claude",
+                    os_env={"CLAUDE_CONFIG_DIR": str(config_dir), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"},
+                )
+
+                self.assertTrue(capability.can_auto_deliver)
+                self.assertTrue(result.ok)
+                spawn.assert_called_once()
+                self.assertEqual(self._work_runs(config_dir), 1)
+                self.assertTrue(
+                    self.runs[0]["env"].get("CLAUDE_CODE_OAUTH_TOKEN") == "sk-ant-oat01-configured",
+                    "worker did not receive the slot's configured token",
+                )
+                self.assertEqual((config_dir / ".credentials.json").read_bytes(), before)
+                self.assertNotIn("sk-ant-oat01-configured", repr(result))
+                self._assert_no_secret(result)
+
+    def test_malformed_login_file_reaches_the_unavailable_flow(self) -> None:
+        for content in ("[1]", "not json", '{"claudeAiOauth": [1]}'):
+            for case, mode, cli in (
+                ("cli_missing", "renew", str(self.root / "bin" / "absent")),
+                ("logged_out", "logged_out", str(self.cli)),
+                ("logged_in", "renew", str(self.cli)),
+            ):
+                for parent_token in ("", "sk-ant-oat01-parent"):
+                    with (
+                        self.subTest(content=content, case=case, parent_token=bool(parent_token)),
+                        tempfile.TemporaryDirectory(dir=self.root) as tmpdir,
+                        mock.patch.object(common.time, "sleep"),
+                    ):
+                        config_dir = self._slot(Path(tmpdir).name, mode=mode)
+                        (config_dir / ".credentials.json").write_text(content, encoding="utf-8")
+                        config = self._config({"claude": config_dir}, runtime_extra={"claude": {"cli": cli}})
+                        # The token is another profile's, so it is no login here.
+                        capability, result, spawn = self._deliver(
+                            config, "claude", os_env={"CLAUDE_CODE_OAUTH_TOKEN": parent_token}
+                        )
+
+                        self.assertFalse(capability.can_auto_deliver)
+                        self.assertFalse(result.ok)
+                        self.assertFalse(result.auto_delivered)
+                        self.assertIn("inbox fallback is disabled", result.error or "")
+                        spawn.assert_not_called()
+                        self.assertEqual(self._work_runs(config_dir), 0)
+                        self.assertEqual((config_dir / ".credentials.json").read_text(encoding="utf-8"), content)
 
     def test_unrenewable_or_missing_login_never_starts_work(self) -> None:
         cases = {

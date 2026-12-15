@@ -471,8 +471,8 @@ def _claude_provider_report(
     # Auth readiness is offline: credential files plus a bounded `auth status`
     # that fails closed, and a long-lived env token is trusted without running
     # the binary at all, so on its own it cannot tell a working CLI from a
-    # wrapper whose target is gone. `installed` stays broad here because Claude falls back to inbox
-    # delivery, but the claim that a local CLI worker can run must not.
+    # wrapper whose target is gone. `installed` stays broad here because Claude
+    # falls back to inbox delivery, but the claim that a local CLI worker can run must not.
     probe = cli_probe(provider_binary)
     cli_usable = bool(provider_binary) and not cli_is_dead(probe) and bool(provider_auth_ready)
     provider_home = str((provider_settings.get("runtime", {}) or {}).get("home") or "").strip()

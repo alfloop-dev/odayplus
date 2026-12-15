@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from common import (
     claude_auth_ready,
     claude_model_selection_args,
@@ -159,11 +161,10 @@ class ClaudeCLIAdapter(FileInboxAdapter):
             notes="Claude CLI wake-up started in the background.",
             workspace_root=workspace_root,
             env_overrides=env,
-            # claude_runtime_env() drops a token inherited from another
-            # profile and claude_auth_ready() a mirrored access token, so the
-            # CLI renews this slot's own login; the worker env starts from
-            # os.environ, which must not bring either token back.
-            remove_env=() if "CLAUDE_CODE_OAUTH_TOKEN" in env else ("CLAUDE_CODE_OAUTH_TOKEN",),
+            # `env` is complete. The worker env starts from os.environ, which
+            # must not bring back a profile directory or token that
+            # claude_runtime_env() dropped as not belonging to this slot.
+            remove_env=tuple(key for key in os.environ if key not in env),
             metadata={
                 "shell_command": shell_quote(command),
             },
