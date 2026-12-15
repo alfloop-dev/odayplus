@@ -9147,7 +9147,7 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         state["handoffs"].extend(dict(h) for h in kept)
         self.write_workers({})
         ai_status.retire_superseded_assignment_handoffs(
-            state, self.task(state), previous_owner=self.NEW, previous_reviewer=self.OLD,
+            state, self.task(state), previous=dict(self.task(state)),
             actor="Orchestrator", timestamp="2026-12-14T14:00:00Z",
         )
         self.assertEqual(self.pending(state), kept)
@@ -9578,6 +9578,11 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             "other_branch": (submission(branch="task/OTHER"), "sent for branch"),
             "task_moved_to_another_pr": (lambda _s, task: task.update(pr_number=4243), "names pr_number 4243"),
             "task_retargeted": (lambda _s, task: task.update(branch="task/OTHER"), "names branch 'task/OTHER'"),
+            "task_names_another_url": (lambda _s, task: task.update(pr_url="https://example.test/9"), "names pr_url"),
+            "sent_twice": (
+                lambda state, _t: state["handoffs"].append({**state["handoffs"][-1], "status": "done"}),
+                "2 handoffs match the one review submission",
+            ),
             "no_submission": (lambda _s, task: task.pop("review_submission"), "no review submission"),
         }
         for name, (edit, reason) in cases.items():
@@ -9593,6 +9598,86 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 self.assertEqual(reported["to"], before[0]["to"])
                 self.assertIn(reason, reported["reason"])
                 self.assertIn(reported["reason"], output.getvalue())
+
+    def test_identity_written_by_the_same_assignment_is_judged_before_settling(self) -> None:
+        """The handoff has to fit the record before this assignment and the one it writes."""
+        wrong = {
+            "pr_number": 4243, "branch": "task/OTHER", "pr_url": "https://example.test/pull/4243",
+        }
+        for field, value in wrong.items():
+            for already_wrong in (False, True):
+                with self.subTest(field=field, already_wrong=already_wrong):
+                    self.fresh()
+                    sent = self.left_behind()
+                    right = self.task()[field]
+                    if already_wrong:  # and corrected by the assignment
+                        self.edit_state(lambda _s, task, field=field, value=value: task.update({field: value}))
+                    written = right if already_wrong else value
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        state = self.assign("Claude", self.CURRENT, metadata={field: written})
+                    self.assertEqual(self.task(state)[field], written)
+                    self.assertEqual(self.subject_handoffs(state), [sent])
+                    entry = ai_status.load_logs()[-1]
+                    self.assertNotIn("superseded_handoffs", entry)
+                    (reported,) = entry["unproven_handoffs"]
+                    self.assertIn(f"names {field} {value!r}", reported["reason"])
+                    self.assertEqual(reported["reason"].startswith("before this assignment, "), already_wrong)
+                    self.assertIn(reported["reason"], output.getvalue())
+                    # Once both records agree with the submission, it is settled.
+                    self.assign("Claude", self.CURRENT, metadata={field: right})
+                    self.assertEqual(
+                        self.subject_handoffs(self.assign("Claude", self.CURRENT)), [self.settled(sent)]
+                    )
+
+    def test_unrelated_metadata_does_not_keep_a_proven_handoff(self) -> None:
+        sent = self.left_behind()
+        state = self.assign("Claude", self.CURRENT, metadata={"pr_number": 4242, "priority": "P1"})
+        self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
+        self.assertEqual(self.task(state)["priority"], "P1")
+
+    def test_a_lease_the_assignment_grants_or_removes_holds_the_handoff(self) -> None:
+        lease = {"claimed_by": self.FORMER, "original_owner": "Claude", "generation": 1,
+                 "lease_expires_at": "2099-01-01T00:00:00Z"}
+        expired = {**lease, "lease_expires_at": "2020-01-01T00:00:00Z"}
+        for left_behind in (True, False):  # or replaced by this very assignment
+            for name, before, written, kept in (
+                ("granted", None, lease, True),
+                ("removed", lease, None, True),
+                ("expired", None, expired, False),
+            ):
+                with self.subTest(case=name, left_behind=left_behind):
+                    self.fresh()
+                    sent = self.left_behind() if left_behind else self.submitted()
+                    if before:
+                        self.edit_state(
+                            lambda _s, task, before=before: task.update(helper_execution_lease=dict(before))
+                        )
+                    state = self.assign("Claude", self.CURRENT, metadata={"helper_execution_lease": written})
+                    self.assertEqual(
+                        self.subject_handoffs(state),
+                        [self.held(sent, "reviewer", self.CURRENT) if kept else self.settled(sent)],
+                    )
+                    self.assertEqual(self.replayed_handoff_targets(), [])
+                    self.edit_state(lambda _s, task: task.pop("helper_execution_lease"))
+                    self.assertEqual(self.pending(self.assign("Claude", self.CURRENT)), [])
+
+    def test_a_re_review_in_the_same_second_is_not_taken_for_the_submitted_handoff(self) -> None:
+        sent = self.submitted()
+        self.run_as("Claude", "re_review", self.TASK_ID, sent["message"])
+        # Same sender, addressee, time and words: only one of them was submitted.
+        self.assertEqual(self.pending(), [sent])
+        first = self.subject_handoffs(ai_status.load_state())[0]
+        self.assertEqual({k: first[k] for k in sent if k != "status"}, {k: v for k, v in sent.items() if k != "status"})
+        self.assertEqual(first["status"], "done")
+
+        self.older_assign("Claude", self.CURRENT)
+        for _round in range(2):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                state = self.assign("Claude", self.CURRENT)
+            self.assertEqual(self.subject_handoffs(state), [first, sent])
+            (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+            self.assertIn("2 handoffs match the one review submission", reported["reason"])
+            self.assertIn(reported["reason"], output.getvalue())
 
     def test_a_reviewer_who_wrote_the_submission_does_not_take_the_former_ones_place(self) -> None:
         sent = self.submitted()
@@ -9621,7 +9706,7 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 state = ai_status.load_state()
                 state["handoffs"].append(dict(current))
                 audit = ai_status.retire_superseded_assignment_handoffs(
-                    state, self.task(state), previous_owner="Claude", previous_reviewer=self.CURRENT,
+                    state, self.task(state), previous=dict(self.task(state)),
                     actor="Orchestrator", timestamp="2026-12-14T14:00:00Z",
                 )
                 self.assertEqual(self.subject_handoffs(state), [self.settled(sent), current])

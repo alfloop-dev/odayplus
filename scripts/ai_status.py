@@ -7644,16 +7644,22 @@ def live_handoff_holder(task: dict[str, Any], agent_name: str) -> bool:
 
 
 def former_review_handoff_gap(
-    task: dict[str, Any], handoff: dict[str, Any], logs: list[dict[str, Any]]
+    task: dict[str, Any],
+    handoff: dict[str, Any],
+    handoffs: list[dict[str, Any]],
+    logs: list[dict[str, Any]],
 ) -> str | None:
     """Why `handoff` is not provably the one `submit_review` sent for the current submission, or None.
 
     `submit_review` writes its handoff and a `review_submission` event in one
     transaction, so that event is the original record of whom the handoff
     addressed, in which role, and for which PR, branch and head. A different
-    addressee proves none of that. The submission it names has to be the one
-    the task still carries, and the current reviewer has to be independent of
-    it, or nobody has taken the former reviewer's place.
+    addressee proves none of that. One event sent one handoff: `re_review` and
+    `handoff` can repeat its words to the same reviewer within the second the
+    timestamps resolve, so a handoff that shares them with another, settled or
+    not, is not provably the submitted one. The submission it names has to be
+    the one the task still carries, and the current reviewer has to be
+    independent of it, or nobody has taken the former reviewer's place.
     """
     submission = task.get("review_submission")
     if not isinstance(submission, dict) or not submission:
@@ -7676,6 +7682,10 @@ def former_review_handoff_gap(
     ]
     if len(sent) != 1:
         return f"the activity log holds {len(sent)} review submissions that could have sent it, not exactly one"
+    identity = ("task_id", "from", "to", "created_at", "message")
+    alike = sum(all(other.get(field) == handoff.get(field) for field in identity) for other in handoffs)
+    if alike != 1:
+        return f"{alike} handoffs match the one review submission that could have sent it"
     for field in (
         "pr_number", "branch", "base_branch", "remote_sha", "source_base", "source_head", "source_authors",
         "submitted_by",
@@ -7685,7 +7695,7 @@ def former_review_handoff_gap(
                 f"it was sent for {field} {sent[0].get(field)!r}, "
                 f"but the current submission has {submission.get(field)!r}"
             )
-    for field in ("pr_number", "branch"):
+    for field in ("pr_number", "pr_url", "branch"):
         if task.get(field) != submission.get(field):
             return f"the task names {field} {task.get(field)!r}, but its submission has {submission.get(field)!r}"
     return review_source_independence_block_reason(
@@ -7697,12 +7707,16 @@ def retire_superseded_assignment_handoffs(
     state: dict[str, Any],
     task: dict[str, Any],
     *,
-    previous_owner: str,
-    previous_reviewer: str,
+    previous: dict[str, Any],
     actor: str,
     timestamp: str,
 ) -> dict[str, Any]:
     """Close what an assignment replaced; return the audit fields for its log entry.
+
+    `task` is the complete record this assignment writes, its metadata included,
+    and `previous` the one it replaces. Metadata can change the PR, the branch or
+    a helper lease in the same write, so identity has to hold in both records,
+    and a lease or recovery either of them carries protects the handoff.
 
     `persist_task_reassignment` closes the replaced actor's handoffs in the same
     write that moves a task; this is that rule for `assign`. A pending handoff is
@@ -7730,10 +7744,13 @@ def retire_superseded_assignment_handoffs(
     owner = canonical_agent_name(task.get("owner"))
     reviewer = canonical_agent_name(task.get("reviewer"))
     holders = {"owner": owner, "reviewer": reviewer}
-    recovery_held = bool(
+    previous_owner = canonical_agent_name(previous.get("owner"))
+    previous_reviewer = canonical_agent_name(previous.get("reviewer"))
+    recovery_held = any(
         merge_group_route_recovery_hold(
-            {**task, "reviewer": previous_reviewer}, state.get("handoffs")
+            {**record, "reviewer": previous_reviewer}, state.get("handoffs")
         )
+        for record in (previous, task)
     )
 
     replaced: dict[str, str] = {}
@@ -7774,7 +7791,12 @@ def retire_superseded_assignment_handoffs(
             if role is None and target != reviewer:
                 if logs is None:
                     logs = load_logs()
-                gap = former_review_handoff_gap(task, handoff, logs)
+                gap = former_review_handoff_gap(task, handoff, state["handoffs"], logs)
+                if gap is None:
+                    gap = former_review_handoff_gap(
+                        {**previous, "owner": owner, "reviewer": reviewer}, handoff, state["handoffs"], logs
+                    )
+                    gap = gap and f"before this assignment, {gap}"
                 if gap is None:
                     role = "reviewer"
                 elif target != owner:
@@ -7801,7 +7823,7 @@ def retire_superseded_assignment_handoffs(
             "created_at": handoff.get("created_at"),
             "role": role,
         }
-        if recovery_held or live_handoff_holder(task, target):
+        if recovery_held or any(live_handoff_holder(record, target) for record in (previous, task)):
             handoff["status"] = HANDOFF_SUPERSEDED
             transfer_unsettled = transfer_unsettled or is_transfer
             audit.setdefault("protected_handoffs", []).append(record)
@@ -7814,7 +7836,7 @@ def retire_superseded_assignment_handoffs(
         successor
         and successor != owner
         and not (recovery_held or transfer_unsettled)
-        and not live_handoff_holder(task, successor)
+        and not any(live_handoff_holder(record, successor) for record in (previous, task))
     ):
         history = task.get("handoff_authorization_history", [])
         if not isinstance(history, list):
@@ -7988,24 +8010,18 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             task["last_update"] = timestamp
             task["next"] = task.get("next") or "Assignment created"
         else:
-            previous_owner = canonical_agent_name(task.get("owner"))
-            previous_reviewer = canonical_agent_name(task.get("reviewer"))
+            previous = dict(task)
             task["owner"] = owner
             task["reviewer"] = reviewer
-            superseded_audit = retire_superseded_assignment_handoffs(
-                state,
-                task,
-                previous_owner=previous_owner,
-                previous_reviewer=previous_reviewer,
-                actor=actor,
-                timestamp=timestamp,
-            )
             if title:
                 task["title"] = title
             if summary_zh:
                 task["summary_zh"] = summary_zh
             if effective_metadata:
                 task.update(effective_metadata)
+            superseded_audit = retire_superseded_assignment_handoffs(
+                state, task, previous=previous, actor=actor, timestamp=timestamp
+            )
             task["last_update"] = timestamp
             task["next"] = "Ownership updated"
 
