@@ -1673,7 +1673,12 @@ class InterventionWorkflow:
                 f"version drift detected: calculation_version {outcome.calculation_version!r} != {expected_calculation_version!r}"
             )
 
-        if intervention.kind is InterventionKind.PRICE_CHANGE:
+        # A manual PRICE_CHANGE is not a PriceOps handoff merely because the
+        # application has a source repository configured. Preserve that entry's
+        # existing operator-outcome contract; source-bound cases fail closed.
+        if intervention.kind is InterventionKind.PRICE_CHANGE and (
+            binding.get("handoff_id") or outcome.source_record_sha256
+        ):
             self._require_priceops_source(intervention)
 
         evaluated_at = now or datetime.now(UTC)
