@@ -1515,21 +1515,6 @@ class InterventionWorkflow:
         )
         active_confounders = _merge_confounders(explicit_confounders, overlap_confounders)
 
-        control_overlaps_treatment = bool(set(control_ids) & set(relevant_treatment_stores))
-        empty_control_group = outcome.has_control_group and (
-            (outcome.control_store_count <= 0 and not control_ids)
-            or (outcome.control_group is not None and not outcome.control_group.control_store_ids)
-        )
-        # Qualification and evidence must use the same control-population check.
-        # A flag alone (including the API's default count of zero) is not a
-        # control group, and an explicitly empty cohort cannot be rescued by a
-        # positive legacy count.
-        effective_has_control = (
-            outcome.has_control_group
-            and not control_overlaps_treatment
-            and not empty_control_group
-        )
-
         disqualification_reasons: list[str] = []
         if not mature:
             disqualification_reasons.append("observation_window_not_mature")
@@ -1537,12 +1522,7 @@ class InterventionWorkflow:
             disqualification_reasons.append(
                 f"unassessable:{outcome.insufficiency_reason or 'INSUFFICIENT_EVIDENCE'}"
             )
-        if not outcome.has_control_group:
-            disqualification_reasons.append("no_control_group")
-        if control_overlaps_treatment:
-            disqualification_reasons.append("control_overlaps_treatment")
-        if empty_control_group:
-            disqualification_reasons.append("empty_control_group")
+        disqualification_reasons.extend(outcome.control_disqualification_reasons)
         if outcome.pretrend_status is not PretrendStatus.PASS:
             disqualification_reasons.append(
                 f"pretrend_{outcome.pretrend_status.value.lower()}"
@@ -1556,9 +1536,7 @@ class InterventionWorkflow:
 
         evidence = resolve_evidence_level(
             mature=mature,
-            has_control_group=effective_has_control,
-            pretrend_status=outcome.pretrend_status,
-            randomized=outcome.randomized,
+            outcome=outcome,
             replicated=replicated,
             has_confounders=bool(active_confounders),
             evidence_assessable=outcome.evidence_assessable,

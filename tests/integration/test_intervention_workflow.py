@@ -33,6 +33,7 @@ from modules.intervention import (
     Intervention,
     InterventionError,
     InterventionKind,
+    InterventionOutcome,
     InterventionStatus,
     InterventionWorkflow,
     PretrendStatus,
@@ -563,6 +564,107 @@ def test_mature_without_control_is_before_after_not_causal() -> None:
     assert "no_control_group" in outcome.effect.limitations
 
 
+@pytest.mark.parametrize("entrypoint", ["direct", "retry", "sweep", "sweep_retry"])
+@pytest.mark.parametrize("control_store_count", [0, -1, 1])
+@pytest.mark.parametrize("randomized", [False, True])
+@pytest.mark.parametrize("replicated", [False, True])
+def test_control_count_gates_evidence_across_evaluation_entrypoints(
+    entrypoint: str, control_store_count: int, randomized: bool, replicated: bool
+) -> None:
+    workflow, registry = _new_workflow()
+    writes = []
+    workflow.label_hooks.append(writes.append)
+    case = _open_case(workflow)
+    iid = case.intervention_id
+    _drive_to_approved(workflow, iid)
+    workflow.execute(iid, executor="ops-runner", executed_at=EXEC_TIME)
+    collected = workflow.collect_outcome(
+        iid,
+        actor="analyst-a",
+        incremental_revenue=50_000.0,
+        incremental_gross_margin=20_000.0,
+        has_control_group=True,
+        pretrend_status=PretrendStatus.PASS,
+        treatment_store_count=1,
+        control_store_count=control_store_count,
+        evaluation_method=EvaluationMethod.RCT if randomized else EvaluationMethod.DID,
+        randomized=randomized,
+        ad_spend=20_000.0,
+    )
+    if "retry" in entrypoint:
+        first = workflow.evaluate_effect(iid, actor="analyst-a", now=IMMATURE_TIME)
+        assert first.intervention.status is InterventionStatus.EVALUATING
+        assert first.effect.evidence_level is EvidenceLevel.L0_ANECDOTAL
+        assert not first.effect.can_claim_effect and not first.effect.can_claim_causal
+        # Reuse an already stored outcome, not another collection/validation pass.
+        workflow = InterventionWorkflow(
+            repository=workflow.repository,
+            audit_log=workflow.audit_log,
+            label_hooks=workflow.label_hooks,
+        )
+
+    before_writes = len(writes)
+    before_events = len(workflow.audit_log.list_events())
+    if "sweep" in entrypoint:
+        result = run_observation_sweep(
+            workflow, job_id="count-gate", now=MATURE_TIME, auto_evaluate=True
+        )
+        assert result.evaluated_ids == (iid,)
+        # The existing worker does not request replication promotion.
+        promoted = False
+    else:
+        workflow.evaluate_effect(iid, actor="analyst-a", now=MATURE_TIME, replicated=replicated)
+        promoted = replicated
+
+    updated = workflow.get(iid)
+    effect = updated.effect
+    expected = EvidenceLevel.L1_BEFORE_AFTER
+    if control_store_count > 0:
+        expected = (
+            EvidenceLevel.L5_POLICY_READY if promoted else
+            EvidenceLevel.L4_RANDOMIZED if randomized else EvidenceLevel.L3_DID_VALIDATED
+        )
+    assert updated.status is InterventionStatus.COMPLETED
+    assert updated.outcome == collected.outcome  # Never rewrite raw observations/flags.
+    assert updated.outcome.to_dict()["control_store_count"] == control_store_count
+    assert updated.outcome.has_control_group is True
+    assert effect.evidence_level is expected
+    assert effect.observation_mature and effect.can_claim_effect
+    assert effect.can_claim_causal is (control_store_count > 0)
+    assert effect.limitations == (() if control_store_count > 0 else ("no_control_group",))
+    assert effect.incremental_revenue == 50_000.0
+    assert effect.incremental_gross_margin == 20_000.0
+    assert effect.iromi == 1.0
+    assert effect.recommendation is Recommendation.CONTINUE  # Existing L1 contract.
+    assert effect.evaluation_method is collected.outcome.evaluation_method
+
+    label = registry.get(iid)
+    assert label == writes[-1]
+    assert label.is_mature and label.exclude_from_baseline
+    for field in ("evidence_level", "can_claim_effect", "can_claim_causal",
+                  "incremental_revenue", "incremental_gross_margin", "iromi"):
+        assert getattr(label, field) == getattr(effect, field)
+    events = workflow.audit_log.list_events()
+    assert len(writes) == before_writes + 1
+    assert len(events) == before_events + 1
+    event = next(e for e in events if e.action == "evaluate_effect" and e.outcome == "completed")
+    assert event.metadata["evidence_level"] == expected.value
+    assert event.metadata["can_claim_causal"] == effect.can_claim_causal
+    assert event.metadata["can_claim_effect"] == effect.can_claim_effect
+    assert event.metadata["recommendation"] == effect.recommendation.value
+    assert event.metadata["observation_mature"] is True
+    assert updated.history[-1].reason == f"evidence {expected.value}"
+
+    repeat = run_observation_sweep(
+        workflow, job_id="count-gate-repeat", now=MATURE_TIME, auto_evaluate=True
+    )
+    assert repeat.evaluated_ids == ()
+    with pytest.raises(InterventionError):
+        workflow.evaluate_effect(iid, actor="analyst-a", now=MATURE_TIME, replicated=True)
+    assert len(writes) == before_writes + 1
+    assert workflow.audit_log.list_events() == events
+
+
 def test_pretrend_failure_caps_evidence_at_matched_descriptive() -> None:
     workflow, _ = _new_workflow()
     case = _open_case(workflow)
@@ -585,44 +687,42 @@ def test_pretrend_failure_caps_evidence_at_matched_descriptive() -> None:
     assert "pretrend_fail" in outcome.effect.limitations
 
 
-def test_evidence_level_table() -> None:
-    assert (
-        resolve_evidence_level(
-            mature=False,
-            has_control_group=True,
-            pretrend_status=PretrendStatus.PASS,
-            randomized=True,
-        )
-        is EvidenceLevel.L0_ANECDOTAL
+@pytest.mark.parametrize("mature", [False, True])
+@pytest.mark.parametrize("has_control_group", [False, True])
+@pytest.mark.parametrize("control_store_count", [-1, 0, 1])
+@pytest.mark.parametrize("pretrend_status", list(PretrendStatus))
+@pytest.mark.parametrize("randomized", [False, True])
+@pytest.mark.parametrize("replicated", [False, True])
+def test_evidence_level_table(
+    mature: bool, has_control_group: bool, control_store_count: int,
+    pretrend_status: PretrendStatus, randomized: bool, replicated: bool,
+) -> None:
+    outcome = InterventionOutcome(
+        collected_at=EXEC_TIME,
+        incremental_revenue=50_000.0,
+        incremental_gross_margin=20_000.0,
+        has_control_group=has_control_group,
+        pretrend_status=pretrend_status,
+        treatment_store_count=1,
+        control_store_count=control_store_count,
+        evaluation_method=EvaluationMethod.RCT if randomized else EvaluationMethod.DID,
+        randomized=randomized,
     )
-    assert (
-        resolve_evidence_level(
-            mature=True,
-            has_control_group=False,
-            pretrend_status=PretrendStatus.PASS,
-            randomized=False,
-        )
-        is EvidenceLevel.L1_BEFORE_AFTER
-    )
-    assert (
-        resolve_evidence_level(
-            mature=True,
-            has_control_group=True,
-            pretrend_status=PretrendStatus.PASS,
-            randomized=True,
-        )
-        is EvidenceLevel.L4_RANDOMIZED
-    )
-    assert (
-        resolve_evidence_level(
-            mature=True,
-            has_control_group=True,
-            pretrend_status=PretrendStatus.PASS,
-            randomized=False,
-            replicated=True,
-        )
-        is EvidenceLevel.L5_POLICY_READY
-    )
+    valid_control = has_control_group and control_store_count > 0
+    assert outcome.has_valid_control_group is valid_control
+    if not mature:
+        expected = EvidenceLevel.L0_ANECDOTAL
+    elif not valid_control:
+        expected = EvidenceLevel.L1_BEFORE_AFTER
+    elif pretrend_status is not PretrendStatus.PASS:
+        expected = EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    elif replicated:
+        expected = EvidenceLevel.L5_POLICY_READY
+    elif randomized:
+        expected = EvidenceLevel.L4_RANDOMIZED
+    else:
+        expected = EvidenceLevel.L3_DID_VALIDATED
+    assert resolve_evidence_level(mature=mature, outcome=outcome, replicated=replicated) is expected
     assert can_claim_effect(EvidenceLevel.L1_BEFORE_AFTER) is True
     assert can_claim_causal(EvidenceLevel.L2_MATCHED_DESCRIPTIVE) is False
     assert can_claim_causal(EvidenceLevel.L3_DID_VALIDATED) is True
@@ -741,7 +841,11 @@ def test_observation_sweep_mature_retry_preserves_no_control_guardrail() -> None
     assert label.can_claim_causal is False
 
 
-def test_api_drives_full_lifecycle_with_conflict_and_label() -> None:
+@pytest.mark.parametrize("control_store_count", [0, -1, 4])
+@pytest.mark.parametrize("promoted", [False, True])
+def test_api_drives_full_lifecycle_with_conflict_and_label(
+    control_store_count: int, promoted: bool
+) -> None:
     app = create_app()
     client = TestClient(app, headers=INTERVENTION_HEADERS)
 
@@ -839,24 +943,38 @@ def test_api_drives_full_lifecycle_with_conflict_and_label() -> None:
             "has_control_group": True,
             "pretrend_status": "PASS",
             "treatment_store_count": 1,
-            "control_store_count": 4,
-            "evaluation_method": "DID",
+            "control_store_count": control_store_count,
+            "evaluation_method": "RCT" if promoted else "DID",
+            "randomized": promoted,
         },
     )
     evaluate = client.post(
         f"/interventions/{iid}/evaluate",
-        json={"actor": "a", "now": MATURE_TIME.isoformat()},
+        json={"actor": "a", "now": MATURE_TIME.isoformat(), "replicated": promoted},
         headers={"x-correlation-id": "corr-iv-1"},
     )
     assert evaluate.status_code == 200
     eff = evaluate.json()
     assert eff["status"] == "COMPLETED"
-    assert eff["effect"]["evidence_level"] == "L3"
-    assert eff["effect"]["can_claim_causal"] is True
+    expected = "L1" if control_store_count <= 0 else "L5" if promoted else "L3"
+    assert eff["effect"]["evidence_level"] == expected
+    assert eff["effect"]["can_claim_causal"] is (control_store_count > 0)
+    assert eff["effect"]["limitations"] == ([] if control_store_count > 0 else ["no_control_group"])
+    assert eff["effect"]["can_claim_effect"] is True
+    assert eff["effect"]["incremental_gross_margin"] == 40_000
+    assert eff["effect"]["recommendation"] == "CONTINUE"
+    assert eff["intervention"]["outcome"]["control_store_count"] == control_store_count
+    assert eff["intervention"]["outcome"]["has_control_group"] is True
 
     label = client.get(f"/interventions/{iid}/label")
     assert label.status_code == 200
     assert label.json()["exclude_from_baseline"] is True
+    assert label.json()["evidence_level"] == expected
+    assert label.json()["can_claim_causal"] is (control_store_count > 0)
+    event = next(e for e in app.state.audit_log.list_events(correlation_id="corr-iv-1")
+                 if e.resource == f"intervention/{iid}" and e.action == "evaluate_effect")
+    assert event.metadata["evidence_level"] == expected
+    assert event.metadata["can_claim_causal"] is (control_store_count > 0)
 
     actions = {
         e.action

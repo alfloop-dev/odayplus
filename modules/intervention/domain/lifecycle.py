@@ -483,6 +483,27 @@ class InterventionOutcome:
         return start, end, maturity
 
     @property
+    def control_disqualification_reasons(self) -> tuple[str, ...]:
+        """One population rule for qualification, evidence, labels and audit."""
+        reasons = []
+        if not self.has_control_group:
+            reasons.append("no_control_group")
+        elif self.control_store_count <= 0 or (
+            self.control_group is not None and not self.control_group.control_store_ids
+        ):
+            reasons.append("empty_control_group")
+        controls = set(self.control_store_ids)
+        if self.control_group is not None:
+            controls.update(self.control_group.control_store_ids)
+        if controls & set(self.treatment_store_ids):
+            reasons.append("control_overlaps_treatment")
+        return tuple(reasons)
+
+    @property
+    def has_valid_control_group(self) -> bool:
+        return not self.control_disqualification_reasons
+
+    @property
     def iromi(self) -> float | None:
         """Incremental ROMI = Incremental GM / Ad Spend (ODP-ML-05 §4)."""
         if self.ad_spend <= 0:
@@ -956,28 +977,26 @@ def detect_conflicts(
 def resolve_evidence_level(
     *,
     mature: bool,
-    has_control_group: bool,
-    pretrend_status: PretrendStatus,
-    randomized: bool,
+    outcome: InterventionOutcome,
     replicated: bool = False,
     has_confounders: bool = False,
     evidence_assessable: bool = True,
 ) -> EvidenceLevel:
     """Map outcome conditions to an Evidence Level (ODP-ML-05 §5, §8.3).
 
-    - Not mature or unassessable → L0: before/after over an immature window is anecdotal.
-    - No control group → at most L1 (before/after).
-    - Control but pre-trend not passing or active confounders → at most L2 (matched descriptive).
-    - Control + passing pre-trend + no confounders → L3 (DiD validated), or L4 if randomized.
+    - Not mature or unassessable → L0: immature evidence is anecdotal.
+    - No valid control group → at most L1 (before/after).
+    - Control but pre-trend not passing or active confounders → at most L2.
+    - Control + passing pre-trend + no confounders → L3, or L4 if randomized.
     - Replicated / policy-ready can promote L3/L4 to L5.
     """
     if not mature or not evidence_assessable:
         return EvidenceLevel.L0_ANECDOTAL
-    if not has_control_group:
+    if not outcome.has_valid_control_group:
         return EvidenceLevel.L1_BEFORE_AFTER
-    if pretrend_status is not PretrendStatus.PASS or has_confounders:
+    if outcome.pretrend_status is not PretrendStatus.PASS or has_confounders:
         return EvidenceLevel.L2_MATCHED_DESCRIPTIVE
-    base = EvidenceLevel.L4_RANDOMIZED if randomized else EvidenceLevel.L3_DID_VALIDATED
+    base = EvidenceLevel.L4_RANDOMIZED if outcome.randomized else EvidenceLevel.L3_DID_VALIDATED
     if replicated:
         return EvidenceLevel.L5_POLICY_READY
     return base

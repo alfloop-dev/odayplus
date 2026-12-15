@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { compareNativeInstants, type ActorScope } from "../interventionContract";
 import { commandEligible, hasVerifiedDefaultChildDuration, LIFECYCLE_COMMANDS, lifecycleChildMatches, lifecycleLabelMatches, lifecycleReadbackMatches, makeLifecycleAttempt, nativeEqual, parseCommandContext, parseLifecycleRead, parseLifecycleReceipt, type LifecycleAttempt, type LifecycleCommand } from "../lifecycleCommandContract";
-import fixture from "./fixtures/nativeInterventionLifecycle.json";
+import historical from "./fixtures/nativeInterventionLifecycle.json";
+import { zeroControlLifecycleProjection as fixture } from "./fixtures/zeroControlLifecycleProjection";
 
 const copy = <T,>(value: T): T => structuredClone(value);
 const samples = fixture.samples;
@@ -12,7 +13,27 @@ function attemptFor(sample: typeof samples[number]): LifecycleAttempt {
   return makeLifecycleAttempt(row, scope, context, sample.business);
 }
 afterEach(() => vi.restoreAllMocks());
-describe("actual native lifecycle complete attempts", () => {
+describe("native lifecycle attempts with current zero-control L1 projections", () => {
+  it("accepts the zero-control L1 receipt, label and scoped audit without rewriting raw observations", () => {
+    const sample = samples.find(s => s.name === "evaluate")!, original = historical.samples.find(s => s.name === "evaluate")!;
+    expect(sample.before.outcome).toEqual(original.before.outcome);
+    expect(sample.after.outcome).toEqual(original.after.outcome);
+    expect(sample.after.outcome).toMatchObject({ has_control_group: true, control_store_count: 0, pretrend_status: "PASS" });
+    expect(sample.receipt.effect).toMatchObject({ evidence_level: "L1", can_claim_effect: true, can_claim_causal: false, limitations: ["no_control_group"] });
+    const attempt = attemptFor(sample), receipt = parseLifecycleReceipt(sample.receipt, attempt)!;
+    expect(receipt).not.toBeNull();
+    expect(lifecycleReadbackMatches(parseLifecycleRead(sample.after, sample.scope, sample.before.intervention_id)!, receipt, attempt)).toBe(true);
+    expect(lifecycleLabelMatches(sample.label, receipt)).toBe(true);
+    // Preserve the historical capture; its old zero-control causal grade must
+    // no longer be accepted as a valid receipt or authoritative detail read.
+    expect(original.receipt.effect?.evidence_level).toBe("L3");
+    expect(parseLifecycleReceipt(original.receipt, attempt)).toBeNull();
+    expect(parseLifecycleRead(original.after, original.scope, original.before.intervention_id)).toBeNull();
+    const wrongAudit = copy(sample.after); wrongAudit.lifecycle_audit!.tenant_id = "foreign";
+    expect(lifecycleReadbackMatches(parseLifecycleRead(wrongAudit, sample.scope, sample.before.intervention_id)!, receipt, attempt)).toBe(false);
+    const wrongLabel = { ...sample.label, can_claim_causal: true };
+    expect(lifecycleLabelMatches(wrongLabel, receipt)).toBe(false);
+  });
   it("covers all thirteen commands and real maturity, follow-up, override and refusal branches", () => {
     expect(new Set(samples.map(s => s.command))).toEqual(new Set(LIFECYCLE_COMMANDS));
     expect(fixture.provenance.originalBeforeGETAndCommandContextCaptured).toBe(true);
@@ -22,7 +43,7 @@ describe("actual native lifecycle complete attempts", () => {
     expect(samples.some(s => s.name === "eligibility_ineligible")).toBe(true);
     expect(samples.some(s => s.name === "conflict_overlap")).toBe(true);
   });
-  it.each(samples)("$name uses the genuine native request, receipt and scoped audit", sample => {
+  it.each(samples)("$name preserves the request and validates the projected receipt and scoped audit", sample => {
     const attempt = attemptFor(sample);
     expect(nativeEqual(attempt.body, sample.request)).toBe(true);
     expect(JSON.parse(attempt.serialized)).toEqual(sample.request);
