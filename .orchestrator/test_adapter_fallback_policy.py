@@ -1108,7 +1108,7 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                 self.assertEqual(run["config_dir"], config_dir)
                 self.assertEqual(run["returncode"], 0)
                 self.assertIn('"result": "work done"', run["output"])
-                self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", run["env"])
+                self.assertFalse("CLAUDE_CODE_OAUTH_TOKEN" in run["env"], "worker env carries an OAuth token")
                 # Probe and delivery left the credentials alone; only the CLI renewed them.
                 self.assertEqual(run["credentials_before_cli"], before)
                 self._assert_no_secret(result)
@@ -1165,7 +1165,7 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                     self.assertEqual(run["config_dir"], config_dir)
                     self.assertEqual(run["returncode"], 0)
                     self.assertIn('"result": "work done"', run["output"])
-                    self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", run["env"])
+                    self.assertFalse("CLAUDE_CODE_OAUTH_TOKEN" in run["env"], "worker env carries an OAuth token")
                     self.assertEqual(run["credentials_before_cli"], before)
                     self.assertFalse(any(call["env_token"] for call in self._cli_calls(config_dir)))
                     self._assert_no_secret(result)
