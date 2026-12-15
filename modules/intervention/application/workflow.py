@@ -1330,12 +1330,13 @@ class InterventionWorkflow:
             idempotency_key=idempotency_key,
         )
 
-    def _require_priceops_source(self, intervention: Intervention, evaluation: Any) -> None:
-        """Verify the original PriceOps owner, not a caller's same-ID payload.
+    def _require_priceops_source(self, intervention: Intervention, evaluation: Any = None) -> None:
+        """Verify the original PriceOps owner at collection and evaluation.
 
-        API handoff and observation collection share this boundary. Unbound
-        in-memory domain fixtures retain their explicit-input contract; durable
-        handoffs must resolve the original same-engine business records.
+        With no supplied evaluation, recheck the collected source projection.
+        Unbound in-memory domain fixtures retain their explicit-input contract;
+        durable handoffs must resolve the original same-engine business records.
+        These reads do not yet fence concurrent source writers.
         """
         binding = self._action_binding(intervention)
         native_engine = getattr(getattr(self.repository, "_store", None), "engine", None)
@@ -1348,6 +1349,11 @@ class InterventionWorkflow:
             raise InterventionError("priceops canonical source owner required")
         if native_engine is not None and getattr(getattr(source, "_store", None), "engine", None) is not native_engine:
             raise InterventionError("priceops same-engine source owner required")
+        recheck_outcome = evaluation is None
+        if recheck_outcome:
+            evaluation = source.get_evaluation(binding.get("action_ref"))
+            if evaluation is None:
+                raise InterventionError("priceops persisted source evaluation required")
         persisted = source.get_evaluation(evaluation.plan_id)
         if persisted is None or persisted != evaluation:
             raise InterventionError("priceops evaluation differs from persisted source actuals")
@@ -1377,6 +1383,55 @@ class InterventionWorkflow:
                 or (native_engine is not None and verified_creator_subject(intervention,
                     tenant_id=plan.tenant_id, audit_log=self.audit_log) != execution.executor)):
             raise InterventionError("priceops outcome source binding changed")
+        if recheck_outcome:
+            outcome = intervention.outcome
+            actuals = self._priceops_store_actuals(evaluation, intervention.store_id)
+            margin = actuals.actual_incremental_gross_margin if actuals is not None else evaluation.actual_incremental_gross_margin
+            if (outcome is None or outcome.source_module != "priceops"
+                    or outcome.action_ref != evaluation.plan_id
+                    or outcome.action_version != binding.get("action_version")
+                    or outcome.report_id != evaluation.evaluation_id
+                    or outcome.source_outcome_window != evaluation.outcome_window
+                    or outcome.source_label_maturity_time != evaluation.label_maturity_time
+                    or outcome.measurement_method != evaluation.measurement_method
+                    or outcome.calculation_version != f"{CALCULATION_VERSION}|priceops:{evaluation.measurement_method}"
+                    or outcome.incremental_gross_margin != margin
+                    or (actuals is not None and (
+                        outcome.incremental_revenue != actuals.incremental_revenue
+                        or not set(actuals.source_snapshot_ids) <= set(outcome.source_snapshot_ids)))):
+                raise InterventionError("priceops collected outcome differs from current source actuals")
+
+    @staticmethod
+    def _priceops_store_actuals(evaluation: Any, store_id: str) -> Any:
+        """One source-row validation for both collection and later evaluation."""
+        rows = getattr(evaluation, "store_results", ())
+        source_store_ids = getattr(evaluation, "store_ids", ())
+        if not rows and not source_store_ids:
+            return None  # Legacy explicit-revenue domain contract.
+        from modules.priceops.domain.pricing import StorePricingActuals
+
+        if (not isinstance(rows, tuple) or not isinstance(source_store_ids, tuple)
+                or not source_store_ids
+                or any(not isinstance(s, str) or not s.strip() for s in source_store_ids)
+                or len(set(source_store_ids)) != len(source_store_ids)
+                or any(not isinstance(row, StorePricingActuals) or not isinstance(row.store_id, str)
+                    or not row.store_id.strip() for row in rows)
+                or len({row.store_id for row in rows}) != len(rows)
+                or {row.store_id for row in rows} != set(source_store_ids)):
+            raise InterventionError("priceops store actuals set invalid")
+        matching = [row for row in rows if row.store_id == store_id]
+        if len(matching) != 1:
+            raise InterventionError("priceops store actuals required")
+        actuals = matching[0]
+        if (type(actuals.incremental_revenue) not in (int, float)
+                or type(actuals.actual_incremental_gross_margin) not in (int, float)
+                or not isfinite(actuals.incremental_revenue)
+                or not isfinite(actuals.actual_incremental_gross_margin)
+                or not isinstance(actuals.source_snapshot_ids, tuple)
+                or not actuals.source_snapshot_ids
+                or any(not isinstance(s, str) or not s.strip() for s in actuals.source_snapshot_ids)):
+            raise InterventionError("priceops observed store actuals invalid")
+        return actuals
 
     def collect_priceops_outcome(
         self,
@@ -1426,33 +1481,8 @@ class InterventionWorkflow:
         resolved_treatment = _dedupe_str_tuple(treatment_store_ids) or (intervention.store_id,)
         if resolved_treatment != (intervention.store_id,):
             raise InterventionError("priceops outcome requires the native store's actuals, not aggregate treatment")
-        rows = getattr(evaluation, "store_results", ())
-        source_store_ids = getattr(evaluation, "store_ids", ())
-        store_actuals = None
-        if rows or source_store_ids:
-            from modules.priceops.domain.pricing import StorePricingActuals
-
-            if (not isinstance(rows, tuple) or not isinstance(source_store_ids, tuple)
-                    or not source_store_ids
-                    or any(not isinstance(s, str) or not s.strip() for s in source_store_ids)
-                    or len(set(source_store_ids)) != len(source_store_ids)
-                    or any(not isinstance(row, StorePricingActuals) or not isinstance(row.store_id, str)
-                        or not row.store_id.strip() for row in rows)
-                    or len({row.store_id for row in rows}) != len(rows)
-                    or {row.store_id for row in rows} != set(source_store_ids)):
-                raise InterventionError("priceops store actuals set invalid")
-            matching = [row for row in rows if row.store_id == intervention.store_id]
-            if len(matching) != 1:
-                raise InterventionError("priceops store actuals required")
-            store_actuals = matching[0]
-            if (type(store_actuals.incremental_revenue) not in (int, float)
-                    or type(store_actuals.actual_incremental_gross_margin) not in (int, float)
-                    or not isfinite(store_actuals.incremental_revenue)
-                    or not isfinite(store_actuals.actual_incremental_gross_margin)
-                    or not isinstance(store_actuals.source_snapshot_ids, tuple)
-                    or not store_actuals.source_snapshot_ids
-                    or any(not isinstance(s, str) or not s.strip() for s in store_actuals.source_snapshot_ids)):
-                raise InterventionError("priceops observed store actuals invalid")
+        store_actuals = self._priceops_store_actuals(evaluation, intervention.store_id)
+        if store_actuals is not None:
             if incremental_revenue is not None and incremental_revenue != store_actuals.incremental_revenue:
                 raise InterventionError("priceops observed revenue differs from source evaluation")
             incremental_revenue = store_actuals.incremental_revenue
@@ -1625,6 +1655,9 @@ class InterventionWorkflow:
             raise InterventionError(
                 f"version drift detected: calculation_version {outcome.calculation_version!r} != {expected_calculation_version!r}"
             )
+
+        if intervention.kind is InterventionKind.PRICE_CHANGE:
+            self._require_priceops_source(intervention)
 
         evaluated_at = now or datetime.now(UTC)
         outcome_start, outcome_end, maturity_time = outcome.observation_period(window)

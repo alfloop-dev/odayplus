@@ -4830,6 +4830,80 @@ def test_priceops_native_collection_verifies_canonical_source_without_writes(pri
     assert all(c.workflow.get(iid).outcome is None and c.labels.get(iid) is None for iid in ids)
 
 
+@pytest.mark.parametrize("entry", ["direct", "api", "sweep"])
+@pytest.mark.parametrize("fault", ["revenue", "margin", "observed_snapshots", "window", "maturity", "method",
+    "report_id", "foreign_plan", "execution", "handoff", "input_snapshots", "missing_owner"])
+def test_priceops_evaluation_rechecks_source_after_collection_without_writes(priceops_native_handoff, entry, fault):
+    """The native outcome is not continuing authority for a changed source."""
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from tests.integration.test_priceops_activation_feature_flag import PLAN, headers
+    from tests.integration.test_priceops_atomic_commands import effects
+
+    c = priceops_native_handoff
+    ids = _priceops_activate_and_observe(c)
+    response = c.client.post(PLAN + "/evaluate", json=_priceops_store_actuals(c))
+    assert response.status_code == 200, response.text
+    source = c.repository.get_evaluation("durable-plan")
+    if fault in {"revenue", "margin", "observed_snapshots"}:
+        field, value = {"revenue": ("incremental_revenue", 999.0),
+            "margin": ("actual_incremental_gross_margin", 999.0),
+            "observed_snapshots": ("source_snapshot_ids", ("changed-observation",))}[fault]
+        c.repository.save_evaluation(replace(source, store_results=tuple(
+            replace(row, **{field: value}) for row in source.store_results)))
+    elif fault == "window":
+        c.repository.save_evaluation(replace(source, outcome_window=(EXEC_TIME, EXEC_TIME + timedelta(days=45))))
+    elif fault == "maturity":
+        c.repository.save_evaluation(replace(source, label_maturity_time=EXEC_TIME + timedelta(days=45)))
+    elif fault == "method":
+        c.repository.save_evaluation(replace(source, measurement_method="changed-method"))
+    elif fault == "report_id":
+        c.repository.save_evaluation(replace(source, evaluation_id="changed-report"))
+    elif fault == "foreign_plan":
+        c.repository.save_plan(replace(c.repository.get_plan("durable-plan"), tenant_id="other-tenant"))
+    elif fault == "execution":
+        c.repository.save_execution(replace(c.repository.get_execution("durable-plan"), executor="changed-executor"))
+    elif fault == "handoff":
+        [handoff] = c.repository.list_handoffs("durable-plan")
+        c.repository.save_handoff(replace(handoff, execution_id="changed-execution"))
+    elif fault == "input_snapshots":
+        plan = c.repository.get_plan("durable-plan")
+        c.repository.save_plan(replace(plan, items=tuple(
+            replace(item, source_snapshot_ids=("changed-input",)) for item in plan.items)))
+    else:
+        c.workflow.priceops_repository = None
+
+    cases = [c.workflow.get(iid) for iid in ids]
+    before = effects(c.engine)
+    now = EXEC_TIME + timedelta(days=36)
+    if entry == "direct":
+        with pytest.raises(InterventionError, match="priceops .*source"):
+            c.workflow.evaluate_effect(ids[0], actor="observation-worker", now=now, tenant_id=c.tenant)
+    elif entry == "sweep":
+        result = run_observation_sweep(c.workflow, job_id="changed-price-source", now=now,
+            tenant_id=c.tenant, auto_evaluate=True, priceops_repository=c.repository)
+        assert set(result.skipped_ids) == set(ids)
+        assert not result.evaluated_ids and not result.qualified_ids and not result.collected_ids
+        assert all("source" in result.skip_reasons[iid] for iid in ids)
+    else:
+        context = c.client.get(f"/interventions/{ids[0]}/command-context",
+            params={"command": "evaluate"}, headers=headers("supervisor"))
+        assert context.status_code == 200, context.text
+        snapshot = context.json()
+        response = c.client.post(f"/interventions/{ids[0]}/evaluate", json={"actor": "forged", "now": now.isoformat(),
+            "expected_version": snapshot["version"], "command_context": snapshot,
+            "expectedActorSubjectId": "supervisor", "expectedTenantId": c.tenant},
+            headers={**headers("supervisor"), "Idempotency-Key": str(uuid4()),
+                "If-Match": f'W/"{snapshot["version"]}"', "If-Actor-Match": "supervisor",
+                "x-correlation-id": str(uuid4())})
+        assert response.status_code == 422, response.text
+        assert "source" in response.json()["detail"]
+    assert effects(c.engine) == before
+    assert [c.workflow.get(iid) for iid in ids] == cases
+    assert all(c.labels.get(iid) is None for iid in ids)
+
+
 def test_priceops_sweep_reads_persisted_store_actuals_without_revenue_override(priceops_native_handoff):
     from dataclasses import replace
 
