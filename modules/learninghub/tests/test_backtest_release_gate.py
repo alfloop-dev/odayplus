@@ -2658,28 +2658,235 @@ def test_receipt_id_shaped_like_latest_pointer_key_is_kept_separate(
             engine.close()
 
 
-def test_durable_receipt_lookup_reads_legacy_id_rows_but_not_latest_pointers(tmp_path):
-    engine, _audit_log, _service, repo = _setup_backend_service(tmp_path, True)
-    try:
-        legacy = BacktestReceipt(
-            receipt_id="legacy-receipt",
-            model_name=DEFAULT_MODEL_NAME,
-            model_version="1.0.0",
-            dataset_snapshot_id="snapshot",
-            code_version="abc",
-            decision_policy_version_id="v1",
-        )
-        # Pre-split layout: both keys in the latest-pointer collection.
-        store = repo._store
-        for key in (f"{DEFAULT_MODEL_NAME}:1.0.0", legacy.receipt_id):
-            store.put(repo._BACKTEST_RECEIPTS, key, legacy, group_key=DEFAULT_MODEL_NAME)
+_LEGACY_RECEIPTS = DurableLearningHubRepository._BACKTEST_RECEIPTS
+_RECEIPTS_BY_ID = DurableLearningHubRepository._BACKTEST_RECEIPTS_BY_ID
+_MIGRATIONS = DurableLearningHubRepository._MIGRATIONS
 
-        assert repo.get_backtest_receipt_by_id(legacy.receipt_id) == legacy
-        assert repo.get_backtest_receipt_by_id(f"{DEFAULT_MODEL_NAME}:1.0.0") is None
-        assert repo.get_backtest_receipt(DEFAULT_MODEL_NAME, "1.0.0") == legacy
-        assert [r.receipt_id for r in repo.list_backtest_receipts(DEFAULT_MODEL_NAME)] == [
-            legacy.receipt_id
+
+def _legacy_receipt(receipt_id, version, *, status=ValidationStatus.PASSED, **kwargs):
+    return BacktestReceipt(
+        receipt_id=receipt_id,
+        model_name=DEFAULT_MODEL_NAME,
+        model_version=version,
+        dataset_snapshot_id="snapshot",
+        code_version="abc",
+        decision_policy_version_id="v1",
+        status=status,
+        **kwargs,
+    )
+
+
+def _legacy_save(store, receipt):
+    """Replay the pre-split save: pointer then ID row in one collection."""
+    for key in (f"{receipt.model_name}:{receipt.model_version}", receipt.receipt_id):
+        store.put(_LEGACY_RECEIPTS, key, receipt, group_key=receipt.model_name)
+
+
+def _strip_to_legacy_layout(engine):
+    """Rewrite an isolated test database into the pre-split layout."""
+    store = SqliteDocumentStore(engine)
+    for receipt_id, receipt in store.list_items(_RECEIPTS_BY_ID):
+        store.put(_LEGACY_RECEIPTS, receipt_id, receipt, group_key=receipt.model_name)
+    with engine.transaction():
+        engine.execute("DELETE FROM durable_documents WHERE collection = ?", (_RECEIPTS_BY_ID,))
+        engine.execute("DELETE FROM durable_documents WHERE collection = ?", (_MIGRATIONS,))
+
+
+def test_legacy_receipt_rows_convert_once_with_reconciliation_report(tmp_path):
+    m = DEFAULT_MODEL_NAME
+    engine = SqliteEngine(str(tmp_path / "legacy.db"))
+    try:
+        store = SqliteDocumentStore(engine)
+        a = _legacy_receipt("legacy-a", "1.0.0")
+        b_old = _legacy_receipt("legacy-b-old", "1.1.0")
+        b_new = _legacy_receipt(
+            "legacy-b-new",
+            "1.1.0",
+            status=ValidationStatus.FAILED,
+            horizon_metrics={4: {"mae": math.nan}},
+        )
+        # D's pointer is later overwritten by C, whose ID has D's pointer shape.
+        d = _legacy_receipt("legacy-d", "1.2.0")
+        c = _legacy_receipt(f"{m}:1.2.0", "1.0.1")
+        # E's ID row is later overwritten by F's pointer: only E's pointer survives.
+        e = _legacy_receipt(f"{m}:1.3.0", "1.0.2")
+        f = _legacy_receipt("legacy-f", "1.3.0")
+        # Same ID re-registered for another version with different evidence.
+        g1 = _legacy_receipt("legacy-g", "1.0.3")
+        g2 = _legacy_receipt("legacy-g", "1.0.4", status=ValidationStatus.FAILED)
+        for receipt in (a, b_old, b_new, d, c, e, f, g1, g2):
+            _legacy_save(store, receipt)
+        # Rows that belong to no key they sit under stay untouched.
+        stray = _legacy_receipt("not-this-key", "9.9.9")
+        store.put(_LEGACY_RECEIPTS, "stray", stray, group_key=m)
+        store.put(_LEGACY_RECEIPTS, "junk", {"not": "a receipt"}, group_key=m)
+        # An ID collection row written before the marker with other evidence.
+        x_legacy = _legacy_receipt("legacy-x", "1.0.5")
+        x_current = _legacy_receipt("legacy-x", "1.0.5", status=ValidationStatus.FAILED)
+        _legacy_save(store, x_legacy)
+        store.put(_RECEIPTS_BY_ID, "legacy-x", x_current, group_key=m)
+        legacy_before = store.list_items(_LEGACY_RECEIPTS)
+
+        # Before conversion only the pre-marker ID row is in the ID collection.
+        assert [k for k, _ in store.list_items(_RECEIPTS_BY_ID)] == ["legacy-x"]
+        assert store.get(_MIGRATIONS, DurableLearningHubRepository._BACKTEST_RECEIPT_ID_MIGRATION) is None
+
+        repo = DurableLearningHubRepository(store)
+        report = repo.reconcile_backtest_receipt_ids()
+
+        assert report["legacy_rows"] == len(legacy_before)
+        assert report["migrated"] == [
+            "legacy-a",
+            "legacy-b-old",
+            "legacy-b-new",
+            f"{m}:1.2.0",  # keeps the ordinal of D's earlier pointer row
+            "legacy-d",
+            f"{m}:1.3.0",
+            "legacy-f",
+            "legacy-g",
         ]
+        assert report["already_present"] == []
+        conflicts = {c["receipt_id"]: c for c in report["conflicts"]}
+        assert set(conflicts) == {"legacy-g", "legacy-x"}
+        assert conflicts["legacy-g"]["legacy_doc_ids"] == [f"{m}:1.0.3"]
+        assert conflicts["legacy-x"]["legacy_doc_ids"] == ["legacy-x"]
+        assert report["unattributed_doc_ids"] == ["stray", "junk"]
+        assert report["mismatched_pointer_doc_ids"] == [f"{m}:1.2.0"]
+
+        # ID readback: every provable receipt, NaN evidence intact.
+        assert repo.get_backtest_receipt_by_id("legacy-a") == a
+        assert repo.get_backtest_receipt_by_id("legacy-b-old") == b_old
+        stored_b_new = repo.get_backtest_receipt_by_id("legacy-b-new")
+        assert stored_b_new.status is ValidationStatus.FAILED
+        assert math.isnan(stored_b_new.horizon_metrics[4]["mae"])
+        assert repo.get_backtest_receipt_by_id("legacy-d") == d
+        assert repo.get_backtest_receipt_by_id(f"{m}:1.2.0") == c
+        assert repo.get_backtest_receipt_by_id(f"{m}:1.3.0") == e
+        assert repo.get_backtest_receipt_by_id("legacy-g") == g2
+        assert repo.get_backtest_receipt_by_id("legacy-x") == x_current
+        # No fallback to the latest-pointer collection.
+        for pointer_or_stray in (f"{m}:1.0.0", f"{m}:1.1.0", "stray", "junk", "not-this-key"):
+            assert repo.get_backtest_receipt_by_id(pointer_or_stray) is None
+
+        # Latest pointers: matched ones read back, overwritten ones fail closed.
+        assert repo.get_backtest_receipt(m, "1.0.0") == a
+        assert repo.get_backtest_receipt(m, "1.1.0").receipt_id == "legacy-b-new"
+        assert repo.get_backtest_receipt(m, "1.0.3") == g1
+        assert repo.get_backtest_receipt(m, "1.2.0") is None
+        assert repo.get_backtest_receipt(m, "1.3.0") == f
+
+        expected_ids = [
+            "legacy-x",
+            "legacy-a",
+            "legacy-b-old",
+            "legacy-b-new",
+            f"{m}:1.2.0",  # keeps the ordinal of D's earlier pointer row
+            "legacy-d",
+            f"{m}:1.3.0",
+            "legacy-f",
+            "legacy-g",
+        ]
+        assert [r.receipt_id for r in repo.list_backtest_receipts(m)] == expected_ids
+        assert [r.receipt_id for r in repo.list_backtest_receipts()] == expected_ids
+        # Originals stay as they were.
+        assert [k for k, _ in store.list_items(_LEGACY_RECEIPTS)] == [k for k, _ in legacy_before]
+
+        # Rerun: same instance, a new instance and a new connection are no-ops.
+        assert repo.reconcile_backtest_receipt_ids() == report
+        assert DurableLearningHubRepository(store).reconcile_backtest_receipt_ids() == report
+        engine_2 = SqliteEngine(str(tmp_path / "legacy.db"))
+        try:
+            repo_2 = DurableLearningHubRepository(SqliteDocumentStore(engine_2))
+            assert repo_2.reconcile_backtest_receipt_ids() == report
+            assert [r.receipt_id for r in repo_2.list_backtest_receipts(m)] == expected_ids
+        finally:
+            engine_2.close()
+        assert len(store.list_items(_RECEIPTS_BY_ID)) == len(expected_ids)
+    finally:
+        engine.close()
+
+
+def test_legacy_reconciliation_rolls_back_as_one_unit(tmp_path, monkeypatch):
+    engine = SqliteEngine(str(tmp_path / "legacy-rollback.db"))
+    try:
+        store = SqliteDocumentStore(engine)
+        for receipt in (
+            _legacy_receipt("legacy-a", "1.0.0"),
+            _legacy_receipt("legacy-b", "1.1.0"),
+        ):
+            _legacy_save(store, receipt)
+        original_put = store.put
+
+        def fail_marker(collection, *args, **kwargs):
+            if collection == _MIGRATIONS:
+                raise RuntimeError("marker write interrupted")
+            return original_put(collection, *args, **kwargs)
+
+        monkeypatch.setattr(store, "put", fail_marker)
+        with pytest.raises(RuntimeError, match="marker write interrupted"):
+            DurableLearningHubRepository(store)
+        assert store.list_items(_RECEIPTS_BY_ID) == []
+        assert store.get(_MIGRATIONS, DurableLearningHubRepository._BACKTEST_RECEIPT_ID_MIGRATION) is None
+
+        monkeypatch.setattr(store, "put", original_put)
+        repo = DurableLearningHubRepository(store)
+        assert repo.reconcile_backtest_receipt_ids()["migrated"] == ["legacy-a", "legacy-b"]
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])
+def test_converted_legacy_history_rejects_superseded_pass_replay(tmp_path, release_type):
+    db = tmp_path / "legacy-release.db"
+    engine = SqliteEngine(str(db))
+    try:
+        audit_log = DurableAuditLog(engine)
+        repo = DurableLearningHubRepository(SqliteDocumentStore(engine))
+        service, repo = _setup_service(repo, audit_log=audit_log)
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+        passed = repo.get_backtest_receipt(name, version)
+        assert passed.passed
+        failed = _submit_backtest_via_entry(
+            service,
+            entry="evaluate_backtest",
+            model_name=name,
+            model_version=version,
+            dataset_snapshot_id=candidate.dataset_snapshot_id,
+            code_version=candidate.git_sha,
+            decision_policy=policy,
+            receipt_id="failed-legacy",
+            horizon_metrics={4: {"mae": math.nan}},
+        )
+        assert failed.status is ValidationStatus.FAILED
+        _strip_to_legacy_layout(engine)
+    finally:
+        engine.close()
+
+    engine = SqliteEngine(str(db))
+    try:
+        audit_log = DurableAuditLog(engine)
+        repo = DurableLearningHubRepository(SqliteDocumentStore(engine))
+        service, repo = _setup_service(repo, audit_log=audit_log)
+        report = repo.reconcile_backtest_receipt_ids()
+        assert passed.receipt_id in report["migrated"]
+        assert failed.receipt_id in report["migrated"]
+        assert report["conflicts"] == []
+
+        replay = service.register_backtest_receipt(replace(passed))
+        assert replay.receipt_id == passed.receipt_id
+        assert len(audit_log.list_events(correlation_id=passed.receipt_id)) == 1
+        latest = repo.get_backtest_receipt(name, version)
+        assert latest.receipt_id == failed.receipt_id and not latest.passed
+        with pytest.raises(LearningHubError, match="backtest gate failed"):
+            _request_release(
+                service, **_release_kwargs(name, version, release_type, "approval-legacy")
+            )
+        for alias in (ModelAlias.PRODUCTION, ModelAlias.CANARY):
+            current = repo.get_alias(name, alias)
+            assert current is None or current.version != version
     finally:
         engine.close()
 
