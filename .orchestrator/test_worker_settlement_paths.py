@@ -331,7 +331,7 @@ class WorkerSettlementPathTests(unittest.TestCase):
             self._settle(supervisor.poll_workers, worker),
         )
 
-    def test_refused_protected_resume_fails_the_worker_instead_of_waiting(self) -> None:
+    def test_refused_protected_resume_settles_only_after_original_runner_exits(self) -> None:
         """A protected session whose sandbox cannot be re-proven is never resumed bare."""
         worker = self._worker(status="waiting_approval", session_id="sess-1", last_approval_id=None)
 
@@ -349,6 +349,14 @@ class WorkerSettlementPathTests(unittest.TestCase):
             mock.patch.object(supervisor, "resume_claude_worker", side_effect=refuse) as resume,
         ):
             state, activity = self._run_settlement(supervisor.poll_workers, worker, pid_alive=True)
+
+            tracked = state["workers"]["run-1"]
+            self.assertEqual(tracked["status"], "waiting_approval")
+            self.assertEqual(tracked["protected_resume_refused"], "protected_paths drifted")
+            self.assertNotIn(state["queue"]["events"]["evt-1"]["status"], {"completed", "failed", "done"})
+            self.assertFalse(any(call.args[1].get("type") in {"worker_failed", "worker_resumed"}
+                                 for call in activity.call_args_list))
+            state, activity = self._run_settlement(supervisor.poll_workers, tracked, pid_alive=False)
 
         resume.assert_called_once()
         settled = state["workers"]["run-1"]
