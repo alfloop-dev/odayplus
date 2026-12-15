@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -410,7 +411,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 "branch": f"task/{task['id']}", "base_branch": "dev",
                 "remote_sha": self.HEAD, "source_head": self.HEAD, "source_base": "b" * 40,
                 "submitted_by": self.OWNER, "source_authors": [self.OWNER],
-                "submitted_at": "2026-12-14T13:00:00Z",
+                "submitted_at": "2026-12-14T13:00:00Z", "verified_at": "2026-12-14T13:00:00Z",
             }
             state["handoffs"].append({
                 "task_id": task["id"], "from": self.OWNER, "to": self.OLD, "message": "Please review",
@@ -453,6 +454,15 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         supervisor.poll_workers(self.config, runtime, provider_report=report)
         supervisor.reconcile_queue_records(self.config, runtime)
         supervisor.prune_event_queue(self.config, runtime)
+
+    def last_run(self, runtime: dict[str, Any]) -> dict[str, Any]:
+        return [worker for worker in runtime["workers"].values() if worker["task_id"] == self.TASK][-1]
+
+    def exits(self, runtime: dict[str, Any]) -> None:
+        """The process behind the last run ends with exit code 0, as its runner reports it."""
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        self.last_run(runtime).update(pid=ended.pid, runner_status="completed", exit_code=0)
 
     def restarted(self, runtime: dict[str, Any], *, lost: bool) -> dict[str, Any]:
         runtime = json.loads(json.dumps(runtime))
@@ -541,6 +551,71 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                     self.tick(runtime)
                 self.assertEqual(self.agents(self.TASK), [self.OLD, self.OWNER])
                 self.assertNotIn((self.TASK, self.OLD), {row[:2] for row in self.queued()})
+
+    def test_a_preliminary_review_is_not_repeated_on_its_head_before_ci_is_green(self) -> None:
+        # How the reviewer was started: by the dispatcher after a reassignment, or
+        # by either of the two wakes that are queued together without one.
+        for started_by in ("review_ready_dispatch", "status:review", "handoff_pending"):
+            for watcher, lost in ((True, False), (True, True), (False, False)):
+                with self.subTest(started_by=started_by, watcher=watcher, watcher_state_lost=lost):
+                    self.fresh()
+                    ai_status.task_pr_ci_status.return_value = ("OPEN", "pending")
+                    runtime = self.board(watcher=watcher)
+                    # A second review would hold the only slot the dispatcher counts.
+                    self.edit(lambda state, _task: state.update({
+                        "tasks": [t for t in state["tasks"] if t["id"] == self.TASK],
+                        "handoffs": [h for h in state["handoffs"] if h["task_id"] == self.TASK],
+                    }))
+                    self.scan(runtime, replay=True)
+                    reviewer = self.OLD
+                    if started_by == "review_ready_dispatch":
+                        reviewer = self.NEW
+                        self.assign(self.TASK, self.OWNER, reviewer)
+                    else:
+                        events = runtime_state.load_event_queue(self.config)
+                        first = next(e for e in events if (e["task_id"], e["reason"]) == (self.TASK, started_by))
+                        runtime_state.replace_event_queue(
+                            self.config, original_events=events,
+                            retained_events=[first, *(e for e in events if e is not first)],
+                        )
+                    self.tick(runtime)
+                    started = [(self.TASK, reviewer, started_by)]
+                    self.assertEqual([row for row in self.launched if row[0] == self.TASK], started)
+
+                    # The note ends the need for another run, not the run that wrote it.
+                    self.command(reviewer, "pre_review", self.TASK, self.HEAD, "No blocking finding")
+                    self.tick(runtime, replay=True)
+                    self.assertEqual((self.last_run(runtime)["status"], self.terminated), ("running", []))
+                    self.exits(runtime)
+                    self.tick(runtime)
+                    self.assertEqual([row for row in self.launched if row[0] == self.TASK], started)
+                    run = self.last_run(runtime)
+                    self.assertEqual(run["status"], "completed", run.get("last_error"))
+
+                    for _round in range(3):
+                        self.sync()
+                        self.tick(runtime)
+                    runtime = self.restarted(runtime, lost=lost)
+                    for replay in (True, False, False):
+                        self.tick(runtime, replay=replay)
+                    self.assertEqual([row for row in self.launched if row[0] == self.TASK], started)
+                    self.assertNotIn(self.TASK, {row[0] for row in self.queued()})
+                    self.assertIsNotNone(worker_failure_policy._execution_authority_refusal(self.config, run))
+
+                    # Green CI on the same head is what the formal review waited for.
+                    ai_status.task_pr_ci_status.return_value = ("OPEN", "success")
+                    for replay in (False, True, False):
+                        self.tick(runtime, replay=replay)
+                    self.assertEqual(self.agents(self.TASK), [reviewer, reviewer])
+                    self.command(reviewer, "approve", self.TASK, "Approved")
+                    self.exits(runtime)
+                    for replay in (False, True, False):
+                        self.tick(runtime, replay=replay)
+                    # The approval's own handoff reaches the owner; the review is over.
+                    self.assertEqual(
+                        self.agents(self.TASK), [reviewer, reviewer, *([self.OWNER] if watcher else [])]
+                    )
+                    self.assertEqual(self.terminated, [])
 
     def test_a_handoff_wake_answers_only_for_the_handoff_it_was_queued_for(self) -> None:
         runtime = self.board()

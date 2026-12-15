@@ -5866,6 +5866,17 @@ def stale_dispatch_skip_message(
         stale_reason = stale_role_notification_reason(
             config, event, task_map, getattr(task_map, "pending_handoff_keys", frozenset())
         )
+        task = task_map.get(str(event.get("task_id") or "")) or {}
+        if not stale_reason and str(task.get("status") or "").lower() in normalized_status_set(
+            ready_dispatch_settings(config).get("review_statuses"), ["review"]
+        ):
+            # Starting this wake starts a review, so it needs what a review dispatch
+            # needs: one the dispatcher would not start now (a head already reviewed
+            # provisionally, CI not green) is left to it. The wake's own key is not a
+            # dispatch signature and is not compared as one.
+            return stale_dispatch_skip_message(
+                config, {**event, "reason": REASON_REVIEW_READY, "event_key": ""}, task_map
+            )
         # A pending handoff can outlive its addressee's role. `poll_workers` ends a
         # run by this same predicate, so starting one it rejects only wakes the
         # wrong agent.
