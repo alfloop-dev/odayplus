@@ -18,10 +18,17 @@ durable repositories against the same on-disk SQLite file.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+import os
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid5
 
 import pytest
+from fastapi.testclient import TestClient
+from mlflow.tracking import MlflowClient
 
+from apps.api.oday_api.main import create_app
 from models.shared_ml import (
     ArtifactKind,
     InMemoryArtifactStore,
@@ -33,6 +40,7 @@ from models.shared_ml import (
     ModelStage,
     ModelVersion,
     SegmentMetric,
+    ValidationRun,
     artifact_uri,
     build_model_registry_evidence,
     compute_content_digest,
@@ -43,6 +51,26 @@ from modules.learninghub import (
     ReleaseType,
     run_learninghub_release,
 )
+from modules.learninghub.application.release import (
+    ModelReleaseDecision,
+    _model_card_checksum,
+)
+from modules.learninghub.domain.dataset_snapshot import (
+    DatasetSnapshotError,
+    PointInTimeViolation,
+)
+from modules.learninghub.infrastructure.mlflow_adapter import (
+    MlflowAliasSynchronizationError,
+    release_governance_values,
+)
+from product_ops.modeling.contracts import MODEL_SPECS, DataBounds
+from product_ops.modeling.install_views import (
+    ELIGIBILITY_PREREQUISITE_SQL,
+    ModelReadyViewInstaller,
+)
+from product_ops.modeling.release import prepare_model_rows
+from product_ops.modeling.storage import ModelReadyDataError, PostgresModelReadySource
+from shared.auth import Role
 from shared.governance import default_model_performance_drift_policy
 from shared.infrastructure.persistence import (
     DurableArtifactStore,
@@ -51,7 +79,16 @@ from shared.infrastructure.persistence import (
     SqliteDocumentStore,
     SqliteEngine,
 )
+from tests.integration._authz import auth_headers
 from tests.integration._model_publish_flag_fixture import enable_model_publish
+from tests.integration.test_model_ready_geo_views import (
+    FUTURE_H3_INDEX,
+    H3_INDEX,
+    ORIGIN,
+    _install_minimal_authoritative_schema,
+    _PsycopgInstallationClient,
+    _seed_point_in_time_history,
+)
 
 MODEL_NAME = "forecast_revenue_interval"
 SNAPSHOT_TIME = datetime(2026, 6, 27, 8, 0, tzinfo=UTC)
@@ -59,8 +96,18 @@ PREDICTION_TIME = datetime(2026, 6, 27, 9, 0, tzinfo=UTC)
 
 
 @pytest.fixture
-def db_path(tmp_path) -> str:
+def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.chdir(tmp_path)
     return str(tmp_path / "model_registry.sqlite3")
+
+
+def _mlflow_db_path(db_path: str) -> Path:
+    path = Path(db_path)
+    return path.with_name(f"{path.stem}.mlflow.sqlite3")
+
+
+def _mlflow_sqlite_uri(db_path: str) -> str:
+    return f"sqlite:///{_mlflow_db_path(db_path)}"
 
 
 def _rows() -> list[dict[str, object]]:
@@ -210,9 +257,22 @@ def _build_durable(db_path: str) -> tuple[SqliteEngine, LearningHubService, Dura
     engine = SqliteEngine(db_path)
     store = SqliteDocumentStore(engine)
     repository = DurableLearningHubRepository(store)
+    mlflow_uri = _mlflow_sqlite_uri(db_path)
+    mlflow_client = MlflowClient(tracking_uri=mlflow_uri, registry_uri=mlflow_uri)
+    experiment_name = "oday-plus-learninghub"
+    if mlflow_client.get_experiment_by_name(experiment_name) is None:
+        mlflow_client.create_experiment(
+            experiment_name,
+            artifact_location=(Path(db_path).parent / "mlruns").resolve().as_uri(),
+        )
     service = LearningHubService(
         repository=repository,
-        registry=MlflowRegistryAdapter(repository),
+        registry=MlflowRegistryAdapter(
+            repository,
+            tracking_uri=mlflow_uri,
+            experiment_name=experiment_name,
+            client=mlflow_client,
+        ),
         audit_log=DurableAuditLog(engine),
     )
     return engine, service, DurableArtifactStore(store)
@@ -480,3 +540,950 @@ def test_registry_evidence_manifest_is_audit_complete(db_path) -> None:
     assert entry["artifacts"][0]["content_digest"] == compute_content_digest(
         _artifact_bytes("1.0.0")
     )
+
+
+def assert_opening_only_cohort_registry_gaps(connection, bundle, db_path: str) -> dict:
+    """Read the actual 360-store backfill DB; never substitute the 3-row cohort.
+
+    Called after the official CLI replay/640-lineage assertions in the PG test.
+    Opening authority is present, but that does not create geography, settled
+    order windows, eligible training rows, or a registered model.
+    """
+    client = _PsycopgInstallationClient(connection)
+    ModelReadyViewInstaller(client).install()
+    counts = client.query_one(
+        ELIGIBILITY_PREREQUISITE_SQL + " WHERE store.tenant_id = ?",
+        (bundle.sitescore_spec.tenant_id,),
+    )
+    assert counts["total_store_rows"] == counts["stores_with_opened_on"] == 360
+    assert counts["stores_missing_address"] == counts["stores_missing_format"] == 360
+    assert counts["successful_twd_transaction_rows"] == 0
+    assert counts["sitescore_anchor_prerequisite_rows"] == counts["heatzone_cell_prerequisite_rows"] == 0
+    source = PostgresModelReadySource(client)
+    start = min(opened for _, _, opened in bundle.schedule)
+    end = max(opened for _, _, opened in bundle.schedule) + timedelta(days=1)
+    bounds = DataBounds(
+        start=datetime.combine(start, datetime.min.time(), tzinfo=UTC),
+        end=datetime.combine(end, datetime.min.time(), tzinfo=UTC), max_rows=1000,
+    )
+    gaps = {"label": "SIMULATED", "opening_store_count": 360, "prerequisites": counts, "models": {}}
+    engine, service, _ = _build_durable(db_path)
+    try:
+        for model_key in ("sitescore", "heatzone"):
+            spec = MODEL_SPECS[model_key]
+            inventory = source.inventory(spec)
+            assert inventory.eligible_row_count == inventory.labeled_row_count == 0
+            assert not inventory.ready
+            with pytest.raises(ModelReadyDataError, match="not trainable; missing eligible labeled rows") as failure:
+                source.load(spec, bounds)
+            durable = service.repository.list_model_versions(spec.model_name)
+            remote = service.registry._require_client().search_model_versions(
+                f"name = '{spec.model_name}'"
+            )
+            assert not durable and not remote
+            gaps["models"][model_key] = {
+                "relation": spec.relation, "inventory": inventory.to_dict(),
+                "load_failure": str(failure.value),
+                "eligible_rows": inventory.eligible_row_count, "minimum_training_rows": spec.minimum_rows,
+                "durable_versions": len(durable), "mlflow_versions": len(remote),
+                "missing": ["POINT_IN_TIME_GEOGRAPHY", "STORE_FORMAT", "AUTHORITATIVE_ORDER_WINDOWS",
+                            "TRAINING_DATASET", "TRAINED_ARTIFACT", "REGISTRY_VERSION"],
+            }
+    finally:
+        engine.close()
+    Path(db_path).with_suffix(".gaps.json").write_text(
+        json.dumps(gaps, sort_keys=True, indent=2), encoding="utf-8",
+    )
+    return gaps
+
+
+@pytest.fixture
+def geographic_source(intake_blank_db, model_key: str):
+    """Real installed SQL -> load -> prepare; only THREE eligible rows per model.
+
+    This causal source cohort is separate from the 360 opening-only cohort.
+    The expected ledger comes from the named source records, not from rebuilding
+    the prepared rows (or echoing a query of the view being checked).
+    """
+    spec = MODEL_SPECS[model_key]
+    namespace = UUID("f58c8d6c-baa1-4e58-9984-383fb725cd8a")
+    start = datetime(2025, 4, 1, tzinfo=UTC)
+    cutoff = datetime(2026, 1, 1, tzinfo=UTC)
+    bounds = DataBounds(start=start, end=start + timedelta(days=1), max_rows=100)
+    source_inventory = [
+        {
+            "tenant": str(uuid5(namespace, f"tenant:{name}")),
+            "store": str(uuid5(namespace, f"store:{name}:{role}")),
+            "source_store_id": f"SIMULATED-{name}-{role}",
+            "opened_on": ORIGIN if role == "target" else datetime(2024, 1, 1).date(),
+        }
+        for name in ("a", "b", "c") for role in ("prior", "target")
+    ]
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        _seed_point_in_time_history(connection)
+        for item in source_inventory:
+            connection.execute(
+                "UPDATE core.stores SET source_store_id = %s WHERE store_id = %s",
+                (item["source_store_id"], item["store"]),
+            )
+        actual_inventory = {
+            (str(tenant), str(store), source_store, opened)
+            for tenant, store, source_store, opened in connection.execute(
+                "SELECT tenant_id, store_id, source_store_id, opened_on FROM core.stores"
+            )
+        }
+        assert actual_inventory == {
+            (item["tenant"], item["store"], item["source_store_id"], item["opened_on"])
+            for item in source_inventory
+        }
+        # Read historical spatial scope from the source, not today's mutable
+        # address or the prepared row. The future move must remain invisible.
+        source_h3 = {
+            (str(tenant), str(store)): h3
+            for tenant, store, h3 in connection.execute(
+                """SELECT DISTINCT ON (g.tenant_id, g.store_id)
+                          g.tenant_id, g.store_id, g.h3_res_9
+                   FROM data_plane.place_geography g
+                   JOIN data_plane.ingestion_runs r ON r.run_id = g.run_id
+                   WHERE g.valid_from < %s AND g.observed_at < %s
+                     AND r.finished_at < %s AND r.status = 'SUCCEEDED'
+                   ORDER BY g.tenant_id, g.store_id, g.valid_from DESC, g.observed_at DESC""",
+                (start, start, start),
+            )
+        }
+        assert source_h3 == {(item["tenant"], item["store"]): H3_INDEX for item in source_inventory}
+        client = _PsycopgInstallationClient(connection)
+        ModelReadyViewInstaller(client).install()
+        source = PostgresModelReadySource(client)
+        loaded = replace(source.load(spec, bounds), as_of_time=cutoff)
+        prepared = prepare_model_rows(spec, loaded)
+        replay = prepare_model_rows(spec, replace(source.load(spec, bounds), as_of_time=cutoff))
+        assert prepared == replay
+        # The formal preparation path rejects future origins before admission.
+        future = dict(loaded.rows[0], prediction_origin_time=cutoff + timedelta(hours=1))
+        with pytest.raises(ModelReadyDataError, match="must not exceed training as_of_time"):
+            prepare_model_rows(spec, replace(loaded, rows=(future,)))
+
+    expected = {}
+    for name, amount in (("a", 900.0), ("b", 200_000.0), ("c", 0.0)):
+        tenant = str(uuid5(namespace, f"tenant:{name}"))
+        target = str(uuid5(namespace, f"store:{name}:target"))
+        key = (
+            f"{tenant}:{target}:{start.isoformat()}" if model_key == "sitescore"
+            else f"{tenant}:{H3_INDEX}:2025-04-01:{start.isoformat()}"
+        )
+        # Identity and order snapshots in the source ledger. No future move
+        # or other tenant may contaminate this set, including zero outcomes.
+        names = [f"snapshot:{name}:prior:core.stores", f"geography:{name}:prior:initial", f"snapshot:{name}-prior"]
+        if model_key == "sitescore" or name != "c":
+            names += [f"snapshot:{name}:target:core.stores", f"geography:{name}:target:initial"]
+        if name != "c":
+            names += [f"snapshot:{name}-label"]
+        expected[key] = {
+            "tenant": tenant,
+            "h3_index": source_h3[(tenant, target)],
+            "sources": {str(uuid5(namespace, source_name)) for source_name in names}
+            | {f"postgres:{spec.relation}:sha256:{loaded.query_sha256}"},
+            "label": amount,
+            "maturity": start + timedelta(days=90 if model_key == "sitescore" else 28),
+        }
+    assert len(loaded.rows) == len(prepared) == len(expected) == 3
+    return {
+        "rows": [row.mapping for row in prepared],
+        "expected": expected,
+        "cutoff": cutoff,
+        "origin": start,
+    }
+
+
+def _prepare_spec_candidate(
+    service: LearningHubService,
+    artifact_store: DurableArtifactStore,
+    *,
+    model_key: str,
+    version: str,
+    rows: list[dict[str, object]],
+) -> tuple[ModelVersion, object, object, ValidationRun]:
+    spec = MODEL_SPECS[model_key]
+    snapshot = service.register_dataset_snapshot(rows, dataset_snapshot_id=None)
+    policy = default_model_performance_drift_policy()
+    # Deterministic lifecycle inputs, not fitted-model quality measurements.
+    # The source cohort is below minimum_rows=200; do not inflate its count.
+    metrics = {"normalized_mae": 0.14, "p80_coverage": 0.80}
+    segment = str(rows[0]["features"][spec.segment_column])
+    baseline_metrics = {"normalized_mae": 0.22, "p80_coverage": 0.72}
+    thresholds = (
+        MetricThreshold("normalized_mae", max_value=spec.max_normalized_mae),
+        MetricThreshold("p80_coverage", min_value=spec.min_p80_coverage),
+    )
+    validation = service.validate_candidate(
+        model_name=spec.model_name,
+        model_version=version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        metrics=metrics,
+        baseline_metrics=baseline_metrics,
+        thresholds=thresholds,
+        segment_metrics=(
+            SegmentMetric(
+                segment_name=spec.segment_column,
+                segment_value=segment,
+                metrics={"normalized_mae": 0.14},
+                record_count=len(rows),
+            ),
+        ),
+        calibration_summary={"p80_coverage": 0.80},
+        decision_policy=policy,
+    )
+    assert validation.passed
+    service.evaluate_backtest(
+        model_name=spec.model_name,
+        model_version=version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        code_version="sha-sitescore-seed-001",
+        metrics=metrics,
+        baseline_metrics=baseline_metrics,
+        thresholds=thresholds,
+        decision_policy=policy,
+        calibration_summary={"p80_coverage": 0.80},
+    )
+    payload = f"{spec.model_name}::{version}::{snapshot.dataset_snapshot_id}".encode()
+    record = artifact_store.put_artifact(
+        model_name=spec.model_name,
+        version=version,
+        kind=ArtifactKind.MODEL,
+        data=payload,
+        content_type="application/octet-stream",
+        metadata={"dataset_snapshot_id": snapshot.dataset_snapshot_id},
+    )
+    card = ModelCard(
+        model_name=spec.model_name,
+        model_version=version,
+        owner="ml-platform",
+        risk_level=ModelRiskLevel.R4,
+        intended_use=spec.intended_use,
+        not_intended_use=spec.not_intended_use,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        validation_run_id=validation.validation_run_id,
+        feature_set_id=spec.feature_set_id,
+        label_set_id=spec.label_set_id,
+        training_period="2025-04-01/2025-06-30",
+        validation_period="SIMULATED lifecycle metrics; no training/holdout executed",
+        algorithm=spec.algorithm,
+        baseline="temporal_training_mean",
+        metrics_summary=metrics,
+        segment_metrics=(
+            {"segment_name": spec.segment_column, "segment_value": segment, "normalized_mae": 0.14},
+        ),
+        calibration_summary={"p80_coverage": 0.80},
+        explainability_method="model-native-feature-attribution",
+        limitations=("SIMULATED 3-row SQL cohort; registry lifecycle only, not model quality",),
+        known_biases=("small sample simulated cohort",),
+        rollback_conditions=("normalized_mae exceeds threshold",),
+        approvals=(ModelCardApproval(approver="reviewer-a", role="model-review-board"),),
+    )
+    mv = ModelVersion(
+        model_name=spec.model_name,
+        version=version,
+        artifact_uri=record.uri,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        feature_schema_version=spec.feature_schema_version,
+        label_version=spec.label_version,
+        metrics=metrics,
+        run_id=f"sim-run-{model_key}-{version}",
+        git_sha="sha-sitescore-seed-001",
+        monitoring_config={"artifact_sha256": record.content_digest},
+    )
+    registered = service.register_model_version(
+        model_version=mv,
+        model_card=card,
+        validation_run=validation,
+    )
+    return registered, record, snapshot, validation
+
+
+def _verify_registry_readback_against_source(
+    repo: DurableLearningHubRepository,
+    registry: MlflowRegistryAdapter,
+    raw,
+    *,
+    model_key: str,
+    version: str,
+    source,
+    expected_snapshot_id: str,
+    expected_artifact_digest: str,
+    expected_validation_run_id: str,
+    release: ModelReleaseDecision | None = None,
+):
+    """Reconcile persisted model evidence with its source and its own version.
+
+    Every object is reread from durable storage. ``release`` is the decision
+    returned by the release command: once given, the governance projection is
+    rebuilt from the reread card and validation run, never from the projection
+    under test, and must match both the durable version and the MLflow tags.
+    """
+    spec = MODEL_SPECS[model_key]
+    expected = source["expected"]
+
+    durable = repo.get_model_version(spec.model_name, version)
+    remote = registry._to_domain(raw)
+    card = repo.get_model_card(spec.model_name, version)
+    if durable is None or card is None:
+        raise ValueError(f"missing durable model version or card for {spec.model_name}:{version}")
+    validation = repo.get_validation_run(card.validation_run_id)
+    if validation is None or not validation.passed:
+        raise ValueError(f"missing passed validation run for {spec.model_name}:{version}")
+    # Versions may share one dataset snapshot, so a passing run on the same
+    # dataset is not evidence for this version.
+    for owner, name, model_version in (
+        ("durable model", durable.model_name, durable.version),
+        ("MLflow model", remote.model_name, remote.version),
+        ("model card", card.model_name, card.model_version),
+        ("validation run", validation.model_name, validation.model_version),
+    ):
+        if (name, model_version) != (spec.model_name, version):
+            raise ValueError(
+                f"{owner} belongs to {name}:{model_version}, not {spec.model_name}:{version}"
+            )
+    if not (card.validation_run_id == validation.validation_run_id == expected_validation_run_id):
+        raise ValueError(
+            f"validation_run_id mismatch for {spec.model_name}:{version}: "
+            f"{card.validation_run_id} != {expected_validation_run_id}"
+        )
+
+    persisted_dataset = repo.get_dataset_snapshot(durable.dataset_snapshot_id)
+    if persisted_dataset is None:
+        raise ValueError(
+            f"missing dataset snapshot {durable.dataset_snapshot_id} for {spec.model_name}:{version}"
+        )
+
+    actual_keys = {record.entity_id for record in persisted_dataset.records}
+    if actual_keys != set(expected) or len(persisted_dataset.records) != len(expected):
+        raise ValueError(f"source entity/time inventory mismatch for {spec.model_name}:{version}")
+    expected_sources = set().union(*(item["sources"] for item in expected.values()))
+    if set(persisted_dataset.source_snapshot_ids) != expected_sources:
+        raise ValueError(f"source snapshot/version mismatch for {spec.model_name}:{version}")
+    for record in persisted_dataset.records:
+        item = expected[record.entity_id]
+        if set(record.source_snapshot_ids) != item["sources"]:
+            raise ValueError("per-entity source snapshot/version mismatch")
+        if str(record.features["tenant_id"]) != item["tenant"]:
+            raise ValueError("tenant inventory mismatch")
+        if record.features.get("h3_index") != item["h3_index"]:
+            raise ValueError("source H3 scope mismatch")
+        if record.labels != {spec.label_name: item["label"]}:
+            raise ValueError("source label mismatch")
+        if (record.prediction_origin_time != source["origin"]
+                or record.label_maturity_time != item["maturity"]
+                or record.training_as_of_time != source["cutoff"]):
+            raise ValueError("source observation window mismatch")
+        if "horizon_weeks" in record.features:
+            raise ValueError("fabricated geographic horizon")
+
+    observed_dataset_ids = {
+        "durable": durable.dataset_snapshot_id,
+        "remote": remote.dataset_snapshot_id,
+        "mlflow_tag": raw.tags.get(registry._tag("dataset_snapshot_id")),
+        "model_card": card.dataset_snapshot_id,
+        "validation": validation.dataset_snapshot_id,
+    }
+    if any(value != expected_snapshot_id for value in observed_dataset_ids.values()):
+        raise ValueError(
+            f"dataset_snapshot_id mismatch for {spec.model_name}:{version}: "
+            f"{observed_dataset_ids} != {expected_snapshot_id}"
+        )
+
+    if persisted_dataset.view_versions != {spec.relation.removeprefix('model_ready.'): spec.expected_view_version}:
+        raise ValueError(f"unexpected view versions: {persisted_dataset.view_versions}")
+    if raw.tags.get(registry._tag("artifact_sha256")) != expected_artifact_digest:
+        raise ValueError("artifact_sha256 tag mismatch")
+    governance = release_governance_values(durable)
+    if release is None:
+        if any(governance.values()):
+            raise ValueError(f"unreleased {spec.model_name}:{version} carries release governance")
+    else:
+        expected_governance = {
+            "release_id": release.release_id,
+            "release_revision": str(release.release_revision),
+            "approval_id": release.approval_id,
+            "release_scope": release.scope,
+            "requested_by": release.requested_by,
+            "release_approved_by": release.approved_by,
+            "model_card_checksum": _model_card_checksum(card),
+            "validation_run_id": validation.validation_run_id,
+            "validation_status": validation.status.value,
+        }
+        drift = sorted(
+            key for key, value in expected_governance.items() if governance[key] != value
+        )
+        if release.to_version != version or drift:
+            raise ValueError(f"release governance mismatch for {spec.model_name}:{version}: {drift}")
+        registry.assert_release_governance(
+            model_name=spec.model_name, version=version, expected=expected_governance,
+        )
+    # The runtime loads MLflow's JSON config, which the top-level tags checked
+    # above do not cover, and admission compares it whole with the durable one.
+    remote_governance = release_governance_values(remote)
+    remote_drift = sorted(
+        key for key, value in governance.items() if remote_governance[key] != value
+    )
+    if remote_drift:
+        raise ValueError(
+            f"remote governance mismatch for {spec.model_name}:{version}: {remote_drift}"
+        )
+    if dict(remote.monitoring_config) != dict(durable.monitoring_config):
+        raise ValueError(f"remote monitoring_config mismatch for {spec.model_name}:{version}")
+    return durable, remote, card, validation, persisted_dataset
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_sitescore_and_heatzone_dual_registry_readback_survives_restart(
+    geographic_source,
+    db_path: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_key: str,
+) -> None:
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://external-shared-mlflow.invalid")
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://external-shared-registry.invalid")
+    mlflow_uri = _mlflow_sqlite_uri(db_path)
+
+    spec = MODEL_SPECS[model_key]
+    version = "sim-202612-v1"
+    rows = geographic_source["rows"]
+
+    engine1, service1, artifacts1 = _build_durable(db_path)
+    try:
+        registry1 = service1.registry
+        assert isinstance(registry1, MlflowRegistryAdapter)
+        assert registry1.tracking_uri == mlflow_uri
+        assert registry1._require_client().tracking_uri == mlflow_uri
+        assert registry1._require_client()._registry_uri == mlflow_uri
+
+        registered, record, dataset_snapshot, validation = _prepare_spec_candidate(
+            service1,
+            artifacts1,
+            model_key=model_key,
+            version=version,
+            rows=rows,
+        )
+        assert registered.stage is ModelStage.DEV
+        assert not registered.aliases
+        assert dataset_snapshot.entity_count == 3
+        # Exact replay binds the same keys, query lineage, and mature windows.
+        replay = service1.register_dataset_snapshot(rows)
+        assert replay.dataset_snapshot_id == dataset_snapshot.dataset_snapshot_id
+        assert replay.records == dataset_snapshot.records
+        assert _mlflow_db_path(db_path).is_file()
+        assert _mlflow_db_path(db_path).parent == tmp_path
+    finally:
+        engine1.close()
+
+    # Simulated restart: reopen durable SQLite + local MLflow SQLite backend with external env still set.
+    engine2, service2, artifacts2 = _build_durable(db_path)
+    try:
+        assert os.environ["MLFLOW_TRACKING_URI"] == "https://external-shared-mlflow.invalid"
+        assert os.environ["MLFLOW_REGISTRY_URI"] == "https://external-shared-registry.invalid"
+        repo = service2.repository
+        registry = service2.registry
+        assert isinstance(registry, MlflowRegistryAdapter)
+        assert registry.tracking_uri == mlflow_uri
+        assert registry._require_client().tracking_uri == mlflow_uri
+        assert registry._require_client()._registry_uri == mlflow_uri
+
+        match = registry._find_model_version(spec.model_name, version)
+        assert match is not None
+        fresh_client = MlflowClient(tracking_uri=mlflow_uri, registry_uri=mlflow_uri)
+        raw = fresh_client.get_model_version(spec.model_name, str(match.version))
+
+        durable, remote, card, _validation, persisted_dataset = (
+            _verify_registry_readback_against_source(
+                repo,
+                registry,
+                raw,
+                model_key=model_key,
+                version=version,
+                source=geographic_source,
+                expected_snapshot_id=dataset_snapshot.dataset_snapshot_id,
+                expected_artifact_digest=record.content_digest,
+                expected_validation_run_id=validation.validation_run_id,
+            )
+        )
+        assert persisted_dataset.entity_count == 3
+        assert durable.stage == remote.stage == ModelStage.DEV
+        assert raw.status == "READY"
+        assert raw.current_stage == "None"
+        assert not raw.aliases and not durable.aliases
+        for field in (
+            "model_id",
+            "artifact_uri",
+            "dataset_snapshot_id",
+            "feature_schema_version",
+            "label_version",
+            "metrics",
+            "run_id",
+            "git_sha",
+        ):
+            assert getattr(durable, field) == getattr(remote, field)
+        assert raw.source == durable.artifact_uri
+        assert raw.run_id and raw.run_id == raw.tags[registry._tag("mlflow_run_id")]
+        assert card.is_complete and card.dataset_snapshot_id == durable.dataset_snapshot_id
+        assert artifacts2.verify(record.artifact_id)
+    finally:
+        engine2.close()
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_geographic_readback_rejects_same_count_identity_and_source_corruption(
+    geographic_source, db_path: str, model_key: str,
+) -> None:
+    spec = MODEL_SPECS[model_key]
+    engine, service, artifacts = _build_durable(db_path)
+    try:
+        version, artifact, snapshot, validation = _prepare_spec_candidate(
+            service, artifacts, model_key=model_key, version="sim-source-check",
+            rows=geographic_source["rows"],
+        )
+        registry = service.registry
+        raw = registry._find_model_version(spec.model_name, version.version)
+        original = snapshot.records[0]
+        for damaged, message in (
+            (replace(original, entity_id="wrong-tenant:wrong-store-or-cell:wrong-date"), "entity/time inventory"),
+            (replace(original, source_snapshot_ids=("wrong-source-v1",)), "source snapshot/version"),
+            (replace(original, features={**original.features, "tenant_id": "other-tenant"}), "tenant inventory"),
+            (replace(original, features={**original.features, "h3_index": FUTURE_H3_INDEX}), "source H3 scope"),
+            (replace(original, labels={spec.label_name: -1.0}), "source label"),
+        ):
+            # Simulate durable corruption with identical row count and matching
+            # model/card/MLflow dataset IDs: comparing the two registries alone
+            # must not be mistaken for source reconciliation.
+            service.repository.save_dataset_snapshot(replace(
+                snapshot, records=(damaged, *snapshot.records[1:]),
+            ))
+            with pytest.raises(ValueError, match=message):
+                _verify_registry_readback_against_source(
+                    service.repository, registry, raw, model_key=model_key,
+                    version=version.version, source=geographic_source,
+                    expected_snapshot_id=snapshot.dataset_snapshot_id,
+                    expected_artifact_digest=artifact.content_digest,
+                    expected_validation_run_id=validation.validation_run_id,
+                )
+        service.repository.save_dataset_snapshot(snapshot)
+    finally:
+        engine.close()
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_real_geographic_rows_reject_ten_admission_counterexamples_without_traces(
+    geographic_source, db_path: str, model_key: str,
+) -> None:
+    row = geographic_source["rows"][0]
+    origin, maturity = row["prediction_origin_time"], row["label_maturity_time"]
+    corruptions = [
+        {"label_maturity_time": maturity - timedelta(microseconds=1)},
+        {"label_maturity_time": row["feature_snapshot_time"]},
+        {"label_maturity_time": None},
+        {"training_as_of_time": maturity - timedelta(microseconds=1)},
+        {"training_as_of_time": None},
+        {"prediction_origin_time": row["training_as_of_time"] + timedelta(days=1)},
+        {"view_version": "v1", "features": {**row["features"], "horizon_weeks": 52}},
+        {"labels": {"wrong_label": 100}},
+        {"feature_snapshot_time": origin + timedelta(seconds=1)},
+        {"features": {**row["features"], "available_from": origin}},
+        *({"labels": {MODEL_SPECS[model_key].label_name: value}}
+          for value in (None, "", float("nan"), float("inf"), -float("inf"))),
+    ]
+    # The formal preparation keeps features strictly before origin with real
+    # lineage; the API snapshot gate must refuse equal time and absent sources.
+    assert row["feature_snapshot_time"] < origin and row["source_snapshot_ids"]
+    rejected_rows = [{**row, **corruption} for corruption in corruptions]
+    # The real prepared row carries the formal query marker plus raw source
+    # snapshot UUIDs. Stripping every raw UUID leaves only the marker, which
+    # identifies the SQL query, not a source; the API snapshot gate must refuse
+    # it exactly as prepare_model_rows does.
+    query_marker = f"postgres:{MODEL_SPECS[model_key].relation}:sha256:"
+    markers = [source for source in row["source_snapshot_ids"] if source.startswith(query_marker)]
+    actual_sources = [source for source in row["source_snapshot_ids"] if source not in markers]
+    assert len(markers) == 1 and actual_sources
+    rejected_rows += [
+        {**row, "feature_snapshot_time": origin},
+        {key: value for key, value in row.items() if key != "source_snapshot_ids"},
+        {**row, "source_snapshot_ids": []},
+        {**row, "source_snapshot_ids": markers},
+    ]
+    pit_rejections = len(rejected_rows)
+    # Raw types that must never be stringified into a source identifier.
+    rejected_rows += [
+        {**row, "source_snapshot_ids": sources}
+        for sources in ([[]], [False], [markers], [*actual_sources, []], [*actual_sources, False])
+    ]
+    engine, service, _artifacts = _build_durable(db_path)
+    try:
+        for index, rejected in enumerate(rejected_rows):
+            snapshot_id = f"rejected-{model_key}-{index}"
+            expected_error = PointInTimeViolation if index < pit_rejections else DatasetSnapshotError
+            with pytest.raises(expected_error):
+                service.register_dataset_snapshot([rejected], dataset_snapshot_id=snapshot_id)
+            assert service.repository.get_dataset_snapshot(snapshot_id) is None
+        # Valid single actual source and the normal mixed lineage stay admitted.
+        for suffix, sources in (("single", actual_sources[:1]), ("mixed", row["source_snapshot_ids"])):
+            admitted = service.register_dataset_snapshot(
+                [{**row, "source_snapshot_ids": sources}],
+                dataset_snapshot_id=f"admitted-{model_key}-{suffix}",
+            )
+            assert set(admitted.source_snapshot_ids) == set(sources)
+        assert not service.repository.list_model_versions(MODEL_SPECS[model_key].model_name)
+        assert not service.registry._require_client().search_registered_models()
+    finally:
+        engine.close()
+    engine2, service2, _ = _build_durable(db_path)
+    try:
+        assert all(service2.repository.get_dataset_snapshot(f"rejected-{model_key}-{index}") is None
+                   for index in range(len(rejected_rows)))
+        assert all(service2.repository.get_dataset_snapshot(f"admitted-{model_key}-{suffix}")
+                   is not None for suffix in ("single", "mixed"))
+        assert not service2.repository.list_model_versions(MODEL_SPECS[model_key].model_name)
+        assert not service2.registry._require_client().search_registered_models()
+    finally:
+        engine2.close()
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_released_readback_rejects_cross_version_validation_on_shared_snapshot(
+    geographic_source, db_path: str, model_key: str,
+) -> None:
+    spec = MODEL_SPECS[model_key]
+    engine, service, artifacts = _build_durable(db_path)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    try:
+        v1, record1, snapshot1, validation1 = _prepare_spec_candidate(
+            service, artifacts, model_key=model_key, version="sim-shared-v1",
+            rows=geographic_source["rows"],
+        )
+        v2, _record2, snapshot2, validation2 = _prepare_spec_candidate(
+            service, artifacts, model_key=model_key, version="sim-shared-v2",
+            rows=geographic_source["rows"],
+        )
+        # The dangerous case: only the version separates two passing runs.
+        assert snapshot1.dataset_snapshot_id == snapshot2.dataset_snapshot_id
+        assert validation1.passed and validation2.passed
+        assert validation1.validation_run_id != validation2.validation_run_id
+        release_v1 = _release(
+            service, model_name=spec.model_name, version=v1.version,
+            release_type=ReleaseType.FULL, reason="promote validated v1",
+            approval_id=f"approval-{model_key}-shared-v1", rollback_target=v1.version,
+            monitoring_window="48h", success_criteria=("mae within threshold",),
+            fail_criteria=("mae regresses",), correlation_id=f"corr-{model_key}-shared-v1",
+        )
+    finally:
+        engine.close()
+
+    def read_back():
+        """Restart: reconcile only what storage and MLflow return."""
+        reopened, restarted, _ = _build_durable(db_path)
+        try:
+            registry = restarted.registry
+            result = _verify_registry_readback_against_source(
+                restarted.repository, registry,
+                registry._find_model_version(spec.model_name, v1.version),
+                model_key=model_key, version=v1.version, source=geographic_source,
+                expected_snapshot_id=snapshot1.dataset_snapshot_id,
+                expected_artifact_digest=record1.content_digest,
+                expected_validation_run_id=validation1.validation_run_id,
+                release=release_v1,
+            )
+            production = restarted.repository.get_alias(spec.model_name, ModelAlias.PRODUCTION)
+            assert production is not None and production.version == v1.version
+            return result
+        finally:
+            reopened.close()
+
+    def api_versions() -> dict[str, dict[str, object]]:
+        """The product's own model readback, over the same persisted state."""
+        reopened, restarted, _ = _build_durable(db_path)
+        try:
+            app = create_app(learninghub_repository=restarted.repository)
+            response = TestClient(app, headers=auth_headers(Role.MODEL_OWNER)).get(
+                f"/api/v1/learninghub/models/{spec.model_name}"
+            )
+            assert response.status_code == 200, response.text
+            return {item["version"]: item for item in response.json()["versions"]}
+        finally:
+            reopened.close()
+
+    def persist(*saves) -> None:
+        reopened, restarted, _ = _build_durable(db_path)
+        try:
+            for method, value in saves:
+                getattr(restarted.repository, method)(value)
+        finally:
+            reopened.close()
+
+    durable, _remote, card, validation, _dataset = read_back()
+    assert validation.validation_run_id == validation1.validation_run_id
+    assert durable.stage is ModelStage.PRODUCTION
+    released = api_versions()
+    assert released[v1.version]["validation_run"]["validation_run_id"] == validation1.validation_run_id
+    assert released[v2.version]["validation_run"]["validation_run_id"] == validation2.validation_run_id
+
+    # v1's published card now cites v2's passing run on the same snapshot.
+    persist(("save_model_card", replace(card, validation_run_id=validation2.validation_run_id)))
+    with pytest.raises(ValueError, match=f"validation run belongs to {spec.model_name}:{v2.version}"):
+        read_back()
+    assert "validation_run" not in api_versions()[v1.version]
+
+    # Another model's run, and a later passing run of v1 that was never the
+    # released evidence.
+    foreign = replace(validation, validation_run_id="foreign-model-run", model_name="other_model")
+    ungoverned = replace(validation, validation_run_id="ungoverned-v1-run")
+    for run, message in (
+        (foreign, "validation run belongs to other_model"),
+        (ungoverned, "validation_run_id mismatch"),
+    ):
+        persist(
+            ("save_validation_run", run),
+            ("save_model_card", replace(card, validation_run_id=run.validation_run_id)),
+        )
+        with pytest.raises(ValueError, match=message):
+            read_back()
+
+    # Right run, but the card changed after its checksum was governed.
+    persist(("save_model_card", replace(card, owner="someone-else")))
+    with pytest.raises(ValueError, match="release governance mismatch.*model_card_checksum"):
+        read_back()
+    persist(("save_model_card", card))
+    read_back()
+
+    # Durable governance, then the MLflow projection, cite v2's run.
+    persist(("save_model_version", durable._replace(monitoring_config={
+        **durable.monitoring_config, "validation_run_id": validation2.validation_run_id,
+    })))
+    with pytest.raises(ValueError, match="release governance mismatch.*validation_run_id"):
+        read_back()
+    persist(("save_model_version", durable))
+    read_back()
+
+    # The runtime reads MLflow's JSON config, not the top-level governance tags.
+    # Drift only that JSON: the card, durable version, alias and tags all stay v1.
+    def write_remote_config(value: str) -> str:
+        """Replace v1's JSON config tag and return the previous value."""
+        reopened, restarted, _ = _build_durable(db_path)
+        try:
+            registry = restarted.registry
+            raw = registry._find_model_version(spec.model_name, v1.version)
+            tag = registry._tag("monitoring_config")
+            registry._require_client().set_model_version_tag(
+                spec.model_name, str(raw.version), tag, value,
+            )
+            registry.assert_release_governance(
+                model_name=spec.model_name, version=v1.version,
+                expected=release_governance_values(durable), alias=ModelAlias.PRODUCTION,
+            )
+            return raw.tags[tag]
+        finally:
+            reopened.close()
+
+    config = dict(durable.monitoring_config)
+    governed = {key for key, value in release_governance_values(durable).items() if value}
+    assert config["validation_run_id"] == validation1.validation_run_id
+    assert type(config["release_revision"]) is int
+    for drifted, message in (
+        ({"validation_run_id": validation2.validation_run_id},
+         r"remote governance mismatch.*\['validation_run_id'\]"),
+        *(({key: "drifted"}, rf"remote governance mismatch.*\['{key}'\]")
+          for key in sorted(governed - {"validation_run_id"})),
+        # Equal as a tag value, yet runtime admission compares the typed config.
+        ({"release_revision": str(config["release_revision"])},
+         "remote monitoring_config mismatch"),
+    ):
+        original = write_remote_config(json.dumps({**config, **drifted}))
+        with pytest.raises(ValueError, match=message):
+            read_back()
+        write_remote_config(original)
+        read_back()
+
+    reopened, restarted, _ = _build_durable(db_path)
+    try:
+        registry = restarted.registry
+        raw = registry._find_model_version(spec.model_name, v1.version)
+        registry._require_client().set_model_version_tag(
+            spec.model_name, str(raw.version), registry._tag("validation_run_id"),
+            validation2.validation_run_id,
+        )
+    finally:
+        reopened.close()
+    with pytest.raises(MlflowAliasSynchronizationError, match="disagree.*validation_run_id"):
+        read_back()
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("model_key", ["sitescore", "heatzone"])
+def test_alias_pointing_to_wrong_version_and_governance_drift_fail_closed(
+    geographic_source,
+    db_path: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_key: str,
+) -> None:
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://external-shared-mlflow.invalid")
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", "https://external-shared-registry.invalid")
+    mlflow_uri = _mlflow_sqlite_uri(db_path)
+
+    spec = MODEL_SPECS[model_key]
+    # Two artifact/model versions over the same real SQL dataset, NOT two
+    # fabricated data generations. Opening v1/v2 reconciliation is separate.
+    rows = geographic_source["rows"]
+
+    engine, service, artifacts = _build_durable(db_path)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    try:
+        assert isinstance(service.registry, MlflowRegistryAdapter)
+        assert service.registry.tracking_uri == mlflow_uri
+        assert service.registry._require_client().tracking_uri == mlflow_uri
+        assert service.registry._require_client()._registry_uri == mlflow_uri
+        assert _mlflow_db_path(db_path).parent == tmp_path
+
+        v1, record1, snap1, validation1 = _prepare_spec_candidate(
+            service,
+            artifacts,
+            model_key=model_key,
+            version="sim-202612-v1",
+            rows=rows,
+        )
+        v2, _record2, _snap2, _validation2 = _prepare_spec_candidate(
+            service,
+            artifacts,
+            model_key=model_key,
+            version="sim-202612-v2",
+            rows=rows,
+        )
+        release_v1 = _release(
+            service,
+            model_name=spec.model_name,
+            version=v1.version,
+            release_type=ReleaseType.FULL,
+            reason="promote validated v1",
+            approval_id=f"approval-{model_key}-v1",
+            rollback_target=v1.version,
+            monitoring_window="48h",
+            success_criteria=("mae within threshold",),
+            fail_criteria=("mae regresses",),
+            correlation_id=f"corr-{model_key}-v1",
+        )
+
+        repo = service.repository
+        registry = service.registry
+        assert isinstance(registry, MlflowRegistryAdapter)
+        promoted_v1 = repo.get_model_version(spec.model_name, v1.version)
+        assert promoted_v1 is not None
+        expected_v1 = release_governance_values(promoted_v1)
+
+        raw_v1 = registry._require_client().get_model_version(
+            spec.model_name, str(registry._find_model_version(spec.model_name, v1.version).version)
+        )
+        _verify_registry_readback_against_source(
+            repo,
+            registry,
+            raw_v1,
+            model_key=model_key,
+            version=v1.version,
+            source=geographic_source,
+            expected_snapshot_id=snap1.dataset_snapshot_id,
+            expected_artifact_digest=record1.content_digest,
+            expected_validation_run_id=validation1.validation_run_id,
+            release=release_v1,
+        )
+
+        # Positive control: governed production alias resolves to v1.
+        registry.assert_release_governance(
+            model_name=spec.model_name,
+            version=v1.version,
+            expected=expected_v1,
+            alias=ModelAlias.PRODUCTION,
+        )
+
+        # Negative 1: unpromoted v2 fails governance / wrong-version alias checks.
+        with pytest.raises(MlflowAliasSynchronizationError, match="missing required release governance tags"):
+            registry.assert_release_governance(
+                model_name=spec.model_name,
+                version=v2.version,
+                expected=expected_v1,
+                alias=ModelAlias.PRODUCTION,
+            )
+
+        # Shadow-promote v2 (still not PRODUCTION); asserting alias=PRODUCTION against v2 must fail.
+        _release(
+            service,
+            model_name=spec.model_name,
+            version=v2.version,
+            release_type=ReleaseType.SHADOW,
+            reason="shadow v2",
+            approval_id=f"approval-{model_key}-v2-shadow",
+            rollback_target=None,
+            monitoring_window="24h",
+            success_criteria=("shadow parity",),
+            fail_criteria=("drift",),
+            correlation_id=f"corr-{model_key}-v2-shadow",
+        )
+        shadow_v2 = repo.get_model_version(spec.model_name, v2.version)
+        assert shadow_v2 is not None
+        with pytest.raises(MlflowAliasSynchronizationError, match="does not resolve to the governed release version"):
+            registry.assert_release_governance(
+                model_name=spec.model_name,
+                version=v2.version,
+                expected=release_governance_values(shadow_v2),
+                alias=ModelAlias.PRODUCTION,
+            )
+
+        # Negative 2: MLflow alias drifted to wrong version (v2) while durable points to v1.
+        client = registry._require_client()
+        raw_v2 = registry._find_model_version(spec.model_name, v2.version)
+        assert raw_v2 is not None
+        client.set_registered_model_alias(
+            spec.model_name, ModelAlias.PRODUCTION.value, str(raw_v2.version)
+        )
+        remote_alias = registry.get_by_alias(model_name=spec.model_name, alias=ModelAlias.PRODUCTION)
+        durable_alias = repo.get_alias(spec.model_name, ModelAlias.PRODUCTION)
+        assert remote_alias is not None and durable_alias is not None
+        assert remote_alias.version == v2.version
+        assert durable_alias.version == v1.version
+
+        with pytest.raises(MlflowAliasSynchronizationError, match="alias precondition mismatch"):
+            registry.set_alias(
+                model_name=spec.model_name, alias=ModelAlias.PRODUCTION, version=v2.version
+            )
+        with pytest.raises(MlflowAliasSynchronizationError, match="alias precondition mismatch"):
+            registry.clear_alias(model_name=spec.model_name, alias=ModelAlias.PRODUCTION)
+
+        # Negative 3: governance metadata mismatch & tampered artifact bytes fail closed.
+        with pytest.raises(MlflowAliasSynchronizationError, match="disagree"):
+            registry.assert_release_governance(
+                model_name=spec.model_name,
+                version=v1.version,
+                expected={**expected_v1, "validation_run_id": "wrong-validation-run"},
+            )
+        artifacts._store.put(DurableArtifactStore._BLOBS, record1.content_digest, b"tampered-bytes")
+        assert not artifacts.verify(record1.artifact_id)
+    finally:
+        engine.close()
+
+    # Restart verification: drifted alias & durable state persisted inside tmp_path SQLite only.
+    engine_reopened, service_reopened, _ = _build_durable(db_path)
+    try:
+        fresh_client = MlflowClient(tracking_uri=mlflow_uri, registry_uri=mlflow_uri)
+        reopened_remote = service_reopened.registry._to_domain(
+            fresh_client.get_model_version_by_alias(spec.model_name, ModelAlias.PRODUCTION.value)
+        )
+        reopened_durable = service_reopened.repository.get_alias(
+            spec.model_name, ModelAlias.PRODUCTION
+        )
+        assert reopened_remote.version == v2.version
+        assert reopened_durable is not None and reopened_durable.version == v1.version
+        assert os.environ["MLFLOW_TRACKING_URI"] == "https://external-shared-mlflow.invalid"
+        assert os.environ["MLFLOW_REGISTRY_URI"] == "https://external-shared-registry.invalid"
+    finally:
+        engine_reopened.close()

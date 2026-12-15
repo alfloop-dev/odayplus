@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
+
 from common import (
     claude_auth_ready,
+    claude_login_launchable,
     claude_model_selection_args,
     config_path,
     delivery_workspace_root,
@@ -18,18 +21,50 @@ from provider_runtime import (
 from adapters.base import DeliveryCapability, DeliveryRequest, DeliveryResult
 from adapters.file_inbox import FileInboxAdapter
 
+# A slot held back for one of these reasons is not missing a login, so the
+# inbox fallback meant for a missing login does not apply: an inbox run would
+# leave the slot looking ready to a capability report taken earlier, and the
+# supervisor would requeue the same wake-up into the inbox again. The probe and
+# the launch report the same reason and leave the slot to the existing
+# unavailable flow. The wording stays clear of the words the supervisor reads
+# for another lifecycle: "slot" (a capacity wait that keeps the wake-up
+# pending, auto_dispatch_block_is_temporary_capacity), and "auth", "inbox",
+# "auto-deliver", "config" and "invalid" (account_pool_runtime_state).
+LOGIN_RECORD_HELD_BACK = (
+    "Claude CLI is held back because its login-copy record could not be read or written; "
+    "it stays unavailable until that record works"
+)
+LOGIN_STATUS_UNANSWERED = (
+    "Claude CLI is held back because its login status check did not answer; "
+    "it stays unavailable until that check answers"
+)
+
+
+def _login_held_back(env: dict[str, str], *, ready: bool) -> str | None:
+    """Why a slot with a usable CLI must not start, though its login is not missing.
+
+    `ready` is `claude_auth_ready()` on `env`. Only a launch passes True, and
+    then also takes the launch gate, which records a dropped login copy.
+    """
+    if ready:
+        return None if claude_login_launchable(env) else LOGIN_RECORD_HELD_BACK
+    if getattr(env, "login_unsettled", False):
+        return LOGIN_RECORD_HELD_BACK
+    if getattr(env, "login_status_unanswered", False):
+        return LOGIN_STATUS_UNANSWERED
+    return None
+
 
 class ClaudeCLIAdapter(FileInboxAdapter):
     name = "claude_cli"
 
-    def capability(self, agent_id: str) -> DeliveryCapability:
-        provider_id = provider_key(self.config, default="claude", agent_id=agent_id)
+    def capability(self, agent_id: str, *, provider_id: str | None = None) -> DeliveryCapability:
+        provider_id = provider_key(self.config, default="claude", agent_id=agent_id, provider_id=provider_id)
         cli = configured_provider_binary(
             self.config, provider_id=provider_id, section="runtime", default="claude"
         )
-        auth_ready = claude_auth_ready(
-            cli, env=claude_runtime_env(self.config, provider_id), refresh_if_needed=False
-        )
+        env = claude_runtime_env(self.config, provider_id)
+        auth_ready = claude_auth_ready(cli, env=env)
         if cli and auth_ready:
             return DeliveryCapability(
                 adapter=self.name,
@@ -41,6 +76,21 @@ class ClaudeCLIAdapter(FileInboxAdapter):
                 verified="verified",
                 host="Claude Code CLI",
                 notes="Uses non-interactive Claude CLI sessions with the local approval broker hooks.",
+            )
+        # The read-only probe sees only an unreadable record; one that cannot
+        # be written shows up when deliver() tries to record.
+        held_back = _login_held_back(env, ready=False) if cli else None
+        if held_back:
+            return DeliveryCapability(
+                adapter=self.name,
+                supported=True,
+                requires_manual_confirmation=False,
+                can_auto_deliver=False,
+                can_auto_approve_edits=False,
+                delivery_mode="claude_cli",
+                verified="partial",
+                host="Claude Code CLI",
+                notes=f"{held_back}.",
             )
         missing_reason = "Claude CLI is not installed" if not cli else "Claude CLI is installed but not authenticated"
         if not inbox_fallback_enabled(self.config, default="claude", provider_id=provider_id):
@@ -76,14 +126,29 @@ class ClaudeCLIAdapter(FileInboxAdapter):
             self.config, provider_id=provider_id, section="runtime", default="claude"
         )
         env = claude_runtime_env(self.config, provider_id)
+        # Same offline rule as capability(): no token refresh happens here. The
+        # CLI renews its own login during the one run launched below, so a
+        # copy of that login the env dropped is recorded first. A slot that
+        # cannot record it, whose token could not be settled, or whose login
+        # status check did not answer starts nothing and fails explicitly
+        # whatever the inbox policy says.
         auth_ready = claude_auth_ready(cli, env=env)
+        held_back = _login_held_back(env, ready=auth_ready) if cli else None
+        if held_back:
+            return DeliveryResult(
+                ok=False,
+                adapter=self.name,
+                mode="claude_cli",
+                target=request.agent_id,
+                auto_delivered=False,
+                manual_confirmation_required=False,
+                error=f"{held_back}.",
+                notes=f"{held_back}.",
+            )
         if not cli or not auth_ready:
+            state = "unavailable" if not cli else "not authenticated"
             if not inbox_fallback_enabled(self.config, default="claude", provider_id=provider_id):
-                reason = (
-                    "Claude CLI is unavailable; inbox fallback is disabled for this provider."
-                    if not cli
-                    else "Claude CLI is not authenticated; inbox fallback is disabled for this provider."
-                )
+                reason = f"Claude CLI is {state}; inbox fallback is disabled for this provider."
                 return DeliveryResult(
                     ok=False,
                     adapter=self.name,
@@ -97,10 +162,7 @@ class ClaudeCLIAdapter(FileInboxAdapter):
             result = super().deliver(request)
             result.adapter = self.name
             result.mode = "file_inbox"
-            if not cli:
-                result.notes = f"{result.notes}. Claude CLI is unavailable, so inbox fallback was used."
-            else:
-                result.notes = f"{result.notes}. Claude CLI is not authenticated, so inbox fallback was used."
+            result.notes = f"{result.notes}. Claude CLI is {state}, so inbox fallback was used."
             return result
 
         runtime = provider_section(
@@ -159,6 +221,10 @@ class ClaudeCLIAdapter(FileInboxAdapter):
             notes="Claude CLI wake-up started in the background.",
             workspace_root=workspace_root,
             env_overrides=env,
+            # `env` is complete. The worker env starts from os.environ, which
+            # must not bring back a profile directory or token that
+            # claude_runtime_env() dropped as not belonging to this slot.
+            remove_env=tuple(key for key in os.environ if key not in env),
             metadata={
                 "shell_command": shell_quote(command),
             },

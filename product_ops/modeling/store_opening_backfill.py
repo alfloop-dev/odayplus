@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 from apps.data_platform.store_opening import (
@@ -82,6 +83,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error parsing eligible stores JSON: {exc}", file=sys.stderr)
             return 2
 
+    try:
+        uuid.UUID(args.tenant_id)
+        uuid.UUID(args.snapshot_id)
+    except ValueError as exc:
+        print(f"FAIL CLOSED: Invalid UUID argument: {exc}", file=sys.stderr)
+        return 1
+
+    if args.db_url and "postgresql" not in args.db_url.lower():
+        print("FAIL CLOSED: --db-url must be a PostgreSQL URL", file=sys.stderr)
+        return 1
+
     db_conn = None
     db_url = args.db_url or os.getenv("ODAY_DATABASE_URL") or os.getenv("ODP_DATABASE_URL") or os.getenv("INTAKE_TEST_DATABASE_URL")
     db_err = None
@@ -97,10 +109,16 @@ def main(argv: list[str] | None = None) -> int:
                 db_conn = None
             db_err = str(exc)
 
-    if not args.dry_run and db_conn is None:
-        err_msg = f" (connection error: {db_err})" if db_err else " (no DB URL configured)"
+    if db_err is not None:
         print(
-            f"FAIL CLOSED: Database connection is required when --dry-run is not specified{err_msg}",
+            f"FAIL CLOSED: Database connection failed (connection error: {db_err})",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not args.dry_run and db_conn is None:
+        print(
+            "FAIL CLOSED: Database connection is required when --dry-run is not specified (no DB URL configured)",
             file=sys.stderr,
         )
         return 1
