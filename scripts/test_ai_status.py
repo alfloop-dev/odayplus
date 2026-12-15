@@ -9446,7 +9446,10 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         source.TASK_ID, source.BRANCH = self.TASK_ID, f"task/{self.TASK_ID}"
         source.write_source_range("Codex")
         self.addCleanup(source.doCleanups)
-        for patch in source.repo_patches(actor=owner):
+        for patch in source.repo_patches(
+            actor=owner,
+            pr={**source.pr(), "url": "https://github.com/alfloop-dev/odayplus/pull/4242"},
+        ):
             # This class has its own runtime config, and names the actor per command.
             if getattr(patch, "attribute", "status_runtime_config") != "status_runtime_config":
                 patch.start()
@@ -9575,6 +9578,10 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             "other_base": (submission(source_base="9" * 40), "sent for source_base"),
             "other_authors": (submission(source_authors=["Claude"]), "sent for source_authors"),
             "other_pr": (submission(pr_number=4243), "sent for pr_number 4242"),
+            "other_pr_url": (
+                submission(pr_url="https://github.com/alfloop-dev/oday-data-platform/pull/4242"),
+                "sent for pr_url",
+            ),
             "other_branch": (submission(branch="task/OTHER"), "sent for branch"),
             "task_moved_to_another_pr": (lambda _s, task: task.update(pr_number=4243), "names pr_number 4243"),
             "task_retargeted": (lambda _s, task: task.update(branch="task/OTHER"), "names branch 'task/OTHER'"),
@@ -9628,6 +9635,139 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                     self.assertEqual(
                         self.subject_handoffs(self.assign("Claude", self.CURRENT)), [self.settled(sent)]
                     )
+
+    def test_unknown_or_changed_repository_in_the_same_assignment_keeps_the_handoff(self) -> None:
+        """An unknown repository on either side of `assign` must not settle the former review."""
+        unknown = "no-such-org/no-such-repo"
+        for already_wrong in (False, True):
+            with self.subTest(already_wrong=already_wrong):
+                self.fresh()
+                sent = self.left_behind()
+                if already_wrong:
+                    self.edit_state(lambda _s, task: task.update(repository=unknown))
+                written = "alfloop-dev/odayplus" if already_wrong else unknown
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    state = self.assign("Claude", self.CURRENT, metadata={"repository": written})
+                self.assertEqual(self.task(state)["repository"], written)
+                self.assertEqual(self.subject_handoffs(state), [sent])
+                entry = ai_status.load_logs()[-1]
+                self.assertNotIn("superseded_handoffs", entry)
+                (reported,) = entry["unproven_handoffs"]
+                self.assertIn("unknown_repository", reported["reason"])
+                self.assertEqual(reported["reason"].startswith("before this assignment, "), already_wrong)
+                self.assertIn(reported["reason"], output.getvalue())
+                # Once both records resolve cleanly to the submitted repository, it settles.
+                self.assign("Claude", self.CURRENT, metadata={"repository": "alfloop-dev/odayplus"})
+                self.assertEqual(
+                    self.subject_handoffs(self.assign("Claude", self.CURRENT)), [self.settled(sent)]
+                )
+
+    def test_event_and_task_pointing_to_different_repositories_with_same_pr_number_keep_the_handoff(self) -> None:
+        """Same PR # across two repositories must not prove provenance."""
+        other_url = "https://github.com/alfloop-dev/oday-data-platform/pull/4242"
+
+        # 1. Original review_submission event carries another repository's PR URL for #4242.
+        sent = self.left_behind()
+        kept: list[dict[str, Any]] = []
+        for entry in ai_status.load_logs():
+            if entry["type"] == "review_submission":
+                entry = {**entry, "submission": {**entry["submission"], "pr_url": other_url}}
+            kept.append(entry)
+        ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in kept), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            state = self.assign("Claude", self.CURRENT)
+        self.assertEqual(self.subject_handoffs(state), [sent])
+        (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+        self.assertIn("sent for pr_url", reported["reason"])
+        self.assertIn(reported["reason"], output.getvalue())
+
+        # 2. Event, submission and task all carry the other repository's URL for #4242,
+        #    while the task itself resolves to pantheon.
+        self.fresh()
+        sent = self.left_behind()
+        self.edit_state(
+            lambda _s, task: (
+                task.update(pr_url=other_url),
+                task["review_submission"].update(pr_url=other_url),
+            )
+        )
+        kept = []
+        for entry in ai_status.load_logs():
+            if entry["type"] == "review_submission":
+                entry = {**entry, "submission": {**entry["submission"], "pr_url": other_url}}
+            kept.append(entry)
+        ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in kept), encoding="utf-8")
+        state = self.assign("Claude", self.CURRENT)
+        self.assertEqual(self.subject_handoffs(state), [sent])
+        (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+        self.assertIn("alfloop-dev/oday-data-platform", reported["reason"])
+
+        # 3. Task switches to another registered checkout in the same assign call.
+        self.fresh()
+        sent = self.left_behind()
+        sibling = ai_status.STATUS_ROOT.parent / "oday-data-platform"
+        sibling.mkdir(exist_ok=True)
+        self.addCleanup(shutil.rmtree, sibling, ignore_errors=True)
+        state = self.assign("Claude", self.CURRENT, metadata={"repository": "oday_data_platform"})
+        self.assertEqual(self.subject_handoffs(state), [sent])
+        (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+        self.assertIn("alfloop-dev/oday-data-platform", reported["reason"])
+
+        # 4. PR URL points to another PR number even on the right repository.
+        self.fresh()
+        sent = self.left_behind()
+        bad_num_url = "https://github.com/alfloop-dev/odayplus/pull/9999"
+        self.edit_state(
+            lambda _s, task: (
+                task.update(pr_url=bad_num_url),
+                task["review_submission"].update(pr_url=bad_num_url),
+            )
+        )
+        kept = []
+        for entry in ai_status.load_logs():
+            if entry["type"] == "review_submission":
+                entry = {**entry, "submission": {**entry["submission"], "pr_url": bad_num_url}}
+            kept.append(entry)
+        ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in kept), encoding="utf-8")
+        state = self.assign("Claude", self.CURRENT)
+        self.assertEqual(self.subject_handoffs(state), [sent])
+        (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+        self.assertIn("names PR #9999, not PR #4242", reported["reason"])
+
+    def test_valid_repository_aliases_of_the_same_checkout_settle_the_handoff(self) -> None:
+        """Legitimate registry IDs, display names, slugs, and configured aliases settle cleanly."""
+        for alias in ("pantheon", "ODay Plus", "odayplus", "alfloop-dev/odayplus", "ALFLOOP-DEV/ODAYPLUS.git"):
+            with self.subTest(alias=alias):
+                self.fresh()
+                sent = self.left_behind()
+                state = self.assign("Claude", self.CURRENT, metadata={"repository": alias})
+                self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
+                self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+
+        # Additional valid registry alias pointing to the same checkout and slug
+        self.fresh()
+        cfg = json.loads(Path(_TEST_CONFIG).read_text(encoding="utf-8"))
+        repos = cfg.setdefault("coordination", {}).setdefault("repositories", {})
+        repos.setdefault("pantheon", {})["repo"] = "alfloop-dev/odayplus"
+        repos["odp-primary"] = {
+            "repo": "alfloop-dev/odayplus",
+            "local_path": ".",
+            "default_branch": "dev",
+        }
+        custom_cfg = ai_status.STATUS_ROOT / ".orchestrator" / "custom-config.json"
+        custom_cfg.parent.mkdir(parents=True, exist_ok=True)
+        custom_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            {"ORCH_CONFIG_PATH": str(custom_cfg), "PANTHEON_CONFIG_PATH": str(custom_cfg)},
+            clear=False,
+        ):
+            ai_status.clear_ai_status_caches()
+            sent = self.left_behind()
+            state = self.assign("Claude", self.CURRENT, metadata={"repository": "odp-primary"})
+            self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
+            self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+        ai_status.clear_ai_status_caches()
 
     def test_unrelated_metadata_does_not_keep_a_proven_handoff(self) -> None:
         sent = self.left_behind()

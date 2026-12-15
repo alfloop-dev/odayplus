@@ -80,7 +80,9 @@ from dispatch_policy import (
 )
 from multi_repo_registry import (
     canonical_repository_id_for_root,
+    checkout_origin_slug,
     cross_repo_delivery_requirements,
+    normalized_repository_slug,
     repository_local_path,
     repository_slug,
     resolve_task_repository,
@@ -7643,6 +7645,74 @@ def live_handoff_holder(task: dict[str, Any], agent_name: str) -> bool:
     )
 
 
+_GITHUB_PULL_URL_RE = re.compile(
+    r"^https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)$",
+    re.IGNORECASE,
+)
+
+
+def _review_pr_repository_gap(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    submission: dict[str, Any],
+) -> str | None:
+    """Verify the task and its submitted PR URL resolve to the same repository."""
+    binding = resolve_task_repository(config, task)
+    if not binding.resolved or not binding.repo_id or binding.root is None:
+        return f"the task repository could not be resolved ({binding.error or binding.source})"
+
+    raw_pr_url = submission.get("pr_url")
+    pr_url = raw_pr_url.strip().rstrip("/") if isinstance(raw_pr_url, str) else ""
+    match = _GITHUB_PULL_URL_RE.fullmatch(pr_url)
+    if not match:
+        return f"its pr_url {raw_pr_url!r} does not identify a GitHub repository pull request"
+
+    url_repo = match.group(1)
+    url_slug = normalized_repository_slug(url_repo)
+    url_pr_number = int(match.group(2))
+    pr_number = submission.get("pr_number")
+    if isinstance(pr_number, bool) or pr_number != url_pr_number:
+        return f"its pr_url {raw_pr_url!r} names PR #{url_pr_number}, not PR #{pr_number!r}"
+
+    url_binding = resolve_task_repository(config, {"repository": url_repo})
+    task_root = binding.root.resolve(strict=False)
+    binding_slug = normalized_repository_slug(binding.slug)
+    origin_slug = checkout_origin_slug(task_root)
+
+    if url_binding.resolved and url_binding.root is not None:
+        url_root = url_binding.root.resolve(strict=False)
+        url_binding_slug = normalized_repository_slug(url_binding.slug)
+        if (
+            url_root != task_root
+            or (binding_slug and binding_slug != url_slug)
+            or (url_binding_slug and url_binding_slug != url_slug)
+            or (origin_slug and origin_slug != url_slug)
+        ):
+            return (
+                f"the task resolves to repository {binding.slug or binding.repo_id!r}, "
+                f"but the submitted PR URL belongs to {url_repo!r}"
+            )
+        return None
+
+    if binding_slug is None and not url_binding.repo_id and origin_slug and origin_slug == url_slug:
+        return None
+
+    if url_binding.repo_id and url_binding.repo_id != binding.repo_id:
+        return (
+            f"the task resolves to repository {binding.slug or binding.repo_id!r}, "
+            f"but the submitted PR URL belongs to {url_repo!r} ({url_binding.error or url_binding.source})"
+        )
+    if binding_slug and binding_slug != url_slug:
+        return (
+            f"the task resolves to repository {binding.slug!r}, "
+            f"but the submitted PR URL belongs to {url_repo!r}"
+        )
+    return (
+        f"the submitted PR URL repository {url_repo!r} could not be resolved "
+        f"({url_binding.error or url_binding.source})"
+    )
+
+
 def former_review_handoff_gap(
     task: dict[str, Any],
     handoff: dict[str, Any],
@@ -7687,8 +7757,8 @@ def former_review_handoff_gap(
     if alike != 1:
         return f"{alike} handoffs match the one review submission that could have sent it"
     for field in (
-        "pr_number", "branch", "base_branch", "remote_sha", "source_base", "source_head", "source_authors",
-        "submitted_by",
+        "pr_number", "pr_url", "branch", "base_branch", "remote_sha", "source_base", "source_head",
+        "source_authors", "submitted_by",
     ):
         if sent[0].get(field) != submission.get(field):
             return (
@@ -7698,6 +7768,9 @@ def former_review_handoff_gap(
     for field in ("pr_number", "pr_url", "branch"):
         if task.get(field) != submission.get(field):
             return f"the task names {field} {task.get(field)!r}, but its submission has {submission.get(field)!r}"
+    repo_gap = _review_pr_repository_gap(status_runtime_config(), task, submission)
+    if repo_gap is not None:
+        return repo_gap
     return review_source_independence_block_reason(
         task, task.get("reviewer"), str(submission.get("remote_sha") or "")
     )
