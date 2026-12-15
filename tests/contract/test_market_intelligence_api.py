@@ -4137,3 +4137,186 @@ def test_round15_non_blocking_gap_that_invalidates_evidence_contradicts_ready(
         surf["readiness"] = surf["cells"][0]["readiness"] = "blocked"
         resp = _get_coverage(documents=(surf,))
     assert resp.status_code == 200, resp.text
+
+
+# ---------------------------------------------------------------------------
+# Round 16: gaps bind the proof they name; periods follow the temporal grain
+# ---------------------------------------------------------------------------
+
+
+def _invalidating_gap(base: dict[str, Any], code: str, kind: str, **scope: Any) -> dict[str, Any]:
+    gap = {
+        **json.loads(json.dumps(base["gaps"][0])),
+        "reason_code": code,
+        "gap_kind": kind,
+        "blocking": True,
+        "surface_id": "cov-surface-001",
+        "dataset_id": "ds-geo-1",
+        "domain": "GEOGRAPHY",
+        "remediation": "manual_review",
+        **scope,
+    }
+    if scope.get("cell_id", ...) is ...:
+        gap.pop("cell_id", None)
+    return gap
+
+
+@pytest.mark.parametrize(
+    "code,kind",
+    [
+        ("quarantined_partition", "quarantined"),
+        ("stale_beyond_sla", "stale"),
+        ("freshness_unknown", "partial"),
+    ],
+)
+@pytest.mark.parametrize("blocking", [True, False])
+def test_round16_gap_withdraws_the_coverage_proof_it_names(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    code: str,
+    kind: str,
+    blocking: bool,
+) -> None:
+    def gap(**scope: Any) -> dict[str, Any]:
+        return _invalidating_gap(sample_data_gap_payload, code, kind, blocking=blocking, **scope)
+
+    surf = _without_newest(sample_coverage_surface_payload)
+    surf["readiness"] = "usable_with_gaps"
+    surf["cells"][0]["coverage_ids"] = ["coverage-1"]
+    other = json.loads(json.dumps(surf["cells"][0]))
+    other.update({"cell_id": _OTHER_H3, "h3_index": _OTHER_H3, "coverage_ids": ["coverage-2"]})
+
+    for scope in (
+        {"cell_id": surf["cells"][0]["cell_id"]},
+        {"coverage_ids": ["coverage-1"]},
+        {"coverage_ids": ["coverage-9", "coverage-1"]},
+        {"cell_id": surf["cells"][0]["cell_id"], "coverage_ids": ["coverage-1"]},
+        # Named by nothing at all, it can only be about the one cell published.
+        {},
+    ):
+        surf["blockers"] = [gap(**scope)]
+        surf["cells"] = surf["cells"][:1]
+        surf["state_breakdown"]["complete"] = 1
+        surf["cells"][0]["readiness"] = "ready"
+        _assert_coverage_schema_valid(surf)
+        for query in ({}, {"readiness": "ready"}, {"limit": "1"}):
+            resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001", **query)
+            assert _coverage_violations(resp) == [
+                f"cells.readiness:{'contradicts' if scope else 'unattributed'}_declared_gap"
+            ]
+
+        # The blocked cell stays visible beside one the gap does not concern.
+        surf["cells"][0]["readiness"] = "blocked"
+        surf["cells"].append(json.loads(json.dumps(other)))
+        surf["state_breakdown"]["complete"] = 2
+        _assert_coverage_schema_valid(surf)
+        shown = _get_coverage(documents=(surf,), surface_id="cov-surface-001")
+        assert shown.status_code == 200, shown.text
+        assert [cell["readiness"] for cell in shown.json()["cells"]] == ["blocked", "ready"]
+
+    # A gap about another proof or another cell leaves this one usable.
+    surf["cells"] = surf["cells"][:1]
+    surf["state_breakdown"]["complete"] = 1
+    surf["cells"][0]["readiness"] = "ready"
+    for scope in ({"coverage_ids": ["coverage-9"]}, {"cell_id": _OTHER_H3}):
+        surf["blockers"] = [gap(**scope)]
+        _assert_coverage_schema_valid(surf)
+        resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001", readiness="ready")
+        assert resp.status_code == 200, resp.text
+
+
+def _window(start: str, end: str) -> dict[str, Any]:
+    return {"time_window": {"window_start": start, "window_end": end}}
+
+
+_AUG_13 = {"business_date": "2026-08-13"}
+_AUG_13_WINDOW = _window("2026-08-13T00:00:00+08:00", "2026-08-14T00:00:00+08:00")
+
+
+def _admin_surface(
+    base: dict[str, Any], grain: str, first: dict[str, Any], second: dict[str, Any]
+) -> dict[str, Any]:
+    surf = _two_cell_surface(base, cell_id="area-1", h3_index=_OTHER_H3, **second)
+    surf.update({"spatial_grain": "admin_code", "temporal_grain": grain})
+    surf["cells"][0].update({"cell_id": "area-0", **first})
+    _assert_coverage_schema_valid(surf)
+    return surf
+
+
+@pytest.mark.parametrize(
+    "grain,first,second",
+    [
+        ("business_date", {**_AUG_13, **_AUG_13_WINDOW}, _AUG_13),
+        ("business_date", _AUG_13_WINDOW, _AUG_13),
+        # The same instants written in UTC.
+        ("business_date", _window("2026-08-12T16:00:00Z", "2026-08-13T16:00:00Z"), _AUG_13),
+        ("day", _AUG_13_WINDOW, _AUG_13),
+        ("window", _AUG_13_WINDOW, _AUG_13),
+        ("window", {**_AUG_13, **_AUG_13_WINDOW}, _AUG_13_WINDOW),
+        ("week", _AUG_13, _window("2026-08-10T00:00:00+08:00", "2026-08-17T00:00:00+08:00")),
+        ("month", _AUG_13, _window("2026-08-01T00:00:00+08:00", "2026-09-01T00:00:00+08:00")),
+        # No temporal unit is declared, so a date cannot tell two answers apart.
+        ("none", _AUG_13, {"business_date": "2026-08-12"}),
+    ],
+)
+def test_round16_coverage_conflict_follows_the_declared_temporal_grain(
+    sample_coverage_surface_payload: dict[str, Any],
+    grain: str,
+    first: dict[str, Any],
+    second: dict[str, Any],
+) -> None:
+    surf = _admin_surface(sample_coverage_surface_payload, grain, first, second)
+    for _ in range(2):
+        for query in (*_COVERAGE_CELL_QUERIES, {"limit": "1", "business_date": "2026-08-13"}):
+            resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001", **query)
+            assert "cells:ambiguous_target" in _coverage_violations(resp)
+        surf["cells"].reverse()
+
+
+@pytest.mark.parametrize(
+    "grain,first,second",
+    [
+        ("business_date", {**_AUG_13, **_AUG_13_WINDOW}, {"business_date": "2026-08-12"}),
+        (
+            "business_date",
+            _AUG_13_WINDOW,
+            _window("2026-08-12T00:00:00+08:00", "2026-08-13T00:00:00+08:00"),
+        ),
+        (
+            "window",
+            {**_AUG_13, **_window("2026-08-13T00:00:00+08:00", "2026-08-13T12:00:00+08:00")},
+            {**_AUG_13, **_window("2026-08-13T12:00:00+08:00", "2026-08-14T00:00:00+08:00")},
+        ),
+        ("week", {"business_date": "2026-08-10"}, {"business_date": "2026-08-17"}),
+        ("month", {"business_date": "2026-08-01"}, {"business_date": "2026-07-01"}),
+    ],
+)
+def test_round16_coverage_keeps_distinct_periods_in_the_declared_temporal_grain(
+    sample_coverage_surface_payload: dict[str, Any],
+    grain: str,
+    first: dict[str, Any],
+    second: dict[str, Any],
+) -> None:
+    surf = _admin_surface(sample_coverage_surface_payload, grain, first, second)
+    resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001")
+    assert resp.status_code == 200, resp.text
+    assert [cell["observed_count"] for cell in resp.json()["cells"]] == [150, 0]
+    if "business_date" in first and first["business_date"] != second.get("business_date"):
+        dated = _get_coverage(
+            documents=(surf,), surface_id="cov-surface-001", business_date=first["business_date"]
+        )
+        assert [cell["observed_count"] for cell in dated.json()["cells"]] == [150]
+
+
+def test_round16_coverage_periods_need_a_real_store_timezone(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    surf = _ready_coverage_surface(sample_coverage_surface_payload)
+    surf["store_timezone"] = "Mars/Olympus"
+    assert "store_timezone:unknown" in _coverage_violations(_get_coverage(documents=(surf,)))
+
+    # A period outside the representable calendar is refused, not a server error.
+    surf = _ready_coverage_surface(sample_coverage_surface_payload)
+    surf["temporal_grain"] = "window"
+    surf["cells"][0]["business_date"] = "9999-12-31"
+    assert "cells.time_window:range" in _coverage_violations(_get_coverage(documents=(surf,)))

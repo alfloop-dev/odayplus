@@ -7382,3 +7382,329 @@ def test_round15_histories_of_different_listings_do_not_conflict(
         lambda: bridge.reconcile_observation_for_listing(property_id="prop-tw-001", **scope),
     ):
         _assert_listing_refused(read, "status_histories:ambiguous_target")
+
+
+# ===========================================================================
+# Round 16: no entry, file layout or order may bypass a shared evidence check
+# ===========================================================================
+
+
+@pytest.mark.parametrize("cheap_rent_fields", [{}, {"unavailable_reason": "SOURCE_WITHHELD"}])
+def test_round16_withheld_rent_is_never_ranked_even_if_marked_available(
+    sample_site_context_payload, expansion_principal, cheap_rent_fields
+):
+    contract = "emgi.site-market-context.v1"
+    expensive = _rent_site(sample_site_context_payload, "site-3000", 3000.0)
+    cheap = _rent_site(sample_site_context_payload, "site-2500", 2500.0)
+    cheap["contexts"][0]["rent"].update(cheap_rent_fields)
+    documents = [(contract, expensive), (contract, cheap)]
+    kwargs = {"site_ids": ["site-3000", "site-2500"], "principal": expansion_principal}
+    if not cheap_rent_fields:
+        assert _compare_rent(documents, **kwargs) == "site-2500"
+        return
+    _assert_compare_refused("rent.status:available_when_unusable", documents, **kwargs)
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document(contract, "doc-0", cheap)
+    facade = MarketDataFacade(transport=transport, enforce_auth=True)
+    _assert_listing_refused(
+        lambda: facade.get_site_market_context(
+            "site-2500", tenant_id="tenant-alpha", principal=expansion_principal
+        ),
+        "rent.status:available_when_unusable",
+    )
+
+    # Published as the gap it is, the withheld source stays visible but unranked.
+    cheap["contexts"][0]["rent"] = {"status": "unavailable", **cheap_rent_fields}
+    cheap["contexts"][0]["coverage"].update(
+        {"overall_readiness": "usable_with_gaps", "domain_coverage": {"RENT": "withheld"}}
+    )
+    assert _compare_rent(documents, **kwargs) == "site-3000"
+    transport.store_document(contract, "doc-0", cheap)
+    shown = facade.get_site_market_context(
+        "site-2500", tenant_id="tenant-alpha", principal=expansion_principal
+    )
+    assert (shown.rent.status.value, shown.rent.unavailable_reason) == (
+        "unavailable",
+        "SOURCE_WITHHELD",
+    )
+
+
+@pytest.mark.parametrize("value", ["", "!bogus!", None, ...])
+@pytest.mark.parametrize("kind", ["site", "cell", "catchment"])
+def test_round16_documents_without_a_valid_published_identity_are_refused(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    sample_catchment_profile_payload,
+    expansion_principal,
+    kind,
+    value,
+):
+    from modules.market_intelligence_api.application.auth import MarketIntelligenceValidationError
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    contract, field_name, payload = {
+        "site": (
+            "emgi.site-market-context.v1",
+            "document_id",
+            _rent_site(sample_site_context_payload, "site-2500", 2500.0),
+        ),
+        "cell": (
+            "emgi.market-cell-profile.v1",
+            "profile_id",
+            _rent_cell(sample_cell_profile_payload, "cell-2500", _H3_LOWER, 2500.0),
+        ),
+        "catchment": (
+            "emgi.catchment-profile.v1",
+            "document_id",
+            copy.deepcopy(sample_catchment_profile_payload),
+        ),
+    }[kind]
+    scope = {"tenant_id": "tenant-alpha", "principal": expansion_principal}
+
+    def read(doc):
+        transport = InMemoryDataPlatformTransport()
+        transport.store_document(
+            "emgi.site-market-context.v1",
+            "doc-3000",
+            _rent_site(sample_site_context_payload, "site-3000", 3000.0),
+        )
+        transport.store_document(contract, "doc-0", doc)
+        facade = MarketDataFacade(transport=transport, enforce_auth=True)
+        if kind == "catchment":
+            return facade.get_catchment_profile(doc["profiles"][0]["profile_id"], **scope)
+        return (
+            MarketIntelligenceService(facade=facade, enforce_auth=True)
+            .compare_candidates(
+                CandidateCompareRequest(
+                    site_ids=["site-3000", *(["site-2500"] if kind == "site" else [])],
+                    cell_ids=["cell-2500"] if kind == "cell" else [],
+                    period_grain="MONTHLY",
+                    period_key="2026-08",
+                    tenant_id="tenant-alpha",
+                ),
+                principal=expansion_principal,
+            )
+            .best_in_class["rent"]
+        )
+
+    assert _raw_schema_errors(contract, payload) == []
+    accepted = read(payload)
+    if kind != "catchment":
+        assert accepted == f"{kind}-2500"
+    if value is ...:
+        del payload[field_name]
+    else:
+        payload[field_name] = value
+    assert _raw_schema_errors(contract, payload) != []
+    with pytest.raises((MarketDataValidationError, MarketIntelligenceValidationError)) as exc:
+        read(payload)
+    assert any(
+        violation.startswith(f"{field_name}:")
+        for violation in exc.value.details["version_envelope_violations"]
+    )
+
+
+_FUTURE = "2026-08-15T00:00:00Z"
+
+
+@pytest.mark.parametrize("listings", [1, 2])
+@pytest.mark.parametrize("neighbour_history", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_round16_a_second_listing_does_not_admit_a_future_history(
+    sample_property_observation_payload,
+    site_reviewer_principal,
+    listings,
+    neighbour_history,
+    reverse,
+):
+    base = sample_property_observation_payload
+    doc = _round12_doc(base, "listing_observations", "properties")
+    doc["knowledge_as_of"] = doc["created_at"] = "2026-08-14T00:00:00Z"
+    if listings == 2:
+        neighbour = copy.deepcopy(doc["listing_observations"][0])
+        neighbour.update({"listing_obs_id": "list-obs-002", "monthly_rent": 88000})
+        doc["listing_observations"].append(neighbour)
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    def stack(at):
+        related = _round12_doc(base, history=_round12_history("ACTIVE", at=at))
+        related["created_at"] = related["knowledge_as_of"] = at
+        docs = [doc, related]
+        if neighbour_history and listings == 2:
+            docs.append(
+                _round12_doc(base, history=_listing_history("list-obs-002", "ACTIVE", "tr-r16"))
+            )
+        return _round12_stack(docs[::-1] if reverse else docs)
+
+    facade, bridge, engine = stack(_FUTURE)
+    for query in _IDENTITY_QUERIES:
+        for read in (facade.get_property_listing_evidence, bridge.reconcile_observation_for_listing):
+            _assert_listing_refused(
+                lambda r=read, q=query: r(**q, **scope),
+                "status_histories.last_seen_at:after_knowledge_as_of",
+            )
+    assert engine.audit_log.list_events() == []
+
+    # Control: the same histories inside the cutoff stay readable on every path.
+    facade, bridge, _ = stack("2026-08-14T00:00:00Z")
+    for query in _IDENTITY_QUERIES:
+        enrichment = bridge.reconcile_observation_for_listing(**query, **scope)
+        assert enrichment.is_evidentiary is True
+        assert enrichment.property_entity.property_id == "prop-tw-001"
+        if "listing_id" in query or listings == 1:
+            assert _round12_intake(bridge, enrichment)["rent_amount"] == 65000.0
+        else:
+            assert enrichment.listing_observation is None
+            assert (enrichment.status_history is None) is neighbour_history
+
+
+def test_round16_property_read_survives_a_later_listing_without_borrowing_its_history(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    """A listing published later is judged by its own document, not by the older one."""
+    base = sample_property_observation_payload
+    doc = _round12_doc(base, "listing_observations", "properties")
+    doc["knowledge_as_of"] = doc["created_at"] = "2026-08-14T00:00:00Z"
+    history = _listing_history("list-obs-002", "ACTIVE", "tr-r16")
+    history["last_seen_at"] = history["transitions"][0]["transition_time"] = _FUTURE
+    later = copy.deepcopy(base)
+    later.update({"created_at": _FUTURE, "knowledge_as_of": _FUTURE, "properties": []})
+    later["listing_observations"][0].update(
+        {"listing_obs_id": "list-obs-002", "monthly_rent": 88000}
+    )
+    later["status_histories"] = [history]
+    assert _raw_schema_errors(_PROP_OBS, later) == []
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    for docs in ([doc, later], [later, doc]):
+        facade, bridge, _ = _round12_stack(docs)
+        evidence = facade.get_property_listing_evidence(property_id="prop-tw-001", **scope)
+        assert evidence.property_entity.property_id == "prop-tw-001"
+        assert (evidence.listing_observation, evidence.status_history) == (None, None)
+        assert [item.created_at for item in evidence.documents] == ["2026-08-14T00:00:00Z"]
+        newer = bridge.reconcile_observation_for_listing(listing_id="list-obs-002", **scope)
+        assert newer.listing_observation.monthly_rent == 88000
+        assert newer.status_history.last_seen_at == _FUTURE
+
+    # A history whose listing is published nowhere has only the property's own cutoff.
+    orphan = _round12_doc(base, history=_round12_history("ACTIVE", at=_FUTURE))
+    orphan["created_at"] = orphan["knowledge_as_of"] = _FUTURE
+    bare = copy.deepcopy(doc)
+    bare["listing_observations"] = []
+    facade, _, _ = _round12_stack([bare, orphan])
+    _assert_listing_refused(
+        lambda: facade.get_property_listing_evidence(property_id="prop-tw-001", **scope),
+        "status_histories.last_seen_at:after_knowledge_as_of",
+    )
+
+
+class _FirstMatchTransport(InMemoryDataPlatformTransport):
+    """Answers a fetch with the first stored document, however many would match."""
+
+    def fetch_document(self, contract_id, *, document_id=None, params=None):
+        return next(iter(self._documents[contract_id].values()))
+
+
+@pytest.mark.parametrize("transport_type", [InMemoryDataPlatformTransport, _FirstMatchTransport])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_round16_crossed_listing_ids_resolve_the_same_in_every_layout(
+    sample_property_observation_payload, site_reviewer_principal, split, reverse, transport_type
+):
+    """One listing's observation ID is the other one's source ID."""
+    base = copy.deepcopy(sample_property_observation_payload)
+    base["listing_observations"][0]["source_listing_id"] = "src-1"
+    first = _round12_doc(base, "properties", "listing_observations")
+    second = _round12_doc(base, "listing_observations")
+    second["listing_observations"][0].update(
+        {
+            "listing_obs_id": "list-obs-002",
+            "source_listing_id": "list-obs-001",
+            "monthly_rent": 88000,
+        }
+    )
+    docs = [first, second]
+    if not split:
+        first["listing_observations"] += second["listing_observations"]
+        docs = [first]
+        if reverse:
+            first["listing_observations"].reverse()
+    elif reverse:
+        docs.reverse()
+    for doc in docs:
+        assert _raw_schema_errors(_PROP_OBS, doc) == []
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    facade, bridge, engine = _round12_stack(docs, transport=transport_type())
+
+    # A key that names both listings is refused by every entry that accepts it.
+    for read in (
+        lambda: bridge.reconcile_observation_for_listing(listing_id="list-obs-001", **scope),
+        lambda: facade.get_property_listing_evidence(listing_id="list-obs-001", **scope),
+        lambda: facade.get_listing_observation("list-obs-001", **scope),
+        lambda: facade.get_property_observation_document(listing_id="list-obs-001", **scope),
+    ):
+        _assert_listing_refused(read, "listing_observations:ambiguous_target")
+    assert engine.audit_log.list_events() == []
+
+    # Both keys together, or a key only one listing carries, name exactly one.
+    for query, rent in (
+        ({"listing_id": "list-obs-001", "source_listing_id": "src-1"}, 65000.0),
+        ({"listing_id": "src-1"}, 65000.0),
+        ({"source_listing_id": "src-1"}, 65000.0),
+        ({"listing_id": "list-obs-002"}, 88000.0),
+        ({"listing_id": "list-obs-002", "source_listing_id": "list-obs-001"}, 88000.0),
+        ({"source_listing_id": "list-obs-001"}, 88000.0),
+    ):
+        returned = docs[0]["listing_observations"]
+        if transport_type is _FirstMatchTransport and not any(
+            query.get("listing_id", query.get("source_listing_id"))
+            in (obs["source_listing_id"], "listing_id" in query and obs["listing_obs_id"])
+            for obs in returned
+        ):
+            # The transport answered with a document about something else: refused,
+            # never resolved to the wrong listing.
+            _assert_listing_refused(
+                lambda q=query: bridge.reconcile_observation_for_listing(**q, **scope),
+                "document:related_documents_unavailable",
+            )
+            continue
+        enrichment = bridge.reconcile_observation_for_listing(**query, **scope)
+        assert _round12_intake(bridge, enrichment)["rent_amount"] == rent, query
+        assert enrichment.property_entity.property_id == "prop-tw-001"
+
+
+def test_round16_every_explicit_listing_condition_is_matched_across_documents(
+    sample_property_observation_payload, site_reviewer_principal
+):
+    """A shared source ID is settled by the property only together, in any layout."""
+    base = copy.deepcopy(sample_property_observation_payload)
+    base["listing_observations"][0]["source_listing_id"] = "source-001"
+    first = _round12_doc(base, "properties", "listing_observations")
+    second = _round12_doc(base, "listing_observations")
+    second["listing_observations"][0].update(
+        {"listing_obs_id": "list-obs-002", "property_id": "prop-other", "monthly_rent": 88000}
+    )
+    merged = copy.deepcopy(first)
+    merged["listing_observations"] += second["listing_observations"]
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+    for docs in ([first, second], [second, first], [merged]):
+        _, bridge, _ = _round12_stack(docs)
+        for key in ("listing_id", "source_listing_id"):
+            _assert_listing_refused(
+                lambda b=bridge, k=key: b.reconcile_observation_for_listing(
+                    **{k: "source-001"}, **scope
+                ),
+                "listing_observations:ambiguous_target",
+            )
+            for property_id, rent in (("prop-tw-001", 65000), ("prop-other", 88000)):
+                enrichment = bridge.reconcile_observation_for_listing(
+                    **{key: "source-001"}, property_id=property_id, **scope
+                )
+                assert enrichment.listing_observation.monthly_rent == rent
+        assert (
+            bridge.reconcile_observation_for_listing(
+                listing_id="list-obs-001", source_listing_id="src-wrong", **scope
+            )
+            is None
+        )

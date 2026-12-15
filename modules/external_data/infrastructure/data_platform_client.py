@@ -16,10 +16,11 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Protocol, TypeVar, runtime_checkable
+from zoneinfo import ZoneInfo
 
 import h3
 
@@ -203,6 +204,8 @@ COVERAGE_CELL_PARAMS = ("admin_code", "h3_index", "business_date", "readiness", 
 # identity. Only the names live here: which of them a document declares, and
 # what each may hold, come from the pinned release schema of that contract.
 PRODUCT_VERSION_ENVELOPE_FIELDS = ("contract_id", "contract_version", "product_version")
+# Root fields naming the published document itself, where the pin declares them.
+_PRODUCT_IDENTITY_FIELDS = ("document_id", "profile_id")
 
 # Scalar fields of `emgi.coverage-surface.v1` that say whose, where and how
 # complete the evidence is. They are checked against the pinned model they
@@ -336,6 +339,17 @@ _INVALIDATING_GAP_CODES = frozenset({
     _UNKNOWN_FRESHNESS_REASON_CODE,
 })
 _INVALIDATING_GAP_KINDS = frozenset({"stale", "quarantined"})
+# Fields by which a gap may say which part of a surface it is about.
+_GAP_SCOPE_FIELDS = (
+    "cell_id",
+    "coverage_ids",
+    "search_execution_ids",
+    "entity_type",
+    "entity_id",
+    "business_date",
+    "time_window",
+    "query_geometry",
+)
 _ALLOWED_FOUNDATION_BACKENDS = frozenset({"local", "gcs", "s3"})
 _COMPLETE_COVERAGE_STATES = frozenset({"complete", "empty"})
 _VALID_COVERAGE_STATES = frozenset({
@@ -820,6 +834,30 @@ def normalize_domain_key(key: Any) -> str:
 _normalize_domain_key = normalize_domain_key
 
 
+def _names_listing(
+    identity: tuple[Any, Any, Any],
+    *,
+    listing_id: str | None = None,
+    source_listing_id: str | None = None,
+    property_id: str | None = None,
+) -> bool:
+    """Whether one listing satisfies every condition the caller gave.
+
+    ``identity`` is its (listing_obs_id, source_listing_id, property_id).
+    ``listing_id`` may be either of its IDs; ``source_listing_id`` only the source's.
+    """
+    obs_id, source_id, owner_id = identity
+    return (
+        (property_id is None or owner_id == property_id)
+        and (source_listing_id is None or source_id == source_listing_id)
+        and (listing_id is None or listing_id in (obs_id, source_id))
+    )
+
+
+def _listing_identity(obs: PropertyListingObservation) -> tuple[str, str | None, str]:
+    return (obs.listing_obs_id, obs.source_listing_id, obs.property_id)
+
+
 def select_matching_listing_observation(
     observations: Sequence[PropertyListingObservation],
     *,
@@ -829,19 +867,16 @@ def select_matching_listing_observation(
     contract_id: str = "emgi.property-observation.v1",
 ) -> PropertyListingObservation | None:
     """Select a single listing observation satisfying all explicit target conditions."""
-    matched: list[PropertyListingObservation] = []
-    for obs in observations:
-        if property_id is not None and obs.property_id != property_id:
-            continue
-        if source_listing_id is not None and obs.source_listing_id != source_listing_id:
-            continue
-        if (
-            listing_id is not None
-            and obs.listing_obs_id != listing_id
-            and obs.source_listing_id != listing_id
-        ):
-            continue
-        matched.append(obs)
+    matched = [
+        obs
+        for obs in observations
+        if _names_listing(
+            _listing_identity(obs),
+            listing_id=listing_id,
+            source_listing_id=source_listing_id,
+            property_id=property_id,
+        )
+    ]
 
     if listing_id is not None or source_listing_id is not None:
         if not matched:
@@ -1195,11 +1230,19 @@ def _property_observation_mentions(raw: Mapping[str, Any], params: Mapping[str, 
         or names("status_histories", ("listing_obs_id",), listing_id)
     ):
         return False
+    source_listing_id = params.get("source_listing_id")
+    if source_listing_id is not None and not names(
+        "listing_observations", ("source_listing_id",), source_listing_id
+    ):
+        return False
     property_id = params.get("property_id")
     return property_id is None or any(
         names(section, ("property_id",), property_id)
         for section in ("properties", "listing_observations", "status_histories")
     )
+
+
+_CUTOFF_MESSAGE = "Related property observation evidence exceeds observation time cutoff"
 
 
 def _property_observation_error(message: str, violations: Sequence[str]) -> DataPlatformValidationError:
@@ -2561,43 +2604,16 @@ class InMemoryDataPlatformTransport:
             return True
 
         if contract_id == "emgi.property-observation.v1":
-            if "listing_id" in params:
-                target_listing_id = params["listing_id"]
-                matched_listings = [
-                    obs
+            conditions = {
+                key: params.get(key) for key in ("listing_id", "source_listing_id", "property_id")
+            }
+            if conditions["listing_id"] is not None or conditions["source_listing_id"] is not None:
+                id_fields = ("listing_obs_id", "source_listing_id", "property_id")
+                return any(
+                    isinstance(obs, Mapping)
+                    and _names_listing(tuple(obs.get(name) for name in id_fields), **conditions)
                     for obs in doc.get("listing_observations", [])
-                    if isinstance(obs, Mapping)
-                    and (
-                        obs.get("listing_obs_id") == target_listing_id
-                        or obs.get("source_listing_id") == target_listing_id
-                    )
-                ]
-                if not matched_listings:
-                    return False
-                if "property_id" in params:
-                    target_prop_id = params["property_id"]
-                    props = doc.get("properties", [])
-                    matched_obs_ids = {
-                        obs.get("listing_obs_id")
-                        for obs in matched_listings
-                        if obs.get("listing_obs_id") is not None
-                    }
-                    has_prop = any(
-                        isinstance(p, Mapping) and p.get("property_id") == target_prop_id
-                        for p in props
-                    )
-                    has_listing_prop = any(
-                        obs.get("property_id") == target_prop_id for obs in matched_listings
-                    )
-                    has_hist_prop = any(
-                        isinstance(h, Mapping)
-                        and h.get("property_id") == target_prop_id
-                        and h.get("listing_obs_id") in matched_obs_ids
-                        for h in doc.get("status_histories", [])
-                    )
-                    if not (has_prop or has_listing_prop or has_hist_prop):
-                        return False
-                return True
+                )
             if "property_id" in params:
                 props = doc.get("properties", [])
                 if not any(
@@ -2818,7 +2834,12 @@ class DataPlatformClient:
             )
         root = defs[root_model] if root_model in defs else schema
         required_fields = set(root.get("required") or ())
-        violations = _schema_version_envelope_violations(contract_id, root, raw)
+        violations = _schema_version_envelope_violations(
+            contract_id,
+            root,
+            raw,
+            fields=(*PRODUCT_VERSION_ENVELOPE_FIELDS, *_PRODUCT_IDENTITY_FIELDS),
+        )
         properties = root.get("properties")
         if isinstance(properties, Mapping) and isinstance(defs, Mapping):
             for field_name in ("blockers", "gaps"):
@@ -3233,6 +3254,17 @@ class DataPlatformClient:
                                     type(domain_obj), ()
                                 ),
                             )
+                        # A domain that says why it is unavailable is not available.
+                        unusable = f"{attr}.status:available_when_unusable"
+                        reason = getattr(domain_obj, "unavailable_reason", None)
+                        status = getattr(domain_obj, "status", None)
+                        if (
+                            reason is not None
+                            and str(reason).strip()
+                            and getattr(status, "value", status) == "available"
+                            and unusable not in violations
+                        ):
+                            violations.append(unusable)
                         if isinstance(domain_obj, SiteEvent):
                             for ev in domain_obj.events:
                                 _validate_numeric_bounds(
@@ -3911,6 +3943,46 @@ class DataPlatformClient:
         return published if any(unit is not None for unit in published) else None
 
     @staticmethod
+    def _coverage_cell_period(temporal_grain: str, timezone: ZoneInfo, cell: CoverageCell) -> Any:
+        """The period a cell reports on, in the temporal unit its surface declares.
+
+        A date and a window spelling one store-local period are the same period,
+        and whichever of them is auxiliary to the declared unit does not split it.
+        """
+        if temporal_grain == "none":
+            return None
+        try:
+            day = date.fromisoformat(cell.business_date or "")
+        except ValueError:
+            day = None
+        window: tuple[datetime, datetime] | None = None
+        if cell.time_window is not None:
+            start = _parse_iso_timestamp(cell.time_window.window_start)
+            end = _parse_iso_timestamp(cell.time_window.window_end)
+            if start is None or end is None:
+                return (cell.time_window.window_start, cell.time_window.window_end)
+            window = (start.astimezone(timezone), end.astimezone(timezone))
+        if temporal_grain == "window":
+            if window is None and day is not None:
+                window = tuple(
+                    datetime.combine(bound, time.min, tzinfo=timezone)
+                    for bound in (day, day + timedelta(days=1))
+                )
+            return tuple(bound.astimezone(UTC) for bound in window) if window else None
+        if window is not None and (day is None or temporal_grain in ("week", "month")):
+            # Store-local wall time, so a day of 25 hours is still one day.
+            length = window[1].replace(tzinfo=None) - window[0].replace(tzinfo=None)
+            if length <= timedelta(days={"week": 7, "month": 31}.get(temporal_grain, 1)):
+                day = window[0].date()
+            elif day is None:
+                return window
+        if day is None:
+            return cell.business_date
+        if temporal_grain == "week":
+            return tuple(day.isocalendar())[:2]
+        return (day.year, day.month) if temporal_grain == "month" else day
+
+    @staticmethod
     def _coverage_cell_conflicts(surface: CoverageSurface) -> list[str]:
         """Find cells that give one place and period more than one answer.
 
@@ -3921,6 +3993,10 @@ class DataPlatformClient:
         violations: list[str] = []
         seen_ids: set[str] = set()
         answers: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+        try:
+            timezone = ZoneInfo(surface.store_timezone)
+        except (KeyError, ValueError, OSError):
+            return ["store_timezone:unknown"]
         for cell in surface.cells:
             if cell.cell_id in seen_ids:
                 violations.append("cells.cell_id:duplicate")
@@ -3929,11 +4005,14 @@ class DataPlatformClient:
             place = DataPlatformClient._coverage_cell_place(surface.spatial_grain, cell)
             if place is None and cell.entity_id is None:
                 continue
-            window = cell.time_window and tuple(
-                _parse_iso_timestamp(bound) or bound
-                for bound in (cell.time_window.window_start, cell.time_window.window_end)
-            )
-            key = (place, cell.entity_type, cell.entity_id, cell.business_date, window)
+            try:
+                period = DataPlatformClient._coverage_cell_period(
+                    surface.temporal_grain, timezone, cell
+                )
+            except OverflowError:
+                violations.append("cells.time_window:range")
+                continue
+            key = (place, cell.entity_type, cell.entity_id, period)
             answer = (cell.state, cell.observed_count, cell.readiness, cell.freshness_state)
             if answers.setdefault(key, answer) != answer:
                 violations.append("cells:ambiguous_target")
@@ -3972,7 +4051,9 @@ class DataPlatformClient:
             if blocker.reason_code in _INVALIDATING_GAP_CODES
             or blocker.gap_kind in _INVALIDATING_GAP_KINDS
         ]
+        # A gap names the evidence it withdraws by cell or by coverage proof.
         invalidated_cell_ids = {gap.cell_id for gap in invalidating_gaps if gap.cell_id is not None}
+        invalidated_proofs = {proof for gap in invalidating_gaps for proof in gap.coverage_ids}
         surface_readiness = getattr(surface.readiness, "value", surface.readiness)
         if not isinstance(surface_readiness, str) or surface_readiness not in _VALID_COVERAGE_SURFACE_READINESS:
             violations.append("readiness:enum")
@@ -4146,7 +4227,10 @@ class DataPlatformClient:
                 reason.code not in _READY_REASON_CODES for reason in cell.reasons
             ):
                 violations.append("cells.readiness:contradicts_reason_code")
-            if cell.readiness == "ready" and cell.cell_id in invalidated_cell_ids:
+            if cell.readiness == "ready" and (
+                cell.cell_id in invalidated_cell_ids
+                or not invalidated_proofs.isdisjoint(cell.coverage_ids)
+            ):
                 violations.append("cells.readiness:contradicts_declared_gap")
             if cell.readiness != "ready":
                 unready_cells += 1
@@ -4319,6 +4403,11 @@ class DataPlatformClient:
                 violations.append("freshness.unknown_cell_count:unattributed_unknown_cells")
             if self._declared_cell_count(surface, _QUARANTINED_REASON_CODE) > unready_cells:
                 violations.append("cells.readiness:unattributed_quarantined_cells")
+            if unready_cells == 0 and any(
+                not any(getattr(gap, name) for name in _GAP_SCOPE_FIELDS)
+                for gap in invalidating_gaps
+            ):
+                violations.append("cells.readiness:unattributed_declared_gap")
         if surface_readiness == "ready":
             if freshness_state in ("stale", "unknown"):
                 violations.append(f"freshness.state:{freshness_state}_when_ready")
@@ -4858,6 +4947,10 @@ class DataPlatformClient:
             document_id, property_id=property_id, listing_id=listing_id, tenant_id=tenant_id
         )
         check(doc)
+        if listing_id is not None and document_id is None:
+            doc, _ = self._select_listing(
+                doc, listing_id=listing_id, property_id=property_id, tenant_id=tenant_id, check=check
+            )
         return self._settle_document_listings(
             doc,
             listing_id=listing_id,
@@ -4884,8 +4977,6 @@ class DataPlatformClient:
         the withdrawn status or a conflict marker that intake refuses. A listing
         the caller already ``resolved`` is used as is.
         """
-        # Unscoped callers must not combine the document with another tenant's.
-        scope = tenant_id or next(iter(sorted(extract_authoritative_envelope_tenants(doc))), None)
         settled: list[PropertyListingObservation] = []
         for obs in doc.listing_observations:
             if resolved is not None and obs.listing_obs_id == resolved.listing_obs_id:
@@ -4893,8 +4984,9 @@ class DataPlatformClient:
                 continue
             requested = (
                 (property_id is not None or listing_id is not None)
-                and (property_id is None or obs.property_id == property_id)
-                and (listing_id is None or listing_id in (obs.listing_obs_id, obs.source_listing_id))
+                and _names_listing(
+                    _listing_identity(obs), listing_id=listing_id, property_id=property_id
+                )
             )
             try:
                 own_status = resolve_effective_listing_status(
@@ -4903,16 +4995,12 @@ class DataPlatformClient:
                         doc.status_histories, listing_obs=obs, target_prop_id=obs.property_id
                     ),
                 )
-                settled_obs = self._resolve_related_listing_evidence(
-                    listing_id=obs.listing_obs_id,
-                    source_listing_id=obs.source_listing_id,
-                    property_id=obs.property_id,
-                    tenant_id=scope,
-                    check=document_check,
+                settled_obs = self._listing_evidence(
+                    doc, obs, tenant_id=tenant_id, check=document_check
                 ).listing_observation
             except DataPlatformTenantConflictError:
                 raise
-            except (DataPlatformValidationError, DataPlatformDocumentNotFoundError) as err:
+            except DataPlatformValidationError as err:
                 if requested:
                     raise
                 conflicts = list(
@@ -4947,6 +5035,7 @@ class DataPlatformClient:
         *,
         property_id: str | None = None,
         listing_id: str | None = None,
+        source_listing_id: str | None = None,
         tenant_id: str | None = None,
     ) -> PropertyObservationDocument:
         """Fetch and decode one document exactly as published."""
@@ -4955,6 +5044,8 @@ class DataPlatformClient:
             params["property_id"] = property_id
         if listing_id:
             params["listing_id"] = listing_id
+        if source_listing_id:
+            params["source_listing_id"] = source_listing_id
         if tenant_id:
             params["tenant_id"] = tenant_id
 
@@ -4965,11 +5056,12 @@ class DataPlatformClient:
         )
         if raw is None:
             raise DataPlatformDocumentNotFoundError(
-                f"PropertyObservationDocument not found (document_id={document_id}, property_id={property_id}, listing_id={listing_id})",
+                f"PropertyObservationDocument not found (document_id={document_id}, property_id={property_id}, listing_id={listing_id}, source_listing_id={source_listing_id})",
                 details={
                     "document_id": document_id,
                     "property_id": property_id,
                     "listing_id": listing_id,
+                    "source_listing_id": source_listing_id,
                     "tenant_id": tenant_id,
                 },
             )
@@ -5019,14 +5111,20 @@ class DataPlatformClient:
         tenant_id: str | None,
         document_check: Callable[[PropertyObservationDocument], None],
         listing_id: str | None = None,
+        source_listing_id: str | None = None,
         property_id: str | None = None,
     ) -> list[PropertyObservationDocument]:
         """Decode and check every published document naming the identity, ``anchor`` first."""
         contract_id = "emgi.property-observation.v1"
+        # Unscoped callers must not combine the anchor with another tenant's documents.
+        tenant_id = tenant_id or next(
+            iter(sorted(extract_authoritative_envelope_tenants(anchor))), None
+        )
         params = {
             key: value
             for key, value in (
                 ("listing_id", listing_id),
+                ("source_listing_id", source_listing_id),
                 ("property_id", property_id),
                 ("tenant_id", tenant_id),
             )
@@ -5102,6 +5200,58 @@ class DataPlatformClient:
         )
         return replace(evidence, observation_document=documents[0], documents=documents)
 
+    def _select_listing(
+        self,
+        seed: PropertyObservationDocument,
+        *,
+        tenant_id: str | None,
+        check: Callable[[PropertyObservationDocument], None],
+        listing_id: str | None = None,
+        source_listing_id: str | None = None,
+        property_id: str | None = None,
+    ) -> tuple[PropertyObservationDocument, PropertyListingObservation]:
+        """Find the one listing meeting every given condition, wherever it is published.
+
+        ``seed`` only proves that the identity exists: which document a transport
+        returned first must not decide which listing was meant.
+        """
+        named = self._related_property_observation_documents(
+            seed,
+            listing_id=listing_id,
+            source_listing_id=source_listing_id if listing_id is None else None,
+            tenant_id=tenant_id,
+            document_check=check,
+        )
+        owners = [
+            (doc, obs)
+            for doc in named
+            if (
+                obs := select_matching_listing_observation(
+                    doc.listing_observations,
+                    listing_id=listing_id,
+                    source_listing_id=source_listing_id,
+                    property_id=property_id,
+                )
+            )
+            is not None
+        ]
+        if not owners:
+            raise DataPlatformDocumentNotFoundError(
+                f"PropertyListingObservation not found for listing_id={listing_id or source_listing_id}",
+                details={
+                    "listing_id": listing_id,
+                    "source_listing_id": source_listing_id,
+                    "property_id": property_id,
+                    "tenant_id": tenant_id,
+                },
+            )
+        if len(owners) > 1:
+            raise _property_observation_error(
+                "PropertyListingObservation target match is ambiguous",
+                ["listing_observations:ambiguous_target"],
+            )
+        return owners[0]
+
     def _resolve_related_listing_evidence(
         self,
         *,
@@ -5111,101 +5261,157 @@ class DataPlatformClient:
         tenant_id: str | None,
         check: Callable[[PropertyObservationDocument], None],
     ) -> PropertyListingEvidence:
-        """Resolve one listing; the returned documents are still as published."""
-        target_listing = listing_id if listing_id is not None else source_listing_id
+        """Resolve one listing or property; the returned documents are still as published."""
         seed = self._fetch_property_observation_document(
-            listing_id=target_listing,
-            property_id=property_id if target_listing is None else None,
+            listing_id=listing_id,
+            source_listing_id=source_listing_id,
+            property_id=property_id,
             tenant_id=tenant_id,
         )
         check(seed)
-        # Unscoped callers must not combine the seed with another tenant's documents.
-        scope = tenant_id or next(iter(sorted(extract_authoritative_envelope_tenants(seed))), None)
-
-        anchor = seed
-        if target_listing is None and property_id is not None:
-            at_property = self._related_property_observation_documents(
-                seed, property_id=property_id, tenant_id=scope, document_check=check
-            )
-            owners = [
-                (doc, obs)
-                for doc in at_property
-                for obs in doc.listing_observations
-                if obs.property_id == property_id
-            ]
-            if len({obs.listing_obs_id for _, obs in owners}) != len(owners):
-                raise _property_observation_error(
-                    "PropertyListingObservation target match is ambiguous",
-                    ["listing_observations:ambiguous_target"],
-                )
-            if len(owners) != 1:
-                # No single listing can be attributed to the property; only the
-                # property itself (and a lone history, if any) is evidence.
-                histories = [hist for doc in at_property for hist in doc.status_histories]
-                history = select_matching_status_history(
-                    histories, listing_obs=None, target_prop_id=property_id
-                )
-                return PropertyListingEvidence(
-                    observation_document=seed,
-                    documents=(
-                        seed,
-                        *(
-                            doc
-                            for doc in at_property[1:]
-                            if history is not None and history in doc.status_histories
-                        ),
-                    ),
-                    property_entity=select_matching_property_entity(
-                        seed.properties, property_id=property_id
-                    ),
-                    status_history=history,
-                )
-            anchor, observation = owners[0]
-        else:
-            selected = select_matching_listing_observation(
-                seed.listing_observations,
+        if listing_id is not None or source_listing_id is not None:
+            anchor, observation = self._select_listing(
+                seed,
                 listing_id=listing_id,
                 source_listing_id=source_listing_id,
                 property_id=property_id,
+                tenant_id=tenant_id,
+                check=check,
             )
-            if selected is None:
-                if target_listing is not None:
-                    raise DataPlatformDocumentNotFoundError(
-                        f"PropertyListingObservation not found for listing_id={target_listing}",
-                        details={
-                            "listing_id": listing_id,
-                            "source_listing_id": source_listing_id,
-                            "property_id": property_id,
-                            "tenant_id": tenant_id,
-                        },
-                    )
-                return PropertyListingEvidence(
-                    observation_document=seed,
-                    documents=(seed,),
-                    property_entity=select_matching_property_entity(
-                        seed.properties, allow_singleton_fallback=True
-                    ),
-                    status_history=select_matching_status_history(
-                        seed.status_histories, listing_obs=None, target_prop_id=None
-                    ),
-                )
-            observation = selected
-            if target_listing is not None and target_listing != observation.listing_obs_id:
-                # A source listing ID may be shared by several observations, so it
-                # only identifies one if no other document publishes another.
-                named = self._related_property_observation_documents(
-                    seed, listing_id=target_listing, tenant_id=scope, document_check=check
-                )
-                select_matching_listing_observation(
-                    [obs for doc in named for obs in doc.listing_observations],
-                    listing_id=listing_id,
-                    source_listing_id=source_listing_id,
-                    property_id=property_id,
-                )
+            return self._listing_evidence(anchor, observation, tenant_id=tenant_id, check=check)
+        if property_id is not None:
+            return self._property_evidence(seed, property_id, tenant_id=tenant_id, check=check)
+        lone = select_matching_listing_observation(seed.listing_observations)
+        if lone is not None:
+            return self._listing_evidence(seed, lone, tenant_id=tenant_id, check=check)
+        return PropertyListingEvidence(
+            observation_document=seed,
+            documents=(seed,),
+            property_entity=select_matching_property_entity(
+                seed.properties, allow_singleton_fallback=True
+            ),
+            status_history=select_matching_status_history(
+                seed.status_histories, listing_obs=None, target_prop_id=None
+            ),
+        )
 
+    def _property_evidence(
+        self,
+        seed: PropertyObservationDocument,
+        property_id: str,
+        *,
+        tenant_id: str | None,
+        check: Callable[[PropertyObservationDocument], None],
+    ) -> PropertyListingEvidence:
+        """Resolve a property through its only listing, or on its own if there is no such one.
+
+        Every listing at the property is judged exactly as if it had been asked
+        for by name, so a second listing cannot let the first one's conflicts pass.
+        """
+        at_property = self._related_property_observation_documents(
+            seed, property_id=property_id, tenant_id=tenant_id, document_check=check
+        )
+        owners = [
+            (doc, obs)
+            for doc in at_property
+            for obs in doc.listing_observations
+            if obs.property_id == property_id
+        ]
+        listings = [
+            self._listing_evidence(doc, obs, tenant_id=tenant_id, check=check)
+            for doc, obs in owners
+        ]
+        if len(listings) == 1:
+            return listings[0]
+
+        # No single listing can be attributed to the property; only the property
+        # itself (and a lone history, if any) is evidence.
+        self._property_entity_documents(at_property, property_id)
+        history = select_matching_status_history(
+            [hist for doc in at_property for hist in doc.status_histories],
+            listing_obs=None,
+            target_prop_id=property_id,
+        )
+        documents = [seed]
+        if history is not None:
+            documents += [doc for doc in at_property[1:] if history in doc.status_histories]
+            violations = self._related_cutoff_violations(
+                documents, property_id=property_id, listing_obs_id=history.listing_obs_id
+            )
+            if violations:
+                if all(obs.listing_obs_id != history.listing_obs_id for _, obs in owners):
+                    raise _property_observation_error(_CUTOFF_MESSAGE, violations)
+                # It is sound for its own, later published listing (judged above),
+                # but this document did not know it yet.
+                history, documents = None, [seed]
+        return PropertyListingEvidence(
+            observation_document=seed,
+            documents=tuple(documents),
+            property_entity=select_matching_property_entity(
+                seed.properties, property_id=property_id
+            ),
+            status_history=history,
+        )
+
+    @staticmethod
+    def _property_entity_documents(
+        docs: Sequence[PropertyObservationDocument], property_id: str
+    ) -> tuple[PropertyEntity | None, list[PropertyObservationDocument]]:
+        """The property as published in ``docs`` and who publishes it, rejecting two versions."""
+        publishers = [
+            (doc, entity)
+            for doc in docs
+            if (entity := select_matching_property_entity(doc.properties, property_id=property_id))
+            is not None
+        ]
+        if any(entity != publishers[0][1] for _, entity in publishers):
+            raise _property_observation_error(
+                "PropertyEntity target match is ambiguous", ["properties:ambiguous_target"]
+            )
+        return (publishers[0][1] if publishers else None), [doc for doc, _ in publishers]
+
+    @staticmethod
+    def _related_cutoff_violations(
+        docs: Sequence[PropertyObservationDocument], *, property_id: str, listing_obs_id: str
+    ) -> list[str]:
+        """Find evidence in ``docs[1:]`` that ``docs[0]`` could not have known yet.
+
+        Those documents were only validated against their own timestamps; they
+        must not bring later knowledge into this observation.
+        """
+        cutoffs = extract_property_observation_cutoffs(docs[0])
+        violations: list[str] = []
+        for doc in docs[1:]:
+            for prop in doc.properties:
+                if prop.property_id == property_id:
+                    validate_property_entity_cutoffs(prop, cutoffs=cutoffs, violations=violations)
+            for hist in doc.status_histories:
+                if hist.listing_obs_id == listing_obs_id:
+                    validate_status_history_cutoffs(hist, cutoffs=cutoffs, violations=violations)
+            knowledge_dt = _parse_iso_timestamp(doc.knowledge_as_of)
+            if knowledge_dt is not None:
+                violations.extend(
+                    f"knowledge_as_of:after_{label}"
+                    for label, cutoff_dt in cutoffs
+                    if not _compare_ts(knowledge_dt, cutoff_dt)
+                )
+        return violations
+
+    def _listing_evidence(
+        self,
+        anchor: PropertyObservationDocument,
+        observation: PropertyListingObservation,
+        *,
+        tenant_id: str | None,
+        check: Callable[[PropertyObservationDocument], None],
+    ) -> PropertyListingEvidence:
+        """Judge one listing published in ``anchor`` against every related document."""
         target_property = observation.property_id
         related = self._related_property_observation_documents(
-            anchor, listing_id=observation.listing_obs_id, tenant_id=scope, document_check=check
+            anchor,
+            listing_id=observation.listing_obs_id,
+            tenant_id=tenant_id,
+            document_check=check,
         )
         if (
             sum(
@@ -5239,22 +5445,12 @@ class DataPlatformClient:
 
         # A property conflict counts wherever it is published, including in
         # documents that say nothing about this listing.
-        property_docs = [
-            doc
-            for doc in self._related_property_observation_documents(
-                anchor, property_id=target_property, tenant_id=scope, document_check=check
-            )
-            if any(prop.property_id == target_property for prop in doc.properties)
-        ]
-        entities: list[PropertyEntity] = []
-        for doc in property_docs:
-            entity = select_matching_property_entity(doc.properties, property_id=target_property)
-            if entity is not None and entity not in entities:
-                entities.append(entity)
-        if len(entities) > 1:
-            raise _property_observation_error(
-                "PropertyEntity target match is ambiguous", ["properties:ambiguous_target"]
-            )
+        entity, property_docs = self._property_entity_documents(
+            self._related_property_observation_documents(
+                anchor, property_id=target_property, tenant_id=tenant_id, document_check=check
+            ),
+            target_property,
+        )
         if property_docs and anchor not in property_docs:
             if len(property_docs) > 1:
                 raise _property_observation_error(
@@ -5264,28 +5460,11 @@ class DataPlatformClient:
             if property_docs[0] not in evidence_docs:
                 evidence_docs.append(property_docs[0])
 
-        # Documents other than the anchor were only validated against their own
-        # timestamps; they must not bring later knowledge into this observation.
-        cutoffs = extract_property_observation_cutoffs(anchor)
-        violations: list[str] = []
-        for doc in evidence_docs[1:]:
-            for prop in doc.properties:
-                if prop.property_id == target_property:
-                    validate_property_entity_cutoffs(prop, cutoffs=cutoffs, violations=violations)
-            for hist in doc.status_histories:
-                if hist.listing_obs_id == observation.listing_obs_id:
-                    validate_status_history_cutoffs(hist, cutoffs=cutoffs, violations=violations)
-            knowledge_dt = _parse_iso_timestamp(doc.knowledge_as_of)
-            if knowledge_dt is not None:
-                violations.extend(
-                    f"knowledge_as_of:after_{label}"
-                    for label, cutoff_dt in cutoffs
-                    if not _compare_ts(knowledge_dt, cutoff_dt)
-                )
+        violations = self._related_cutoff_violations(
+            evidence_docs, property_id=target_property, listing_obs_id=observation.listing_obs_id
+        )
         if violations:
-            raise _property_observation_error(
-                "Related property observation evidence exceeds observation time cutoff", violations
-            )
+            raise _property_observation_error(_CUTOFF_MESSAGE, violations)
 
         status_history = select_matching_status_history(
             histories, listing_obs=observation, target_prop_id=target_property
@@ -5297,7 +5476,7 @@ class DataPlatformClient:
             observation_document=anchor,
             documents=tuple(evidence_docs),
             listing_observation=observation,
-            property_entity=entities[0] if entities else None,
+            property_entity=entity,
             status_history=status_history,
         )
 
