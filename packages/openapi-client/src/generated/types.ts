@@ -2402,6 +2402,7 @@ export type PriceOpsEvaluationPayload = {
   actual_gross_margin: number;
   evidence_level?: EvidenceLevel | null;
   generated_at?: string | null;
+  incremental_revenue?: number | null;
   measurement_method?: string;
   negative_impact_threshold?: number;
   outcome_window_end?: string | null;

@@ -12844,6 +12844,17 @@
             ],
             "title": "Generated At"
           },
+          "incremental_revenue": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Incremental Revenue"
+          },
           "measurement_method": {
             "default": "before_after",
             "title": "Measurement Method",
