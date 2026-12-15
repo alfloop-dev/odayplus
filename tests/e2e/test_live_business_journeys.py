@@ -246,13 +246,17 @@ class BusinessWeb:
             "status": "optimized",
             "status_history": [
                 {
-                    "from_status": "simulated",
-                    "to_status": "optimized",
+                    "from_status": before,
+                    "to_status": after,
                     "actor": account_id(ACTORS["growth"]["primary"]),
-                    "reason": "constrained price optimization",
+                    "reason": reason,
                     "occurred_at": NOW,
-                    "correlation_id": "offline-prior-optimize",
+                    "correlation_id": f"offline-prior-{after}",
                 }
+                for before, after, reason in (
+                    ("candidate", "simulated", "demand and margin simulation"),
+                    ("simulated", "optimized", "constrained price optimization"),
+                )
             ],
             "items": [
                 {
@@ -721,7 +725,7 @@ class BusinessWeb:
                     ),
                     "decision_reason": reason,
                     "approved_at": NOW,
-                    "policy_version": "priceops-policy-v1",
+                    "policy_version": "brand-pricing-policy-v1",
                 }
             computed: dict[str, Any] | None = None
             if price_act in bj.PRICEOPS_RESULTS:

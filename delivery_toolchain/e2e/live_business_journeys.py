@@ -94,7 +94,7 @@ import re
 import sys
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -194,6 +194,21 @@ PRICEOPS_RESULTS: Mapping[str, tuple[str, str]] = {
 #: modules/priceops/infrastructure/oss_optimizer.py
 PRICEOPS_PRODUCTION_SOLVER_VERSION = "priceops-optuna-cvxpy-v1"
 PRICEOPS_PRODUCTION_EXECUTION_MODE = "production_oss"
+#: solver/pricing/constraints.py, written into every new ApprovalRecord.
+PRICEOPS_POLICY_VERSION = "brand-pricing-policy-v1"
+#: The only way ``VALID_TRANSITIONS`` (modules/priceops/domain/pricing.py) leads
+#: to a status this journey can act on. ``stop`` ends a plan; nothing leaves it.
+PRICEOPS_NEXT_STATUS: Mapping[str, str] = {
+    "candidate": "simulated",
+    "simulated": "optimized",
+    "optimized": "pending_approval",
+    "pending_approval": "approved_for_pilot",
+    "approved_for_pilot": "active",
+    "active": "observing",
+    "observing": "evaluated",
+    "evaluated": "adjust",
+    "adjust": "simulated",
+}
 #: The only binding fields whose native contract is a list. Every other bound
 #: identifier, correlation id or status is one string and is never matched by
 #: list membership.
@@ -2347,7 +2362,64 @@ def priceops_approval_record_valid(
         and _canonical_uuid(expected_actor) is not None
         and record["actor_id"] == _canonical_uuid(expected_actor)
         and record["decision_reason"] == expected_reason
+        and record["policy_version"] == PRICEOPS_POLICY_VERSION
         and _parse_aware_datetime(record["approved_at"]) is not None
+    )
+
+
+def priceops_trail_ok(state: Mapping[str, Any], *, plan_id: Any) -> bool:
+    """The plan's status, its moves and its approvals are one native history.
+
+    Every status is reached one move at a time from ``candidate``, and every
+    decision moved the plan at the instant its one ApprovalRecord was stored.
+    So an ``approved_for_pilot`` plan holds this round's independent approval.
+    """
+
+    moves, approvals = state.get("status_history"), state.get("approvals")
+    if (
+        not isinstance(moves, list)
+        or not isinstance(approvals, list)
+        or not all(isinstance(row, dict) for row in [*moves, *approvals])
+    ):
+        return False
+    status, reached_at = "candidate", None
+    for move in moves:
+        to_status, moved_at = move.get("to_status"), _parse_aware_datetime(move.get("occurred_at"))
+        if (
+            status == "stop"
+            or move.get("from_status") != status
+            or to_status not in ("stop", PRICEOPS_NEXT_STATUS[status])
+            or moved_at is None
+            or (reached_at is not None and moved_at < reached_at)
+            or not _nonempty_str(move.get("actor"))
+            or not _nonempty_str(move.get("reason"))
+        ):
+            return False
+        status, reached_at = to_status, moved_at
+    decided = [move for move in moves if move["from_status"] == "pending_approval"]
+
+    def records(move: Mapping[str, Any]) -> list[int]:
+        decision = "rejected" if move["to_status"] == "stop" else "approved"
+        return [
+            index
+            for index, row in enumerate(approvals)
+            if priceops_separation_ok(decision, state.get("created_by"), row.get("actor_id"))
+            and priceops_approval_record_valid(
+                row,
+                decision=decision,
+                plan_id=plan_id,
+                expected_actor=move["actor"],
+                expected_reason=move["reason"],
+                before_rows=[*approvals[:index], *approvals[index + 1 :]],
+            )
+            and _parse_aware_datetime(row["approved_at"])
+            == _parse_aware_datetime(move["occurred_at"])
+        ]
+
+    return (
+        state.get("status") == status
+        and len(approvals) == len(decided)
+        and all(len(records(move)) == 1 for move in decided)
     )
 
 
@@ -2362,7 +2434,10 @@ def priceops_approvals_valid(
     expected_reason: Any,
     written_record: Any,
 ) -> bool:
-    """Durable approvals: exactly this decision added, or nothing changed."""
+    """Durable approvals: exactly this decision added, or nothing changed.
+
+    Both reads must also explain their own status; see ``priceops_trail_ok``.
+    """
 
     before_rows, after_rows = before_state.get("approvals"), after_state.get("approvals")
     if (
@@ -2370,6 +2445,8 @@ def priceops_approvals_valid(
         or not isinstance(after_rows, list)
         or not all(isinstance(row, dict) for row in [*before_rows, *after_rows])
         or after_state.get("created_by") != before_state.get("created_by")
+        or not priceops_trail_ok(before_state, plan_id=plan_id)
+        or not priceops_trail_ok(after_state, plan_id=plan_id)
     ):
         return False
 
@@ -2832,22 +2909,54 @@ def _canonical_uuid(value: Any) -> str | None:
         return None
 
 
-def distinct_read_decisions(
-    decisions: Sequence[Mapping[str, Any]], write_correlations: Mapping[str, Any]
-) -> bool:
-    """Every read was decided by its own event, under its own correlation.
+def audit_identities(entry: Mapping[str, Any]) -> list[tuple[str, Any]]:
+    """Every request correlation and audit event id this journey's evidence rests on.
 
-    One served decision cannot prove two reads, and a write's cannot prove any.
+    An id belongs to the log that serves it: all journeys share the platform
+    audit log, and a record's own durable trail belongs to its journey.
     """
 
-    events = [row.get("event_id") for row in decisions]
-    correlations = [row.get("correlation_id") for row in decisions]
-    return (
-        all(_nonempty_str(value) for value in [*events, *correlations])
-        and len(set(events)) == len(events)
-        and len(set(correlations)) == len(correlations)
-        and not any(value in correlations for value in write_correlations.values())
-    )
+    captured = _as_dict(entry.get("captured"))
+    reads = list(_as_dict(_as_dict(entry.get("actor")).get("verified_grants")).values())
+    if "approver_readback" in captured:
+        reads.append(_as_dict(captured["approver_readback"]).get("served_decision"))
+    raw_refs = entry.get("audit_refs")
+    refs = [_as_dict(ref) for ref in raw_refs] if isinstance(raw_refs, list) else []
+    policy = _as_dict(entry.get("policy_outcome"))
+    native = _as_dict(policy.get("submission")).get("correlation_id")
+    correlations = [
+        *(_as_dict(read).get("correlation_id") for read in reads),
+        *_as_dict(entry.get("correlation_ids")).values(),
+        # The canonical intake may record its event under its own correlation.
+        *([native] if _present(native) and native != policy.get("correlation_id") else []),
+    ]
+    return [
+        *(("correlation", value) for value in correlations),
+        *(("platform", _as_dict(read).get("event_id")) for read in reads),
+        *(("platform", ref.get("authorization_event_id")) for ref in refs),
+        *(
+            (
+                "platform" if ref.get("source") == "platform" else f"{entry.get('journey')}:durable",
+                ref.get("event_id"),
+            )
+            for ref in refs
+        ),
+    ]
+
+
+def identities_distinct(
+    identities: Sequence[tuple[str, Any]], earlier: Collection[tuple[str, str]] = ()
+) -> bool:
+    """One audit event, or one correlation, never proves two requests."""
+
+    if not all(_nonempty_str(value) for _, value in identities):
+        return False
+    stripped = {(log, value.strip()) for log, value in identities}
+    return len(stripped) == len(identities) and stripped.isdisjoint(earlier)
+
+
+def used_identities(identities: Sequence[tuple[str, Any]]) -> set[tuple[str, str]]:
+    return {(log, value.strip()) for log, value in identities if _nonempty_str(value)}
 
 
 def _redactor(*secret_values: str) -> Callable[[Any], str]:
@@ -3879,9 +3988,12 @@ class JourneyRunner:
         job_deadline_seconds: float = 600.0,
         poll_interval_seconds: float = 10.0,
         ui_driver: UiDriver | None = None,
+        earlier_identities: Collection[tuple[str, str]] = (),
     ) -> None:
         self.spec = spec
         self.scope = scope
+        #: Audit identities the journeys before this one already rest on.
+        self.earlier_identities = earlier_identities
         self.binding = binding
         self.credentials = credentials
         self.run_id = run_id
@@ -4475,6 +4587,14 @@ class JourneyRunner:
             ):
                 return None
             if not self.result.check(
+                priceops_trail_ok(payload, plan_id=self.scope.records.get("plan_id")),
+                "read:price_action_trail",
+                f"{price_act} needs a status reached by the plan's own moves, each decision with "
+                "its one ApprovalRecord by an account other than the plan creator",
+                "named-approval",
+            ):
+                return None
+            if not self.result.check(
                 priceops_held_optimization_ok(
                     payload,
                     action=price_act,
@@ -4736,6 +4856,13 @@ class JourneyRunner:
             "durable-readback" if stage == "readback" else "business-data",
         )
 
+    def evidence_is_distinct(self) -> bool:
+        """The evidence held so far reuses no id, nor an earlier journey's."""
+
+        return identities_distinct(
+            audit_identities(self.result.as_dict(str)), self.earlier_identities
+        )
+
     def approver_readback(self) -> bool:
         """The approver must read back the approval this account just wrote."""
 
@@ -4759,9 +4886,7 @@ class JourneyRunner:
             evidence is not None
             and evidence["tenant_id"] == self.scope.tenant_id
             and evidence["account_ref"] == self.scope.account_ids.get("approver")
-            and distinct_read_decisions(
-                [*self.result.grants.values(), evidence], self.result.correlation_ids
-            ),
+            and self.evidence_is_distinct(),
             "readback:approver_served_decision",
             f"the allow decision for {correlation_id} must name the approver and the tenant, "
             "and be neither an earlier read's decision nor a write's",
@@ -6373,7 +6498,16 @@ class JourneyRunner:
                     )
                     and ok
                 )
-        return ok
+        return (
+            self.result.check(
+                self.evidence_is_distinct(),
+                "audit:distinct_requests",
+                "each read and write needs its own correlation, authorization event and "
+                "business event, none of them used by another request or journey",
+                "audit",
+            )
+            and ok
+        )
 
     def _domain_audits(self) -> tuple[DomainAuditSpec, ...]:
         return (self.spec.domain_audit,) if self.spec.domain_audit is not None else ()
@@ -6854,6 +6988,7 @@ def run_journeys(
     )
 
     results: list[JourneyResult] = []
+    earlier_identities: set[tuple[str, str]] = set()
     for spec in specs:
         result = JourneyResult(journey_id=spec.journey_id, selector=spec.selector)
         results.append(result)
@@ -6932,7 +7067,9 @@ def run_journeys(
             job_deadline_seconds=job_deadline_seconds,
             poll_interval_seconds=poll_interval_seconds,
             ui_driver=ui_driver,
+            earlier_identities=earlier_identities,
         ).run()
+        earlier_identities |= used_identities(audit_identities(result.as_dict(str)))
 
     statuses = {result.journey_id: result.status for result in results}
     complete = [result.journey_id for result in results] == list(JOURNEY_IDS)
@@ -8036,6 +8173,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             missing_audit.append(step.name)
     if missing_audit:
         problems.append(f"audit refs missing for {missing_audit}")
+    if not isinstance(raw_audit_refs, list) or sorted(
+        str(_as_dict(ref).get("write")) for ref in raw_audit_refs
+    ) != sorted(step.name for step in audit_steps):
+        problems.append("audit refs must be exactly one per write")
     raw_job_refs = entry.get("job_refs")
     job_refs = raw_job_refs if isinstance(raw_job_refs, list) else []
     if spec.job is not None:
@@ -8315,14 +8456,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 or decision.get("account_ref") != scope_account_ids["approver"]
             ):
                 problems.append(f"approver's own {stage} of the record missing or different")
-        if not distinct_read_decisions(
-            [
-                *(_as_dict(grants.get(slot)) for slot in spec.granted_actors),
-                _as_dict(readback_view.get("served_decision")),
-            ],
-            correlation_ids,
-        ):
-            problems.append("approver's readback reuses the decision of another request")
+    if not identities_distinct(audit_identities(entry)):
+        problems.append("one audit event or correlation stands for two requests")
     probes = _as_dict(entry.get("negative_probes"))
     for probe in ("cross_tenant_denied", "wrong_role_denied"):
         if probes.get(probe) is not True:
@@ -8416,6 +8551,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             "negative:wrong_role_denied",
             "readback:durable_state_change",
             "readback:outcome_receipt",
+            "audit:distinct_requests",
         ]
         if spec.record_key:
             required_checks.extend(
@@ -8450,6 +8586,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     "read:read_adlift_report:version",
                     "read:read_adlift_report:treatment_scope",
                     "read:price_action_separation",
+                    "read:price_action_trail",
                     "read:price_action_optimization",
                     "readback:price_action_outcome",
                 ]
@@ -8661,10 +8798,15 @@ def verify_receipt(
         "data-binding",
     )
     journeys = _as_dict(receipt.get("journeys"))
+    earlier_identities: set[tuple[str, str]] = set()
     for journey_id in JOURNEY_IDS:
         entry = _as_dict(journeys.get(journey_id))
         try:
             problems = journey_receipt_problems(JOURNEYS_BY_ID[journey_id], entry)
+            used = used_identities(audit_identities(entry))
+            if not used.isdisjoint(earlier_identities):
+                problems.append("audit evidence already stands for another journey's request")
+            earlier_identities |= used
         except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
             # Unverifiable evidence blocks its own journey, never the report.
             problems = [f"journey evidence could not be evaluated: {type(exc).__name__}"]

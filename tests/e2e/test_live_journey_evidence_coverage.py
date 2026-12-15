@@ -2300,7 +2300,7 @@ def test_expansion_authoritative_lease_and_priceops_simulated_business_state_pas
     class AuthoritativeLeaseWeb(fixtures.BusinessWeb):
         def __init__(self) -> None:
             super().__init__()
-            self.plan["status"] = "candidate"
+            self.plan.update(status="candidate", status_history=[], optimization=None)
             self.scenario["solve"]["execution_metadata"] = {
                 "lease_admissibility": {
                     "enforced": True,
@@ -4060,6 +4060,59 @@ def _pending_plan(web: fixtures.BusinessWeb) -> fixtures.BusinessWeb:
     return web
 
 
+def _approved_plan(web: fixtures.BusinessWeb) -> fixtures.BusinessWeb:
+    """The pending plan, approved by an account other than its creator."""
+
+    _pending_plan(web)
+    number = len(web.plan["approvals"]) + 1
+    web.plan["approvals"].append(
+        {
+            "decision_id": f"pricing-approval-{number}",
+            "plan_id": web.plan["plan_id"],
+            "actor_id": APPROVER,
+            "decision": "approved",
+            "decision_reason": "pilot approval",
+            "approved_at": fixtures.NOW,
+            "policy_version": "brand-pricing-policy-v1",
+        }
+    )
+    web.plan["status"] = "approved_for_pilot"
+    web.plan["status_history"].append(
+        {
+            "from_status": "pending_approval",
+            "to_status": "approved_for_pilot",
+            "actor": APPROVER,
+            "reason": "pilot approval",
+            "occurred_at": fixtures.NOW,
+            "correlation_id": "offline-prior-approve",
+        }
+    )
+    return web
+
+
+def _second_round(web: fixtures.BusinessWeb) -> fixtures.BusinessWeb:
+    """The same plan, optimized again after an earlier approved and measured round."""
+
+    _approved_plan(web)
+    plan = web.plan
+    earlier = "2026-09-30T07:00:00Z"
+    for row in plan["status_history"]:
+        row["occurred_at"] = earlier
+    plan["approvals"][0].update(approved_at=earlier, decision_id="pricing-approval-earlier")
+    steps = ("approved_for_pilot", "active", "observing", "evaluated", "adjust", "simulated",
+             "optimized")
+    for before, after in zip(steps, steps[1:], strict=False):
+        plan["status_history"].append(
+            {
+                "from_status": before, "to_status": after, "actor": APPROVER,
+                "reason": "second round", "correlation_id": f"offline-second-{after}",
+                "occurred_at": fixtures.NOW if after in {"simulated", "optimized"} else earlier,
+            }
+        )
+    plan["status"] = "optimized"
+    return web
+
+
 def _approve_scope(decision: str = "approved", **body: Any) -> dict[str, Any]:
     scope = fixtures.scope_document()
     scope["journeys"]["growth"]["writes"]["price_action"] = {
@@ -4076,17 +4129,8 @@ def _approve_scope(decision: str = "approved", **body: Any) -> dict[str, Any]:
 
 @pytest.mark.parametrize("decision,status", [("approved", "approved_for_pilot"), ("rejected", "stop")])
 def test_growth_independent_approval_passes_full_gate(decision: str, status: str) -> None:
-    web = _pending_plan(fixtures.BusinessWeb())
-    prior = {
-        "decision_id": "pricing-approval-earlier",
-        "plan_id": "PLN-2001",
-        "actor_id": APPROVER,
-        "decision": "rejected",
-        "decision_reason": "earlier round",
-        "approved_at": "2026-09-30T07:00:00Z",
-        "policy_version": "priceops-policy-v1",
-    }
-    web.plan["approvals"] = [prior]
+    web = _pending_plan(_second_round(fixtures.BusinessWeb()))
+    [prior] = deepcopy(web.plan["approvals"])
     receipt, _, _ = fixtures.run(web, scope=_approve_scope(decision))
     _assert_full(receipt)
     growth = receipt["journeys"]["growth"]
@@ -4294,10 +4338,12 @@ def _computed(action: str, web: fixtures.BusinessWeb | None = None) -> tuple[Any
     """A plan one step before ``action`` and the scope that authorizes it."""
 
     web = web or fixtures.BusinessWeb()
-    web.plan["status"] = {
-        "simulate": "candidate", "optimize": "simulated", "activate": "approved_for_pilot"
-    }[action]
-    if action != "activate":
+    if action == "activate":
+        _approved_plan(web)
+    else:
+        kept = {"simulate": 0, "optimize": 1}[action]
+        web.plan["status"] = {"simulate": "candidate", "optimize": "simulated"}[action]
+        del web.plan["status_history"][kept:]
         web.plan["optimization"] = None  # not computed yet at this status
     scope = fixtures.scope_document()
     scope["journeys"]["growth"]["writes"]["price_action"] = {
@@ -4515,6 +4561,145 @@ def test_resealed_growth_held_optimization_tamper_is_blocked(action: str, fault:
     _assert_gate_refuses(receipt, "growth")
 
 
+def _approval_move(plan: dict[str, Any]) -> dict[str, Any]:
+    return next(
+        row for row in reversed(plan["status_history"]) if row["to_status"] == "approved_for_pilot"
+    )
+
+
+def _approval_set(key: str, value: Any, **move: Any) -> Any:
+    def change(plan: dict[str, Any]) -> None:
+        plan["approvals"][-1][key] = value
+        _approval_move(plan).update(move)
+
+    return change
+
+
+AUTHOR = fixtures.account_id("pricing.author")
+EARLIER = "2026-09-01T00:00:00Z"
+
+#: One fault per case in an otherwise native, independently approved plan.
+HELD_APPROVAL_FAULTS: dict[str, Any] = {
+    "missing": lambda p: p["approvals"].clear(),
+    "self_approved": _approval_set("actor_id", AUTHOR, actor=AUTHOR),
+    "creator_is_approver": lambda p: p.update(created_by=APPROVER),
+    "creator_missing": lambda p: p.update(created_by=None),
+    "other_plan": _approval_set("plan_id", "PLN-9902"),
+    "rejected": _approval_set("decision", "rejected"),
+    "other_policy": _approval_set("policy_version", "brand-pricing-policy-v0"),
+    "no_decision_id": _approval_set("decision_id", None),
+    "expired": _approval_set("approved_at", EARLIER),
+    "before_the_optimization": _approval_set("approved_at", EARLIER, occurred_at=EARLIER),
+    "move_by_another_actor": lambda p: _approval_move(p).update(actor=AUTHOR),
+    "move_for_another_reason": lambda p: _approval_move(p).update(reason="another reason"),
+    "move_at_another_time": lambda p: _approval_move(p).update(occurred_at="2026-10-08T07:00:01Z"),
+    "move_missing": lambda p: p["status_history"].remove(_approval_move(p)),
+    "submission_missing": lambda p: p["status_history"].pop(2),
+    "recorded_twice": lambda p: p["approvals"].append(deepcopy(p["approvals"][-1])),
+    "unexplained_extra": lambda p: p["approvals"].append(
+        {**p["approvals"][-1], "decision_id": "pricing-approval-unexplained"}
+    ),
+}
+
+
+def _still_optimized(web: Any) -> None:
+    """Review round 17: the approved label alone, its last move still ``optimized``."""
+
+    web.plan["approvals"].clear()
+    del web.plan["status_history"][2:]
+
+
+def _only_the_earlier_round_was_approved(web: Any) -> None:
+    fresh = _approved_plan(_second_round(fixtures.BusinessWeb())).plan
+    fresh["approvals"].pop()
+    web.plan.update(fresh)
+
+
+def _assert_nothing_was_written(web: Any, receipt: dict[str, Any]) -> None:
+    requests = receipt["journeys"]["growth"]["requests"]
+    assert requests["business_writes"] == requests["worker_or_provider_triggers"] == 0
+    assert not web.writes_to("/priceops/") and not web.writes_to("/adlift/")
+
+
+@pytest.mark.parametrize("rounds", [1, 2])
+def test_growth_activation_of_this_rounds_independent_approval_passes(rounds: int) -> None:
+    web, scope = _moving("activate")
+    if rounds == 2:
+        web.plan.update(_approved_plan(_second_round(fixtures.BusinessWeb())).plan)
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    _assert_full(receipt)
+    state = receipt["journeys"]["growth"]["before"]["state"]
+    assert len(state["approvals"]) == rounds
+    assert state["approvals"][-1]["actor_id"] == APPROVER != state["created_by"]
+
+
+@pytest.mark.parametrize("fault", [*HELD_APPROVAL_FAULTS, "still_optimized", "earlier_round"])
+def test_growth_activation_without_this_rounds_approval_blocks_before_any_write(
+    fault: str,
+) -> None:
+    web, scope = _moving("activate")
+    if fault == "still_optimized":
+        _still_optimized(web)
+    elif fault == "earlier_round":
+        _only_the_earlier_round_was_approved(web)
+    else:
+        HELD_APPROVAL_FAULTS[fault](web.plan)
+    assert web.plan["status"] == "approved_for_pilot"
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    _assert_only_journey_fails(receipt, "growth", "read:price_action_trail", status="BLOCKED")
+    _assert_nothing_was_written(web, receipt)
+
+
+@pytest.mark.parametrize("fault", [*HELD_APPROVAL_FAULTS, "check"])
+def test_resealed_growth_activation_without_this_rounds_approval_is_blocked(fault: str) -> None:
+    web, scope = _moving("activate")
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    growth = receipt["journeys"]["growth"]
+    if fault == "check":
+        growth["checks"] = [
+            row for row in growth["checks"] if row["name"] != "read:price_action_trail"
+        ]
+    else:
+        # Both reads agree, so only the rule itself can refuse the receipt.
+        for stage in ("before", "after"):
+            HELD_APPROVAL_FAULTS[fault](growth[stage]["state"])
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    _assert_gate_refuses(receipt, "growth")
+
+
+@pytest.mark.parametrize("fault", ["last_move_missing", "first_move_missing", "skipped_status",
+                                   "after_stop", "unattributed"])
+@pytest.mark.parametrize("action", ["optimize", "submit", "approve", "activate"])
+def test_growth_status_without_the_moves_that_reach_it_blocks_before_any_write(
+    action: str, fault: str
+) -> None:
+    web, scope = _computed(action) if action == "optimize" else _moving(action)
+    history = web.plan["status_history"]
+    if fault == "last_move_missing":
+        history.pop()
+    elif fault == "first_move_missing":
+        history.pop(0)
+    elif fault == "skipped_status":
+        history[-1]["from_status"] = "draft"
+    elif fault == "after_stop":
+        history.insert(0, {**history[0], "to_status": "stop"})
+    else:
+        history[0]["actor"] = ""
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    _assert_only_journey_fails(receipt, "growth", "read:price_action_trail", status="BLOCKED")
+    _assert_nothing_was_written(web, receipt)
+
+
+@pytest.mark.parametrize("action", ["submit", "approve", "activate"])
+def test_growth_moves_must_be_in_time_order(action: str) -> None:
+    web, scope = _moving(action)
+    web.plan["status_history"][0]["occurred_at"] = "2026-10-08T07:00:01Z"
+    receipt, _, _ = fixtures.run(web, scope=scope)
+    _assert_only_journey_fails(receipt, "growth", "read:price_action_trail", status="BLOCKED")
+    _assert_nothing_was_written(web, receipt)
+
+
 @pytest.mark.parametrize("where", ["reply", "stored"])
 def test_growth_result_booleans_are_not_numbers(where: str) -> None:
     def change(plan: dict[str, Any]) -> None:
@@ -4551,7 +4736,13 @@ def test_growth_submit_keeps_the_results_the_plan_already_held() -> None:
 
 def test_growth_result_rules_accept_the_native_service_and_solver_output(tmp_path: Path) -> None:
     from modules.priceops.application.pricing import PriceOpsService
-    from modules.priceops.domain.pricing import PriceElasticityEstimate, PricingPlanItem
+    from modules.priceops.domain.pricing import (
+        PRICEOPS_POLICY_VERSION,
+        VALID_TRANSITIONS,
+        PlanStatus,
+        PriceElasticityEstimate,
+        PricingPlanItem,
+    )
     from modules.priceops.infrastructure.oss_optimizer import (
         PRICEOPS_OSS_SOLVER_VERSION,
         PriceOpsProductionOptimizer,
@@ -4563,6 +4754,9 @@ def test_growth_result_rules_accept_the_native_service_and_solver_output(tmp_pat
 
     bj = fixtures.bj
     assert bj.PRICEOPS_PRODUCTION_SOLVER_VERSION == PRICEOPS_OSS_SOLVER_VERSION
+    assert bj.PRICEOPS_POLICY_VERSION == PRICEOPS_POLICY_VERSION
+    for before, after in bj.PRICEOPS_NEXT_STATUS.items():
+        assert PlanStatus(after) in VALID_TRANSITIONS[PlanStatus(before)]
     engine = SqliteEngine(tmp_path / "offline-priceops.sqlite3")
     service = PriceOpsService(
         repository=DurablePriceOpsRepository(SqliteDocumentStore(engine)),
@@ -4624,6 +4818,12 @@ def test_growth_result_rules_accept_the_native_service_and_solver_output(tmp_pat
         assert bj.priceops_result_valid(before, after, **arguments) is True, action
         assert bj.priceops_held_optimization_ok(
             before, action=action, decision="approved", plan_id="PLN-2001"
+        ) is True, action
+        assert bj.priceops_trail_ok(before, plan_id="PLN-2001") is True, action
+        assert bj.priceops_approvals_valid(
+            before, after, action=action, decision="approved", plan_id="PLN-2001",
+            expected_actor=APPROVER, expected_reason="offline",
+            written_record=reply if action == "approve" else None,
         ) is True, action
         # The replayed old plan state can never stand in for the new one.
         if computed is not None:
@@ -5079,6 +5279,177 @@ def test_resealed_expansion_approver_readback_is_a_separate_read(target: str) ->
     fixtures.reseal(receipt)
     assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
     _assert_gate_refuses(receipt, "expansion")
+
+
+# One audit event proves one request ------------------------------------------
+
+SUBMIT_PATH = "/api/v1/netplan/scenarios/NP-SCN-31/submit"
+
+
+class _ReplayedEventWeb(fixtures.BusinessWeb):
+    """Serve one new audit event under the id of an earlier one, once."""
+
+    def __init__(self, earlier: tuple[str, str], later: tuple[str, str], when: Any = None) -> None:
+        super().__init__()
+        self.earlier, self.later = earlier, later
+        self.when = when or (lambda web: True)
+        self.replayed = 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+        start = len(self.audit)
+        resp = super().request(method, path, **kwargs)
+        for event in self.audit[start:]:
+            if (
+                self.replayed
+                or (event["event_type"], event["resource"]) != self.later
+                or not self.when(self)
+            ):
+                continue
+            first = next(
+                row for row in self.audit[:start]
+                if (row["event_type"], row["resource"]) == self.earlier
+            )
+            # The reply of the write names the same event the log serves.
+            resp = fixtures.Resp(
+                resp.status,
+                json.loads(json.dumps(resp.payload).replace(event["event_id"], first["event_id"])),
+                **({"cookies": resp.cookies} if getattr(resp, "cookies", None) else {}),
+            )
+            event["event_id"] = first["event_id"]
+            self.replayed += 1
+        return resp
+
+
+AUTHZ = fixtures.bj.SECURITY_EVENT_TYPE
+
+
+def _approver_readback(web: fixtures.BusinessWeb) -> bool:
+    return (
+        web.scenario["status"] == "approved"
+        and web.calls[-1][2] == fixtures.ACTORS["expansion"]["approver"]
+    )
+
+
+@pytest.mark.parametrize(
+    "journey_id,earlier,later,when",
+    [
+        # Review round 17: the approver's final GET replays the decide POST.
+        ("expansion", (AUTHZ, DECIDE_PATH), (AUTHZ, SCENARIO_PATH), _approver_readback),
+        ("expansion", (AUTHZ, SOLVE_PATH), (AUTHZ, SUBMIT_PATH), None),
+        ("expansion", (AUTHZ, SUBMIT_PATH), (AUTHZ, DECIDE_PATH), None),
+        (
+            "expansion",
+            ("rebalance.netplan.solved", "operator/network-rebalance/stores/RB-801"),
+            ("netplan.submitted", "netplan/scenarios/NP-SCN-31/submit"),
+            None,
+        ),
+        # No approver here: the same rule covers every journey's reads and writes.
+        ("growth", (AUTHZ, PLAN_PATH), (AUTHZ, f"{PLAN_PATH}/submit"), None),
+        # One platform log serves all six journeys.
+        ("expansion", (AUTHZ, f"{PLAN_PATH}/submit"), (AUTHZ, DECIDE_PATH), None),
+    ],
+    ids=["decide_then_readback", "solve_then_submit", "submit_then_decide", "business_event",
+         "growth_read_then_write", "another_journey"],
+)
+def test_one_audit_event_never_proves_two_requests(
+    journey_id: str, earlier: tuple[str, str], later: tuple[str, str], when: Any
+) -> None:
+    web = _ReplayedEventWeb(earlier, later, when)
+    receipt, _, _ = fixtures.run(web)
+    assert web.replayed == 1
+    _assert_only_journey_fails(receipt, journey_id, "audit:distinct_requests")
+
+
+def _refs(entry: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {row["write"]: row for row in entry["audit_refs"]}
+
+
+@pytest.mark.parametrize(
+    "journey_id,target",
+    [
+        ("expansion", "readback_is_decide"),
+        ("expansion", "solve_submit_authorization"),
+        ("expansion", "solve_submit_event"),
+        ("expansion", "padded_event"),
+        ("expansion", "event_is_other_authorization"),
+        ("expansion", "read_correlation_is_write"),
+        ("growth", "grant_is_grant"),
+        ("growth", "grant_is_write"),
+        ("growth", "grant_correlations"),
+        ("intake", "policy_authorization"),
+        ("intake", "policy_native_correlation"),
+        ("operations", "check"),
+        ("franchise", "ref_repeated"),
+        ("franchise", "ref_unexplained"),
+        ("franchise", "ref_not_an_object"),
+    ],
+)
+def test_resealed_receipt_reusing_audit_evidence_is_blocked(journey_id: str, target: str) -> None:
+    receipt, _, _ = fixtures.run()
+    entry = receipt["journeys"][journey_id]
+    refs, grants = _refs(entry), entry["actor"]["verified_grants"]
+    if target == "readback_is_decide":
+        entry["captured"]["approver_readback"]["served_decision"]["event_id"] = refs["decide"][
+            "authorization_event_id"
+        ]
+    elif target == "solve_submit_authorization":
+        refs["solve"]["authorization_event_id"] = refs["submit"]["authorization_event_id"]
+    elif target == "solve_submit_event":
+        refs["solve"]["event_id"] = refs["submit"]["event_id"]
+    elif target == "padded_event":
+        refs["solve"]["event_id"] = f" {refs['submit']['event_id']} "
+    elif target == "event_is_other_authorization":
+        refs["solve"]["event_id"] = refs["submit"]["authorization_event_id"]
+    elif target == "read_correlation_is_write":
+        grants["primary"]["correlation_id"] = entry["correlation_ids"]["solve"]
+    elif target == "grant_is_grant":
+        grants["marketer"]["event_id"] = grants["primary"]["event_id"]
+    elif target == "grant_is_write":
+        grants["primary"]["event_id"] = refs["price_action"]["authorization_event_id"]
+    elif target == "grant_correlations":
+        grants["marketer"]["correlation_id"] = grants["primary"]["correlation_id"]
+    elif target == "policy_authorization":
+        policy = next(ref for write, ref in refs.items() if write != "decide")
+        policy["authorization_event_id"] = refs["decide"]["authorization_event_id"]
+    elif target == "policy_native_correlation":
+        grants["primary"]["correlation_id"] = entry["policy_outcome"]["submission"]["correlation_id"]
+    elif target == "check":
+        entry["checks"] = [
+            row for row in entry["checks"] if row["name"] != "audit:distinct_requests"
+        ]
+    elif target == "ref_repeated":
+        entry["audit_refs"].append({**refs["report"], "event_id": "evt-other",
+                                    "authorization_event_id": "authz-other"})
+    elif target == "ref_unexplained":
+        entry["audit_refs"].append({"write": "another_write", "source": "platform",
+                                    "event_id": "evt-other",
+                                    "authorization_event_id": "authz-other"})
+    else:
+        entry["audit_refs"].append("evt-other")
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {f"business_journey:{journey_id}"}
+    _assert_gate_refuses(receipt, journey_id)
+
+
+@pytest.mark.parametrize("target", ["authorization", "event", "grant", "correlation"])
+def test_resealed_receipt_reusing_another_journeys_evidence_is_blocked(target: str) -> None:
+    receipt, _, _ = fixtures.run()
+    order = fixtures.bj.JOURNEY_IDS
+    first, later = sorted(("growth", "expansion"), key=order.index)
+    entries = {key: receipt["journeys"][key] for key in (first, later)}
+    growth, solve = _refs(entries["growth"])["adlift_job"], _refs(entries["expansion"])["solve"]
+    grants = {key: entries[key]["actor"]["verified_grants"]["primary"] for key in entries}
+    if target == "authorization":
+        solve["authorization_event_id"] = growth["authorization_event_id"]
+    elif target == "event":
+        solve["event_id"] = growth["event_id"]
+    elif target == "grant":
+        grants["expansion"]["event_id"] = grants["growth"]["event_id"]
+    else:
+        grants["expansion"]["correlation_id"] = grants["growth"]["correlation_id"]
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {f"business_journey:{later}"}
+    _assert_gate_refuses(receipt, later)
 
 
 # Intake: source, policy, native trail and snapshot evidence -----------------
