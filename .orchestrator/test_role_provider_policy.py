@@ -913,17 +913,6 @@ def test_exhausted_codex_pools_make_review_wait_rather_than_reassign() -> None:
 
     assert _select(config, REVIEWER_POOL, role=ROLE_REVIEWER, state={}) is None
 
-    # ...and the fail-closed branch is not taken, because Codex remains the
-    # configured, role-eligible reviewer. Capacity is momentary; eligibility is
-    # not, so the churn path waits instead of escalating to a human.
-    assert worker_failure_policy.has_configured_reassignment_candidates(
-        config,
-        REVIEWER_POOL,
-        exclude=set(),
-        task=dict(IMPLEMENTATION_TASK),
-        role=ROLE_REVIEWER,
-    )
-
 
 def test_unmeasurable_codex_capacity_does_not_release_review_to_another_provider() -> None:
     """"Capacity unknown" is not "somebody else may do it"."""
@@ -940,30 +929,6 @@ def test_unmeasurable_codex_capacity_does_not_release_review_to_another_provider
     # supervisor's binding is the one that actually gets used.
     with mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", block):
         assert _select(config, REVIEWER_POOL, role=ROLE_REVIEWER, state={}) is None
-
-
-def test_configured_candidates_applies_the_same_role_filter() -> None:
-    """Otherwise a policy-excluded lane would be counted as an alternative.
-
-    That would turn "no viable reviewer" into "wait forever for a candidate the
-    selector will never return", instead of the intended fail-closed block.
-    """
-    config = build_config()
-    assert not worker_failure_policy.has_configured_reassignment_candidates(
-        config,
-        ["Antigravity", "Claude"],
-        exclude=set(),
-        task=dict(IMPLEMENTATION_TASK),
-        role=ROLE_REVIEWER,
-    )
-    # The same list is a perfectly good owner candidate set.
-    assert worker_failure_policy.has_configured_reassignment_candidates(
-        config,
-        ["Antigravity", "Claude"],
-        exclude=set(),
-        task=dict(IMPLEMENTATION_TASK),
-        role=ROLE_OWNER,
-    )
 
 
 def test_owner_selection_excludes_codex_for_implementation_class_work() -> None:
@@ -2694,7 +2659,7 @@ def _ambiguous_reviewer_candidate_config() -> dict[str, Any]:
         "enabled": True,
         "reviewer_fallbacks": {"Codex4": ["Codex", "Codex5"]},
         "owner_fallbacks": {"Claude": ["Claude2", "Antigravity"]},
-        "review_churn": {"enabled": True, "reassign_after_reopens": 2},
+        "review_churn": {"enabled": True},
     }
     return config
 
@@ -2740,8 +2705,8 @@ def test_failover_applies_the_common_rule_to_an_ambiguous_reviewer_candidate() -
     assert persist.call_args.kwargs["new_reviewer"] == "Codex5"
     assert persist.call_args.kwargs["handoff_to"] == "Codex5"
 
-    # Review churn rotates the owner; Codex4 is paused, so the reviewer moves
-    # through the same configured fallbacks.
+    # Review churn selects no lane at all: with Codex4 paused it still hands the
+    # recorded pair to Orchestrator instead of moving either role.
     config["account_pools"]["codex_charlie"]["state"] = "paused"
     churning = dict(task, status="in_progress", review_reopen_count=2)
     with (
@@ -2749,8 +2714,9 @@ def test_failover_applies_the_common_rule_to_an_ambiguous_reviewer_candidate() -
         mock.patch.object(supervisor, "write_activity_log"),
     ):
         assert supervisor.reassign_tasks_after_review_churn(config, {}, {"tasks": [churning]}) is True
-    assert persist.call_args.kwargs["new_owner"] == "Antigravity"
-    assert persist.call_args.kwargs["new_reviewer"] == "Codex5"
+    assert persist.call_args.kwargs["new_owner"] == "Claude"
+    assert persist.call_args.kwargs["new_reviewer"] == "Codex4"
+    assert persist.call_args.kwargs["new_waiting_for"] == "Orchestrator"
 
     # The unavailable-reviewer normalizer reaches the same answer.
     state: dict[str, Any] = {"active_workers": {}, "outstanding_deliveries": {}}
@@ -2771,21 +2737,12 @@ def test_failover_applies_the_common_rule_to_an_ambiguous_reviewer_candidate() -
     persist.assert_not_called()
 
     config["account_pools"]["codex_charlie"]["state"] = "paused"
-    with (
-        mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-        mock.patch.object(supervisor, "write_activity_log"),
-    ):
-        supervisor.reassign_tasks_after_review_churn(config, {}, {"tasks": [dict(churning)]})
-    assert all(call.kwargs.get("new_reviewer") != "Codex" for call in persist.call_args_list)
     with mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist:
         assert dispatch_engine.reassign_unavailable_reviewers(config, state, {"tasks": [dict(task)]}) is False
     persist.assert_not_called()
     assert worker_failure_policy.first_viable_agent(
         config, ["Codex"], set(), task=task, role="reviewer"
     ) is None
-    assert not worker_failure_policy.has_configured_reassignment_candidates(
-        config, ["Codex"], set(), task=task, role="reviewer"
-    )
 
 
 # --------------------------------------------------------------------------- #
@@ -3851,7 +3808,7 @@ class TaskScopedRoleProviderTests(unittest.TestCase):
             ) is True
         assert persist.call_args.kwargs["new_reviewer"] == "Codex2"
 
-    def test_review_churn_rotates_only_inside_the_named_actors(self) -> None:
+    def test_review_churn_never_moves_a_task_outside_the_named_actors(self) -> None:
         def churn(config: dict[str, Any], task: dict[str, Any]) -> Any:
             with (
                 mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
@@ -3862,34 +3819,33 @@ class TaskScopedRoleProviderTests(unittest.TestCase):
 
         churning = {"status": "in_progress", "review_reopen_count": 2}
         persist = churn(_scoped_config(*_TARGET_CLAUDE_AND_CODEX), _scoped_task(**churning))
-        # Nobody else is named: retain the permitted actors but block execution
-        # pending Orchestrator's decision, without inventing a human obligation
-        # or escaping the task-scoped role/provider boundary.
+        # The permitted pair stays; execution waits for Orchestrator, without
+        # inventing a human obligation or escaping the role/provider boundary.
         assert persist.call_args.kwargs["new_owner"] == "Claude"
         assert persist.call_args.kwargs["new_reviewer"] == "Codex"
         assert persist.call_args.kwargs["new_status"] == "blocked"
         assert persist.call_args.kwargs["new_waiting_for"] == "Orchestrator"
         assert persist.call_args.kwargs["handoff_to"] == "Orchestrator"
         assert "Awaiting Orchestrator decision" in persist.call_args.kwargs["message"]
-        assert "Revised repair plan" not in persist.call_args.kwargs["message"]
 
-        persist = churn(
-            _scoped_config(
-                {
-                    "roles": ["owner"],
-                    "task_ids": [TARGET_TASK_ID],
-                    "agent_ids": ["claude", "antigravity3"],
-                    "providers": ["claude", "antigravity"],
-                }
+        # Another named lane, or no scope at all, is Orchestrator's to pick.
+        for config, task in (
+            (
+                _scoped_config(
+                    {
+                        "roles": ["owner"],
+                        "task_ids": [TARGET_TASK_ID],
+                        "agent_ids": ["claude", "antigravity3"],
+                        "providers": ["claude", "antigravity"],
+                    }
+                ),
+                _scoped_task(**churning),
             ),
-            _scoped_task(**churning),
-        )
-        assert persist.call_args.kwargs["new_owner"] == "Antigravity3"
-        assert persist.call_args.kwargs.get("new_status") != "blocked"
-
-        persist = churn(_scoped_config(*_TARGET_CLAUDE_AND_CODEX), _scoped_task(UNRELATED_TASK_ID, **churning))
-        assert persist.call_args.kwargs["new_owner"] not in {"Claude", "Claude2"}
-        assert persist.call_args.kwargs.get("new_status") != "blocked"
+            (_scoped_config(*_TARGET_CLAUDE_AND_CODEX), _scoped_task(UNRELATED_TASK_ID, **churning)),
+        ):
+            persist = churn(config, task)
+            assert persist.call_args.kwargs["new_owner"] == "Claude"
+            assert persist.call_args.kwargs["new_waiting_for"] == "Orchestrator"
 
     def test_the_repair_pass_replaces_an_unnamed_actor_on_the_target_only(self) -> None:
         config = _scoped_config(
