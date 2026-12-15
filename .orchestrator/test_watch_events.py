@@ -357,6 +357,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         ai_status.clear_ai_status_caches()
         self.addCleanup(ai_status.clear_ai_status_caches)
         self.launched: list[tuple[str, str, str]] = []
+        self.requests: list[Any] = []
         self.terminated: list[int] = []
         self.while_preparing: list[Any] = []
 
@@ -374,6 +375,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
         return True
 
     def deliver(self, request: Any) -> DeliveryResult:
+        self.requests.append(request)
         agent = supervisor.display_name_for(self.config, request.metadata.get("logical_agent_id") or request.agent_id)
         self.launched.append((request.task_id, agent, request.reason))
         run_id = f"run-{len(self.launched)}"
@@ -611,11 +613,31 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                     self.exits(runtime)
                     for replay in (False, True, False):
                         self.tick(runtime, replay=replay)
-                    # The approval's own handoff reaches the owner; the review is over.
-                    self.assertEqual(
-                        self.agents(self.TASK), [reviewer, reviewer, *([self.OWNER] if watcher else [])]
-                    )
+                    # Approval is not a license to finalize an OPEN PR, even
+                    # when its own pending handoff is replayed after a restart.
+                    runtime = self.restarted(runtime, lost=lost)
+                    for replay in (True, False, False):
+                        self.tick(runtime, replay=replay)
+                    self.assertEqual(self.agents(self.TASK), [reviewer, reviewer])
                     self.assertEqual(self.terminated, [])
+
+    def test_notification_requests_use_the_review_dispatch_contract(self) -> None:
+        for reason in ("status:review", "handoff_pending"):
+            with self.subTest(reason=reason):
+                self.fresh()
+                runtime = self.board()
+                self.scan(runtime, replay=True)
+                events = runtime_state.load_event_queue(self.config)
+                runtime_state.replace_event_queue(
+                    self.config, original_events=events,
+                    retained_events=[e for e in events if (e["task_id"], e["reason"]) == (self.TASK, reason)],
+                )
+                supervisor.process_queue(self.config, runtime, {})
+                (request,) = self.requests
+                self.assertEqual(request.reason, "review_ready_dispatch")
+                self.assertEqual(request.metadata["task"]["review_head"], self.HEAD)
+                self.assertIn("唯讀", request.message)
+                self.assertEqual(self.last_run(runtime)["request_snapshot"]["reason"], request.reason)
 
     def test_a_handoff_wake_answers_only_for_the_handoff_it_was_queued_for(self) -> None:
         runtime = self.board()

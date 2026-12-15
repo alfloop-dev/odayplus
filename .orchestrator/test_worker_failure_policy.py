@@ -33,6 +33,48 @@ from adapters.base import DeliveryRequest
 from worktree_cleanliness import inspect_worktree
 
 
+class NotificationRetryVersionTests(unittest.TestCase):
+    def test_due_notification_retry_cannot_borrow_the_next_submissions_authority(self) -> None:
+        # Reuse the isolated board/real watcher consumer, not a fabricated
+        # request: this is the snapshot that production retry will reconstruct.
+        from test_watch_events import QueuedNotificationAfterReassignmentTests
+
+        for reason in ("status:review", "handoff_pending"):
+            for watcher in (True, False):
+                with self.subTest(reason=reason, watcher=watcher):
+                    fixture = QueuedNotificationAfterReassignmentTests()
+                    fixture.setUp()
+                    try:
+                        runtime = fixture.board(watcher=watcher)
+                        fixture.scan(runtime, replay=True)
+                        events = runtime_state.load_event_queue(fixture.config)
+                        runtime_state.replace_event_queue(
+                            fixture.config, original_events=events,
+                            retained_events=[e for e in events if (e["task_id"], e["reason"]) == (fixture.TASK, reason)],
+                        )
+                        supervisor.process_queue(fixture.config, runtime, {})
+                        run = fixture.last_run(runtime)
+                        supervisor.schedule_worker_retry(fixture.config, run, "transient failure")
+                        self.assertEqual(run["status"], "retry_backoff")
+                        run["next_retry_at"] = "2020-01-01T00:00:00Z"
+                        next_head = "c" * 40
+                        fixture.edit(lambda _s, task: task["review_submission"].update(
+                            remote_sha=next_head, source_head=next_head,
+                        ))
+                        supervisor.runtime_ai_status.resolve_task_sha.return_value = next_head
+                        supervisor.retry_due_workers(fixture.config, runtime, {}, datetime.now(UTC))
+                        self.assertEqual(fixture.agents(fixture.TASK), [fixture.OLD])
+                        self.assertEqual(runtime["workers"][run["run_id"]]["status"], "superseded")
+                        runtime = fixture.restarted(runtime, lost=True)
+                        for replay in (True, False, False):
+                            fixture.tick(runtime, replay=replay)
+                        self.assertEqual(fixture.agents(fixture.TASK), [fixture.OLD, fixture.OLD])
+                        requests = [r for r in fixture.requests if r.task_id == fixture.TASK]
+                        self.assertEqual([r.metadata["task"]["review_head"] for r in requests], [fixture.HEAD, next_head])
+                    finally:
+                        fixture.doCleanups()
+
+
 class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
     """Tests verifying structured failure authority and quota detection rules."""
 
