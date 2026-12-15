@@ -61,7 +61,7 @@
       "priority": "P0",
       "responsible_role": "資料工程 / ForecastOps",
       "canonical_task_id": "ODP-SIM-FORECAST-COMPLETE-001",
-      "observed_status": "母卡 #1960 尚開啟；#1941、#1955 已合併部分修正",
+      "observed_status": "#1960 已於 2026-12-15T04:56:58Z 合併，交付 Forecast 24 週、觀測狀態與分群資料品質修正；核心工程完成，待原母卡 owner 核對證據並結案。",
       "entrypoint_and_owner": "DataPlaneRunner → ModelReadyViewInstaller → PostgresModelReadySource → expand_forecast_horizon_rows → 既有 Forecast 訓練入口",
       "owned_paths": [
         "product_ops/modeling/forecast_training.py",
@@ -71,17 +71,18 @@
         "tests/integration/test_model_ready_materialization.py",
         "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py"
       ],
-      "current_gap": "12/13 歷史收據的 24w=0 只代表該次 180 天資料不足；12/14 已修 maturity/空來源，#1960 正在補完整流程，不能重開第二張。",
+      "current_gap": "依 #1960 交付範圍，24w horizon、成熟期、空來源與零收入/缺觀測語意已補齊；本次未發現需另開程式工作的剩餘缺口。只剩原 canonical task 證據讀回與 owner 結案，不得重開第二套 Forecast pipeline。",
       "implementation_steps": [
-        "先將已合併 maturity 與空來源修正帶回母卡，逐項比較其 head 對 dev 的剩餘差異。",
-        "用既有生成器提供足夠 lookback、168 天標籤窗與結算成熟期的連續歷史，保留 180 天反例；以 SQL 的實際資格判定計算所需天數。",
-        "讓有效淨額零、全退款/僅失敗、未營業、停機、缺傳與未觀測有明確區別；只有完整觀測能形成有效零收入標籤。",
-        "逐店、商圈群、預測週期輸出合格/排除分母、原因及 feature/label 可用時間，接入實際訓練資料讀回。"
+        "核對 #1960 合併後程式與測試，確認 maturity、空來源、24w horizon 及觀測狀態修正落在原訓練入口。",
+        "由原母卡 owner 讀回合併後 SIMULATED dataset/horizon 結果與 CI 收據，確認四週期合格/排除分母與原因。",
+        "確認有效淨額零、全退款/僅失敗、未營業、停機、缺傳與未觀測明確區別；不得把未知觀測補成零。",
+        "完成原 canonical task 證據補齊與結案；若讀回發現具體反例未覆蓋，只在原卡列明精確缺口。"
       ],
       "acceptance_criteria": [
-        "四週期各有成熟合格樣本，24w 不靠放寬門檻或偽造日期達成；不足情境保留清楚拒絕。",
-        "同一實際 SQL → source → horizon 展開流程跑通；row hash/source ids 能回到模擬交易。",
-        "未來標籤、零值與缺資料反例都覆蓋，原有 4/8/12w 契約維持。"
+        "合併後 SQL → ModelReadySource → horizon expansion 入口對 4/8/12/24 週均有正確成熟度與合格/排除原因。",
+        "24w 不靠放寬門檻或偽造日期達成；保留原 180 日不足資料反例。",
+        "零值、退款/失敗、停業、停機、缺傳與未觀測不混淆；feature/label 可用時間與 row/source lineage 可讀回。",
+        "原母卡 owner 讀回合併後 CI/runtime evidence 並完成 canonical task 結案。"
       ],
       "depends_on": [
         "W01"
@@ -665,7 +666,10 @@
         "apps/web/src/lib/api/client.ts",
         "apps/api/oday_api/main.py",
         "modules/opsboard/application/network_listings.py",
-        "apps/web/features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx"
+        "apps/web/features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx",
+        "apps/web/features/operator/network/geocoder/geocoderClient.ts",
+        "apps/web/features/operator/network/HeatZoneMap.tsx",
+        "apps/web/features/operator/network/geocoder/__tests__/geocoderClient.test.ts"
       ],
       "current_gap": "FindAreasPanel 的 onAudit 只寫 React state、onSelect 為 no-op；geocoderClient 仍依 NEXT_PUBLIC_ODP_GEOCODER_URL，註解指 frozen provider-gateway。選到地址並不等於保存候選點。",
       "implementation_steps": [
@@ -684,7 +688,7 @@
       ],
       "verification_commands": [
         "npm run typecheck --workspace=@oday-plus/web",
-        "npm run test --workspace=@oday-plus/web -- features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx features/operator/network/__tests__/NetworkFindAreasPackage10.test.tsx"
+        "npm run test --workspace=@oday-plus/web -- features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx features/operator/network/__tests__/NetworkFindAreasPackage10.test.tsx features/operator/network/geocoder/__tests__/geocoderClient.test.ts"
       ],
       "evidence_refs": [
         "https://github.com/alfloop-dev/odayplus/issues/1418"
@@ -978,7 +982,7 @@
     {
       "work_item_id": "W18",
       "title": "完成 NetPlan 正式 CP-SAT 多期約束與決策讀回",
-      "priority": "P1",
+      "priority": "P0",
       "responsible_role": "最佳化 / NetPlan",
       "canonical_task_id": "ODP-NETPLAN-MULTIPERIOD-001",
       "observed_status": "#1931 尚開啟；對應開發子卡與 #1952 阻塞項須接回原卡",
@@ -1026,7 +1030,7 @@
     {
       "work_item_id": "W19",
       "title": "接通調價／活動／干預到成熟效果與重試",
-      "priority": "P1",
+      "priority": "P0",
       "responsible_role": "PriceOps / AdLift / InterventionOps",
       "canonical_task_id": "ODP-ACTION-OUTCOME-261213",
       "observed_status": "#1959 開啟；#1938、#1954 已修成熟重試與實際對照店數判級",
@@ -1136,7 +1140,7 @@
         "tests/e2e/test_live_e2e_gate_dev_admin.py",
         "tests/e2e/test_live_journey_evidence_coverage.py"
       ],
-      "current_gap": "歷史 #1891 缺 audit_refs 等；#1930 的缺 manifest 診斷是未執行業務請求的 BLOCKED。SIMULATED 標籤本身不提供執行准入，不能以六條被選中就說六條已執行。",
+      "current_gap": "歷史 #1891 缺 audit_refs 等；#1930 的缺 manifest 診斷是未執行業務請求的 BLOCKED。SIMULATED 標籤本身不提供執行准入，不能以六條被選中就說六條已執行。 Intake runner 接受 approved listing source 或 authorized manual assisted entry；W32 跨主機外部鏈不是六旅程 SIMULATED 驗收前置。",
       "implementation_steps": [
         "沿原runner的 operations、growth、expansion、governance、franchise、intake 六組旅程清單，準備同版可執行環境、角色、manifest與scope；使用真實部署/持久化流程搭配模擬營業資料。",
         "每條以原 UI/command 發起，保存 request/job/decision/action ids，等待實際終態後 GET 讀回，再查同一筆 audit。",
@@ -1154,8 +1158,7 @@
         "W03",
         "W18",
         "W19",
-        "W28",
-        "W32"
+        "W28"
       ],
       "verification_commands": [
         "uv run --frozen pytest -q tests/e2e/test_live_business_journeys.py tests/e2e/test_live_e2e_gate.py tests/e2e/test_live_e2e_gate_dev_admin.py tests/e2e/test_live_journey_evidence_coverage.py",
@@ -1184,7 +1187,6 @@
       "owned_paths": [
         "apps/web/features/operator",
         "apps/web/features/shell",
-        "apps/web/src/components",
         "modules/notifications",
         "docs/evidence/operator_console_r7_remote_visual_approval.json (原任務待產生收據)",
         "tests/visual"
@@ -1212,7 +1214,7 @@
         "https://github.com/alfloop-dev/odayplus/issues/1433",
         "https://github.com/alfloop-dev/odayplus/pull/1953"
       ],
-      "consolidation_and_retirement": "已實作的五項 MUST 管理/通知/附件能力先驗收，失敗才修原 owner；FeatureFlagGuard 孤立檔的存在不能證明全 UI 已守旗標。",
+      "consolidation_and_retirement": "FeatureFlagGuard 孤立檔已於本 PR W27 刪除；全 UI 是否依旗標守門仍須逐項驗收。",
       "required_handoff": [
         "提交 SHA、實際修改檔及入口到 owner 的呼叫鏈",
         "原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列",
@@ -1416,7 +1418,8 @@
         "W20",
         "W21",
         "W22",
-        "W29"
+        "W29",
+        "W32"
       ],
       "verification_commands": [
         "依 docs/release/RELEASE_GATE_CHECKLIST.md 的當版profile執行，不重用另一SHA或profile的收據"
@@ -1798,6 +1801,107 @@
         "原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列",
         "適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據",
         "剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態"
+      ]
+    },
+    {
+      "work_item_id": "W35",
+      "title": "以較新的 dev 版本讓 core-ops 走完 staging 到 production",
+      "priority": "P1",
+      "responsible_role": "Release、Platform/Ops、各閘門 owner",
+      "canonical_task_id": null,
+      "observed_status": "Production 23959badb6e5；f2a97f430890 只有 staging build/GO。新候選 b357fcc760 的 CI 49467054557、Deploy Dev 49470683296 成功，但沒有 gate receipts；gate-1/4 blocked、gate-3/5/6 無收據、gate-2 舊偏離不可沿用。dev 比 production 多 279 commits/328 files，含 migration 0033 與 Terraform 變更。",
+      "entrypoint_and_owner": "deploy-dev.yml Runtime Release → RELEASE_GATE_REGISTRY / RELEASE_MANIFEST → 既有 lease/admission",
+      "owned_paths": [
+        ".github/workflows/deploy-dev.yml",
+        "docs/evidence/gates/RELEASE_GATE_REGISTRY.json",
+        "docs/evidence/gates/RELEASE_MANIFEST.json",
+        "product_ops/deployment/staging_lifecycle.py",
+        "product_ops/deployment/bluegreen_release.py",
+        "delivery_toolchain/release/check_runtime_admission.py",
+        "shared/observability/watch_window.py",
+        "docs/release/RELEASE_GATE_CHECKLIST.md",
+        "tests/ops/test_ephemeral_staging_lifecycle.py",
+        "tests/ops/test_bluegreen_release.py"
+      ],
+      "current_gap": "Production 23959badb6e5；f2a97f430890 只有 staging build/GO。新候選 b357fcc760 的 CI 49467054557、Deploy Dev 49470683296 成功，但沒有 gate receipts；gate-1/4 blocked、gate-3/5/6 無收據、gate-2 舊偏離不可沿用。dev 比 production 多 279 commits/328 files，含 migration 0033 與 Terraform 變更。",
+      "implementation_steps": [
+        "與 ODP-STAGING-ADMISSION-*、ODP-PRODUCTION-ADMISSION-* 去重，沿用原 gate owners/lease。",
+        "取啟動時 dev tip 且 push CI/Dev deploy 成功的候選；build 前後讀回 tip，候選選定後只准 evidence 類變更，凍結由負責人宣布。",
+        "以新 SHA/digest build 並改綁 registry/manifest；舊 f2a97 收據移歷史，各 gate 補同 SHA 收據，rollback 綁 23959badb6e5。",
+        "驗 migration 0033 套用後 rollback 相容性；不相容提出已驗證 restore/forward-fix。",
+        "走既有 staging、live E2E、backup/restore、rollback；具名 production GO 後才 deploy，WATCH_PASSED 後才清 staging。",
+        "讀回 odp-9de70f949915 交負責人決定去留。"
+      ],
+      "acceptance_criteria": [
+        "同 SHA/manifest digest 貫穿 build/staging/production/gates/rollback。",
+        "production runtime、DB target、watch、rollback 有收據；watch 以 WATCH_PASSED 為準。",
+        "core-ops 如實標示模型未就緒，不宣稱 full acceptance。"
+      ],
+      "depends_on": [],
+      "verification_commands": [
+        "make release-gate-registry",
+        "uv run --frozen pytest -q tests/ops/test_ephemeral_staging_lifecycle.py tests/ops/test_bluegreen_release.py",
+        "實際 workflow/artifact/runtime readback"
+      ],
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49467054557",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49470683296",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/47775487887",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/47809053296",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/48015386038"
+      ],
+      "consolidation_and_retirement": "沿用既有 Runtime Release、registry、manifest、lease 與 admission。gate-1 HD-07、gate-4 security、gate-5/6、staging GO、production GO 與 dev freeze 只能由具名人員決定；不得另建第二套部署或准入。",
+      "required_handoff": [
+        "提交 SHA、實際修改檔與唯一入口呼叫鏈",
+        "原始命令、exit code、CI/workflow 與 durable readback 證據",
+        "release SHA、manifest digest、gate receipts、環境與人工決策識別碼",
+        "剩餘缺口與 rollback/cleanup 證據"
+      ]
+    },
+    {
+      "work_item_id": "W36",
+      "title": "讓 main 跟隨已上線的正式版本",
+      "priority": "P2",
+      "responsible_role": "Release",
+      "canonical_task_id": null,
+      "observed_status": "負責人決定 main 代表 production，不跟隨 dev。main 574dde52b569 是 production 23959badb6e5 祖先，落後 5,329 commits，無 main-only commits。現 workflow 在 dev CI 成功後嘗試 dev→main；--require-go 只檢查 registry 當前 admission_target，單一槽位不能證明歷史 production GO/WATCH。",
+      "entrypoint_and_owner": "promote-dev-to-main.yml → check_product_release_gate.py → check_release_gate_registry.py",
+      "owned_paths": [
+        ".github/workflows/promote-dev-to-main.yml",
+        "delivery_toolchain/e2e/check_product_release_gate.py",
+        "delivery_toolchain/e2e/check_release_gate_registry.py",
+        "tests/e2e/test_release_gate_registry.py"
+      ],
+      "current_gap": "負責人決定 main 代表 production，不跟隨 dev。main 574dde52b569 是 production 23959badb6e5 祖先，落後 5,329 commits，無 main-only commits。現 workflow 在 dev CI 成功後嘗試 dev→main；--require-go 只檢查 registry 當前 admission_target，單一槽位不能證明歷史 production GO/WATCH。",
+      "implementation_steps": [
+        "與既有 release/promote 任務去重，保持單一 workflow/checker。",
+        "首次 main fast-forward 至 23959badb6e5 需負責人明確同意；push 是否接受尚未驗證。",
+        "修改既有 workflow 以 production closeout SHA 為對象，要求 production target 並讀不可變 GO/WATCH_PASSED receipts。",
+        "拒絕 staging-only GO、watch 未通過/延後、非 production SHA。",
+        "修 log 診斷；定義 rollback 時 main 的處理，禁止 force push/merge commit。"
+      ],
+      "acceptance_criteria": [
+        "main SHA 等於 production SHA 且對回 production GO/WATCH_PASSED。",
+        "dev 前進不觸發 promotion。",
+        "staging GO、watch 未通過/延後、SHA 不符均 fail closed。",
+        "promotion fast-forward only；rollback 政策可測。"
+      ],
+      "depends_on": [],
+      "verification_commands": [
+        "uv run --frozen pytest -q tests/e2e/test_release_gate_registry.py",
+        "make product-release-gate EXPECTED_SHA=<production SHA>",
+        "production closeout/promotion workflow readback；首次 fast-forward 僅負責人同意後"
+      ],
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/actions/runs/47809053296",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49470692571"
+      ],
+      "consolidation_and_retirement": "只修既有 workflow/checker，不新增 promotion、GO 紀錄或 registry。首次 main alignment 等負責人明確同意；不得代行 production GO 或 branch protection bypass。",
+      "required_handoff": [
+        "提交 SHA、實際修改檔與唯一入口呼叫鏈",
+        "原始命令、exit code、CI/workflow 與 durable readback 證據",
+        "release SHA、manifest digest、gate receipts、環境與人工決策識別碼",
+        "剩餘缺口與 rollback/cleanup 證據"
       ]
     }
   ]
