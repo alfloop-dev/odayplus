@@ -487,12 +487,13 @@ def sample_coverage_surface_payload() -> dict[str, Any]:
         "generated_at": "2026-08-14T00:00:00Z",
         "product_version": "0.4.1",
         "readiness": "ready",
-        "readiness_reasons": [],
+        "readiness_reasons": [
+            {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
+        ],
         "scope_principal_id": "principal-sys",
-        "spatial_grain": "h3_res9",
-        "temporal_grain": "monthly",
-        "coverage_percentage": 92.5,
-        "overall_state": "complete",
+        "spatial_grain": "h3_cell",
+        "temporal_grain": "month",
+        "store_timezone": "Asia/Taipei",
         "cells": [
             {
                 "cell_id": "8928308280fffff",
@@ -1307,7 +1308,7 @@ def test_coverage_filter_narrows_cells_to_the_matching_subset(
             cells=[
                 _coverage_cell("8928308280fffff", admin_code="63000010"),
                 _coverage_cell("89283082803ffff", admin_code="63000020"),
-                _coverage_cell("89283082805ffff", admin_code="63000010"),
+                _coverage_cell("8928308280bffff", admin_code="63000010"),
             ],
         ),
     )
@@ -1321,7 +1322,7 @@ def test_coverage_filter_narrows_cells_to_the_matching_subset(
     data = resp.json()
     assert [cell["cell_id"] for cell in data["cells"]] == [
         "8928308280fffff",
-        "89283082805ffff",
+        "8928308280bffff",
     ]
     assert {cell["admin_code"] for cell in data["cells"]} == {"63000010"}
 
@@ -1347,7 +1348,7 @@ def test_coverage_limit_truncates_cells_and_reports_truncation(
             cells=[
                 _coverage_cell("8928308280fffff"),
                 _coverage_cell("89283082803ffff"),
-                _coverage_cell("89283082805ffff"),
+                _coverage_cell("8928308280bffff"),
             ],
         ),
     )
@@ -2185,6 +2186,9 @@ def test_coverage_surface_blocker_tenant_version_target_and_cell_cutoff_enforced
         surf["readiness_reasons"] = [
             {"code": "stale_beyond_sla", "severity": "blocking", "detail": "stale"}
         ]
+        # A surface that declares itself stale is published as stale throughout.
+        surf["freshness"].update({"state": "stale", "stale_cell_count": 1})
+        surf["cells"][0].update({"freshness_state": "stale", "readiness": "blocked"})
         gap = json.loads(json.dumps(sample_data_gap_payload["gaps"][0]))
         gap["domain"] = surf["domain"]
         gap["dataset_id"] = surf["dataset_ids"][0]
@@ -3413,15 +3417,6 @@ def _ready_coverage_surface(
     base: dict[str, Any], *, keep_optional_ages: bool = False
 ) -> dict[str, Any]:
     surf = json.loads(json.dumps(base))
-    surf.pop("coverage_percentage", None)
-    surf.pop("overall_state", None)
-    surf["store_timezone"] = "Asia/Taipei"
-    surf["spatial_grain"] = "h3_cell"
-    surf["temporal_grain"] = "month"
-    surf["readiness"] = "ready"
-    surf["readiness_reasons"] = [
-        {"code": "complete_coverage", "severity": "informational", "detail": "complete"}
-    ]
     surf["knowledge_as_of"] = "2026-08-14T00:00:00Z"
     surf["freshness"].update(
         {
@@ -3689,3 +3684,233 @@ def test_round13_coverage_cells_match_the_declared_h3_resolution(
                 "cells.h3_index:resolution_mismatch"
                 in resp.json()["detail"]["details"]["integrity_violations"]
             )
+
+
+def _coverage_violations(resp: Any) -> list[str]:
+    assert resp.status_code == 422, resp.text
+    details = resp.json()["detail"]["details"]
+    return [
+        *details.get("integrity_violations", ()),
+        *details.get("version_envelope_violations", ()),
+    ]
+
+
+def _two_cell_surface(base: dict[str, Any], **second_cell: Any) -> dict[str, Any]:
+    """A ready surface with 150 records in one cell and a valid zero in another."""
+    surf = _ready_coverage_surface(base, keep_optional_ages=True)
+    empty = json.loads(json.dumps(surf["cells"][0]))
+    empty.update({"state": "empty", "observed_count": 0, "expected_count": 0, **second_cell})
+    surf["cells"].append(empty)
+    surf["state_breakdown"].update({"complete": 1, "empty": 1})
+    surf["search_completeness"].update({"complete": 2})
+    return surf
+
+
+_COVERAGE_CELL_QUERIES = ({}, {"limit": "1"}, {"state": "complete"}, {"state": "empty"})
+
+
+@pytest.mark.parametrize(
+    "second_cell,violation",
+    [
+        ({}, "cells.cell_id:duplicate"),
+        ({"cell_id": "another-name"}, "cells:ambiguous_target"),
+        ({"cell_id": "another-name", "h3_index": "8928308280FFFFF"}, "cells:ambiguous_target"),
+        ({"cell_id": "another-name", "admin_code": None}, "cells:ambiguous_target"),
+    ],
+)
+def test_round14_coverage_never_answers_one_cell_two_ways(
+    sample_coverage_surface_payload: dict[str, Any], second_cell: dict[str, Any], violation: str
+) -> None:
+    """The whole surface is checked before a filter, the order or a page hides a conflict."""
+    surf = _two_cell_surface(sample_coverage_surface_payload, **second_cell)
+    reversed_surf = json.loads(json.dumps(surf))
+    reversed_surf["cells"].reverse()
+    _assert_coverage_schema_valid(surf, reversed_surf)
+    for payload in (surf, reversed_surf):
+        for query in _COVERAGE_CELL_QUERIES:
+            for lookup in ({"surface_id": "cov-surface-001"}, {}):
+                resp = _get_coverage(documents=(payload,), **query, **lookup)
+                assert violation in _coverage_violations(resp)
+
+
+@pytest.mark.parametrize(
+    "second_cell",
+    [
+        {"cell_id": "89283082803ffff", "h3_index": "89283082803ffff"},
+        # One H3 cell may be published per entity and per period.
+        {"cell_id": "store-2", "entity_type": "store", "entity_id": "store-2"},
+        {"cell_id": "next-day", "business_date": "2026-08-02"},
+        {
+            "cell_id": "window",
+            "time_window": {
+                "window_start": "2026-08-01T00:00:00Z",
+                "window_end": "2026-08-02T00:00:00Z",
+            },
+        },
+    ],
+)
+def test_round14_coverage_keeps_genuinely_different_cells(
+    sample_coverage_surface_payload: dict[str, Any], second_cell: dict[str, Any]
+) -> None:
+    surf = _two_cell_surface(sample_coverage_surface_payload, **second_cell)
+    _assert_coverage_schema_valid(surf)
+    for query, counts in (
+        ({}, [150, 0]),
+        ({"limit": "1"}, [150]),
+        ({"state": "complete"}, [150]),
+        ({"state": "empty"}, [0]),
+    ):
+        resp = _get_coverage(documents=(surf,), surface_id="cov-surface-001", **query)
+        assert resp.status_code == 200, resp.text
+        assert [cell["observed_count"] for cell in resp.json()["cells"]] == counts
+
+
+def test_round14_coverage_h3_filter_ignores_letter_case(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    surf = _ready_coverage_surface(sample_coverage_surface_payload)
+    for published in ("8928308280fffff", "8928308280FFFFF"):
+        surf["cells"][0]["h3_index"] = published
+        for requested in ("8928308280fffff", "8928308280FFFFF"):
+            resp = _get_coverage(documents=(surf,), h3_index=requested)
+            assert (resp.status_code, resp.json()["readiness"]) == (200, "ready")
+        assert _get_coverage(documents=(surf,), h3_index="89283082803ffff").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "path,value,violation",
+    [
+        (("scope_principal_id",), "", "scope_principal_id:minLength"),
+        (("scope_principal_id",), "  ", "scope_principal_id:minLength"),
+        (("scope_principal_id",), None, "scope_principal_id:type"),
+        (("scope_principal_id",), ..., "scope_principal_id:required"),
+        (("surface_id",), "!bogus!", "surface_id:pattern"),
+        (("domain",), "", "domain:minLength"),
+        (("spatial_grain",), "bogus", "spatial_grain:enum"),
+        (("temporal_grain",), "bogus", "temporal_grain:enum"),
+        (("store_timezone",), ..., "store_timezone:required"),
+        (("readiness_reasons",), [], "readiness_reasons:minItems"),
+        (("readiness_reasons", 0, "code"), "STALE_BEYOND_SLA", "readiness_reasons.code:enum"),
+        (("readiness_reasons", 0, "severity"), "Blocking", "readiness_reasons.severity:enum"),
+        (("cells", 0, "cell_id"), "", "cells.cell_id:minLength"),
+        (("state_breakdown", "complete"), -1, "state_breakdown.complete:minimum"),
+        (("state_breakdown", "unknown"), ..., "state_breakdown.unknown:required"),
+        (("search_completeness", "complete"), None, "search_completeness.complete:type"),
+    ],
+)
+def test_round14_coverage_identity_scope_and_summaries_follow_the_pinned_schema(
+    sample_coverage_surface_payload: dict[str, Any],
+    path: tuple[Any, ...],
+    value: Any,
+    violation: str,
+) -> None:
+    surf = _ready_coverage_surface(sample_coverage_surface_payload, keep_optional_ages=True)
+    _assert_coverage_schema_valid(surf)
+    assert _get_coverage(documents=(surf,)).status_code == 200
+    target: Any = surf
+    for key in path[:-1]:
+        target = target[key]
+    if value is ...:
+        del target[path[-1]]
+    else:
+        target[path[-1]] = value
+    assert violation in _coverage_violations(_get_coverage(documents=(surf,)))
+
+
+def _without_newest(base: dict[str, Any]) -> dict[str, Any]:
+    surf = _ready_coverage_surface(base)
+    surf["freshness"].pop("newest_knowledge_as_of")
+    return surf
+
+
+@pytest.mark.parametrize("severity", ["degrading", "blocking", "informational"])
+@pytest.mark.parametrize("places", [("cell", "surface"), ("cell",), ("surface",)])
+def test_round14_declared_staleness_is_never_served_as_ready_or_fresh(
+    sample_coverage_surface_payload: dict[str, Any], severity: str, places: tuple[str, ...]
+) -> None:
+    """An explicit stale reason counts even when no timestamp is left to prove it."""
+    reason = {
+        "code": "stale_beyond_sla",
+        "severity": severity,
+        "affected_cell_count": 1,
+        "detail": "expired",
+    }
+    surf = _without_newest(sample_coverage_surface_payload)
+    if "cell" in places:
+        surf["cells"][0]["reasons"] = [reason]
+    if "surface" in places:
+        surf["readiness_reasons"] = [reason]
+    _assert_coverage_schema_valid(surf)
+    scopes = {"cell": "cells.", "surface": ""}
+    violations = _coverage_violations(_get_coverage(documents=(surf,)))
+    for place in places:
+        assert f"{scopes[place]}readiness:exceeds_sla" in violations
+    assert "freshness.state:contradicts_stale_cells" in violations
+    assert "freshness.stale_cell_count:understates_stale_cells" in violations
+
+    # Lowering the readiness alone does not make the evidence fresh.
+    surf["readiness"] = surf["cells"][0]["readiness"] = "usable_with_gaps"
+    violations = _coverage_violations(_get_coverage(documents=(surf,)))
+    assert "freshness.state:contradicts_stale_cells" in violations
+
+    # Nor may the summary admit staleness while the only cell still reads as fresh.
+    surf["freshness"].update({"state": "stale", "stale_cell_count": 1})
+    violations = _coverage_violations(_get_coverage(documents=(surf,)))
+    assert (
+        "cells.freshness_state:exceeds_sla" in violations
+        or "freshness.stale_cell_count:unattributed_stale_cells" in violations
+    )
+
+    # Labelled as stale throughout, the same gap stays displayable.
+    surf["cells"][0]["freshness_state"] = "stale"
+    _assert_coverage_schema_valid(surf)
+    shown = _get_coverage(documents=(surf,))
+    assert shown.status_code == 200, shown.text
+    assert (shown.json()["readiness"], shown.json()["freshness"]["state"]) == (
+        "usable_with_gaps",
+        "stale",
+    )
+
+
+@pytest.mark.parametrize("place", ["cell", "surface"])
+def test_round14_degraded_or_undated_evidence_is_never_served_as_ready(
+    sample_coverage_surface_payload: dict[str, Any], place: str
+) -> None:
+    reason = {"code": "quarantined_partition", "severity": "degrading", "detail": "quarantined"}
+    degraded = _without_newest(sample_coverage_surface_payload)
+    undated = _without_newest(sample_coverage_surface_payload)
+    if place == "cell":
+        degraded["cells"][0]["reasons"] = [reason]
+        undated["cells"][0]["freshness_state"] = "unknown"
+        expected = ("cells.readiness:contradicts_degrading_reason", "cells.freshness_state:unknown_when_ready")
+    else:
+        degraded["readiness_reasons"] = [reason]
+        undated["freshness"]["state"] = "unknown"
+        expected = ("readiness:contradicts_degrading_reason", "freshness.state:unknown_when_ready")
+    _assert_coverage_schema_valid(degraded, undated)
+    for surf, violation in zip((degraded, undated), expected, strict=True):
+        assert violation in _coverage_violations(_get_coverage(documents=(surf,)))
+        surf["readiness"] = surf["cells"][0]["readiness"] = "usable_with_gaps"
+        shown = _get_coverage(documents=(surf,))
+        assert (shown.status_code, shown.json()["readiness"]) == (200, "usable_with_gaps")
+
+
+def test_round14_quarantined_complete_cell_is_shown_as_blocked_never_ready(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """Quarantine withdraws readiness; it does not rewrite what was observed."""
+    surf = _ready_coverage_surface(sample_coverage_surface_payload, keep_optional_ages=True)
+    surf["cells"][0]["quarantine_reason"] = "authorization revoked"
+    _assert_coverage_schema_valid(surf)
+    violations = _coverage_violations(_get_coverage(documents=(surf,)))
+    assert violations == ["cells.quarantine_reason:quarantined_when_ready"]
+
+    surf["readiness"] = surf["cells"][0]["readiness"] = "blocked"
+    surf["readiness_reasons"] = surf["cells"][0]["reasons"] = [
+        {"code": "quarantined_partition", "severity": "blocking", "detail": "quarantined"}
+    ]
+    _assert_coverage_schema_valid(surf)
+    shown = _get_coverage(documents=(surf,))
+    assert shown.status_code == 200, shown.text
+    (cell,) = shown.json()["cells"]
+    assert (cell["readiness"], cell["quarantine_reason"]) == ("blocked", "authorization revoked")

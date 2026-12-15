@@ -15,7 +15,11 @@ from modules.external_data.application.market_data_facade import (
     MarketDataFacade,
 )
 from modules.external_data.infrastructure.data_platform_client import (
+    DataPlatformValidationError,
     normalize_domain_key,
+    select_matching_market_cell_profile,
+    select_matching_site_market_context,
+    validate_component_digests,
 )
 from modules.market_intelligence_api.application.auth import (
     MarketIntelligenceError,
@@ -55,10 +59,12 @@ from packages.oday_data_product_contracts_client.models.data_acquisition_plan im
 )
 from packages.oday_data_product_contracts_client.models.market_cell_profile import (
     MarketCellProfile,
+    MarketCellProfileDocument,
 )
 from packages.oday_data_product_contracts_client.models.site_market_context import (
     PeriodGrain,
     SiteMarketContext,
+    SiteMarketContextDocument,
 )
 from shared.auth import Action, Principal
 from shared.auth.engine import AuthorizationEngine
@@ -417,6 +423,50 @@ class MarketIntelligenceService:
     # Candidate Compare
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _select_candidate(
+        doc: SiteMarketContextDocument | MarketCellProfileDocument,
+        candidate_id: str,
+        request: CandidateCompareRequest,
+        seen_digests: dict[tuple[str, ...], str],
+    ) -> SiteMarketContext | MarketCellProfile:
+        """Pick one candidate from its document, sharing component digests across the comparison.
+
+        A comparison is one use of all its documents, so a component published
+        with two digests is refused whether or not one file carries both.
+        """
+        grain = PeriodGrain(request.period_grain)
+        violations: list[str] = []
+        validate_component_digests(doc, violations, seen_digests=seen_digests)
+        if violations:
+            raise MarketIntelligenceValidationError(
+                "Compared documents publish conflicting component manifests",
+                details={"candidate_id": candidate_id, "integrity_violations": violations},
+            )
+        item: SiteMarketContext | MarketCellProfile | None
+        try:
+            if isinstance(doc, SiteMarketContextDocument):
+                item = select_matching_site_market_context(
+                    doc.contexts,
+                    site_id=candidate_id,
+                    period_grain=grain,
+                    period_key=request.period_key,
+                )
+            else:
+                item = select_matching_market_cell_profile(
+                    doc.cells,
+                    cell_id=candidate_id,
+                    period_grain=grain,
+                    period_key=request.period_key,
+                )
+        except DataPlatformValidationError as err:
+            raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+        if item is None:
+            raise MarketIntelligenceNotFoundError(
+                f"Candidate not found: {candidate_id}", details={"candidate_id": candidate_id}
+            )
+        return item
+
     def compare_candidates(
         self,
         request: CandidateCompareRequest,
@@ -451,16 +501,19 @@ class MarketIntelligenceService:
             )
         )
 
+        seen_digests: dict[tuple[str, ...], str] = {}
+
         # 1. Fetch site contexts
         for site_id in request.site_ids:
             try:
-                ctx = self._repo.get_site_context(
-                    site_id,
+                site_doc = self._repo.get_site_context_document(
+                    site_id=site_id,
                     period_grain=request.period_grain,
                     period_key=request.period_key,
                     tenant_id=effective_tenant,
                     principal=principal,
                 )
+                ctx = self._select_candidate(site_doc, site_id, request, seen_digests)
                 summary = CandidateSiteSummary.from_site_context(ctx)
                 candidates.append(summary)
             except MarketIntelligenceNotFoundError:
@@ -488,13 +541,14 @@ class MarketIntelligenceService:
         # 2. Fetch market cells
         for cell_id in request.cell_ids:
             try:
-                cell = self._repo.get_market_cell_profile(
-                    cell_id,
+                cell_doc = self._repo.get_market_cell_profile_document(
+                    cell_id=cell_id,
                     period_grain=request.period_grain,
                     period_key=request.period_key,
                     tenant_id=effective_tenant,
                     principal=principal,
                 )
+                cell = self._select_candidate(cell_doc, cell_id, request, seen_digests)
                 summary = CandidateCellSummary.from_cell_profile(cell)
                 candidates.append(summary)
             except MarketIntelligenceNotFoundError:

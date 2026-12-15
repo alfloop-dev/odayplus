@@ -6951,3 +6951,285 @@ def test_round13_catchment_cells_match_the_declared_h3_resolution(
         transport.store_document(contract_id, "doc-0", payload)
         facade = MarketDataFacade(transport=transport, enforce_auth=True)
         _assert_listing_refused(lambda r=read, f=facade: r(f), expected)
+
+
+# ===========================================================================
+# Round 14: every document handed back, and every query spelling, agrees
+# ===========================================================================
+
+
+def _intake_from_document(bridge, doc, *, listing_obs_id="list-obs-001"):
+    observation = next(
+        obs for obs in doc.listing_observations if obs.listing_obs_id == listing_obs_id
+    )
+    entity = next((prop for prop in doc.properties if prop.property_id == observation.property_id), None)
+    return bridge.create_evidentiary_intake_payload(
+        observation, property_entity=entity, tenant_id="tenant-alpha"
+    )
+
+
+def _round14_listing_reads(facade, bridge, scope):
+    """Every authorized entry that hands back a property observation document."""
+    reads = [("document_id", lambda: facade.get_property_observation_document("prop-r12-0", **scope))]
+    for query in _IDENTITY_QUERIES:
+        name = "+".join(query)
+        reads += [
+            (
+                f"evidence:{name}",
+                lambda q=query: facade.get_property_listing_evidence(
+                    **q, **scope
+                ).observation_document,
+            ),
+            (
+                f"documents:{name}",
+                lambda q=query: facade.get_property_listing_evidence(**q, **scope).documents[0],
+            ),
+            (
+                f"bridge:{name}",
+                lambda q=query: bridge.reconcile_observation_for_listing(
+                    **q, **scope
+                ).observation_document,
+            ),
+        ]
+    reads.append(
+        (
+            "client",
+            lambda: facade.client.get_property_observation_document(
+                "prop-r12-0", tenant_id="tenant-alpha"
+            ),
+        )
+    )
+    return reads
+
+
+@pytest.mark.parametrize("withdrawn_status", ["REMOVED", "EXPIRED"])
+def test_round14_returned_documents_carry_the_withdrawal(
+    sample_property_observation_payload, site_reviewer_principal, withdrawn_status
+):
+    base = sample_property_observation_payload
+    doc_a = _round12_doc(base, "listing_observations", "properties")
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    history = _round12_doc(base, history=_round12_history(withdrawn_status))
+    facade, bridge, engine = _round12_stack([doc_a, history])
+    for name, read in _round14_listing_reads(facade, bridge, scope):
+        doc = read()
+        assert [obs.listing_status.value for obs in doc.listing_observations] == [
+            withdrawn_status
+        ], name
+        _assert_listing_refused(
+            lambda d=doc: _intake_from_document(bridge, d), "listing_status:withdrawn_or_inactive"
+        )
+    evidence = facade.get_property_listing_evidence(listing_id="list-obs-001", **scope)
+    assert evidence.observation_document == evidence.documents[0]
+    # The withdrawal itself stays available as history, and every contributing
+    # document is still audited exactly once per read.
+    assert evidence.status_history.current_status.value == withdrawn_status
+    assert evidence.documents[1].status_histories[0] == evidence.status_history
+    assert {event.outcome for event in engine.audit_log.list_events()} == {"allow"}
+
+    # Control: an ACTIVE history leaves every entry usable.
+    active = _round12_doc(base, history=_round12_history("ACTIVE"))
+    facade, bridge, engine = _round12_stack([doc_a, active])
+    for name, read in _round14_listing_reads(facade, bridge, scope):
+        payload = _intake_from_document(bridge, read())
+        assert (payload["listing_status"], payload["rent_amount"]) == ("active", 65000.0), name
+    assert len(engine.audit_log.list_events()) == 1 + 2 * 3 * len(_IDENTITY_QUERIES)
+
+
+@pytest.mark.parametrize("withdrawn_status", ["REMOVED", "EXPIRED"])
+def test_round14_other_listings_in_a_returned_document_are_settled_too(
+    sample_property_observation_payload, site_reviewer_principal, withdrawn_status
+):
+    """Asking for one listing must not hand out its withdrawn neighbour as active."""
+    base = sample_property_observation_payload
+    doc = _round12_doc(base, "listing_observations", "properties")
+    neighbour = copy.deepcopy(doc["listing_observations"][0])
+    neighbour["listing_obs_id"] = "list-obs-002"
+    doc["listing_observations"].append(neighbour)
+    history = _round12_history(withdrawn_status)
+    history["listing_obs_id"] = history["transitions"][0]["listing_obs_id"] = "list-obs-002"
+    scope = {"tenant_id": "tenant-alpha", "principal": site_reviewer_principal}
+
+    facade, bridge, _ = _round12_stack([doc, _round12_doc(base, history=history)])
+    for query in (
+        {"listing_id": "list-obs-001"},
+        # Two listings share the property, so neither is *the* listing.
+        {"property_id": "prop-tw-001"},
+    ):
+        returned = bridge.reconcile_observation_for_listing(**query, **scope).observation_document
+        assert _intake_from_document(bridge, returned)["listing_status"] == "active"
+        _assert_listing_refused(
+            lambda d=returned: _intake_from_document(bridge, d, listing_obs_id="list-obs-002"),
+            "listing_status:withdrawn_or_inactive",
+        )
+
+
+_H3_LOWER = "8928308280fffff"
+_H3_UPPER = "8928308280FFFFF"
+
+
+def _compare_rent(documents, *, site_ids=(), cell_ids=(), principal):
+    """Rank candidates by rent through the authorized comparison entry."""
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    transport = InMemoryDataPlatformTransport()
+    for idx, (contract_id, payload) in enumerate(documents):
+        assert _raw_schema_errors(contract_id, payload) == []
+        transport.store_document(contract_id, f"doc-{idx}", payload)
+    service = MarketIntelligenceService(
+        facade=MarketDataFacade(transport=transport, enforce_auth=True), enforce_auth=True
+    )
+    return service.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=list(site_ids),
+            cell_ids=list(cell_ids),
+            period_grain="MONTHLY",
+            period_key="2026-08",
+            tenant_id="tenant-alpha",
+        ),
+        principal=principal,
+    ).best_in_class["rent"]
+
+
+def _assert_compare_refused(expected, *args, **kwargs):
+    from modules.market_intelligence_api.application.auth import (
+        MarketIntelligenceValidationError,
+    )
+
+    with pytest.raises(MarketIntelligenceValidationError) as exc:
+        _compare_rent(*args, **kwargs)
+    assert expected in exc.value.details["integrity_violations"]
+
+
+def _rent_site(base, site_id, rent):
+    return _make_compare_site_payload(
+        base,
+        site_id=site_id,
+        mean_rent=rent,
+        coverage={
+            "overall_readiness": "ready",
+            "domain_coverage": {"GEOGRAPHY": "complete", "RENT": "complete"},
+            "domain_freshness": {"RENT": "fresh"},
+            "has_gaps": False,
+            "readiness_reasons": [],
+        },
+    )
+
+
+def _rent_cell(base, cell_id, h3_index, rent):
+    doc = copy.deepcopy(base)
+    doc["cells"][0].update({"cell_id": cell_id, "h3_index": h3_index})
+    doc["cells"][0]["rent"]["mean_rent_per_ping"] = rent
+    return doc
+
+
+@pytest.mark.parametrize("indexes", [(_H3_LOWER, _H3_UPPER), (_H3_UPPER, _H3_LOWER), (_H3_LOWER, _H3_LOWER)])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("same_document", [False, True])
+def test_round14_h3_spelling_cannot_choose_between_conflicting_cells(
+    sample_site_context_payload,
+    sample_cell_profile_payload,
+    expansion_principal,
+    indexes,
+    reverse,
+    same_document,
+):
+    cells = [
+        _rent_cell(sample_cell_profile_payload, "other-001", index, rent)
+        for index, rent in zip(indexes, (2500.0, 4000.0), strict=True)
+    ]
+    if reverse:
+        cells.reverse()
+    if same_document:
+        merged = copy.deepcopy(cells[0])
+        merged["cells"] += cells[1]["cells"]
+        cells = [merged]
+    documents = [
+        ("emgi.site-market-context.v1", _rent_site(sample_site_context_payload, "site-3000", 3000.0)),
+        *(("emgi.market-cell-profile.v1", doc) for doc in cells),
+    ]
+    for query in (_H3_LOWER, _H3_UPPER, "other-001"):
+        _assert_compare_refused(
+            "cells:ambiguous_target",
+            documents,
+            site_ids=["site-3000"],
+            cell_ids=[query],
+            principal=expansion_principal,
+        )
+
+
+@pytest.mark.parametrize("published", [_H3_LOWER, _H3_UPPER])
+def test_round14_either_h3_spelling_finds_the_cell_but_cell_ids_stay_exact(
+    sample_cell_profile_payload, expansion_principal, published
+):
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document(
+        "emgi.market-cell-profile.v1",
+        "doc-0",
+        _rent_cell(sample_cell_profile_payload, "other-001", published, 2500.0),
+    )
+    facade = MarketDataFacade(transport=transport, enforce_auth=True)
+    scope = {"tenant_id": "tenant-alpha", "principal": expansion_principal}
+    for query in (_H3_LOWER, _H3_UPPER, "other-001"):
+        assert facade.get_market_cell_profile(query, **scope).cell_id == "other-001"
+    for query in ("OTHER-001", "89283082803ffff"):
+        with pytest.raises(MarketDataNotFoundError):
+            facade.get_market_cell_profile(query, **scope)
+
+
+def _with_component(doc, section, sha256, *, places=("document", "item")):
+    """Publish the same synthetic rent component on a document and/or its items."""
+    ref = {
+        "component_id": "rent-001",
+        "component_kind": "RENT",
+        "contract_id": "emgi.rent.v1",
+        "source_manifest_id": "source-rent-001",
+        "storage_uri": "file:///synthetic/rent-001",
+        "sha256": sha256,
+    }
+    doc = copy.deepcopy(doc)
+    doc["component_manifest_refs"] = [dict(ref)] if "document" in places else []
+    for item in doc[section]:
+        item["component_manifest_refs"] = [dict(ref)] if "item" in places else []
+    return doc
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("places", [("document", "item"), ("document",), ("item",)])
+def test_round14_component_digest_conflict_is_found_across_compared_documents(
+    sample_site_context_payload, sample_cell_profile_payload, expansion_principal, reverse, places
+):
+    site_contract, cell_contract = "emgi.site-market-context.v1", "emgi.market-cell-profile.v1"
+
+    def site(site_id, rent, digest):
+        doc = _rent_site(sample_site_context_payload, site_id, rent)
+        return _with_component(doc, "contexts", digest * 64, places=places)
+
+    def layouts(digest_a, digest_b):
+        expensive, cheap = site("site-3000", 3000.0, digest_a), site("site-2500", 2500.0, digest_b)
+        cell = _rent_cell(sample_cell_profile_payload, "cell-2500", _H3_LOWER, 2500.0)
+        cell = _with_component(cell, "cells", digest_b * 64, places=places)
+        yield [(site_contract, expensive), (site_contract, cheap)], ["site-3000", "site-2500"], []
+        yield [(site_contract, expensive), (cell_contract, cell)], ["site-3000"], ["cell-2500"]
+        if places == ("item",):
+            merged = copy.deepcopy(expensive)
+            merged["contexts"] += cheap["contexts"]
+            yield [(site_contract, merged)], ["site-3000", "site-2500"], []
+
+    for conflicting in (True, False):
+        for documents, site_ids, cell_ids in layouts("a", "b" if conflicting else "a"):
+            if reverse:
+                documents, site_ids = documents[::-1], site_ids[::-1]
+            kwargs = {
+                "site_ids": site_ids,
+                "cell_ids": cell_ids,
+                "principal": expansion_principal,
+            }
+            if conflicting:
+                _assert_compare_refused(
+                    "component_manifest_refs.sha256:conflict", documents, **kwargs
+                )
+            else:
+                assert _compare_rent(documents, **kwargs) in ("site-2500", "cell-2500")

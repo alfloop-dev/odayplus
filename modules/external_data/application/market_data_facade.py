@@ -21,8 +21,6 @@ from dataclasses import replace
 from typing import Any, NoReturn
 
 from modules.external_data.infrastructure.data_platform_client import (
-    LISTING_EVIDENCE_CONFLICTS_KEY,
-    WITHDRAWN_LISTING_STATUSES,
     DataPlatformClient,
     DataPlatformClientError,
     DataPlatformDocumentNotFoundError,
@@ -33,12 +31,9 @@ from modules.external_data.infrastructure.data_platform_client import (
     PropertyListingEvidence,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
-    resolve_effective_listing_status,
     select_matching_catchment_profile,
     select_matching_market_cell_profile,
-    select_matching_property_entity,
     select_matching_site_market_context,
-    select_matching_status_history,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -745,6 +740,60 @@ class MarketDataFacade:
                 decision=decision,
             )
 
+    def _document_authorizer(
+        self,
+        resource_type: str,
+        resource_id: str | None,
+        *,
+        tenant_id: str | None,
+        principal: Principal | None,
+        waiver: TenantAccessWaiver | str | None,
+    ) -> tuple[Callable[[PropertyObservationDocument], None], Callable[..., None]]:
+        """Authorize each document a read touches; record allows only on acceptance.
+
+        Returns the check to run on every document as published, and the function
+        that records one allow audit per document that contributed to the result
+        (every checked document when none is named).
+        """
+        checked: list[
+            tuple[PropertyObservationDocument, tuple[str | None, Decision] | None]
+        ] = []
+
+        def publication(doc: PropertyObservationDocument) -> PropertyObservationDocument:
+            # Returned documents differ from the checked ones only in the settled
+            # status of their listings.
+            return replace(doc, listing_observations=[])
+
+        def check(doc: PropertyObservationDocument) -> None:
+            pending = self._check_envelope_tenant(
+                resource_type,
+                resource_id,
+                doc,
+                requested_tenant_id=tenant_id,
+                principal=principal,
+                waiver=waiver,
+            )
+            checked.append((publication(doc), pending))
+
+        def accept(*documents: PropertyObservationDocument) -> None:
+            contributed = [
+                next(pending for seen, pending in checked if seen == publication(doc))
+                for doc in documents
+            ] or [pending for _, pending in checked]
+            for pending in contributed:
+                if pending is not None:
+                    resolved_tenant, decision = pending
+                    self._record_audit(
+                        resource_type,
+                        resource_id,
+                        tenant_id=resolved_tenant,
+                        principal=principal,
+                        classification=DataClassification.CONFIDENTIAL,
+                        decision=decision,
+                    )
+
+        return check, accept
+
     # -----------------------------------------------------------------------
     # Product Reads: Site Market Context (emgi.site-market-context.v1)
     # -----------------------------------------------------------------------
@@ -1193,35 +1242,14 @@ class MarketDataFacade:
             waiver=waiver,
             record_allow_audit=False,
         )
+        check, accept = self._document_authorizer(
+            "property_entity", property_id, tenant_id=tenant_id, principal=principal, waiver=waiver
+        )
         try:
-            doc = self._client.get_property_observation_document(
-                property_id=property_id,
-                tenant_id=effective_tenant_id,
+            prop = self._client.get_property_entity(
+                property_id, tenant_id=effective_tenant_id, document_check=check
             )
-            pending_audit = self._check_envelope_tenant(
-                "property_entity",
-                property_id,
-                doc,
-                requested_tenant_id=tenant_id,
-                principal=principal,
-                waiver=waiver,
-            )
-            prop = select_matching_property_entity(doc.properties, property_id=property_id)
-            if prop is None:
-                raise DataPlatformDocumentNotFoundError(
-                    f"PropertyEntity not found for property_id={property_id}",
-                    details={"property_id": property_id, "tenant_id": effective_tenant_id},
-                )
-            if pending_audit is not None:
-                resolved_tenant, decision = pending_audit
-                self._record_audit(
-                    "property_entity",
-                    property_id,
-                    tenant_id=resolved_tenant,
-                    principal=principal,
-                    classification=DataClassification.CONFIDENTIAL,
-                    decision=decision,
-                )
+            accept()
             return prop
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
@@ -1306,32 +1334,16 @@ class MarketDataFacade:
             waiver=waiver,
             record_allow_audit=False,
         )
-        checked: list[
-            tuple[PropertyObservationDocument, tuple[str | None, Decision] | None]
-        ] = []
-
-        def check_document(doc: PropertyObservationDocument) -> None:
-            checked.append(
-                (
-                    doc,
-                    self._check_envelope_tenant(
-                        resource_type,
-                        resource_id,
-                        doc,
-                        requested_tenant_id=tenant_id,
-                        principal=principal,
-                        waiver=waiver,
-                    ),
-                )
-            )
-
+        check, accept = self._document_authorizer(
+            resource_type, resource_id, tenant_id=tenant_id, principal=principal, waiver=waiver
+        )
         try:
             evidence = self._client.resolve_property_listing_evidence(
                 listing_id=listing_id,
                 source_listing_id=source_listing_id,
                 property_id=property_id,
                 tenant_id=effective_tenant_id,
-                document_check=check_document,
+                document_check=check,
             )
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
@@ -1351,87 +1363,8 @@ class MarketDataFacade:
                 f"Data platform client error: {err}", details=err.details
             ) from err
 
-        for doc in evidence.documents:
-            pending_audit = next(pending for seen, pending in checked if seen == doc)
-            if pending_audit is not None:
-                resolved_tenant, decision = pending_audit
-                self._record_audit(
-                    resource_type,
-                    resource_id,
-                    tenant_id=resolved_tenant,
-                    principal=principal,
-                    classification=DataClassification.CONFIDENTIAL,
-                    decision=decision,
-                )
+        accept(*evidence.documents)
         return evidence
-
-    def _settle_document_listings(
-        self,
-        doc: PropertyObservationDocument,
-        *,
-        listing_id: str | None,
-        property_id: str | None,
-        tenant_id: str | None,
-        document_check: Callable[[PropertyObservationDocument], None],
-    ) -> PropertyObservationDocument:
-        """Give each listing in the document its status across related documents.
-
-        A listing the caller asked for by identity is refused when a related
-        document withdraws or contradicts it. Any other listing (including all of
-        them when reading by ``document_id``) stays readable as history, carrying
-        the withdrawn status or a conflict marker that intake refuses.
-        """
-        settled: list[PropertyListingObservation] = []
-        for obs in doc.listing_observations:
-            requested = (
-                (property_id is not None or listing_id is not None)
-                and (property_id is None or obs.property_id == property_id)
-                and (listing_id is None or listing_id in (obs.listing_obs_id, obs.source_listing_id))
-            )
-            try:
-                own_status = resolve_effective_listing_status(
-                    obs,
-                    select_matching_status_history(
-                        doc.status_histories, listing_obs=obs, target_prop_id=obs.property_id
-                    ),
-                )
-                resolved = self._client.resolve_property_listing_evidence(
-                    listing_id=obs.listing_obs_id,
-                    source_listing_id=obs.source_listing_id,
-                    property_id=obs.property_id,
-                    tenant_id=tenant_id,
-                    document_check=document_check,
-                ).listing_observation
-            except DataPlatformTenantConflictError:
-                raise
-            except DataPlatformValidationError as err:
-                if requested:
-                    raise
-                conflicts = list(
-                    err.details.get("integrity_violations") or ["document:related_document_invalid"]
-                )
-                settled.append(
-                    replace(
-                        obs, metadata={**obs.metadata, LISTING_EVIDENCE_CONFLICTS_KEY: conflicts}
-                    )
-                )
-                continue
-            assert resolved is not None
-            if (
-                requested
-                and own_status not in WITHDRAWN_LISTING_STATUSES
-                and resolved.listing_status in WITHDRAWN_LISTING_STATUSES
-            ):
-                raise DataPlatformValidationError(
-                    "Listing observation is withdrawn by a related document",
-                    details={
-                        "contract_id": "emgi.property-observation.v1",
-                        "listing_obs_id": obs.listing_obs_id,
-                        "integrity_violations": ["listing_status:withdrawn_in_related_document"],
-                    },
-                )
-            settled.append(resolved)
-        return replace(doc, listing_observations=settled)
 
     def get_property_observation_document(
         self,
@@ -1456,45 +1389,23 @@ class MarketDataFacade:
             waiver=waiver,
             record_allow_audit=False,
         )
+        resource_id = document_id or property_id or listing_id
+        check, accept = self._document_authorizer(
+            "property_observation_document",
+            resource_id,
+            tenant_id=tenant_id,
+            principal=principal,
+            waiver=waiver,
+        )
         try:
             doc = self._client.get_property_observation_document(
                 document_id=document_id,
                 property_id=property_id,
                 listing_id=listing_id,
                 tenant_id=effective_tenant_id,
+                document_check=check,
             )
-            pending_audit = self._check_envelope_tenant(
-                "property_observation_document",
-                document_id or property_id or listing_id,
-                doc,
-                requested_tenant_id=tenant_id,
-                principal=principal,
-                waiver=waiver,
-            )
-            doc = self._settle_document_listings(
-                doc,
-                listing_id=listing_id,
-                property_id=property_id,
-                tenant_id=effective_tenant_id,
-                document_check=lambda related: self._check_envelope_tenant(
-                    "property_observation_document",
-                    document_id or property_id or listing_id,
-                    related,
-                    requested_tenant_id=tenant_id,
-                    principal=principal,
-                    waiver=waiver,
-                ),
-            )
-            if pending_audit is not None:
-                resolved_tenant, decision = pending_audit
-                self._record_audit(
-                    "property_observation_document",
-                    document_id or property_id or listing_id,
-                    tenant_id=resolved_tenant,
-                    principal=principal,
-                    classification=DataClassification.CONFIDENTIAL,
-                    decision=decision,
-                )
+            accept(doc)
             return doc
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(

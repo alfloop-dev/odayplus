@@ -24,6 +24,7 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformTransport,
     DataPlatformValidationError,
     check_raw_tenant_integrity,
+    coverage_cell_value_matches,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
 )
@@ -225,7 +226,10 @@ def _coverage_cell_predicates(filters: CoverageFilter | None) -> dict[str, str]:
 
 def _coverage_cell_matches(cell: CoverageCell, predicates: Mapping[str, str]) -> bool:
     """True when a cell satisfies every supplied predicate."""
-    return all(str(getattr(cell, name, None)) == value for name, value in predicates.items())
+    return all(
+        coverage_cell_value_matches(name, getattr(cell, name, None), value)
+        for name, value in predicates.items()
+    )
 
 
 def _project_coverage_surface(

@@ -203,6 +203,28 @@ COVERAGE_CELL_PARAMS = ("admin_code", "h3_index", "business_date", "readiness", 
 # what each may hold, come from the pinned release schema of that contract.
 PRODUCT_VERSION_ENVELOPE_FIELDS = ("contract_id", "contract_version", "product_version")
 
+# Scalar fields of `emgi.coverage-surface.v1` that say whose, where and how
+# complete the evidence is. They are checked against the pinned model they
+# belong to, before the generated decoder fills in defaults for missing ones.
+_COVERAGE_SURFACE_FIELDS = (
+    "surface_id",
+    "domain",
+    "scope_principal_id",
+    "spatial_grain",
+    "temporal_grain",
+    "store_timezone",
+)
+_COVERAGE_REASON_FIELDS = ("code", "severity", "detail", "affected_cell_count")
+_COVERAGE_STATE_COUNT_FIELDS = (
+    "complete",
+    "empty",
+    "saturated",
+    "truncated",
+    "partial",
+    "source_error",
+    "unknown",
+)
+
 # Keywords in a version-envelope field schema that annotate rather than
 # constrain. Any other keyword is a constraint this boundary does not
 # evaluate, so it fails closed instead of being silently skipped.
@@ -295,6 +317,7 @@ _VALID_COVERAGE_SURFACE_READINESS = frozenset({
     "blocked",
     "unknown",
 })
+_STALE_REASON_CODE = "stale_beyond_sla"
 _ALLOWED_FOUNDATION_BACKENDS = frozenset({"local", "gcs", "s3"})
 _COMPLETE_COVERAGE_STATES = frozenset({"complete", "empty"})
 _VALID_COVERAGE_STATES = frozenset({
@@ -974,6 +997,27 @@ def select_matching_site_market_context(
     return matched[0] if len(matched) == 1 else None
 
 
+def same_h3_cell(left: Any, right: Any) -> bool:
+    """Whether two values are spellings of one real H3 cell (hex digits ignore case)."""
+    return (
+        isinstance(left, str)
+        and isinstance(right, str)
+        and left.lower() == right.lower()
+        and _H3_INDEX_RE.match(left) is not None
+        and h3.is_valid_cell(left)
+    )
+
+
+def names_market_cell(target: Any, *, cell_id: Any, h3_index: Any) -> bool:
+    """Whether ``target`` names a cell by its H3 index or by its exact ``cell_id``."""
+    return any(value == target or same_h3_cell(value, target) for value in (cell_id, h3_index))
+
+
+def coverage_cell_value_matches(name: str, value: Any, target: Any) -> bool:
+    """Whether a coverage cell's ``name`` field satisfies one query predicate."""
+    return str(value) == str(target) or (name == "h3_index" and same_h3_cell(value, target))
+
+
 def select_matching_market_cell_profile(
     cells: Sequence[MarketCellProfile],
     *,
@@ -985,7 +1029,7 @@ def select_matching_market_cell_profile(
     """Select a single MarketCellProfile matching cell_id/h3_index and period, rejecting ambiguous matches."""
     matched: list[MarketCellProfile] = []
     for cell in cells:
-        if cell.cell_id == cell_id or cell.h3_index == cell_id:
+        if names_market_cell(cell_id, cell_id=cell.cell_id, h3_index=cell.h3_index):
             if cell.period_grain != period_grain:
                 continue
             if period_key is not None and cell.period_key != period_key:
@@ -1093,8 +1137,9 @@ class PropertyListingEvidence:
     """One listing/property resolved across every published document that mentions it.
 
     ``documents`` holds only the documents that contributed evidence, starting
-    with ``observation_document``. ``listing_observation`` already carries the
-    effective status implied by ``status_history``.
+    with ``observation_document``. ``listing_observation`` and every listing inside
+    those documents already carry their effective status, so no part of the result
+    still presents a withdrawn listing as active.
     """
 
     observation_document: PropertyObservationDocument
@@ -1347,10 +1392,9 @@ def _validate_component_manifest_refs(
     refs: Sequence[Any],
     violations: list[str],
     *,
-    seen_digests: dict[tuple[str, ...], str] | None = None,
+    seen_digests: dict[tuple[str, ...], str],
 ) -> None:
     """Verify component manifest reference identities, numeric bounds, and sha256 digests."""
-    digest_index = seen_digests if seen_digests is not None else {}
     for ref in refs:
         component_id = getattr(ref, "component_id", None)
         valid_comp_id = isinstance(component_id, str) and (1 <= len(component_id.strip()) <= 200)
@@ -1384,14 +1428,38 @@ def _validate_component_manifest_refs(
                 if isinstance(opt_val, str) and opt_val.strip():
                     keys.append((opt_field, opt_val.strip()))
             conflict = any(
-                key in digest_index and digest_index[key] != digest for key in keys
+                key in seen_digests and seen_digests[key] != digest for key in keys
             )
             if conflict:
                 if "component_manifest_refs.sha256:conflict" not in violations:
                     violations.append("component_manifest_refs.sha256:conflict")
             else:
                 for key in keys:
-                    digest_index[key] = digest
+                    seen_digests[key] = digest
+
+
+def validate_component_digests(
+    doc: SiteMarketContextDocument | MarketCellProfileDocument | CatchmentProfileDocument,
+    violations: list[str],
+    *,
+    seen_digests: dict[tuple[str, ...], str],
+) -> None:
+    """Check the component references of a document and of every item it publishes.
+
+    Pass one ``seen_digests`` for all documents used together: how they were
+    split into files must not decide whether a digest conflict is seen.
+    """
+    items: Sequence[Any]
+    if isinstance(doc, SiteMarketContextDocument):
+        items = doc.contexts
+    elif isinstance(doc, MarketCellProfileDocument):
+        items = (*doc.cells, *doc.zones)
+    else:
+        items = doc.profiles
+    for owner in (doc, *items):
+        _validate_component_manifest_refs(
+            owner.component_manifest_refs, violations, seen_digests=seen_digests
+        )
 
 
 def _validate_h3_cells(
@@ -2127,8 +2195,10 @@ def _schema_version_envelope_violations(
     contract_id: str,
     root: Mapping[str, Any],
     raw: Mapping[str, Any],
+    *,
+    fields: Sequence[str] = PRODUCT_VERSION_ENVELOPE_FIELDS,
 ) -> list[str]:
-    """Check raw root version-envelope constraints against one pinned root schema."""
+    """Check raw scalar ``fields`` (the version envelope by default) against one pinned model."""
     properties = root.get("properties")
     if not isinstance(properties, Mapping):
         raise DataPlatformIntegrityError(
@@ -2137,7 +2207,7 @@ def _schema_version_envelope_violations(
     required = set(root.get("required") or ())
 
     violations: list[str] = []
-    for name in PRODUCT_VERSION_ENVELOPE_FIELDS:
+    for name in fields:
         declared = properties.get(name)
         if not isinstance(declared, Mapping):
             continue
@@ -2148,6 +2218,49 @@ def _schema_version_envelope_violations(
         violations.extend(
             f"{name}:{keyword}"
             for keyword in _envelope_field_violations(declared, raw[name])
+        )
+    return violations
+
+
+def _coverage_field_violations(
+    contract_id: str, defs: Mapping[str, Any], raw: Mapping[str, Any]
+) -> list[str]:
+    """Check a raw coverage surface's identity, scope, reasons and counts against the pin."""
+    violations: list[str] = []
+
+    def check(model: str, value: Any, prefix: str, fields: Sequence[str]) -> None:
+        # Non-objects are reported by the structural checks of their own section.
+        if isinstance(value, Mapping):
+            for violation in _schema_version_envelope_violations(
+                contract_id, defs[model], value, fields=fields
+            ):
+                if f"{prefix}{violation}" not in violations:
+                    violations.append(f"{prefix}{violation}")
+
+    def each(value: Any) -> Sequence[Any]:
+        return value if isinstance(value, (list, tuple)) else ()
+
+    check("CoverageSurface", raw, "", _COVERAGE_SURFACE_FIELDS)
+    if raw.get("readiness_reasons") == []:
+        violations.append("readiness_reasons:minItems")
+    for reason in each(raw.get("readiness_reasons")):
+        check("ReadinessReason", reason, "readiness_reasons.", _COVERAGE_REASON_FIELDS)
+    for cell in each(raw.get("cells")):
+        check("CoverageCell", cell, "cells.", ("cell_id",))
+        if isinstance(cell, Mapping):
+            for reason in each(cell.get("reasons")):
+                check("ReadinessReason", reason, "cells.reasons.", _COVERAGE_REASON_FIELDS)
+    for section, model in (
+        ("state_breakdown", "CoverageStateBreakdown"),
+        ("search_completeness", "SearchCompletenessSummary"),
+    ):
+        if not isinstance(raw.get(section), Mapping):
+            violations.append(f"{section}:{'type' if section in raw else 'required'}")
+        check(
+            model,
+            raw.get(section),
+            f"{section}.",
+            (*_COVERAGE_STATE_COUNT_FIELDS, "refinement_required"),
         )
     return violations
 
@@ -2176,6 +2289,8 @@ def _envelope_field_violations(declared: Mapping[str, Any], value: Any) -> list[
             ok = not isinstance(value, str) or len(value) <= constraint
         elif keyword == "pattern":
             ok = not isinstance(value, str) or re.search(constraint, value) is not None
+        elif keyword == "minimum":
+            ok = not _JSON_TYPE_CHECKS["number"](value) or value >= constraint
         else:
             ok = False
         if not ok:
@@ -2497,9 +2612,8 @@ class InMemoryDataPlatformTransport:
 
     def _cell_item_matches(self, cell: Mapping[str, Any], params: Mapping[str, Any]) -> bool:
         if "cell_id" in params:
-            if (
-                cell.get("cell_id") != params["cell_id"]
-                and cell.get("h3_index") != params["cell_id"]
+            if not names_market_cell(
+                params["cell_id"], cell_id=cell.get("cell_id"), h3_index=cell.get("h3_index")
             ):
                 return False
         if "period_grain" in params:
@@ -2541,7 +2655,7 @@ class InMemoryDataPlatformTransport:
         if not predicates:
             return True
         return any(
-            all(str(cell.get(k)) == str(v) for k, v in predicates.items())
+            all(coverage_cell_value_matches(k, cell.get(k), v) for k, v in predicates.items())
             for cell in doc.get("cells", [])
         )
 
@@ -2712,6 +2826,7 @@ class DataPlatformClient:
                         _validate_raw_metadata(item, prefix=field_name, violations=violations)
 
         if contract_id == "emgi.coverage-surface.v1":
+            violations.extend(_coverage_field_violations(contract_id, defs, raw))
             _validate_raw_metadata(raw, prefix="", violations=violations)
             _validate_raw_string_list(
                 raw,
@@ -2808,6 +2923,7 @@ class DataPlatformClient:
                         "h3_index",
                         "entity_id",
                         "entity_type",
+                        "business_date",
                     ):
                         if (
                             opt_str_key in cell
@@ -2925,12 +3041,7 @@ class DataPlatformClient:
             if doc_knowledge_dt is not None:
                 doc_cutoffs.append(("knowledge_as_of", doc_knowledge_dt))
 
-            seen_component_digests: dict[tuple[str, ...], str] = {}
-            _validate_component_manifest_refs(
-                doc.component_manifest_refs,
-                violations,
-                seen_digests=seen_component_digests,
-            )
+            validate_component_digests(doc, violations, seen_digests={})
             _validate_source_support(
                 doc.source_support,
                 cutoffs=doc_cutoffs,
@@ -3067,11 +3178,6 @@ class DataPlatformClient:
                         required_fields=("cutoff_seconds", "h3_resolution", "total_cells_count"),
                     )
 
-                _validate_component_manifest_refs(
-                    item.component_manifest_refs,
-                    violations,
-                    seen_digests=seen_component_digests,
-                )
                 _validate_source_support(
                     item.source_support,
                     cutoffs=item_cutoffs,
@@ -3135,11 +3241,6 @@ class DataPlatformClient:
                         violations.append("zone.period_grain:document_mismatch")
                     if zone.period_key != doc.period_key:
                         violations.append("zone.period_key:document_mismatch")
-                    _validate_component_manifest_refs(
-                        zone.component_manifest_refs,
-                        violations,
-                        seen_digests=seen_component_digests,
-                    )
                     _validate_source_support(
                         zone.source_support,
                         cutoffs=doc_cutoffs,
@@ -3744,6 +3845,37 @@ class DataPlatformClient:
                 },
             )
 
+    @staticmethod
+    def _coverage_cell_conflicts(surface: CoverageSurface) -> list[str]:
+        """Find cells that give one place and period more than one answer.
+
+        ``cell_id`` is the contract's unique key in space and time. A second
+        name for the same place, entity and period is a conflict as soon as it
+        reports something else, since a filter or page would pick a side.
+        """
+        violations: list[str] = []
+        seen_ids: set[str] = set()
+        answers: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+        for cell in surface.cells:
+            if cell.cell_id in seen_ids:
+                violations.append("cells.cell_id:duplicate")
+            seen_ids.add(cell.cell_id)
+
+            place: Any = cell.h3_index.lower() if cell.h3_index is not None else cell.admin_code
+            if place is None and cell.query_geometry is not None:
+                place = repr(cell.query_geometry)
+            if place is None and cell.entity_id is None and surface.spatial_grain != "global":
+                continue
+            window = cell.time_window and tuple(
+                _parse_iso_timestamp(bound) or bound
+                for bound in (cell.time_window.window_start, cell.time_window.window_end)
+            )
+            key = (place, cell.entity_type, cell.entity_id, cell.business_date, window)
+            answer = (cell.state, cell.observed_count, cell.readiness, cell.freshness_state)
+            if answers.setdefault(key, answer) != answer:
+                violations.append("cells:ambiguous_target")
+        return sorted(set(violations))
+
     def validate_coverage_surface(
         self,
         surface: CoverageSurface,
@@ -3755,12 +3887,18 @@ class DataPlatformClient:
 
         if requested_surface_id is not None and surface.surface_id != requested_surface_id:
             violations.append("surface_id:query_mismatch")
+        _validate_required_string(
+            surface, "scope_principal_id", max_len=None, prefix="", violations=violations
+        )
+        violations.extend(self._coverage_cell_conflicts(surface))
         surface_readiness = getattr(surface.readiness, "value", surface.readiness)
         if not isinstance(surface_readiness, str) or surface_readiness not in _VALID_COVERAGE_SURFACE_READINESS:
             violations.append("readiness:enum")
         if surface_readiness == "ready":
             if any(reason.severity == "blocking" for reason in surface.readiness_reasons):
                 violations.append("readiness:contradicts_blocking_reason")
+            if any(reason.severity == "degrading" for reason in surface.readiness_reasons):
+                violations.append("readiness:contradicts_degrading_reason")
             if any(blocker.blocking is True for blocker in surface.blockers):
                 violations.append("readiness:contradicts_blocking_blocker")
         _validate_numeric_bounds(
@@ -3854,7 +3992,14 @@ class DataPlatformClient:
             and freshness.sla_seconds >= 0
             else None
         )
-        surface_exceeds_sla = False
+        # The producer may state that evidence expired without leaving a timestamp
+        # or SLA that proves it; the statement binds whatever its severity.
+        declared_stale_counts = [
+            reason.affected_cell_count
+            for reason in surface.readiness_reasons
+            if reason.code == _STALE_REASON_CODE
+        ]
+        surface_exceeds_sla = bool(declared_stale_counts)
         newest_exceeds_sla = False
         if sla_seconds is not None:
             if (
@@ -3905,6 +4050,10 @@ class DataPlatformClient:
                 reason.severity == "blocking" for reason in cell.reasons
             ):
                 violations.append("cells.readiness:contradicts_blocking_reason")
+            if (cell.readiness == "ready" or surface_readiness == "ready") and any(
+                reason.severity == "degrading" for reason in cell.reasons
+            ):
+                violations.append("cells.readiness:contradicts_degrading_reason")
             _validate_bool_field(cell, "is_complete", prefix="cells.", violations=violations)
             _validate_bool_field(
                 cell, "negative_evidence_valid", prefix="cells.", violations=violations
@@ -3959,7 +4108,7 @@ class DataPlatformClient:
                             "cells.knowledge_as_of:after_newest_knowledge_as_of"
                         )
 
-            cell_exceeds_sla = False
+            cell_exceeds_sla = any(reason.code == _STALE_REASON_CODE for reason in cell.reasons)
             if sla_seconds is not None:
                 if (
                     isinstance(cell.age_seconds, int)
@@ -3984,21 +4133,18 @@ class DataPlatformClient:
             if cell_freshness == "stale":
                 if cell_readiness == "ready" or surface_readiness == "ready":
                     violations.append("cells.freshness_state:stale_when_ready")
+            if cell_freshness == "unknown" and (
+                cell_readiness == "ready" or surface_readiness == "ready"
+            ):
+                violations.append("cells.freshness_state:unknown_when_ready")
             if cell_freshness == "stale" or cell_exceeds_sla:
                 actual_stale_cells += 1
 
             if cell.quarantine_reason is not None:
                 if not isinstance(cell.quarantine_reason, str):
                     violations.append("cells.quarantine_reason:type")
-                else:
-                    if cell_readiness == "ready" or surface_readiness == "ready":
-                        violations.append("cells.quarantine_reason:quarantined_when_ready")
-                    if cell.is_complete is True or cell_state == "complete":
-                        violations.append("cells.quarantine_reason:quarantined_when_complete")
-                    if cell.negative_evidence_valid is True:
-                        violations.append(
-                            "cells.quarantine_reason:quarantined_with_valid_negative_evidence"
-                        )
+                elif cell_readiness == "ready" or surface_readiness == "ready":
+                    violations.append("cells.quarantine_reason:quarantined_when_ready")
 
             if cell_state == "empty":
                 if (
@@ -4041,18 +4187,28 @@ class DataPlatformClient:
                 if c_start is not None and c_end is not None and not _compare_ts(c_start, c_end):
                     violations.append("cells.time_window:inverted")
 
-        if actual_stale_cells > 0:
+        if max([actual_stale_cells, *declared_stale_counts]) > 0:
             if freshness_state == "fresh":
                 violations.append("freshness.state:contradicts_stale_cells")
             if (
                 isinstance(freshness.stale_cell_count, int)
                 and not isinstance(freshness.stale_cell_count, bool)
-                and freshness.stale_cell_count < actual_stale_cells
+                and freshness.stale_cell_count < max([actual_stale_cells, *declared_stale_counts])
             ):
                 violations.append("freshness.stale_cell_count:understates_stale_cells")
+        # When every cell is published, stale evidence the surface reports must be
+        # visible on a cell, or the expired one would be read as fresh.
+        breakdown = surface.state_breakdown
+        if sum(getattr(breakdown, name) for name in _COVERAGE_STATE_COUNT_FIELDS) == len(
+            surface.cells
+        ) and (
+            freshness.stale_cell_count > actual_stale_cells
+            or (actual_stale_cells == 0 and (declared_stale_counts or freshness_state == "stale"))
+        ):
+            violations.append("freshness.stale_cell_count:unattributed_stale_cells")
         if surface_readiness == "ready":
-            if freshness_state == "stale":
-                violations.append("freshness.state:stale_when_ready")
+            if freshness_state in ("stale", "unknown"):
+                violations.append(f"freshness.state:{freshness_state}_when_ready")
             if (
                 isinstance(freshness.stale_cell_count, int)
                 and not isinstance(freshness.stale_cell_count, bool)
@@ -4571,8 +4727,110 @@ class DataPlatformClient:
         property_id: str | None = None,
         listing_id: str | None = None,
         tenant_id: str | None = None,
+        document_check: Callable[[PropertyObservationDocument], None] | None = None,
     ) -> PropertyObservationDocument:
-        """Fetch and parse a complete PropertyObservationDocument."""
+        """Read one document with each listing's status settled across related documents.
+
+        ``document_check`` (the caller's authorization hook) receives the document
+        itself first, then every related document, before any content is used.
+        """
+        check = document_check or (lambda _doc: None)
+        doc = self._fetch_property_observation_document(
+            document_id, property_id=property_id, listing_id=listing_id, tenant_id=tenant_id
+        )
+        check(doc)
+        return self._settle_document_listings(
+            doc,
+            listing_id=listing_id,
+            property_id=property_id,
+            tenant_id=tenant_id,
+            document_check=check,
+        )
+
+    def _settle_document_listings(
+        self,
+        doc: PropertyObservationDocument,
+        *,
+        tenant_id: str | None,
+        document_check: Callable[[PropertyObservationDocument], None],
+        listing_id: str | None = None,
+        property_id: str | None = None,
+        resolved: PropertyListingObservation | None = None,
+    ) -> PropertyObservationDocument:
+        """Give each listing in the document its status across related documents.
+
+        A listing the caller asked for by identity is refused when a related
+        document withdraws or contradicts it. Any other listing (including all of
+        them when reading by ``document_id``) stays readable as history, carrying
+        the withdrawn status or a conflict marker that intake refuses. A listing
+        the caller already ``resolved`` is used as is.
+        """
+        # Unscoped callers must not combine the document with another tenant's.
+        scope = tenant_id or next(iter(sorted(extract_authoritative_envelope_tenants(doc))), None)
+        settled: list[PropertyListingObservation] = []
+        for obs in doc.listing_observations:
+            if resolved is not None and obs.listing_obs_id == resolved.listing_obs_id:
+                settled.append(resolved)
+                continue
+            requested = (
+                (property_id is not None or listing_id is not None)
+                and (property_id is None or obs.property_id == property_id)
+                and (listing_id is None or listing_id in (obs.listing_obs_id, obs.source_listing_id))
+            )
+            try:
+                own_status = resolve_effective_listing_status(
+                    obs,
+                    select_matching_status_history(
+                        doc.status_histories, listing_obs=obs, target_prop_id=obs.property_id
+                    ),
+                )
+                settled_obs = self._resolve_related_listing_evidence(
+                    listing_id=obs.listing_obs_id,
+                    source_listing_id=obs.source_listing_id,
+                    property_id=obs.property_id,
+                    tenant_id=scope,
+                    check=document_check,
+                ).listing_observation
+            except DataPlatformTenantConflictError:
+                raise
+            except (DataPlatformValidationError, DataPlatformDocumentNotFoundError) as err:
+                if requested:
+                    raise
+                conflicts = list(
+                    err.details.get("integrity_violations") or ["document:related_document_invalid"]
+                )
+                settled.append(
+                    replace(
+                        obs, metadata={**obs.metadata, LISTING_EVIDENCE_CONFLICTS_KEY: conflicts}
+                    )
+                )
+                continue
+            assert settled_obs is not None
+            if (
+                requested
+                and own_status not in WITHDRAWN_LISTING_STATUSES
+                and settled_obs.listing_status in WITHDRAWN_LISTING_STATUSES
+            ):
+                raise DataPlatformValidationError(
+                    "Listing observation is withdrawn by a related document",
+                    details={
+                        "contract_id": "emgi.property-observation.v1",
+                        "listing_obs_id": obs.listing_obs_id,
+                        "integrity_violations": ["listing_status:withdrawn_in_related_document"],
+                    },
+                )
+            settled.append(settled_obs)
+        return replace(doc, listing_observations=settled)
+
+    def _fetch_property_observation_document(
+        self,
+        document_id: str | None = None,
+        *,
+        property_id: str | None = None,
+        listing_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> PropertyObservationDocument:
+        """Fetch and decode one document exactly as published."""
         params: dict[str, Any] = {}
         if property_id:
             params["property_id"] = property_id
@@ -4604,10 +4862,18 @@ class DataPlatformClient:
         )
 
     def get_property_entity(
-        self, property_id: str, *, tenant_id: str | None = None
+        self,
+        property_id: str,
+        *,
+        tenant_id: str | None = None,
+        document_check: Callable[[PropertyObservationDocument], None] | None = None,
     ) -> PropertyEntity:
         """Retrieve a specific PropertyEntity by property_id."""
-        doc = self.get_property_observation_document(property_id=property_id, tenant_id=tenant_id)
+        doc = self._fetch_property_observation_document(
+            property_id=property_id, tenant_id=tenant_id
+        )
+        if document_check is not None:
+            document_check(doc)
         prop = select_matching_property_entity(doc.properties, property_id=property_id)
         if prop is not None:
             return prop
@@ -4699,8 +4965,36 @@ class DataPlatformClient:
         observation are rejected whichever identity the caller supplied.
         """
         check = document_check or (lambda _doc: None)
+        evidence = self._resolve_related_listing_evidence(
+            listing_id=listing_id,
+            source_listing_id=source_listing_id,
+            property_id=property_id,
+            tenant_id=tenant_id,
+            check=check,
+        )
+        documents = tuple(
+            self._settle_document_listings(
+                doc,
+                tenant_id=tenant_id,
+                document_check=check,
+                resolved=evidence.listing_observation,
+            )
+            for doc in evidence.documents
+        )
+        return replace(evidence, observation_document=documents[0], documents=documents)
+
+    def _resolve_related_listing_evidence(
+        self,
+        *,
+        listing_id: str | None,
+        source_listing_id: str | None,
+        property_id: str | None,
+        tenant_id: str | None,
+        check: Callable[[PropertyObservationDocument], None],
+    ) -> PropertyListingEvidence:
+        """Resolve one listing; the returned documents are still as published."""
         target_listing = listing_id if listing_id is not None else source_listing_id
-        seed = self.get_property_observation_document(
+        seed = self._fetch_property_observation_document(
             listing_id=target_listing,
             property_id=property_id if target_listing is None else None,
             tenant_id=tenant_id,
