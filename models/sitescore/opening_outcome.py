@@ -235,8 +235,6 @@ def _no_manifest_90d_mae_bounds(
             mean_hi = min(mean_hi, sum_mean_hi)
     if mean_lo > mean_hi:
         return _NoManifestMaeBounds(status="invalid_input")
-    if mean_exact == 0 and norm_exact == 0:
-        return _NoManifestMaeBounds(status="bounded", min_mae=Fraction(0), max_mae=Fraction(0))
     if mean_lo == 0 and norm_exact == Fraction(999):
         return _NoManifestMaeBounds(status="true_zero_denominator")
 

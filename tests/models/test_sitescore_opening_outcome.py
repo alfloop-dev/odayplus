@@ -3983,6 +3983,7 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
         segment_mae: float,
         split_coverage: float | None = None,
         second_mae: float | None = None,
+        segments: tuple[tuple[int, float, float], ...] | None = None,
         unmatched_mean_y: float = 0.0,
         mature_count: int = 2003,
         matched_count: int = 2003,
@@ -3993,7 +3994,12 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
         provenance: str = "authenticated_governed_records",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         matched_cov = matched_count / mature_count
-        formats = ("A", "B") if split_coverage is not None else ("CONVENIENCE_STANDARD",)
+        if segments is None:
+            coverage = matched_cov if split_coverage is None else split_coverage
+            maes = (segment_mae,)
+            if split_coverage is not None:
+                maes += (segment_mae if second_mae is None else second_mae,)
+            segments = tuple((mature_count // len(maes), mae, coverage) for mae in maes)
         res = SiteScoreOpeningOutcomeBenchmarkResult(
             observed_count=mature_count,
             eligible_count=mature_count,
@@ -4024,16 +4030,16 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
             segment_metrics=tuple(
                 {
                     "segment_name": "target_format_code",
-                    "segment_value": fmt,
-                    "record_count": mature_count // len(formats),
+                    "segment_value": f"FORMAT_{index}",
+                    "record_count": count,
                     "metrics": {
-                        "mae": second_mae if fmt == "B" and second_mae is not None else segment_mae,
+                        "mae": mae,
                         "m6_coverage": m6_mature_count / mature_count,
                         "m12_coverage": m12_mature_count / mature_count,
-                        "prediction_coverage": matched_cov if split_coverage is None else split_coverage,
+                        "prediction_coverage": coverage,
                     },
                 }
-                for fmt in formats
+                for index, (count, mae, coverage) in enumerate(segments)
             ),
             calibration_summary={
                 "measured_90d_mae": measured_90d_mae,
@@ -4098,6 +4104,31 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
         assert result.is_valid is valid, (measured, result.errors)
         if not valid:
             assert any("weighted segment MAE" in err for err in result.errors)
+
+    # A displayed zero is a rounding range, not an exact zero: one 0.01 error over
+    # 105000 matches leaves the matched mean, ratio and main MAE all showing 0.
+    # 0.02 needs at least 0.015 of error, above (450.005 - 45000 * 0.005) * 0.00005.
+    for provenance, gate_status in (
+        ("authenticated_governed_records", "PASSED"),
+        ("provided_records", "REJECTED_GOVERNED_DISABLED"),
+    ):
+        for mae, revenue_sum, valid in (
+            (0.0, 450.0, True), (0.01, 450.0, True), (0.02, 450.0, False), (0.01, 0.0, False),
+        ):
+            receipt, card = _build_no_manifest_roundtrip(
+                matched_mean_y=0.0, unmatched_mean_y=0.01 if revenue_sum else 0.0,
+                realized_revenue_sum=revenue_sum, mean_realized_revenue=0.0,
+                normalized_mae=0.0, measured_90d_mae=0.0, segment_mae=0.0,
+                segments=((1, mae, 1.0), (104_999, 0.0, 1.0), (45_000, 0.0, 0.0)),
+                mature_count=150_000, m6_mature_count=150_000, m12_mature_count=150_000,
+                matched_count=105_000, m6_matched_count=105_000, m12_matched_count=105_000,
+                provenance=provenance,
+            )
+            assert receipt["gate_status"] == gate_status
+            result = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card)
+            assert result.is_valid is valid, (provenance, mae, revenue_sum, result.errors)
+            if not valid:
+                assert any("weighted segment MAE drifts" in err for err in result.errors)
 
     # An undecided search still fails closed, but must not be reported as a contradiction.
     with monkeypatch.context() as patched:
