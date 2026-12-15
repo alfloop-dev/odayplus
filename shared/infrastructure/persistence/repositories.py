@@ -2188,6 +2188,32 @@ class DurableLearningHubRepository:
                 yield
 
     @contextmanager
+    def release_execution_guard(self, model_name: str) -> Iterator[None]:
+        """Exclude this process's other writers for a whole multi-step release.
+
+        This deliberately opens no transaction: every saga checkpoint, audit
+        event and receipt written inside must commit on its own so that a
+        process exit leaves them behind for recovery. Other processes are
+        excluded only within each ``release_recovery_guard`` step, so a caller
+        must re-check its evidence at the start of every such step.
+
+        Lock order matches ``release_recovery_guard``: engine, then model.
+        """
+        engine = self._store.engine
+        # PostgreSQL's ``engine.lock`` opens a transaction on entry; take only
+        # the process lock underneath it, which its transactions re-enter.
+        process_lock = (
+            engine.lock._lock
+            if getattr(engine, "dialect", None) == "postgresql"
+            else engine.lock
+        )
+        with process_lock:
+            with self._release_locks_guard:
+                lock = self._release_locks.setdefault(model_name, RLock())
+            with lock:
+                yield
+
+    @contextmanager
     def backtest_receipt_guard(self, model_name: str, receipt_id: str) -> Iterator[None]:
         """Hold the model writer key, then the receipt ID shared by all models.
 

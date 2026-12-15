@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +35,7 @@ from modules.learninghub import (
 )
 from modules.learninghub.infrastructure import ReleaseSagaState
 from shared.audit import InMemoryAuditLog
+from shared.audit.worm import LocalAppendOnlyWormSink
 from shared.governance import (
     default_model_performance_drift_policy,
 )
@@ -47,6 +50,7 @@ from shared.infrastructure.persistence.postgresql import PostgresEngine
 from tests.integration._learninghub_fixtures import (
     DEFAULT_MODEL_NAME,
     dataset_rows,
+    model_performance_policy_for_model,
     prepare_candidate,
 )
 from tests.integration._model_publish_flag_fixture import enable_model_publish
@@ -3326,3 +3330,387 @@ def test_constructing_the_repository_writes_nothing_until_receipts_are_used(tmp_
             legacy_db.close()
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("read", ["latest", "by-id", "history"])
+def test_mutating_a_receipt_read_back_cannot_rewrite_registered_evidence(tmp_path, durable, read):
+    engine, audit_log, service, repo = _setup_backend_service(tmp_path, durable)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        name, version = candidate.model_name, candidate.version
+
+        def submit(entry, receipt_id, value):
+            return _submit_backtest_via_entry(
+                service,
+                entry=entry,
+                model_name=name,
+                model_version=version,
+                dataset_snapshot_id=candidate.dataset_snapshot_id,
+                code_version=candidate.git_sha,
+                decision_policy=policy,
+                receipt_id=receipt_id,
+                horizon_metrics={4: {"mae": value}},
+            )
+
+        def read_back(receipt_id):
+            copies = {
+                "latest": repo.get_backtest_receipt(name, version),
+                "by-id": repo.get_backtest_receipt_by_id(receipt_id),
+                "history": next(
+                    r for r in repo.list_backtest_receipts(name) if r.receipt_id == receipt_id
+                ),
+            }
+            assert {r.receipt_id for r in copies.values()} == {receipt_id}
+            return copies
+
+        def rewrite_and_replay(receipt_id, value):
+            stolen = read_back(receipt_id)[read]
+            stolen.horizon_metrics[4]["mae"] = value
+            stolen.metrics["w4_smape"] = 0.0
+            stolen.calibration_summary["p80_coverage"] = 0.0
+            with pytest.raises(LearningHubConflictError, match="different evidence"):
+                service.register_backtest_receipt(stolen)
+            assert len(audit_log.list_events(correlation_id=receipt_id)) == 1
+            return read_back(receipt_id).values()
+
+        submit("evaluate_backtest", "failed-1", math.nan)
+        for stored in rewrite_and_replay("failed-1", math.inf):
+            assert math.isnan(stored.horizon_metrics[4]["mae"])
+            assert stored.metrics["w4_smape"] == 0.11
+            assert not stored.passed
+        for release_type in (ReleaseType.CANARY, ReleaseType.FULL):
+            with pytest.raises(LearningHubError, match="backtest gate failed"):
+                _request_release(
+                    service, **_release_kwargs(name, version, release_type, f"f-{release_type}")
+                )
+
+        submit("register_backtest_receipt", "pass-2", 0.1)
+        for stored in rewrite_and_replay("pass-2", 0.9):
+            assert stored.horizon_metrics == {4: {"mae": 0.1}}
+            assert stored.calibration_summary == {"p80_coverage": 0.82}
+        # The object handed to the repository is not the stored one either.
+        saved = repo.save_backtest_receipt(repo.get_backtest_receipt(name, version))
+        saved.horizon_metrics[4]["mae"] = math.nan
+        for release_type in (ReleaseType.CANARY, ReleaseType.FULL):
+            decision = _request_release(
+                service, **_release_kwargs(name, version, release_type, f"p-{release_type}")
+            )
+            assert decision.backtest_receipt_id == "pass-2"
+        (event,) = audit_log.list_events(correlation_id="pass-2")
+        evidence = repo.get_backtest_receipt_by_id("pass-2").to_dict()["horizon_metrics"]
+        assert evidence == event.metadata["horizon_metrics"] == {"4": {"mae": 0.1}}
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize("failing", ["audit", "save"])
+def test_failed_registration_leaves_no_receipt_and_no_worm_record(
+    tmp_path, monkeypatch, durable, failing
+):
+    worm_root = tmp_path / "worm"
+    worm = LocalAppendOnlyWormSink(worm_root)
+    engine = SqliteEngine(str(tmp_path / "atomic.db")) if durable else None
+    repo = (
+        DurableLearningHubRepository(SqliteDocumentStore(engine))
+        if durable
+        else InMemoryLearningHubRepository()
+    )
+    audit_log = (
+        DurableAuditLog(engine, worm_sink=worm) if durable else InMemoryAuditLog(worm_sink=worm)
+    )
+    service, _ = _setup_service(repo, audit_log=audit_log)
+    try:
+        first = service.register_backtest_receipt(_legacy_receipt("first", "1.0.0"))
+        records = sorted(worm_root.rglob("*.json"))
+
+        def fail(*_args):
+            raise OSError("storage unavailable")
+
+        with monkeypatch.context() as broken:
+            if failing == "audit":
+                broken.setattr(worm, "write_audit_event", fail)
+            else:
+                broken.setattr(repo, "save_backtest_receipt", fail)
+            with pytest.raises(OSError, match="storage unavailable"):
+                service.register_backtest_receipt(_legacy_receipt("second", "1.0.0"))
+        assert repo.get_backtest_receipt_by_id("second") is None
+        assert repo.get_backtest_receipt(first.model_name, "1.0.0") == first
+        assert [r.receipt_id for r in repo.list_backtest_receipts()] == ["first"]
+        assert audit_log.list_events(correlation_id="second") == []
+        assert sorted(worm_root.rglob("*.json")) == records
+
+        retried = service.register_backtest_receipt(_legacy_receipt("second", "1.0.0"))
+        (event,) = audit_log.list_events(correlation_id="second")
+        assert event.event_id == retried.audit_event_id
+        assert len(list(worm_root.rglob("*.json"))) == len(records) + 1
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def _connect_release_process(config: dict[str, str]):
+    """One independent connection to shared durable state, as a process has."""
+    engine = (
+        SqliteEngine(config["database"])
+        if config["backend"] == "sqlite"
+        else PostgresEngine(
+            os.environ["INTAKE_TEST_DATABASE_URL"],
+            bootstrap=True,
+            validate_schema=False,
+            min_pool_size=1,
+            max_pool_size=2,
+        )
+    )
+    repository = DurableLearningHubRepository(SqliteDocumentStore(engine))
+    service = LearningHubService(
+        repository=repository,
+        registry=MlflowRegistryAdapter(repository, tracking_uri=config["tracking_uri"]),
+        audit_log=DurableAuditLog(engine, worm_sink=LocalAppendOnlyWormSink(config["worm"])),
+        # A lost process leaves no live lease, so recovery may claim its saga.
+        release_lease_seconds=0.0,
+    )
+    return engine, service
+
+
+def _release_process_config(tmp_path, backend: str) -> dict[str, str]:
+    return {
+        "backend": backend,
+        "database": str(tmp_path / "release.db"),
+        "tracking_uri": f"sqlite:///{tmp_path / 'mlflow.db'}",
+        "worm": str(tmp_path / "worm"),
+        # Unique per run: a shared test database keeps earlier models.
+        "model_name": f"forecast_exit_{uuid4().hex}",
+    }
+
+
+_EXIT_CODE = 75
+
+
+def _release_then_exit(config_json: str) -> None:
+    """Child process: release 1.1.0 and exit without cleanup at ``exit_at``."""
+    config = json.loads(config_json)
+    exit_at = config["exit_at"]
+    _, service = _connect_release_process(config)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+
+    def exit_after(owner, method, matches):
+        original = getattr(owner, method)
+
+        def wrapped(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if matches(*args, **kwargs):
+                os._exit(_EXIT_CODE)
+            return result
+
+        setattr(owner, method, wrapped)
+
+    if exit_at == "first-alias":
+        exit_after(service.registry, "set_alias", lambda **_: True)
+    elif exit_at == "release-audit":
+        exit_after(
+            service.audit_log,
+            "record",
+            lambda event: event.event_type == "learninghub.model_release.v1",
+        )
+    else:
+        exit_after(
+            service.repository,
+            "save_release_saga",
+            lambda saga: saga.state.value == exit_at and saga.attempt == 1,
+        )
+    release_type = ReleaseType(config["release_type"])
+    _request_release(
+        service, **_release_kwargs(config["model_name"], "1.1.0", release_type, "exit-release")
+    )
+
+
+@pytest.mark.parametrize("backend", ["sqlite", _POSTGRES_BACKEND])
+@pytest.mark.parametrize(
+    ("release_type", "exit_at", "checkpoint", "recovered_state"),
+    [
+        (ReleaseType.FULL, "INTENT_RECORDED", "INTENT_RECORDED", "COMPENSATED"),
+        (ReleaseType.FULL, "MODEL_STATE_APPLIED", "MODEL_STATE_APPLIED", "COMPENSATED"),
+        (ReleaseType.FULL, "first-alias", "MODEL_STATE_APPLIED", "COMPENSATED"),
+        (ReleaseType.FULL, "ALIASES_APPLIED", "ALIASES_APPLIED", "COMPENSATED"),
+        (ReleaseType.FULL, "release-audit", "ALIASES_APPLIED", "COMPENSATED"),
+        (ReleaseType.FULL, "AUDIT_RECORDED", "AUDIT_RECORDED", "COMPENSATED"),
+        (ReleaseType.FULL, "RECEIPT_RECORDED", "RECEIPT_RECORDED", "COMPLETED"),
+        (ReleaseType.CANARY, "RECEIPT_RECORDED", "RECEIPT_RECORDED", "COMPLETED"),
+    ],
+)
+def test_release_checkpoints_survive_process_exit(
+    tmp_path, backend, release_type, exit_at, checkpoint, recovered_state
+):
+    config = _release_process_config(tmp_path, backend)
+    name = config["model_name"]
+    alias = ModelAlias.PRODUCTION if release_type is ReleaseType.FULL else ModelAlias.CANARY
+    engine, service = _connect_release_process(config)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = model_performance_policy_for_model(name)
+        for version in ("1.0.0", "1.1.0"):
+            prepare_candidate(service, version, model_name=name, decision_policy=policy)
+        _request_release(service, **_release_kwargs(name, "1.0.0", ReleaseType.FULL, "first"))
+        previous = service.repository.get_alias(name, alias)
+    finally:
+        engine.close()
+
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from modules.learninghub.tests import test_backtest_release_gate as gate; "
+            "gate._release_then_exit(sys.argv[1])",
+            json.dumps({**config, "exit_at": exit_at, "release_type": release_type.value}),
+        ],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert child.returncode == _EXIT_CODE, child.stderr
+
+    engine, service = _connect_release_process(config)
+    repo = service.repository
+    try:
+        (saga,) = repo.list_release_sagas(name, include_terminal=False)
+        # Every checkpoint the lost process saw committed is still there.
+        assert (saga.state.value, saga.attempt) == (checkpoint, 1)
+        decided = exit_at == "RECEIPT_RECORDED"
+        audited = decided or exit_at in {"release-audit", "AUDIT_RECORDED"}
+        assert (repo.get_release_decision(saga.release_id) is not None) is decided
+        release_event_id = saga.command["audit_event"].event_id
+
+        def sql_events():
+            return {
+                row["event_id"]: row["sequence"]
+                for row in engine.query("SELECT event_id, sequence FROM durable_audit_events")
+            }
+
+        def worm_events():
+            envelopes = [
+                json.loads(path.read_text(encoding="utf-8"))
+                for path in Path(config["worm"]).rglob("*.json")
+            ]
+            return [(envelope["record_id"], envelope["sequence"]) for envelope in envelopes]
+
+        assert (release_event_id in sql_events()) is audited
+
+        (recovered,) = service.recover_incomplete_releases(release_id=saga.release_id)
+        assert recovered.state.value == recovered_state
+        completed = recovered_state == "COMPLETED"
+        expected = "1.1.0" if completed else previous.version
+        assert repo.get_alias(name, alias).version == expected
+        assert service.registry.get_by_alias(model_name=name, alias=alias).version == expected
+        decision = repo.get_release_decision(saga.release_id)
+        assert (decision is not None) is completed
+        if completed:
+            assert decision.backtest_receipt_id == repo.get_backtest_receipt(name, "1.1.0").receipt_id
+            assert decision.audit_event_id == release_event_id
+
+        # SQL and WORM agree: no orphaned WORM object, no reused sequence.
+        assert (release_event_id in sql_events()) is audited
+        exported = worm_events()
+        assert len({sequence for _, sequence in exported}) == len(exported)
+        stored = sql_events()
+        assert all(stored.get(event_id) == sequence for event_id, sequence in exported)
+        assert (release_event_id in dict(exported)) is audited
+        assert service.audit_log.verify_chain().ok
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", _POSTGRES_BACKEND])
+@pytest.mark.parametrize("release_type", [ReleaseType.FULL, ReleaseType.CANARY])
+@pytest.mark.parametrize("interleaved", ["failed", "passed", "fenced"])
+def test_another_connection_between_release_steps_stops_the_alias_switch(
+    tmp_path, monkeypatch, backend, release_type, interleaved
+):
+    config = _release_process_config(tmp_path, backend)
+    name = config["model_name"]
+    alias = ModelAlias.PRODUCTION if release_type is ReleaseType.FULL else ModelAlias.CANARY
+    engine_a, service_a = _connect_release_process(config)
+    engine_b, service_b = _connect_release_process(config)
+    try:
+        enable_model_publish(service_a, tenant_id="tenant-modeling")
+        policy = model_performance_policy_for_model(name)
+        for version in ("1.0.0", "1.1.0"):
+            candidate = prepare_candidate(
+                service_a, version, model_name=name, decision_policy=policy
+            )
+        _request_release(service_a, **_release_kwargs(name, "1.0.0", ReleaseType.FULL, "first"))
+        previous = service_a.repository.get_alias(name, alias)
+        before = service_a.repository.get_model_version(name, "1.1.0")
+        save_saga = service_a.repository.save_release_saga
+        switched, interleavings = [], []
+
+        def interleave_after_model_state(saga):
+            saved = save_saga(saga)
+            if saga.state is ReleaseSagaState.MODEL_STATE_APPLIED and not interleavings:
+                if interleaved == "fenced":
+                    interleavings.extend(
+                        service_b.recover_incomplete_releases(release_id=saga.release_id)
+                    )
+                else:
+                    interleavings.append(
+                        _submit_backtest_via_entry(
+                            service_b,
+                            entry="evaluate_backtest",
+                            model_name=name,
+                            model_version="1.1.0",
+                            dataset_snapshot_id=candidate.dataset_snapshot_id,
+                            code_version=candidate.git_sha,
+                            decision_policy=policy,
+                            receipt_id=f"{name}-{interleaved}",
+                            horizon_metrics={
+                                4: {"mae": math.nan if interleaved == "failed" else 0.1}
+                            },
+                        )
+                    )
+            return saved
+
+        monkeypatch.setattr(service_a.repository, "save_release_saga", interleave_after_model_state)
+        set_alias = service_a.registry.set_alias
+        monkeypatch.setattr(
+            service_a.registry,
+            "set_alias",
+            lambda **kwargs: switched.append(kwargs) or set_alias(**kwargs),
+        )
+        with pytest.raises(LearningHubError) as rejected:
+            _request_release(service_a, **_release_kwargs(name, "1.1.0", release_type, "second"))
+
+        assert len(interleavings) == 1
+        assert switched == []
+        cause = str(rejected.value.__cause__)
+        assert {
+            "failed": "backtest gate failed",
+            "passed": "superseded",
+            "fenced": "fenced at token",
+        }[interleaved] in cause
+        for service in (service_a, service_b):
+            stored = service.repository.get_alias(name, alias)
+            remote = service.registry.get_by_alias(model_name=name, alias=alias)
+            expected = previous.version if previous is not None else None
+            assert getattr(stored, "version", None) == expected
+            assert getattr(remote, "version", None) == expected
+            assert service.repository.get_model_version(name, "1.1.0").stage is before.stage
+        saga = service_b.repository.get_release_saga_by_idempotency(name, "second")
+        assert saga.state is ReleaseSagaState.COMPENSATED
+        assert service_b.repository.get_release_decision(saga.release_id) is None
+        if interleaved != "fenced":
+            latest = service_a.repository.get_backtest_receipt(name, "1.1.0")
+            assert latest.receipt_id == interleavings[0].receipt_id
+        if interleaved == "passed":
+            decision = _request_release(
+                service_a, **_release_kwargs(name, "1.1.0", release_type, "third")
+            )
+            assert decision.backtest_receipt_id == interleavings[0].receipt_id
+            assert service_b.repository.get_alias(name, alias).version == "1.1.0"
+    finally:
+        engine_a.close()
+        engine_b.close()
