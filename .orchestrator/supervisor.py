@@ -2086,11 +2086,13 @@ def build_request(
     agent_id_override: str | None = None,
 ) -> DeliveryRequest:
     if is_role_notification(config, str(event.get("reason") or "")):
-        task_map = task_index_from_status(config, load_status(config))
-        refusal = stale_dispatch_skip_message(config, event, task_map)
-        if refusal:
-            raise ValueError(refusal)
-        event = role_notification_execution_event(config, event, task_map)
+        # Construct from the observed notification, not a second mutable board
+        # read. Slot selection may rebuild this request after an assignment has
+        # changed. The queue's fresh final-launch gate retires that stale event
+        # without interrupting consumption of the following valid events.
+        task_id = str(event.get("task_id") or "")
+        queued_task = (event.get("metadata") or {}).get("task") or {}
+        event = role_notification_execution_event(config, event, {task_id: queued_task})
     logical_agent = agent_config_for(config, event["target_agent"])
     agent = agent_config_for(config, agent_id_override or event["target_agent"])
     # A dispatch slot is only a process-capacity lease. Provider identity is
@@ -5906,10 +5908,20 @@ def stale_dispatch_skip_message(
         if block_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {block_reason}"
         return None
-    if is_role_notification(config, reason):
+    metadata = event.get("metadata") or {}
+    notification_reason = str(metadata.get("notification_reason") or reason)
+    if is_role_notification(config, notification_reason):
+        # Review/finalize requests retain their originating notification after
+        # conversion. A retry must still answer for that exact pending handoff;
+        # the same roles and SHA cannot lend H2's authority to an H1 snapshot.
         stale_reason = stale_role_notification_reason(
-            config, event, task_map, getattr(task_map, "pending_handoff_keys", frozenset())
+            config, {**event, "reason": notification_reason}, task_map,
+            getattr(task_map, "pending_handoff_keys", frozenset()),
         )
+        if stale_reason:
+            return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {stale_reason}"
+    if is_role_notification(config, reason):
+        stale_reason = None
         task = task_map.get(str(event.get("task_id") or "")) or {}
         if not stale_reason:
             execution = role_notification_execution_event(config, event, task_map)
@@ -5939,7 +5951,6 @@ def stale_dispatch_skip_message(
         if stale_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {stale_reason}"
         return None
-    metadata = event.get("metadata") or {}
     dispatched = metadata.get("task") or {}
     task = task_map.get(str(event.get("task_id") or "")) or {}
     head_field = {REASON_REVIEW_READY: "review_head", REASON_OWNED_FINALIZE: "approved_head"}.get(reason)

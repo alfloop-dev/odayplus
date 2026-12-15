@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
+from itertools import product
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -752,6 +754,127 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                     self.assertEqual((workspace / "tracked.txt").read_text(encoding="utf-8"), "approved\n")
                     self.assertIn("immutable finalize" if finalizing else "唯讀", request.message)
                     self.assertEqual(self.terminated, [])
+
+    def test_due_notification_retry_cannot_borrow_the_next_submissions_authority(self) -> None:
+        for reason in ("status:review", "handoff_pending"):
+            for watcher, scenario in product((True, False), ("changed", "legacy_changed", "unchanged")):
+                with self.subTest(reason=reason, watcher=watcher, scenario=scenario):
+                    self.fresh()
+                    runtime = self.board(watcher=watcher)
+                    self.scan(runtime, replay=True)
+                    events = runtime_state.load_event_queue(self.config)
+                    runtime_state.replace_event_queue(
+                        self.config, original_events=events,
+                        retained_events=[e for e in events if (e["task_id"], e["reason"]) == (self.TASK, reason)],
+                    )
+                    supervisor.process_queue(self.config, runtime, {})
+                    run = self.last_run(runtime)
+                    supervisor.schedule_worker_retry(self.config, run, "transient failure")
+                    self.assertEqual(run["status"], "retry_backoff")
+                    run["next_retry_at"] = "2020-01-01T00:00:00Z"
+                    if scenario == "unchanged":
+                        supervisor.retry_due_workers(self.config, runtime, {}, datetime.now(UTC))
+                        self.assertEqual(self.agents(self.TASK), [self.OLD, self.OLD])
+                        child = self.last_run(runtime)
+                        self.assertEqual((child["parent_run_id"], child["retry_count"]), (run["run_id"], 1))
+                        self.assertEqual(child["request_snapshot"]["metadata"]["task"]["review_head"], self.HEAD)
+                        continue
+                    if scenario == "legacy_changed":
+                        # Historical notification snapshots have neither a
+                        # canonical execution reason nor an observed version.
+                        run["reason"] = run["request_snapshot"]["reason"] = reason
+                        run["request_snapshot"]["metadata"]["task"].pop("review_head")
+                    next_head = "c" * 40
+                    self.edit(lambda _s, task, head=next_head: task["review_submission"].update(
+                        remote_sha=head, source_head=head,
+                    ))
+                    ai_status.resolve_task_sha.return_value = next_head
+                    supervisor.retry_due_workers(self.config, runtime, {}, datetime.now(UTC))
+                    self.assertEqual(self.agents(self.TASK), [self.OLD])
+                    self.assertEqual(runtime["workers"][run["run_id"]]["status"], "superseded")
+                    runtime = self.restarted(runtime, lost=True)
+                    for replay in (True, False, False):
+                        self.tick(runtime, replay=replay)
+                    self.assertEqual(self.agents(self.TASK), [self.OLD, self.OLD])
+                    requests = [r for r in self.requests if r.task_id == self.TASK]
+                    self.assertEqual([r.metadata["task"]["review_head"] for r in requests], [self.HEAD, next_head])
+
+    def test_handoff_identity_survives_execution_conversion_for_retry_but_not_live_custody(self) -> None:
+        for watcher, scenario in product((True, False), ("replaced", "unchanged", "running")):
+            with self.subTest(watcher=watcher, scenario=scenario):
+                self.fresh()
+                runtime = self.board(watcher=watcher)
+                self.scan(runtime, replay=True)
+                events = runtime_state.load_event_queue(self.config)
+                (first,) = [e for e in events if (e["task_id"], e["reason"]) == (self.TASK, "handoff_pending")]
+                runtime_state.replace_event_queue(self.config, original_events=events, retained_events=[first])
+                supervisor.process_queue(self.config, runtime, {})
+                run = self.last_run(runtime)
+                snapshot = run["request_snapshot"]
+                self.assertEqual(snapshot["reason"], "review_ready_dispatch")
+                self.assertEqual(snapshot["metadata"]["notification_reason"], "handoff_pending")
+                if scenario != "running":
+                    supervisor.schedule_worker_retry(self.config, run, "transient failure")
+                    run["next_retry_at"] = "2020-01-01T00:00:00Z"
+                if scenario != "unchanged":
+                    self.command(self.OWNER, "re_review", self.TASK, "Same version, a new handoff")
+                    self.assertNotIn(watch_events.handoff_key(first["metadata"]["handoff"]),
+                                     watch_events.build_snapshot(self.config, ai_status.load_state())["pending_handoff_keys"])
+                # An actual retry is checked at its launch boundary; the same
+                # handoff replacement must not interrupt an already running review.
+                supervisor.retry_due_workers(self.config, runtime, {}, datetime.now(UTC))
+                if scenario == "replaced":
+                    self.assertEqual(self.agents(self.TASK), [self.OLD])
+                    self.assertEqual(runtime["workers"][run["run_id"]]["status"], "superseded")
+                    self.assertEqual(runtime["queue"]["events"][first["event_id"]]["status"], "completed")
+                    # Queue H2 itself before the dispatcher can replace it.
+                    self.scan(runtime)
+                    events = runtime_state.load_event_queue(self.config)
+                    second = [e for e in events if (e["task_id"], e["reason"]) == (self.TASK, "handoff_pending")][-1]
+                    self.assertNotEqual(first["event_key"], second["event_key"])
+                    runtime_state.replace_event_queue(self.config, original_events=events, retained_events=[second])
+                    supervisor.process_queue(self.config, runtime, {})
+                    self.assertEqual(self.last_run(runtime)["queue_event_id"], second["event_id"])
+                    self.assertEqual(self.requests[-1].metadata["handoff"], second["metadata"]["handoff"])
+                runtime = self.restarted(runtime, lost=True)
+                for replay in (True, False, False):
+                    self.tick(runtime, replay=replay)
+                self.assertEqual(self.agents(self.TASK), [self.OLD] * (1 if scenario == "running" else 2))
+                self.assertEqual(self.terminated, [])
+
+    def test_reassignment_during_slot_selection_discards_only_the_old_notification(self) -> None:
+        for reason in ("status:review", "handoff_pending"):
+            with self.subTest(reason=reason):
+                self.fresh()
+                runtime = self.board()
+                self.scan(runtime, replay=True)
+                events = runtime_state.load_event_queue(self.config)
+                first, second = [next(e for e in events if (e["task_id"], e["reason"]) == (task, reason))
+                                 for task in (self.TASK, self.OTHER)]
+                runtime_state.replace_event_queue(self.config, original_events=events, retained_events=[first, second])
+                select_slot = supervisor.select_dispatch_agent_id
+                selected = []
+
+                def select_then_reassign(*args: Any, **kwargs: Any) -> str | None:
+                    slot = select_slot(*args, **kwargs)
+                    if not selected:
+                        self.assign(self.TASK, self.OWNER, self.NEW)
+                    selected.append(slot)
+                    return slot
+
+                with mock.patch.object(supervisor, "select_dispatch_agent_id", side_effect=select_then_reassign):
+                    supervisor.process_queue(self.config, runtime, {})
+                self.assertEqual(len(selected), 2)  # same round reached the later valid event
+                self.assertNotEqual(selected[0], first["target_agent"])  # exercised the second build_request
+                self.assertEqual(self.agents(self.TASK), [])
+                self.assertEqual(self.agents(self.OTHER), [self.OLD])
+                record = runtime["queue"]["events"][first["event_id"]]
+                self.assertEqual((record["status"], record["skip_reason"]), ("completed", "stale_dispatch_event"))
+                self.assertEqual(runtime["queue"]["events"][second["event_id"]]["status"], "started")
+                for replay in (False, False, True):
+                    self.tick(runtime, replay=replay)
+                self.assertEqual(self.agents(self.TASK), [self.NEW])
+                self.assertEqual(self.agents(self.OTHER), [self.OLD])
 
     def test_a_handoff_wake_answers_only_for_the_handoff_it_was_queued_for(self) -> None:
         runtime = self.board()
