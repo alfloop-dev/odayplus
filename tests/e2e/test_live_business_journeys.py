@@ -201,6 +201,42 @@ def price_result(action: str, plan: dict[str, Any], actor: str, correlation_id: 
     }
 
 
+#: What the real route guards record as ``security.authorization``: the RBAC
+#: action and the bare resource type, never the URL. Checked against the real
+#: application by ``test_runner_authorizations_are_what_the_product_records``.
+GUARDS: tuple[tuple[str, str, str, str], ...] = (
+    ("GET", r".*/operator/store-ops/issues/[^/]+", "view", "operator_console"),
+    ("POST", r".*/operator/store-ops/issues/[^/]+/[^/]+", "create", "intervention"),
+    ("GET", r".*/priceops/plans/[^/]+", "view", "priceops"),
+    ("POST", r".*/priceops/plans/[^/]+/submit", "create", "priceops"),
+    ("POST", r".*/priceops/plans/[^/]+/approve", "approve", "priceops"),
+    ("POST", r".*/priceops/plans/[^/]+/(?:simulate|optimize|activate)", "execute", "priceops"),
+    ("GET", r".*/adlift/.+", "view", "adlift"),
+    ("POST", r".*/adlift/incrementality-jobs", "create", "adlift"),
+    ("GET", r".*/netplan/scenarios/[^/]+", "view", "netplan"),
+    ("POST", r".*/netplan/scenarios/[^/]+/submit", "create", "netplan"),
+    ("POST", r".*/netplan/scenarios/[^/]+/decide", "approve", "netplan"),
+    ("GET", r".*/operator/network-rebalance", "view", "listing"),
+    ("POST", r".*/operator/network-rebalance/stores/[^/]+/netplan/solve", "update", "listing"),
+    ("GET", r".*/operator/governance/snapshot", "view", "operator_console"),
+    ("POST", r".*/operator/governance/decisions", "approve", "intervention"),
+    ("GET", r".*/operator/shell/franchisee", "view", "franchisee_portal"),
+    ("POST", r".*/operator/shell/franchisee/reports", "create", "franchisee_portal"),
+    ("GET", r".*/operator/network-listings(?:/intake/[^/]+)?", "view", "listing"),
+    ("POST", r".*/operator/network-listings/intake/[^/]+/decide", "update", "listing"),
+    ("POST", r".*/canonical-intakes", "create", "listing"),
+    ("GET", r".*/canonical-intakes/[^/]+", "view", "intake"),
+)
+
+
+def guard_of(method: str, path: str) -> tuple[str, str]:
+    return next(
+        (action, resource)
+        for verb, pattern, action, resource in GUARDS
+        if verb == method and re.fullmatch(pattern, path)
+    )
+
+
 class BusinessWeb:
     """Stateful double of the deployed Web origin and its ``/api/v1`` BFF."""
 
@@ -225,6 +261,8 @@ class BusinessWeb:
         self.policy_pending_reads = 0
         self.policy_bodies: list[dict[str, Any]] = []
         self._event = 0
+        #: authorization event id -> the request path it was recorded for.
+        self.authorized_paths: dict[str, str] = {}
 
         self.issue = {
             "id": "SO-ISS-1001",
@@ -556,16 +594,21 @@ class BusinessWeb:
                 result = handler(ctx)
                 if result.status < 400 and bare != "/api/v1/audit/events":
                     self._event += 1
+                    action, resource = guard_of(method, bare)
+                    self.authorized_paths[f"authz-{self._event}"] = bare
                     self.audit.append(
                         {
                             "event_id": f"authz-{self._event}",
                             "event_type": "security.authorization",
                             "outcome": "allow",
                             "actor": account_id(actor),
-                            "action": "view" if method == "GET" else "create",
-                            "resource": bare,
+                            "action": action,
+                            "resource": resource,
                             "correlation_id": headers.get("x-correlation-id"),
-                            "metadata": {"tenant_id": TENANT, "reason": "role permits request"},
+                            "metadata": {
+                                "tenant_id": TENANT,
+                                "reason": f"role permits {action} on {resource}",
+                            },
                         }
                     )
                 return deepcopy(result)
@@ -1271,7 +1314,7 @@ class BusinessWeb:
 class RuntimeApi:
     """Offline double of the side-effect-free deployed identity endpoint."""
 
-    def __init__(self, *, sha: str = SHA, profile: str = "full", valid: bool = True) -> None:
+    def __init__(self, *, sha: str = SHA, profile: str = "full", valid: Any = True) -> None:
         self.sha = sha
         self.profile = profile
         self.valid = valid

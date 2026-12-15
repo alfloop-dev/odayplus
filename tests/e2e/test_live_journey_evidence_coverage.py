@@ -5295,19 +5295,25 @@ class _ReplayedEventWeb(fixtures.BusinessWeb):
         self.when = when or (lambda web: True)
         self.replayed = 0
 
+    def _named(self, event: dict[str, Any]) -> tuple[str, str]:
+        """An authorization names no URL, so tell it by the request it was recorded for."""
+        return event["event_type"], self.authorized_paths.get(
+            event["event_id"], event["resource"]
+        )
+
     def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
         start = len(self.audit)
         resp = super().request(method, path, **kwargs)
         for event in self.audit[start:]:
             if (
                 self.replayed
-                or (event["event_type"], event["resource"]) != self.later
+                or self._named(event) != self.later
                 or not self.when(self)
             ):
                 continue
             first = next(
                 row for row in self.audit[:start]
-                if (row["event_type"], row["resource"]) == self.earlier
+                if self._named(row) == self.earlier
             )
             # The reply of the write names the same event the log serves.
             resp = fixtures.Resp(
@@ -5960,3 +5966,381 @@ def test_unprocessable_evidence_fails_its_journey_and_never_the_report(
     with monkeypatch.context() as patch:
         patch.setattr(fixtures.bj, "netplan_disclosure_ready", overflow)
         assert fixtures.failing_checks(good) == {"business_journey:expansion"}
+
+
+# A decision grants only what it names ----------------------------------------
+
+
+def _recorded_decisions(client: Any, log: Any, step: Any, variables: Any, roles: str, persona: str):
+    """Send one journey request to the real application; return what it recorded."""
+
+    correlation = f"calibrate-{uuid4()}"
+    headers = {
+        "x-subject-id": APPROVER, "x-roles": roles, "x-tenant-id": "tenant-a",
+        "x-store-ids": variables["record"].get("store_id", ""),
+        "x-correlation-id": correlation, "idempotency-key": correlation, "if-match": 'W/"1"',
+        **({"x-operator-role": persona} if persona else {}),
+    }
+    path = fixtures.bj.render(step.path, variables, quote=True)
+    client.request(step.method, path, headers=headers, **({"json": {}} if step.method == "POST" else {}))
+    return path.split("?")[0], [
+        (event.outcome, event.action, event.resource)
+        for event in log.list_events()
+        if event.correlation_id == correlation and event.event_type == AUTHZ
+    ]
+
+
+def test_runner_authorizations_are_what_the_product_records() -> None:
+    # Review round 19: the double recorded URLs the product never records. The
+    # records do not exist here (404/422), but the route guard has decided first.
+    from fastapi.testclient import TestClient
+
+    from apps.api.oday_api.main import create_app
+    from shared.audit.events import InMemoryAuditLog
+
+    bj = fixtures.bj
+    log = InMemoryAuditLog()
+    client = TestClient(create_app(audit_log=log), raise_server_exceptions=False)
+    scope = fixtures.scope_document()["journeys"]
+    seen = set()
+    for spec in bj.JOURNEYS:
+        for step in (spec.read, *spec.extra_reads, *spec.writes):
+            actions = sorted(spec.writes_allowed.get(step.name, {""}))
+            for action in actions:
+                variables = {"record": scope[spec.journey_id]["records"],
+                             "write": {step.name: {"action": action}}}
+                # expansion_user adds the listing grants some single roles lack.
+                roles = ",".join([*sorted(spec.actor_roles[step.actor]), "expansion_user"])
+                path, recorded = _recorded_decisions(
+                    client, log, step, variables, roles, spec.operator_role
+                )
+                expected = bj.expected_authorization(step, action)
+                assert ("allow", *expected) in recorded, (spec.journey_id, step.name, action, recorded)
+                assert fixtures.guard_of(step.method, path) == expected
+                seen.add((spec.journey_id, step.name))
+        if "approver" in spec.granted_actors:
+            assert spec.readback.path == spec.read.path
+            assert spec.readback.authorization == spec.read.authorization
+    assert len(seen) == 6 + 2 + 9  # reads, extra reads, writes
+
+
+def test_policy_probe_authorization_is_what_the_product_records() -> None:
+    # POST /canonical-intakes needs its PostgreSQL owner; its authorization does not.
+    from modules.listing.application.intake_authorization import (
+        authorize_intake_action,
+        native_intake_authorization_resource,
+    )
+    from shared.audit.events import InMemoryAuditLog
+    from shared.auth import Principal, Role, Scope
+
+    log = InMemoryAuditLog()
+    authorize_intake_action(
+        Principal(subject_id=APPROVER, roles=frozenset({Role.SITE_REVIEWER}),
+                  scope=Scope(tenant_id=fixtures.TENANT)),
+        "submit_url",
+        resource=native_intake_authorization_resource(
+            {"scope": {"tenant_id": fixtures.TENANT}}, graph=None
+        ),
+        audit_log=log,
+        correlation_id="calibrate",
+    )
+    submit = fixtures.bj.JOURNEYS_BY_ID["intake"].policy.submit
+    (event,) = log.list_events()
+    assert (event.event_type, event.outcome) == (AUTHZ, "allow")
+    assert (event.action, event.resource) == fixtures.bj.expected_authorization(submit)
+    assert fixtures.guard_of(submit.method, submit.path) == submit.authorization
+
+
+class _MisnamedDecisionWeb(fixtures.BusinessWeb):
+    """Serve the decision of one matching request under another name, once."""
+
+    def __init__(self, method: str, path: str, actor: str, change: Any, when: Any = None) -> None:
+        super().__init__()
+        self.target = (method, path, actor)
+        self.change, self.when = change, when or (lambda web: True)
+        self.changed = 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+        start = len(self.audit)
+        resp = super().request(method, path, **kwargs)
+        called, full, actor = self.calls[-1]
+        if not self.changed and (called, full.split("?")[0], actor) == self.target and self.when(self):
+            for event in self.audit[start:]:
+                if event["event_type"] == AUTHZ:
+                    event.update(self.change)
+                    self.changed += 1
+        return resp
+
+
+def _route(journey_id: str, step: Any) -> str:
+    entry = fixtures.scope_document()["journeys"][journey_id]
+    return fixtures.bj.render(
+        step.path, {"record": entry["records"], "write": entry["writes"]}, quote=True
+    ).split("?")[0]
+
+
+_GRANTS = [
+    (spec.journey_id, slot) for spec in fixtures.bj.JOURNEYS for slot in spec.granted_actors
+]
+
+
+@pytest.mark.parametrize(
+    "journey_id,slot,change",
+    [
+        *((j, slot, {"action": "create"}) for j, slot in _GRANTS),
+        *((j, slot, {"resource": "avm"}) for j, slot in _GRANTS),
+        ("expansion", "approver", {"action": "create", "resource": "priceops"}),
+        ("expansion", "approver", {"resource": "netplan/RB-801"}),
+        ("expansion", "approver", {"resource": SCENARIO_PATH}),
+        ("expansion", "approver", {"action": ["view"]}),
+        ("expansion", "approver", {"resource": None}),
+    ],
+)
+def test_grant_for_another_action_or_resource_blocks_before_any_write(
+    journey_id: str, slot: str, change: dict[str, Any]
+) -> None:
+    spec = fixtures.bj.JOURNEYS_BY_ID[journey_id]
+    step = fixtures.bj.grant_step(spec, slot)
+    web = _MisnamedDecisionWeb(
+        step.method, _route(journey_id, step), fixtures.ACTORS[journey_id][slot], change
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    entry = receipt["journeys"][journey_id]
+    assert entry["preflight_passed"] is False
+    assert entry["requests"]["business_writes"] == 0
+    assert entry["requests"]["worker_or_provider_triggers"] == 0
+    assert slot not in entry["actor"]["verified_grants"]
+    accounts = set(fixtures.ACTORS[journey_id].values())
+    assert not [c for c in web.calls if c[0] == "POST" and c[1] != "/login" and c[2] in accounts]
+    _assert_only_journey_fails(
+        receipt, journey_id, f"grant:{slot}_served_decision", status="BLOCKED"
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"action": "create", "resource": "priceops"}, {"action": "approve"}, {"resource": "listing"},
+     {"resource": "netplan/NP-SCN-99"}],
+)
+def test_approver_readback_decision_must_name_this_read(change: dict[str, Any]) -> None:
+    web = _MisnamedDecisionWeb(
+        "GET", SCENARIO_PATH, fixtures.ACTORS["expansion"]["approver"], change, _approver_readback
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "expansion", "readback:approver_served_decision")
+
+
+_WRITES = [
+    (spec.journey_id, step)
+    for spec in fixtures.bj.JOURNEYS
+    for step in (*spec.writes, *((spec.policy.submit,) if spec.policy else ()))
+]
+
+
+@pytest.mark.parametrize("change", [{"action": "view"}, {"resource": "avm"}])
+@pytest.mark.parametrize(
+    "journey_id,step", _WRITES, ids=[f"{journey_id}-{step.name}" for journey_id, step in _WRITES]
+)
+def test_write_authorized_for_something_else_is_not_audited(
+    journey_id: str, step: Any, change: dict[str, Any]
+) -> None:
+    web = _MisnamedDecisionWeb(
+        step.method, _route(journey_id, step), fixtures.ACTORS[journey_id][step.actor], change
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, journey_id, f"audit:{step.name}")
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_object_level_decisions_beside_the_route_guard_are_not_the_grant(first: bool) -> None:
+    class ObjectDecisionWeb(fixtures.BusinessWeb):
+        """The native NetPlan owner also records one decision per scenario entity."""
+
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            start = len(self.audit)
+            resp = super().request(method, path, **kwargs)
+            if "/netplan/scenarios/" in path and len(self.audit) > start:
+                guard = next(e for e in self.audit[start:] if e["event_type"] == AUTHZ)
+                row = {**deepcopy(guard), "event_id": f"object-{guard['event_id']}",
+                       "resource": "netplan/RB-801"}
+                self.audit.insert(start if first else len(self.audit), row)
+            return resp
+
+    receipt, _, _ = fixtures.run(ObjectDecisionWeb())
+    _assert_full(receipt)
+    for grant in receipt["journeys"]["expansion"]["actor"]["verified_grants"].values():
+        assert (grant["action"], grant["resource"]) == ("view", "netplan")
+
+
+@pytest.mark.parametrize("value", ["create", "netplan/RB-801", "", None, ["view"], 1])
+@pytest.mark.parametrize("key", ["action", "resource"])
+def test_resealed_decision_for_another_action_or_resource_is_blocked(key: str, value: Any) -> None:
+    receipt, _, _ = fixtures.run()
+    for spec in fixtures.bj.JOURNEYS:
+        entry = receipt["journeys"][spec.journey_id]
+        decisions = [(grant, key) for grant in entry["actor"]["verified_grants"].values()]
+        decisions += [(ref, f"authorization_{key}") for ref in entry["audit_refs"]]
+        if "approver_readback" in entry["captured"]:
+            decisions.append((entry["captured"]["approver_readback"]["served_decision"], key))
+        assert len(decisions) == len(spec.granted_actors) + len(entry["audit_refs"]) + (
+            "approver" in spec.granted_actors
+        )
+        for decision, name in decisions:
+            held = decision[name]
+            if value == held:  # e.g. the PriceOps submit really is a ``create``
+                continue
+            for tampered in ({**decision, name: value},
+                             {k: v for k, v in decision.items() if k != name}):
+                original = dict(decision)
+                decision.clear()
+                decision.update(tampered)
+                fixtures.reseal(receipt)
+                assert fixtures.failing_checks(receipt) == {f"business_journey:{spec.journey_id}"}
+                decision.clear()
+                decision.update(original)
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == set()
+    receipt["journeys"]["expansion"]["actor"]["verified_grants"]["approver"][key] = value
+    fixtures.reseal(receipt)
+    _assert_gate_refuses(receipt, "expansion")
+
+
+# The receipt holds the states the runner would refuse before writing ---------
+
+GOVERNANCE_STATUS = fixtures.bj.JOURNEYS_BY_ID["governance"].state_paths[0]
+
+
+def test_admitted_values_are_kept_in_the_receipt_state() -> None:
+    for spec in fixtures.bj.JOURNEYS:
+        assert set(spec.allowed_values) <= set(spec.state_paths)
+
+
+def _set_issue(web: Any, value: Any) -> None:
+    web.issue["status"] = value
+
+
+def _set_approval(web: Any, value: Any) -> None:
+    web.governance["approvals"][0]["status"] = value
+
+
+def _set_policy(web: Any, value: Any) -> None:
+    web.intake["policy"] = value
+
+
+def _set_scenario(web: Any, value: Any) -> None:
+    web.scenario["status"] = value
+
+
+@pytest.mark.parametrize(
+    "journey_id,path,value,serve,check",
+    [
+        *(("operations", "issue.status", value, _set_issue, "read:transition_admission")
+          for value in ("closed", "triaged", "assigned", "observing")),
+        *(("governance", GOVERNANCE_STATUS, value, _set_approval, "read:read_governance:status")
+          for value in ("approved", "returned", "rejected")),
+        *(("intake", "policy", value, _set_policy, "read:read_intake:policy")
+          for value in ("SOURCE_BLOCKED", "POLICY_UNKNOWN")),
+        *(("expansion", "status", value, _set_scenario, "read:operator_solve_binding")
+          for value in ("pending_approval", "solved")),
+    ],
+)
+def test_state_the_runner_refuses_before_writing_is_refused_in_a_receipt(
+    journey_id: str, path: str, value: str, serve: Any, check: str
+) -> None:
+    web = fixtures.BusinessWeb()
+    serve(web, value)
+    refused, _, _ = fixtures.run(web)
+    entry = refused["journeys"][journey_id]
+    assert entry["requests"]["business_writes"] == 0
+    assert entry["requests"]["worker_or_provider_triggers"] == 0
+    _assert_only_journey_fails(refused, journey_id, check, status="BLOCKED")
+
+    receipt, _, _ = fixtures.run()
+    entry = receipt["journeys"][journey_id]
+    entry["before"]["state"][path] = value
+    if journey_id == "expansion":  # the approver was served the same state
+        entry["captured"]["approver_read"]["identity"]["state"][path] = value
+    if journey_id == "intake":  # consistently, as review round 19 resealed it
+        entry["after"]["state"][path] = value
+        entry["captured"]["intake_policy"] = value
+        entry["write_readbacks"]["decide"]["policy"] = value
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {f"business_journey:{journey_id}"}
+    _assert_gate_refuses(receipt, journey_id)
+
+
+def test_duplicate_needs_the_match_it_confirms_before_the_decision() -> None:
+    web = fixtures.BusinessWeb()
+    receipt, _, _ = fixtures.run(web, scope=_intake_scope("duplicate"))
+    _assert_full(receipt)
+    before = receipt["journeys"]["intake"]["before"]["state"]
+    assert before["matchResult.targetListingId"] == "L-2024"
+    for value in ("L-9999", None):
+        before["matchResult.targetListingId"] = value
+        fixtures.reseal(receipt)
+        assert fixtures.failing_checks(receipt) == {"business_journey:intake"}
+    _assert_gate_refuses(receipt, "intake")
+
+
+@pytest.mark.parametrize(
+    "journey_id,check",
+    [
+        ("operations", "read:transition_admission"),
+        ("growth", "read:price_action_admission"),
+        ("growth", "grant:marketer_served_decision"),
+        ("expansion", "grant:approver_served_decision"),
+        ("expansion", "read:operator_solve_binding"),
+        ("expansion", "preflight:existing_disclosure_prerequisite"),
+        ("governance", "read:read_governance:status"),
+        ("intake", "read:read_intake:policy"),
+        ("franchise", "grant:primary_tenant_binding"),
+    ],
+)
+def test_receipt_without_a_preflight_admission_check_is_blocked(journey_id: str, check: str) -> None:
+    receipt, _, _ = fixtures.run()
+    entry = receipt["journeys"][journey_id]
+    kept = [row for row in entry["checks"] if row["name"] != check]
+    assert len(kept) == len(entry["checks"]) - 1
+    entry["checks"] = kept
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {f"business_journey:{journey_id}"}
+    _assert_gate_refuses(receipt, journey_id)
+
+
+@pytest.mark.parametrize("value", [1, 1.0, "true", False, None])
+def test_release_profile_validity_must_be_json_true(value: Any) -> None:
+    # Review round 19: ``1 == 1.0 == True``.
+    web = fixtures.BusinessWeb()
+    receipt, _, _ = fixtures.run(web, api=fixtures.RuntimeApi(valid=value))
+    assert set(receipt["summary"]["statuses"].values()) == {"BLOCKED"}
+    assert web.calls == []
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+
+    web = fixtures.BusinessWeb()
+    web.release_identity["release_profile_valid"] = value
+    receipt, _, _ = fixtures.run(web)
+    assert set(receipt["summary"]["statuses"].values()) == {"BLOCKED"}
+    for entry in receipt["journeys"].values():
+        assert entry["first_failure"]["check"] == "runtime:bff_release_binding"
+        assert entry["requests"]["business_writes"] == 0
+        assert entry["requests"]["worker_or_provider_triggers"] == 0
+    assert not web.business_writes
+
+    for source in ("api", "bff"):
+        receipt, _, _ = fixtures.run()
+        _SERVED[source](receipt)["release_profile_valid"] = value
+        _assert_release_refused(receipt, fixtures.DIGEST, {"business_journeys:sealed_profile"})
+
+
+@pytest.mark.parametrize("key", ["job_report_count", "campaign_configuration_revision"])
+def test_resealed_job_counts_are_numbers(key: str) -> None:
+    receipt, _, _ = fixtures.run()
+    (ref,) = receipt["journeys"]["growth"]["job_refs"]
+    assert type(ref[key]) is int and ref[key] == 1
+    ref[key] = True
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:growth"}
+    _assert_gate_refuses(receipt, "growth")
