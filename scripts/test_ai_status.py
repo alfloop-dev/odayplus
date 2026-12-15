@@ -8791,11 +8791,14 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         state = state if state is not None else ai_status.load_state()
         return [h for h in state["handoffs"] if h["task_id"] == self.TASK_ID and h["status"] != "done"]
 
-    def held(self, handoff: dict[str, Any], role: str, replaced_by: str) -> dict[str, Any]:
+    def held(
+        self, handoff: dict[str, Any], role: str, replaced_by: str, *, source: str | None = None
+    ) -> dict[str, Any]:
         """A handoff kept for its holder: no longer pending, plus which role was replaced."""
-        return {**handoff, "status": "superseded", "superseded_by_assignment": {
-            "role": role, "replaced_by": replaced_by, "by": "Orchestrator",
-        }}
+        meta = {"role": role, "replaced_by": replaced_by, "by": "Orchestrator"}
+        if source is not None:
+            meta["source"] = source
+        return {**handoff, "status": "superseded", "superseded_by_assignment": meta}
 
     def handoff(self, sender: str, to: str, **fields: Any) -> dict[str, Any]:
         return {
@@ -9497,8 +9500,18 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         self.assertEqual(self.pending(state), [sent])
         return sent
 
-    def settled(self, sent: dict[str, Any], replaced_by: str = CURRENT) -> dict[str, Any]:
-        return {**self.held(sent, "reviewer", replaced_by), "status": "done", "resolved_at": "2026-12-14T14:00:00Z"}
+    def settled(
+        self,
+        sent: dict[str, Any],
+        replaced_by: str = CURRENT,
+        *,
+        source: str | None = ai_status.FORMER_REVIEW_HANDOFF_SOURCE,
+    ) -> dict[str, Any]:
+        return {
+            **self.held(sent, "reviewer", replaced_by, source=source),
+            "status": "done",
+            "resolved_at": "2026-12-14T14:00:00Z",
+        }
 
     def subject_handoffs(self, state: dict[str, Any]) -> list[dict[str, Any]]:
         return [h for h in state["handoffs"] if h["task_id"] == self.TASK_ID]
@@ -9817,13 +9830,119 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                             lambda _s, task, before=before: task.update(helper_execution_lease=dict(before))
                         )
                     state = self.assign("Claude", self.CURRENT, metadata={"helper_execution_lease": written})
+                    source = ai_status.FORMER_REVIEW_HANDOFF_SOURCE if left_behind else None
                     self.assertEqual(
                         self.subject_handoffs(state),
-                        [self.held(sent, "reviewer", self.CURRENT) if kept else self.settled(sent)],
+                        [
+                            self.held(sent, "reviewer", self.CURRENT, source=source)
+                            if kept
+                            else self.settled(sent, source=source)
+                        ],
                     )
                     self.assertEqual(self.replayed_handoff_targets(), [])
                     self.edit_state(lambda _s, task: task.pop("helper_execution_lease"))
                     self.assertEqual(self.pending(self.assign("Claude", self.CURRENT)), [])
+
+    def test_deferred_former_review_handoff_rechecks_remote_head_and_independence_before_settling(self) -> None:
+        """A deferred former-review handoff must re-verify head and independence before settling."""
+        lease = {
+            "claimed_by": self.FORMER,
+            "original_owner": "Claude",
+            "generation": 1,
+            "lease_expires_at": "2099-01-01T00:00:00Z",
+        }
+        h2 = "2" * 40
+
+        def assert_no_replayed_handoffs() -> None:
+            queue_path = Path(ai_status.status_runtime_config()["paths"]["event_queue"])
+            prior = queue_path.read_bytes() if queue_path.exists() else None
+            try:
+                self.assertEqual(self.replayed_handoff_targets(), [])
+            finally:
+                if prior is None:
+                    queue_path.unlink(missing_ok=True)
+                else:
+                    queue_path.write_bytes(prior)
+
+        for subcase in ("remote_head_drifted_to_h2", "reassigned_to_source_author"):
+            with self.subTest(subcase=subcase):
+                self.fresh()
+                sent = self.left_behind()
+                state = self.assign("Claude", self.CURRENT, metadata={"helper_execution_lease": lease})
+                held_handoff = self.held(
+                    sent, "reviewer", self.CURRENT, source=ai_status.FORMER_REVIEW_HANDOFF_SOURCE
+                )
+                self.assertEqual(self.subject_handoffs(state), [held_handoff])
+                assert_no_replayed_handoffs()
+
+                self.edit_state(lambda _s, task: task.pop("helper_execution_lease"))
+                self.only_this_task()
+                config = self.scan_config()
+                runtime = self.runtime_state.load_runtime_state(config)
+                launched: list[Any] = []
+
+                if subcase == "remote_head_drifted_to_h2":
+                    with mock.patch.object(ai_status, "resolve_task_sha", return_value=h2):
+                        with contextlib.redirect_stdout(io.StringIO()) as output:
+                            state = self.assign("Claude", self.CURRENT)
+                        self.assertEqual(self.subject_handoffs(state), [held_handoff])
+                        entry = ai_status.load_logs()[-1]
+                        self.assertNotIn("superseded_handoffs", entry)
+                        (reported,) = entry["unproven_handoffs"]
+                        self.assertEqual(reported["status"], ai_status.HANDOFF_SUPERSEDED)
+                        self.assertIn(h2[:12], reported["reason"])
+                        self.assertIn(self.head[:12], reported["reason"])
+                        self.assertIn(reported["reason"], output.getvalue())
+                        assert_no_replayed_handoffs()
+                        self.tick(config, runtime, launched)
+                        self.assertEqual(launched, [])
+                else:
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        state = self.assign("Claude", "Codex")
+                    self.assertEqual(self.subject_handoffs(state), [held_handoff])
+                    entry = ai_status.load_logs()[-1]
+                    self.assertNotIn("superseded_handoffs", entry)
+                    (reported,) = entry["unproven_handoffs"]
+                    self.assertEqual(reported["status"], ai_status.HANDOFF_SUPERSEDED)
+                    self.assertIn("is itself a source author", reported["reason"])
+                    self.assertIn(reported["reason"], output.getvalue())
+                    assert_no_replayed_handoffs()
+                    import dispatch_engine
+
+                    self.assertFalse(
+                        dispatch_engine.is_task_review_dispatch_eligible(config, self.task(state), "Codex")
+                    )
+                    self.assertFalse(
+                        dispatch_engine.is_task_review_dispatch_eligible(config, self.task(state), self.FORMER)
+                    )
+
+                # Restoring the same head and an independent reviewer settles once, with no former wake.
+                state = self.assign("Claude", self.CURRENT)
+                settled = self.settled(sent)
+                self.assertEqual(self.subject_handoffs(state), [settled])
+                entry = ai_status.load_logs()[-1]
+                self.assertNotIn("unproven_handoffs", entry)
+                self.assertEqual(
+                    entry["superseded_handoffs"],
+                    [{"from": "Claude", "to": self.FORMER, "created_at": sent["created_at"], "role": "reviewer"}],
+                )
+                repeat = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.subject_handoffs(repeat), [settled])
+                self.assertNotIn("superseded_handoffs", ai_status.load_logs()[-1])
+
+                for _round in range(3):
+                    self.sync()
+                    self.tick(config, runtime, launched)
+                restarted = json.loads(json.dumps(runtime))
+                for key in ("initialized_at", "tasks", "pending_handoff_keys", "seen_event_keys"):
+                    restarted.pop(key, None)
+                self.tick(config, restarted, launched, replay=True)
+                self.assertEqual(self.launched_agents(launched), [self.CURRENT])
+                self.assertEqual(launched[0].reason, "review_ready_dispatch")
+                self.assertNotIn(
+                    self.FORMER,
+                    [e["target_display_name"] for e in self.runtime_state.load_event_queue(config)],
+                )
 
     def test_a_re_review_in_the_same_second_is_not_taken_for_the_submitted_handoff(self) -> None:
         sent = self.submitted()
@@ -9899,7 +10018,10 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                     self.write_workers({"r": run})
                     approval_id = self.request_approval(former) if hold == "open_approval" else None
                 for state in (self.assign(owner, self.CURRENT), self.sync(), self.assign(owner, self.CURRENT)):
-                    self.assertEqual(self.pending(state), [self.held(sent, "reviewer", self.CURRENT)])
+                    self.assertEqual(
+                        self.pending(state),
+                        [self.held(sent, "reviewer", self.CURRENT, source=ai_status.FORMER_REVIEW_HANDOFF_SOURCE)],
+                    )
                     self.assertEqual(self.replayed_handoff_targets(), [])
                 if approval_id:
                     config = ai_status.status_runtime_config()
@@ -9932,7 +10054,10 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 self.edit_state(recovering)
                 for state in (self.assign("Claude", self.CURRENT), self.sync()):
                     # Closing the first would make an ambiguous recovery a licensed one.
-                    self.assertEqual(self.pending(state), [self.held(sent, "reviewer", self.CURRENT), cause])
+                    self.assertEqual(
+                        self.pending(state),
+                        [self.held(sent, "reviewer", self.CURRENT, source=ai_status.FORMER_REVIEW_HANDOFF_SOURCE), cause],
+                    )
                     self.assertEqual(self.task(state)["merge_route"], route)
                     self.assertIsNone(ai_status.merge_group_recovery_cause(self.task(state), state["handoffs"]))
                 reported = [e for e in ai_status.load_logs() if e["type"] == "assign"][-1].get("unproven_handoffs", [])
@@ -10585,33 +10710,53 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         self.assertEqual(self.subject_handoffs(state), [sent])
         self.assertIn("has no base_branch", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
 
-        # 6. Normal omitted base_branch uses real delivery_merge_target_branch default and settles when PR matches;
-        #    repo default differing from submission base_branch keeps pending.
-        for case, default_branch, assign_meta, should_settle in (
-            ("omitted_uses_dev_default", "dev", None, True),
-            ("explicit_dev_matches", "dev", {"base_branch": "dev"}, True),
-            ("repo_default_main_conflicts_with_dev_submission", "main", None, False),
-        ):
+        # 6. Normal omitted base_branch uses real delivery_merge_target_branch and task_pr_base_branch defaults
+        #    and settles when PR matches; any effective target differing from submission base_branch keeps pending.
+        def pr_payload() -> dict[str, Any]:
+            return {
+                "number": 4242,
+                "state": "OPEN",
+                "headRefOid": self.head,
+                "headRefName": f"task/{self.TASK_ID}",
+                "baseRefName": "dev",
+                "statusCheckRollup": [
+                    {
+                        "__typename": "CheckRun",
+                        "name": "CI/orchestrator",
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS",
+                    }
+                ],
+            }
+
+        cases = (
+            ("omitted_uses_dev_default", "dev", "dev", True, "dev", None, True, None),
+            ("explicit_dev_matches", "dev", "dev", True, "dev", {"base_branch": "dev"}, True, None),
+            ("repo_default_main_conflicts_with_dev_submission", "main", "dev", True, "main", None, False, "targets base_branch 'main'"),
+            ("task_pr_target_main_conflicts_with_dev_submission", "dev", "main", True, "dev", None, False, "task_pr_base_branch"),
+            ("branch_workflow_disabled_default_main_conflicts", "dev", "dev", False, "main", None, False, "task_pr_base_branch"),
+            ("explicit_dev_overrides_task_pr_target_main", "dev", "main", True, "dev", {"base_branch": "dev"}, False, "before this assignment, "),
+        )
+        for (
+            case,
+            default_branch,
+            pr_target_branch,
+            workflow_enabled,
+            bus_default_branch,
+            assign_meta,
+            should_settle,
+            expected_fragment,
+        ) in cases:
             with self.subTest(case=case):
                 self.fresh()
                 sent = self.left_behind()
-                matching_pr = {
-                    "number": 4242,
-                    "state": "OPEN",
-                    "headRefOid": self.head,
-                    "headRefName": f"task/{self.TASK_ID}",
-                    "baseRefName": "dev",
-                    "statusCheckRollup": [
-                        {
-                            "__typename": "CheckRun",
-                            "name": "CI/orchestrator",
-                            "status": "COMPLETED",
-                            "conclusion": "SUCCESS",
-                        }
-                    ],
-                }
+                matching_pr = pr_payload()
                 cfg = json.loads(Path(_TEST_CONFIG).read_text(encoding="utf-8"))
-                cfg.setdefault("branch_workflow", {})["dev_branch"] = default_branch
+                bw = cfg.setdefault("branch_workflow", {})
+                bw["enabled"] = workflow_enabled
+                bw["dev_branch"] = default_branch
+                bw.setdefault("task_pr", {})["target_branch"] = pr_target_branch
+                cfg.setdefault("github_bus", {})["default_branch"] = bus_default_branch
                 cfg.setdefault("coordination", {}).setdefault("repositories", {}).setdefault("pantheon", {})[
                     "default_branch"
                 ] = default_branch
@@ -10629,9 +10774,85 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                     ),
                     mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
                     mock.patch.object(ai_status, "run_gh_json_command", return_value=matching_pr),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
                 ):
                     ai_status.clear_ai_status_caches()
                     state = self.assign("Claude", self.CURRENT, metadata=assign_meta)
+                    if should_settle:
+                        self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
+                        self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+                    else:
+                        self.assertEqual(self.subject_handoffs(state), [sent])
+                        entry = ai_status.load_logs()[-1]
+                        self.assertNotIn("superseded_handoffs", entry)
+                        (reported,) = entry["unproven_handoffs"]
+                        self.assertIn("targets base_branch 'main'", reported["reason"])
+                        if expected_fragment:
+                            self.assertIn(expected_fragment, reported["reason"])
+                        self.assertIn(reported["reason"], output.getvalue())
+                        if case == "explicit_dev_overrides_task_pr_target_main":
+                            self.assertEqual(self.task(state)["base_branch"], "dev")
+                            self.assertIn("task_pr_base_branch", reported["reason"])
+                            settled = self.assign("Claude", self.CURRENT)
+                            self.assertEqual(self.subject_handoffs(settled), [self.settled(sent)])
+                            self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+                ai_status.clear_ai_status_caches()
+
+        # 7. Merged deleted branch also enforces task_pr_base_branch vs dev PR.
+        for case, pr_target_branch, should_settle in (
+            ("merged_deleted_task_pr_target_dev", "dev", True),
+            ("merged_deleted_task_pr_target_main_conflicts", "main", False),
+        ):
+            with self.subTest(case=case):
+                self.fresh()
+                sent = self.submitted()
+                branch = f"task/{self.TASK_ID}"
+                subprocess.run(["git", "checkout", "-q", "dev"], cwd=self.source_repo, check=True)
+                subprocess.run(
+                    ["git", "merge", "-q", "--no-ff", "-m", "Merge PR #4242", branch],
+                    cwd=self.source_repo,
+                    check=True,
+                )
+                merge_commit = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=self.source_repo, check=True, capture_output=True, text=True
+                ).stdout.strip()
+                subprocess.run(
+                    ["git", "update-ref", "refs/remotes/origin/dev", merge_commit],
+                    cwd=self.source_repo,
+                    check=True,
+                )
+                subprocess.run(["git", "checkout", "-q", branch], cwd=self.source_repo, check=True)
+                merged_pr = {
+                    **pr_payload(),
+                    "state": "MERGED",
+                    "url": "https://github.com/alfloop-dev/odayplus/pull/4242",
+                    "isDraft": False,
+                    "mergedAt": "2026-12-14T14:00:00Z",
+                    "mergeCommit": {"oid": merge_commit},
+                }
+                with mock.patch.object(ai_status, "run_gh_json_command", return_value=merged_pr):
+                    self.run_as("Claude", "submit_review", self.TASK_ID, "4242", "Merged recovery")
+                self.older_assign("Claude", self.CURRENT)
+                cfg = json.loads(Path(_TEST_CONFIG).read_text(encoding="utf-8"))
+                cfg.setdefault("branch_workflow", {}).setdefault("task_pr", {})["target_branch"] = pr_target_branch
+                custom_cfg = ai_status.STATUS_ROOT / ".orchestrator" / f"custom-{case}.json"
+                custom_cfg.parent.mkdir(parents=True, exist_ok=True)
+                custom_cfg.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"ORCH_CONFIG_PATH": str(custom_cfg), "PANTHEON_CONFIG_PATH": str(custom_cfg)},
+                        clear=False,
+                    ),
+                    mock.patch.object(
+                        ai_status, "delivery_merge_target_branch", side_effect=real_delivery_merge_target_branch
+                    ),
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=None),
+                    mock.patch.object(ai_status, "task_pr_ci_status", side_effect=real_task_pr_ci_status),
+                    mock.patch.object(ai_status, "run_gh_json_command", return_value=merged_pr),
+                ):
+                    ai_status.clear_ai_status_caches()
+                    state = self.assign("Claude", self.CURRENT)
                 ai_status.clear_ai_status_caches()
                 if should_settle:
                     self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])

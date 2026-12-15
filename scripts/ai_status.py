@@ -6370,6 +6370,7 @@ def mark_handoffs_done_for_actor(state: dict[str, Any], task_id: str, actor: str
 # needs the record. Not settled, so it is not `done`; not waiting for anyone
 # either, so it is not `pending` and the watcher wakes nobody for it.
 HANDOFF_SUPERSEDED = "superseded"
+FORMER_REVIEW_HANDOFF_SOURCE = "former_review_submission"
 
 MERGE_GROUP_FAILURE_HANDOFF_REASON = "merge_group_failure"
 MERGE_GROUP_QUEUE_REF_PATTERN = re.compile(
@@ -7778,23 +7779,44 @@ def _review_pr_repository_gap(
     return None, binding
 
 
-def _effective_task_base_branch(
+def _review_target_base_branch_gap(
     config: dict[str, Any],
     task: dict[str, Any],
     repository_id: str,
-) -> tuple[str | None, str | None]:
-    """Resolve a task's effective target branch, reusing `delivery_merge_target_branch` as default."""
+    submission_base: str,
+) -> str | None:
+    """Cross-check a task's effective target branch rules against the submission base branch."""
+    from github_bus import (
+        task_pr_base_branch,  # lazy: github_bus imports github_reconciliation -> ai_status
+    )
+
     raw_base = task.get("base_branch")
     if raw_base is not None:
         if not isinstance(raw_base, str):
-            return None, f"the task names invalid base_branch {raw_base!r}"
+            return f"the task names invalid base_branch {raw_base!r}"
         explicit = raw_base.strip()
         if explicit:
-            return explicit, None
-    default_base = str(delivery_merge_target_branch(config, repository_id) or "").strip()
-    if not default_base:
-        return None, f"the task repository {repository_id!r} has no effective target branch"
-    return default_base, None
+            if explicit != submission_base:
+                return (
+                    f"the task targets base_branch {explicit!r}, "
+                    f"but its submission targets {submission_base!r}"
+                )
+            return None
+    pr_base = str(task_pr_base_branch(config) or "").strip()
+    delivery_base = str(delivery_merge_target_branch(config, repository_id) or "").strip()
+    if not pr_base or not delivery_base:
+        return f"the task repository {repository_id!r} has no effective target branch"
+    if pr_base != submission_base:
+        return (
+            f"the task targets base_branch {pr_base!r} (via task_pr_base_branch), "
+            f"but its submission targets {submission_base!r}"
+        )
+    if delivery_base != submission_base:
+        return (
+            f"the task repository {repository_id!r} targets base_branch {delivery_base!r}, "
+            f"but its submission targets {submission_base!r}"
+        )
+    return None
 
 
 def _review_submission_remote_head_gap(
@@ -7955,14 +7977,9 @@ def former_review_handoff_gap(
     repo_gap, binding = _review_pr_repository_gap(config, task, submission)
     if repo_gap is not None or binding is None:
         return repo_gap or "the task repository could not be resolved"
-    effective_base, base_gap = _effective_task_base_branch(config, task, binding.repo_id)
-    if base_gap is not None or not effective_base:
-        return base_gap or f"the task repository {binding.repo_id!r} has no effective target branch"
-    if effective_base != submission_base:
-        return (
-            f"the task targets base_branch {effective_base!r}, "
-            f"but its submission targets {submission_base!r}"
-        )
+    base_gap = _review_target_base_branch_gap(config, task, binding.repo_id, submission_base)
+    if base_gap is not None:
+        return base_gap
     remote_gap, verified_head = _review_submission_remote_head_gap(
         task,
         submission,
@@ -8041,6 +8058,22 @@ def retire_superseded_assignment_handoffs(
     audit: dict[str, Any] = {}
     transfer_unsettled = False
     logs: list[dict[str, Any]] | None = None
+
+    def former_review_gap(handoff: dict[str, Any]) -> str | None:
+        nonlocal logs
+        if logs is None:
+            logs = load_logs()
+        gap = former_review_handoff_gap(task, handoff, state["handoffs"], logs)
+        if gap is None:
+            gap = former_review_handoff_gap(
+                {**previous, "owner": owner, "reviewer": reviewer},
+                handoff,
+                state["handoffs"],
+                logs,
+            )
+            gap = gap and f"before this assignment, {gap}"
+        return gap
+
     for handoff in state.get("handoffs", []):
         if handoff.get("task_id") != task_id or handoff.get("status") == "done":
             continue
@@ -8052,26 +8085,25 @@ def retire_superseded_assignment_handoffs(
         )
         recorded = handoff.get("superseded_by_assignment")
         role = recorded.get("role") if isinstance(recorded, dict) else None
-        if role in holders:
+        recorded_source = recorded.get("source") if isinstance(recorded, dict) else None
+        already_recorded = role in holders
+        is_former_review = False
+        if already_recorded:
             if holders[role] == target:
                 handoff.pop("superseded_by_assignment")
                 handoff["status"] = "pending"
                 role = None
+            elif role == "reviewer" and recorded_source == FORMER_REVIEW_HANDOFF_SOURCE:
+                is_former_review = True
         else:
             role = replaced.get(target)
             if role is None and is_transfer and target not in holders.values():
                 role = "owner"
             if role is None and target != reviewer:
-                if logs is None:
-                    logs = load_logs()
-                gap = former_review_handoff_gap(task, handoff, state["handoffs"], logs)
-                if gap is None:
-                    gap = former_review_handoff_gap(
-                        {**previous, "owner": owner, "reviewer": reviewer}, handoff, state["handoffs"], logs
-                    )
-                    gap = gap and f"before this assignment, {gap}"
+                gap = former_review_gap(handoff)
                 if gap is None:
                     role = "reviewer"
+                    is_former_review = True
                 elif target != owner:
                     audit.setdefault("unproven_handoffs", []).append(
                         {
@@ -8082,11 +8114,14 @@ def retire_superseded_assignment_handoffs(
                         }
                     )
             if role is not None:
-                handoff["superseded_by_assignment"] = {
+                superseded_meta: dict[str, Any] = {
                     "role": role,
                     "replaced_by": holders[role],
                     "by": actor,
                 }
+                if is_former_review:
+                    superseded_meta["source"] = FORMER_REVIEW_HANDOFF_SOURCE
+                handoff["superseded_by_assignment"] = superseded_meta
         if role is None:
             transfer_unsettled = transfer_unsettled or is_transfer
             continue
@@ -8096,11 +8131,31 @@ def retire_superseded_assignment_handoffs(
             "created_at": handoff.get("created_at"),
             "role": role,
         }
-        if recovery_held or any(live_handoff_holder(record, target) for record in (previous, task)):
+        if recovery_held or any(live_handoff_holder(rec, target) for rec in (previous, task)):
             handoff["status"] = HANDOFF_SUPERSEDED
             transfer_unsettled = transfer_unsettled or is_transfer
             audit.setdefault("protected_handoffs", []).append(record)
             continue
+        if is_former_review and already_recorded:
+            gap = former_review_gap(handoff)
+            if gap is not None:
+                handoff["status"] = HANDOFF_SUPERSEDED
+                audit.setdefault("unproven_handoffs", []).append(
+                    {
+                        "from": handoff.get("from"),
+                        "to": handoff.get("to"),
+                        "created_at": handoff.get("created_at"),
+                        "status": HANDOFF_SUPERSEDED,
+                        "reason": gap,
+                    }
+                )
+                continue
+            handoff["superseded_by_assignment"] = {
+                "role": role,
+                "replaced_by": holders[role],
+                "by": actor,
+                "source": FORMER_REVIEW_HANDOFF_SOURCE,
+            }
         handoff["status"] = "done"
         handoff["resolved_at"] = timestamp
         audit.setdefault("superseded_handoffs", []).append(record)
@@ -8311,7 +8366,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         **superseded_audit,
     }
     for kept in superseded_audit.get("unproven_handoffs", []):
-        print(f"Kept pending handoff {kept['from']} -> {kept['to']} of {task_id}: {kept['reason']}")
+        kept_status = kept.get("status") or "pending"
+        print(f"Kept {kept_status} handoff {kept['from']} -> {kept['to']} of {task_id}: {kept['reason']}")
     if clearing_optional_pin and previous_optional_pin is not None:
         log_entry.update(
             {
