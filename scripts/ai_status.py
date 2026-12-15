@@ -3889,6 +3889,16 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         "pre_review",
         "review_submission",
         "last_reopened_by",
+        # Native event evidence must not be forged/reset through assignment
+        # metadata; only the corresponding command may advance its version.
+        "task_event_version",
+        "last_task_event",
+        "note_history",
+        "review_reopen_history",
+        # The scheduler's takeover record: only a reassignment that moved the
+        # work may name its successor, and only `assign` itself retires it.
+        "handoff_authorization",
+        "handoff_authorization_history",
     }
 )
 
@@ -4267,7 +4277,7 @@ def ensure_review_finalize_handoff(
             for handoff in state.get("handoffs", [])
             if handoff.get("task_id") == task.get("id")
             and handoff.get("to") == owner
-            and handoff.get("status") != "done"
+            and handoff.get("status") not in {"done", HANDOFF_SUPERSEDED}
         ),
         None,
     )
@@ -6317,6 +6327,11 @@ def mark_handoffs_done_for_actor(state: dict[str, Any], task_id: str, actor: str
             handoff["resolved_at"] = iso_now()
 
 
+# Replaced by an assignment while its holder, or a merge_group recovery, still
+# needs the record. Not settled, so it is not `done`; not waiting for anyone
+# either, so it is not `pending` and the watcher wakes nobody for it.
+HANDOFF_SUPERSEDED = "superseded"
+
 MERGE_GROUP_FAILURE_HANDOFF_REASON = "merge_group_failure"
 MERGE_GROUP_QUEUE_REF_PATTERN = re.compile(
     r"^(?:refs/heads/)?gh-readonly-queue/[^/]+/pr-(?P<pr>\d+)-[0-9a-fA-F]+$",
@@ -6404,7 +6419,7 @@ def merge_group_recovery_cause(
         for handoff in handoffs or []
         if isinstance(handoff, dict)
         and str(handoff.get("task_id") or "").strip() == task_id
-        and str(handoff.get("status") or "").strip().lower() == "pending"
+        and str(handoff.get("status") or "").strip().lower() in {"pending", HANDOFF_SUPERSEDED}
     ]
     # Recovery resolves every earlier handoff of the task in the same commit,
     # so its cause is the only pending one. Anything else pending means the
@@ -6474,7 +6489,7 @@ def merge_group_route_recovery_hold(task: dict[str, Any], handoffs: Any) -> str:
         for handoff in handoffs or []
         if isinstance(handoff, dict)
         and str(handoff.get("task_id") or "").strip() == task_id
-        and str(handoff.get("status") or "").strip().lower() == "pending"
+        and str(handoff.get("status") or "").strip().lower() in {"pending", HANDOFF_SUPERSEDED}
         and str(handoff.get("reason") or "") == MERGE_GROUP_FAILURE_HANDOFF_REASON
     ]
     if not task_id or not failures:
@@ -6559,7 +6574,11 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
                 continue
             if task_status == "review_approved":
                 owner = canonical_agent_name(task.get("owner"))
-                owner_handoffs = [handoff for handoff in pending if handoff.get("to") == owner]
+                owner_handoffs = [
+                    handoff
+                    for handoff in pending
+                    if handoff.get("to") == owner and handoff.get("status") != HANDOFF_SUPERSEDED
+                ]
                 for handoff in pending:
                     if handoff not in owner_handoffs:
                         handoff["status"] = "done"
@@ -6574,7 +6593,10 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
                     )
                 continue
 
-        for handoff in pending[:-1]:
+        # A superseded handoff neither outranks the current one nor is closed by
+        # it: `assign` settles it once its holder is gone.
+        current = [handoff for handoff in pending if handoff.get("status") != HANDOFF_SUPERSEDED]
+        for handoff in current[:-1]:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
 
@@ -6655,6 +6677,9 @@ _FORBIDDEN_OPTIONAL_PIN_CORRECTION_TASK_KEYS = (
     "human_continuation_approval_history",
     "blocker_provenance",
     "blocker_provenance_history",
+    "task_event_version",
+    "last_task_event",
+    "note_history",
     "review_reopen_history",
     "last_reopened_at",
     "last_reopened_by",
@@ -7565,6 +7590,180 @@ def validate_assignment_protected_paths(
     metadata[PROTECTED_PATHS_FIELD] = list(proposed)
 
 
+def live_handoff_holder(task: dict[str, Any], agent_name: str) -> bool:
+    """Does `agent_name` still hold a live run, helper lease or pending approval here?
+
+    Runtime state that exists but cannot be read proves nothing about who is
+    running, so it counts as held.
+    """
+    if task_actor_may_execute(
+        {"helper_execution_lease": task.get("helper_execution_lease")}, agent_name
+    ):
+        return True
+    if not ORCHESTRATOR_STATE_FILE.exists():
+        return False
+    runtime = load_json_file(ORCHESTRATOR_STATE_FILE, None)
+    workers = runtime.get("workers", {}) if isinstance(runtime, dict) else None
+    if not isinstance(workers, dict):
+        return True
+    runs = {
+        run_id: worker
+        for run_id, worker in workers.items()
+        if isinstance(worker, dict)
+        and str(worker.get("task_id") or "").strip() == task.get("id")
+        and canonical_agent_name(normalize_worker_actor(worker)) == agent_name
+    }
+    if any(
+        worker_has_live_runtime(worker)
+        or str(worker.get("status") or "").strip().lower() == "suspended_approval"
+        for worker in runs.values()
+    ):
+        return True
+    # A run whose process exited while it waited may still be resumed from its
+    # session. The approval queue decides which of those requests stay open.
+    waiting = {
+        run_id: worker
+        for run_id, worker in runs.items()
+        if str(worker.get("status") or "").strip().lower() == "waiting_approval"
+    }
+    if not waiting or not APPROVAL_QUEUE_FILE.exists():
+        return False
+    approvals = load_json_file(APPROVAL_QUEUE_FILE, None)
+    pending = approvals.get("pending", []) if isinstance(approvals, dict) else None
+    if not isinstance(pending, list):
+        return True
+    from approval_queue import _orphaned_worker_note
+
+    config = status_runtime_config()
+    return any(
+        isinstance(item, dict)
+        and item.get("worker_run_id") in waiting
+        and _orphaned_worker_note(config, item, waiting) is None
+        for item in pending
+    )
+
+
+def retire_superseded_assignment_handoffs(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    previous_owner: str,
+    previous_reviewer: str,
+    actor: str,
+    timestamp: str,
+) -> dict[str, Any]:
+    """Close what an assignment replaced; return the audit fields for its log entry.
+
+    `persist_task_reassignment` closes the replaced actor's handoffs in the same
+    write that moves a task; this is that rule for `assign`. A pending handoff is
+    closed only when its addressee provably lost the role it was sent for: this
+    assignment replaced them, an earlier one did and recorded it on the handoff,
+    or they are the successor of a recorded transfer and hold neither role now
+    (what an older `assign` left behind). Any other addressee stays pending.
+
+    The replaced handoffs of a live holder, and those a merge_group recovery is
+    judged by, are kept as `superseded` instead of closed: the record and its
+    authorization stay, but from this write on it wakes nobody, neither during
+    the hold nor between its end and the next `assign`. They carry
+    `superseded_by_assignment` because nothing else on the board still says
+    which role was replaced: the actors already changed and a transfer may have
+    no authorization record. Regaining that role makes the handoff pending again
+    and drops the record.
+
+    Records are closed in place and the takeover authorization moves to history
+    once its own handoff is settled; nothing is issued to the new actors.
+    """
+    task_id = task["id"]
+    owner = canonical_agent_name(task.get("owner"))
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    holders = {"owner": owner, "reviewer": reviewer}
+    recovery_held = bool(
+        merge_group_route_recovery_hold(
+            {**task, "reviewer": previous_reviewer}, state.get("handoffs")
+        )
+    )
+
+    replaced: dict[str, str] = {}
+    if previous_reviewer and previous_reviewer != reviewer:
+        replaced[previous_reviewer] = "reviewer"
+    if previous_owner and previous_owner != owner:
+        replaced[previous_owner] = "owner"
+
+    authorization = task.get("handoff_authorization")
+    successor = transferred_from = ""
+    if isinstance(authorization, dict):
+        successor = canonical_agent_name(authorization.get("authorized_successor"))
+        transferred_from = canonical_agent_name(authorization.get("transferred_from"))
+
+    audit: dict[str, Any] = {}
+    transfer_unsettled = False
+    for handoff in state.get("handoffs", []):
+        if handoff.get("task_id") != task_id or handoff.get("status") == "done":
+            continue
+        target = canonical_agent_name(handoff.get("to"))
+        is_transfer = bool(
+            target
+            and target == successor
+            and canonical_agent_name(handoff.get("from")) == transferred_from
+        )
+        recorded = handoff.get("superseded_by_assignment")
+        role = recorded.get("role") if isinstance(recorded, dict) else None
+        if role in holders:
+            if holders[role] == target:
+                handoff.pop("superseded_by_assignment")
+                handoff["status"] = "pending"
+                role = None
+        else:
+            role = replaced.get(target)
+            if role is None and is_transfer and target not in holders.values():
+                role = "owner"
+            if role is not None:
+                handoff["superseded_by_assignment"] = {
+                    "role": role,
+                    "replaced_by": holders[role],
+                    "by": actor,
+                }
+        if role is None:
+            transfer_unsettled = transfer_unsettled or is_transfer
+            continue
+        record = {
+            "from": handoff.get("from"),
+            "to": handoff.get("to"),
+            "created_at": handoff.get("created_at"),
+            "role": role,
+        }
+        if recovery_held or live_handoff_holder(task, target):
+            handoff["status"] = HANDOFF_SUPERSEDED
+            transfer_unsettled = transfer_unsettled or is_transfer
+            audit.setdefault("protected_handoffs", []).append(record)
+            continue
+        handoff["status"] = "done"
+        handoff["resolved_at"] = timestamp
+        audit.setdefault("superseded_handoffs", []).append(record)
+
+    if (
+        successor
+        and successor != owner
+        and not (recovery_held or transfer_unsettled)
+        and not live_handoff_holder(task, successor)
+    ):
+        history = task.get("handoff_authorization_history", [])
+        if not isinstance(history, list):
+            raise SystemExit("Invalid handoff_authorization_history; refusing to overwrite transfer evidence")
+        task["handoff_authorization_history"] = [
+            *history,
+            {
+                **authorization,
+                "superseded_at": timestamp,
+                "superseded_by_owner": owner,
+                "superseded_by": actor,
+            },
+        ]
+        task.pop("handoff_authorization")
+        audit["superseded_handoff_authorization"] = successor
+    return audit
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
     from wave_guards import WaveGuardError, check_wave_assign
 
@@ -7691,6 +7890,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             )
 
     timestamp = iso_now()
+    superseded_audit: dict[str, Any] = {}
     if task is None:
         validate_dependency_update(state, task_id, requested_dependencies)
         if archived_task_snapshot(task_id):
@@ -7719,8 +7919,18 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             task["last_update"] = timestamp
             task["next"] = task.get("next") or "Assignment created"
         else:
+            previous_owner = canonical_agent_name(task.get("owner"))
+            previous_reviewer = canonical_agent_name(task.get("reviewer"))
             task["owner"] = owner
             task["reviewer"] = reviewer
+            superseded_audit = retire_superseded_assignment_handoffs(
+                state,
+                task,
+                previous_owner=previous_owner,
+                previous_reviewer=previous_reviewer,
+                actor=actor,
+                timestamp=timestamp,
+            )
             if title:
                 task["title"] = title
             if summary_zh:
@@ -7740,6 +7950,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         "type": "assign",
         "task_id": task_id,
         "message": f"Assigned {task_id} to {owner} with reviewer {reviewer}",
+        **superseded_audit,
     }
     if clearing_optional_pin and previous_optional_pin is not None:
         log_entry.update(
@@ -7865,6 +8076,45 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
     append_log({"ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message})
 
 
+def task_command_event(
+    task: dict[str, Any], *, timestamp: str, actor: str, kind: str, message: str,
+    **details: Any,
+) -> dict[str, Any]:
+    """Version native note/reopen/progress events inside the existing task record.
+
+    Contract v1: event_id is opaque; event_version is monotonic *per task*,
+    allocated under the canonical command lock, not a timestamp, log offset or
+    board write revision. Match task_id + event_id + event_version; an append
+    to the activity log alone does not prove the task write committed. Missing
+    fields on legacy tasks mean unknown history, not an adjudication. Only
+    these commands advance task_event_version.
+
+    last_task_event is the latest observation, not a resolution marker. Notes
+    live in note_history; reviewer reopens live in review_reopen_history and
+    carry the same reference on their routing handoff. Neither history is
+    truncated: a consumer's saved event must survive progress and log rotation.
+    All persistence still goes through sync_all/save_state (and task archival).
+    These records confer no approval, provenance or continuation authority.
+    """
+    version = task.get("task_event_version", 0)
+    if type(version) is not int or version < 0:
+        raise SystemExit("Invalid task_event_version; refusing to reuse an event version")
+    event = {
+        **details,
+        "event_schema_version": 1,
+        "event_id": uuid.uuid4().hex,
+        "event_version": version + 1,
+        "ts": timestamp,
+        "agent": actor,
+        "type": kind,
+        "task_id": task["id"],
+        "message": message,
+    }
+    task["task_event_version"] = version + 1
+    task["last_task_event"] = event
+    return event
+
+
 def command_progress(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 2:
         raise SystemExit("Usage: progress <task-id> <message>")
@@ -7884,7 +8134,7 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
-    append_log({"ts": timestamp, "agent": actor, "type": "progress", "task_id": task_id, "message": message})
+    append_log(task_command_event(task, timestamp=timestamp, actor=actor, kind="progress", message=message))
 
 
 def _continuation_approval_nonce_in_use(state: dict[str, Any], nonce: str) -> bool:
@@ -8056,12 +8306,17 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
         task["blocker_provenance"] = record
         task["last_update"] = timestamp
         # Do not rewrite blocker prose, status, roles, counters or approvals.
-        append_log({"ts": timestamp, "agent": actor, "type": "blocker_provenance_recorded",
-                    "task_id": task_id, "message": message, "provenance": record})
+        append_log(task_command_event(task, timestamp=timestamp, actor=actor,
+                    kind="blocker_provenance_recorded", message=message, provenance=record))
         return
+    history = task.setdefault("note_history", [])
+    if not isinstance(history, list):
+        raise SystemExit("Invalid note_history; refusing to overwrite event evidence")
+    event = task_command_event(task, timestamp=timestamp, actor=actor, kind="note", message=message)
+    history.append(deepcopy(event))
     task["last_update"] = timestamp
     task["next"] = message
-    append_log({"ts": timestamp, "agent": actor, "type": "note", "task_id": task_id, "message": message})
+    append_log(event)
 
 
 def command_reopen(state: dict[str, Any], args: list[str]) -> None:
@@ -8125,6 +8380,11 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     mark_blockers_resolved(state, task_id)
     mark_handoffs_done(state, task_id)
 
+    event = task_command_event(
+        task, timestamp=timestamp, actor=actor, kind="reopen", message=message,
+        reason=reason, category=category, review_churn=is_churn,
+    )
+    event_ref = {key: event[key] for key in ("event_schema_version", "event_id", "event_version")}
     if actor == reviewer and owner and owner != reviewer:
         try:
             current_reopen_count = max(0, int(task.get("review_reopen_count", 0) or 0))
@@ -8139,10 +8399,13 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
             review_reopen_count = current_reopen_count
             task["review_reopen_count"] = current_reopen_count
 
-        raw_history = task.get("review_reopen_history")
-        review_reopen_history = list(raw_history) if isinstance(raw_history, list) else []
+        raw_history = task.get("review_reopen_history", [])
+        if not isinstance(raw_history, list):
+            raise SystemExit("Invalid review_reopen_history; refusing to overwrite event evidence")
+        review_reopen_history = list(raw_history)
         review_reopen_history.append(
             {
+                **event_ref,
                 "count": review_reopen_count,
                 "at": timestamp,
                 "by": reviewer,
@@ -8153,9 +8416,10 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
                 "is_churn": is_churn,
             }
         )
-        task["review_reopen_history"] = review_reopen_history[-20:]
+        task["review_reopen_history"] = review_reopen_history
         state.setdefault("handoffs", []).append(
             {
+                **event_ref,
                 "task_id": task_id,
                 "from": reviewer,
                 "to": owner,
@@ -8164,19 +8428,8 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
                 "created_at": timestamp,
             }
         )
-    append_log(
-        {
-            "ts": timestamp,
-            "agent": actor,
-            "type": "reopen",
-            "task_id": task_id,
-            "message": message,
-            "reason": reason,
-            "category": category,
-            "review_reopen_count": task.get("review_reopen_count", 0),
-            "review_churn": is_churn,
-        }
-    )
+    event["review_reopen_count"] = task.get("review_reopen_count", 0)
+    append_log(event)
 
 
 def review_submission_source_evidence(identity: Any) -> dict[str, Any]:

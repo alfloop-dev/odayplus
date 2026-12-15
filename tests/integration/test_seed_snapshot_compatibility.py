@@ -13,14 +13,16 @@ Scope boundary:
 
 from __future__ import annotations
 
-import hashlib
+import importlib.util
 import json
 import sqlite3
+import sys
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -143,14 +145,29 @@ def opening_sqlite_conn():
     conn.close()
 
 
+_READBACK_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py"
+)
+
+
+@lru_cache(maxsize=1)
+def _load_readback_module():
+    spec = importlib.util.spec_from_file_location(
+        "odp_simulated_history_readback_compat", _READBACK_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _content_addressed_snapshot_id(
     merchant: str, records: Sequence[dict[str, str]]
 ) -> uuid.UUID:
-    """Derive #1899's order-independent content-addressed opening snapshot UUID."""
-    ordered = sorted(records, key=lambda row: row["store_id"])
-    payload = json.dumps(ordered, sort_keys=True).encode("utf-8")
-    digest = hashlib.sha256(payload).hexdigest()
-    return uuid.uuid5(uuid.NAMESPACE_URL, f"odayplus/simulated-store-opening/{merchant}/{digest}")
+    """Delegate to shared content-addressed opening snapshot derivation."""
+    return _load_readback_module().content_addressed_opening_snapshot_id(merchant, records)
 
 
 def _opening_record(
@@ -1103,3 +1120,150 @@ def test_seed_model_names_round_trip_through_existing_mlflow_adapter(
     assert raw.tags["oday.model_version.source_run_id"] == candidate.run_id
     assert raw.run_id == raw.tags["oday.model_version.mlflow_run_id"]
     remote_bound.validate_production_model_version(registered)
+
+
+def test_sitescore_1899_and_forecast_specs_share_opening_and_identity_rules_without_forced_pairing() -> None:
+    readback = _load_readback_module()
+    forecast_spec = readback.forecast_simulated_spec()
+    sitescore_spec = readback.sitescore_1899_simulated_spec()
+
+    assert sitescore_spec.merchant_source_id == MERCHANT_SITESCORE
+    assert sitescore_spec.store_count == 360
+    assert sitescore_spec.opening_baseline_count == 280
+    assert sitescore_spec.as_of == datetime(2026, 10, 14, 0, 0, tzinfo=UTC)
+    assert forecast_spec.is_comparison_only is False
+    assert sitescore_spec.is_comparison_only is True
+    with pytest.raises(readback.SimulatedDataValidationError, match="COMPARISON_ONLY_SPEC"):
+        sitescore_spec.to_synthetic_config_kwargs()
+
+    sitescore_tenant = sitescore_spec.tenant_id
+    records = [
+        _opening_record(
+            tenant_id=sitescore_tenant,
+            store_id=store_id_for_place(pid),
+            opened_on="2026-03-10",
+        )
+        for pid in readback.expected_store_source_ids(MERCHANT_SITESCORE, 3)
+    ]
+    validated = readback.validate_simulated_opening_records(MERCHANT_SITESCORE, records)
+    assert validated["label"] == "SIMULATED"
+    assert validated["record_count"] == 3
+    assert validated["snapshot_id"] == str(
+        _content_addressed_snapshot_id(MERCHANT_SITESCORE, records)
+    )
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="NON_SIMULATED_OPENING_AUTHORITY"):
+        readback.validate_simulated_opening_records(
+            MERCHANT_SITESCORE,
+            [dict(records[0], authority_type="OFFICIAL_REGISTRY")],
+        )
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="TENANT_OWNERSHIP_MISMATCH"):
+        readback.validate_simulated_opening_records(
+            MERCHANT_SITESCORE,
+            [dict(records[0], tenant_id=str(forecast_spec.tenant_id))],
+        )
+
+    comparison = readback.compare_store_populations(
+        forecast_spec,
+        readback.expected_store_source_ids(forecast_spec.merchant_source_id, forecast_spec.store_count),
+        sitescore_spec,
+        readback.expected_store_source_ids(sitescore_spec.merchant_source_id, sitescore_spec.store_count),
+    )
+    assert comparison["label"] == "SIMULATED"
+    assert comparison["forced_pairing_forbidden"] is True
+    assert comparison["mappable_count"] == 0
+    assert comparison["mappable_stores"] == []
+    assert len(comparison["left"]["store_inventory"]) == 10
+    assert len(comparison["right"]["store_inventory"]) == 360
+    assert all(
+        row.get("source_store_id") and row.get("store_id")
+        for row in comparison["right"]["store_inventory"]
+    )
+    assert "DIFFERENT_TENANT_IDENTITY" in comparison["non_mappable_reasons"]
+    assert "NO_SHARED_OPENING_SNAPSHOT" in comparison["non_mappable_reasons"]
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="FORCED_PAIRING_FORBIDDEN"):
+        readback.compare_store_populations(
+            forecast_spec,
+            readback.expected_store_source_ids(forecast_spec.merchant_source_id, 2),
+            sitescore_spec,
+            readback.expected_store_source_ids(sitescore_spec.merchant_source_id, 2),
+            allow_forced_pairing=True,
+        )
+
+
+def test_simulated_opening_validation_delegates_to_canonical_store_opening_rules() -> None:
+    readback = _load_readback_module()
+    sitescore_spec = readback.sitescore_1899_simulated_spec()
+    sitescore_tenant = sitescore_spec.tenant_id
+    place_ids = readback.expected_store_source_ids(MERCHANT_SITESCORE, 2)
+    base_records = [
+        _opening_record(
+            tenant_id=sitescore_tenant,
+            store_id=store_id_for_place(pid),
+            opened_on="2026-03-10",
+        )
+        for pid in place_ids
+    ]
+
+    # Empty batch and duplicate store_id fail closed.
+    with pytest.raises(readback.SimulatedDataValidationError, match="INVALID_OPENING_RECORD"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [])
+
+    with pytest.raises(readback.SimulatedDataValidationError, match="DUPLICATE_OPENING_STORE"):
+        readback.validate_simulated_opening_records(
+            MERCHANT_SITESCORE, [base_records[0], dict(base_records[0])]
+        )
+
+    # Missing opened_on, invalid date, inferred_from_created_at=True, timestamp copy, and unapproved source
+    # must all fail via apps.data_platform.store_opening.validate_store_opening_record.
+    missing_opened = {k: v for k, v in base_records[0].items() if k != "opened_on"}
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="Missing authoritative opened_on date"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [missing_opened])
+
+    invalid_opened = {**base_records[0], "opened_on": "not-a-date"}
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="Invalid ISO opening date"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [invalid_opened])
+
+    inferred = {**base_records[0], "inferred_from_created_at": True}
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="never be inferred"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [inferred])
+
+    timestamp_copy = {
+        **base_records[0],
+        "opened_on": "2026-03-10T00:00:00Z",
+        "created_at": "2026-03-10T00:00:00Z",
+    }
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="matches raw created_at"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [timestamp_copy])
+
+    unapproved_source = {**base_records[0], "source_id": "simulated_dev_seed"}
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="Unapproved source identity"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, [unapproved_source])
+
+    conflicting_snapshots = [
+        {**base_records[0], "snapshot_id": str(uuid.uuid4())},
+        {**base_records[1], "snapshot_id": str(uuid.uuid4())},
+    ]
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="Conflicting snapshot_id"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, conflicting_snapshots)
+
+
+def test_simulated_opening_snapshot_is_bound_to_content_without_derived_id() -> None:
+    readback = _load_readback_module()
+    records = [
+        _opening_record(
+            tenant_id=tenant_id_for_merchant(MERCHANT_SITESCORE),
+            store_id=store_id_for_place(pid),
+            opened_on="2026-03-10",
+        )
+        for pid in readback.expected_store_source_ids(MERCHANT_SITESCORE, 2)
+    ]
+    original = readback.validate_simulated_opening_records(MERCHANT_SITESCORE, records)
+    bound = [dict(row, snapshot_id=original["snapshot_id"]) for row in records]
+    assert readback.content_addressed_opening_snapshot_id(MERCHANT_SITESCORE, bound) == uuid.UUID(original["snapshot_id"])
+    assert readback.validate_simulated_opening_records(MERCHANT_SITESCORE, bound) == original
+    bound[0]["opened_on"] = "2026-03-11"
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="does not match content"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, bound)
