@@ -1424,8 +1424,12 @@ def test_readback_cli_full_replay_on_isolated_postgresql(
 
     def _correct_source_before_replay(argv: list[str]) -> int:
         if "--no-resume" in argv and not corrected:
-            order = next(
-                doc for doc in databases[0]["orders"].documents if doc["state"] == "TRADE_SUCCESS"
+            # The newest order only feeds labels. Correcting an older day would also
+            # make later origins' features mature after their labels, which
+            # expand_forecast_horizon_rows refuses before any receipt exists.
+            order = max(
+                (doc for doc in databases[0]["orders"].documents if doc["state"] == "TRADE_SUCCESS"),
+                key=lambda doc: doc["createdAt"],
             )
             order["amount"] += 1
             corrected.append(str(order["_id"]))
