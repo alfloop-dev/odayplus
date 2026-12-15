@@ -3029,12 +3029,15 @@ def worktree_takeover_refusal(
     commits themselves changes its answer -- not an elapsed retry window, and
     not a reassignment.
 
-    A fleet that names no worktree root leases no worktrees at all, so there
-    is nothing about the candidate to judge unless a refusal is on record.
+    Branch, commit and protection come from the canonical record, under the
+    fleet's worktree root. Where either does not exist -- no root configured,
+    or a task map that is not the board's -- there is nothing to judge, and
+    only a refusal already on record holds the candidate back. The supervisor
+    reads its task map from that same board, so its candidates are all judged.
     """
-    if (
+    if _worktree_lease_block_entry(state, task) is None and (
         not worker_workspace.worker_worktree_settings(config)["root_configured"]
-        and _worktree_lease_block_entry(state, task) is None
+        or worker_workspace.canonical_task_record(config, str(task.get("id") or "")) is None
     ):
         return None
     request = DeliveryRequest(
