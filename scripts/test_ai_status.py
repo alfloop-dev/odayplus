@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import io
 import json
 import os
@@ -9434,6 +9435,279 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                 self.assertEqual(
                     self.replayed_handoff_targets(), [h["to"] for h in kept if h["status"] == "pending"]
                 )
+
+    # -- a review handoff an older assign left with the former reviewer ------
+
+    FORMER, CURRENT = "Antigravity2", "Codex2"
+
+    def submitted(self, reviewer: str = FORMER, *, owner: str = "Claude") -> dict[str, Any]:
+        """The real `submit_review` of a real Git range that Codex wrote and `owner` finalizes."""
+        source = SourceAuthorReviewIndependenceTests()
+        source.TASK_ID, source.BRANCH = self.TASK_ID, f"task/{self.TASK_ID}"
+        source.write_source_range("Codex")
+        self.addCleanup(source.doCleanups)
+        for patch in source.repo_patches(actor=owner):
+            # This class has its own runtime config, and names the actor per command.
+            if getattr(patch, "attribute", "status_runtime_config") != "status_runtime_config":
+                patch.start()
+                self.addCleanup(patch.stop)
+        self.head = source.head
+        self.assign(owner, reviewer)
+        self.only_this_task()
+        self.run_as(owner, "submit_review", self.TASK_ID, "4242", "PR #4242 is open against dev")
+        (sent,) = self.pending()
+        self.assertEqual((sent["from"], sent["to"], sent["status"]), (owner, reviewer, "pending"))
+        return sent
+
+    def run_as(self, actor: str, *args: str) -> dict[str, Any]:
+        with mock.patch.dict(os.environ, {"AI_NAME": actor}, clear=False):
+            self.assertEqual(ai_status.main(["ai_status.py", *args]), 0)
+        return ai_status.load_state()
+
+    def older_assign(self, owner: str, reviewer: str) -> dict[str, Any]:
+        """`assign` as it was before it settled any handoff: only the actors change."""
+        with mock.patch.object(ai_status, "retire_superseded_assignment_handoffs", return_value={}):
+            return self.assign(owner, reviewer)
+
+    def left_behind(self) -> dict[str, Any]:
+        sent = self.submitted()
+        state = self.older_assign("Claude", self.CURRENT)
+        self.assertEqual(self.task(state)["reviewer"], self.CURRENT)
+        self.assertEqual(self.pending(state), [sent])
+        return sent
+
+    def settled(self, sent: dict[str, Any], replaced_by: str = CURRENT) -> dict[str, Any]:
+        return {**self.held(sent, "reviewer", replaced_by), "status": "done", "resolved_at": "2026-12-14T14:00:00Z"}
+
+    def subject_handoffs(self, state: dict[str, Any]) -> list[dict[str, Any]]:
+        return [h for h in state["handoffs"] if h["task_id"] == self.TASK_ID]
+
+    def test_a_left_behind_review_handoff_outlives_syncs_until_the_assignment_is_repeated(self) -> None:
+        sent = self.left_behind()
+        for _round in range(3):
+            self.assertEqual(self.pending(self.sync()), [sent])
+            self.assertEqual(self.replayed_handoff_targets(), [self.FORMER])
+
+        before = self.task()
+        state = self.assign("Claude", self.CURRENT)
+        self.assertEqual(self.subject_handoffs(state), [self.settled(sent)])
+        self.assertEqual(self.replayed_handoff_targets(), [])
+        self.assertEqual([e for e in ai_status.load_logs() if e["type"] == "assign"][-1]["superseded_handoffs"], [
+            {"from": "Claude", "to": self.FORMER, "created_at": sent["created_at"], "role": "reviewer"}
+        ])
+        # The submission is the candidate's evidence, not the handoff's.
+        for field in ("status", "review_submission", "pr_number", "branch"):
+            self.assertEqual(self.task(state)[field], before[field])
+        self.assertEqual(self.subject_handoffs(self.assign("Claude", self.CURRENT)), [self.settled(sent)])
+        self.assertNotIn("superseded_handoffs", ai_status.load_logs()[-1])
+
+    def test_three_rounds_and_restarts_launch_only_the_current_reviewer_once(self) -> None:
+        for left_behind in (False, True):
+            for events_on, handoffs in ((True, True), (True, False), (False, False)):
+                for watcher_state in ("kept", "lost"):
+                    with self.subTest(left_behind=left_behind, events=events_on, watch_handoffs=handoffs,
+                                      watcher_state=watcher_state):
+                        self.fresh()
+                        if left_behind:
+                            self.left_behind()
+                        else:
+                            self.submitted()
+                        config = self.scan_config(handoffs=handoffs)
+                        config["events"]["enqueue_runtime_events"] = events_on
+                        self.assign("Claude", self.CURRENT)
+                        runtime = self.runtime_state.load_runtime_state(config)
+
+                        launched: list[Any] = []
+                        for _round in range(3):
+                            self.sync()
+                            self.tick(config, runtime, launched)
+                        restarted = json.loads(json.dumps(runtime))
+                        if watcher_state == "lost":
+                            for key in ("initialized_at", "tasks", "pending_handoff_keys", "seen_event_keys"):
+                                restarted.pop(key, None)
+                        for _round in range(3):
+                            self.sync()
+                            self.tick(config, restarted, launched, replay=True)
+                        self.assertEqual(self.launched_agents(launched), [self.CURRENT])
+                        self.assertEqual(launched[0].reason, "review_ready_dispatch")
+                        self.assertNotIn(
+                            self.FORMER, [e["target_display_name"] for e in self.runtime_state.load_event_queue(config)]
+                        )
+                        self.assertEqual(self.task()["review_submission"]["remote_sha"], self.head)
+
+    def test_a_former_reviewer_is_recognised_whatever_followed(self) -> None:
+        for name, earlier, pair in (
+            ("two_reviewers_ago", self.CURRENT, ("Claude", "Antigravity4")),
+            ("former_reviewer_now_owns", self.CURRENT, (self.FORMER, self.CURRENT)),
+        ):
+            with self.subTest(case=name):
+                self.fresh()
+                sent = self.submitted()
+                self.older_assign("Claude", earlier)
+                state = self.assign(*pair)
+                self.assertEqual(self.subject_handoffs(state), [self.settled(sent, pair[1])])
+
+    def test_a_handoff_without_matching_evidence_stays_pending_and_says_why(self) -> None:
+        def submission_event(change: Any) -> Any:
+            def edit(_state: dict[str, Any], _task: dict[str, Any]) -> None:
+                kept: list[dict[str, Any]] = []
+                for entry in ai_status.load_logs():
+                    kept.extend(change(entry) if entry["type"] == "review_submission" else [entry])
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in kept), encoding="utf-8")
+            return edit
+
+        def submission(**fields: Any) -> Any:
+            return lambda _state, task: task["review_submission"].update(fields)
+
+        def handoff(**fields: Any) -> Any:
+            return lambda state, _task: state["handoffs"][-1].update(fields)
+
+        cases: dict[str, tuple[Any, str]] = {
+            "event_rotated_out": (submission_event(lambda e: []), "holds 0 review submissions"),
+            "event_recorded_twice": (submission_event(lambda e: [e, e]), "holds 2 review submissions"),
+            "event_of_another_task": (submission_event(lambda e: [{**e, "task_id": "ODP-OTHER"}]), "holds 0"),
+            "event_without_submission": (submission_event(lambda e: [{**e, "submission": None}]), "holds 0"),
+            "other_addressee": (handoff(to="Antigravity4"), "holds 0"),
+            "other_sender": (handoff(**{"from": "Codex"}), "holds 0"),
+            "other_time": (handoff(created_at="2026-12-14T13:00:00Z"), "holds 0"),
+            "other_message": (handoff(message="please look"), "holds 0"),
+            "newer_head": (submission(remote_sha="9" * 40, source_head="9" * 40), "sent for remote_sha"),
+            "other_base": (submission(source_base="9" * 40), "sent for source_base"),
+            "other_authors": (submission(source_authors=["Claude"]), "sent for source_authors"),
+            "other_pr": (submission(pr_number=4243), "sent for pr_number 4242"),
+            "other_branch": (submission(branch="task/OTHER"), "sent for branch"),
+            "task_moved_to_another_pr": (lambda _s, task: task.update(pr_number=4243), "names pr_number 4243"),
+            "task_retargeted": (lambda _s, task: task.update(branch="task/OTHER"), "names branch 'task/OTHER'"),
+            "no_submission": (lambda _s, task: task.pop("review_submission"), "no review submission"),
+        }
+        for name, (edit, reason) in cases.items():
+            with self.subTest(case=name):
+                self.fresh()
+                self.left_behind()
+                self.edit_state(edit)
+                before = self.pending()
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    state = self.assign("Claude", self.CURRENT)
+                self.assertEqual(self.pending(state), before)
+                (reported,) = [e for e in ai_status.load_logs() if e["type"] == "assign"][-1]["unproven_handoffs"]
+                self.assertEqual(reported["to"], before[0]["to"])
+                self.assertIn(reason, reported["reason"])
+                self.assertIn(reported["reason"], output.getvalue())
+
+    def test_a_reviewer_who_wrote_the_submission_does_not_take_the_former_ones_place(self) -> None:
+        sent = self.submitted()
+        self.older_assign("Claude", "Codex")
+        state = self.assign("Claude", "Codex")
+        self.assertEqual(self.pending(state), [sent])
+        self.assertIn("is itself a source author", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+        # An independent reviewer does, through the same command.
+        self.assertEqual(self.subject_handoffs(self.assign("Claude", self.CURRENT)), [self.settled(sent)])
+
+    def test_handoffs_of_other_origins_are_not_taken_for_the_submitted_one(self) -> None:
+        # Asked again by `re_review`: no submission was recorded with it.
+        self.submitted()
+        self.run_as("Claude", "re_review", self.TASK_ID, "Look again")
+        again = self.pending()
+        self.older_assign("Claude", self.CURRENT)
+        self.assertEqual(self.pending(self.assign("Claude", self.CURRENT)), again)
+        self.assertIn("holds 0 review submissions", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+
+        # The current pair's own handoffs are neither touched nor reported.
+        for sender, to in ((self.CURRENT, "Claude"), ("Claude", self.CURRENT)):
+            with self.subTest(sender=sender, to=to):
+                self.fresh()
+                sent = self.left_behind()
+                current = self.handoff(sender, to)
+                state = ai_status.load_state()
+                state["handoffs"].append(dict(current))
+                audit = ai_status.retire_superseded_assignment_handoffs(
+                    state, self.task(state), previous_owner="Claude", previous_reviewer=self.CURRENT,
+                    actor="Orchestrator", timestamp="2026-12-14T14:00:00Z",
+                )
+                self.assertEqual(self.subject_handoffs(state), [self.settled(sent), current])
+                self.assertNotIn("unproven_handoffs", audit)
+
+    def test_a_former_reviewer_still_holding_the_work_keeps_the_handoff_without_being_woken(self) -> None:
+        for hold, owner, former in (
+            ("live_run", "Claude", self.FORMER),
+            ("open_approval", "Antigravity4", "Claude2"),  # only this provider can resume a session
+            ("helper_lease", "Claude", self.FORMER),
+        ):
+            with self.subTest(hold=hold):
+                self.fresh()
+                sent = self.submitted(former, owner=owner)
+                self.older_assign(owner, self.CURRENT)
+                approval_id = None
+                if hold == "helper_lease":
+                    self.edit_state(lambda _state, task, former=former, owner=owner: task.update(helper_execution_lease={
+                        "claimed_by": former, "original_owner": owner, "generation": 1,
+                        "lease_expires_at": "2099-01-01T00:00:00Z",
+                    }))
+                else:
+                    run = self.exited_waiting_run(former, session_id="sess-1")
+                    if hold == "live_run":
+                        run.update(status="running", pid=os.getpid())
+                    self.write_workers({"r": run})
+                    approval_id = self.request_approval(former) if hold == "open_approval" else None
+                for state in (self.assign(owner, self.CURRENT), self.sync(), self.assign(owner, self.CURRENT)):
+                    self.assertEqual(self.pending(state), [self.held(sent, "reviewer", self.CURRENT)])
+                    self.assertEqual(self.replayed_handoff_targets(), [])
+                if approval_id:
+                    config = ai_status.status_runtime_config()
+                    self.assertEqual(
+                        [i["approval_id"] for i in self.approval_queue.list_pending(config)["pending"]], [approval_id]
+                    )
+                    self.approval_queue.resolve_approval(config, approval_id, decision="deny")
+                self.write_workers({})
+                self.edit_state(lambda _state, task: task.pop("helper_execution_lease", None))
+                self.assertEqual(self.subject_handoffs(self.assign(owner, self.CURRENT)), [self.settled(sent)])
+
+    def test_merge_group_recovery_keeps_its_route_and_cause_beside_a_left_behind_handoff(self) -> None:
+        for cause_to in (self.FORMER, self.CURRENT):
+            with self.subTest(cause_to=cause_to):
+                self.fresh()
+                sent = self.left_behind()
+                route = {"head": self.head, "pr_number": 4242, "at": "2026-12-14T12:00:00Z"}
+                cause = self.handoff(
+                    "Orchestrator", cause_to, reason=ai_status.MERGE_GROUP_FAILURE_HANDOFF_REASON, run_id=7,
+                    queue_ref="refs/heads/gh-readonly-queue/dev/pr-4242-" + "3" * 40, head_sha="2" * 40,
+                    pr_number=4242, source_head=self.head,
+                )
+
+                def recovering(
+                    state: dict[str, Any], task: dict[str, Any], route: Any = route, cause: Any = cause
+                ) -> None:
+                    task.update(merge_route=dict(route))
+                    state["handoffs"].append(dict(cause))
+
+                self.edit_state(recovering)
+                for state in (self.assign("Claude", self.CURRENT), self.sync()):
+                    # Closing the first would make an ambiguous recovery a licensed one.
+                    self.assertEqual(self.pending(state), [self.held(sent, "reviewer", self.CURRENT), cause])
+                    self.assertEqual(self.task(state)["merge_route"], route)
+                    self.assertIsNone(ai_status.merge_group_recovery_cause(self.task(state), state["handoffs"]))
+                reported = [e for e in ai_status.load_logs() if e["type"] == "assign"][-1].get("unproven_handoffs", [])
+                self.assertEqual(
+                    [r["reason"] for r in reported],
+                    ["it is a merge_group_failure handoff, not one a review submission sent"]
+                    if cause_to == self.FORMER else [],
+                )
+
+    def test_an_approved_head_keeps_its_signature_and_finalize_handoff(self) -> None:
+        sent = self.left_behind()
+        state = self.run_as(self.CURRENT, "approve", self.TASK_ID, "Independent review passed")
+        approved = self.task(state)
+        self.assertEqual((approved["status"], approved["approved_head"]), ("review_approved", self.head))
+        finalize = self.pending(state)
+        self.assertEqual([(h["from"], h["to"]) for h in finalize], [(self.CURRENT, "Claude")])
+        self.assertNotIn(sent, self.pending(state))
+
+        state = self.assign("Claude", self.CURRENT)
+        self.assertEqual(self.pending(state), finalize)
+        changed = {"title", "next", "last_update"}
+        self.assertEqual({k: v for k, v in self.task(state).items() if k not in changed},
+                         {k: v for k, v in approved.items() if k not in changed})
+        self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
 
     def test_review_and_human_approval_records_are_neither_copied_nor_consumed(self) -> None:
         self.assign(self.OLD)

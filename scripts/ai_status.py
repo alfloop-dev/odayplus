@@ -7643,6 +7643,56 @@ def live_handoff_holder(task: dict[str, Any], agent_name: str) -> bool:
     )
 
 
+def former_review_handoff_gap(
+    task: dict[str, Any], handoff: dict[str, Any], logs: list[dict[str, Any]]
+) -> str | None:
+    """Why `handoff` is not provably the one `submit_review` sent for the current submission, or None.
+
+    `submit_review` writes its handoff and a `review_submission` event in one
+    transaction, so that event is the original record of whom the handoff
+    addressed, in which role, and for which PR, branch and head. A different
+    addressee proves none of that. The submission it names has to be the one
+    the task still carries, and the current reviewer has to be independent of
+    it, or nobody has taken the former reviewer's place.
+    """
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict) or not submission:
+        return "the task has no review submission it could belong to"
+    if handoff.get("reason"):
+        return f"it is a {handoff['reason']} handoff, not one a review submission sent"
+    sent = [
+        entry["submission"]
+        for entry in logs
+        if isinstance(entry, dict)
+        and entry.get("type") == "review_submission"
+        and entry.get("task_id") == task["id"]
+        and entry.get("ts") == handoff.get("created_at")
+        and entry.get("agent") == handoff.get("from")
+        and isinstance(entry.get("submission"), dict)
+        # A recovery publication sends no handoff of its own.
+        and not entry.get("merge_group_recovery_publication")
+        and entry.get("message")
+        == f"Submitted PR #{entry['submission'].get('pr_number')} to {handoff.get('to')}: {handoff.get('message')}"
+    ]
+    if len(sent) != 1:
+        return f"the activity log holds {len(sent)} review submissions that could have sent it, not exactly one"
+    for field in (
+        "pr_number", "branch", "base_branch", "remote_sha", "source_base", "source_head", "source_authors",
+        "submitted_by",
+    ):
+        if sent[0].get(field) != submission.get(field):
+            return (
+                f"it was sent for {field} {sent[0].get(field)!r}, "
+                f"but the current submission has {submission.get(field)!r}"
+            )
+    for field in ("pr_number", "branch"):
+        if task.get(field) != submission.get(field):
+            return f"the task names {field} {task.get(field)!r}, but its submission has {submission.get(field)!r}"
+    return review_source_independence_block_reason(
+        task, task.get("reviewer"), str(submission.get("remote_sha") or "")
+    )
+
+
 def retire_superseded_assignment_handoffs(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -7658,8 +7708,11 @@ def retire_superseded_assignment_handoffs(
     write that moves a task; this is that rule for `assign`. A pending handoff is
     closed only when its addressee provably lost the role it was sent for: this
     assignment replaced them, an earlier one did and recorded it on the handoff,
-    or they are the successor of a recorded transfer and hold neither role now
-    (what an older `assign` left behind). Any other addressee stays pending.
+    or an older `assign` left it behind: they are the successor of a recorded
+    transfer and hold neither role now, or `submit_review` recorded sending it
+    to them as reviewer of the submission the task still carries. Any other
+    addressee stays pending; one who holds neither role is reported as
+    `unproven_handoffs` with the reason.
 
     The replaced handoffs of a live holder, and those a merge_group recovery is
     judged by, are kept as `superseded` instead of closed: the record and its
@@ -7697,6 +7750,7 @@ def retire_superseded_assignment_handoffs(
 
     audit: dict[str, Any] = {}
     transfer_unsettled = False
+    logs: list[dict[str, Any]] | None = None
     for handoff in state.get("handoffs", []):
         if handoff.get("task_id") != task_id or handoff.get("status") == "done":
             continue
@@ -7717,6 +7771,21 @@ def retire_superseded_assignment_handoffs(
             role = replaced.get(target)
             if role is None and is_transfer and target not in holders.values():
                 role = "owner"
+            if role is None and target != reviewer:
+                if logs is None:
+                    logs = load_logs()
+                gap = former_review_handoff_gap(task, handoff, logs)
+                if gap is None:
+                    role = "reviewer"
+                elif target != owner:
+                    audit.setdefault("unproven_handoffs", []).append(
+                        {
+                            "from": handoff.get("from"),
+                            "to": handoff.get("to"),
+                            "created_at": handoff.get("created_at"),
+                            "reason": gap,
+                        }
+                    )
             if role is not None:
                 handoff["superseded_by_assignment"] = {
                     "role": role,
@@ -7952,6 +8021,8 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         "message": f"Assigned {task_id} to {owner} with reviewer {reviewer}",
         **superseded_audit,
     }
+    for kept in superseded_audit.get("unproven_handoffs", []):
+        print(f"Kept pending handoff {kept['from']} -> {kept['to']} of {task_id}: {kept['reason']}")
     if clearing_optional_pin and previous_optional_pin is not None:
         log_entry.update(
             {
