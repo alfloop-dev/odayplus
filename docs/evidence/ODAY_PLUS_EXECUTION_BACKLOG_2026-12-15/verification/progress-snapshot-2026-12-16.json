@@ -1,0 +1,1722 @@
+{
+  "schema": "oday-progress-review.v1",
+  "document_date": "2026-12-16",
+  "timezone": "Asia/Taipei",
+  "authoritative_task_registry": false,
+  "dispatch_performed": false,
+  "baselines": {
+    "alfloop-dev/odayplus": "72da41adccb63f44180f220e9f519ad96d844784",
+    "alfloop-dev/oday-data-platform": "e6a4c59ec83d6bf840a4021768b8d27d29ae814d"
+  },
+  "source_pr1963_head": "053298ba016ec3f4a84f00023357e1ea3d468b01",
+  "work_item_count": 36,
+  "new_specific_gaps": [
+    {
+      "gap_id": "W14-90D-MATURITY",
+      "parent_work_item": "W14",
+      "status": "confirmed_static_and_prior_PR_reproduction",
+      "title": "90日成熟標籤須核對店齡及觀測窗",
+      "owned_paths": [
+        "models/sitescore/opening_outcome.py",
+        "tests/models/test_sitescore_opening_outcome.py",
+        "docs/evidence/models/sitescore_gate2_receipt.json",
+        "docs/evidence/models/sitescore/human-data-gate/DATA_HANDBACK.json"
+      ],
+      "next_actions": [
+        "沿同一成熟度定義修正90d admission與receipt verifier",
+        "同步已提交收據和DATA_HANDBACK的schema/定義",
+        "保留M6/M12與合法零營收回歸"
+      ],
+      "acceptance": [
+        "不滿90日或日期矛盾不得算成熟",
+        "已提交檔案round-trip驗證一致"
+      ],
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1981#issuecomment-7763115867",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/sitescore/opening_outcome.py#L1184-L1240"
+      ],
+      "notes": "此輪未執行反例；有原PR的先前重現敘述及當前source確認。需原owner/規格一併處理，不自行更改正式收據。"
+    },
+    {
+      "gap_id": "W20-SOURCE-QUALITY",
+      "parent_work_item": "W20",
+      "status": "confirmed_static_and_existing_test",
+      "title": "將資料品質欄位由正式loader送進snapshot與admission",
+      "owned_paths": [
+        "models/model_ready/contracts.py",
+        "models/model_ready/storage.py",
+        "product_ops/modeling/release.py",
+        "tests/integration/test_model_training_release.py"
+      ],
+      "next_actions": [
+        "沿原ModelSpec.required_columns/source投影帶入已量測data_quality_score/confidence",
+        "處理缺測/過期品質的明示語意並取消默認1.0誤認",
+        "更新既有known-gap測試為品質不可被丟棄的回歸"
+      ],
+      "acceptance": [
+        "來源0.4不會成snapshot1.0",
+        "沒有品質值的列維持unmeasured，不宣稱通過品質門檻"
+      ],
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L4554-L4608",
+        "https://github.com/alfloop-dev/odayplus/pull/1970#issuecomment-7724741878"
+      ],
+      "notes": "此輪僅讀既有測試與source；沒有重跑或新增測試。"
+    },
+    {
+      "gap_id": "W20-VALIDATION-IDENTITY",
+      "parent_work_item": "W20",
+      "status": "confirmed_shared_owner_contract_gap_static_only",
+      "title": "發布/註冊共用owner補齊ValidationRun模型與版本綁定",
+      "owned_paths": [
+        "modules/learninghub/application/release.py",
+        "tests/integration/test_learninghub_release.py",
+        "modules/learninghub/tests/test_backtest_release_gate.py",
+        "tests/integration/test_model_registry_artifacts.py"
+      ],
+      "next_actions": [
+        "在原共用規則比對ModelVersion、ModelCard、ValidationRun的model_name/model_version/dataset",
+        "register與release前共用該規則，不新增registry或發布流程",
+        "延伸既有一致性回歸至寫入/發布前拒絕，保留GET/runtime既有防線"
+      ],
+      "acceptance": [
+        "同snapshot的跨模型/版本validation不被共用owner接納",
+        "合法正常API註冊、發布、回滾與恢復仍通過"
+      ],
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L419-L463",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L2306-L2346",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/learninghub.py#L405-L454",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/learninghub.py#L675-L707",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py#L1156-L1269",
+        "https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902"
+      ],
+      "notes": "正常POST會自行建立匹配的validation；此處為service/持久化邊界一致性不足，不宣稱可由任意外部請求利用。現有測試驗存後讀回，未見同snapshot跨version在register/release前拒絕覆蓋。本輪沒有執行漏洞再現或正式環境操作。"
+    },
+    {
+      "gap_id": "W21-PRICEOPS-AUDIT-REASON",
+      "parent_work_item": "W21",
+      "status": "confirmed_static_and_PR_handoff",
+      "title": "PriceOps四個動作的audit保留真正理由",
+      "owned_paths": [
+        "apps/api/app/routes/priceops.py",
+        "modules/priceops/domain/pricing.py",
+        "delivery_toolchain/e2e/live_business_journeys.py"
+      ],
+      "next_actions": [
+        "先由原PriceOps owner確認既有測試檔責任，沿_transition_plan/_record_audit補reason來源",
+        "比對plan.status_history、correlation、action、idempotency與audit事件",
+        "接回W21 Growth既有驗收，不建第二套audit"
+      ],
+      "acceptance": [
+        "simulate/optimize/activate/approve各有同筆狀態轉移理由可讀回",
+        "重放不產生新的動作或變造理由",
+        "既有journey audit:price_action讀回通過"
+      ],
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1930",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/priceops.py#L1691-L1714",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/priceops/domain/pricing.py#L351-L361"
+      ],
+      "notes": "模擬六旅程的現用 API 阻塞。owned_paths 是建議切片，不是已登記任務；沿既有 PriceOps API/contract 測試補覆蓋，避免先杜撰不存在的測試路徑。"
+    }
+  ],
+  "work_items": [
+    {
+      "work_item_id": "W01",
+      "observed_status": "統一模擬資料契約已在 dev；#1960 補完相同來源/內容完整重投時保留觀測時鐘與 snapshot 冪等，#1958 補完 280→360 店 opening lineage。不可再列為沒有生成器或尚未有來源對帳。",
+      "current_gap": "尚未取得 Forecast、SiteScore/HeatZone、財務、決策共用同一批資料版本的完整產品讀回。10 店交易 cohort、360 店 opening-only cohort、每模型 3 列 registry 測試資料是三種不同分母；不能互相代替。",
+      "evidence_level": {
+        "code": "已合併；隔離資料對帳有既有收據",
+        "runtime": "跨模組同批次正式環境讀回未證明",
+        "model_quality": "未聲稱真實業績準確度"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1932",
+        "https://github.com/alfloop-dev/odayplus/pull/1943",
+        "https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611",
+        "https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py"
+      ]
+    },
+    {
+      "work_item_id": "W02",
+      "observed_status": "#1960 已合併；既有工作卡已記錄結案。53 項隔離 PostgreSQL 測試及兩組完整重投均有收據；3 店×240 日的 4/8/12/24 週列數為 493/409/325/73，冪等 18/18。",
+      "current_gap": "4/8/12/24 週與觀測語意交付不重開。另有已揭露的歷史中段訂單更正使整批 Forecast 載入被成熟度規則拒絕的處理範圍；最新 dev 沒看到此路徑的後續修改。這是更正策略/可用性缺口，不是 24 週資料又未完成。",
+      "evidence_level": {
+        "code": "已合併且原卡工程範圍已結案",
+        "runtime": "隔離 PostgreSQL 已驗；此輪未重跑",
+        "model_quality": "僅模擬資料工程證據"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611",
+        "https://github.com/alfloop-dev/odayplus/pull/1941",
+        "https://github.com/alfloop-dev/odayplus/pull/1955",
+        "https://github.com/alfloop-dev/odayplus/pull/1960",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/forecast_training.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/data_platform/store.py"
+      ]
+    },
+    {
+      "work_item_id": "W03",
+      "observed_status": "#1958 已合併，opening backfill/PIT/registry 對帳工程範圍已交付；360/360 店開店日期與來源可對帳，v1 280＋v2 360 共 640 筆 lineage 可重放。",
+      "current_gap": "360 店 opening-only cohort 仍無足量完整地理、店型、交易及 PIT 觀測窗；不能當 360 個合格訓練樣本。每模型 3 列 SQL/registry lifecycle 使用 deterministic artifacts/metrics，並非 360 店實際訓練。指定 Dev 整批資料、artifact 與正式 registry 重啟讀回未有新完成證據。validation 模型/版本一致性缺口集中列在 W20，避免重複開兩票。",
+      "evidence_level": {
+        "code": "回填/PIT/測試已合併",
+        "runtime": "隔離 PostgreSQL/本機 MLflow lifecycle 已驗；Dev 整批訓練未證明",
+        "model_quality": "3 列示範指標不是品質驗收"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1958",
+        "https://github.com/alfloop-dev/odayplus/pull/1899",
+        "https://github.com/alfloop-dev/odayplus/pull/1900",
+        "https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/store_opening_backfill.py"
+      ]
+    },
+    {
+      "work_item_id": "W04",
+      "observed_status": "DPF dev 未前進；完整 800 項 tree 沒有 external/collector/runtime、deploy/collector、相關 schema/test。#86 仍只編目；獨立主機 runtime 與部署證據未交付。",
+      "current_gap": "GKE Dagster daemon 不是另一處的轉接主機；BrowserEvidencePlugin 只接收 rendered capture，並不啟動瀏覽器。#86 僅建立四卡，沒有 runtime。",
+      "evidence_level": "CATALOG_ONLY_NO_IMPLEMENTATION_IN_COMPLETE_TREE",
+      "source_refs": [
+        "https://github.com/alfloop-dev/oday-data-platform/pull/86",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/manifest.json",
+        "https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json"
+      ]
+    },
+    {
+      "work_item_id": "W05",
+      "observed_status": "完整 tree 無 collector/bundle、pull-bundle schema/test；既有 CaptureReceipt/seal 可沿用，跨主機 authenticated HTTPS pull 未實作。",
+      "current_gap": "已有 retained import/hash 契約可重用，仍缺跨主機交付。不能把檔案 hash 當成讀取身分驗證，也不能先寫第二個 manifest 格式。",
+      "evidence_level": "CATALOG_ONLY_NO_IMPLEMENTATION_IN_COMPLETE_TREE",
+      "source_refs": [
+        "https://github.com/alfloop-dev/oday-data-platform/pull/86",
+        "https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json"
+      ]
+    },
+    {
+      "work_item_id": "W06",
+      "observed_status": "完整 tree 無 collector/intake、validated-intake schema/test；尚缺 pull/origin驗證/隔離/durable去重收據接回原 retention owner。",
+      "current_gap": "現有 CLI 可接 sealed retained import；新缺口是安全拉取、授權與包一致性核對、durable 去重收據，不是重建 raw store/parser。",
+      "evidence_level": "CATALOG_ONLY_NO_IMPLEMENTATION_IN_COMPLETE_TREE",
+      "source_refs": [
+        "https://github.com/alfloop-dev/oday-data-platform/pull/86",
+        "https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json"
+      ]
+    },
+    {
+      "work_item_id": "W07",
+      "observed_status": "四個 coverage/market_cells/catchments/acquisition published assets 仍只返回 metadata；SiteContext 有實際組裝與 backing-hash 校驗，但固定信義區/2026-08且函式最終只返回 metadata。未證明跨process durable document readback；#63仍open舊候選0484f7b。",
+      "current_gap": "Coverage/MarketCell/Catchment/Acquisition 目前只返回 MaterializeResult metadata；SiteContext 雖已有真 component 組裝/驗 hash，仍固定信義區/2026-08，且沒有另一個 process 可查的 durable document。",
+      "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME",
+      "source_refs": [
+        "https://github.com/alfloop-dev/oday-data-platform/pull/63",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/defs/products/site_context.py"
+      ]
+    },
+    {
+      "work_item_id": "W08",
+      "observed_status": "16來源核准與原adapter仍存在，DPF基準完全未變。直接再讀確認 MARKET_EVENTS placeholder、brand default S3 URI、Survey產生 sub.survey.001 / surveyor.alice / reviewer.bob / APPROVED、Listings default FNP而591只research。現有API/readers/retention不可誤判全未做；仍無獨立host的16source更新/停止完整驗收。",
+      "current_gap": "MOI 5,744 列、NLSC 22 縣市、TDX OAuth、OSM/Overture readers 是已存在成果，不能全列空殼；但品牌預設入口失效、MARKET_EVENTS placeholder、591 尚不是啟用channel、Survey 有硬編示範 APPROVED。",
+      "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/issues/1418",
+        "https://github.com/alfloop-dev/oday-data-platform/pull/86"
+      ]
+    },
+    {
+      "work_item_id": "W09",
+      "observed_status": "主幹 DataPlatformTransport 仍只有 protocol與InMemory實作；create_app明確要求注入，live缺件回 MARKET_INTELLIGENCE_PRODUCTION_BINDING_REQUIRED。#1929合併不包含真正跨repo transport。",
+      "current_gap": "主幹只有 DataPlatformTransport protocol 與 InMemoryDataPlatformTransport；live 未注入時明確回 MARKET_INTELLIGENCE_PRODUCTION_BINDING_REQUIRED。這與 #1929/#1947 的解碼、版本驗證是不同缺口。",
+      "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1929",
+        "https://github.com/alfloop-dev/odayplus/pull/1947",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/infrastructure/data_platform_client.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/oday_api/main.py"
+      ]
+    },
+    {
+      "work_item_id": "W10",
+      "observed_status": "#1929 已於 2026-12-16 15:24:15 Asia/Taipei 合併；現在應列既有消費端驗證工程已合併。實際 shared client resolver/freshness/evidence校驗在dev，已移除部分 facade/bridge重複。只有隔離合成published-document證據，不能當成 W09、W32或真外部來源LIVE完成。canonical母卡結案狀態未從本次可讀資料取得。",
+      "current_gap": "既有consumer工程已合併，本卡不再列未實作或待合併。真正transport/producer持久發布/跨主機驗收仍由W09/W07/W32負責；本次沒有母卡結案紀錄。",
+      "evidence_level": "MERGED_CODE_WITH_SYNTHETIC_CONTRACT_EVIDENCE_NO_LIVE",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1929",
+        "https://github.com/alfloop-dev/odayplus/pull/1947",
+        "https://github.com/alfloop-dev/odayplus/commit/507dafff4d236d21a0c661694f11fd93bef85c48",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/infrastructure/data_platform_client.py"
+      ]
+    },
+    {
+      "work_item_id": "W11",
+      "observed_status": "FindAreasPanel仍 onAudit=setGeocodeReceipt、onSelect=()=>undefined；geocoderClient註解明示production endpoint not yet wired、使用 NEXT_PUBLIC_ODP_GEOCODER_URL。採用地址沒有接回canonical候選保存。",
+      "current_gap": "FindAreasPanel 的 onAudit 只寫 React state、onSelect 為 no-op；geocoderClient 仍依 NEXT_PUBLIC_ODP_GEOCODER_URL，註解指 frozen provider-gateway。選到地址並不等於保存候選點。",
+      "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/issues/1418",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/FindAreasPanel.tsx",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/geocoder/geocoderClient.ts"
+      ]
+    },
+    {
+      "work_item_id": "W12",
+      "observed_status": "ListingRadarPanel仍顯示「物件照片 placeholder」，candidateDesignControls也明示照片附件尚未接通。物件/附件owner已存在；需對接有來源照片及history，不重建附件流程。",
+      "current_gap": "不能把 placeholder 圖片當成已取得的外部物件照片，也不能因已有人工上傳就宣稱自動 listing 採集已完成。",
+      "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/ListingRadarPanel.tsx",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/network_listings.py"
+      ]
+    },
+    {
+      "work_item_id": "W13",
+      "observed_status": "SiteScoreV3Service、SiteFeasibilityService、SiteEconomicsService 的實作/契約仍在。固定 dev 全域搜尋 apps/modules/shared/product_ops 只找到定義及 package re-exports，沒有這三個 Service 的產品 caller。",
+      "current_gap": "選址 v3、可行性、新店財務三者仍未接到現有 scoring job/decision 入口；class 存在與測試通過不能當接線完成。這些是既定產品能力，不能因未接線直接刪掉。",
+      "evidence_level": {
+        "code": "模組已實作；產品接線未找到",
+        "runtime": "無正式 caller/業務驗收證據",
+        "model_quality": "不由 class/tests 推定"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/v3/application/service.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_feasibility/application/service.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_economics/application/service.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/application/score_execution.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/network_scoring.py"
+      ]
+    },
+    {
+      "work_item_id": "W14",
+      "observed_status": "#1937 已合併 M6/M12 店齡/成熟期與收據一致性修正；#1981 已合併 HeatZone 吸收觀測窗不可超過 as_of 的修正。#1981 merge diff 僅 absorption_inputs.py 與其測試，沒有新增已校準成長曲線。",
+      "current_gap": "固定 HORIZON_RAMP(.45/.70/.90/1) 仍是 baseline；真實暖機曲線/空間校準未完成。新增確定的程式缺口：SiteScore mature_records 只要求 eligible＋有效 realized_90d_net_revenue，未檢查 90 天店齡；M6/M12 才用 get_days_elapsed。另 HeatZone 現有輸入/benchmark 接點未傳可驗證 H3 粒度，未完成粒度核對。",
+      "evidence_level": {
+        "code": "成熟期與時間防洩漏工程已合併；90d 規則缺口靜態確認，原 PR 亦已重現",
+        "runtime": "本機離線有既有 180 項與 434 項回歸收據；未做 PostgreSQL/真實校準",
+        "model_quality": "固定曲線 baseline，未證明新曲線效能"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1937",
+        "https://github.com/alfloop-dev/odayplus/pull/1981",
+        "https://github.com/alfloop-dev/odayplus/pull/1981#issuecomment-7763115867",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/sitescore/opening_outcome.py#L1184-L1240",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/domain/scoring.py#L37",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/heatzone/application/absorption_inputs.py#L417-L426"
+      ]
+    },
+    {
+      "work_item_id": "W15",
+      "observed_status": "現行 ScopedDiagnosticEvidenceReader 能讀取既有 Forecast facts、版本與來源；模組首段仍明文十一個 cause families 在 Stage C 前全部 unknown。",
+      "current_gap": "十一類根因的實際證據產生/判定尚未接上；目前是診斷證據框架與 recorded facts，不是自動找出原因。",
+      "evidence_level": {
+        "code": "框架已實作；Stage C 因子 producer/判定缺失",
+        "runtime": "未有完整根因業務驗收",
+        "model_quality": "不可宣稱根因準確率"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/application/root_cause_evidence.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/domain/root_cause.py"
+      ]
+    },
+    {
+      "work_item_id": "W16",
+      "observed_status": "#1959 補強了干預/action/outcome 與來源身份的整合，但現有 match_controls 仍是 greedy 1:1 以處置前平均營收差距配對。",
+      "current_gap": "對照選擇尚未依店型、年齡、價格、促銷/施工/停機等情境選取；有 confounder/outcome 記錄不等於 selector 已用於配對。",
+      "evidence_level": {
+        "code": "結果鏈整合已合併；情境 matcher 仍未實作",
+        "runtime": "隔離案例存在；完整產品場景待驗",
+        "model_quality": "配對與效果成熟不等於因果有效"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1959",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/adlift/domain/incrementality.py#L490-L534",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/adlift/application/incrementality.py"
+      ]
+    },
+    {
+      "work_item_id": "W17",
+      "observed_status": "#1939 的財務基準修正已在既有基線；NetPlanEmgiIntegrationService 仍是 economics 內容/版本接回 owner。此輪新增合併沒有改動這些財務主程式。",
+      "current_gap": "仍需完整同版模擬案例證明 Economics/AVM/NetPlan 使用同一參數、單位、期間、內容 hash。新店稅盾折舊與既有資產價值折舊的語意本來不同，不能強行共用一套 simulator。",
+      "evidence_level": {
+        "code": "既有財務修正已合併；此輪未見新改動",
+        "runtime": "端到端同版產品情境讀回未證明",
+        "model_quality": "財務算式/假設與實際投資效度分開"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1939",
+        "../../design/ODP_AVM_DEPRECIATION_CONTRACT_2026-09-03.md",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/netplan/integrations/emgi.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_economics/domain/simulator.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/avm/domain/valuation.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_netplan_economics_content_binding.py"
+      ]
+    },
+    {
+      "work_item_id": "W18",
+      "observed_status": "#1931 仍 OPEN。候選 head 0aaa7827c49957b24e41c80e99f2200fa3c01109 已有多期 CP-SAT v3、跨期資源/租約/狀態與 disclosure 工作；相同候選有 241 項指定測試、47 項 UI/HTTP disclosure、40 項 canonical wiring 的本機完成收據。但 merge group run 49788208224 失敗，尚未進 dev。 本輪另讀 queue run 49788208224：product-lint-unit (2) 的 test_real_netplan_decide_producer_is_root_approval_and_reads_same_record 失敗（1 failed、5779 passed、23 skipped）；其他產品 lanes 通過。",
+      "current_gap": "候選尚未進 dev。最新 merge group run 49788208224 的 product-lint-unit (2) job 153388946495 唯一失敗為 test_real_netplan_decide_producer_is_root_approval_and_reads_same_record，assert FAILED == PASSED；同 lane 1 failed / 5779 passed / 23 skipped，其餘 product lanes 通過。需先在原候選處理與最新 JourneyRunner 的整合回歸；本輪沒有重跑該測試或確認根因，不直接判定為 solver 錯誤。",
+      "evidence_level": {
+        "code": "完整候選待合併，dev 尚未含此多期交付",
+        "runtime": "本機隔離有實際 CP-SAT 回歸；本輪未重跑",
+        "model_quality": "是約束正確性，不是商業績效保證",
+        "ci": "root 已讀最新queue原始job，唯一整合案例失敗；此代理未重跑或斷定根因。"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1931",
+        "https://github.com/alfloop-dev/odayplus/issues/1952",
+        "https://github.com/alfloop-dev/odayplus/pull/1931#issuecomment-7766481270",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49788208224",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/netplan/application/production.py",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49788208224/job/153388946495"
+      ]
+    },
+    {
+      "work_item_id": "W19",
+      "observed_status": "#1959 已合併至 dev，action→PriceOps/AdLift→native intervention→observation/evaluation 的來源/版本、鎖、回滾與持久化整合已交付；原「PR 尚開啟」描述過期。",
+      "current_gap": "仍未取得指定部署上真實 UI/API 發起、逐筆 id/GET/audit、成熟結果的完整 SIMULATED 業務回放；這部分接 W21。W16 情境配對與 PriceOps API reason 缺口需分清，不能把兩者包裝成 #1959 尚未做任何整合。 接線矩陣另確認 AdLift reports/incrementality jobs API 已有，但未追到現用 Growth workspace 直接讀取該報表的明確 mapping；須補 campaign/report 到 Growth action 的同筆關聯。",
+      "evidence_level": {
+        "code": "已合併實際整合",
+        "runtime": "既有隔離 PostgreSQL/SQLite 與來源鎖回歸有收據；部署旅程待驗",
+        "model_quality": "不聲稱因果效果/正式投放驗收"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1959",
+        "https://github.com/alfloop-dev/odayplus/pull/1938",
+        "https://github.com/alfloop-dev/odayplus/pull/1954",
+        "https://github.com/alfloop-dev/odayplus/pull/1959#issuecomment-7727625776",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/intervention/application/workflow.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/intervention/workers/observation_worker.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/adlift/application/incrementality.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/growthViewModel.ts"
+      ]
+    },
+    {
+      "work_item_id": "W20",
+      "observed_status": "#1956 與 #1970 均已合併。#1956 補分期收據、有限值/碰撞及發布時重驗一致性；#1970 沿真正 BoundedModelTrainingRelease→TrainingPipelineRunner→train_oss_estimator 補 temporal/OOF 比較、失敗收據覆蓋舊 PASSED、已發布版不可重訓。既有測試確有實際 LightGBM 訓練，不應寫成完全沒訓練過。",
+      "current_gap": "仍欠指定開發環境全模型訓練/artifact/remote registry/inference 證據；本機成功案例用合成資料、FakeGcsTransport、記憶體或SQLite與放寬測試門檻。確定待補：正式 loader 不選 data_quality_score/confidence，mapping 預設1.0，測試目前刻意保留此缺口；validation 模型/版本在 register/release 共用 owner 未一致核對；ValidationRun.segment_metrics 僅 store_id 可能合併跨租戶同名店（現非 gate，temporal gate 已以 tenant+store）；horizon門檻與rolling單點/週平均語意仍未定。",
+      "evidence_level": {
+        "code": "訓練/OOF/temporal/收據與發布一致性已合併，具體剩餘邊界缺口靜態確認",
+        "runtime": "既有本機實際LightGBM/SQLite測試；正式遠端整批證據未證明；本輪沒有執行新反例",
+        "model_quality": "預設policy合成趨勢曾因p80不足拒絕；成功測試門檻有放寬，不等於真實準確度達標"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1956",
+        "https://github.com/alfloop-dev/odayplus/pull/1940",
+        "https://github.com/alfloop-dev/odayplus/pull/1935",
+        "https://github.com/alfloop-dev/odayplus/pull/1970",
+        "https://github.com/alfloop-dev/odayplus/pull/1970#issuecomment-7724741878",
+        "https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L3406",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L4554",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/contracts.py#L117",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/release.py#L1247",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L419",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L2306",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/learninghub.py#L675",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py#L1156"
+      ]
+    },
+    {
+      "work_item_id": "W21",
+      "observed_status": "#1930 已合併 runner/gate 工程；PR明確寫沒有執行任何 SIMULATED/LIVE 六旅程，離線診斷 6 BLOCKED、零請求不算業務完成。新增 #1982 七角色邀請證據候選在 review，未合併。",
+      "current_gap": "缺同版可執行 API/Web、bounded scope、可信模擬租戶與七業務角色邀請/接受/店別證據。dev invitation_provenance 仍 platform_admin-only；接 #1982。PriceOps simulate/optimize/activate/approve 的統一 audit 未保存動作 reason，runner 會拒在 audit:price_action；這是現用API缺口。還沒完整逐寫id/GET/audit、跨租戶/跨店正反例與真實UI操作。",
+      "evidence_level": {
+        "code": "runner/gate已合併；七角色候選待審",
+        "runtime": "六旅程尚未實跑，診斷拒絕不是通過",
+        "model_quality": "不涉及實際業績準確度"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1930",
+        "https://github.com/alfloop-dev/odayplus/pull/1926",
+        "https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611",
+        "https://github.com/alfloop-dev/odayplus/pull/1982",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/shared/identity/invitation_provenance.py#L64",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/priceops.py#L1691-L1714",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/priceops/domain/pricing.py#L351-L361",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/live_business_journeys.py"
+      ]
+    },
+    {
+      "work_item_id": "W22",
+      "observed_status": "治理/通知/附件已有產品入口；F11 issue #1433 仍 open/blocked。最新issue於12/15記錄staging /operator HTTP503、web LB未掛backend group，並指定使用者做真人驗收。",
+      "current_gap": "指定部署的邀請/停用/role scope、flag跨UI/API/job、model rollback、外部通知delivery與二進位附件upload/download仍待完整驗收。F11需同版Web/API、非平台管理員、21張畫面與VDC-001~005；不能把元件測試或模擬資料工程驗收當原正式F11已完成。12/15的503是既有紀錄，此輪沒有登入檢查現場。",
+      "evidence_level": {
+        "code": "產品入口存在；此輪未擴掃所有治理子功能",
+        "runtime": "正式F11未完成，環境阻塞待Ops讀回",
+        "model_quality": "不聲稱UI或通知已正式驗收"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/issues/1433",
+        "https://github.com/alfloop-dev/odayplus/pull/1953",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsWorkflowDialogs.tsx",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/CanonicalEvidencePanel.tsx"
+      ]
+    },
+    {
+      "work_item_id": "W23",
+      "observed_status": "#1968 已於 2026-12-16 06:29:15 Asia/Taipei 合併，無網址人工進件沿原表單與同案補錄/回執恢復。仍不能以此當作 backfill/reconciliation/shadow/canary/rollback核准全部通過，native/operator皆有caller。原runbook明列若干browser/真人/rollout仍待驗；禁止直接整包刪legacy。",
+      "current_gap": "#1968已接通無網址人工進件與同案補錄；剩餘是既有runbook的backfill/reconciliation/shadow/canary/rollback與真人驗收，不是再寫一套表單。整批來源PG驗證保留1件政策時限逾時（單獨原時限重跑通過）。",
+      "evidence_level": "MERGED_CODE_WITH_CONTROLLED_UI_AND_ISOLATED_PG_EVIDENCE_NO_REMOTE_UAT",
+      "source_refs": [
+        "../../operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md",
+        "https://github.com/alfloop-dev/odayplus/pull/1968"
+      ]
+    },
+    {
+      "work_item_id": "W24",
+      "observed_status": "ExternalIngestionService仍在create_app組裝，external-fetch handler刻意保留給舊job終態拒絕；共用cutover mode尚須實際切換/queue drain/rollback證據。frozen不是無caller，不能直接刪。",
+      "current_gap": "frozen 不是 zero caller。main仍組 ExternalIngestionService，三個入口共用 cutover；external-fetch 註冊是讓舊 job 一次明確拒絕，防止 unknown-job 不斷重試。",
+      "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME",
+      "source_refs": [
+        "../../design/emgi/v0.4.1/LEGACY_EXTERNAL_DATA_DISPOSITION.yaml",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/oday_api/main.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/worker/oday_worker/handlers.py"
+      ]
+    },
+    {
+      "work_item_id": "W25",
+      "observed_status": "getServerApiClient只傳session access token；proxyApiRequest還取得metadata Cloud Run service identity並送x-serverless-authorization。SSR/BFF規則仍不同，尚未遠端重現故障；需要原identity resolver共用與private API同身份正反例。",
+      "current_gap": "SSR client 目前只帶使用者 access token，BFF 會取得 Cloud Run service identity；private API下可能使同一使用者在不同畫面得到不同結果。兩個介面不能粗暴刪掉一個。",
+      "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/api/client.ts",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/auth/proxy.ts"
+      ]
+    },
+    {
+      "work_item_id": "W26",
+      "observed_status": "真實營業資料、真實店型成效與商用準確率校準仍屬後續階段；本輪維持 SIMULATED 營業資料的既定工程目標，不以未接真實 POS 判未完成。",
+      "current_gap": "目前仍缺本階段 W21 的實際六旅程與 W32 的真外部資料鏈證據；真實營運模型校準須於後續資料接入階段另驗。不得把本階段工程成果宣稱商用準確率或 full production 驗收。",
+      "evidence_level": "FUTURE_REAL_BUSINESS_CALIBRATION_SEPARATE_FROM_SIMULATED_ENGINEERING",
+      "source_refs": [
+        "../../design/ODP_CORE_OPS_RELEASE_PROFILE.md",
+        "https://github.com/alfloop-dev/odayplus/pull/1930",
+        "https://github.com/alfloop-dev/oday-data-platform/pull/86"
+      ]
+    },
+    {
+      "work_item_id": "W27",
+      "observed_status": "PR #1963 仍為 open Draft，清理尚未合併到 dev。原候選 053298ba 的三個 PR workflows 成功；20 個 check success、1 skipped，但未找到 GitHub submitted review 或 task-review-gate。18 個程式/測試檔的清理差異保持不變，本輪對 dev 72da41 的 git apply --check 通過。",
+      "current_gap": "待原任務的正式審查/必要 gate 及合併；本輪只更新盤點文件，未重新執行原 184 前端/181 後端測試，未新增刪碼、部署或代替 reviewer 簽核。這次文件提交的 CI 必須依新 SHA 另讀，不沿用舊候選綠燈。",
+      "evidence_level": "CODE_DELIVERED_IN_DRAFT_NOT_MERGED; FRESH_PATCH_APPLY_CHECK_ONLY",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1963",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49696296872",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49696296865"
+      ]
+    },
+    {
+      "work_item_id": "W28",
+      "observed_status": "固定dev _LIGHT_SOURCES只有demand=forecastops.alerts；operations/staffing/margin均None。Forecast預設policy仍只宣告sitescore_gap_ratio。程式明確區分4種alert severity與StoreOps燈號。",
+      "current_gap": "使用者要的營收、費用單位量、客服主題、設備停機四個營運維度尚未全部有producer與一致UI定義；四個顏色不等於四個指標。",
+      "evidence_level": {
+        "code": "1個producer存在，另外3個明確缺失",
+        "runtime": "完整四維情境未驗",
+        "model_quality": "不可把四種嚴重度說成四燈業務已完成"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/store_ops_materializer.py#L56-L67",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/domain/forecasting.py#L140-L168",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsForecastSection.tsx"
+      ]
+    },
+    {
+      "work_item_id": "W29",
+      "observed_status": "現有Forecast四列CSV、SiteScore部分決策證據匯出、AVM資料室參照已存在。CanonicalEvidencePanel仍明示決策鏈PARTIAL，AVMDealRoomWorkspace明示原始附件沒有provider。",
+      "current_gap": "尚缺完整預測/選址/估值報告內容、raw/Outcome/SLA匯出與AVM原始附件提供/下載。JSON索引或檔名不等於合約、照片等原件。",
+      "evidence_level": {
+        "code": "部分匯出已實作；內容與附件provider缺口明示",
+        "runtime": "完整報告/原件交付未驗",
+        "model_quality": "不重新計算另一套結果"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/CanonicalEvidencePanel.tsx#L251",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/avm/AVMDealRoomWorkspace.tsx#L139",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsForecastSection.tsx"
+      ]
+    },
+    {
+      "work_item_id": "W30",
+      "observed_status": "StoreOps issue/處置與客服/IoT evidence UI存在；fixturePresentation分支與來源未提供文案存在。governance seed仍有CS Intent上線/91%等固定示例，但這不能證明真實客服或IoT通路能力。",
+      "current_gap": "來源事件接收、上游設備/退款命令的真正執行結果、超時/不明結果與二進位回報附件未取得完整產品驗收。不能把UI選項或seed文案當外部客服/設備實際接通。",
+      "evidence_level": {
+        "code": "處置UI與來源契約存在；未查到完整外部能力驗收",
+        "runtime": "此輪無上游設備/退款/客服系統操作",
+        "model_quality": "固定seed準確率不是測量結果"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/DesignAlignedWorkspaces.tsx#L1524-L1533",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/governance.py#L1248",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsWorkflowDialogs.tsx",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/store_ops_materializer.py"
+      ]
+    },
+    {
+      "work_item_id": "W31",
+      "observed_status": "Forecast _forecast_one 仍在engine結果之前用 bounded(abs(delta_ratio)*0.8)產生turning_point_probability；更換forecast engine不會改此值。",
+      "current_gap": "目前是首尾收入差的啟發式指標，名稱有被理解為經校準機率的風險；缺明確轉折事件、標籤成熟窗、校準與可靠度證據。",
+      "evidence_level": {
+        "code": "啟發式baseline存在，校準缺失",
+        "runtime": "engine與轉折指標尚無同版校準驗收",
+        "model_quality": "不能當統計機率"
+      },
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/domain/forecasting.py#L972-L1009",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/application/production_model.py"
+      ]
+    },
+    {
+      "work_item_id": "W32",
+      "observed_status": "完整tree無collector/publication、publication-readback schema/test/runbook；跨主機 capture→pull→retention→versioned publication→authorized durable consumer readback沒有交付。",
+      "current_gap": "本卡只負責intake到既有publisher的協調與跨repo讀回，不能為了做E2E在Collector中複製五個Data Product或 #63 snapshot materializer。",
+      "evidence_level": "CATALOG_ONLY_NO_IMPLEMENTATION_IN_COMPLETE_TREE",
+      "source_refs": [
+        "https://github.com/alfloop-dev/oday-data-platform/pull/86",
+        "https://github.com/alfloop-dev/oday-data-platform/pull/63",
+        "https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1",
+        "https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json"
+      ]
+    },
+    {
+      "work_item_id": "W33",
+      "observed_status": "operator/page.tsx仍把MarketIntelligencePanel加在OperatorConsole外，query ws=network&panel=market-intelligence觸發；panel有實際caller，需收斂上下文/導覽而非當死碼刪除。",
+      "current_gap": "現有 /operator?ws=network&panel=market-intelligence 在主Console外追加面板，與HeatZone/候選/比較可能形成兩套選取與載入體驗；需要明確唯一導覽入口及資料上下文。",
+      "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/app/operator/page.tsx",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx"
+      ]
+    },
+    {
+      "work_item_id": "W34",
+      "observed_status": "dev仍有intakeFreshness.ts，只被barrel和isolated test引用，#1963刪除尚未合併。Intake canonical evidence API/client/展示未見fresh/stale/unknown verdict；#1929的Coverage產品freshness已修，但屬不同資料表面，不代表此卡完成。",
+      "current_gap": "Intake evidence owner/API/client仍無fresh/stale/unknown verdict；#1929的Coverage產品freshness已改進但屬不同資料表面。孤立24h helper刪除在#1963尚未合併，dev仍存在。",
+      "evidence_level": "STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/canonical_intakes.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake/intakeFreshness.ts"
+      ]
+    },
+    {
+      "work_item_id": "W35",
+      "observed_status": "目前稽核基準 dev 72da41adccb6 已通過 push CI 49782232252 並完成 Dev deploy 49784285503；本次 deployment 為 dev-admin，明列不含 full business acceptance。最新可查成功 production 收據仍為 23959badb6e5（production run 47809053296），另有 12/8 的 WATCH_PASSED 與 staging cleanup 48015386038。最新 100 個 workflow_dispatch 查到 12/2 起全部紀錄，未見其後新的 staging/production deploy。registry 仍綁 f2a97f430890 的 staging-only GO。現行 dev 比該 production 提交多 556 個 commit、374 個異動檔。",
+      "current_gap": "新候選尚未完成 staging build/演練/production 准入；不能把最新 Dev deploy 綠燈、舊 staging GO 或舊 production 收據轉成新候選的簽核。既有 registry gate-1/3/4/5/6 仍 blocked，gate-2 偏離僅屬舊 staging 候選。跨版本 0033 store-opening migration 與 Terraform 更動的 production rollback/restore 相容性尚待新候選演練。最新 dev-admin live gate 排除六業務旅程，因此完整業務驗收另須 W21 的准入與持久收據。",
+      "evidence_level": "Dev deployment executed (dev-admin). Latest production closeout found remains 23959; new staging/production release not executed.",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49467054557",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49470683296",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/47775487887",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/47809053296",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/48015386038",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49782232252",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49784285503",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49784285503/job/153387839395",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/gates/RELEASE_GATE_REGISTRY.json",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-PRODUCTION-CLOSEOUT-23959BADB-1783/README.md",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/infra/db/migrations/versions/0033_store_opening_authority_lineage.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/deploy-dev.yml#L975-L988",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/deploy-dev.yml#L1107-L1137"
+      ]
+    },
+    {
+      "work_item_id": "W36",
+      "observed_status": "main 仍為 2026-08-07 的 574dde52b569，是最新可查 production 23959badb6e5 的祖先，落後 5,329 個 commit，沒有 main 獨有 commit。現行 workflow 仍在 dev CI 成功後，以 dev tip 嘗試開 dev→main PR。最新 run 49784299841 在 Require final production release GO 失敗，完整錯因已取得；原卡『無法得知失敗原因』應更新。",
+      "current_gap": "觸發時機與目標仍未改成 production closeout。通用 --require-go 依 registry 當前 admission_target 判斷，沒有 production-only 參數/硬性要求；不可作 main=production 的證據。registry 改綁新 staging 候選後，須由不可變 production GO/WATCH_PASSED 收據確認歷史正式版。最新失敗實際包含舊候選與 SHA 不一致及過期 E2E receipt scenario/count，因此需更新適用收據，不能繞過或單改 success。尚未執行首次 main 對齊。 另有兩個尚未完成的發布政策／啟用條件：production 回滾到祖先時，main 無法同時維持 fast-forward only 與 SHA 完全相等；原 owner 尚須定案。新 workflow 在 dev 準備不等於 default branch 已載入，正式驗收須讀回實際 workflow SHA。",
+      "evidence_level": "Existing promotion workflow inspected; current run fails closed. No main alignment or workflow fix executed.",
+      "source_refs": [
+        "https://github.com/alfloop-dev/odayplus/actions/runs/47809053296",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49470692571",
+        "https://github.com/alfloop-dev/odayplus/tree/574dde52b56992b5088aedc74332e2e90fb40b44",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49784299841",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49784299841/job/153375252189",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/promote-dev-to-main.yml",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/check_product_release_gate.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/check_release_gate_registry.py"
+      ]
+    }
+  ],
+  "recent_prs": [
+    {
+      "number": 1967,
+      "title": "[ReviewBus] ODP-SUPERVISOR-DISPATCH-READINESS-261215 優先級中斷前確認替代任務能實際接手",
+      "state": "open",
+      "merged_at": null,
+      "updated_at": "2026-12-16T12:30:54Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1967"
+    },
+    {
+      "number": 1982,
+      "title": "[ReviewBus] ODP-SIM-JOURNEY-INVITE-261213 核對七個業務角色的邀請、接受與稽核紀錄",
+      "state": "open",
+      "merged_at": null,
+      "updated_at": "2026-12-16T12:30:51Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1982"
+    },
+    {
+      "number": 1931,
+      "title": "[ReviewBus] ODP-NETPLAN-MULTIPERIOD-001 以正式 CP-SAT 路徑驗證 NetPlan 跨期決策與資源限制",
+      "state": "open",
+      "merged_at": null,
+      "updated_at": "2026-12-16T12:23:00Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1931"
+    },
+    {
+      "number": 1950,
+      "title": "[ReviewBus] ODP-SUPERVISOR-REVIEW-RECOVERY-261214 讓開發 Supervisor 接回反覆退修，移除單靠次數轉人工的規則",
+      "state": "open",
+      "merged_at": null,
+      "updated_at": "2026-12-16T12:16:55Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1950"
+    },
+    {
+      "number": 1930,
+      "title": "[ReviewBus] ODP-BUSINESS-SIM-E2E-001 六旅程模擬重跑與逐筆持久化及稽核證據",
+      "state": "closed",
+      "merged_at": "2026-12-16T11:07:20Z",
+      "updated_at": "2026-12-16T11:07:20Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1930"
+    },
+    {
+      "number": 1981,
+      "title": "[ReviewBus] ODP-SITE-HEAT-CALIBRATION-261213 核對 SiteScore 開店暖機與 HeatZone 吸收結果的校準證據",
+      "state": "closed",
+      "merged_at": "2026-12-16T09:08:45Z",
+      "updated_at": "2026-12-16T09:08:45Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1981"
+    },
+    {
+      "number": 1970,
+      "title": "[ReviewBus] ODP-AI-MODEL-VALIDATION-001 接通 Forecast 回測、分群品質和模型發布證據",
+      "state": "closed",
+      "merged_at": "2026-12-16T08:29:13Z",
+      "updated_at": "2026-12-16T08:29:14Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1970"
+    },
+    {
+      "number": 1929,
+      "title": "[ReviewBus] ODP-EMGI-CONSUMER-READBACK-261213 接收已發布資料的來源版本、授權與新鮮度驗證",
+      "state": "closed",
+      "merged_at": "2026-12-16T07:24:15Z",
+      "updated_at": "2026-12-16T07:24:15Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1929"
+    },
+    {
+      "number": 1980,
+      "title": "[ReviewBus] ODP-SITE-HEAT-NO-MANIFEST-RECEIPT-261216-DEV 釐清 SiteScore Gate 2 收據未附原始清單時的回驗方式",
+      "state": "closed",
+      "merged_at": "2026-12-16T04:27:01Z",
+      "updated_at": "2026-12-16T04:27:01Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1980"
+    },
+    {
+      "number": 1973,
+      "title": "[ReviewBus] DEV-FIX-D192CE12A01CA9E6 修正原生 assign 對已換審查人但仍指向舊人的待審交接處理",
+      "state": "closed",
+      "merged_at": "2026-12-16T03:46:09Z",
+      "updated_at": "2026-12-16T03:46:10Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1973"
+    },
+    {
+      "number": 1937,
+      "title": "[ReviewBus] ODP-SITE-HEAT-CALIBRATION-261213-DEV 修正 SiteScore 開店結果期間與店齡衝突時誤計 M6、M12 成熟母體",
+      "state": "closed",
+      "merged_at": "2026-12-16T03:09:14Z",
+      "updated_at": "2026-12-16T03:09:14Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1937"
+    },
+    {
+      "number": 1963,
+      "title": "ODP-EXECUTION-BACKLOG-CLEANUP-261215: 工作卡、入口收斂與廢碼清理",
+      "state": "open",
+      "merged_at": null,
+      "updated_at": "2026-12-16T01:50:48Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1963"
+    },
+    {
+      "number": 1956,
+      "title": "[ReviewBus] ODP-AI-MODEL-VALIDATION-001-DEV-3 補齊 LearningHub 分期回測收據保存與發布判定的一致性",
+      "state": "closed",
+      "merged_at": "2026-12-16T00:17:14Z",
+      "updated_at": "2026-12-16T00:17:14Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1956"
+    },
+    {
+      "number": 1979,
+      "title": "[ReviewBus] ODP-SUPERVISOR-DISPATCH-READINESS-261215-DEV 在 common.py 接入 required_execution_context_files 必要 context 清單介面",
+      "state": "closed",
+      "merged_at": "2026-12-15T22:43:03Z",
+      "updated_at": "2026-12-15T22:43:04Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1979"
+    },
+    {
+      "number": 1968,
+      "title": "[ReviewBus] ODP-NATIVE-MANUAL-INTAKE-WEB-261215 無網址人工進件沿原營運網頁建立與續辦同一案件",
+      "state": "closed",
+      "merged_at": "2026-12-15T22:29:15Z",
+      "updated_at": "2026-12-15T22:29:15Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1968"
+    },
+    {
+      "number": 1959,
+      "title": "[ReviewBus] ODP-ACTION-OUTCOME-261213 串接 PriceOps、AdLift 的干預結果與效果成熟期",
+      "state": "closed",
+      "merged_at": "2026-12-15T21:36:42Z",
+      "updated_at": "2026-12-15T21:36:42Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1959"
+    },
+    {
+      "number": 1976,
+      "title": "[ReviewBus] DEV-FIX-AC0BFABE279A9109 改派後在既有佇列消費入口淘汰已失效的審查與交接通知",
+      "state": "closed",
+      "merged_at": "2026-12-15T21:36:42Z",
+      "updated_at": "2026-12-15T21:36:42Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1976"
+    },
+    {
+      "number": 1974,
+      "title": "[ReviewBus] DEV-FIX-29D16E3289B37A04 補足純開發工具變更未執行既有全庫掃描的 CI 測試覆蓋",
+      "state": "closed",
+      "merged_at": "2026-12-15T17:57:28Z",
+      "updated_at": "2026-12-15T17:57:29Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1974"
+    },
+    {
+      "number": 1975,
+      "title": "[ReviewBus] DEV-FIX-3BCD5D88C041B9D0 修正派工器五處合成測試資料造成的全庫掃描失敗",
+      "state": "closed",
+      "merged_at": "2026-12-15T17:02:44Z",
+      "updated_at": "2026-12-15T17:02:44Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1975"
+    },
+    {
+      "number": 1958,
+      "title": "[ReviewBus] ODP-SIM-SITESCORE-SEED-001 驗證 SiteScore 360 店回填、來源與模型版本讀回",
+      "state": "closed",
+      "merged_at": "2026-12-15T14:18:47Z",
+      "updated_at": "2026-12-15T14:18:47Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1958"
+    },
+    {
+      "number": 1965,
+      "title": "[ReviewBus] ODP-SUPERVISOR-CLI-DELIVERY-261215 讓原生 CLI 接手可恢復的登入更新，停止反覆退回收件匣",
+      "state": "closed",
+      "merged_at": "2026-12-15T14:18:47Z",
+      "updated_at": "2026-12-15T14:18:47Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1965"
+    },
+    {
+      "number": 1972,
+      "title": "[ReviewBus] DEV-FIX-730D72DFA50ADCA6 修正原生 assign 改派後仍保留舊負責人待接交接與過期接手身分",
+      "state": "closed",
+      "merged_at": "2026-12-15T09:48:50Z",
+      "updated_at": "2026-12-15T09:48:50Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1972"
+    },
+    {
+      "number": 1960,
+      "title": "[ReviewBus] ODP-SIM-FORECAST-COMPLETE-001 補齊 Forecast 24 週、觀測狀態與分群資料品質",
+      "state": "closed",
+      "merged_at": "2026-12-15T04:56:58Z",
+      "updated_at": "2026-12-15T04:56:58Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1960"
+    },
+    {
+      "number": 1954,
+      "title": "[ReviewBus] ODP-ACTION-OUTCOME-261213-DEV-2 修正干預效果判級未核對實際對照店數的缺口",
+      "state": "closed",
+      "merged_at": "2026-12-14T16:28:20Z",
+      "updated_at": "2026-12-14T16:28:21Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1954"
+    },
+    {
+      "number": 1955,
+      "title": "[ReviewBus] ODP-SIM-FORECAST-COMPLETE-001-DEV-2 驗證並修正 Forecast 訓練 view 對尚未成熟歷史特徵的資格判定",
+      "state": "closed",
+      "merged_at": "2026-12-14T16:28:20Z",
+      "updated_at": "2026-12-14T16:28:21Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1955"
+    },
+    {
+      "number": 1957,
+      "title": "[ReviewBus] ODP-SUPERVISOR-REVIEW-RECOVERY-261214-DEV 沿既有 ai_status 命令保存可跨進度更新與日誌輪替核對的任務事件版本",
+      "state": "closed",
+      "merged_at": "2026-12-14T15:18:28Z",
+      "updated_at": "2026-12-14T15:18:29Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1957"
+    },
+    {
+      "number": 1932,
+      "title": "[ReviewBus] ODP-SIM-DATA-UNIFIED-001 統一模擬資料版本、事件與門市來源對照",
+      "state": "closed",
+      "merged_at": "2026-12-14T14:19:13Z",
+      "updated_at": "2026-12-14T14:19:14Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1932"
+    },
+    {
+      "number": 1953,
+      "title": "[ReviewBus] ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV 補回 Package 10 遠端視覺收據的逐張截圖與候選版本完整性驗證",
+      "state": "closed",
+      "merged_at": "2026-12-14T14:19:13Z",
+      "updated_at": "2026-12-14T14:19:14Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1953"
+    },
+    {
+      "number": 1938,
+      "title": "[ReviewBus] ODP-ACTION-OUTCOME-261213-DEV 修復干預觀測掃描遺漏未成熟評估案件的成熟重試",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:58:35Z",
+      "updated_at": "2026-12-14T12:58:35Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1938"
+    },
+    {
+      "number": 1940,
+      "title": "[ReviewBus] ODP-AI-MODEL-VALIDATION-001-DEV-2 補齊 Forecast temporal holdout 同群基線比較與誤差證據",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:41:31Z",
+      "updated_at": "2026-12-14T12:41:32Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1940"
+    },
+    {
+      "number": 1947,
+      "title": "[ReviewBus] ODP-EMGI-CONSUMER-READBACK-261213-DEV 補齊 EMGI 第六輪 DataGap、Coverage 與 Listing history 契約退修及回歸",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:41:31Z",
+      "updated_at": "2026-12-14T12:41:32Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1947"
+    },
+    {
+      "number": 1941,
+      "title": "[ReviewBus] ODP-SIM-FORECAST-COMPLETE-001-DEV 修正 Forecast 每日空來源被字串化及四週期標籤完整性驗證",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:41:31Z",
+      "updated_at": "2026-12-14T12:41:32Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1941"
+    },
+    {
+      "number": 1943,
+      "title": "[ReviewBus] ODP-SIM-DATA-UNIFIED-001-DEV 固定 MongoSource 原生序列化身分與預測時間的回歸契約",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:36:42Z",
+      "updated_at": "2026-12-14T12:36:42Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1943"
+    },
+    {
+      "number": 1934,
+      "title": "[ReviewBus] ODP-SUPERVISOR-ROUTING-261213 核對及交接 Supervisor 原生等待重查和 worker 恢復修正",
+      "state": "closed",
+      "merged_at": "2026-12-14T11:58:36Z",
+      "updated_at": "2026-12-14T11:58:37Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1934"
+    },
+    {
+      "number": 1939,
+      "title": "[ReviewBus] ODP-ECONOMICS-AVM-BASIS-261213 對齊 Site Economics 與 AVM 的折舊、現金流期間及假設版本",
+      "state": "closed",
+      "merged_at": "2026-12-14T06:47:47Z",
+      "updated_at": "2026-12-14T06:48:02Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1939"
+    },
+    {
+      "number": 1935,
+      "title": "[ReviewBus] ODP-AI-MODEL-VALIDATION-001-DEV 補齊 LearningHub 回測退化門檻缺基線及零分母的收據判定",
+      "state": "closed",
+      "merged_at": "2026-12-14T03:09:32Z",
+      "updated_at": "2026-12-14T03:09:47Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1935"
+    },
+    {
+      "number": 1936,
+      "title": "[ReviewBus] ODP-AGY-DURATION-RECEIPT-261214 修正 Agy 原生耗時標頭令已結束指令誤報中斷",
+      "state": "closed",
+      "merged_at": "2026-12-14T02:06:04Z",
+      "updated_at": "2026-12-14T02:06:04Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1936"
+    },
+    {
+      "number": 1928,
+      "title": "ODP-SUPERVISOR-ROUTING-261213: recheck pending dispatch and configured identities",
+      "state": "closed",
+      "merged_at": null,
+      "updated_at": "2026-12-14T00:22:03Z",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1928"
+    }
+  ],
+  "open_prs_observed": [
+    {
+      "number": 1967,
+      "title": "[ReviewBus] ODP-SUPERVISOR-DISPATCH-READINESS-261215 優先級中斷前確認替代任務能實際接手",
+      "state": "open",
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1967"
+    },
+    {
+      "number": 1982,
+      "title": "[ReviewBus] ODP-SIM-JOURNEY-INVITE-261213 核對七個業務角色的邀請、接受與稽核紀錄",
+      "state": "open",
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1982"
+    },
+    {
+      "number": 1931,
+      "title": "[ReviewBus] ODP-NETPLAN-MULTIPERIOD-001 以正式 CP-SAT 路徑驗證 NetPlan 跨期決策與資源限制",
+      "state": "open",
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1931"
+    },
+    {
+      "number": 1950,
+      "title": "[ReviewBus] ODP-SUPERVISOR-REVIEW-RECOVERY-261214 讓開發 Supervisor 接回反覆退修，移除單靠次數轉人工的規則",
+      "state": "open",
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1950"
+    },
+    {
+      "number": 1963,
+      "title": "ODP-EXECUTION-BACKLOG-CLEANUP-261215: 工作卡、入口收斂與廢碼清理",
+      "state": "open",
+      "draft": true,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1963"
+    },
+    {
+      "number": 1899,
+      "title": "Dev Stage 2: bind simulated store openings and verify model registrations",
+      "state": "open",
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1899"
+    },
+    {
+      "number": 1891,
+      "title": "[ReviewBus] ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001 完成六組真實業務 live E2E 與持久收據驗收",
+      "state": "open",
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1891"
+    },
+    {
+      "number": 1847,
+      "title": "seed-dev-data: reconcile and verify the October orders gapfill",
+      "state": "open",
+      "draft": true,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1847"
+    }
+  ],
+  "cleanup_check": {
+    "code_diff_base": "33a04ad810d378e46829439f298e2305e70a0de0",
+    "code_diff_head": "053298ba016ec3f4a84f00023357e1ea3d468b01",
+    "sha256": "4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73",
+    "bytes": 70060,
+    "apply_check_target": "72da41adccb63f44180f220e9f519ad96d844784",
+    "apply_check_exit_code": 0,
+    "apply_check_stdout": "",
+    "apply_check_stderr": "",
+    "applied": false,
+    "new_tests_executed": false
+  },
+  "dev_release": {
+    "sha": "72da41adccb63f44180f220e9f519ad96d844784",
+    "ci": {
+      "id": 49782232252,
+      "title": "Merge pull request #1930 from alfloop-dev/task/ODP-BUSINESS-SIM-E2E-001",
+      "workflow_head_sha": "72da41adccb63f44180f220e9f519ad96d844784",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "push",
+      "created_at": "2026-12-16T11:07:23Z",
+      "updated_at": "2026-12-16T11:18:52Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49782232252"
+    },
+    "deployment": {
+      "id": 49784285503,
+      "title": "Runtime Release dev auto 72da41adccb63f44180f220e9f519ad96d844784",
+      "workflow_head_sha": "72da41adccb63f44180f220e9f519ad96d844784",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "workflow_dispatch",
+      "created_at": "2026-12-16T11:18:49Z",
+      "updated_at": "2026-12-16T11:52:07Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49784285503"
+    },
+    "release_profile": "dev-admin",
+    "ci_jobs": [
+      {
+        "id": 153368128508,
+        "name": "freeze-policy / select",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153368187249,
+        "name": "change-scope",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153368187424,
+        "name": "orchestrator",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153368401266,
+        "name": "product",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153368402850,
+        "name": "product-api-contract",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 153368403397,
+        "name": "product-e2e-gate",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 153368403416,
+        "name": "product-db",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 153368403824,
+        "name": "product-security",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 153368403878,
+        "name": "product-node",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 153368403897,
+        "name": "product-lint-unit",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 153368420483,
+        "name": "performance-gate",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 153374981547,
+        "name": "Request automatic dev release after checks",
+        "status": "completed",
+        "conclusion": "success"
+      }
+    ],
+    "deployment_jobs": [
+      {
+        "id": 153375219754,
+        "name": "Validate release phase inputs",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153378281647,
+        "name": "Build once and publish the immutable artifact handoff",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153378283547,
+        "name": "Destroy a failed held or expired superseded verified staging release",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 153387245655,
+        "name": "Verify standing dev authority and exact built manifest",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153387247974,
+        "name": "Verify the Supervisor lease authorises this deploy",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 153387839395,
+        "name": "Deploy the admitted artifact by immutable digest",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153395244659,
+        "name": "Verify production watch and clean up ephemeral staging",
+        "status": "completed",
+        "conclusion": "skipped"
+      }
+    ],
+    "all_seven_product_lanes_skipped": true,
+    "business_acceptance": "NOT_CLAIMED: log says release profile 'dev-admin' has no full business acceptance admission",
+    "deployment_log_source": "https://github.com/alfloop-dev/odayplus/actions/runs/49784285503/job/153387839395",
+    "log_excerpts": [
+      "2026-12-16T11:51:23.1811520Z Live E2E gate passed. report=.odp_data/deployment/live-e2e-gate.json",
+      "2026-12-16T11:51:23.1813343Z - business_journeys:admission [release-profile]: release profile 'dev-admin' has no full business acceptance admission",
+      "2026-12-16T11:51:59.1136778Z === Cloud Run deployment passed all live-data gates ==="
+    ],
+    "artifact_metadata": [
+      {
+        "id": 16995897562,
+        "name": "deployed-release-manifest-dev",
+        "size_bytes": 2483,
+        "expired": false,
+        "digest": "sha256:a45a27019bbc0416731f8dfa583286425fa58c845ffca46e1075349af1963d28"
+      },
+      {
+        "id": 16995847651,
+        "name": "runtime-release-dev-validation",
+        "size_bytes": 14324,
+        "expired": false,
+        "digest": "sha256:aa955b3a92d8e4d38bd92a8bf0f4057705502122a5b769292248e840fc4f4f53"
+      },
+      {
+        "id": 16995530568,
+        "name": "automatic-dev-admission",
+        "size_bytes": 399,
+        "expired": false,
+        "digest": "sha256:ca619a7fc34e81468e6367299dad19eb18540ed23bde7aad77fb143b7592cff2"
+      },
+      {
+        "id": 16995071012,
+        "name": "runtime-release-manifest-72da41adccb63f44180f220e9f519ad96d844784",
+        "size_bytes": 2483,
+        "expired": false,
+        "digest": "sha256:43cb4b047cb6d6808755f4a7b6f93df2882d664334f2a73c1d69700fc76cc9d4"
+      },
+      {
+        "id": 16994986335,
+        "name": "release-environment-receipt-dev-deploy",
+        "size_bytes": 917,
+        "expired": false,
+        "digest": "sha256:1709a5b429ea3e20b964b86ca302762712660468ad66cee306627e4e9a0ee5e3"
+      },
+      {
+        "id": 16993539322,
+        "name": "runtime-release-images-72da41adccb63f44180f220e9f519ad96d844784",
+        "size_bytes": 453,
+        "expired": false,
+        "digest": "sha256:74d8045105497e855c9ebb3042fad5ec4625ad2af2d2b768c38d8d5e0f5da0c5"
+      },
+      {
+        "id": 16992708454,
+        "name": "release-phase-receipt-dev-auto",
+        "size_bytes": 641,
+        "expired": false,
+        "digest": "sha256:6c022ac26ae8e7c295775ba8b82e0598cba74a2556c36fa55244468211b2b2f8"
+      },
+      {
+        "id": 16991259528,
+        "name": "release-environment-receipt-dev-build",
+        "size_bytes": 794,
+        "expired": false,
+        "digest": "sha256:d34c03425cba1d97d76ea38a88ec7eef9c4250439b890fa1cd048f481b25bd20"
+      },
+      {
+        "id": 16990919855,
+        "name": "release-npm-audit-receipt-dev",
+        "size_bytes": 509,
+        "expired": false,
+        "digest": "sha256:3f14f7c15c17b8d797405b432390f375b4289e079c6c016b93bcf02b25e9510f"
+      }
+    ]
+  },
+  "last_full_product_ci": {
+    "sha": "78bbb04adc55314ed010b85aa77c6ae29bf11b5c",
+    "run": {
+      "id": 49760569702,
+      "title": "Merge pull request #1981 from alfloop-dev/task/ODP-SITE-HEAT-CALIBRAT…",
+      "workflow_head_sha": "78bbb04adc55314ed010b85aa77c6ae29bf11b5c",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "push",
+      "created_at": "2026-12-16T09:08:47Z",
+      "updated_at": "2026-12-16T09:35:26Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49760569702"
+    },
+    "jobs": [
+      {
+        "id": 153294167470,
+        "name": "freeze-policy / select",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294288791,
+        "name": "change-scope",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294289055,
+        "name": "orchestrator",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465366,
+        "name": "performance-gate",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465411,
+        "name": "product-db (0)",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465440,
+        "name": "product-db (1)",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465528,
+        "name": "product-node",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465546,
+        "name": "product-db (2)",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465565,
+        "name": "product-e2e-gate",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465579,
+        "name": "product-lint-unit (2)",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465646,
+        "name": "product-lint-unit (0)",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465701,
+        "name": "product-lint-unit (1)",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294465772,
+        "name": "product-lint-unit (lint)",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294466305,
+        "name": "product-security",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153294474398,
+        "name": "product-api-contract",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153310172736,
+        "name": "product",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 153310524151,
+        "name": "Request automatic dev release after checks",
+        "status": "completed",
+        "conclusion": "success"
+      }
+    ],
+    "scope_note": "All seven product lanes succeeded at 78bbb04adc55. Current dev differs in five E2E tooling/test paths; do not claim these lanes reran at 72da41.",
+    "tip_delta_files": [
+      "delivery_toolchain/e2e/check_live_e2e_gate.py",
+      "delivery_toolchain/e2e/live_business_journeys.py",
+      "tests/e2e/test_live_business_journeys.py",
+      "tests/e2e/test_live_e2e_gate.py",
+      "tests/e2e/test_live_journey_evidence_coverage.py"
+    ]
+  },
+  "latest_successful_production_evidence": {
+    "candidate_sha": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+    "release_id": "odp-23959badb6e5",
+    "release_profile": "core-ops",
+    "manifest_digest": "sha256:db712a6c87071b8983304ebc2872a33aa55e557e96cd9735ba931fd0c4fbe882",
+    "deployment": {
+      "id": 47809053296,
+      "title": "Runtime Release production deploy 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+      "workflow_head_sha": "8534083988b147048f6527419e3c7192120bb29e",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "workflow_dispatch",
+      "created_at": "2026-12-07T11:20:09Z",
+      "updated_at": "2026-12-07T23:37:45Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47809053296"
+    },
+    "deployment_jobs": [
+      {
+        "id": 146594453689,
+        "name": "Validate release phase inputs",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 146594596589,
+        "name": "Verify the Supervisor lease authorises this deploy",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 146594598337,
+        "name": "Build once and publish the immutable artifact handoff",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 146594598846,
+        "name": "Destroy a failed held or expired superseded verified staging release",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 146594599083,
+        "name": "Verify standing dev authority and exact built manifest",
+        "status": "completed",
+        "conclusion": "skipped"
+      },
+      {
+        "id": 146595888100,
+        "name": "Deploy the admitted artifact by immutable digest",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 146607483912,
+        "name": "Verify production watch and clean up ephemeral staging",
+        "status": "completed",
+        "conclusion": "success"
+      }
+    ],
+    "staging_deploy": {
+      "id": 47775487887,
+      "title": "Runtime Release staging deploy 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+      "workflow_head_sha": "9bb55d7bc1641d70e316a5800a1d24f4a793d6b7",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "workflow_dispatch",
+      "created_at": "2026-12-07T07:53:08Z",
+      "updated_at": "2026-12-07T08:28:09Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47775487887"
+    },
+    "staging_cleanup": {
+      "id": 48015386038,
+      "title": "Runtime Release staging cleanup 23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+      "workflow_head_sha": "494e2a9806c211869b81e10e5f7c0d7deceeb4a5",
+      "status": "completed",
+      "conclusion": "success",
+      "event": "workflow_dispatch",
+      "created_at": "2026-12-08T07:59:26Z",
+      "updated_at": "2026-12-08T08:03:14Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/48015386038"
+    },
+    "watch": {
+      "status": "WATCH_PASSED",
+      "start_time": "2026-12-08T03:20:00+00:00",
+      "end_time": "2026-12-08T04:00:00+00:00",
+      "recorded_at": "2026-12-08T07:19:38.848002+00:00",
+      "canonical_receipt_hash": "bbbf4b40ce9e5eec87c77e298783bb44de9a78a5ccc7364100e6c010616e034b",
+      "source": "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-PRODUCTION-CLOSEOUT-23959BADB-1783/production-watch-window-receipt.json"
+    },
+    "source_refs": [
+      "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-PRODUCTION-CLOSEOUT-23959BADB-1783/README.md",
+      "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-PRODUCTION-CLOSEOUT-23959BADB-1783/prod-cutover-summary.json"
+    ],
+    "latest_dispatch_query": {
+      "url": "https://api.github.com/repos/alfloop-dev/odayplus/actions/runs?event=workflow_dispatch&per_page=100",
+      "returned_count": 100,
+      "range_oldest": "2026-12-02T06:28:36Z",
+      "range_newest": "2026-12-16T11:18:49Z",
+      "claim": "No newer production or staging deploy run appears after 47809053296 in this inspected interval."
+    }
+  },
+  "release_registry": {
+    "task_id": "ODP-STAGING-ADMISSION-F2A97F430-1783",
+    "generated_at": "2026-12-08",
+    "candidate_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+    "decision": "go",
+    "admission_target": "staging",
+    "stage": "dev-verified",
+    "environment": "dev",
+    "gates": [
+      {
+        "id": "gate-0",
+        "status": "passed"
+      },
+      {
+        "id": "gate-1",
+        "status": "blocked",
+        "gap": "HD-07 contract review"
+      },
+      {
+        "id": "gate-2",
+        "status": "passed-with-deviation",
+        "scope": "old candidate staging only"
+      },
+      {
+        "id": "gate-3",
+        "status": "blocked",
+        "gap": "No bound Model/Solver receipt"
+      },
+      {
+        "id": "gate-4",
+        "status": "blocked",
+        "gap": "Fresh security/privacy disposition absent"
+      },
+      {
+        "id": "gate-5",
+        "status": "blocked",
+        "gap": "No bound E2E/Performance/UAT receipt"
+      },
+      {
+        "id": "gate-6",
+        "status": "blocked",
+        "gap": "No bound Ops/Release/Audit receipt"
+      }
+    ],
+    "source": "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
+  },
+  "branch_distance": {
+    "production_to_current_dev": {
+      "left_only_commits": 0,
+      "right_only_commits": 556,
+      "changed_files": 374
+    },
+    "main_to_production": {
+      "left_only_commits": 0,
+      "right_only_commits": 5329,
+      "changed_files": 4534
+    },
+    "method": "git rev-list --left-right --count A...B; git diff --name-only --no-renames A B; full available commit graph"
+  },
+  "promotion_failure": {
+    "run": {
+      "id": 49784299841,
+      "title": "Promote dev to main",
+      "workflow_head_sha": "574dde52b56992b5088aedc74332e2e90fb40b44",
+      "status": "completed",
+      "conclusion": "failure",
+      "event": "workflow_run",
+      "created_at": "2026-12-16T11:18:54Z",
+      "updated_at": "2026-12-16T11:19:54Z",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49784299841"
+    },
+    "failed_job_id": 153375252189,
+    "failed_step": "Require final production release GO",
+    "source": "https://github.com/alfloop-dev/odayplus/actions/runs/49784299841/job/153375252189",
+    "diagnosed_errors": [
+      "release registry candidate f2a97f430890 is an old ancestor and non-evidence paths changed before expected 72da41adccb6",
+      "Registry binds dev-verified/dev -> staging; current GO is not current production closeout",
+      "E2E-EXP-002 exact Playwright scenario result missing in committed release receipt",
+      "Receipt scenario bindings do not exactly match raw results; receipt counts do not prove 18 specs / 130 passes"
+    ],
+    "old_backlog_correction": "W36's previous inability to obtain failure diagnostics is resolved by this audit. The workflow itself is unchanged.",
+    "workflow_source": "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/promote-dev-to-main.yml"
+  },
+  "prior_pr1963_checks": {
+    "head_sha": "053298ba016ec3f4a84f00023357e1ea3d468b01",
+    "state": "open",
+    "draft": true,
+    "workflow_runs": [
+      {
+        "id": 49696297133,
+        "name": "CI",
+        "status": "completed",
+        "conclusion": "success",
+        "run_number": 8061,
+        "jobs_url": "https://api.github.com/repos/alfloop-dev/odayplus/actions/runs/49696297133/jobs",
+        "logs_url": "https://api.github.com/repos/alfloop-dev/odayplus/actions/runs/49696297133/logs",
+        "workflow_id": 302984635
+      },
+      {
+        "id": 49696296872,
+        "name": "EMGI consumer repository boundary",
+        "status": "completed",
+        "conclusion": "success",
+        "run_number": 3071,
+        "jobs_url": "https://api.github.com/repos/alfloop-dev/odayplus/actions/runs/49696296872/jobs",
+        "logs_url": "https://api.github.com/repos/alfloop-dev/odayplus/actions/runs/49696296872/logs",
+        "workflow_id": 334347397
+      },
+      {
+        "id": 49696296865,
+        "name": "Tooling scope review gate",
+        "status": "completed",
+        "conclusion": "success",
+        "run_number": 3080,
+        "jobs_url": "https://api.github.com/repos/alfloop-dev/odayplus/actions/runs/49696296865/jobs",
+        "logs_url": "https://api.github.com/repos/alfloop-dev/odayplus/actions/runs/49696296865/logs",
+        "workflow_id": 334274367
+      }
+    ],
+    "check_runs": [
+      {
+        "name": "Request automatic dev release after checks",
+        "conclusion": "skipped",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153093626564"
+      },
+      {
+        "name": "product",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153093008690"
+      },
+      {
+        "name": "product-lint-unit (0)",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504664"
+      },
+      {
+        "name": "product-lint-unit (lint)",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504644"
+      },
+      {
+        "name": "product-db (1)",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504637"
+      },
+      {
+        "name": "product-db (2)",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504620"
+      },
+      {
+        "name": "product-lint-unit (2)",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504563"
+      },
+      {
+        "name": "product-db (0)",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504555"
+      },
+      {
+        "name": "product-node",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504518"
+      },
+      {
+        "name": "performance-gate",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504475"
+      },
+      {
+        "name": "product-api-contract",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504467"
+      },
+      {
+        "name": "product-lint-unit (1)",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504442"
+      },
+      {
+        "name": "product-e2e-gate",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504419"
+      },
+      {
+        "name": "product-security",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082504418"
+      },
+      {
+        "name": "classify",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696296865/job/153082340516"
+      },
+      {
+        "name": "boundary",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696296872/job/153082329145"
+      },
+      {
+        "name": "orchestrator",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082317345"
+      },
+      {
+        "name": "change-scope",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082317319"
+      },
+      {
+        "name": "freeze-policy / select",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133/job/153082281585"
+      },
+      {
+        "name": "freeze-policy / select",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696296865/job/153082281022"
+      },
+      {
+        "name": "freeze-policy / select",
+        "conclusion": "success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/49696296872/job/153082280889"
+      }
+    ],
+    "review_count": 0,
+    "combined_commit_status": "pending",
+    "posted_commit_statuses": [],
+    "remaining": "Draft and no submitted GitHub reviews; task-review-gate commit status absent. Successful CI does not equal canonical approval or merge.",
+    "source_refs": [
+      "https://github.com/alfloop-dev/odayplus/pull/1963",
+      "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133",
+      "https://github.com/alfloop-dev/odayplus/actions/runs/49696296872",
+      "https://github.com/alfloop-dev/odayplus/actions/runs/49696296865"
+    ]
+  },
+  "netplan_queue_failure": {
+    "run_id": 49788208224,
+    "job_id": 153388946495,
+    "test": "test_real_netplan_decide_producer_is_root_approval_and_reads_same_record",
+    "result": {
+      "failed": 1,
+      "passed": 5779,
+      "skipped": 23
+    },
+    "source": "https://github.com/alfloop-dev/odayplus/actions/runs/49788208224/job/153388946495",
+    "new_reproduction_performed": false,
+    "root_cause_confirmed": false
+  },
+  "limits": [
+    "新盤點沒有執行產品測試、六旅程、模型訓練、採集或部署；測試數與結果引自原PR/Actions。",
+    "本次fresh驗證為文件結構/同步、code diff hash、對最新dev的patch apply --check。",
+    "Production為最新可查成功部署及watch收據，非本次直接GCP runtime探測。",
+    "PR1963舊頭CI不能當本次文件提交的新頭CI；清理尚未合併。"
+  ]
+}

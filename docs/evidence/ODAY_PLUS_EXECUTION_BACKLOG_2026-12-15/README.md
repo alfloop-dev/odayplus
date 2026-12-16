@@ -1,8 +1,13 @@
 # ODay Plus：未完成工作、單一入口與程式清理交付
 
-更新：**2026-12-15（Asia/Taipei）**。本文件接續 [12/13 完整盤點](../ODAY_PLUS_COMPREHENSIVE_PROJECT_STATUS_AUDIT_2026-12-13.md)，把差距轉為開發單位可承接的工作卡，並記錄本次實際刪碼。
+更新：**2026-12-16（Asia/Taipei）**；原清理交付日 2026-12-15。本文件接續 [12/13 完整盤點](../ODAY_PLUS_COMPREHENSIVE_PROJECT_STATUS_AUDIT_2026-12-13.md)，把差距轉為開發單位可承接的工作卡，並保留 12/15 原候選的實際刪碼紀錄。
 
 **既定目標：營業資料先用模擬資料；外部資料真實取得，由另一處的獨立 Collector 主機執行；產品沿同一資料平台契約消費。** 真實營業資料、真實租約與商用準確率校準屬 W26 後續工作，不能拿來卡住本階段工程。SIMULATED 描述資料來源，並不禁止用真正部署、資料庫、模型訓練與 API 來驗證流程。
+
+
+> **12/16 現況：** 多項產品工程已合併，最新 dev 已完成 dev-admin 部署；六旅程尚未實跑通過，獨立 Collector／持久發布／實際 transport 仍缺交付。PR #1963 清理仍為草稿、未合併。完整更新見 [progress-review-2026-12-16.md](progress-review-2026-12-16.md)；本輪僅更新文件，原 18 個程式/測試檔清理差異不變。
+
+本輪將 W14 的成熟度/粒度工程修補與 W20 的品質/模型證據綁定列為 P0；真實暖機曲線與營運準確率仍是後續校準，不擋本階段模擬工程。優先級是交接建議，沒有改原生任務登記。
 
 ## 1. 閱讀與派工方式
 
@@ -13,7 +18,7 @@
 - 可以先開發/驗證不依賴遠端環境的部分；依賴決定整合與驗收順序，不能以等待外部主機為由停掉全部可做的本地工程。
 - 完成定義分為：程式接線、相關回歸、實際資料/持久化讀回、指定環境驗收。每卡最後一項未完成就明列，不能以測試數、metadata或有檔案取代整合。
 
-### 1.1 固定查核基準
+### 1.1 原始清理查核基準（保留歷史）
 
 | Repository | 固定基準 | 本輪查核範圍 |
 |---|---|---|
@@ -23,7 +28,7 @@
 
 此基準後再合併的工作應先重查，不得拿這份快照否認後續進度。此次未操作正式資料、外部來源啟用、主機或部署。
 
-工作卡狀態讀取截至 2026-12-15T15:30Z。之後的合併與結案不再回頭更新本文件，由接手者依 §8 第 1 點重查。
+工作卡現況已按 2026-12-16 的 dev@72da41adccb6 與 DPF@e6a4c59ec83d 重新核對。上表保留原始清理基準；最新進度、已合併範圍與仍缺內容見 [12/16 複查](progress-review-2026-12-16.md)。任何後續合併/部署仍須按實際新 SHA 重查。
 
 ### 1.2 先修正舊報告容易誤導的地方
 
@@ -59,13 +64,13 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 | [W11](#w11) | P0 | 把地址搜尋與採用座標接回唯一找點流程 | 原owner先去重；新切片未登記 |
 | [W12](#w12) | P1 | 讓 Listing Radar 顯示有來源的照片與物件更新歷程 | 原owner先去重；新切片未登記 |
 | [W13](#w13) | P1 | 把 SiteScore v3、可行性與新店財務接回現有候選決策入口 | 原owner先去重；新切片未登記 |
-| [W14](#w14) | P1 | 完成 SiteScore 暖機曲線及 HeatZone 吸收能力校準 | `ODP-SITE-HEAT-CALIBRATION-261213` |
+| [W14](#w14) | P0 | 完成 SiteScore 暖機曲線及 HeatZone 吸收能力校準 | `ODP-SITE-HEAT-CALIBRATION-261213` |
 | [W15](#w15) | P1 | 實作 Forecast 根因 Stage C 的可追溯證據，而非全部 unknown | 原owner先去重；新切片未登記 |
 | [W16](#w16) | P1 | 讓相似店與對照店選擇納入事件及情境，避免只按營收配對 | 原owner先去重；新切片未登記 |
 | [W17](#w17) | P0 | 完成財務假設到 Site Economics／AVM／NetPlan 的同版讀回 | `ODP-ECONOMICS-AVM-BASIS-261213` |
 | [W18](#w18) | P0 | 完成 NetPlan 正式 CP-SAT 多期約束與決策讀回 | `ODP-NETPLAN-MULTIPERIOD-001` |
 | [W19](#w19) | P0 | 接通調價／活動／干預到成熟效果與重試 | `ODP-ACTION-OUTCOME-261213` |
-| [W20](#w20) | P1 | 完成真正模型訓練、回測、registry 與回滾的模擬資料閉環 | `ODP-AI-MODEL-VALIDATION-001` |
+| [W20](#w20) | P0 | 完成真正模型訓練、回測、registry 與回滾的模擬資料閉環 | `ODP-AI-MODEL-VALIDATION-001` |
 | [W21](#w21) | P0 | 真正跑通六組 SIMULATED 業務旅程並讀回每筆結果 | `ODP-BUSINESS-SIM-E2E-001` |
 | [W22](#w22) | P1 | 驗收已存在的治理、通知、附件與正式視覺操作 | `ODP-P10-REMOTE-VISUAL-APPROVAL-001` |
 | [W23](#w23) | P1 | 完成 Intake 遷移證據後退役被取代的 operator 寫入路徑 | 原owner先去重；新切片未登記 |
@@ -87,174 +92,228 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 | 工作線 | 可先做 | 接線與驗收順序 |
 |---|---|---|
-| 模擬營業資料 | W01既有清單核對；W02、W03原候選收尾 | W28四維producer、W17財務、W19動作結果；再W13/W14/W20 |
+| 模擬營業資料 | W01跨模組對帳；W02/#1960與W03/#1958已交付部分只驗證接回 | W28四維producer、W17財務、W19動作結果；再W13/W14/W20 |
 | 外部資料 | W04/W05依序開發；W08各來源依原owner分工 | W06 intake、W07產品durable發布、W09實際transport，再W32整條讀回 |
-| 消費端與畫面 | W10原PR與W25身份整合；W34freshness規格 | W09須等W10同檔整合；W11採用座標、W12照片、W33統一展店工作區 |
-| 決策與品質 | W17/W18及W19原候選可先做自己的範圍 | W16必須接回W19再改同一incrementality；W31依W20同版資料 |
+| 消費端與畫面 | W10/#1929已合併驗證接回與W25身分整合；W34freshness規格 | W09須等W10同檔整合；W11採用座標、W12照片、W33統一展店工作區 |
+| 決策與品質 | W17財務串接、W18原候選退修；W19/#1959已合併，接API整合驗收 | W16必須接回W19再改同一incrementality；W31依W20同版資料 |
 | 完整驗收 | W21沿既有runner準備角色與操作；W22現有功能逐項驗 | 功能逐項通過後接六旅程；W23/W24滿足切換證據才刪現用舊入口；W26最後 |
 | 發布 | W35 可獨立進行候選確認與 core-ops release 準備；W36 可獨立修正既有 promotion 流程 | W36 首次 main 對齊使用現行 production SHA，不必等待 W35；但 fast-forward 前必須取得負責人明確同意 |
 
 共享檔案重點：`data_platform_client.py/market_data_facade.py`（W09/W10）；`incrementality.py`（W16/W19）；`network_scoring.py`與score job owner（W13/W14）；`store_ops_materializer.py`與畫面（W28/W30）；runtime composition、schema/pin、publication writer各只由一位整合者負責。
 
-## 3. 詳細工作卡
+
+發布工作線補充：W35 保留 candidate C／evidence dispatch E 的既有准入關係。W36 可先準備 workflow，但須確認預設分支實際載入才算啟用；祖先 rollback 不能同時滿足 SHA 相等與 fast-forward only，政策由原 owner 定案，未定案前不結案或自動 promotion。
+
+## 3. 詳細工作卡（2026-12-16 複查）
 
 <a id="w01"></a>
 
 ### W01｜接回統一模擬資料版本，完成跨模組同批次對帳
 
-**優先級／責任：** P0／資料工程 / ML 整合。  
-**接回任務：** `ODP-SIM-DATA-UNIFIED-001`。  
-**現況：** 核心契約已由 #1932、#1943 合併；本卡只補跨模組消費與重跑證據。
+**優先級／責任：** P0／資料工程 / ML 整合。
 
-**未完成內容與原因：** 新主幹已含 sim-unified-v1、事件及時間範圍驗證，不能再說沒有統一生成器。仍須證明 Forecast、SiteScore/HeatZone、財務與決策引用同一批版本，並分清 10 店營業測試集和 360 店開店日期集。
+**接回任務：** `ODP-SIM-DATA-UNIFIED-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 統一模擬資料契約已在 dev；#1960 補完相同來源/內容完整重投時保留觀測時鐘與 snapshot 冪等，#1958 補完 280→360 店 opening lineage。不可再列為沒有生成器或尚未有來源對帳。
+
+**未完成內容與原因：** 尚未取得 Forecast、SiteScore/HeatZone、財務、決策共用同一批資料版本的完整產品讀回。10 店交易 cohort、360 店 opening-only cohort、每模型 3 列 registry 測試資料是三種不同分母；不能互相代替。
+
+**證據層級：** 程式：已合併；隔離資料對帳有既有收據；執行環境：跨模組同批次正式環境讀回未證明；模型品質：未聲稱真實業績準確度；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** simulated_history_readback.py 的既有生成/manifest 入口 → product_ops/data_platform/backfill.py → DataPlaneRunner → canonical/model-ready；不另建 seed service
 
 **檔案範圍（含必要測試）：**
 
-- [docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py)
-- [product_ops/data_platform/backfill.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/data_platform/backfill.py)
-- [apps/data_platform](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/apps/data_platform)
-- [models/model_ready/storage.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/models/model_ready/storage.py)
-- [tests/integration/test_seed_snapshot_compatibility.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_seed_snapshot_compatibility.py)
+- [docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py)
+- [product_ops/data_platform/backfill.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/data_platform/backfill.py)
+- [apps/data_platform](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/apps/data_platform)
+- [models/model_ready/storage.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/storage.py)
+- [tests/integration/test_seed_snapshot_compatibility.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_seed_snapshot_compatibility.py)
 
 **實作工作：**
 
-1. 從已合併 manifest 固定 seed、as_of、Asia/Taipei、dataset_version、tenant/store/source id、scenario event 版本及內容摘要。
-2. 沿同一 pipeline 生成營收、成本、設備停機、促銷、施工、租約等模擬情境；事件必須有生效/觀測時間，模型只能看到 as_of 當時可知的資料。
-3. 建立來源店號→canonical store→model entity→財務/決策案例對照；同批讀回每個模組實際採用的 snapshot，不用另造 UUID 或複製 fixture 充當接線。
-4. 重放同一批次，核對 raw/canonical/lineage 集合、隔離筆數、重複/遲到資料與來源內容不一致時的失敗結果。
+1. 沿現有 sim-unified-v1/backfill 固定 seed、as_of、tenant/store/source、scenario event、dataset 版本及摘要。
+2. 將同批營收、成本、停機、促銷/施工、租約資料送到各實際 caller，逐模組保存所讀 snapshot/model/assumption 版本與 entity 對照。
+3. 以原批次重放，核對跨模組輸出可追到同一來源；只補缺失消費者與證據，不複製生成器。
 
 **可驗收的完成條件：**
 
 - 同 seed/version 重跑內容一致；每個實際模型/決策輸出可讀回其 dataset/assumption version。
 - 10 店交易集、360 店 opening-only 集與合格模型列數分母分開報告，沒有把 360 店直接宣稱 360 個可訓練樣本。
 - 錯租戶、未來事件、錯來源內容或版本不相容被現有 owner 拒絕；不把未知觀測補成零。
+- 每個模型/決策輸出可追到同一批來源及正確 tenant/store。
+- 未知觀測不補零；未來事件不被提前用於特徵。
+- 三種資料集分母及排除原因分列。
 
-**依賴：** 無本文件內先行卡；沿既有任務依賴與原實作接續。
+**依賴：** 沿既有任務依賴與原 owner 接續。
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_seed_snapshot_compatibility.py tests/integration/test_store_opening_backfill.py
 
 **收斂／刪除責任：** 保留原 seed/backfill 與統一 manifest；避免為 Forecast、SiteScore、財務各複製一個生成器。已合併內容只驗證，不能以本卡名義重寫。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1932)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1943)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1932)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1943)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611)；[來源4](https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902)；[來源5](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w02"></a>
 
 ### W02｜完成 Forecast 4/8/12/24 週資料與零收入觀測語意
 
 **優先級／責任：** P0／資料工程 / ForecastOps。
-**接回任務：** ODP-SIM-FORECAST-COMPLETE-001。
 
+**接回任務：** `ODP-SIM-FORECAST-COMPLETE-001`。
 
-**現況：** 母卡 #1960 已於 2026-12-15T04:56:58Z 合併，並於 04:59:11Z 結案；#1941、#1955 已先合併部分修正。
+**查核日期：** 2026-12-16（Asia/Taipei）。
 
-**未完成內容與原因：** 四週期資料與觀測語意已交付並結案，不重開。唯一剩餘問題：歷史中段訂單更正會觸發標籤成熟度拒絕，使整批 Forecast 載入失敗；處理方式待原 owner 決定。另僅驗 SIMULATED 資料，未驗真實資料與模型品質。
+**現況：** #1960 已合併；既有工作卡已記錄結案。53 項隔離 PostgreSQL 測試及兩組完整重投均有收據；3 店×240 日的 4/8/12/24 週列數為 493/409/325/73，冪等 18/18。
+
+**未完成內容與原因：** 4/8/12/24 週與觀測語意交付不重開。另有已揭露的歷史中段訂單更正使整批 Forecast 載入被成熟度規則拒絕的處理範圍；最新 dev 沒看到此路徑的後續修改。這是更正策略/可用性缺口，不是 24 週資料又未完成。
+
+**證據層級：** 程式：已合併且原卡工程範圍已結案；執行環境：隔離 PostgreSQL 已驗；此輪未重跑；模型品質：僅模擬資料工程證據；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** DataPlaneRunner → ModelReadyViewInstaller → PostgresModelReadySource → expand_forecast_horizon_rows → 既有 Forecast 訓練入口
 
 **檔案範圍（含必要測試）：**
 
-- [product_ops/modeling/forecast_training.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/modeling/forecast_training.py)
-- [product_ops/modeling/sql/model_ready_views.sql](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/modeling/sql/model_ready_views.sql)
-- [models/model_ready/storage.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/models/model_ready/storage.py)
-- [tests/integration/test_forecastops_train_runtime_contract.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_forecastops_train_runtime_contract.py)
-- [tests/integration/test_model_ready_materialization.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_model_ready_materialization.py)
-- [docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py)
+- [product_ops/modeling/forecast_training.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/forecast_training.py)
+- [product_ops/modeling/sql/model_ready_views.sql](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/sql/model_ready_views.sql)
+- [models/model_ready/storage.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/storage.py)
+- [tests/integration/test_forecastops_train_runtime_contract.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_forecastops_train_runtime_contract.py)
+- [tests/integration/test_model_ready_materialization.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_ready_materialization.py)
+- [docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-FORECAST-AUTHORITATIVE-HISTORY-BACKFILL-001/simulated_history_readback.py)
 
 **實作工作：**
 
-1. 讀回 PR #1960 留言 7722659611 的結案收據，供 W21 引用，不重跑已通過的交付。
-2. 由原 owner 決定歷史中段訂單更正的處理方式；需要改程式時登記精確切片，不重開母卡。
+1. 保留原結案與原始收據。
+2. 由原 Forecast/data owner 決定更正時應排除受影響 origin、重算其 maturity，或明示整批拒絕；建立精確後續切片，沿 expand_forecast_horizon_rows 與既有來源時鐘規則修正。
+3. 用相同內容重放、最新訂單更正、歷史中段更正比較影響範圍，保持 PIT 規則。
 
 **可驗收的完成條件：**
 
 - W21 能引用結案收據中的四週期合格列數與資料限制。
 - 歷史中段訂單更正有明確決定；若修改程式，須有更正後仍能載入其餘合格資料的反例測試，且不放寬成熟度門檻。
+- 同來源/內容完整重放仍冪等。
+- 歷史更正的受影響樣本與排除理由可讀回，健康 origin 的處理符合已決定政策。
+- 不以把所有 observation_time 推進或固定時鐘掩蓋更正問題。
 
 **依賴：** W01
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_forecastops_train_runtime_contract.py tests/integration/test_model_ready_materialization.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1941)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1955)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1941)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1955)；[來源4](https://github.com/alfloop-dev/odayplus/pull/1960)；[來源5](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/forecast_training.py)；[來源6](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/data_platform/store.py)
 
-**交件：** 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈；原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列；適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據；剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w03"></a>
 
 ### W03｜完成 SiteScore 360 店資料回填、PIT 資格與 registry 讀回
 
-**優先級／責任：** P0／資料工程 / SiteScore。  
-**接回任務：** `ODP-PRODUCTION-MODEL-REGISTRY-001`。  
-**現況：** #1958 已於 2026-12-15T14:18:47Z 合併，原卡 ODP-SIM-SITESCORE-SEED-001 於 14:28:08Z 結案；只驗過隔離環境與本機 MLflow。剩餘工作接回 ODP-PRODUCTION-MODEL-REGISTRY-001。
+**優先級／責任：** P0／資料工程 / SiteScore。
 
-**未完成內容與原因：** 360 店開店資料的可訓練列為零；registry 讀回用的是另一組每模型三列的資料，尚非真正訓練。Dev 回填、資料版本、整批訓練及正式 registry 讀回未完成。產品發布入口核對 validation 所屬模型及版本的既有缺口也未處理。#1900 已合併，12/11 billing 記錄不是現在的 blocker。
+**接回任務：** `ODP-PRODUCTION-MODEL-REGISTRY-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** #1958 已合併，opening backfill/PIT/registry 對帳工程範圍已交付；360/360 店開店日期與來源可對帳，v1 280＋v2 360 共 640 筆 lineage 可重放。
+
+**未完成內容與原因：** 360 店 opening-only cohort 仍無足量完整地理、店型、交易及 PIT 觀測窗；不能當 360 個合格訓練樣本。每模型 3 列 SQL/registry lifecycle 使用 deterministic artifacts/metrics，並非 360 店實際訓練。指定 Dev 整批資料、artifact 與正式 registry 重啟讀回未有新完成證據。validation 模型/版本一致性缺口集中列在 W20，避免重複開兩票。
+
+**證據層級：** 程式：回填/PIT/測試已合併；執行環境：隔離 PostgreSQL/本機 MLflow lifecycle 已驗；Dev 整批訓練未證明；模型品質：3 列示範指標不是品質驗收；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** StoreOpeningBackfillEngine → model-ready geo SQL → register_dataset_snapshot → build_dataset_snapshot/validate_point_in_time → prepare/train → 原 MLflow/product registry
 
 **檔案範圍（含必要測試）：**
 
-- [product_ops/modeling/store_opening_backfill.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/modeling/store_opening_backfill.py)
-- [product_ops/modeling/sql/model_ready_views.sql](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/modeling/sql/model_ready_views.sql)
-- [models/model_ready/storage.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/models/model_ready/storage.py)
-- [models/shared_ml](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/models/shared_ml)
-- [tests/integration/test_store_opening_backfill.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_store_opening_backfill.py)
-- [tests/integration/test_seed_snapshot_compatibility.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_seed_snapshot_compatibility.py)
-- [tests/integration/test_model_ready_geo_views.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_model_ready_geo_views.py)
-- [tests/integration/test_model_registry_artifacts.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_model_registry_artifacts.py)
+- [product_ops/modeling/store_opening_backfill.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/store_opening_backfill.py)
+- [product_ops/modeling/sql/model_ready_views.sql](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/sql/model_ready_views.sql)
+- [models/model_ready/storage.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/storage.py)
+- [models/shared_ml](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/models/shared_ml)
+- [tests/integration/test_store_opening_backfill.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_store_opening_backfill.py)
+- [tests/integration/test_seed_snapshot_compatibility.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_seed_snapshot_compatibility.py)
+- [tests/integration/test_model_ready_geo_views.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_ready_geo_views.py)
+- [tests/integration/test_model_registry_artifacts.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py)
 
 **實作工作：**
 
-1. 沿用 #1958 已合併的開店回填、來源驗證與讀回測試，不重做；不複製 #1899 frozen seed driver 進產品。
-2. 在同一模擬 360 店資料中補所需交易、商圈特徵及 point-in-time lineage；列出合格門市/列與每種排除原因。
-3. 使用真正訓練入口及 artifact 執行，依原最低樣本/成熟窗口要求決定可訓練與否；不得以裸 UUID 或人工 metrics 補足。
-4. 在指定開發環境讀回 batch、dataset、model version、artifact hash 及重啟後持久化；本機和遠端證據分開。
+1. 接回 ODP-PRODUCTION-MODEL-REGISTRY-001，沿現有資料/訓練入口補完同批模擬交易、商圈特徵及 point-in-time lineage。
+2. 先列每模型可訓練列、店數、分群及排除理由，達原契約門檻才訓練；不能用裸 UUID、人工 metrics 或 3 列測試資料補分母。
+3. 在指定開發環境完成真實訓練程式、artifact、model card、registry/alias 及重啟讀回，環境與資料類型分開標記。
 
 **可驗收的完成條件：**
 
 - 360 開店對帳、訓練合格樣本與真正訓練結果各有獨立分母與收據。
 - 錯租戶、錯版、同數量錯店、future leakage、artifact tamper 都不能被當成功；原型 registry 測試不冒稱品質。
 - 模型與 UI 所用 snapshot 能對回同一來源及版本；若缺環境寫出實際缺項而非引用舊 billing。
+- 360 店 opening-only、合格模型列數和真正 training run 分列。
+- dataset/model/artifact hashes、來源查詢、模型版本及實際 inference 一致。
+- 既有回填、PIT 與來源拒絕邊界保留。
 
 **依賴：** W01
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_seed_snapshot_compatibility.py tests/integration/test_store_opening_backfill.py tests/integration/test_model_registry_artifacts.py
 - uv run --frozen pytest -q tests/data/test_pit_snapshot.py tests/integration/test_model_ready_geo_views.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1958)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1899)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1900)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1958)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1899)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1900)；[來源4](https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902)；[來源5](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py)；[來源6](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/store_opening_backfill.py)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w04"></a>
 
 ### W04｜實作獨立 Collector 主機的單一 job 執行入口
 
-**優先級／責任：** P0／Data Platform / Collector runtime。  
-**接回任務：** `DPF-COLLECTOR-RUNTIME-001`。  
-**現況：** DPF #86 已編目，尚無 runtime/deploy/collector 功能檔；不是主機已建立。
+**優先級／責任：** P0／Data Platform / Collector runtime。
+
+**接回任務：** `DPF-COLLECTOR-RUNTIME-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** DPF dev 未前進；完整 800 項 tree 沒有 external/collector/runtime、deploy/collector、相關 schema/test。#86 仍只編目；獨立主機 runtime 與部署證據未交付。
 
 **未完成內容與原因：** GKE Dagster daemon 不是另一處的轉接主機；BrowserEvidencePlugin 只接收 rendered capture，並不啟動瀏覽器。#86 僅建立四卡，沒有 runtime。
+
+**證據層級：** CATALOG_ONLY_NO_IMPLEMENTATION_IN_COMPLETE_TREE；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** EMGI 原 registry/policy/source_schedules → 授權 job → Collector runner；重用 LiveAcquisitionKernel 與原 source parser
 
 **檔案範圍（含必要測試）：**
 
-- `oday-data-platform:src/oday_data_platform/external/collector/runtime/ (原卡待新增)`
-- `oday-data-platform:deploy/collector/ (原卡待新增)`
-- `oday-data-platform:contracts/emgi/collector-policy-job.schema.json (原卡待新增)`
-- `oday-data-platform:tests/collector/test_runtime.py (原卡待新增)`
+- `oday-data-platform:src/oday_data_platform/external/collector/runtime/`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:deploy/collector/`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:contracts/emgi/collector-policy-job.schema.json`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:tests/collector/test_runtime.py`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:docs/runbooks/emgi-collector-runtime.md`（待交付範圍；依原卡定義，不代表檔案已存在）。
+
+**唯讀重用入口（不擴張本卡寫入範圍）：**
+
+- `src/oday_data_platform/external/acquisition/kernel.py` → LiveAcquisitionKernel.fetch_live_evidence。
+- `scripts/capture_public_source_evidence.py` → SOURCE_LANES。
 
 **實作工作：**
 
@@ -270,36 +329,51 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - 實際主機/映像/程式版本與工作收據可讀，和本機模擬測試分開；部署前置的缺項逐項指出。
 - 主機只執行 job，不持產品 DB/retention writer 權限、不直接回寫產品。
 
-**依賴：** 無本文件內先行卡；沿既有任務依賴與原實作接續。
+**依賴：** 沿既有任務依賴與原 owner 接續。
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - 在 data-platform：uv run pytest tests/collector/test_runtime.py tests/external/test_live_acquisition_kernel.py -q（前者為原卡待新增測試）
 
-**收斂／刪除責任：** 原依賴 DPF-PLATFORM-FOUNDATION-001、DPF-KRN-DATASET/SCOPE/OBS/MANIFEST-001 先讀回結案。只新建執行邊界，不複製 parser、排程、policy 或產品保存流程。
+**收斂／刪除責任：** 原依賴 DPF-PLATFORM-FOUNDATION-001、DPF-KRN-DATASET/SCOPE/OBS/MANIFEST-001 先讀回結案。只新建執行邊界，不複製 parser、排程、policy 或產品保存流程。 Collector 可寫範圍以 DPF 原卡 owned_paths 為準；既有 acquisition、retention、source、product entrypoints 是唯讀重用，修改須回原 owner，不能把引用路徑當作本卡寫入權限。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/oday-data-platform/pull/86)；[來源2](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/manifest.json)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/oday-data-platform/pull/86)；[來源2](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/manifest.json)；[來源3](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1)；[來源4](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w05"></a>
 
 ### W05｜提供有驗證與不可變內容的 HTTPS Pull bundle
 
-**優先級／責任：** P0／Data Platform / Collector bundle。  
-**接回任務：** `DPF-COLLECTOR-BUNDLE-001`。  
-**現況：** DPF #86 已編目、功能未實作。
+**優先級／責任：** P0／Data Platform / Collector bundle。
+
+**接回任務：** `DPF-COLLECTOR-BUNDLE-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 完整 tree 無 collector/bundle、pull-bundle schema/test；既有 CaptureReceipt/seal 可沿用，跨主機 authenticated HTTPS pull 未實作。
 
 **未完成內容與原因：** 已有 retained import/hash 契約可重用，仍缺跨主機交付。不能把檔案 hash 當成讀取身分驗證，也不能先寫第二個 manifest 格式。
+
+**證據層級：** CATALOG_ONLY_NO_IMPLEMENTATION_IN_COMPLETE_TREE；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** Collector capture → 原 CaptureReceipt/compute_bundle_seal → 唯讀 HTTPS bundle；EMGI 主動讀取
 
 **檔案範圍（含必要測試）：**
 
-- `oday-data-platform:src/oday_data_platform/external/collector/bundle/ (待新增)`
-- `oday-data-platform:contracts/emgi/collector-pull-bundle.schema.json (待新增)`
-- [oday-data-platform:src/oday_data_platform/external/acquisition/retained_import.py](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/external/acquisition/retained_import.py)
-- `oday-data-platform:tests/collector/test_bundle.py (待新增)`
+- `oday-data-platform:src/oday_data_platform/external/collector/bundle/`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:contracts/emgi/collector-pull-bundle.schema.json`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:tests/collector/test_bundle.py`（待交付範圍；依原卡定義，不代表檔案已存在）。
+
+**唯讀重用入口（不擴張本卡寫入範圍）：**
+
+- `src/oday_data_platform/external/acquisition/retained_import.py` → CaptureReceipt。
+- `src/oday_data_platform/external/acquisition/retained_import.py` → compute_bundle_seal。
 
 **實作工作：**
 
@@ -315,35 +389,51 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **依賴：** W04
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - 在 data-platform：uv run pytest tests/collector/test_bundle.py -q（待新增）
 
-**收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
+**收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。 Collector 可寫範圍以 DPF 原卡 owned_paths 為準；既有 acquisition、retention、source、product entrypoints 是唯讀重用，修改須回原 owner，不能把引用路徑當作本卡寫入權限。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/oday-data-platform/pull/86)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/oday-data-platform/pull/86)；[來源2](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1)；[來源3](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w06"></a>
 
 ### W06｜把 EMGI Pull bundle 接進既有 retention、normalizer 與隔離流程
 
-**優先級／責任：** P0／Data Platform / Intake。  
-**接回任務：** `DPF-COLLECTOR-INTAKE-001`。  
-**現況：** DPF #86 已編目、跨主機 intake 尚未實作。
+**優先級／責任：** P0／Data Platform / Intake。
+
+**接回任務：** `DPF-COLLECTOR-INTAKE-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 完整 tree 無 collector/intake、validated-intake schema/test；尚缺 pull/origin驗證/隔離/durable去重收據接回原 retention owner。
 
 **未完成內容與原因：** 現有 CLI 可接 sealed retained import；新缺口是安全拉取、授權與包一致性核對、durable 去重收據，不是重建 raw store/parser。
+
+**證據層級：** CATALOG_ONLY_NO_IMPLEMENTATION_IN_COMPLETE_TREE；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** Collector pull adapter → load_retained_import_bundle_with_seal/compose_full_retained_import → capture_and_retain_emgi_raw / 原 normalizer與retention
 
 **檔案範圍（含必要測試）：**
 
-- `oday-data-platform:src/oday_data_platform/external/collector/intake/ (待新增)`
-- [oday-data-platform:src/oday_data_platform/external/acquisition/retained_import.py](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/external/acquisition/retained_import.py)
-- [oday-data-platform:scripts/capture_and_retain_emgi_raw.py](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/scripts/capture_and_retain_emgi_raw.py)
-- [oday-data-platform:scripts/retain_emgi_raw_snapshots.py](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/scripts/retain_emgi_raw_snapshots.py)
-- `oday-data-platform:tests/collector/test_intake.py (待新增)`
+- `oday-data-platform:src/oday_data_platform/external/collector/intake/`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:contracts/emgi/collector-validated-intake.schema.json`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:tests/collector/test_intake.py`（待交付範圍；依原卡定義，不代表檔案已存在）。
+
+**唯讀重用入口（不擴張本卡寫入範圍）：**
+
+- `src/oday_data_platform/external/acquisition/retained_import.py` → load_retained_import_bundle_with_seal。
+- `src/oday_data_platform/external/acquisition/retained_import.py` → compose_full_retained_import。
+- `scripts/capture_and_retain_emgi_raw.py` → --bundle-path。
+- `scripts/retain_emgi_raw_snapshots.py` → governed retention entrypoint。
 
 **實作工作：**
 
@@ -360,25 +450,36 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **依賴：** W05
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - 在 data-platform：uv run pytest tests/collector/test_intake.py tests/external/test_acquisition_retained_import.py tests/deploy/test_capture_retention_runner.py tests/deploy/test_raw_classification_enforcement.py -q（collector 測試待新增）
 
-**收斂／刪除責任：** 沿原 DPF-KRN-SCHEMA-001、DPF-MIGRATION-ASSEMBLY-001 的組裝/retention。不要另建第二個 parser 或資料庫 writer。
+**收斂／刪除責任：** 沿原 DPF-KRN-SCHEMA-001、DPF-MIGRATION-ASSEMBLY-001 的組裝/retention。不要另建第二個 parser 或資料庫 writer。 Collector 可寫範圍以 DPF 原卡 owned_paths 為準；既有 acquisition、retention、source、product entrypoints 是唯讀重用，修改須回原 owner，不能把引用路徑當作本卡寫入權限。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/oday-data-platform/pull/86)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/oday-data-platform/pull/86)；[來源2](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1)；[來源3](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w07"></a>
 
 ### W07｜把五種 Data Product 從 metadata 變成可持久讀回的發布資料
 
-**優先級／責任：** P0／Data Platform / 五個原 Data Product owners。  
-**接回任務：** `DPF-DP-COVERAGE-001`、`DPF-DP-MARKET-CELL-001`、`DPF-DP-CATCHMENT-001`、`DPF-DP-SITE-CONTEXT-001`、`DPF-DP-ACQUISITION-001`；各由原 owner 接續，不另派一個全包 owner。  
-**現況：** 原 DPF-DP-COVERAGE/MARKET-CELL/CATCHMENT/SITE-CONTEXT/ACQUISITION-001 各接剩餘整合；不是另派一個全包 owner
+**優先級／責任：** P0／Data Platform / 五個原 Data Product owners。
+
+**接回任務：** `DPF-DP-COVERAGE-001`、`DPF-DP-MARKET-CELL-001`、`DPF-DP-CATCHMENT-001`、`DPF-DP-SITE-CONTEXT-001`、`DPF-DP-ACQUISITION-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 四個 coverage/market_cells/catchments/acquisition published assets 仍只返回 metadata；SiteContext 有實際組裝與 backing-hash 校驗，但固定信義區/2026-08且函式最終只返回 metadata。未證明跨process durable document readback；#63仍open舊候選0484f7b。
 
 **未完成內容與原因：** Coverage/MarketCell/Catchment/Acquisition 目前只返回 MaterializeResult metadata；SiteContext 雖已有真 component 組裝/驗 hash，仍固定信義區/2026-08，且沒有另一個 process 可查的 durable document。
+
+**證據層級：** STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 原 defs/products/* 與各 domain builder → 單一原 publication/persistence owner → pinned XR contract → consumer
 
@@ -389,7 +490,7 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - [oday-data-platform:src/oday_data_platform/defs/products/catchments.py](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/defs/products/catchments.py)
 - [oday-data-platform:src/oday_data_platform/defs/products/site_context.py](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/defs/products/site_context.py)
 - [oday-data-platform:src/oday_data_platform/defs/products/acquisition.py](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/defs/products/acquisition.py)
-- [oday-data-platform:tests/products/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/tests/products/)
+- [oday-data-platform:tests/products/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/tests/products)
 
 **實作工作：**
 
@@ -408,7 +509,7 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **依賴：** W06
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - 在 data-platform：依實改 asset 執行 tests/products/test_coverage_products.py、test_market_cells.py、test_catchments.py、test_site_context.py、test_site_context_real_components.py、test_acquisition.py；另附 process restart 的 durable readback
 
@@ -416,26 +517,37 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **已讀依據：** [來源1](https://github.com/alfloop-dev/oday-data-platform/pull/63)；[來源2](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/defs/products/site_context.py)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w08"></a>
 
 ### W08｜逐來源補齊真實採集、觀測範圍、更新與停止證據
 
-**優先級／責任：** P0／各 DPF-SRC 原 owner；來源政策/排程 owner 整合。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 16 來源已附條件核准；現有 source adapters 與歷史實抓可重用，仍有義務/觸發/覆蓋缺口；逐來源子卡見後表。
+**優先級／責任：** P0／各 DPF-SRC 原 owner；來源政策/排程 owner 整合。
+
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 16來源核准與原adapter仍存在，DPF基準完全未變。直接再讀確認 MARKET_EVENTS placeholder、brand default S3 URI、Survey產生 sub.survey.001 / surveyor.alice / reviewer.bob / APPROVED、Listings default FNP而591只research。現有API/readers/retention不可誤判全未做；仍無獨立host的16source更新/停止完整驗收。
 
 **未完成內容與原因：** MOI 5,744 列、NLSC 22 縣市、TDX OAuth、OSM/Overture readers 是已存在成果，不能全列空殼；但品牌預設入口失效、MARKET_EVENTS placeholder、591 尚不是啟用channel、Survey 有硬編示範 APPROVED。
+
+**證據層級：** STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 原 source_schedules/policy → W04 job → 原 source adapter/normalizer → W06 retained input；TGOS/Places 依事件逐筆觸發
 
 **檔案範圍（含必要測試）：**
 
-- [oday-data-platform:src/oday_data_platform/external/sources/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/external/sources/)
-- [oday-data-platform:src/oday_data_platform/defs/external/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/defs/external/)
-- [oday-data-platform:src/oday_data_platform/external/policy/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/external/policy/)
-- [oday-data-platform:tests/sources/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/tests/sources/)
+- [oday-data-platform:src/oday_data_platform/external/sources/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/external/sources)
+- [oday-data-platform:src/oday_data_platform/defs/external/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/defs/external)
+- [oday-data-platform:src/oday_data_platform/external/policy/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/src/oday_data_platform/external/policy)
+- [oday-data-platform:tests/sources/](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/tests/sources)
 
 **實作工作：**
 
@@ -451,9 +563,9 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - 來源停用/撤銷/超額/缺頁可讀回，沒有把未知改零或估計改觀測。
 - 外部資料真實取得；未取得/未准入不改標 SIMULATED。既有 #1418 核准不重問，實際主機、憑證、預算/retention 條件須具體落實。
 
-**依賴：** W04, W06
+**依賴：** W04、W06
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - 在 data-platform：依來源子卡表跑原 tests/sources/test_*.py；共同 policy 修改才跑 tests/external/test_source_update_policy.py、tests/deploy/test_external_egress_off.py
 
@@ -461,29 +573,40 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/issues/1418)；[來源2](https://github.com/alfloop-dev/oday-data-platform/pull/86)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w09"></a>
 
 ### W09｜接通 ODay Plus 對已發布資料產品的實際 transport
 
-**優先級／責任：** P0／產品後端 / 資料平台介面。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 新增工作切片；須在現有 consumer 母卡與來源任務去重後登記，#1929 不含實際 transport。
+**優先級／責任：** P0／產品後端 / 資料平台介面。
+
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 主幹 DataPlatformTransport 仍只有 protocol與InMemory實作；create_app明確要求注入，live缺件回 MARKET_INTELLIGENCE_PRODUCTION_BINDING_REQUIRED。#1929合併不包含真正跨repo transport。
 
 **未完成內容與原因：** 主幹只有 DataPlatformTransport protocol 與 InMemoryDataPlatformTransport；live 未注入時明確回 MARKET_INTELLIGENCE_PRODUCTION_BINDING_REQUIRED。這與 #1929/#1947 的解碼、版本驗證是不同缺口。
+
+**證據層級：** STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** apps/api/oday_api/main.py create_app 注入 → DataPlatformClient → MarketDataFacade → SiteMarketContext/Listing/Coverage 既有 API
 
 **檔案範圍（含必要測試）：**
 
-- [apps/api/oday_api/main.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/api/oday_api/main.py)
-- [modules/external_data/infrastructure/data_platform_client.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/infrastructure/data_platform_client.py)
-- [modules/external_data/application/market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/application/market_data_facade.py)
-- [infra](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/infra)
-- [tests/contract/test_market_intelligence_api.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/contract/test_market_intelligence_api.py)
-- [tests/integration/test_market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_market_data_facade.py)
-- [tests/integration/test_listing_platform_observations.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_listing_platform_observations.py)
+- [apps/api/oday_api/main.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/oday_api/main.py)
+- [modules/external_data/infrastructure/data_platform_client.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/infrastructure/data_platform_client.py)
+- [modules/external_data/application/market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/application/market_data_facade.py)
+- [infra](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/infra)
+- [tests/contract/test_market_intelligence_api.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/contract/test_market_intelligence_api.py)
+- [tests/integration/test_market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_market_data_facade.py)
+- [tests/integration/test_listing_platform_observations.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_listing_platform_observations.py)
 
 **實作工作：**
 
@@ -498,88 +621,108 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - 程序重啟後資料仍由發布端取得；錯租戶、錯版本、來源撤銷、過期資料、傳輸失敗有明確且一致結果。
 - 產品 app 不直接呼叫 provider 或 crawler；同一資料沒有兩個生產 facade。
 
-**依賴：** W07, W10
+**依賴：** W07、W10
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/contract/test_market_intelligence_api.py tests/integration/test_market_data_facade.py tests/integration/test_listing_platform_observations.py
 
 **收斂／刪除責任：** InMemory transport 保留給明示的測試/模擬環境；正式 composition 僅使用實際 transport，禁止靜默 fallback。完成後再進 W24 做 legacy retirement。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1929)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1947)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1929)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1947)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/infrastructure/data_platform_client.py)；[來源4](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/oday_api/main.py)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w10"></a>
 
 ### W10｜收尾既有 EMGI consumer 驗證，讓上游缺件可診斷
 
-**優先級／責任：** P0／產品後端 / EMGI consumer。  
-**接回任務：** `ODP-EMGI-CONSUMER-READBACK-261213`。  
-**現況：** #1929 開啟；第六輪 DataGap/Coverage/Listing 修正已由 #1947 合併。
+**優先級／責任：** P0／產品後端 / EMGI consumer。
 
-**未完成內容與原因：** 不可把 #1929 全部當未開發，也不能把 #1947 in-memory/TestClient 契約證據說成真外部資料發布成功。要將已合併增量接回原候選，收斂剩餘審查缺口。
+**接回任務：** `ODP-EMGI-CONSUMER-READBACK-261213`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** #1929 已於 2026-12-16 15:24:15 Asia/Taipei 合併；現在應列既有消費端驗證工程已合併。實際 shared client resolver/freshness/evidence校驗在dev，已移除部分 facade/bridge重複。只有隔離合成published-document證據，不能當成 W09、W32或真外部來源LIVE完成。canonical母卡結案狀態未從本次可讀資料取得。
+
+**未完成內容與原因：** 既有consumer工程已合併，本卡不再列未實作或待合併。真正transport/producer持久發布/跨主機驗收仍由W09/W07/W32負責；本次沒有母卡結案紀錄。
+
+**證據層級：** MERGED_CODE_WITH_SYNTHETIC_CONTRACT_EVIDENCE_NO_LIVE；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** DataPlatformClient.validate_product_version_envelope → MarketDataFacade → 現有 Listing bridge 與 Market Intelligence API
 
 **檔案範圍（含必要測試）：**
 
-- [modules/external_data/application/market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/application/market_data_facade.py)
-- [modules/external_data/infrastructure/data_platform_client.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/infrastructure/data_platform_client.py)
-- [tests/integration/test_market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_market_data_facade.py)
-- [tests/contract/test_market_intelligence_api.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/contract/test_market_intelligence_api.py)
-- [tests/integration/test_listing_platform_observations.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_listing_platform_observations.py)
+- [modules/external_data/application/market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/application/market_data_facade.py)
+- [modules/external_data/infrastructure/data_platform_client.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/infrastructure/data_platform_client.py)
+- [tests/integration/test_market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_market_data_facade.py)
+- [tests/contract/test_market_intelligence_api.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/contract/test_market_intelligence_api.py)
+- [tests/integration/test_listing_platform_observations.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_listing_platform_observations.py)
 
 **實作工作：**
 
-1. 以最新 dev 對原 PR 做逐檔差異核對，接回 #1947 的 document/records-only、巨大負整數、租戶及 required fields 修正；不重匯舊 baseline。
-2. 只補尚未覆蓋的 source/snapshot/observed/effective time、使用權、新鮮度、coverage 與版本反例。
-3. 保留整批失敗語意；壞文件不能 fallback 成 records，後筆錯誤不能回部分成功，未知欄位不能憑空推測。
-4. 與 W07 對照實際發布欄位，缺欄回給唯一 producer owner；不得改 generated client/pin 來掩蓋不一致。
+1. 保留已合併#1929/#1947共同驗證owner與回歸，不重做另一個validator。
+2. 上游開始實際發布後，由W09/W32在既有client/facade/API補上真實持久讀回收據。
 
 **可驗收的完成條件：**
 
 - 原 PR 剩餘審查點關閉且必要 CI 通過；每個修正有合法控制與對應失敗例。
 - 每項證據明確標註 OFFLINE/整合/已部署，沒有把 consumer 驗證等同 W09 transport。
+- 保留已合併產品契約回歸與原owner；真實transport、外部資料與跨主機持久讀回由W09/W32補齊，不重開相同驗證工程。
+- 資料平台更動published契約時必須保持目前版本/租戶/時間/來源/coverage拒絕規則。
 
-**依賴：** 無本文件內先行卡；沿既有任務依賴與原實作接續。
+**依賴：** 沿既有任務依賴與原 owner 接續。
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_market_data_facade.py tests/integration/test_listing_platform_observations.py tests/contract/test_market_intelligence_api.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1929)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1947)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1929)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1947)；[來源3](https://github.com/alfloop-dev/odayplus/commit/507dafff4d236d21a0c661694f11fd93bef85c48)；[來源4](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/infrastructure/data_platform_client.py)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w11"></a>
 
 ### W11｜把地址搜尋與採用座標接回唯一找點流程
 
 **優先級／責任：** P0／展店前端 / 產品後端 / EMGI。
-**接回任務：** 原 owner 先去重並接回既有任務；不另建重複任務。
 
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
 
-**現況：** 現有 UI 已有搜尋元件，但 production wiring 與採用座標保存未完成；登記前比對 ODP-PV-LIVE-MAP-001 的剩餘範圍
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** FindAreasPanel仍 onAudit=setGeocodeReceipt、onSelect=()=>undefined；geocoderClient註解明示production endpoint not yet wired、使用 NEXT_PUBLIC_ODP_GEOCODER_URL。採用地址沒有接回canonical候選保存。
 
 **未完成內容與原因：** FindAreasPanel 的 onAudit 只寫 React state、onSelect 為 no-op；geocoderClient 仍依 NEXT_PUBLIC_ODP_GEOCODER_URL，註解指 frozen provider-gateway。選到地址並不等於保存候選點。
+
+**證據層級：** STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** NetworkFindAreasWorkspace → FindAreasPanel → 現有 geocoderClient；採用結果應接同一 area/candidate draft command owner
 
 **檔案範圍（含必要測試）：**
 
-- [apps/web/features/operator/network/FindAreasPanel.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/FindAreasPanel.tsx)
-- [apps/web/features/operator/NetworkFindAreasWorkspace.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/NetworkFindAreasWorkspace.tsx)
-- [apps/web/features/operator/network/networkFindAreasLoader.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/networkFindAreasLoader.ts)
-- [apps/web/src/lib/api/client.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/lib/api/client.ts)
-- [apps/api/oday_api/main.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/api/oday_api/main.py)
-- [modules/opsboard/application/network_listings.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/network_listings.py)
-- [apps/web/features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx)
-- [apps/web/features/operator/network/geocoder/geocoderClient.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/geocoder/geocoderClient.ts)
-- [apps/web/features/operator/network/HeatZoneMap.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/HeatZoneMap.tsx)
-- [apps/web/features/operator/network/geocoder/__tests__/geocoderClient.test.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/geocoder/__tests__/geocoderClient.test.ts)
+- [apps/web/features/operator/network/FindAreasPanel.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/FindAreasPanel.tsx)
+- [apps/web/features/operator/NetworkFindAreasWorkspace.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/NetworkFindAreasWorkspace.tsx)
+- [apps/web/features/operator/network/networkFindAreasLoader.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/networkFindAreasLoader.ts)
+- [apps/web/src/lib/api/client.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/api/client.ts)
+- [apps/api/oday_api/main.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/oday_api/main.py)
+- [modules/opsboard/application/network_listings.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/network_listings.py)
+- [apps/web/features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx)
+- [apps/web/features/operator/network/geocoder/geocoderClient.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/geocoder/geocoderClient.ts)
+- [apps/web/features/operator/network/HeatZoneMap.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/HeatZoneMap.tsx)
+- [apps/web/features/operator/network/geocoder/__tests__/geocoderClient.test.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/geocoder/__tests__/geocoderClient.test.ts)
 
 **實作工作：**
 
@@ -596,36 +739,47 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **依賴：** W09
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - npm run typecheck --workspace=@oday-plus/web
 - npm run test --workspace=@oday-plus/web -- features/operator/network/__tests__/NetworkFindAreasGeocoder.test.tsx features/operator/network/__tests__/NetworkFindAreasPackage10.test.tsx features/operator/network/geocoder/__tests__/geocoderClient.test.ts
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/issues/1418)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/issues/1418)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/FindAreasPanel.tsx)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/geocoder/geocoderClient.ts)
 
-**交件：** 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈；原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列；適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據；剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w12"></a>
 
 ### W12｜讓 Listing Radar 顯示有來源的照片與物件更新歷程
 
-**優先級／責任：** P1／Listing 產品 / 前端 / EMGI。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 物件主流程與人工照片能力已存在；Radar 卡片仍有照片 placeholder，需收斂展示來源。
+**優先級／責任：** P1／Listing 產品 / 前端 / EMGI。
+
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** ListingRadarPanel仍顯示「物件照片 placeholder」，candidateDesignControls也明示照片附件尚未接通。物件/附件owner已存在；需對接有來源照片及history，不重建附件流程。
 
 **未完成內容與原因：** 不能把 placeholder 圖片當成已取得的外部物件照片，也不能因已有人工上傳就宣稱自動 listing 採集已完成。
+
+**證據層級：** STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** ListingRadarPanel → 既有 Listing/observation API 與附件 owner；外部 observation 由 DPF publish，人工補件走原 Intake
 
 **檔案範圍（含必要測試）：**
 
-- [apps/web/features/operator/network/ListingRadarPanel.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/ListingRadarPanel.tsx)
-- [modules/opsboard/application/network_listings.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/network_listings.py)
-- [modules/listing](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/listing)
-- [modules/external_data/infrastructure/data_platform_client.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/infrastructure/data_platform_client.py)
-- [tests/integration/test_listing_platform_observations.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_listing_platform_observations.py)
+- [apps/web/features/operator/network/ListingRadarPanel.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/ListingRadarPanel.tsx)
+- [modules/opsboard/application/network_listings.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/network_listings.py)
+- [modules/listing](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/listing)
+- [modules/external_data/infrastructure/data_platform_client.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/infrastructure/data_platform_client.py)
+- [tests/integration/test_listing_platform_observations.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_listing_platform_observations.py)
 
 **實作工作：**
 
@@ -641,49 +795,61 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **依賴：** W09
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - npm run typecheck --workspace=@oday-plus/web
 - uv run --frozen pytest -q tests/integration/test_listing_platform_observations.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/ListingRadarPanel.tsx)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/network_listings.py)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w13"></a>
 
 ### W13｜把 SiteScore v3、可行性與新店財務接回現有候選決策入口
 
-**優先級／責任：** P1／展店後端 / SiteScore / 財務模型。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 三個 Service 有實作與測試，但未找到正式 API/worker 呼叫；須先比對原 v3 整合母卡再登記。
+**優先級／責任：** P1／展店後端 / SiteScore / 財務模型。
 
-**未完成內容與原因：** 目前 class/匯出/tests 存在不能宣稱接線完成；另一方面它們是既定功能，不因零 production caller 就直接刪除。避免在現有 SiteScore 旁再開 /v3 私有工作流程。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** SiteScoreV3Service、SiteFeasibilityService、SiteEconomicsService 的實作/契約仍在。固定 dev 全域搜尋 apps/modules/shared/product_ops 只找到定義及 package re-exports，沒有這三個 Service 的產品 caller。
+
+**未完成內容與原因：** 選址 v3、可行性、新店財務三者仍未接到現有 scoring job/decision 入口；class 存在與測試通過不能當接線完成。這些是既定產品能力，不能因未接線直接刪掉。
+
+**證據層級：** 程式：模組已實作；產品接線未找到；執行環境：無正式 caller/業務驗收證據；模型品質：不由 class/tests 推定；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 原 UI/API → 首評 IntakeScoreJobRepository/intake_score_delivery.py 或重評 ScoreExecutionJobRepository/score_delivery.py → 既有 oday_worker handlers → 原 report/decision；在這兩個必要生命週期內共用 v3/feasibility/economics 組裝，不在 NetworkScoringService 另開寫入
 
 **檔案範圍（含必要測試）：**
 
-- [modules/opsboard/application/network_scoring.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/network_scoring.py)
-- [modules/sitescore/v3/application/service.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/sitescore/v3/application/service.py)
-- [modules/site_feasibility/application/service.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/site_feasibility/application/service.py)
-- [modules/site_economics/application/service.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/site_economics/application/service.py)
-- [shared/infrastructure/persistence/factory.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/shared/infrastructure/persistence/factory.py)
-- [tests/integration/test_sitescore_execution_api_composition.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_sitescore_execution_api_composition.py)
-- [tests/integration/test_sitescore_execution_postgresql.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_sitescore_execution_postgresql.py)
-- [tests/models/test_sitescore_v3_contract.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/models/test_sitescore_v3_contract.py)
-- [modules/listing/application/intake_score_delivery.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/listing/application/intake_score_delivery.py)
-- [modules/sitescore/application/score_delivery.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/sitescore/application/score_delivery.py)
-- [modules/sitescore/application/intake_score_worker.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/sitescore/application/intake_score_worker.py)
-- [modules/sitescore/application/score_execution.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/sitescore/application/score_execution.py)
-- [apps/worker/oday_worker/handlers.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/worker/oday_worker/handlers.py)
+- [modules/opsboard/application/network_scoring.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/network_scoring.py)
+- [modules/sitescore/v3/application/service.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/v3/application/service.py)
+- [modules/site_feasibility/application/service.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_feasibility/application/service.py)
+- [modules/site_economics/application/service.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_economics/application/service.py)
+- [shared/infrastructure/persistence/factory.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/shared/infrastructure/persistence/factory.py)
+- [tests/integration/test_sitescore_execution_api_composition.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_sitescore_execution_api_composition.py)
+- [tests/integration/test_sitescore_execution_postgresql.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_sitescore_execution_postgresql.py)
+- [tests/models/test_sitescore_v3_contract.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/models/test_sitescore_v3_contract.py)
+- [modules/listing/application/intake_score_delivery.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/listing/application/intake_score_delivery.py)
+- [modules/sitescore/application/score_delivery.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/application/score_delivery.py)
+- [modules/sitescore/application/intake_score_worker.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/application/intake_score_worker.py)
+- [modules/sitescore/application/score_execution.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/application/score_execution.py)
+- [apps/worker/oday_worker/handlers.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/worker/oday_worker/handlers.py)
 
 **實作工作：**
 
-1. 從現行 scoring request、authorization、job、result/audit owner 畫出完整呼叫鏈，選原 owner 作整合點。
-2. 用同一 candidate、store format、external snapshot、feasibility evidence、assumption version 執行已有服務；缺輸入時回逐欄原因。
-3. 將分數、收入區間、適配性、經濟輸出、風險與版本保存為原 decision 的可追溯結果，不新增第二套 candidate/case repository。
-4. 讓 UI、批次 worker 與一般 API 讀同一結果；若新實作正式取代舊計算，先同案例比較並在同一切換 PR 移除舊分支。
+1. 沿現有 SiteScore score_execution/intake_score_worker、listing score delivery 與 OpsBoard network_scoring 接入。
+2. 使用同一 candidate、format、external snapshot、feasibility evidence、assumption version 保存單一 decision 結果。
+3. API、worker、UI 讀同一結果；若取代舊計算，在同一切換交付移除被取代分支。
 
 **可驗收的完成條件：**
 
@@ -691,179 +857,245 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - 租戶、參數版、來源內容、未知數值、重試及舊 decision 相容性完整；新舊入口不各自保存決策。
 - 刪除清單與保留相容責任明列，沒有留下兩套生產分數定義。
 - 保留初評/重評各自生命週期；原job重試不重複保存，stale fence拒絕，重評不重新開啟原promotion/initial job。
+- 從現有產品入口可觸發三服務，能 GET 讀回分數/區間、適配性、現金流、風險、來源與版本。
+- 缺資料有逐欄原因，不用新 /v3 私有流程或第二個 candidate repository。
 
-**依賴：** W03, W09, W17
+**依賴：** W03、W09、W17
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_sitescore_execution_api_composition.py tests/integration/test_sitescore_execution_postgresql.py tests/models/test_sitescore_v3_contract.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/v3/application/service.py)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_feasibility/application/service.py)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_economics/application/service.py)；[來源4](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/application/score_execution.py)；[來源5](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/network_scoring.py)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w14"></a>
 
 ### W14｜完成 SiteScore 暖機曲線及 HeatZone 吸收能力校準
 
-**優先級／責任：** P1／SiteScore / HeatZone ML。  
-**接回任務：** `ODP-SITE-HEAT-CALIBRATION-261213`。  
-**現況：** 子卡 #1937 尚開啟，只處理店齡與 M6/M12 期間衝突；母卡校準未證明完成。
+**優先級／責任：** P0／SiteScore / HeatZone ML。
 
-**未完成內容與原因：** SiteScore 仍有固定 HORIZON_RAMP m1=.45/m3=.70/m6=.90/m12=1.0。#1937 修成熟分母不代表已訓練成長曲線；HeatZone 要能讀回真實商圈特徵及標準店供給。
+**接回任務：** `ODP-SITE-HEAT-CALIBRATION-261213`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** #1937 已合併 M6/M12 店齡/成熟期與收據一致性修正；#1981 已合併 HeatZone 吸收觀測窗不可超過 as_of 的修正。#1981 merge diff 僅 absorption_inputs.py 與其測試，沒有新增已校準成長曲線。
+
+**未完成內容與原因：** 固定 HORIZON_RAMP(.45/.70/.90/1) 仍是 baseline；真實暖機曲線/空間校準未完成。新增確定的程式缺口：SiteScore mature_records 只要求 eligible＋有效 realized_90d_net_revenue，未檢查 90 天店齡；M6/M12 才用 get_days_elapsed。另 HeatZone 現有輸入/benchmark 接點未傳可驗證 H3 粒度，未完成粒度核對。
+
+**證據層級：** 程式：成熟期與時間防洩漏工程已合併；90d 規則缺口靜態確認，原 PR 亦已重現；執行環境：本機離線有既有 180 項與 434 項回歸收據；未做 PostgreSQL/真實校準；模型品質：固定曲線 baseline，未證明新曲線效能；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** run_benchmark_from_inventory → evaluate_sitescore_opening_outcome_benchmark；現有 SiteScore scoring / HeatZone absorption owner
 
 **檔案範圍（含必要測試）：**
 
-- [models/sitescore/opening_outcome.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/models/sitescore/opening_outcome.py)
-- [product_ops/modeling/sitescore_outcome_benchmark.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/modeling/sitescore_outcome_benchmark.py)
-- [product_ops/modeling/heatzone_benchmark.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/modeling/heatzone_benchmark.py)
-- [modules/sitescore/domain/scoring.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/sitescore/domain/scoring.py)
-- [modules/heatzone/application/absorption_inputs.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/heatzone/application/absorption_inputs.py)
-- [modules/heatzone/v3/absorption.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/heatzone/v3/absorption.py)
-- [tests/models/test_sitescore_opening_outcome.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/models/test_sitescore_opening_outcome.py)
-- [tests/models/test_heatzone_benchmark.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/models/test_heatzone_benchmark.py)
+- [models/sitescore/opening_outcome.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/sitescore/opening_outcome.py)
+- [product_ops/modeling/sitescore_outcome_benchmark.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/sitescore_outcome_benchmark.py)
+- [product_ops/modeling/heatzone_benchmark.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/heatzone_benchmark.py)
+- [modules/sitescore/domain/scoring.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/domain/scoring.py)
+- [modules/heatzone/application/absorption_inputs.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/heatzone/application/absorption_inputs.py)
+- [modules/heatzone/v3/absorption.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/heatzone/v3/absorption.py)
+- [tests/models/test_sitescore_opening_outcome.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/models/test_sitescore_opening_outcome.py)
+- [tests/models/test_heatzone_benchmark.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/models/test_heatzone_benchmark.py)
+- [docs/evidence/models/sitescore_gate2_receipt.json](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/models/sitescore_gate2_receipt.json)
+- [docs/evidence/models/sitescore/human-data-gate/DATA_HANDBACK.json](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/models/sitescore/human-data-gate/DATA_HANDBACK.json)
 
 **實作工作：**
 
-1. 接回 #1937 已核對的店齡/開店日/觀測日規則，分期成熟母體分開報告。
-2. 把固定 ramp 明列 baseline 與版本；在同一預測契約內加入經資料校準的分期曲線，報 baseline/enhance 同 cohort 比較與不確定區間。
-3. 使用停車、交通、競店、人口、POI、租金等外部特徵，固定店型 3 大 27kg＋3 中 17kg 的設備假設；區分需求、吸引力與稀釋。
-4. 以模擬營業資料完成工程與情境驗證，真實成長曲線的準確度留後續校準；不可捏造現實誤差分數。
+1. 沿原 W14 owner 保留 #1937/#1981 已完成部分，只為 90d 成熟規則與相容收據更新登記精確切片。
+2. 在同一 maturity owner 同步規則、既有 receipt verifier、sitescore_gate2_receipt.json 與 DATA_HANDBACK；不要以新驗證器包住舊錯規則。
+3. 在外部資料契約原 owner 補空間粒度/時間欄位傳遞與拒絕不相容情況，接回既有 absorption。
+4. 模擬資料先驗 warmup/供給/稀釋情境；真實準確度與真正曲線校準留後續資料階段。
+5. 模擬工程保留標準設備假設 3 大 27kg＋3 中 17kg 及其版本；baseline/enhance 在同一 cohort 比較，附不確定區間。真實暖機成效校準仍屬 W26。
 
 **可驗收的完成條件：**
 
 - m1/m3/m6/m12 每一輸出列都附來源、成熟樣本分母、baseline/enhance 版本與區間；不足只回 unknown/限制。
 - 同一候選點的區位與租金改變可追到受影響特徵；不把行政區或捷運站 OD 當成街道經過人流。
 - API/worker採用的曲線只有一個版本 owner，固定 ramp 被取代時同步移除生產重算路徑。
+- 不足 90 天、有矛盾開店日期或觀測窗的列不能當 90d mature；合法零營收仍有效。
+- M6/M12 已修規則、完整窗、as_of 拒絕回歸通過。
+- 同版 receipt 可重算驗證且明列 baseline/校準版本與粒度。
+- 模擬工程保留標準設備假設 3 大 27kg＋3 中 17kg 及其版本；baseline/enhance 在同一 cohort 比較，附不確定區間。真實暖機成效校準仍屬 W26。
 
-**依賴：** W03, W08
+**依賴：** W03、W08
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/models/test_heatzone_benchmark.py tests/models/test_sitescore_opening_outcome.py modules/heatzone/tests/test_absorption_inputs.py modules/heatzone/tests/test_absorption.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1937)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1937)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1981)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1981#issuecomment-7763115867)；[來源4](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/sitescore/opening_outcome.py#L1184-L1240)；[來源5](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/domain/scoring.py#L37)；[來源6](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/heatzone/application/absorption_inputs.py#L417-L426)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
+
+**本輪確認的精確切片（閱讀標籤，未登記為新 task）：**
+
+- **W14-90D-MATURITY：90日成熟標籤須核對店齡及觀測窗**。此輪未執行反例；有原PR的先前重現敘述及當前source確認。需原owner/規格一併處理，不自行更改正式收據。
 
 <a id="w15"></a>
 
 ### W15｜實作 Forecast 根因 Stage C 的可追溯證據，而非全部 unknown
 
-**優先級／責任：** P1／ForecastOps / 營運分析。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 現有 RootCauseEvidence 11 類因子明列 unknown until Stage C；須接原根因母卡，不能當已完成功能。
+**優先級／責任：** P1／ForecastOps / 營運分析。
 
-**未完成內容與原因：** 根因欄位、協定與未知值處理已存在；需要真正從營收、設備、客服、費用及外部事件讀取證據。沒有證據時保持 unknown 是正確行為，不可直接填機率。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 現行 ScopedDiagnosticEvidenceReader 能讀取既有 Forecast facts、版本與來源；模組首段仍明文十一個 cause families 在 Stage C 前全部 unknown。
+
+**未完成內容與原因：** 十一類根因的實際證據產生/判定尚未接上；目前是診斷證據框架與 recorded facts，不是自動找出原因。
+
+**證據層級：** 程式：框架已實作；Stage C 因子 producer/判定缺失；執行環境：未有完整根因業務驗收；模型品質：不可宣稱根因準確率；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** ForecastOps 既有 diagnostic/evidence service → root_cause_evidence.py → root_cause domain contract → 原診斷保存/API
 
 **檔案範圍（含必要測試）：**
 
-- [modules/forecastops/application/root_cause_evidence.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/forecastops/application/root_cause_evidence.py)
-- [modules/forecastops/domain/root_cause.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/forecastops/domain/root_cause.py)
-- [tests/integration/test_forecastops_root_cause_evidence.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_forecastops_root_cause_evidence.py)
-- [tests/integration/test_forecastops_diagnostic_evidence_postgresql.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_forecastops_diagnostic_evidence_postgresql.py)
-- [tests/contract/test_root_cause_contract_disposition.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/contract/test_root_cause_contract_disposition.py)
+- [modules/forecastops/application/root_cause_evidence.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/application/root_cause_evidence.py)
+- [modules/forecastops/domain/root_cause.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/domain/root_cause.py)
+- [tests/integration/test_forecastops_root_cause_evidence.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_forecastops_root_cause_evidence.py)
+- [tests/integration/test_forecastops_diagnostic_evidence_postgresql.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_forecastops_diagnostic_evidence_postgresql.py)
+- [tests/contract/test_root_cause_contract_disposition.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/contract/test_root_cause_contract_disposition.py)
 
 **實作工作：**
 
-1. 逐一對照既有 11 cause family，指定唯一證據來源、時間窗、coverage/最低觀測條件、衝突處理與輸出理由。
-2. 從 W01 模擬事件與 W08 外部事件經既有資料 owner 取值；保留觀測時間、來源 hash、與診斷 baseline 的關係。
-3. 依既有 domain 診斷契約實作規則/統計證據，將 supported、contradicted、unknown 分離；不可把相關訊號直接宣稱因果。
-4. 由既有 API/worker 執行、保存證據並讓四燈明細讀回；診斷→建議任務沿原 InterventionWorkflow。
+1. 沿現有 root_cause_evidence/domain 規則逐類指定來源、觀測窗、coverage、衝突處理與輸出理由。
+2. 以模擬營業/客服/設備/成本事件及外部已准入事件提供同時點證據。
+3. supported/contradicted/unknown 分開，接回同一 issue→InterventionWorkflow。
 
 **可驗收的完成條件：**
 
 - 每種因子至少有支持、反例、缺資料情境；模擬施工/停機/促銷可追到具體事件與時間。
 - 無資料維持 unknown，重跑同版本可重現；過期/未來/外租戶訊號不成為根因證據。
 - UI 顯示依據與限制，沒有額外根因 repository 或獨立影子評估器。
+- 每個非 unknown 判定可讀回原始 source id/version/time、計算與理由。
+- 缺資料維持 unknown，不把相似趨勢或相關性冒稱因果。
 
-**依賴：** W01, W08
+**依賴：** W01、W08
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_forecastops_root_cause_evidence.py tests/integration/test_forecastops_diagnostic_evidence_postgresql.py tests/contract/test_root_cause_contract_disposition.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/application/root_cause_evidence.py)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/domain/root_cause.py)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w16"></a>
 
 ### W16｜讓相似店與對照店選擇納入事件及情境，避免只按營收配對
 
-**優先級／責任：** P1／ML / AdLift / 相似店檢索。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 現有 AdLift 對照主要按處置前平均營收接近挑選；須在既有匹配規則中補齊條件。
+**優先級／責任：** P1／ML / AdLift / 相似店檢索。
 
-**未完成內容與原因：** 相似營收不能排除促銷、施工、停機、價格帶或開店年齡的差異。不能要求人工逐筆標幾百家店，也不能拿未知外部事件當不存在。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** #1959 補強了干預/action/outcome 與來源身份的整合，但現有 match_controls 仍是 greedy 1:1 以處置前平均營收差距配對。
+
+**未完成內容與原因：** 對照選擇尚未依店型、年齡、價格、促銷/施工/停機等情境選取；有 confounder/outcome 記錄不等於 selector 已用於配對。
+
+**證據層級：** 程式：結果鏈整合已合併；情境 matcher 仍未實作；執行環境：隔離案例存在；完整產品場景待驗；模型品質：配對與效果成熟不等於因果有效；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** AdLift 既有 incrementality application → domain/incrementality.py 的 control selection；相似店檢索沿 SiteScore 原特徵 owner
 
 **檔案範圍（含必要測試）：**
 
-- [modules/adlift/domain/incrementality.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/adlift/domain/incrementality.py)
-- [modules/adlift/application/incrementality.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/adlift/application/incrementality.py)
-- [modules/sitescore/domain/scoring.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/sitescore/domain/scoring.py)
-- [tests/integration/test_adlift_incrementality.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_adlift_incrementality.py)
+- [modules/adlift/domain/incrementality.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/adlift/domain/incrementality.py)
+- [modules/adlift/application/incrementality.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/adlift/application/incrementality.py)
+- [modules/sitescore/domain/scoring.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/domain/scoring.py)
+- [tests/integration/test_adlift_incrementality.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_adlift_incrementality.py)
 
 **實作工作：**
 
-1. 沿既有 feature/event pipeline 建立同觀測時點的店型、店齡、價格、環境、促銷/施工/停機狀態及其可信度；採用自動來源與模擬情境。
-2. 在原 control selector 增加資格排除、相似度及混雜旗標；處理缺特徵時降級理由，保留原簡單配對作明示 baseline。
-3. 保存選入/排除理由、來源版本、matching window、實際 control ids，不另建 cohort registry。
-4. 比較選前/選後平衡、有效對照數與 placebo/干預前趨勢；以 W19 現有觀測/評估流程接回效果成熟判定。
+1. 沿原 match_controls 加入同時點特徵資格、排除理由及來源可信度；保留簡單配對作明示 baseline。
+2. 由既有事件/資料 pipeline 自動取得情境，不建立另套 cohort registry 或要求逐店人工標註。
+3. 保存 control ids、選入/排除理由、平衡/干預前趨勢與 matching window，接原成熟度流程。
+4. 沿既有 matcher 驗證配對前後平衡、有效對照數、干預前趨勢與 placebo；不得用未來 outcome 反選控制店。
 
 **可驗收的完成條件：**
 
 - 有促銷/施工/停機的模擬控制店不會被當乾淨對照；未知事件反映不確定性。
 - 配對理由及對照數能讀回，缺對照不得顯示有效因果效果。
 - 計算只使用處置前可知資訊；不是使用未來 outcome 反選對照。
+- 混雜事件影響的控制店有明確排除/降級，未知事件不當不存在。
+- 相同輸入可重現控制集；有效對照數與效果分母一致。
+- 沿既有 matcher 驗證配對前後平衡、有效對照數、干預前趨勢與 placebo；不得用未來 outcome 反選控制店。
 
-**依賴：** W01, W08, W19
+**依賴：** W01、W08、W19
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_adlift_incrementality.py
 
 **收斂／刪除責任：** 不得與 #1959 同時改 incrementality.py；先接回其 action/outcome 版本，再修改原 selector，刪被替代的重複篩選分支。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1959)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/adlift/domain/incrementality.py#L490-L534)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/adlift/application/incrementality.py)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w17"></a>
 
 ### W17｜完成財務假設到 Site Economics／AVM／NetPlan 的同版讀回
 
-**優先級／責任：** P0／財務模型 / 決策整合。  
-**接回任務：** `ODP-ECONOMICS-AVM-BASIS-261213`。  
-**現況：** #1939 已合併財務基準修正；剩餘是完整產品情境與跨模組引用證據。
+**優先級／責任：** P0／財務模型 / 決策整合。
 
-**未完成內容與原因：** 新店未來現金流的稅盾折舊與既有店資產價值折舊職責不同，既有契約明文不共用 simulator。對齊應是參數、期間、來源及版本，不能為減碼破壞語意。
+**接回任務：** `ODP-ECONOMICS-AVM-BASIS-261213`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** #1939 的財務基準修正已在既有基線；NetPlanEmgiIntegrationService 仍是 economics 內容/版本接回 owner。此輪新增合併沒有改動這些財務主程式。
+
+**未完成內容與原因：** 仍需完整同版模擬案例證明 Economics/AVM/NetPlan 使用同一參數、單位、期間、內容 hash。新店稅盾折舊與既有資產價值折舊的語意本來不同，不能強行共用一套 simulator。
+
+**證據層級：** 程式：既有財務修正已合併；此輪未見新改動；執行環境：端到端同版產品情境讀回未證明；模型品質：財務算式/假設與實際投資效度分開；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** SiteEconomicsService/Simulator 與原持久化repository；AVMService/AVMProductionExecutor 的自有valuation；NetPlanEmgiIntegrationService 負責 economics→solver content/hash admission與映射
 
 **檔案範圍（含必要測試）：**
 
-- [modules/site_economics/domain/models.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/site_economics/domain/models.py)
-- [modules/site_economics/domain/simulator.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/site_economics/domain/simulator.py)
-- [modules/site_economics/application/service.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/site_economics/application/service.py)
-- [modules/avm/domain/valuation.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/avm/domain/valuation.py)
-- [modules/avm/application/valuation.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/avm/application/valuation.py)
-- [modules/netplan/integrations/emgi.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/netplan/integrations/emgi.py)
-- [tests/integration/test_netplan_economics_content_binding.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_netplan_economics_content_binding.py)
-- [modules/avm/tests/test_avm_depreciation_contract.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/avm/tests/test_avm_depreciation_contract.py)
+- [modules/site_economics/domain/models.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_economics/domain/models.py)
+- [modules/site_economics/domain/simulator.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_economics/domain/simulator.py)
+- [modules/site_economics/application/service.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_economics/application/service.py)
+- [modules/avm/domain/valuation.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/avm/domain/valuation.py)
+- [modules/avm/application/valuation.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/avm/application/valuation.py)
+- [modules/netplan/integrations/emgi.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/netplan/integrations/emgi.py)
+- [tests/integration/test_netplan_economics_content_binding.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_netplan_economics_content_binding.py)
+- [modules/avm/tests/test_avm_depreciation_contract.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/avm/tests/test_avm_depreciation_contract.py)
 
 **實作工作：**
 
-1. 先驗證 #1939 修改，列出設備/支付設備壽命、殘值、稅、租金、資本支出、融資、營業期與估值日的每一項 assumption/version。
-2. 為既定標準店建立有版本的模擬財務案例；費用、租約與成本可以模擬，不等待真實店主資料。
-3. 以既有SiteEconomics服務/repository驗證版本化模擬現金流案例，以AVM原入口驗各估值視角；由 NetPlanEmgiIntegrationService 讀同一economics文件並核對內容hash、單位與assumption，不在正式solver另抄財務映射。尚未接線的v3 job/UI由W13完成，報告由W29驗收，本卡不等待兩者才交付。
-4. 建立收入下降、成本上升、租約到期、提前退出、負現金流與無 IRR 的實際案例；缺輸入明示，不預設成零成本。
+1. 固定標準店的租金、設備/支付設備壽命、殘值、稅、營業期、資本/融資及退出假設版本。
+2. 沿現有 Economics service/repository、AVM 估值入口及 NetPlanEmgiIntegrationService 逐項讀回。
+3. 補收入下降、成本上升、租約到期、提前退出、負現金流/無IRR案例；UI/job接線留W13，完整報告留W29。
 
 **可驗收的完成條件：**
 
@@ -871,277 +1103,393 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - AVM 不 import SiteEconomics 代算資產折舊；原契約測試維持。
 - NetPlan 不用另一套手算財務數字，錯版/內容改動無法沿用舊核准。
 - NetPlan adapter不重算SiteEconomics，solver只消費adapter已核對的版本化財務輸入；OpsBoard核准evidence沿原integrations/emgi.py查核，不新建approval store。
+- 相同案例的參數/期間/hash一致，差異可由各估值視角的正式定義解釋。
+- 未知成本不補零；缺假設顯示原因。
 
 **依賴：** W01
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/domain/test_site_economics.py modules/avm/tests/test_avm_depreciation_contract.py tests/integration/test_netplan_economics_content_binding.py
 
 **收斂／刪除責任：** 保留不同財務責任及時鐘；只移除真正重複的參數轉換/未使用 wrapper，不能強行抽出一個跨域折舊計算器。 production.py屬#1931/W18求解器責任，本財務卡不並行修改該檔。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1939)；[來源2](../../design/ODP_AVM_DEPRECIATION_CONTRACT_2026-09-03.md)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1939)；[來源2](../../design/ODP_AVM_DEPRECIATION_CONTRACT_2026-09-03.md)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/netplan/integrations/emgi.py)；[來源4](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_economics/domain/simulator.py)；[來源5](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/avm/domain/valuation.py)；[來源6](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_netplan_economics_content_binding.py)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w18"></a>
 
 ### W18｜完成 NetPlan 正式 CP-SAT 多期約束與決策讀回
 
-**優先級／責任：** P0／最佳化 / NetPlan。  
-**接回任務：** `ODP-NETPLAN-MULTIPERIOD-001`。  
-**現況：** #1931 尚開啟；對應開發子卡與 #1952 阻塞項須接回原卡。
+**優先級／責任：** P0／最佳化 / NetPlan。
 
-**未完成內容與原因：** 固定基準的共用model尚未約束period_key，正式CP-SAT亦未證明跨期資源與狀態連續性；#1931是既有多期候選，須驗其正式執行路徑，不能只驗reference solver或忽略已在審的工作。
+**接回任務：** `ODP-NETPLAN-MULTIPERIOD-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** #1931 仍 OPEN。候選 head 0aaa7827c49957b24e41c80e99f2200fa3c01109 已有多期 CP-SAT v3、跨期資源/租約/狀態與 disclosure 工作；相同候選有 241 項指定測試、47 項 UI/HTTP disclosure、40 項 canonical wiring 的本機完成收據。但 merge group run 49788208224 失敗，尚未進 dev。 本輪另讀 queue run 49788208224：product-lint-unit (2) 的 test_real_netplan_decide_producer_is_root_approval_and_reads_same_record 失敗（1 failed、5779 passed、23 skipped）；其他產品 lanes 通過。
+
+**未完成內容與原因：** 候選尚未進 dev。最新 merge group run 49788208224 的 product-lint-unit (2) job 153388946495 唯一失敗為 test_real_netplan_decide_producer_is_root_approval_and_reads_same_record，assert FAILED == PASSED；同 lane 1 failed / 5779 passed / 23 skipped，其餘 product lanes 通過。需先在原候選處理與最新 JourneyRunner 的整合回歸；本輪沒有重跑該測試或確認根因，不直接判定為 solver 錯誤。
+
+**證據層級：** 程式：完整候選待合併，dev 尚未含此多期交付；執行環境：本機隔離有實際 CP-SAT 回歸；本輪未重跑；模型品質：是約束正確性，不是商業績效保證；ci：root 已讀最新queue原始job，唯一整合案例失敗；此代理未重跑或斷定根因。；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** NetPlanProductionExecutor.execute → _solve_ortools_cp_sat → 原 result/decision repository → OpsBoard；optimizer.py 仍為參考路徑
 
 **檔案範圍（含必要測試）：**
 
-- [modules/netplan/application/production.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/netplan/application/production.py)
-- [modules/netplan/application/planning.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/netplan/application/planning.py)
-- [solver/netplan/model.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/solver/netplan/model.py)
-- [solver/netplan/lease.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/solver/netplan/lease.py)
-- [solver/netplan/optimizer.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/solver/netplan/optimizer.py)
-- [tests/integration/test_netplan_production_constraints.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_netplan_production_constraints.py)
-- [tests/integration/test_netplan_hard_constraints.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_netplan_hard_constraints.py)
-- [tests/solver/test_lease_admissibility.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/solver/test_lease_admissibility.py)
+- [modules/netplan/application/production.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/netplan/application/production.py)
+- [modules/netplan/application/planning.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/netplan/application/planning.py)
+- [solver/netplan/model.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/solver/netplan/model.py)
+- [solver/netplan/lease.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/solver/netplan/lease.py)
+- [solver/netplan/optimizer.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/solver/netplan/optimizer.py)
+- [tests/integration/test_netplan_production_constraints.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_netplan_production_constraints.py)
+- [tests/integration/test_netplan_hard_constraints.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_netplan_hard_constraints.py)
+- [tests/solver/test_lease_admissibility.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/solver/test_lease_admissibility.py)
 
 **實作工作：**
 
-1. 接回原 PR 與已完成的 disclosure/錯誤映射，確認相同 store/period 不重複選取或計算收益。
-2. 依既有約束定義執行各期資本預算、人力、裝機/搬遷產能、租約可行性及跨期狀態轉移；未定數值用有版本模擬假設。
-3. 處理不可行原因、替代方案與 timeout 狀態；UI 只讀原 solver 結果，核准綁實際輸入/結果版本。
-4. 將留守、改善、搬遷、退出與結果追蹤接同一 workflow，重放不重建執行任務。
+1. 由原 owner/reviewer 接回 #1931，從 49788208224 / job 153388946495 的實際 native NetPlan decision producer→六旅程 gate 案例重現，釐清 producer/receipt/runner契約差異，沿原路徑修復；以新 SHA 重跑相關回歸、獨審及 merge queue。
+2. 保持正式 NetPlanProductionExecutor→_solve_ortools_cp_sat，核對 period/entity、預算/人力/產能、租約與留/改/遷/退連續性。
+3. 合併後在同版業務旅程讀回結果/替代解/核准版本；不複製 solver。
 
 **可驗收的完成條件：**
 
 - 由正式 API/worker 觸發真正 CP-SAT；每一硬約束都有可行與違反例。
 - 單期契約保持，跨期不超資本/人力/產能、不越租約，不雙算收益或同時遷移與留守。
 - 求解結果、infeasibility、核准與後續執行狀態持久化可讀，未把 local reference test 當正式 CP-SAT 證據。
+- 同候選必要 CI 與獨審通過且合併。
+- 跨期不重算收益、不超額、不雙重占點；不可行與 timeout 如實回報。
+- 已保存結果、核准與 UI 選定方案綁同一版本。
 
 **依賴：** W17
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q modules/netplan/tests/test_netplan_production_execution.py tests/integration/test_netplan_hard_constraints.py tests/integration/test_netplan_production_constraints.py tests/solver/test_lease_admissibility.py
 
 **收斂／刪除責任：** 保留必要參考模型與正式 solver 區分；業務 constraint/validator 共用。不得新增第二個 production solver 或把參考路徑改稱正式證據。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1931)；[來源2](https://github.com/alfloop-dev/odayplus/issues/1952)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1931)；[來源2](https://github.com/alfloop-dev/odayplus/issues/1952)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1931#issuecomment-7766481270)；[來源4](https://github.com/alfloop-dev/odayplus/actions/runs/49788208224)；[來源5](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/netplan/application/production.py)；[來源6](https://github.com/alfloop-dev/odayplus/actions/runs/49788208224/job/153388946495)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w19"></a>
 
 ### W19｜接通調價／活動／干預到成熟效果與重試
 
-**優先級／責任：** P0／PriceOps / AdLift / InterventionOps。  
-**接回任務：** `ODP-ACTION-OUTCOME-261213`。  
-**現況：** #1959 開啟；#1938、#1954 已修成熟重試與實際對照店數判級。
+**優先級／責任：** P0／PriceOps / AdLift / InterventionOps。
 
-**未完成內容與原因：** 價格/活動 action、曝光、對照、混雜事件、觀測窗與 outcome 必須同版串起；兩張修正已合併，但母卡仍未結案。
+**接回任務：** `ODP-ACTION-OUTCOME-261213`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** #1959 已合併至 dev，action→PriceOps/AdLift→native intervention→observation/evaluation 的來源/版本、鎖、回滾與持久化整合已交付；原「PR 尚開啟」描述過期。
+
+**未完成內容與原因：** 仍未取得指定部署上真實 UI/API 發起、逐筆 id/GET/audit、成熟結果的完整 SIMULATED 業務回放；這部分接 W21。W16 情境配對與 PriceOps API reason 缺口需分清，不能把兩者包裝成 #1959 尚未做任何整合。 接線矩陣另確認 AdLift reports/incrementality jobs API 已有，但未追到現用 Growth workspace 直接讀取該報表的明確 mapping；須補 campaign/report 到 Growth action 的同筆關聯。
+
+**證據層級：** 程式：已合併實際整合；執行環境：既有隔離 PostgreSQL/SQLite 與來源鎖回歸有收據；部署旅程待驗；模型品質：不聲稱因果效果/正式投放驗收；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** InterventionWorkflow → run_observation_sweep → 既有 AdLift incrementality 與 lifecycle repository
 
 **檔案範圍（含必要測試）：**
 
-- [modules/intervention/domain/lifecycle.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/intervention/domain/lifecycle.py)
-- [modules/intervention/application/workflow.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/intervention/application/workflow.py)
-- [modules/intervention/workers/observation_worker.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/intervention/workers/observation_worker.py)
-- [modules/adlift/application/incrementality.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/adlift/application/incrementality.py)
-- [tests/integration/test_intervention_workflow.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_intervention_workflow.py)
-- [tests/integration/test_adlift_incrementality.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_adlift_incrementality.py)
-- [tests/contract/test_intervention_lifecycle_audit_readback.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/contract/test_intervention_lifecycle_audit_readback.py)
+- [modules/intervention/domain/lifecycle.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/intervention/domain/lifecycle.py)
+- [modules/intervention/application/workflow.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/intervention/application/workflow.py)
+- [modules/intervention/workers/observation_worker.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/intervention/workers/observation_worker.py)
+- [modules/adlift/application/incrementality.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/adlift/application/incrementality.py)
+- [tests/integration/test_intervention_workflow.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_intervention_workflow.py)
+- [tests/integration/test_adlift_incrementality.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_adlift_incrementality.py)
+- [tests/contract/test_intervention_lifecycle_audit_readback.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/contract/test_intervention_lifecycle_audit_readback.py)
+- [apps/web/features/operator/growthViewModel.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/growthViewModel.ts)
+- [apps/api/app/routes/operator_modules/growth.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/operator_modules/growth.py)
+- [apps/api/app/routes/adlift.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/adlift.py)
 
 **實作工作：**
 
-1. 從原 #1959 接回已合併修正，核對 PriceOps/AdLift action id、核准、實際執行時間與執行版本。
-2. 將 exposure、control ids、confounder events、觀測成熟時間及實際 outcome 綁原 lifecycle；未成熟保留可重試狀態。
-3. 重送、worker 中斷、遲到結果、錯版本與撤銷動作均經原 repository/audit，不建立平行 action log。
-4. 讓營運畫面讀回「已建議、已核准、已執行、觀測中、已成熟、證據不足」的實際狀態，成熟度不等同因果可信度。
+1. 原來源交易/鎖與 outcome/retry 實作只驗回歸，避免再建 action log 或另一條 lifecycle。
+2. 在W21 Growth旅程沿核准→執行→觀測→成熟讀回同一action/campaign/plan/evaluation/audit。
+3. 保留未成熟、資料不足、撤銷、重送及中斷重試狀態。
+4. 沿現有 Growth loader/projection 與 AdLift 報表 owner，確認或補齊 campaign/report/job 到同一行動的映射，刷新後讀回相同結果；不重建報表API。
 
 **可驗收的完成條件：**
 
 - 一個模擬調價/活動能從建議走到結果讀回，同一 action 不重複執行。
 - 對照不足/混雜嚴重不能標有效；未成熟案件在後續 sweep 被再次處理。
 - 只完成 action-outcome 基礎，不以此啟動 bandit/RL 或宣稱真實收益提升。
+- 同版來源身份、結果與稽核可讀回；重試不重建業務動作。
+- 成熟度與因果可信度分別揭露；未啟用自動bandit作完成條件。
+- 現用Growth畫面能由同一action/campaign追到已保存AdLift report/job，而非僅顯示demo效果欄。
 
 **依賴：** W01
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_intervention_workflow.py tests/integration/test_adlift_incrementality.py tests/contract/test_intervention_lifecycle_audit_readback.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1959)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1938)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1954)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1959)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1938)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1954)；[來源4](https://github.com/alfloop-dev/odayplus/pull/1959#issuecomment-7727625776)；[來源5](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/intervention/application/workflow.py)；[來源6](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/intervention/workers/observation_worker.py)；[來源7](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/adlift/application/incrementality.py)；[來源8](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/growthViewModel.ts)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w20"></a>
 
 ### W20｜完成真正模型訓練、回測、registry 與回滾的模擬資料閉環
 
-**優先級／責任：** P1／ML / LearningHub。  
-**接回任務：** `ODP-AI-MODEL-VALIDATION-001`。  
-**現況：** #1935、#1940 已合併；子卡 #1956 仍開啟，不能以其收據規則測試代替訓練。
+**優先級／責任：** P0／ML / LearningHub。
 
-**未完成內容與原因：** 已具備回測/發布機制且已修缺基線/零分母/同群比較；仍須每個模型用同版資料真正訓練與保存 artifact，並區分工程可用與真實準確率。
+**接回任務：** `ODP-AI-MODEL-VALIDATION-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** #1956 與 #1970 均已合併。#1956 補分期收據、有限值/碰撞及發布時重驗一致性；#1970 沿真正 BoundedModelTrainingRelease→TrainingPipelineRunner→train_oss_estimator 補 temporal/OOF 比較、失敗收據覆蓋舊 PASSED、已發布版不可重訓。既有測試確有實際 LightGBM 訓練，不應寫成完全沒訓練過。
+
+**未完成內容與原因：** 仍欠指定開發環境全模型訓練/artifact/remote registry/inference 證據；本機成功案例用合成資料、FakeGcsTransport、記憶體或SQLite與放寬測試門檻。確定待補：正式 loader 不選 data_quality_score/confidence，mapping 預設1.0，測試目前刻意保留此缺口；validation 模型/版本在 register/release 共用 owner 未一致核對；ValidationRun.segment_metrics 僅 store_id 可能合併跨租戶同名店（現非 gate，temporal gate 已以 tenant+store）；horizon門檻與rolling單點/週平均語意仍未定。
+
+**證據層級：** 程式：訓練/OOF/temporal/收據與發布一致性已合併，具體剩餘邊界缺口靜態確認；執行環境：既有本機實際LightGBM/SQLite測試；正式遠端整批證據未證明；本輪沒有執行新反例；模型品質：預設policy合成趨勢曾因p80不足拒絕；成功測試門檻有放寬，不等於真實準確度達標；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 既有 training/prepare_candidate → shared_ml backtest → LearningHub register_backtest_receipt / request_release / rollback
 
 **檔案範圍（含必要測試）：**
 
-- [models/shared_ml/backtest.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/models/shared_ml/backtest.py)
-- [models/shared_ml/registry.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/models/shared_ml/registry.py)
-- [modules/learninghub/application/release.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/learninghub/application/release.py)
-- [modules/learninghub/tests/test_backtest_release_gate.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/learninghub/tests/test_backtest_release_gate.py)
-- [product_ops/modeling](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/modeling)
-- [tests/integration/test_model_registry_artifacts.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_model_registry_artifacts.py)
+- [models/shared_ml/backtest.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/shared_ml/backtest.py)
+- [models/shared_ml/registry.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/shared_ml/registry.py)
+- [modules/learninghub/application/release.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py)
+- [modules/learninghub/tests/test_backtest_release_gate.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/tests/test_backtest_release_gate.py)
+- [product_ops/modeling](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling)
+- [tests/integration/test_model_registry_artifacts.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py)
+- [models/model_ready/contracts.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/contracts.py)
+- [models/model_ready/storage.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/storage.py)
+- [product_ops/modeling/release.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/release.py)
+- [tests/integration/test_model_training_release.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py)
+- [tests/integration/test_learninghub_release.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_learninghub_release.py)
 
 **實作工作：**
 
-1. 收尾 #1956 分期收據、非有限數值/鍵碰撞、冪等與最新版索引一致性；不得與原卡同檔並行改。
-2. 依模型用同一時間/地理切分比較 baseline/enhance；Forecast、SiteScore、HeatZone、AVM 各自列適用指標、分母與不足。
-3. 跑真正訓練與推論，保存 dataset hash、feature/label version、model card、artifact hash、按群/分期結果及不確定性校準。
-4. 在隔離或獲准開發環境走既有 registry/release/rollback，讀回前後 alias 與推論來源；未知/不合格模型保持不可用。
+1. 保留已合併訓練/收據/鎖修正，只補下列精確切片。
+2. 把已量測資料品質從 model-ready契約/SQL→source→snapshot→admission 接通，缺測維持未知，不默認1.0。
+3. 在既有LearningHub共用owner核對ModelVersion/ModelCard/ValidationRun的model_name、version、snapshot，register與release前同一規則，延伸既有讀回測試覆蓋寫入/發布邊界。
+4. 對分群語意、horizon minimum/quality policy、rolling第h步單點與h週平均目標做明確契約後，沿原訓練器接回；不新增另一個回測系統。
+5. 以同版模擬資料在指定環境跑真正訓練/推論/registry重啟/回滾，分開記載工程驗證與日後真實準確度校準。
+6. Forecast、SiteScore、HeatZone、AVM 各自列明適用指標、樣本分母與不足；各模型的 baseline/enhance 使用相同時間／地理切分作比較，沿原訓練與 backtest owner 保存 split 版本。
 
 **可驗收的完成條件：**
 
 - 訓練過程、artifact 與獨立留出資料有證據，測試手工指定 metrics 不算模型品質。
 - 同版重啟可推論，rollback 回原 artifact；模型/資料版本錯配拒絕。
 - SIMULATED business data 的誤差只做工程與情境比較；真實營運品質評估明列到 W26。
+- 低品質/缺測資料不再因預設1.0被當成已量測高品質。
+- 同snapshot但不同模型/版本的validation在共用寫入/發布owner拒絕，GET及runtime讀回仍一致。
+- 每模型有dataset、artifact、code、model、baseline與分群/分期分母；failed候選無有效PASSED殘留。
+- 實際訓練artifact與temporal pre_cutoff_refit、OOF指標來源清楚區分；遠端證據不挪用本機/fixture。
+- Forecast、SiteScore、HeatZone、AVM 各自列明適用指標、樣本分母與不足；各模型的 baseline/enhance 使用相同時間／地理切分作比較，沿原訓練與 backtest owner 保存 split 版本。
 
-**依賴：** W02, W03, W14
+**依賴：** W02、W03、W14
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q modules/learninghub/tests/test_backtest_release_gate.py tests/integration/test_model_registry_artifacts.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1956)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1940)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1935)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1956)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1940)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1935)；[來源4](https://github.com/alfloop-dev/odayplus/pull/1970)；[來源5](https://github.com/alfloop-dev/odayplus/pull/1970#issuecomment-7724741878)；[來源6](https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902)；[來源7](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L3406)；[來源8](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L4554)；[來源9](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/contracts.py#L117)；[來源10](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/release.py#L1247)；[來源11](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L419)；[來源12](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L2306)；[來源13](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/learninghub.py#L675)；[來源14](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py#L1156)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
+
+**本輪確認的精確切片（閱讀標籤，未登記為新 task）：**
+
+- **W20-SOURCE-QUALITY：將資料品質欄位由正式loader送進snapshot與admission**。此輪僅讀既有測試與source；沒有重跑或新增測試。
+- **W20-VALIDATION-IDENTITY：發布/註冊共用owner補齊ValidationRun模型與版本綁定**。正常POST會自行建立匹配的validation；此處為service/持久化邊界一致性不足，不宣稱可由任意外部請求利用。現有測試驗存後讀回，未見同snapshot跨version在register/release前拒絕覆蓋。本輪沒有執行漏洞再現或正式環境操作。
 
 <a id="w21"></a>
 
 ### W21｜真正跑通六組 SIMULATED 業務旅程並讀回每筆結果
 
 **優先級／責任：** P0／QA / 產品整合 / 各流程 owner。
-**接回任務：** ODP-BUSINESS-SIM-E2E-001。
 
+**接回任務：** `ODP-BUSINESS-SIM-E2E-001`。
 
-**現況：** #1930 尚開啟；目前新增 evidence class/缺件診斷與離線回歸，不是六旅程已重跑成功
+**查核日期：** 2026-12-16（Asia/Taipei）。
 
-**未完成內容與原因：** 歷史 #1891 缺 audit_refs 等；#1930 的缺 manifest 診斷是未執行業務請求的 BLOCKED。SIMULATED 標籤本身不提供執行准入，不能以六條被選中就說六條已執行。 Intake runner 接受 approved listing source 或 authorized manual assisted entry；W32 跨主機外部鏈不是六旅程 SIMULATED 驗收前置。
+**現況：** #1930 已合併 runner/gate 工程；PR明確寫沒有執行任何 SIMULATED/LIVE 六旅程，離線診斷 6 BLOCKED、零請求不算業務完成。新增 #1982 七角色邀請證據候選在 review，未合併。
+
+**未完成內容與原因：** 缺同版可執行 API/Web、bounded scope、可信模擬租戶與七業務角色邀請/接受/店別證據。dev invitation_provenance 仍 platform_admin-only；接 #1982。PriceOps simulate/optimize/activate/approve 的統一 audit 未保存動作 reason，runner 會拒在 audit:price_action；這是現用API缺口。還沒完整逐寫id/GET/audit、跨租戶/跨店正反例與真實UI操作。
+
+**證據層級：** 程式：runner/gate已合併；七角色候選待審；執行環境：六旅程尚未實跑，診斷拒絕不是通過；模型品質：不涉及實際業績準確度；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 原 run_journeys/JourneyRunner → 既有 UI/API/job → repository/audit → verify_receipt；保留 full 與 dev-admin 原判定
 
 **檔案範圍（含必要測試）：**
 
-- [delivery_toolchain/e2e/live_business_journeys.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/delivery_toolchain/e2e/live_business_journeys.py)
-- [delivery_toolchain/e2e/check_live_e2e_gate.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/delivery_toolchain/e2e/check_live_e2e_gate.py)
-- [tests/e2e/test_live_business_journeys.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/e2e/test_live_business_journeys.py)
-- [tests/e2e/test_live_e2e_gate.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/e2e/test_live_e2e_gate.py)
-- [tests/e2e/test_live_e2e_gate_dev_admin.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/e2e/test_live_e2e_gate_dev_admin.py)
-- [tests/e2e/test_live_journey_evidence_coverage.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/e2e/test_live_journey_evidence_coverage.py)
+- [delivery_toolchain/e2e/live_business_journeys.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/live_business_journeys.py)
+- [delivery_toolchain/e2e/check_live_e2e_gate.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/check_live_e2e_gate.py)
+- [tests/e2e/test_live_business_journeys.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/e2e/test_live_business_journeys.py)
+- [tests/e2e/test_live_e2e_gate.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/e2e/test_live_e2e_gate.py)
+- [tests/e2e/test_live_e2e_gate_dev_admin.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/e2e/test_live_e2e_gate_dev_admin.py)
+- [tests/e2e/test_live_journey_evidence_coverage.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/e2e/test_live_journey_evidence_coverage.py)
+- [apps/api/app/routes/priceops.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/priceops.py)
+- [modules/priceops/domain/pricing.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/priceops/domain/pricing.py)
+- [shared/identity/invitation_provenance.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/shared/identity/invitation_provenance.py)
+- [modules/priceops/application/pricing.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/priceops/application/pricing.py)
 
 **實作工作：**
 
-1. 沿原runner的 operations、growth、expansion、governance、franchise、intake 六組旅程清單，準備同版可執行環境、角色、manifest與scope；使用真實部署/持久化流程搭配模擬營業資料。
-2. 每條以原 UI/command 發起，保存 request/job/decision/action ids，等待實際終態後 GET 讀回，再查同一筆 audit。
-3. 保留實際第一個失敗點、原命令/exit、runner hash、receipt seal 及環境 SHA；不使用刻意缺參數診斷取代執行。
-4. 以確實存在且屬另一租戶的控制物件驗權限；正確角色執行匯出/核准，不能放寬角色或自我核准。
-5. SIMULATED 工程旅程與 production full acceptance 分開記錄，原 full gate 不因資料標籤而放行。
+1. 接回 #1982 (ODP-SIM-JOURNEY-INVITE-261213) 的既有共享驗證，不另造身份驗證器。
+2. 在apps/api/app/routes/priceops.py既有_transition_plan/_record_audit將真正狀態轉移理由記到同一事件，和plan/history/correlation對帳；保持原idempotency與source交易。
+3. 準備同版隔離部署與准入資料後，以原JourneyRunner逐條跑Operations/Growth/Expansion/Governance/Franchise/Intake，保存原始失敗點與逐筆收據。
+4. Intake可用已准入listing或授權manual assisted路徑；跨主機Collector不是SIMULATED六旅程前置。
+5. 由正確角色執行匯出／核准，不放寬角色或自我核准；逐次收據保存 runner hash、receipt seal、環境 SHA、原始命令及結果。
 
 **可驗收的完成條件：**
 
 - 六組逐一有操作、持久化讀回、audit、worker 終態與重試/重啟證據；缺任一步即未完成。
 - 403/404 必須能證明對應權限或存在性控制，不能單憑404就當跨租戶隔離成功。
 - 報告分別標示資料來源=SIMULATED、執行環境、執行方式與驗收範圍，不冒稱真實營運準確率或 production GO。
+- 6條實際HTTP/UI流程各有寫入ID、同範圍GET與audit讀回，且無跨租戶/店污染。
+- 角色驗證、PriceOps action reason與模型/來源版本可逐筆追溯。
+- SIMULATED工程驗收與LIVE/UAT/GO分開，不能用dev-admin部署綠燈替代。
+- 由正確角色執行匯出／核准，不放寬角色或自我核准；逐次收據保存 runner hash、receipt seal、環境 SHA、原始命令及結果。
 
-**依賴：** W02, W03, W18, W19, W28
+**依賴：** W02、W03、W18、W19、W28
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/e2e/test_live_business_journeys.py tests/e2e/test_live_e2e_gate.py tests/e2e/test_live_e2e_gate_dev_admin.py tests/e2e/test_live_journey_evidence_coverage.py
 - 另用 delivery_toolchain/e2e/live_business_journeys.py CLI 對實際指定開發環境執行，保存原argv/exit/receipt；本行不是已執行收據
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1930)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1926)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1930)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1926)；[來源3](https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611)；[來源4](https://github.com/alfloop-dev/odayplus/pull/1982)；[來源5](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/shared/identity/invitation_provenance.py#L64)；[來源6](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/priceops.py#L1691-L1714)；[來源7](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/priceops/domain/pricing.py#L351-L361)；[來源8](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/live_business_journeys.py)
 
-**交件：** 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈；原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列；適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據；剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
+
+**本輪確認的精確切片（閱讀標籤，未登記為新 task）：**
+
+- **W21-PRICEOPS-AUDIT-REASON：PriceOps四個動作的audit保留真正理由**。模擬六旅程的現用 API 阻塞。owned_paths 是建議切片，不是已登記任務；沿既有 PriceOps API/contract 測試補覆蓋，避免先杜撰不存在的測試路徑。
 
 <a id="w22"></a>
 
 ### W22｜驗收已存在的治理、通知、附件與正式視覺操作
 
-**優先級／責任：** P1／Web QA / 治理產品 / 維運。  
-**接回任務：** `ODP-P10-REMOTE-VISUAL-APPROVAL-001`。  
-**現況：** #1433 仍 open；#1953 已補截圖/候選完整性驗證；管理介面已存在，不是從零開發。
+**優先級／責任：** P1／Web QA / 治理產品 / 維運。
 
-**未完成內容與原因：** Users/Role、FeatureFlags、模型發布、inbox/preferences/ack、現勘及加盟附件都已有 caller。元件測試未證明指定部署上的邀請、外部通知投遞、檔案保存或 F11。
+**接回任務：** `ODP-P10-REMOTE-VISUAL-APPROVAL-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 治理/通知/附件已有產品入口；F11 issue #1433 仍 open/blocked。最新issue於12/15記錄staging /operator HTTP503、web LB未掛backend group，並指定使用者做真人驗收。
+
+**未完成內容與原因：** 指定部署的邀請/停用/role scope、flag跨UI/API/job、model rollback、外部通知delivery與二進位附件upload/download仍待完整驗收。F11需同版Web/API、非平台管理員、21張畫面與VDC-001~005；不能把元件測試或模擬資料工程驗收當原正式F11已完成。12/15的503是既有紀錄，此輪沒有登入檢查現場。
+
+**證據層級：** 程式：產品入口存在；此輪未擴掃所有治理子功能；執行環境：正式F11未完成，環境阻塞待Ops讀回；模型品質：不聲稱UI或通知已正式驗收；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** UserRoleManagementController / FeatureFlagsAdminWorkspace / ModelReleaseController / ShellNotificationCenter / 原附件 API → 各既有 owner
 
 **檔案範圍（含必要測試）：**
 
-- [apps/web/features/operator](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator)
-- [apps/web/features/shell](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/shell)
-- [modules/notifications](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/notifications)
-- `docs/evidence/operator_console_r7_remote_visual_approval.json (原任務待產生收據)`
-- [tests/visual](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/tests/visual)
+- [apps/web/features/operator](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator)
+- [apps/web/features/shell](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/shell)
+- [modules/notifications](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/notifications)
+- `docs/evidence/operator_console_r7_remote_visual_approval.json (原任務待產生收據)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- [tests/visual](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/tests/visual)
 
 **實作工作：**
 
-1. 逐項操作既有功能：邀請/停用/角色scope；flag停用後 UI/API/job 同步；模型版本/回滾；通知讀取/ack/偏好與真正外部 delivery receipt。
-2. 現勘與加盟附件走既有 upload→保存→download，驗大小/hash/tenant/到期與拒絕；不能只驗檔名。
-3. 開發版以模擬營業資料完成上述工程操作；F11 的正式候選、角色與零 fixture 條件依 #1433 原任務另行符合，不混成同一次驗收。
-4. F11 使用同一部署 Web/API SHA、具名非平台管理員角色、7 routes × 3 widths（390/1024/1440）及 VDC-001～005；交原截圖與逐區差異給獨立審查。
+1. 原Release/Ops恢復可用同版驗收環境，再由使用者按已定F11清單操作與擷取，交作者之外審查者確認。
+2. 對既有五類MUST能力實際操作並讀回通知delivery/附件內容與hash，不從零重寫既有治理產品。
+3. 工程SIMULATED驗收與原F11正式零fixture條件各自存收據。
+4. F11 七條路由分別在 390／1024／1440 viewport 操作並保存 21 張同版畫面；附件沿原 API 驗原始 binary、下載 hash、權限、大小限制及到期拒絕。
 
 **可驗收的完成條件：**
 
 - 現有功能每項有真 API/持久化/audit 與失敗重試證據，不重建第二套管理台。
 - 通知 inbox 成功和 Email/Webhook 等實際投遞各自有收據，未投遞不標已送達。
 - F11 21 個截圖位置和當版資料一致；工程測試不代替具名正式視覺結論。
+- 7 routes×3 widths、VDC-001~005、同session與同部署SHA證據完整。
+- 5類既有能力有完整實際操作、持久化與拒絕案例；原檔非只有名稱。
+- F11 七條路由分別在 390／1024／1440 viewport 操作並保存 21 張同版畫面；附件沿原 API 驗原始 binary、下載 hash、權限、大小限制及到期拒絕。
 
 **依賴：** W25
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - npm run typecheck --workspace=@oday-plus/web
 - 依原 #1433 strict visual receipt checker 與實際 REQUIRED_VISUAL_ROUTES 執行；不得自造核准 JSON
 
-**收斂／刪除責任：** 已實作的五項 MUST 管理/通知/附件能力先驗收，失敗才修原 owner；FeatureFlagGuard 孤立檔已於 W27 刪除；全 UI 是否依旗標守門仍須逐項驗收。
+**收斂／刪除責任：** 已實作的五項 MUST 管理/通知/附件能力先驗收，失敗才修原 owner；FeatureFlagGuard 孤立檔在 W27／PR #1963 候選已刪、尚未合併到 dev；全 UI 是否依旗標守門仍須逐項驗收。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/issues/1433)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1953)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/issues/1433)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1953)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsWorkflowDialogs.tsx)；[來源4](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/CanonicalEvidencePanel.tsx)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
+
+**五項既有能力：先驗收，失敗再修原 owner：**
+
+| 原任務 | 既有 owner | 剩餘驗收 |
+|---|---|---|
+| `ODP-CAP-USER-ROLE-UI-001` | UserRoleManagementController | 既有users/roles/invite/status/audit API的部署版角色scope/停用驗收；不新增帳號CRUD |
+| `ODP-CAP-FEATURE-FLAG-UI-001` | FeatureFlagsAdminWorkspace/featureFlagsAdapter與後端FeatureFlag registry | 管理已實作；驗UI/API/job對同一config版本停用一致，不新增UI私有規則 |
+| `ODP-CAP-MODEL-RELEASE-UI-001` | ModelReleaseController/LearningHubService | 用實際model/dataset/alias讀回驗release/monitor/rollback；與W20共用同一原owner |
+| `ODP-CAP-NOTIFICATION-DELIVERY-001` | ShellNotificationCenter/NotificationService | inbox/ack/preferences與實際delivery receipt分別驗收，失敗重試與收件scope明確 |
+| `ODP-CAP-TASK-ATTACHMENTS-001` | SurveyEvidenceWork/FranchiseeActions與原attachment API | 原始binary保存/下載/hash/權限讀回，既有功能不重新開發；大小限制與到期拒絕均有正反例 |
 
 <a id="w23"></a>
 
 ### W23｜完成 Intake 遷移證據後退役被取代的 operator 寫入路徑
 
-**優先級／責任：** P1／Intake / Listing / 身分與資料遷移。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 既有 SDI-023/024 與 runbook 的後續工作；目前 operator/native 有有效 caller，不可現在整包刪。
+**優先級／責任：** P1／Intake / Listing / 身分與資料遷移。
 
-**未完成內容與原因：** 原生與 operator 路徑共存是有條件遷移，不能把兩個 URL/CLI 當兩套無用業務直接刪。必須先證明同案、同身份及同決策版本的接回。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** #1968 已於 2026-12-16 06:29:15 Asia/Taipei 合併，無網址人工進件沿原表單與同案補錄/回執恢復。仍不能以此當作 backfill/reconciliation/shadow/canary/rollback核准全部通過，native/operator皆有caller。原runbook明列若干browser/真人/rollout仍待驗；禁止直接整包刪legacy。
+
+**未完成內容與原因：** #1968已接通無網址人工進件與同案補錄；剩餘是既有runbook的backfill/reconciliation/shadow/canary/rollback與真人驗收，不是再寫一套表單。整批來源PG驗證保留1件政策時限逾時（單獨原時限重跑通過）。
+
+**證據層級：** MERGED_CODE_WITH_CONTROLLED_UI_AND_ISOLATED_PG_EVIDENCE_NO_REMOTE_UAT；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** NetworkListingService + assisted_intake.py；canonical Intake → case/decision → IdentityExecutionService → 同一 canonical repository/job/audit
 
 **檔案範圍（含必要測試）：**
 
-- [docs/operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/docs/operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md)
-- [modules/opsboard/application/network_listings.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/network_listings.py)
-- [modules/external_data/application/assisted_intake.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/application/assisted_intake.py)
-- [apps/api/app/routes/canonical_intakes.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/api/app/routes/canonical_intakes.py)
-- [shared/infrastructure/persistence/factory.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/shared/infrastructure/persistence/factory.py)
-- [apps/worker/oday_worker/handlers.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/worker/oday_worker/handlers.py)
-- [apps/web/features/operator/network/intake](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/intake)
+- [docs/operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md)
+- [modules/opsboard/application/network_listings.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/network_listings.py)
+- [modules/external_data/application/assisted_intake.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/application/assisted_intake.py)
+- [apps/api/app/routes/canonical_intakes.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/canonical_intakes.py)
+- [shared/infrastructure/persistence/factory.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/shared/infrastructure/persistence/factory.py)
+- [apps/worker/oday_worker/handlers.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/worker/oday_worker/handlers.py)
+- [apps/web/features/operator/network/intake](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake)
 
 **實作工作：**
 
@@ -1158,38 +1506,49 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **依賴：** W21
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - 沿 runbook 對應既有 canonical intake / identity SQL / worker / UI suites 選受影響測試；交 migration count/hash、shadow 差異、canary及rollback收據
 
 **收斂／刪除責任：** 退役要刪實際不用的舊程式與註冊，不留永遠雙寫或靜默 fallback；未達切換條件仍保留有 caller 的路徑。
 
-**已讀依據：** [來源1](../../operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md)
+**已讀依據：** [來源1](../../operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1968)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w24"></a>
 
 ### W24｜退役 frozen external producer，保留必要舊 job 終態處理
 
-**優先級／責任：** P1／產品整合 / EMGI cutover。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 沿 ODP-LEGACY-INVENTORY/FACADE-001、XR-CUTOVER-001 與 ODP-XR-CUTOVER-ACTIVATE-002 去重後接續。
+**優先級／責任：** P1／產品整合 / EMGI cutover。
+
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** ExternalIngestionService仍在create_app組裝，external-fetch handler刻意保留給舊job終態拒絕；共用cutover mode尚須實際切換/queue drain/rollback證據。frozen不是無caller，不能直接刪。
 
 **未完成內容與原因：** frozen 不是 zero caller。main仍組 ExternalIngestionService，三個入口共用 cutover；external-fetch 註冊是讓舊 job 一次明確拒絕，防止 unknown-job 不斷重試。
+
+**證據層級：** STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** resolve_cutover_mode/legacy_external_fetch_enabled 是 API、scheduler、worker 的共用開關；新讀取沿 DataPlatformClient/MarketDataFacade
 
 **檔案範圍（含必要測試）：**
 
-- [modules/external_data/application/market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/application/market_data_facade.py)
-- [modules/external_data/providers](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/providers)
-- [modules/external_data/connectors](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/connectors)
-- [modules/external_data/workers](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/external_data/workers)
-- [services/provider-gateway](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/services/provider-gateway)
-- [apps/api/oday_api/main.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/api/oday_api/main.py)
-- [apps/worker/oday_worker/handlers.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/worker/oday_worker/handlers.py)
-- [docs/design/emgi/v0.4.1/LEGACY_EXTERNAL_DATA_DISPOSITION.yaml](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/docs/design/emgi/v0.4.1/LEGACY_EXTERNAL_DATA_DISPOSITION.yaml)
+- [modules/external_data/application/market_data_facade.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/application/market_data_facade.py)
+- [modules/external_data/providers](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/providers)
+- [modules/external_data/connectors](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/connectors)
+- [modules/external_data/workers](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/external_data/workers)
+- [services/provider-gateway](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/services/provider-gateway)
+- [apps/api/oday_api/main.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/oday_api/main.py)
+- [apps/worker/oday_worker/handlers.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/worker/oday_worker/handlers.py)
+- [docs/design/emgi/v0.4.1/LEGACY_EXTERNAL_DATA_DISPOSITION.yaml](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/design/emgi/v0.4.1/LEGACY_EXTERNAL_DATA_DISPOSITION.yaml)
 
 **實作工作：**
 
@@ -1204,39 +1563,50 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - 舊 queue 仍有明確終態，沒有刪 handler 後形成重試風暴；rollback責任已完成或有明確保留期限。
 - 文件列出實刪檔、刪前caller、替代入口、配置/註冊清理及回歸，不能只在 README 標 deprecated。
 
-**依賴：** W11, W32
+**依賴：** W11、W32
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - python3 delivery_toolchain/governance/check_code_boundaries.py
 - 依現有 cutover/worker/scheduler/provider disposition 套件驗證替代路徑與舊job終態
 
 **收斂／刪除責任：** 本卡才負責安全移除仍在使用的 legacy；本次死碼清理沒有擅自關閉 cutover 或刪授權閘門。
 
-**已讀依據：** [來源1](../../design/emgi/v0.4.1/LEGACY_EXTERNAL_DATA_DISPOSITION.yaml)
+**已讀依據：** [來源1](../../design/emgi/v0.4.1/LEGACY_EXTERNAL_DATA_DISPOSITION.yaml)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/oday_api/main.py)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/worker/oday_worker/handlers.py)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w25"></a>
 
 ### W25｜讓 SSR 與 BFF 共用同一服務身分規則
 
-**優先級／責任：** P0／Web/BFF / API 平台。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 兩路都有 caller；靜態發現 service identity 接線不同，尚未宣稱已在遠端重現故障。
+**優先級／責任：** P0／Web/BFF / API 平台。
+
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** getServerApiClient只傳session access token；proxyApiRequest還取得metadata Cloud Run service identity並送x-serverless-authorization。SSR/BFF規則仍不同，尚未遠端重現故障；需要原identity resolver共用與private API同身份正反例。
 
 **未完成內容與原因：** SSR client 目前只帶使用者 access token，BFF 會取得 Cloud Run service identity；private API下可能使同一使用者在不同畫面得到不同結果。兩個介面不能粗暴刪掉一個。
+
+**證據層級：** STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** getServerApiClient 保留 server component API；服務身分由既有 cloudRunIdentity resolver 與 proxy header rules 提供；proxyApiRequest 保留 HTTP/cookie責任
 
 **檔案範圍（含必要測試）：**
 
-- [apps/web/src/lib/api/client.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/lib/api/client.ts)
-- [apps/web/src/lib/auth/proxy.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/lib/auth/proxy.ts)
-- [apps/web/src/lib/auth/cloudRunIdentity.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/lib/auth/cloudRunIdentity.ts)
-- [apps/web/src/lib/auth/__tests__/proxy.test.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/lib/auth/__tests__/proxy.test.ts)
-- [apps/web/src/app/franchisee/page.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/app/franchisee/page.tsx)
-- [apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx)
+- [apps/web/src/lib/api/client.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/api/client.ts)
+- [apps/web/src/lib/auth/proxy.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/auth/proxy.ts)
+- [apps/web/src/lib/auth/cloudRunIdentity.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/auth/cloudRunIdentity.ts)
+- [apps/web/src/lib/auth/__tests__/proxy.test.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/auth/__tests__/proxy.test.ts)
+- [apps/web/src/app/franchisee/page.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/app/franchisee/page.tsx)
+- [apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx)
 
 **實作工作：**
 
@@ -1251,37 +1621,50 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - 缺服務設定/身分拒絕在既有邊界可診斷，secret未流向前端。
 - 至少 franchisee與MarketIntelligence實際SSR流程有回歸，既有BFFsession行為保持。
 
-**依賴：** 無本文件內先行卡；沿既有任務依賴與原實作接續。
+**依賴：** 沿既有任務依賴與原 owner 接續。
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - npm run typecheck --workspace=@oday-plus/web
 - npm run test --workspace=@oday-plus/web -- src/lib/auth/__tests__/proxy.test.ts
 
 **收斂／刪除責任：** 收斂共有身份規則，不合併不同 HTTP 職責。新增共享 helper 只有在兩個真實 caller 同次接入並刪除重複規則時才成立。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/api/client.ts)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/auth/proxy.ts)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w26"></a>
 
 ### W26｜後續接真實營運資料校準與正式 full 產品驗收
 
-**優先級／責任：** P2／產品 / ML / SRE / 業務驗收。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 後續商用階段，明確不阻擋本階段模擬營業資料工程驗收。
+**優先級／責任：** P2／產品 / ML / SRE / 業務驗收。
 
-**未完成內容與原因：** 模擬資料可證工程閉環，不能證真實營收預測、因果效果或投資回報準確度。已有 core-ops/Dev 部署不能當 full產品所有功能已驗收，也不能說從未有部署。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 真實營業資料、真實店型成效與商用準確率校準仍屬後續階段；本輪維持 SIMULATED 營業資料的既定工程目標，不以未接真實 POS 判未完成。
+
+**未完成內容與原因：** 目前仍缺本階段 W21 的實際六旅程與 W32 的真外部資料鏈證據；真實營運模型校準須於後續資料接入階段另驗。不得把本階段工程成果宣稱商用準確率或 full production 驗收。
+
+**證據層級：** FUTURE_REAL_BUSINESS_CALIBRATION_SEPARATE_FROM_SIMULATED_ENGINEERING；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 現有 Integration/backfill → 同一 model-ready/training/registry → 原 release/admission/UAT/監控/rollback
 
 **檔案範圍（含必要測試）：**
 
-- [product_ops/data_platform](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/data_platform)
-- [product_ops/modeling](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/modeling)
-- [modules/learninghub](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/learninghub)
-- [delivery_toolchain/e2e](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/delivery_toolchain/e2e)
-- [docs/release/RELEASE_GATE_CHECKLIST.md](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/docs/release/RELEASE_GATE_CHECKLIST.md)
-- [docs/design/ODP_CORE_OPS_RELEASE_PROFILE.md](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/docs/design/ODP_CORE_OPS_RELEASE_PROFILE.md)
+- [product_ops/data_platform](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/product_ops/data_platform)
+- [product_ops/modeling](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling)
+- [modules/learninghub](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub)
+- [delivery_toolchain/e2e](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e)
+- [docs/release/RELEASE_GATE_CHECKLIST.md](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/release/RELEASE_GATE_CHECKLIST.md)
+- [docs/design/ODP_CORE_OPS_RELEASE_PROFILE.md](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/design/ODP_CORE_OPS_RELEASE_PROFILE.md)
 
 **實作工作：**
 
@@ -1296,67 +1679,79 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - full profile各gate有同版依據，來源、模型與業務role UAT均可追溯。
 - 故障/回滾/還原在指定環境實作驗證，既有core-ops範圍清楚保留。
 
-**依賴：** W20, W21, W22, W29, W32
+**依賴：** W20、W21、W22、W29、W32
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - 依 docs/release/RELEASE_GATE_CHECKLIST.md 的當版profile執行，不重用另一SHA或profile的收據
 
 **收斂／刪除責任：** 本項為未來驗收邊界，不能回頭要求本階段先取得真實營業資料才做功能，也不建立新的准入流程。
 
-**已讀依據：** [來源1](../../design/ODP_CORE_OPS_RELEASE_PROFILE.md)
+**已讀依據：** [來源1](../../design/ODP_CORE_OPS_RELEASE_PROFILE.md)；[來源2](https://github.com/alfloop-dev/odayplus/pull/1930)；[來源3](https://github.com/alfloop-dev/oday-data-platform/pull/86)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w27"></a>
 
 ### W27｜移除無 caller 的舊元件、第二套前端狀態與廢 helper
 
-**優先級／責任：** P0／本次交付：Web / 後端整合。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 本次已實作；待本PR獨立審查/必要CI/合併，不等於已部署。
+**優先級／責任：** P0／本次交付：Web / 後端整合。
 
-**未完成內容與原因：** 全庫查證發現未被現行route/import/config使用的舊AVM UI與孤立barrel，只留下另一套sessionStorage/state/角色規則；3個後端helper亦已被canonical owner取代。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** PR #1963 仍為 open Draft，清理尚未合併到 dev。原候選 053298ba 的三個 PR workflows 成功；20 個 check success、1 skipped，但未找到 GitHub submitted review 或 task-review-gate。18 個程式/測試檔的清理差異保持不變，本輪對 dev 72da41 的 git apply --check 通過。
+
+**未完成內容與原因：** 待原任務的正式審查/必要 gate 及合併；本輪只更新盤點文件，未重新執行原 184 前端/181 後端測試，未新增刪碼、部署或代替 reviewer 簽核。這次文件提交的 CI 必須依新 SHA 另讀，不沿用舊候選綠燈。
+
+**證據層級：** CODE_DELIVERED_IN_DRAFT_NOT_MERGED; FRESH_PATCH_APPLY_CHECK_ONLY；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 保留現行 OperatorConsole、AVMDealRoomWorkspace、canonical candidate_features、assemble_zone_absorption、format_conversion _optional_money
 
 **檔案範圍（含必要測試）：**
 
-- [apps/web/features/operator/adapters.ts (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/adapters.ts)
-- [apps/web/features/operator/state.ts (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/state.ts)
-- [apps/web/features/operator/policy.ts (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/policy.ts)
-- [apps/web/features/operator/index.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/index.ts)
-- [apps/web/src/components/ClientApprovalForm.tsx (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/components/ClientApprovalForm.tsx)
-- [apps/web/src/components/ClientCreateCaseButton.tsx (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/components/ClientCreateCaseButton.tsx)
-- [apps/web/src/components/ClientRetryButton.tsx (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/components/ClientRetryButton.tsx)
-- [apps/web/src/components/OfflineIndicator.tsx (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/components/OfflineIndicator.tsx)
-- [modules/heatzone/application/absorption_inputs.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/heatzone/application/absorption_inputs.py)
-- [modules/opsboard/application/network_scoring.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/network_scoring.py)
-- [modules/site_economics/domain/format_conversion.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/site_economics/domain/format_conversion.py)
-- [tests/domain/test_canonical_measurement_nullable.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/domain/test_canonical_measurement_nullable.py)
-- [apps/web/src/lib/feature-flags/FeatureFlagGuard.tsx (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/lib/feature-flags/FeatureFlagGuard.tsx)
-- [apps/web/src/components/DataSourceBadge.tsx (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/components/DataSourceBadge.tsx)
-- [apps/web/src/components/__tests__/DataSourceBadge.test.tsx (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/components/__tests__/DataSourceBadge.test.tsx)
-- [apps/web/features/operator/network/intake/intakeFreshness.ts (刪除)](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/intake/intakeFreshness.ts)
-- [apps/web/features/operator/network/intake/index.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/intake/index.ts)
-- [apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx)
+- `apps/web/features/operator/adapters.ts (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `apps/web/features/operator/state.ts (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `apps/web/features/operator/policy.ts (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- [apps/web/features/operator/index.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/index.ts)
+- `apps/web/src/components/ClientApprovalForm.tsx (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `apps/web/src/components/ClientCreateCaseButton.tsx (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `apps/web/src/components/ClientRetryButton.tsx (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `apps/web/src/components/OfflineIndicator.tsx (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- [modules/heatzone/application/absorption_inputs.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/heatzone/application/absorption_inputs.py)
+- [modules/opsboard/application/network_scoring.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/network_scoring.py)
+- [modules/site_economics/domain/format_conversion.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/site_economics/domain/format_conversion.py)
+- [tests/domain/test_canonical_measurement_nullable.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/domain/test_canonical_measurement_nullable.py)
+- `apps/web/src/lib/feature-flags/FeatureFlagGuard.tsx (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `apps/web/src/components/DataSourceBadge.tsx (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `apps/web/src/components/__tests__/DataSourceBadge.test.tsx (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `apps/web/features/operator/network/intake/intakeFreshness.ts (刪除)`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- [apps/web/features/operator/network/intake/index.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake/index.ts)
+- [apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx)
 
 **實作工作：**
 
-1. 讀實際route、manifest、建置與部署、完整tracked caller與動態載入，再刪無consumer的檔案；刪前證據和替代入口記在本文件清理章節。
-2. 移除失效re-export；nullable測試改直接驗現用canonical helper，未降低零/None或缺視窗檢查。
-3. 再生成既有code boundary inventory並跑必要typecheck、現行UI與backend回歸。
-4. 未接線但仍必要的v3服務、有caller的Intake/legacy/solver保留，由具體卡整合或遷移。
+1. 沿原 PR #1963 送既有 owner 與不同 reviewer 審查，保留同一清理差異，避免再開平行 cleanup PR。
+2. 合併前重查當下 dev 的 caller、候選差異及必要 CI；以實際新候選的 gate 為準。
+3. 主幹合併及部署完成後，才把清理標成已整合/已部署；舊測試收據維持原日期與 scope。
 
 **可驗收的完成條件：**
 
 - 本PR有實際刪碼差異，沒有新增替代框架或改動有效角色/租戶/來源驗證。
 - 刪後不存在指向已刪程式的active import/註冊；舊證據文件可保留歷史引用。
 - 相關測試與靜態審查結果、排除範圍明列於清理收據，不自稱全repo已無任何死碼。
+- 正式 task-review-gate、必要 CI 與合併 SHA 可追溯；不以本次文件交叉複查代簽 canonical review。
+- 無新 caller 被刪；原本必要的租戶、來源、服務身分與資料語意檢查保留。
 
-**依賴：** 無本文件內先行卡；沿既有任務依賴與原實作接續。
+**依賴：** 沿既有任務依賴與原 owner 接續。
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - npm run typecheck --workspace=@oday-plus/web
 - python3 delivery_toolchain/governance/check_code_boundaries.py
@@ -1364,205 +1759,282 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **收斂／刪除責任：** 不把必要權限檢查視為重複；不把需要接線的功能視為已廢棄；也不因需求仍存在就保留已被取代且沒有caller的另一套實作。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/pull/1963)；[來源2](https://github.com/alfloop-dev/odayplus/actions/runs/49696297133)；[來源3](https://github.com/alfloop-dev/odayplus/actions/runs/49696296872)；[來源4](https://github.com/alfloop-dev/odayplus/actions/runs/49696296865)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w28"></a>
 
 ### W28｜補齊營收、費用單位量、客服主題、設備停機四個營運維度
 
-**優先級／責任：** P0／ForecastOps / StoreOps / 前端 / 資料工程。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 明確功能缺口；現有 four-light 多指四種嚴重度，materializer僅demand有producer，非四維需求完成。
+**優先級／責任：** P0／ForecastOps / StoreOps / 前端 / 資料工程。
 
-**未完成內容與原因：** Forecast default policy只宣告sitescore_gap_ratio；_LIGHT_SOURCES只有demand=forecastops.alerts，其餘None。UI文字需求/設備/清潔/利潤與使用者要的四維不一致。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 固定dev _LIGHT_SOURCES只有demand=forecastops.alerts；operations/staffing/margin均None。Forecast預設policy仍只宣告sitescore_gap_ratio。程式明確區分4種alert severity與StoreOps燈號。
+
+**未完成內容與原因：** 使用者要的營收、費用單位量、客服主題、設備停機四個營運維度尚未全部有producer與一致UI定義；四個顏色不等於四個指標。
+
+**證據層級：** 程式：1個producer存在，另外3個明確缺失；執行環境：完整四維情境未驗；模型品質：不可把四種嚴重度說成四燈業務已完成；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 原 source events → ForecastOps/指標producer → 既有 policy registry → project_store_ops_state → DurableStoreOpsRepository → 原issues/tasks/四燈UI
 
 **檔案範圍（含必要測試）：**
 
-- [modules/forecastops/domain/forecasting.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/forecastops/domain/forecasting.py)
-- [modules/opsboard/application/store_ops_materializer.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/store_ops_materializer.py)
-- [modules/opsboard/application/store_ops_forecast.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/store_ops_forecast.py)
-- [apps/web/features/operator/DesignAlignedWorkspaces.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/DesignAlignedWorkspaces.tsx)
-- [apps/web/features/operator/StoreOpsForecastSection.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/StoreOpsForecastSection.tsx)
-- [modules/intervention/application/workflow.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/intervention/application/workflow.py)
-- [tests/integration/test_store_ops_current_forecast.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_store_ops_current_forecast.py)
+- [modules/forecastops/domain/forecasting.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/domain/forecasting.py)
+- [modules/opsboard/application/store_ops_materializer.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/store_ops_materializer.py)
+- [modules/opsboard/application/store_ops_forecast.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/store_ops_forecast.py)
+- [apps/web/features/operator/DesignAlignedWorkspaces.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/DesignAlignedWorkspaces.tsx)
+- [apps/web/features/operator/StoreOpsForecastSection.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsForecastSection.tsx)
+- [modules/intervention/application/workflow.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/intervention/application/workflow.py)
+- [tests/integration/test_store_ops_current_forecast.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_store_ops_current_forecast.py)
 
 **實作工作：**
 
-1. 先在現有契約/政策內固定四維名稱與mapping，逐一列metric、單位、分母、觀測窗、來源、品質、門檻、未知狀態；顏色嚴重度是各維的狀態，不是四維本身。
-2. 營收沿既有forecast殘差/基線；費用單位量由模擬成本與服務量對帳；客服主題由模擬case topic/severity/event；停機由模擬machine status、起迄與duration產生。
-3. 四種producer輸出source IDs/version/time/coverage到同一materializer；保留同一issue關聯/任務owner，異常重放不重建任務。
-4. 畫面、明細、告警建議與匯出同時接同一四維定義，點燈能查原事件、計算、處置與結果；不存在資料不顯綠。
+1. 在現有contract/policy固定四維、單位、分母、觀測窗、門檻、unknown與來源mapping。
+2. 營收沿現有forecast；成本/服務量、客服事件、設備起迄先用同批模擬資料供給三個缺producer。
+3. 同一materializer→issue→intervention→報表讀回來源/版本/coverage；重放不重建task。
 
 **可驗收的完成條件：**
 
 - 每維都有正常、異常、缺資料、分母零/缺訊、遲到與恢復的模擬案例，四維可獨立觸發且互不冒充。
 - 事件→policy→燈號/issue→任務→回填可追溯；關閉issue不被下次materialize覆寫。
 - 不等待真POS/客服資料即可做工程驗收；也不把seed裡CS Intent 91%文案當已訓練證據。
+- 四維都有可查計算與原始事件；沒資料顯unknown不可顯綠。
+- 畫面、明細、告警與匯出共用同一定義，單一處置owner。
 
 **依賴：** W01
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_store_ops_current_forecast.py tests/integration/test_forecastops_alerts.py
 - npm run test --workspace=@oday-plus/web -- features/operator/__tests__/StoreOpsForecastSection.test.tsx
 
 **收斂／刪除責任：** 沿原policy及issue owner補producer，UI不另外計算另一套燈號，禁止建立第二個告警系統。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/store_ops_materializer.py#L56-L67)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/domain/forecasting.py#L140-L168)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsForecastSection.tsx)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w29"></a>
 
 ### W29｜補齊可交付的預測、選址與估值報告及原始附件
 
-**優先級／責任：** P1／產品報告 / AVM / 治理匯出 / Web。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** Forecast有可見四列CSV，SiteScore治理有部分PDF/CSV，AVM有留存JSON；缺的是內容與附件接線。
+**優先級／責任：** P1／產品報告 / AVM / 治理匯出 / Web。
 
-**未完成內容與原因：** 治理包明示 PARTIAL，raw/Outcome/SLA不全；AVM原始附件provider尚未供應。JSON索引不是租約原件，畫面CSV也不等於完整決策報告。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 現有Forecast四列CSV、SiteScore部分決策證據匯出、AVM資料室參照已存在。CanonicalEvidencePanel仍明示決策鏈PARTIAL，AVMDealRoomWorkspace明示原始附件沒有provider。
+
+**未完成內容與原因：** 尚缺完整預測/選址/估值報告內容、raw/Outcome/SLA匯出與AVM原始附件提供/下載。JSON索引或檔名不等於合約、照片等原件。
+
+**證據層級：** 程式：部分匯出已實作；內容與附件provider缺口明示；執行環境：完整報告/原件交付未驗；模型品質：不重新計算另一套結果；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 原 CanonicalEvidencePanel/export owner + AVM retained export + 原附件owner；各workspace只選報表內容與版本
 
 **檔案範圍（含必要測試）：**
 
-- [apps/web/features/operator/StoreOpsForecastSection.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/StoreOpsForecastSection.tsx)
-- [apps/web/features/operator/governance/CanonicalEvidencePanel.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/governance/CanonicalEvidencePanel.tsx)
-- [apps/web/features/operator/avm/AVMDealRoomWorkspace.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/avm/AVMDealRoomWorkspace.tsx)
-- [apps/web/features/operator/avm/avmDealRoomClient.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/avm/avmDealRoomClient.ts)
-- [modules/avm](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/avm)
-- [modules/opsboard/application/governance.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/governance.py)
+- [apps/web/features/operator/StoreOpsForecastSection.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsForecastSection.tsx)
+- [apps/web/features/operator/governance/CanonicalEvidencePanel.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/CanonicalEvidencePanel.tsx)
+- [apps/web/features/operator/avm/AVMDealRoomWorkspace.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/avm/AVMDealRoomWorkspace.tsx)
+- [apps/web/features/operator/avm/avmDealRoomClient.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/avm/avmDealRoomClient.ts)
+- [modules/avm](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/avm)
+- [modules/opsboard/application/governance.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/governance.py)
 
 **實作工作：**
 
-1. 在原report/export owner定義每類報告必填章節：輸入版本/假設、預測區間、四燈依據、選址風險/相似案例、估值各視角/現金流/敏感度/限制。
-2. 同一report讀已保存的decision/prediction/assumption，不在PDF generator重算另一套模型；資料缺失標明，限制欄位按現有scope。
-3. AVM附件沿既有可追溯附件儲存與權限接provider，保存原檔id/hash/版本；只有名稱不標檔案已存在。
-4. 下載保留export id、digest、actor、生成時間與audit；重跑同版可對帳，跨租戶/撤銷/過期檔案拒絕。
+1. 沿原export/report owner讀已保存prediction/decision/assumption，補完整章節、區間、四燈依據、風險、估值現金流/敏感度/限制。
+2. 將AVM原始附件接既有儲存/權限owner，以檔案ID/hash/version保存，避免另建檔案庫。
+3. 每次匯出保留export ID、actor、version/digest與audit，不在報表程式重算另一套模型。
 
 **可驗收的完成條件：**
 
 - 同版UI/API/PDF/CSV/JSON對應數字一致，報告能辨SIMULATED與external observed資料。
 - 原始附件能下載並核對hash；缺provider時維持unavailable而非空檔。
 - 不另建第二個export queue、audit registry或PDF計算器；只擴原支援格式與內容。
+- 下載的報告與畫面同版；缺資料標明，不產生假完整包。
+- 原始附件實際可下載並核對hash；跨租戶、撤銷/過期依原policy拒絕。
 
-**依賴：** W13, W17, W28
+**依賴：** W13、W17、W28
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - npm run typecheck --workspace=@oday-plus/web
 - 沿既有evidence export、AVM retained export與附件權限測試增加報告內容/版本對帳與實際檔案讀回
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/CanonicalEvidencePanel.tsx#L251)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/avm/AVMDealRoomWorkspace.tsx#L139)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsForecastSection.tsx)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w30"></a>
 
 ### W30｜補齊 ServiceOps 來源事件與處置回填，釐清 AI 客服通路邊界
 
-**優先級／責任：** P1／營運產品 / Integration / 上游客服與IoT服務。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 門市issue/處置UI已有實作；客服/IoT evidence可顯示不等於外部對話與設備命令已接通。
+**優先級／責任：** P1／營運產品 / Integration / 上游客服與IoT服務。
 
-**未完成內容與原因：** 目前客服契約可見但 runtime capability 未驗證，部分治理seed文案帶上線/準確率宣稱；回報表單有檔名不代表binary附件。AI客服本身若由上游系統提供，不能在此再造另一套對話引擎。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** StoreOps issue/處置與客服/IoT evidence UI存在；fixturePresentation分支與來源未提供文案存在。governance seed仍有CS Intent上線/91%等固定示例，但這不能證明真實客服或IoT通路能力。
+
+**未完成內容與原因：** 來源事件接收、上游設備/退款命令的真正執行結果、超時/不明結果與二進位回報附件未取得完整產品驗收。不能把UI選項或seed文案當外部客服/設備實際接通。
+
+**證據層級：** 程式：處置UI與來源契約存在；未查到完整外部能力驗收；執行環境：此輪無上游設備/退款/客服系統操作；模型品質：固定seed準確率不是測量結果；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 既有 customer_service_case_event/machine_status_event → Integration → StoreOps issue → 原 Intervention/處置回報 → 上游結果讀回
 
 **檔案範圍（含必要測試）：**
 
-- [modules/integration](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/integration)
-- [modules/opsboard/application/store_ops.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/store_ops.py)
-- [modules/opsboard/application/store_ops_materializer.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/opsboard/application/store_ops_materializer.py)
-- [apps/web/features/operator/StoreOpsWorkflowDialogs.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/StoreOpsWorkflowDialogs.tsx)
-- [apps/web/features/operator/DesignAlignedWorkspaces.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/DesignAlignedWorkspaces.tsx)
-- [modules/intervention](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/intervention)
+- [modules/integration](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/integration)
+- [modules/opsboard/application/store_ops.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/store_ops.py)
+- [modules/opsboard/application/store_ops_materializer.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/store_ops_materializer.py)
+- [apps/web/features/operator/StoreOpsWorkflowDialogs.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsWorkflowDialogs.tsx)
+- [apps/web/features/operator/DesignAlignedWorkspaces.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/DesignAlignedWorkspaces.tsx)
+- [modules/intervention](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/intervention)
 
 **實作工作：**
 
-1. 列出每一來源事件的existing schema、producer、event ID、tenant/store/device/case、時間及重送契約；用W01模擬客服和IoT事件走同一接收路徑。
-2. 沿原處置/核准owner將需要上游執行的命令與收到的結果分開保存；超時/不明結果不可宣稱已退款或已重啟。
-3. 補回報附件內容到既有附件owner，不另做ServiceOps檔案庫；issue/處置/事件/結果互相讀回。
-4. 以真實capability/availability取代正式畫面固定的上線/準確率seed宣稱；AI客服對話、退款/IoT通路如未提供，明列上游交付介面與其驗收責任，不自行擴建LLM產品。
+1. 由現有integration owner列清event ID、tenant/store/device/case、時間/重送契約，先以W01模擬事件跑通原接收路徑。
+2. 命令申請/核准與上游回覆分開保存，超時或無回覆不顯示已完成。
+3. 附件沿既有attachment owner接收內容，issue/command/result/audit可互查；能力狀態讀真實runtime可用性。
+4. 若上游提供AI客服，明確交付介面及其驗收責任，不在ODay再造另一個LLM對話引擎。
 
 **可驗收的完成條件：**
 
 - 模擬事件建立對應營運案件、處置後結果可回填；重送不重複執行，跨店scope正確。
 - 已發命令、已執行成功與結果未知在UI與audit可區分；不以fixture accuracy宣稱已訓練。
 - 外部客服/IoT實際串接是否完成有獨立證據，沒有混進本輪模擬工程完成度。
+- 模擬事件→既有issue→命令→回覆→audit完整可重放。
+- timeout/unknown/reject不誤報成功；附件hash與內容可讀回。
 
-**依賴：** W01, W28
+**依賴：** W01、W28
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - 沿既有Integration event、StoreOps issue/triage/處置、Intervention及附件API測試，補一條事件到處置結果的持久化整合
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/DesignAlignedWorkspaces.tsx#L1524-L1533)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/governance.py#L1248)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsWorkflowDialogs.tsx)；[來源4](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/opsboard/application/store_ops_materializer.py)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w31"></a>
 
 ### W31｜校正 Forecast 轉折機率的語意與驗證方式
 
-**優先級／責任：** P1／ForecastOps ML / 產品。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 目前是 bounded(abs(delta_ratio)*0.8)啟發式值，不能直接當經校準的轉折機率。
+**優先級／責任：** P1／ForecastOps ML / 產品。
 
-**未完成內容與原因：** 現值由首尾收入差計算且在engine結果前形成，名稱容易讓使用者誤以為是模型機率。需要明確事件定義、baseline與校準，不新增另一個預測端點。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** Forecast _forecast_one 仍在engine結果之前用 bounded(abs(delta_ratio)*0.8)產生turning_point_probability；更換forecast engine不會改此值。
+
+**未完成內容與原因：** 目前是首尾收入差的啟發式指標，名稱有被理解為經校準機率的風險；缺明確轉折事件、標籤成熟窗、校準與可靠度證據。
+
+**證據層級：** 程式：啟發式baseline存在，校準缺失；執行環境：engine與轉折指標尚無同版校準驗收；模型品質：不能當統計機率；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** forecast_stores → _forecast_one → ForecastOutput.turning_point_probability → 原 evidence/UI；正式模型接 RegisteredEstimatorForecastEngine/現有forecast_engines，訓練由W20原owner承接，不在models/forecastops空目錄再造pipeline。
 
 **檔案範圍（含必要測試）：**
 
-- [modules/forecastops/domain/forecasting.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/forecastops/domain/forecasting.py)
-- [apps/web/features/operator/storeOpsForecastClient.ts](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/storeOpsForecastClient.ts)
-- [tests/integration/test_forecastops_feedback.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_forecastops_feedback.py)
-- [tests/integration/test_forecastops_alert_precision.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/integration/test_forecastops_alert_precision.py)
-- [modules/forecastops/application/production_model.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/forecastops/application/production_model.py)
-- [modules/forecastops/infrastructure/forecast_engines.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/modules/forecastops/infrastructure/forecast_engines.py)
-- [product_ops/modeling/forecast_training.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/modeling/forecast_training.py)
+- [modules/forecastops/domain/forecasting.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/domain/forecasting.py)
+- [apps/web/features/operator/storeOpsForecastClient.ts](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/storeOpsForecastClient.ts)
+- [tests/integration/test_forecastops_feedback.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_forecastops_feedback.py)
+- [tests/integration/test_forecastops_alert_precision.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_forecastops_alert_precision.py)
+- [modules/forecastops/application/production_model.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/application/production_model.py)
+- [modules/forecastops/infrastructure/forecast_engines.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/infrastructure/forecast_engines.py)
+- [product_ops/modeling/forecast_training.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/forecast_training.py)
 
 **實作工作：**
 
-1. 定義轉折事件、方向、預測窗、最小變動與成熟標籤；目前啟發值明確標baseline/index與版本。
-2. 在原Forecast contract安排相容演進：若報概率，需以留出資料做機率校準/可靠度/分群分母；不足時明示未校準，不能只改顯示文字說通過。
-3. 將engine/model/dataset來源、區間及轉折輸出綁同一ForecastOutput版本，避免互不相干的兩套訊號。
-4. 用模擬上升、下降、平穩、缺測、異常尖峰驗工程行為；真機率校準效度留 W26。
+1. 在既有ForecastOutput定義事件/方向/預測窗/最小變動；將現有值明列baseline/index及版本。
+2. 若保留概率語意，沿同一預測/訓練adapter加入同資料來源校準與分群分母，避免另一個端點或模型。
+3. 用模擬上升/下降/平穩/缺測/尖峰驗工程行為；真實機率效度留W26。
 
 **可驗收的完成條件：**
 
 - 消費端知道輸出是啟發式index還是經校準概率，不再不加區分地用同一名稱。
 - 同版模型輸出有事件定義、資料分母、校準限制與時間來源；零值/未觀測不混淆。
+- 輸出與UI明示已校準或未校準；不能只用名稱當機率證據。
+- 機率/區間/engine/model/dataset來源綁同一輸出版本。
 
-**依賴：** W02, W20
+**依賴：** W02、W20
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/integration/test_forecastops_feedback.py tests/integration/test_forecastops_alert_precision.py
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/domain/forecasting.py#L972-L1009)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/forecastops/application/production_model.py)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w32"></a>
 
 ### W32｜完成 Collector→發布→ODay consumer 的跨主機端到端收據
 
-**優先級／責任：** P0／Data Platform / Collector publication 整合。  
-**接回任務：** `DPF-COLLECTOR-PUBLISH-001`。  
-**現況：** DPF #86 已編目，整條跨主機讀回尚未實作/證明。
+**優先級／責任：** P0／Data Platform / Collector publication 整合。
+
+**接回任務：** `DPF-COLLECTOR-PUBLISH-001`。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 完整tree無collector/publication、publication-readback schema/test/runbook；跨主機 capture→pull→retention→versioned publication→authorized durable consumer readback沒有交付。
 
 **未完成內容與原因：** 本卡只負責intake到既有publisher的協調與跨repo讀回，不能為了做E2E在Collector中複製五個Data Product或 #63 snapshot materializer。
+
+**證據層級：** CATALOG_ONLY_NO_IMPLEMENTATION_IN_COMPLETE_TREE；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** W06 durable intake → 原 PublicationPolicy/產品builder → W07 publication → W09 transport/MarketDataFacade
 
 **檔案範圍（含必要測試）：**
 
-- `oday-data-platform:src/oday_data_platform/external/collector/publication/ (待新增)`
-- `oday-data-platform:contracts/emgi/collector-publication-readback.schema.json (待新增)`
-- `oday-data-platform:tests/collector/test_publication.py (待新增)`
-- `oday-data-platform:docs/runbooks/emgi-collector-handoff.md (待新增)`
+- `oday-data-platform:src/oday_data_platform/external/collector/publication/`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:contracts/emgi/collector-publication-readback.schema.json`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:tests/collector/test_publication.py`（待交付範圍；依原卡定義，不代表檔案已存在）。
+- `oday-data-platform:docs/runbooks/emgi-collector-handoff.md`（待交付範圍；依原卡定義，不代表檔案已存在）。
+
+**唯讀重用入口（不擴張本卡寫入範圍）：**
+
+- `src/oday_data_platform/external/policy/publication.py` → PublicationPolicy.assert_publishable / PublicationPolicy.assert_accessible。
+- `src/oday_data_platform/defs/products/site_context.py` → ODAY_SITE_CONTEXT_RETAINED_IMPORT_BUNDLE / published_site_market_contexts。
+- `src/oday_data_platform/products/site_context/builder.py` → verify_component_manifest_lineage。
+- `modules/external_data/application/market_data_facade.py` → ODP-LEGACY-FACADE-001。
 
 **實作工作：**
 
@@ -1577,37 +2049,48 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - 未達前置的來源逐項列缺件；本機fixture、歷史probe或GKEdaemon不能替代獨立主機驗收。
 - 沒有第二個publisher、registry或Collector回寫產品DB；必要跨repocompatibility檢查通過。
 
-**依賴：** W06, W07, W08, W09
+**依賴：** W06、W07、W08、W09
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - 在data-platform：uv run pytest tests/collector/test_publication.py -q（待新增）；沿既有跨repocompatibility/read-facade suites驗證，再交實際主機到consumer收據
 
-**收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
+**收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。 Collector 可寫範圍以 DPF 原卡 owned_paths 為準；既有 acquisition、retention、source、product entrypoints 是唯讀重用，修改須回原 owner，不能把引用路徑當作本卡寫入權限。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/oday-data-platform/pull/86)；[來源2](https://github.com/alfloop-dev/oday-data-platform/pull/63)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/oday-data-platform/pull/86)；[來源2](https://github.com/alfloop-dev/oday-data-platform/pull/63)；[來源3](https://api.github.com/repos/alfloop-dev/oday-data-platform/git/trees/e6a4c59ec83d6bf840a4021768b8d27d29ae814d?recursive=1)；[來源4](https://github.com/alfloop-dev/oday-data-platform/blob/e6a4c59ec83d6bf840a4021768b8d27d29ae814d/docs/design/emgi/v0.4.1/tasks/definitions/platform-integration.json)
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w33"></a>
 
 ### W33｜將 Market Intelligence 併入同一展店工作區與上下文
 
-**優先級／責任：** P1／Network 前端 / Market Intelligence。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 目前有掛載但在OperatorConsole外追加SSR panel；不是零caller死碼。
+**優先級／責任：** P1／Network 前端 / Market Intelligence。
+
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** operator/page.tsx仍把MarketIntelligencePanel加在OperatorConsole外，query ws=network&panel=market-intelligence觸發；panel有實際caller，需收斂上下文/導覽而非當死碼刪除。
 
 **未完成內容與原因：** 現有 /operator?ws=network&panel=market-intelligence 在主Console外追加面板，與HeatZone/候選/比較可能形成兩套選取與載入體驗；需要明確唯一導覽入口及資料上下文。
+
+**證據層級：** STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** operator/page.tsx → OperatorConsole Network workspace → 同一 MarketIntelligencePanel/client/facade
 
 **檔案範圍（含必要測試）：**
 
-- [apps/web/src/app/operator/page.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/app/operator/page.tsx)
-- [apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx)
-- [apps/web/src/features/market-intelligence/MarketExplorer.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/src/features/market-intelligence/MarketExplorer.tsx)
-- [apps/web/features/operator/NetworkFindAreasWorkspace.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/NetworkFindAreasWorkspace.tsx)
-- [apps/web/features/operator/OperatorConsole.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/OperatorConsole.tsx)
+- [apps/web/src/app/operator/page.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/app/operator/page.tsx)
+- [apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx)
+- [apps/web/src/features/market-intelligence/MarketExplorer.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/features/market-intelligence/MarketExplorer.tsx)
+- [apps/web/features/operator/NetworkFindAreasWorkspace.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/NetworkFindAreasWorkspace.tsx)
+- [apps/web/features/operator/OperatorConsole.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/OperatorConsole.tsx)
 
 **實作工作：**
 
@@ -1622,36 +2105,49 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - 頁面不重複掛載第二份同責任panel，不造成兩套寫入/獨立session資料。
 - 實際SSR與BFF身分一致、切租戶/帳號無舊資料殘留。
 
-**依賴：** W09, W11, W25
+**依賴：** W09、W11、W25
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - npm run typecheck --workspace=@oday-plus/web
 - 沿 productionRoutes/NetworkFindAreas 既有測試加入deep-link、選取、資料版本與單一panel掛載驗證
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/app/operator/page.tsx)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/features/market-intelligence/MarketIntelligencePanel.tsx)
+
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w34"></a>
 
 ### W34｜由 canonical 證據 owner 提供 Intake 新鮮度，UI 顯示同一判定
 
-**優先級／責任：** P1／Intake / 資料品質 / Web。  
-**接回任務：** 原 owner 去重後登記剩餘工作，尚未另建 task。  
-**現況：** 孤立 intakeFreshness helper 從未接現行UI；此次刪除不表示freshness功能已完成。
+**優先級／責任：** P1／Intake / 資料品質 / Web。
 
-**未完成內容與原因：** 舊 helper 固定24小時且無runtime caller，現行 EvidencePanel只顯示captured/observed/stored metadata，未提供fresh/stale/unknown verdict。policy expiry、版本競爭與資料陳舊是不同檢查。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
+
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** dev仍有intakeFreshness.ts，只被barrel和isolated test引用，#1963刪除尚未合併。Intake canonical evidence API/client/展示未見fresh/stale/unknown verdict；#1929的Coverage產品freshness已修，但屬不同資料表面，不代表此卡完成。
+
+**未完成內容與原因：** Intake evidence owner/API/client仍無fresh/stale/unknown verdict；#1929的Coverage產品freshness已改進但屬不同資料表面。孤立24h helper刪除在#1963尚未合併，dev仍存在。
+
+**證據層級：** STATIC_CODE_AND_REPO_TREE_NO_NEW_RUNTIME；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** 原 canonical Intake evidence read API/client → EvidencePanel；來源policy及證據時間在同一後端owner判斷
 
 **檔案範圍（含必要測試）：**
 
-- [apps/web/features/operator/network/intake](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/intake)
-- [apps/api/app/routes/canonical_intakes.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/api/app/routes/canonical_intakes.py)
-- [modules/listing](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/modules/listing)
-- [tests/contract](https://github.com/alfloop-dev/odayplus/tree/33a04ad810d378e46829439f298e2305e70a0de0/tests/contract)
-- [apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx)
+- [apps/web/features/operator/network/intake](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake)
+- [apps/api/app/routes/canonical_intakes.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/canonical_intakes.py)
+- [modules/listing](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/modules/listing)
+- [tests/contract](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/tests/contract)
+- [apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx)
 
 **實作工作：**
 
@@ -1666,9 +2162,9 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - 重載、切帳號、舊snapshot版本不繼續顯示上一筆判定；不恢復第二個固定24h helper。
 - 舊helper刪除與功能未完兩件事在任務狀態分開，沒有因刪測試就宣稱需求完成。
 
-**依賴：** 無本文件內先行卡；沿既有任務依賴與原實作接續。
+**依賴：** 沿既有任務依賴與原 owner 接續。
 
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - npm run typecheck --workspace=@oday-plus/web
 - npm run test --workspace=@oday-plus/web -- features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx
@@ -1676,45 +2172,57 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **收斂／刪除責任：** 沿用既有入口與共用規則；本卡完成時移除被取代的實作，保留必要的邊界檢查。
 
-**交件：** 同一提交的程式/文件、上述驗證原命令與exit、必要record/job/snapshot/model/audit讀回、剩餘缺口；明列資料來源/環境/證據範圍並走原獨立審查/CI。
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake)；[來源2](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/canonical_intakes.py)；[來源3](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake/intakeFreshness.ts)
 
+**交件：**
+
+- 提交 SHA、實際修改檔及入口到 owner 的呼叫鏈
+- 原始驗證命令、exit code、測試選擇、環境與結果；未執行項明列
+- 適用的 request/job/run/snapshot/model/record/audit 識別碼及讀回證據
+- 剩餘缺口、資料來源類型與驗收範圍；獨立審查及必要 CI 狀態
 
 <a id="w35"></a>
 
 ### W35｜以較新的 dev 版本讓 core-ops 走完 staging 到 production
 
 **優先級／責任：** P1／Release、Platform/Ops、各閘門 owner。
-**接回任務：** 原 owner 先去重並接回既有任務；不另建重複任務。
-**負責人決定（2026-12-15）：** 下一候選改選工作啟動當下符合條件的較新 dev tip，不沿用 f2a97f430890；這不代表 staging 或 production GO。
 
-**現況：** Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
 
-**未完成內容與原因：** 新候選沒有任何閘門收據。registry 上 gate-1、gate-4 為 blocked，gate-3、5、6 無收據，gate-2 只有限 staging 的偏離核准，均不得沿用。migration 0033 套用後能否退回 23959badb6e5 尚未驗證。
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** 目前稽核基準 dev 72da41adccb6 已通過 push CI 49782232252 並完成 Dev deploy 49784285503；本次 deployment 為 dev-admin，明列不含 full business acceptance。最新可查成功 production 收據仍為 23959badb6e5（production run 47809053296），另有 12/8 的 WATCH_PASSED 與 staging cleanup 48015386038。最新 100 個 workflow_dispatch 查到 12/2 起全部紀錄，未見其後新的 staging/production deploy。registry 仍綁 f2a97f430890 的 staging-only GO。現行 dev 比該 production 提交多 556 個 commit、374 個異動檔。
+
+**未完成內容與原因：** 新候選尚未完成 staging build/演練/production 准入；不能把最新 Dev deploy 綠燈、舊 staging GO 或舊 production 收據轉成新候選的簽核。既有 registry gate-1/3/4/5/6 仍 blocked，gate-2 偏離僅屬舊 staging 候選。跨版本 0033 store-opening migration 與 Terraform 更動的 production rollback/restore 相容性尚待新候選演練。最新 dev-admin live gate 排除六業務旅程，因此完整業務驗收另須 W21 的准入與持久收據。
+
+**證據層級：** Dev deployment executed (dev-admin). Latest production closeout found remains 23959; new staging/production release not executed.；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** deploy-dev.yml Runtime Release → RELEASE_GATE_REGISTRY / RELEASE_MANIFEST → 既有 lease/admission
 
 **檔案範圍（含必要測試）：**
 
-- [.github/workflows/deploy-dev.yml](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/.github/workflows/deploy-dev.yml)
-- [docs/evidence/gates/RELEASE_GATE_REGISTRY.json](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/docs/evidence/gates/RELEASE_GATE_REGISTRY.json)
-- [docs/evidence/gates/RELEASE_MANIFEST.json](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/docs/evidence/gates/RELEASE_MANIFEST.json)
-- [product_ops/deployment/staging_lifecycle.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/deployment/staging_lifecycle.py)
-- [product_ops/deployment/bluegreen_release.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/product_ops/deployment/bluegreen_release.py)
-- [delivery_toolchain/release/check_runtime_admission.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/delivery_toolchain/release/check_runtime_admission.py)
-- [shared/observability/watch_window.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/shared/observability/watch_window.py)
-- [docs/release/RELEASE_GATE_CHECKLIST.md](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/docs/release/RELEASE_GATE_CHECKLIST.md)
-- [tests/ops/test_ephemeral_staging_lifecycle.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/ops/test_ephemeral_staging_lifecycle.py)
-- [tests/ops/test_bluegreen_release.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/ops/test_bluegreen_release.py)
+- [.github/workflows/deploy-dev.yml](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/deploy-dev.yml)
+- [docs/evidence/gates/RELEASE_GATE_REGISTRY.json](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/gates/RELEASE_GATE_REGISTRY.json)
+- [docs/evidence/gates/RELEASE_MANIFEST.json](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/gates/RELEASE_MANIFEST.json)
+- [product_ops/deployment/staging_lifecycle.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/deployment/staging_lifecycle.py)
+- [product_ops/deployment/bluegreen_release.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/deployment/bluegreen_release.py)
+- [delivery_toolchain/release/check_runtime_admission.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/release/check_runtime_admission.py)
+- [shared/observability/watch_window.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/shared/observability/watch_window.py)
+- [docs/release/RELEASE_GATE_CHECKLIST.md](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/release/RELEASE_GATE_CHECKLIST.md)
+- [tests/ops/test_ephemeral_staging_lifecycle.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/ops/test_ephemeral_staging_lifecycle.py)
+- [tests/ops/test_bluegreen_release.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/ops/test_bluegreen_release.py)
 
 **實作工作：**
 
-1. 先與 ODP-STAGING-ADMISSION-*、ODP-PRODUCTION-ADMISSION-* 系列去重，接回既有 Runtime Release、gate owners 與 lease，不另建准入流程。
-2. 取工作啟動當下的 dev tip，且該 SHA 的 push CI 與自動 Dev deploy 都成功；build 前後各確認一次 dev tip。候選選定後到部署完成前，dev 只合併 evidence 類變更，否則候選祖先檢查失效；凍結期間由負責人宣布。
-3. 以選定 SHA 重新 build，將 registry/manifest 綁定 exact SHA 與 digest；f2a97f430890 收據移到歷史，不得沿用。
-4. 逐閘門補齊綁定同一 SHA 的收據；rollback 目標綁 23959badb6e5。
-5. 確認 migration 0033 套用後退回 23959badb6e5 的相容性；若不能直接回退，寫明已驗證的還原步驟。
-6. 跑既有 staging deploy、live E2E、備份還原與 rollback 演練；取得具名 production GO 後才部署，WATCH_PASSED 後才清理 staging。
-7. 讀回 12/8 保留的 odp-9de70f949915 是否仍在，交負責人決定去留。
+1. 與既有 ODP-STAGING-ADMISSION-* / ODP-PRODUCTION-ADMISSION-* 工作線去重並指定實際 owner，沿用 Runtime Release/registry/manifest/lease。
+2. 工作啟動時選定當下具 push CI 與 Dev deploy 成功證據的候選，確認 scope-skipped lane 與最近產品測試差異，明定採 core-ops 或 full 的驗收範圍。
+3. 同時記錄 candidate C、dispatch_ref 及解析後 SHA E；確認 E 讀到本次核准，且 C→E 僅為既有 gate 允許的 evidence 變更。若以持續前進的 dev 作 dispatch_ref，由原 owner 協調發布窗口；出現非 evidence 變更時重新選候選／build／准入，不沿用舊核准或繞過 ancestry check。
+4. 建立同一 SHA 的 staging-sealed immutable manifest、Gate 0–6 適用收據與資料/模型偏離說明；只由具名 gate owner 核准。
+5. 在 staging 執行 migration 0033、備份還原、rollback 至已查證 predecessor、live E2E/效能演練，保持來源批准及 SIMULATED 資料政策。
+6. 取得具名 production GO 後按既有流程發布；讀回 runtime SHA/digest/DB目標，產生 WATCH_PASSED，再清理該次 staging。
+7. 另讀回長期保留 odp-9de70f949915 等資源，僅由原 owner 決定保留/清理。
+
+**驗收適用邊界：** 本卡『同一 SHA／digest』指待發布 candidate C 與其 artifact；准入證據可位於 evidence dispatch commit E。C、dispatch_ref、E 及 C→E evidence-only 關係須另外記錄，不把 C 與 E 強行視為同一提交。
 
 **可驗收的完成條件：**
 
@@ -1722,12 +2230,15 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - production 讀回版本、資料庫目標、觀察期與 rollback 目標均有收據。
 - 觀察期以 WATCH_PASSED 收據為準；workflow 的「Verify production watch」在延後處理時也顯示 success（run 47809053296 即是），不能當作通過。
 - core-ops 如實標示模型未就緒，不宣稱 full 產品驗收。
+- 同一候選 SHA/digest 貫穿 build、staging、production、各閘門與 runtime readback。
+- 具體 migration rollback/restore 證據；production predecessor 對上最新實際版本。
+- WATCH_PASSED 真實收據，不以 workflow step success 取代（延後 watch 的步驟也可能 success）。
+- core-ops/dev-admin/full 與 SIMULATED/LIVE 資料維度分別記錄；不宣稱未驗的模型或業務旅程。
+- E 讀到本次有效核准，C→E ancestry 與允許 evidence 路徑檢查通過；dev 非 evidence 前進時舊核准不能沿用。
 
-**只能由人決定：** gate-1 契約審查（HD-07）、gate-4 資安處置、gate-5／gate-6 審查、staging GO、production GO、dev 凍結。代理不得代簽或自填核准。
+**依賴：** 沿既有任務依賴與原 owner 接續。
 
-**依賴：** 無
-
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - make release-gate-registry
 - uv run --frozen pytest -q tests/ops/test_ephemeral_staging_lifecycle.py tests/ops/test_bluegreen_release.py
@@ -1735,38 +2246,50 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **收斂／刪除責任：** 沿用既有 Runtime Release、registry、manifest、lease 與 admission。gate-1 HD-07、gate-4 security、gate-5/6、staging GO、production GO 與 dev freeze 只能由具名人員決定；不得另建第二套部署或准入。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/actions/runs/49467054557)；[來源2](https://github.com/alfloop-dev/odayplus/actions/runs/49470683296)；[來源3](https://github.com/alfloop-dev/odayplus/actions/runs/47775487887)；[來源4](https://github.com/alfloop-dev/odayplus/actions/runs/47809053296)；[來源5](https://github.com/alfloop-dev/odayplus/actions/runs/48015386038)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/actions/runs/49467054557)；[來源2](https://github.com/alfloop-dev/odayplus/actions/runs/49470683296)；[來源3](https://github.com/alfloop-dev/odayplus/actions/runs/47775487887)；[來源4](https://github.com/alfloop-dev/odayplus/actions/runs/47809053296)；[來源5](https://github.com/alfloop-dev/odayplus/actions/runs/48015386038)；[來源6](https://github.com/alfloop-dev/odayplus/actions/runs/49782232252)；[來源7](https://github.com/alfloop-dev/odayplus/actions/runs/49784285503)；[來源8](https://github.com/alfloop-dev/odayplus/actions/runs/49784285503/job/153387839395)；[來源9](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/gates/RELEASE_GATE_REGISTRY.json)；[來源10](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-PRODUCTION-CLOSEOUT-23959BADB-1783/README.md)；[來源11](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/infra/db/migrations/versions/0033_store_opening_authority_lineage.py)；[來源12](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/deploy-dev.yml#L975-L988)；[來源13](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/deploy-dev.yml#L1107-L1137)
 
-**交件：** 提交 SHA、實際修改檔與唯一入口呼叫鏈；原始命令、exit code、CI/workflow 與 durable readback 證據；release SHA、manifest digest、gate receipts、環境與人工決策識別碼；剩餘缺口與 rollback/cleanup 證據。
+**交件：**
+
+- 提交 SHA、實際修改檔與唯一入口呼叫鏈
+- 原始命令、exit code、CI/workflow 與 durable readback 證據
+- release SHA、manifest digest、gate receipts、環境與人工決策識別碼
+- 剩餘缺口與 rollback/cleanup 證據
 
 <a id="w36"></a>
 
 ### W36｜讓 main 跟隨已上線的正式版本
 
 **優先級／責任：** P2／Release。
-**接回任務：** 原 owner 先去重並接回既有任務；不另建重複任務。
-**負責人決定（2026-12-15）：** main 代表已上線的 production 版本，不跟隨 dev。
 
-**現況：** main 停在 2026-08-07 的 574dde52b5，是 production 23959badb6e5 的祖先，落後 5,329 個 commit，沒有 main 獨有的 commit。現行 workflow 在每次 dev CI 成功後嘗試把 dev tip 提升到 main，最近查到的執行全部失敗。負責人已決定 main 代表 production，不跟隨 dev。
+**接回任務：** 沿原 owner 與現役 task registry 去重後接回；本文件未新增派工。
 
-**未完成內容與原因：** 觸發時機與對象錯誤；--require-go 只看 registry 當前的 admission_target，staging GO 也會通過；registry 只有一個槽位，改綁後不能證明 production 版本，須讀該次 production 的 GO 與 WATCH_PASSED 收據；失敗時 log 看不到原因（run 49470692571）。
+**查核日期：** 2026-12-16（Asia/Taipei）。
+
+**現況：** main 仍為 2026-08-07 的 574dde52b569，是最新可查 production 23959badb6e5 的祖先，落後 5,329 個 commit，沒有 main 獨有 commit。現行 workflow 仍在 dev CI 成功後，以 dev tip 嘗試開 dev→main PR。最新 run 49784299841 在 Require final production release GO 失敗，完整錯因已取得；原卡『無法得知失敗原因』應更新。
+
+**未完成內容與原因：** 觸發時機與目標仍未改成 production closeout。通用 --require-go 依 registry 當前 admission_target 判斷，沒有 production-only 參數/硬性要求；不可作 main=production 的證據。registry 改綁新 staging 候選後，須由不可變 production GO/WATCH_PASSED 收據確認歷史正式版。最新失敗實際包含舊候選與 SHA 不一致及過期 E2E receipt scenario/count，因此需更新適用收據，不能繞過或單改 success。尚未執行首次 main 對齊。 另有兩個尚未完成的發布政策／啟用條件：production 回滾到祖先時，main 無法同時維持 fast-forward only 與 SHA 完全相等；原 owner 尚須定案。新 workflow 在 dev 準備不等於 default branch 已載入，正式驗收須讀回實際 workflow SHA。
+
+**證據層級：** Existing promotion workflow inspected; current run fails closed. No main alignment or workflow fix executed.；不是原生任務結案宣告。
 
 **唯一入口與實作 owner：** promote-dev-to-main.yml → check_product_release_gate.py → check_release_gate_registry.py
 
 **檔案範圍（含必要測試）：**
 
-- [.github/workflows/promote-dev-to-main.yml](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/.github/workflows/promote-dev-to-main.yml)
-- [delivery_toolchain/e2e/check_product_release_gate.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/delivery_toolchain/e2e/check_product_release_gate.py)
-- [delivery_toolchain/e2e/check_release_gate_registry.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/delivery_toolchain/e2e/check_release_gate_registry.py)
-- [tests/e2e/test_release_gate_registry.py](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/tests/e2e/test_release_gate_registry.py)
+- [.github/workflows/promote-dev-to-main.yml](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/promote-dev-to-main.yml)
+- [delivery_toolchain/e2e/check_product_release_gate.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/check_product_release_gate.py)
+- [delivery_toolchain/e2e/check_release_gate_registry.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/check_release_gate_registry.py)
+- [tests/e2e/test_release_gate_registry.py](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/e2e/test_release_gate_registry.py)
 
 **實作工作：**
 
-1. 與既有 release/promote 任務去重，保持單一 workflow/checker。
-2. 首次 main fast-forward 至 23959badb6e5 需負責人明確同意；push 是否接受尚未驗證。
-3. 修改既有 workflow 以 production closeout SHA 為對象，要求 production target 並讀不可變 GO/WATCH_PASSED receipts。
-4. 拒絕 staging-only GO、watch 未通過/延後、非 production SHA。
-5. 修 log 診斷；定義 rollback 時 main 的處理，禁止 force push/merge commit。
+1. 接回既有 promote-dev-to-main.yml、check_product_release_gate.py、check_release_gate_registry.py；不要新增第二條 promotion/registry。
+2. 依已記錄 main代表production 的決定，讓觸發及目標取自 production closeout；以該次不可變 GO/WATCH_PASSED 及 SHA/digest 驗證，拒絕 staging-only、延後watch及錯版本。
+3. 首次 main fast-forward 到已驗證 production 版本仍依原 owner 明確授權與 branch protection 執行；不得 force push 或虛構審查。
+4. 處理目前已讀出的 E2E receipt scenario/count 與 candidate 差異；將可讀原因保留為精簡診斷，無須再以『log不可讀』列為未完成。
+5. production 回滾到祖先版本時，fast-forward 不能讓 main 回退；由原 release owner 決定一致性政策與測試。政策未定前暫停自動 promotion，保存不可變 rollback/runtime 指向與 branch 差異，不為 SHA 相等而 force push，也不以 merge commit 帶入未發布 dev。
+6. 區分 dev 上的程式準備、首次舊正式版對齊及自動流程生效。新 promotion 邏輯須依既有 release 流程隨已發布候選到達預設分支，或按原 owner 確認的受控啟用方案；讀回 Actions 實際載入的 workflow SHA，不能只以 dev YAML／單元測試宣稱已生效。
+
+**驗收適用邊界：** 下列保留的 main=production／fast-forward 條件適用正常向前發布與首次對齊。祖先 rollback 是尚待原 owner 定案的例外：無法同時保證 main 永遠等於 runtime SHA、允許祖先回滾、main 永遠只前進；此例外未定案與驗證前，W36 不能結案。
 
 **可驗收的完成條件：**
 
@@ -1774,12 +2297,16 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - dev 前進不觸發 promotion。
 - staging GO、watch 未通過/延後、SHA 不符均 fail closed。
 - promotion fast-forward only；rollback 政策可測。
+- main SHA 對上 production closeout SHA，並有該版本 production GO/WATCH_PASSED 收據。
+- dev 前進不觸發正式版 promotion；staging GO/延後或失敗watch/SHA不符全部拒絕。
+- fast-forward only，首次對齊與 rollback 行為遵守授權及保護規則。
+- 失敗原因可讀且不把舊 receipt 或 registry 的 staging GO當作新 production驗收。
+- 祖先 rollback 的原 owner 政策及回歸有明確記錄；未定案時自動 promotion fail closed，runtime／branch 差異與 rollback 收據可讀，禁止 force push。
+- 實際 run 載入的預設分支 workflow SHA 對上核准版本；dev 準備或首次舊版對齊本身不算新自動邏輯已啟用。
 
-**只能由人決定：** 首次 main fast-forward 至 production SHA 必須由負責人明確同意；任何 production GO、release approval 或 branch protection bypass 均不得由代理代行。
+**依賴：** 沿既有任務依賴與原 owner 接續。
 
-**依賴：** 無
-
-**驗證入口（是派工要求，不是本輪已執行聲明）：**
+**驗證入口（派工要求；本輪沒有重新執行產品測試）：**
 
 - uv run --frozen pytest -q tests/e2e/test_release_gate_registry.py
 - make product-release-gate EXPECTED_SHA=<production SHA>
@@ -1787,14 +2314,18 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **收斂／刪除責任：** 只修既有 workflow/checker，不新增 promotion、GO 紀錄或 registry。首次 main alignment 等負責人明確同意；不得代行 production GO 或 branch protection bypass。
 
-**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/actions/runs/47809053296)；[來源2](https://github.com/alfloop-dev/odayplus/actions/runs/49470692571)
+**已讀依據：** [來源1](https://github.com/alfloop-dev/odayplus/actions/runs/47809053296)；[來源2](https://github.com/alfloop-dev/odayplus/actions/runs/49470692571)；[來源3](https://github.com/alfloop-dev/odayplus/tree/574dde52b56992b5088aedc74332e2e90fb40b44)；[來源4](https://github.com/alfloop-dev/odayplus/actions/runs/49784299841)；[來源5](https://github.com/alfloop-dev/odayplus/actions/runs/49784299841/job/153375252189)；[來源6](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/promote-dev-to-main.yml)；[來源7](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/check_product_release_gate.py)；[來源8](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/check_release_gate_registry.py)
 
-**交件：** 提交 SHA、實際修改檔與唯一入口呼叫鏈；原始命令、exit code、CI/workflow 與 durable readback 證據；release SHA、manifest digest、gate receipts、環境與人工決策識別碼；剩餘缺口與 rollback/cleanup 證據。
+**交件：**
 
+- 提交 SHA、實際修改檔與唯一入口呼叫鏈
+- 原始命令、exit code、CI/workflow 與 durable readback 證據
+- release SHA、manifest digest、gate receipts、環境與人工決策識別碼
+- 剩餘缺口與 rollback/cleanup 證據
 
 ## 4. 重複實作、多入口與刪除處置表
 
-這張表回答「最後保留哪條正式路徑」。不同URL、worker或邊界檢查不自動等於重複。確定重複者已刪；仍有現用caller者有具體切換/刪除任務。
+這張表回答「最後保留哪條正式路徑」。不同URL、worker或邊界檢查不自動等於重複。下表『已刪』指原 PR #1963 的候選差異，尚未合併到 dev；仍有現用 caller 者保留具體切換/刪除任務。12/16 本輪未新增刪碼。
 
 | 範圍 | 真正現況／唯一責任 | 本次處置及後續卡 |
 |---|---|---|
@@ -1822,7 +2353,7 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 依據：[AGENTS](https://github.com/alfloop-dev/odayplus/blob/33a04ad810d378e46829439f298e2305e70a0de0/AGENTS.md)、[Intake owner責任表](../../operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md)、[legacy disposition](../../design/emgi/v0.4.1/LEGACY_EXTERNAL_DATA_DISPOSITION.yaml)、[AVM不同折舊責任](../../design/ODP_AVM_DEPRECIATION_CONTRACT_2026-09-03.md)。逐檔確認與限制另見[獨立程式審閱](verification/cleanup-independent-review.md)。
 
-## 5. 本次實際刪碼與驗證
+## 5. 原始清理交付與驗證（2026-12-15；未合併）
 
 ### 5.1 已刪除清單
 
@@ -1844,14 +2375,14 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 前端另刪只驗DataSourceBadge的自測檔，並移除失效export與只驗未採用freshness helper的測試片段；不是刪現行權限/來源驗收測試。歷史文件與Git歷史保留，不為清理改寫過去證據。
 
-### 5.2 實際改動量及原始證據
+### 5.2 實際改動量及原始證據（保留原執行日期）
 
 程式/相關測試共 **18 個改動檔案，新增 7 行、刪除 1781 行，淨減 1774 行**。11個整檔刪除包含10個前端實作檔與1個只驗孤立元件的測試；後端刪3個私有helper。文件行數不混入減碼數。
 
 程式diff SHA-256：`4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73`；命令為 `git diff --binary --full-index 33a04ad810 67694885da75 -- <同範圍路徑>`，基準 `33a04ad810d378e46829439f298e2305e70a0de0`。複查方已於 2026-12-15 在完整 clone 重算一致（70,060 bytes）。見[diff範圍收據](verification/cleanup-diff.json)。
 
 
-| 驗證 | 本輪結果 | 範圍與限制 |
+| 驗證 | 原交付結果（非12/16重跑） | 範圍與限制 |
 |---|---|---|
 | Web TypeScript | exit 0 | [typecheck原log](verification/frontend-typecheck.log) |
 | 現有UI/route/component回歸 | 5 suites、184 tests passed、exit 0 | 既有routes/AVM/OperatorConsole/shell/Intake detail；[原log](verification/frontend-targeted-ui.log)、[命令/時間/exit](verification/frontend-receipt.json) |
@@ -1880,28 +2411,30 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 規劃另經一次只讀技術審查，已修正score job owner、NetPlan財務adapter責任、財務/接線互等、HeatZone路徑及Forecast adapter等5項finding；兩項事實補正亦已關閉。見[審查與逐項接回](verification/backlog-review-and-resolution.md)。這是工作卡品質檢查，不是各項功能已完成，也不是正式核准。
 
-## 6. 已有任務／PR的去重接回表
 
-**不要另開卡：** #1806 已合併（所有租戶門市營運資料）；23959badb6e5 的觀察期與 staging 清理已於 12/8 完成；staging IAM 已在 infra/terraform/iam.tf；#137/#138 仍開啟，由原 owner 判斷 run 47775487887 能否結案。
+## 6. 已有任務／PR的去重接回表（2026-12-16）
 
-以下是當次讀回，不是自動改變原卡狀態。[原始PR狀態快照](verification/pr-status-snapshot.json)提供各head與updated_at；派工/合併前再重查。
+已合併程式不重新開發。原生母卡是否結案須依現役 status root；GitHub PR merged 不自動代表全需求完成。原始狀態檔仍保留為歷史；本輪狀態見 [progress-snapshot-2026-12-16.json](verification/progress-snapshot-2026-12-16.json)。
 
-| 既有工作 | 當次狀態 | 本文件如何接回 |
+| 既有工作 | 目前可查狀態 | 本文件如何接回 |
 |---|---|---|
-| ODP-SIM-DATA-UNIFIED-001 #1932、子卡#1943 | 已合併 | W01消費現有清單與跨模組對帳，不重新開發generator |
-| ODP-SIM-FORECAST-COMPLETE-001 #1960；子卡#1941/#1955 | #1960 與子卡均已合併，母卡已結案 | W02不重開；只由原 owner 決定歷史中段訂單更正的處理方式 |
-| ODP-SIM-SITESCORE-SEED-001 #1958 | 已合併並結案 | W03剩餘的 Dev 回填、真正訓練與 registry 讀回接回 ODP-PRODUCTION-MODEL-REGISTRY-001；分開opening-only、合格SQL與真正訓練分母 |
-| DPF-COLLECTOR-* #86 | 四卡catalog已合併，功能未實作 | W04/W05/W06/W32沿精確四ID，取消舊報告ODP-COLLECTOR-*提案重複派工 |
-| DPF-DP五種products | builder/contracts已有，durable發布未閉合 | W07各原owner補自身asset，共用writer序列整合 |
-| DPF-EMGI-MASKED-RELEASE-SNAPSHOT-001 #63 | 開啟、未入dev | 接回原release_snapshot/materializer，不在Collector複製 |
-| ODP-EMGI-CONSUMER-READBACK-261213 #1929、子卡#1947 | 母卡開啟；第六輪修正已合併 | W10剩餘驗證；W09是範圍外實體transport後續切片 |
-| ODP-ECONOMICS-AVM-BASIS-261213 #1939 | 已合併 | W17驗同版財務輸入/輸出與接線，不重寫折舊 |
-| ODP-SITE-HEAT-CALIBRATION-261213 子卡#1937 | 開啟 | W14店齡成熟修正與真正曲線校準分開 |
-| ODP-NETPLAN-MULTIPERIOD-001 #1931、#1952子卡阻塞 | 開啟/待原流程收尾 | W18沿正式CP-SAT，不加第二個solver |
-| ODP-ACTION-OUTCOME-261213 #1959、子卡#1938/#1954 | 母卡開啟；兩修正已合併 | W19接回；W16後續對照匹配序列改同檔 |
-| ODP-AI-MODEL-VALIDATION-001 子卡#1956；#1935/#1940 | #1956開啟；另兩卡已合併 | W20收據正確性與真正訓練分開 |
-| ODP-BUSINESS-SIM-E2E-001 #1930 | 開啟 | W21工具/診斷不當六旅程成功，接實際環境與收據 |
-| ODP-P10-REMOTE-VISUAL-APPROVAL-001 #1433；子卡#1953 | issue開啟；完整性修正已合併 | W22角色/同版21位置截圖與具名獨立驗收 |
+| #1932/#1943 統一模擬資料 | 已合併 | W01只補跨模組同批版本對帳 |
+| #1960 Forecast資料 | 已合併；原卡已有結案紀錄 | W02不重開四週期資料，歷史更正策略交原owner |
+| #1958 SiteScore seed；舊#1899 | #1958已合併；#1899仍open、不得重複合併相同seed改動 | W03指定環境訓練/registry交原ODP-PRODUCTION-MODEL-REGISTRY-001，舊PR由owner核對剩餘範圍 |
+| DPF #86 Collector四卡 | catalog已合併，runtime/bundle/intake/publication實作未交付 | W04/W05/W06/W32接原四ID，重用入口不變成可寫範圍 |
+| DPF五種Data Product；#63 | domain builders/contracts存在；#63仍open | W07各原owner補durable發布；W32不複製snapshot/materializer |
+| #1929/#1947 EMGI consumer | 均已合併 | W10工程只驗證接回，W09真transport與W32另列 |
+| #1939 財務基準 | 已合併 | W17補跨模組同版輸入/輸出，不重寫折舊 |
+| #1937/#1980/#1981 暖機/HeatZone證據 | 均已合併 | W14補90d成熟、粒度及工程情境；真實校準留後續 |
+| #1931 NetPlan多期CP-SAT | open；queue整合回歸失敗 | W18回原owner修首錯，保留正式solver |
+| #1959/#1938/#1954 action-outcome | 均已合併 | W19補實際API/UI讀回與AdLift報表映射；W16獨立處理情境配對 |
+| #1956/#1970 模型/發布證據 | 均已合併 | W20補品質欄位、validation綁定、指定環境訓練與讀回 |
+| #1930 六旅程工具；#1982七角色 | #1930已合併、未實跑；#1982 review未合併 | W21接現有邀請驗證、PriceOps audit理由及六旅程實跑 |
+| #1968 無網址人工進件 | 已合併 | W23不重寫表單；保留遷移/切換/rollback驗收 |
+| #1433 F11；#1953完整性 | issue仍open，#1953已合併 | W22恢復同版驗收環境及具名21畫面驗收；12/15 503僅為歷史紀錄 |
+| #1963 本清理 | open Draft；原頭053298三workflow成功、未有正式review gate | W27原候選清理不變，文件更新CI另依新SHA |
+| #1950/#1967 Supervisor | 仍review中 | 開發調度線，保留原owner/shared檔案責任，不混算產品模組完成度 |
+| #1847 October gapfill | open Draft，目標seed-dev-data-backfill | 原卡明列merge會觸發Dev寫入，留原資料操作准入；不當一般廢分支刪除 |
 
 ## 7. W08逐來源子卡（全部16來源保留）
 
@@ -1950,4 +2483,3 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 - [本批本地獨立review](verification/cleanup-independent-review.md)、[程式diff範圍](verification/cleanup-diff.json)、[前端驗證](verification/frontend-receipt.json)、[後端JUnit](verification/backend-junit.xml)、[PR狀態](verification/pr-status-snapshot.json)。
 
 本輪對主repo做完整tracked tree搜尋與針對性呼叫鏈/入口審查；資料平台是完整tree加相關檔案查閱，沒有宣稱每一行或每個環境都執行過。沒有對現行雲端、網路來源、主機、資料庫或正式部署做變更。交付內容是詳細可承接工作卡與經驗證的確定死碼刪除。
-
