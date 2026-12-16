@@ -493,6 +493,144 @@ def test_security_selection_rejects_omission_or_duplicate_run(
             test_security_files_have_one_required_owner_and_no_omission(workflow, tmp_path)
 
 
+SECRET_SCAN_SCRIPT = "delivery_toolchain/security/secret_scan.py"
+SECRET_SCAN_COMMAND = f"python3 {SECRET_SCAN_SCRIPT}"
+SECRET_SCAN_STEP = "Scan repository secrets for tooling-only changes"
+SUPPLY_CHAIN_TEST = "tests/security/test_supply_chain_security_gate.py"
+# The only conditions a scanning job or step may carry, with the scopes in which
+# each runs. Any other expression is refused rather than guessed.
+SCOPE_CONDITIONS = {
+    None: {"development_tooling", "product_or_mixed"},
+    "always()": {"development_tooling", "product_or_mixed"},
+    "needs.change-scope.outputs.scope == 'development_tooling'": {"development_tooling"},
+    "needs.change-scope.outputs.scope != 'development_tooling'": {"product_or_mixed"},
+}
+# `git diff --name-only 9007bdbd10^1 9007bdbd10`: the merge of PR #1965, which
+# was classified development_tooling and reached dev without a secret scan.
+PR_1965_PATHS = [
+    ".orchestrator/adapters/claude_cli.py",
+    ".orchestrator/common.py",
+    ".orchestrator/provider_permissions.py",
+    ".orchestrator/provider_runtime.py",
+    ".orchestrator/test_adapter_fallback_policy.py",
+    ".orchestrator/test_common.py",
+    ".orchestrator/test_provider_permissions.py",
+    ".orchestrator/test_worker_settlement_paths.py",
+    ".orchestrator/worker_failure_policy.py",
+    ".orchestrator/worker_lifecycle.py",
+]
+
+
+def runs_in_scope(condition: str | None, scope: str) -> bool:
+    if condition is not None:
+        condition = re.sub(r"^\$\{\{\s*(.*?)\s*\}\}$", r"\1", condition.strip())
+    assert condition in SCOPE_CONDITIONS, f"unreviewed condition on a secret scan owner: {condition!r}"
+    return scope in SCOPE_CONDITIONS[condition]
+
+
+def secret_scan_owners(jobs: dict[str, Any], scope: str) -> list[str]:
+    """Name the job of every secret scan execution CI performs for one change scope."""
+    # `make security` runs all of tests/security, whose gate runs the scanner once.
+    security_lane_pytest_argv(jobs, (ROOT / "Makefile").read_text(encoding="utf-8"))
+    gate = (ROOT / SUPPLY_CHAIN_TEST).read_text(encoding="utf-8")
+    assert gate.count(f'[str(ROOT / "{SECRET_SCAN_SCRIPT}")]') == 1
+
+    owners = []
+    for job_name, job in jobs.items():
+        for step in job.get("steps", []):
+            script = step.get("run", "")
+            if "secret_scan" not in script and ["make", "security"] not in parse_executable_commands_from_script(script):
+                continue
+            # A whole-script match leaves no room for `|| true`, echo or a second run.
+            assert script.strip() in (SECRET_SCAN_COMMAND, "make security"), f"{job_name}: {script!r}"
+            assert set(step) <= {"name", "if", "run"}, f"{job_name}: scan step overrides execution: {step}"
+            assert job.get("continue-on-error", False) is False, f"{job_name}: scan failure is ignored"
+            if runs_in_scope(job.get("if"), scope) and runs_in_scope(step.get("if"), scope):
+                owners.append(job_name)
+    return owners
+
+
+def assert_secret_scan_runs_once_in_every_scope(jobs: dict[str, Any]) -> None:
+    assert secret_scan_owners(jobs, "development_tooling") == ["product"]
+    assert secret_scan_owners(jobs, "product_or_mixed") == ["product-security"]
+
+
+@pytest.mark.parametrize(("paths", "scope", "owner"), [
+    pytest.param(PR_1965_PATHS, "development_tooling", "product", id="pr-1965"),
+    pytest.param([".orchestrator/test_common.py"], "development_tooling", "product", id="single-tooling-file"),
+    pytest.param([*PR_1965_PATHS, "modules/adlift/domain/incrementality.py"],
+                 "product_or_mixed", "product-security", id="mixed"),
+    pytest.param(["modules/adlift/domain/incrementality.py"], "product_or_mixed", "product-security", id="product"),
+])
+def test_secret_scan_runs_once_for_every_change_scope(
+    ci_workflow: dict[str, Any], paths: list[str], scope: str, owner: str,
+) -> None:
+    """Classify real paths with the production manifest, then follow the scope to its one scan."""
+    jobs = ci_workflow["jobs"]
+    assert classify_paths(paths, load_manifest())["scope"] == scope
+    assert secret_scan_owners(jobs, scope) == [owner]
+    # Both owners block the merge: product is required and always reports.
+    assert owner == "product" or owner in jobs["product"]["needs"]
+    assert jobs["product"]["if"] == "always()"
+    policy = json.loads((ROOT / ".github/branch-protection/policy.json").read_text())
+    assert "product" in policy["required_status_checks"]
+
+
+def _tooling_scan_step(jobs: dict[str, Any]) -> dict[str, Any]:
+    step, = [step for step in jobs["product"]["steps"] if step.get("name") == SECRET_SCAN_STEP]
+    return step
+
+
+@pytest.mark.parametrize(("label", "mutate"), [
+    ("step removed", lambda jobs: jobs["product"]["steps"].remove(_tooling_scan_step(jobs))),
+    ("echo instead of scan", lambda jobs: _tooling_scan_step(jobs).update(run=f"echo {SECRET_SCAN_COMMAND}")),
+    ("condition inverted", lambda jobs: _tooling_scan_step(jobs).update(
+        {"if": "needs.change-scope.outputs.scope != 'development_tooling'"})),
+    ("condition misspelled", lambda jobs: _tooling_scan_step(jobs).update(
+        {"if": "needs.change-scope.outputs.scope == 'tooling'"})),
+    ("condition dropped, mixed scans twice", lambda jobs: _tooling_scan_step(jobs).pop("if")),
+    ("step repeated", lambda jobs: jobs["product"]["steps"].append(deepcopy(_tooling_scan_step(jobs)))),
+    ("second owner", lambda jobs: jobs["orchestrator"]["steps"].append({"run": SECRET_SCAN_COMMAND})),
+    ("owner skipped for tooling", lambda jobs: jobs["product"].update(
+        {"if": "needs.change-scope.outputs.scope != 'development_tooling'"})),
+    ("product selection dropped", lambda jobs: jobs["product-security"]["steps"].pop()),
+    ("failure swallowed by shell", lambda jobs: _tooling_scan_step(jobs).update(run=f"{SECRET_SCAN_COMMAND} || true")),
+    ("failure ignored by step", lambda jobs: _tooling_scan_step(jobs).update({"continue-on-error": True})),
+    ("failure ignored by job", lambda jobs: jobs["product"].update({"continue-on-error": True})),
+])
+def test_secret_scan_ownership_rejects_omission_duplicate_or_ignored_failure(
+    ci_workflow: dict[str, Any], label: str, mutate: Any,
+) -> None:
+    jobs = deepcopy(ci_workflow["jobs"])
+    assert_secret_scan_runs_once_in_every_scope(jobs)
+    mutate(jobs)
+    with pytest.raises(AssertionError):
+        assert_secret_scan_runs_once_in_every_scope(jobs)
+
+
+def test_tooling_secret_scan_step_propagates_the_scanner_result(ci_workflow: dict[str, Any], tmp_path: Path) -> None:
+    """Run the step's own script, as the runner does, against a synthetic repository."""
+    scanner = tmp_path / SECRET_SCAN_SCRIPT
+    scanner.parent.mkdir(parents=True)
+    shutil.copy(ROOT / SECRET_SCAN_SCRIPT, scanner)
+    source = tmp_path / ".orchestrator" / "test_common.py"
+    source.parent.mkdir()
+    script = _tooling_scan_step(ci_workflow["jobs"])["run"]
+
+    def run_step() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=False)
+
+    source.write_text("KEY = None\n", encoding="utf-8")
+    clean = run_step()
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+
+    # Assembled here so this file never holds a literal the real scan reports.
+    source.write_text(f"KEY = '{'AKIA' + 'A' * 16}'\n", encoding="utf-8")
+    leaked = run_step()
+    assert leaked.returncode == 1, leaked.stdout + leaked.stderr
+    assert ".orchestrator/test_common.py:1: Found AWS Access Key ID" in leaked.stdout
+
+
 def test_ci_workflow_pytest_addopts_are_reporting_only(ci_workflow: dict[str, Any]) -> None:
     assert pytest_addopts_reporting_errors(ci_workflow) == []
 

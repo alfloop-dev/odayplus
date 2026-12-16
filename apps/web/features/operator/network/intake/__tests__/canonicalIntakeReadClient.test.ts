@@ -5,10 +5,10 @@ import {
   readCanonicalIntakeHistory,
   readCanonicalIntakeEvidence,
   readCanonicalIntakeParserFields,
-  readCanonicalURLReceipt, readCanonicalMatchCaseReceipt, readCanonicalIdentityReceipt, readCanonicalAssistedEntryReceipt,
+  readCanonicalSubmissionReceipt, readCanonicalMatchCaseReceipt, readCanonicalIdentityReceipt, readCanonicalAssistedEntryReceipt,
   canonicalMatchCaseReceiptReference, parseCanonicalCommandReceiptReference, readCanonicalCommandReceipt,
   readCanonicalAssignmentTransferTargets, readCanonicalInitialAssignmentTargets, submitCanonicalWorkflow, canonicalWorkflowReceiptReference,
-  type CanonicalURLCommand, type CanonicalIdentityCommand, type CanonicalAssistedEntryCommand,
+  type CanonicalSubmissionCommand, type CanonicalIdentityCommand, type CanonicalAssistedEntryCommand,
   type CanonicalIntakeReadContext, type CanonicalMatchCaseCommand,
 } from "../canonicalIntakeReadClient";
 
@@ -293,16 +293,25 @@ describe("native source and recorded processing history transport", () => {
 });
 
 
+it.each([["url", "MANUAL"], ["manual-submission", "URL"]] as const)(
+  "refuses a restored %s submission receipt for the wrong intake method", async (kind, method) => {
+    const { key, receipt } = exactReceiptOperation("url");
+    const { value, signal } = context(json({ observation: "RECEIPT_COMMITTED",
+      observed_at: "2026-10-29T07:00:00Z", original_http_status: 201, receipt: { ...receipt, intake_method: method } }));
+    await expect(readCanonicalSubmissionReceipt(value, { key, kind }, signal)).rejects.toMatchObject({ code: "CANONICAL_RESPONSE_INVALID" });
+  },
+);
+
 function exactReceiptOperation(kind: "url" | "case" | "proposal" | "review" | "manual") {
   const key = "synthetic-exact-key-123456789";
   const common = { audit_event_id: id(80), correlation_id: id(81) };
   if (kind === "url") {
-    const packet: CanonicalURLCommand = { key, body: { intake_method: "URL", original_url: "https://source.example/private-input",
+    const packet: CanonicalSubmissionCommand = { key, body: { intake_method: "URL", original_url: "https://source.example/private-input",
       scope: {}, reason: "Original synthetic URL intent" } };
     const receipt = { ...common, intake_id: id(1), processing_state: "SUBMITTED", intake_method: "URL", version: 1,
       submitted_at: "2026-10-29T06:00:00Z", transition_id: id(82), outbox_event_id: id(83) };
     return { key, receipt, status: 201, path: "/api/v1/canonical-intakes/submissions/receipt",
-      lookup: (value: CanonicalIntakeReadContext, signal: AbortSignal) => readCanonicalURLReceipt(value, packet, signal) };
+      lookup: (value: CanonicalIntakeReadContext, signal: AbortSignal) => readCanonicalSubmissionReceipt(value, { kind: "url", key: packet.key }, signal) };
   }
   if (kind === "case") {
     const packet: CanonicalMatchCaseCommand = { key, intakeId: id(1), expectedVersion: 3,

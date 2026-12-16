@@ -14,6 +14,17 @@ from provider_permissions import ROOT, _verified_claude_hooks
 
 
 class ProviderPermissionsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Capability reports resolve a Claude profile even when its auth check
+        # is mocked; keep that off the login of whoever runs the tests.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = mock.patch.dict(os.environ, {"HOME": home.name}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"):
+            os.environ.pop(key, None)
+
     def test_shared_provider_binary_resolves_nested_cli(self) -> None:
         config = {"providers": {"copilot": {"cloud": {"cli": "/opt/bin/gh"}}}}
         with mock.patch.object(provider_runtime, "command_exists", return_value="/opt/bin/gh") as exists:
@@ -859,7 +870,7 @@ EOF
                 return Path("/tmp/anthropic.claude-code-2.1.118"), "2.1.118"
             return None, None
 
-        def fake_claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None, refresh_if_needed: bool = True) -> bool:
+        def fake_claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) -> bool:
             home = str((env or {}).get("HOME") or "")
             return bool(binary) and home.endswith(".claude2")
 

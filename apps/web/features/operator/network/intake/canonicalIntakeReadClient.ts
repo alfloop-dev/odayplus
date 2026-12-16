@@ -529,24 +529,28 @@ export async function readCanonicalIdentityReceipt(context: CanonicalIntakeReadC
     command.decisionId === undefined ? 201 : 200, (value) => identityReceipt(value, command));
 }
 
-export type CanonicalURLCommand = { key: string; body: SubmitCanonicalIntakeRequest & { intake_method: "URL" } };
-export async function submitCanonicalURL(context: CanonicalIntakeReadContext, command: CanonicalURLCommand,
+export type CanonicalSubmissionCommand = { key: string; body: SubmitCanonicalIntakeRequest & (
+  { intake_method: "URL"; original_url: string; source_id?: never }
+  | { intake_method: "MANUAL"; source_id: string; original_url?: never }
+) };
+export async function submitCanonicalIntake(context: CanonicalIntakeReadContext, command: CanonicalSubmissionCommand,
   signal: AbortSignal): Promise<CanonicalIntakeReceipt> {
   const v = await read(context, "/api/v1/canonical-intakes", signal, command);
-  return urlReceipt(v);
+  return submissionReceipt(v, command.body.intake_method);
 }
 
-function urlReceipt(v: unknown): CanonicalIntakeReceipt {
-  if (!object(v) || !uuid(v.intake_id) || v.processing_state !== "SUBMITTED" || v.intake_method !== "URL" || !version(v.version)
+function submissionReceipt(v: unknown, method: CanonicalIntakeReceipt["intake_method"]): CanonicalIntakeReceipt {
+  if (!object(v) || !uuid(v.intake_id) || v.processing_state !== "SUBMITTED" || v.intake_method !== method || !version(v.version)
     || !timestamp(v.submitted_at)
     || ![v.correlation_id, v.transition_id, v.audit_event_id, v.outbox_event_id].every(uuid))
     throw new CanonicalIntakeReadError(200, "CANONICAL_RESPONSE_INVALID", "");
   return v as CanonicalIntakeReceipt;
 }
 
-export async function readCanonicalURLReceipt(context: CanonicalIntakeReadContext, command: Pick<CanonicalURLCommand, "key">,
+export async function readCanonicalSubmissionReceipt(context: CanonicalIntakeReadContext, command: SubmissionReference,
   signal: AbortSignal): Promise<CanonicalReceiptObservation<CanonicalIntakeReceipt>> {
-  return readReceipt(context, "/api/v1/canonical-intakes/submissions/receipt", signal, command, 201, urlReceipt);
+  return readReceipt(context, "/api/v1/canonical-intakes/submissions/receipt", signal, command, 201,
+    (value) => submissionReceipt(value, command.kind === "url" ? "URL" : "MANUAL"));
 }
 
 export type CanonicalAssistedEntryCommand = { key: string; intakeId: string; expectedVersion: number; body: NativeAssistedEntryCommand };
@@ -668,7 +672,8 @@ export async function readCanonicalAssignmentTransferTargets(context: CanonicalI
 
 // References contain no command input, credentials, headers or authority.
 // Both captured and restored lookups use the original typed receipt readers.
-export type CanonicalCommandReceiptReference = { kind: "url"; key: string }
+type SubmissionReference = { kind: "url"; key: string } | { kind: "manual-submission"; key: string };
+export type CanonicalCommandReceiptReference = SubmissionReference
   | ({ kind: "case" } & CanonicalMatchCaseReceiptReference)
   | ({ kind: "identity" } & CanonicalIdentityReceiptReference)
   | ({ kind: "manual" } & Pick<CanonicalAssistedEntryCommand, "key" | "intakeId" | "expectedVersion">)
@@ -679,7 +684,7 @@ export type CanonicalCommandReceipt = CanonicalIntakeReceipt | MatchCaseReceipt
 export function parseCanonicalCommandReceiptReference(value: unknown): CanonicalCommandReceiptReference | null {
   if (!object(value) || typeof value.key !== "string" || !/^[A-Za-z0-9._:-]{16,128}$/.test(value.key)) return null;
   const only = (keys: string[]) => Object.keys(value).every((key) => ["kind", "key", ...keys].includes(key));
-  if (value.kind === "url" && only([])) return value as CanonicalCommandReceiptReference;
+  if ((value.kind === "url" || value.kind === "manual-submission") && only([])) return value as CanonicalCommandReceiptReference;
   if (!version(value.expectedVersion)) return null;
   if (value.kind === "workflow" && WORKFLOW_ACTIONS.includes(value.action as CanonicalWorkflowAction) && uuid(value.resourceId)) {
     if (value.action === "assign" ? only(["expectedVersion", "action", "resourceId", "assignmentId", "assignmentVersion"])
@@ -704,7 +709,8 @@ export async function readCanonicalCommandReceipt(context: CanonicalIntakeReadCo
   signal: AbortSignal): Promise<CanonicalReceiptObservation<CanonicalCommandReceipt>> {
   if (!parseCanonicalCommandReceiptReference(reference)) throw new CanonicalIntakeReadError(422, "CANONICAL_COMMAND_INVALID", "");
   switch (reference.kind) {
-    case "url": return readCanonicalURLReceipt(context, reference, signal);
+    case "url":
+    case "manual-submission": return readCanonicalSubmissionReceipt(context, reference, signal);
     case "case": return readCanonicalMatchCaseReceipt(context, reference, signal);
     case "identity": return readCanonicalIdentityReceipt(context, reference, signal);
     case "manual": return readCanonicalAssistedEntryReceipt(context, reference, signal);

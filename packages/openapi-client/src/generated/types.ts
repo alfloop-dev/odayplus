@@ -2402,10 +2402,12 @@ export type PriceOpsEvaluationPayload = {
   actual_gross_margin: number;
   evidence_level?: EvidenceLevel | null;
   generated_at?: string | null;
+  incremental_revenue?: number | null;
   measurement_method?: string;
   negative_impact_threshold?: number;
   outcome_window_end?: string | null;
   outcome_window_start?: string | null;
+  store_actuals?: PriceOpsStoreActualsPayload[] | null;
 };
 
 /** PriceOpsExplorationCandidatesPayload */
@@ -2504,6 +2506,14 @@ export type PriceOpsScenarioSimulationPayload = {
   candidate_prices?: Record<string, number>;
   occurred_at?: string | null;
   reason?: string;
+};
+
+/** PriceOpsStoreActualsPayload */
+export type PriceOpsStoreActualsPayload = {
+  actual_gross_margin: number;
+  incremental_revenue: number;
+  source_snapshot_ids: string[];
+  store_id: string;
 };
 
 /** PriceOpsSubmitPayload */
