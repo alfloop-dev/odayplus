@@ -1752,31 +1752,74 @@ def normalize_source_doc_path(rel_path: str) -> str:
     return path_str.lstrip("/")
 
 
+def _validate_routed_source_doc_readonly(
+    config: dict[str, Any],
+    status_root: Path,
+    raw_str: str,
+    *,
+    task: dict[str, Any] | None = None,
+) -> str:
+    """Validate a source_doc reference and return its context path without writing."""
+    import source_document_router as sdr
+
+    repository_slug, requested_ref, repository_path, explicit = sdr._parse_reference(raw_str, task)
+    current_slug = sdr._git_remote_slug(status_root)
+    if not explicit and (not repository_slug or repository_slug == current_slug):
+        sdr._validate_local_path(status_root, repository_path)
+        return repository_path
+    if not repository_slug:
+        raise sdr.SourceDocumentRoutingError("task source repository is not declared")
+    repo_id, root, repo = sdr._registered_repository(config, repository_slug)
+    default_branch = str((task or {}).get("base_branch") or repo.get("default_branch") or "").strip() or None
+    commit = sdr._resolve_commit(root, requested_ref, default_branch)
+    object_type = sdr._git_object_type(root, commit, repository_path)
+    if object_type == "tree":
+        listing = sdr._run_git(root, "ls-tree", "-r", "--name-only", commit, "--", repository_path)
+        if listing.returncode != 0:
+            raise sdr.SourceDocumentRoutingError(
+                f"unable to enumerate source document directory: {repository_path}"
+            )
+        names = [line.strip() for line in str(listing.stdout or "").splitlines() if line.strip()]
+        prefix = repository_path.rstrip("/") + "/"
+        if not names or any(not name.startswith(prefix) for name in names):
+            raise sdr.SourceDocumentRoutingError(
+                f"source document directory is empty or escaped its repository path: {repository_path}"
+            )
+        inventory_names = {"manifest.json", "inventory.json", ".inventory", "LATEST.json"}
+        if not any(Path(name).name in inventory_names for name in names):
+            raise sdr.SourceDocumentRoutingError("directory without inventory manifest")
+        for name in names:
+            relative = Path(name[len(prefix) :]).as_posix()
+            if not relative or ".." in Path(relative).parts:
+                raise sdr.SourceDocumentRoutingError("invalid source document directory member")
+    safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "__", repository_slug).strip("_") or repo_id
+    return (sdr.CACHE_PREFIX / safe_repo / commit / repository_path).as_posix()
+
+
 def validate_source_doc_path(
     rel_path: str,
     status_root: Path,
     *,
     task: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
+    materialize: bool = True,
 ) -> tuple[bool, str, str | None]:
     raw_str = str(rel_path or "").strip().replace("\\", "/")
     if raw_str.startswith("/") or Path(raw_str).is_absolute():
         return False, raw_str, "raw absolute path rejected"
     if config is not None:
         try:
-            from source_document_router import (
-                SourceDocumentRoutingError,
-                resolve_source_document,
-            )
-            resolved = resolve_source_document(
-                config,
-                status_root,
-                raw_str,
-                task=task,
-            )
-            return True, resolved.context_path, None
-        except SourceDocumentRoutingError as exc:
-            return False, raw_str, str(exc)
+            if materialize:
+                from source_document_router import resolve_source_document
+
+                return True, resolve_source_document(config, status_root, raw_str, task=task).context_path, None
+            return True, _validate_routed_source_doc_readonly(config, status_root, raw_str, task=task), None
+        except Exception as exc:
+            from source_document_router import SourceDocumentRoutingError
+
+            if isinstance(exc, SourceDocumentRoutingError):
+                return False, raw_str, str(exc)
+            raise
     norm = normalize_source_doc_path(rel_path)
     if not norm:
         return False, norm, "empty path"
@@ -2189,7 +2232,9 @@ def required_execution_context_files(task_id: str | None, *, brief: Path | None 
     return unique_strings(files)
 
 
-def execution_context_files(config: dict[str, Any], task_id: str | None) -> list[str]:
+def execution_context_files(
+    config: dict[str, Any], task_id: str | None, *, materialize: bool = True
+) -> list[str]:
     files = ["AI_COLLABORATION_GUIDE.md"]
     try:
         status_root = config_path(config, "status_file", default=str(ROOT / "ai-status.json")).parents[0].resolve()
@@ -2213,13 +2258,24 @@ def execution_context_files(config: dict[str, Any], task_id: str | None) -> list
         source_docs = task.get("source_docs") or []
         for doc_entry in source_docs:
             valid, norm_path, err_reason = validate_source_doc_path(
-                doc_entry, status_root, task=task, config=config
+                doc_entry, status_root, task=task, config=config, materialize=materialize
             )
             if not valid:
                 if is_mutating_or_p0:
                     raise ValueError(f"Fail-closed on task {task_id}: {err_reason} for source_doc '{doc_entry}'")
             else:
                 files.append(norm_path)
+
+    if not materialize:
+        try:
+            validate_task_archive_ambiguity(config, task_id)
+        except Exception:
+            if is_mutating_or_p0:
+                raise
+            files.append("ai-status.json")
+            return unique_strings(files)
+        files.extend(required_execution_context_files(task_id if task is not None else None))
+        return unique_strings(files)
 
     try:
         brief = write_task_brief(config, task_id)

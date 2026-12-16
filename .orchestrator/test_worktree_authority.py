@@ -706,6 +706,123 @@ class LeaseRefusalParityTests(unittest.TestCase):
         self._git(self.checkout, "branch", "-D", self.BRANCH)
         self._assert_parity("protected_metadata_refused", protected_paths=PROTECTED)
 
+    def test_source_docs_protection_and_validation_refuse_readonly_without_cache_or_brief(self) -> None:
+        """Read-only lease probe shares source_docs validation and protection without writing caches or briefs."""
+        spec_repo = Path(self.tmp.name) / "spec-repo"
+        spec_repo.mkdir()
+        self._git(spec_repo, "init", "-b", "main")
+        self._git(spec_repo, "config", "user.name", "Test")
+        self._git(spec_repo, "config", "user.email", "test@example.invalid")
+        (spec_repo / "docs").mkdir()
+        (spec_repo / "docs" / "pinned.md").write_text("# pinned spec\n", encoding="utf-8")
+        self._git(spec_repo, "add", "docs/pinned.md")
+        self._git(spec_repo, "commit", "-m", "pinned spec")
+        pinned_sha = self._out(spec_repo, "rev-parse", "HEAD")
+
+        local_spec = self.checkout / "docs" / "secret-spec.md"
+        local_spec.parent.mkdir(parents=True, exist_ok=True)
+        local_spec.write_text("# secret\n", encoding="utf-8")
+        (self.checkout / "AI_COLLABORATION_GUIDE.md").write_text("# guide\n", encoding="utf-8")
+
+        config = self._config()
+        config["coordination"]["repositories"]["spec_repo"] = {
+            "repo": "example/spec",
+            "local_path": str(spec_repo),
+            "default_branch": "main",
+        }
+        brief_path = self.checkout / ".orchestrator" / "task-briefs" / "parity_001.md"
+        cache_dir = self.checkout / ".orchestrator" / "source-doc-cache"
+
+        def _probe(task_fields: dict) -> str | None:
+            record = {
+                "id": self.TASK,
+                "owner": "Codex",
+                "priority": "P0",
+                "mutates_canonical": True,
+                **task_fields,
+            }
+            Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+            request = supervisor.DeliveryRequest(
+                agent_id="codex",
+                provider="codex",
+                delivery_mode="codex",
+                message="wake",
+                task_id=self.TASK,
+                reason="owned_in_progress_dispatch",
+                context_files=common.required_execution_context_files(self.TASK),
+                metadata={"task": record},
+            )
+            before = self._footprint()
+            with (
+                mock.patch.object(common, "task_brief_path", return_value=brief_path),
+                mock.patch.object(supervisor, "_run_git_network_command") as network,
+            ):
+                refusal = worker_workspace.worker_workspace_lease_refusal(
+                    config, self.state, request, target_agent="Codex"
+                )
+            network.assert_not_called()
+            self.assertEqual(self._footprint(), before)
+            self.assertFalse(brief_path.exists())
+            self.assertFalse(cache_dir.exists())
+            return refusal
+
+        # (a) Local source_doc overlapping protected_paths: refused by both probe and prepare_worker_workspace.
+        refusal_protected = _probe(
+            {"source_docs": ["docs/secret-spec.md"], "protected_paths": ["docs/secret-spec.md"]}
+        )
+        self.assertIn("overlaps protected path", refusal_protected or "")
+        with mock.patch.object(common, "task_brief_path", return_value=brief_path):
+            full_context = common.execution_context_files(config, self.TASK)
+        self.assertIn("docs/secret-spec.md", full_context)
+        req_protected = supervisor.DeliveryRequest(
+            agent_id="codex",
+            provider="codex",
+            delivery_mode="codex",
+            message="wake",
+            task_id=self.TASK,
+            reason="owned_in_progress_dispatch",
+            context_files=full_context,
+            metadata={
+                "task": {
+                    "id": self.TASK,
+                    "owner": "Codex",
+                    "priority": "P0",
+                    "mutates_canonical": True,
+                    "source_docs": ["docs/secret-spec.md"],
+                    "protected_paths": ["docs/secret-spec.md"],
+                }
+            },
+        )
+        with mock.patch.object(supervisor, "write_activity_log"):
+            ok, msg = supervisor.prepare_worker_workspace(
+                config, self.state, req_protected, queue_event_id="evt-prot", target_agent="Codex", base_cache={}
+            )
+        self.assertFalse(ok)
+        self.assertIn("overlaps protected path", msg)
+        if brief_path.exists():
+            brief_path.unlink()
+
+        # (b) Missing or traversal source_docs: fail-closed in both read-only probe and execution_context_files.
+        for bad_doc, expected in (
+            ("docs/missing.md", "missing source document"),
+            ("../outside.md", "traversal path rejected"),
+        ):
+            refusal_bad = _probe({"source_docs": [bad_doc]})
+            self.assertIn(expected, refusal_bad or "")
+            with (
+                mock.patch.object(common, "task_brief_path", return_value=brief_path),
+                self.assertRaisesRegex(ValueError, expected),
+            ):
+                common.execution_context_files(config, self.TASK)
+
+        # (c) Pinned cross-repo source_doc: takeable read-only with zero cache, receipt, or brief writes.
+        pinned_ref = f"github://example/spec@{pinned_sha}/docs/pinned.md"
+        self.assertIsNone(_probe({"source_docs": [pinned_ref]}))
+        refusal_cached_prot = _probe(
+            {"source_docs": [pinned_ref], "protected_paths": [".orchestrator/source-doc-cache"]}
+        )
+        self.assertIn("overlaps protected path", refusal_cached_prot or "")
+
 
 class ProtectedWorktreeLifecycleTests(unittest.TestCase):
     """Real Git fixtures; protected entries are synthetic tree metadata only."""

@@ -957,6 +957,8 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
     # Poll-local only: a slot already yielded for a candidate must not make
     # another agent yield for the same card before the dispatcher runs.
     priority_yields: set[str] = set()
+    priority_yield_agent_slots: dict[str, int] = {}
+    priority_yield_helper_claims: dict[str, int] = {}
     for run_id in list(workers):
         # Retry/fallback launch can replace the nested worker map on save.
         workers = state.setdefault("workers", {})
@@ -1428,6 +1430,8 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         preemption_view = {
             **state,
             "_priority_yield_task_ids": set(priority_yields),
+            "_priority_yield_agent_slots": dict(priority_yield_agent_slots),
+            "_priority_yield_helper_claims": dict(priority_yield_helper_claims),
             "_provider_report": provider_report,
         }
         if (
@@ -1439,6 +1443,8 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             if not worker_can_be_preempted(config, worker, task_map, state, now=now):
                 continue
             priority_yields.update(preemption_view["_priority_yield_task_ids"])
+            priority_yield_agent_slots.update(preemption_view["_priority_yield_agent_slots"])
+            priority_yield_helper_claims.update(preemption_view["_priority_yield_helper_claims"])
             preserve_worker_worktree_once("preempted_priority_escalation")
             if alive:
                 terminate_worker_pid(worker.get("pid"))

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from capacity_controller import is_capacity_sidecar, parent_sidecar_refusal
-from common import normalize_agent_id, utc_now
+from common import execution_context_files, normalize_agent_id, utc_now
 from dispatch_policy import REASON_HELPER_CLAIM, REASON_OWNED_FINALIZE, REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, REASON_REVIEW_READY, worker_logical_dispatch_agent_id
 import verification_evidence
 from runtime_state import ACTIVE_WORKER_STATUSES, queue_event_moved_from_worker, worker_queue_record
@@ -2921,6 +2921,24 @@ class WorkerLeaseTarget(NamedTuple):
     worktree_path: Path
 
 
+def _context_files_refusal(
+    config: dict[str, Any],
+    workspace_task_id: str,
+    context_files: Iterable[str],
+    worktree_path: Path,
+    protected_paths: tuple[str, ...],
+) -> str | None:
+    roots = (config_path(config, "status_file").parents[0].resolve(), worktree_path)
+    for context_path in context_files or ():
+        rel_path = str(context_path or "").strip().replace("\\", "/")
+        if not rel_path or Path(rel_path).is_absolute():
+            continue
+        error = _context_path_refusal(rel_path, roots, protected_paths)
+        if error:
+            return f"Cannot lease isolated worker worktree for {workspace_task_id}: {error}"
+    return None
+
+
 def _resolve_worker_lease_target(
     config: dict[str, Any],
     request: DeliveryRequest,
@@ -3009,14 +3027,11 @@ def _resolve_worker_lease_target(
     worktree_path = worker_task_worktree_path(
         config, workspace_task_id, settings, repo_root, repository_id=repository_id
     )
-    roots = (config_path(config, "status_file").parents[0].resolve(), worktree_path)
-    for context_path in request.context_files or ():
-        rel_path = str(context_path or "").strip().replace("\\", "/")
-        if not rel_path or Path(rel_path).is_absolute():
-            continue
-        error = _context_path_refusal(rel_path, roots, protected_paths)
-        if error:
-            return None, f"Cannot lease isolated worker worktree for {workspace_task_id}: {error}", None
+    context_error = _context_files_refusal(
+        config, workspace_task_id, request.context_files or (), worktree_path, protected_paths
+    )
+    if context_error:
+        return None, context_error, None
     frozen_evidence = (
         str(request.reason or "") in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS, REASON_HELPER_CLAIM}
         and isinstance(task_record, dict)
@@ -3213,6 +3228,25 @@ def _worker_workspace_lease_refusal(
         # A caller's copy of the task is no confirmation of its branch, commit
         # or protection, and a failed board read looks exactly like this.
         return f"canonical task record for {target.workspace_task_id} is unavailable"
+    try:
+        read_only_context = execution_context_files(config, target.workspace_task_id, materialize=False)
+    except Exception as exc:
+        return f"Cannot lease isolated worker worktree for {target.workspace_task_id}: {exc}"
+    checked_context = {
+        str(path or "").strip().replace("\\", "/")
+        for path in (request.context_files or ())
+        if str(path or "").strip()
+    }
+    extra_context = [
+        path
+        for path in read_only_context
+        if str(path or "").strip().replace("\\", "/") not in checked_context
+    ]
+    context_error = _context_files_refusal(
+        config, target.workspace_task_id, extra_context, target.worktree_path, target.protected_paths
+    )
+    if context_error:
+        return context_error
     if target.frozen_evidence:
         base, base_error = _resolve_frozen_lease_base(target)
     else:

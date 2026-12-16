@@ -7527,3 +7527,227 @@ def test_a_paused_agent_ends_no_worker_and_its_own_full_slot_is_no_pause(tmp_pat
         assert len(fleet.launched) == 1
     lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
     assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+
+
+@pytest.mark.parametrize("mode", ["protected_source_doc", "missing_source_doc", "traversal_source_doc"])
+def test_native_takeover_checks_source_docs_before_ending_work(tmp_path: Path, mode: str) -> None:
+    """Gen 7 P1(1): source_docs validation and protected_paths overlap stop preemption before ending work."""
+    valid_doc = tmp_path / "docs" / "valid-spec.md"
+    valid_doc.parent.mkdir(parents=True, exist_ok=True)
+    valid_doc.write_text("# valid\n", encoding="utf-8")
+
+    if mode == "protected_source_doc":
+        spec = tmp_path / "docs" / "secret-spec.md"
+        spec.write_text("# secret\n", encoding="utf-8")
+        task = _takeover_task(source_docs=["docs/secret-spec.md"], protected_paths=["docs/secret-spec.md"])
+        def repair():
+            fleet.candidate.pop("protected_paths")
+    elif mode == "missing_source_doc":
+        task = _takeover_task(source_docs=["docs/does-not-exist.md"])
+        def repair():
+            (tmp_path / "docs" / "does-not-exist.md").write_text("# created\n", encoding="utf-8")
+    else:
+        task = _takeover_task(source_docs=["../outside.md"])
+        def repair():
+            fleet.candidate["source_docs"] = ["docs/valid-spec.md"]
+
+    fleet = _NativeFleet(tmp_path, task)
+    fleet.native_agent_gate = True
+    worker = fleet.occupy("Codex2")
+    before = fleet.footprint()
+    brief_path = fleet._brief_path(TAKEOVER_TASK_ID)
+    cache_dir = tmp_path / ".orchestrator" / "source-doc-cache"
+
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert worker["status"] == "running"
+        assert fleet.launched == []
+        assert fleet.footprint() == before
+        assert not brief_path.exists()
+        assert not cache_dir.exists()
+
+    repair()
+    fleet.save_board()
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == [worker["pid"]]
+        assert len(fleet.launched) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+
+
+def _build_helper_preemption_fleet(
+    tmp_path: Path,
+    helper_task_count: int,
+    *,
+    occupy_order: tuple[str, str] = ("codex2", "claude"),
+) -> tuple[_NativeFleet, dict[str, dict]]:
+    """Build an isolated multi-agent fleet where Antigravity7 is saturated on its own P0."""
+    last_upd = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tasks = [
+        {
+            "id": f"P0-HELP-{index:03d}",
+            "status": "in_progress",
+            "owner": "Antigravity7",
+            "reviewer": "Gemini",
+            "priority": "P0",
+            "depends_on": [],
+            "last_update": last_upd,
+        }
+        for index in range(1, helper_task_count + 1)
+    ]
+    fleet = _NativeFleet(tmp_path, tasks[0], slot_count=2)
+    fleet.native_agent_gate = True
+    fleet.config["agents"].pop("codex", None)
+    fleet.config["agents"]["gemini"] = {
+        "id": "gemini",
+        "display_name": "Gemini",
+        "provider": "gemini",
+        "worker_slots": ["gemini_slot_1"],
+    }
+    fleet.config["agents"]["gemini_slot_1"] = {
+        "id": "gemini_slot_1",
+        "display_name": "Gemini",
+        "provider": "gemini",
+        "dispatch_slot_for": "gemini",
+    }
+    fleet.config["providers"]["gemini"] = {"delivery_mode": "gemini"}
+    fleet.config["agents"]["antigravity7"]["worker_slots"] = ["antigravity7_slot_1"]
+    fleet.config["agents"]["antigravity7_slot_1"] = {
+        "id": "antigravity7_slot_1",
+        "display_name": "Antigravity7",
+        "provider": "antigravity",
+        "dispatch_slot_for": "antigravity7",
+    }
+    fleet.config["ready_dispatcher"]["helper_execution_lease"]["enabled"] = True
+    fleet.dispatch_agents = ["antigravity7", "codex2", "claude"]
+    fleet.tasks = tasks
+    fleet.save_board()
+
+    workers: dict[str, dict] = {}
+    ag_w = fleet.occupy("Antigravity7")
+    ag_w["task_id"] = "P0-AG-OWN"
+    fleet.tasks[-1]["id"] = "P0-AG-OWN"
+    fleet.tasks[-1]["status"] = "in_progress"
+    fleet.tasks[-1]["priority"] = "P0"
+    gm_w = fleet.occupy("Gemini")
+    gm_w["task_id"] = "P0-GM-OWN"
+    fleet.tasks[-1]["id"] = "P0-GM-OWN"
+    fleet.tasks[-1]["status"] = "in_progress"
+    fleet.tasks[-1]["priority"] = "P0"
+    fleet.save_board()
+    workers["antigravity7"] = ag_w
+    workers["gemini"] = gm_w
+    for aid in occupy_order:
+        workers[aid] = fleet.occupy(supervisor.display_name_for(fleet.config, aid))
+
+    orig_native = fleet._native
+
+    def persist_commit(config, status):
+        Path(config["paths"]["status_file"]).write_text(json.dumps(status), encoding="utf-8")
+        return True
+
+    def native_with_persist():
+        stack = orig_native()
+        stack.enter_context(mock.patch.object(supervisor, "commit_canonical_task_transition", side_effect=persist_commit))
+        return stack
+
+    fleet._native = native_with_persist
+    return fleet, workers
+
+
+@pytest.mark.parametrize("occupy_order", [("codex2", "claude"), ("claude", "codex2")])
+def test_native_helper_free_slot_on_another_helper_ends_no_worker(
+    tmp_path: Path, occupy_order: tuple[str, str]
+) -> None:
+    """Gen 7 P1(2a): 1 helper P0 with Codex2 slot 2 free never preempts Claude's P1 worker."""
+    fleet, workers = _build_helper_preemption_fleet(tmp_path, 1, occupy_order=occupy_order)
+
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert workers["codex2"]["status"] == "running"
+        assert workers["claude"]["status"] == "running"
+        assert [(l["task_id"], l["metadata"]["logical_agent_id"]) for l in fleet.launched] == [
+            ("P0-HELP-001", "codex2")
+        ]
+
+    lease = fleet.state["worker_worktrees"]["leases"]["P0-HELP-001"]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"]
+
+
+@pytest.mark.parametrize("occupy_order", [("codex2", "claude"), ("claude", "codex2")])
+def test_native_two_helper_tasks_with_one_free_slot_yield_only_once(
+    tmp_path: Path, occupy_order: tuple[str, str]
+) -> None:
+    """Gen 7 P1(2b): 2 helper P0s with 1 free helper slot yield at most 1 P1 worker across the tick."""
+    fleet, workers = _build_helper_preemption_fleet(tmp_path, 2, occupy_order=occupy_order)
+
+    for _round in range(3):
+        fleet.tick()
+        assert len(fleet.terminated) == 1
+        assert sum(workers[aid]["status"] == "superseded" for aid in ("codex2", "claude")) == 1
+        assert sum(workers[aid]["status"] == "running" for aid in ("codex2", "claude")) == 1
+        assert sorted(l["task_id"] for l in fleet.launched) == ["P0-HELP-001", "P0-HELP-002"]
+
+    leases = fleet.state["worker_worktrees"]["leases"]
+    for launch in fleet.launched:
+        assert launch["metadata"]["workspace_path"] == leases[launch["task_id"]]["path"]
+
+
+def test_native_three_helper_tasks_yield_for_remaining_deficit_after_committed_slots(tmp_path: Path) -> None:
+    """Committed slots from an earlier yield must not hide a real remaining helper deficit."""
+    fleet, workers = _build_helper_preemption_fleet(tmp_path, 3, occupy_order=("codex2", "claude"))
+
+    for _round in range(3):
+        fleet.tick()
+        assert len(fleet.terminated) == 2
+        assert workers["codex2"]["status"] == "superseded"
+        assert workers["claude"]["status"] == "superseded"
+        assert sorted(l["task_id"] for l in fleet.launched) == [
+            "P0-HELP-001",
+            "P0-HELP-002",
+            "P0-HELP-003",
+        ]
+
+    leases = fleet.state["worker_worktrees"]["leases"]
+    for launch in fleet.launched:
+        assert launch["metadata"]["workspace_path"] == leases[launch["task_id"]]["path"]
+
+
+@pytest.mark.parametrize("occupy_order", [("claude", "codex2"), ("codex2", "claude")])
+def test_native_helper_free_slot_needed_by_own_p0_still_allows_other_helper_to_yield(
+    tmp_path: Path, occupy_order: tuple[str, str]
+) -> None:
+    """A free slot consumed by the other helper's own P0 task is not spare helper capacity."""
+    fleet, workers = _build_helper_preemption_fleet(tmp_path, 1, occupy_order=occupy_order)
+    fleet.tasks.append(
+        {
+            "id": "P0-CODEX2-OWN",
+            "status": "in_progress",
+            "owner": "Codex2",
+            "reviewer": "Antigravity7",
+            "priority": "P0",
+            "depends_on": [],
+        }
+    )
+    fleet.save_board()
+
+    for _round in range(3):
+        fleet.tick()
+        launched = {(l["task_id"], l["metadata"]["logical_agent_id"]) for l in fleet.launched}
+        if occupy_order == ("claude", "codex2"):
+            assert fleet.terminated == [workers["claude"]["pid"]]
+            assert workers["codex2"]["status"] == "running"
+            assert workers["claude"]["status"] == "superseded"
+            assert launched == {("P0-CODEX2-OWN", "codex2"), ("P0-HELP-001", "claude")}
+        else:
+            assert fleet.terminated == [workers["codex2"]["pid"]]
+            assert workers["codex2"]["status"] == "superseded"
+            assert workers["claude"]["status"] == "running"
+            assert launched == {("P0-CODEX2-OWN", "codex2"), ("P0-HELP-001", "codex2")}
+
+    leases = fleet.state["worker_worktrees"]["leases"]
+    for launch in fleet.launched:
+        assert launch["metadata"]["workspace_path"] == leases[launch["task_id"]]["path"]

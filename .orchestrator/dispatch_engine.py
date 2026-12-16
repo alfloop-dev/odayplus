@@ -19,6 +19,7 @@ from common import (
 from dispatch_policy import (
     DEFAULT_HELPER_CLAIMABLE_STATUSES,
     REASON_HELPER_CLAIM,
+    ROLE_HELPER,
     ROLE_OWNER,
     dispatch_priority_reason,
     dispatch_reason_role,
@@ -2746,6 +2747,55 @@ def _helper_dispatch_eligible(
         ))
     )
 
+def _unreserved_non_helper_demand(
+    config: dict[str, Any],
+    effective_state: dict[str, Any],
+    agent_display: str,
+    task_map: dict[str, dict[str, Any]],
+    *,
+    max_rank: int,
+    excluded_task_ids: set[str],
+    max_needed: int,
+    review_statuses: set[str],
+    dependency_done_statuses: set[str],
+    owner_field: str,
+    reviewer_field: str,
+) -> int:
+    """Count unserved, unreserved non-helper ready tasks `agent_display` could take now."""
+    if max_needed <= 0 or not agent_display:
+        return 0
+    demand = 0
+    for task_id in sorted(task_map):
+        if task_id in excluded_task_ids:
+            continue
+        task = task_map[task_id]
+        if task_is_human_gate(task) or bool(task.get("non_dispatchable")):
+            continue
+        if task_priority_rank(task) > max_rank:
+            continue
+        prio = dispatch_priority_for_task(
+            config,
+            task,
+            agent_display,
+            task_map=task_map,
+            dependencies_done_statuses=dependency_done_statuses,
+            readiness_force_refresh=False,
+        )
+        if prio is None or prio >= 4:
+            continue
+        reason = dispatch_priority_reason(prio)
+        if not reason or not agent_can_take_task(
+            config, agent_display, task, role=dispatch_reason_role(reason)
+        ):
+            continue
+        if takeover_readiness(config, effective_state, agent_display, task, reason).lease_refusal is not None:
+            continue
+        demand += 1
+        if demand >= max_needed:
+            return demand
+    return demand
+
+
 @_entrypoint
 
 def higher_priority_ready_task_exists(
@@ -2770,6 +2820,8 @@ def higher_priority_ready_task_exists(
         return False
     effective_state = state or {"workers": {str(worker.get("run_id") or "__current__"): worker}, "queue": {"events": {}}}
     reserved_task_ids = effective_state.get("_priority_yield_task_ids")
+    reserved_agent_slots = effective_state.get("_priority_yield_agent_slots")
+    reserved_helper_claims = effective_state.get("_priority_yield_helper_claims")
     # The report `poll_workers` built this tick and dispatch acts on, not a
     # file another writer may have left; asked without one, no provider
     # capability is assumed missing.
@@ -2849,13 +2901,6 @@ def higher_priority_ready_task_exists(
             if not _helper_dispatch_eligible(config, effective_state, task, agent_name, task_map, loads, report):
                 continue
             candidate_priority = 4
-            # Helpers are a last resort, not a reason to end a worker while
-            # the eligible owner can take the card in an already free slot.
-            owner = str(task.get(owner_field) or "")
-            if agent_can_take_task(config, owner, task, role=ROLE_OWNER) and takeover_readiness(
-                config, effective_state, normalize_agent_id(owner), provider_report=report, pending=pending
-            ).free_slots:
-                continue
         # The other half of the dispatcher's own gate: role/provider policy,
         # disabled and sidecar-only agents. `dispatch_priority_for_task` answers
         # "is this work ready", not "may this agent be given it", and preemption
@@ -2886,9 +2931,11 @@ def higher_priority_ready_task_exists(
     served_task_ids = {task_id for task_id, _agent in served_task_agents}
     served_task_ids.update(str(event.get("task_id")) for event, _takeable in pending if event.get("task_id"))
     unserved_higher_priority = higher_priority_task_ids - served_task_ids
-    free_slots = len(
+    raw_self_free = len(
         takeover_readiness(config, effective_state, logical_agent_id, provider_report=report, pending=pending).free_slots
     )
+    committed_self = int((reserved_agent_slots or {}).get(logical_agent_id, 0))
+    free_slots = max(0, raw_self_free - committed_self)
     if len(unserved_higher_priority) <= free_slots:
         return False
     worker_run_id = str(worker.get("run_id") or "")
@@ -2902,28 +2949,221 @@ def higher_priority_ready_task_exists(
     }
     if len(
         takeover_readiness(config, freed_state, logical_agent_id, provider_report=report, pending=pending).free_slots
-    ) <= free_slots:
+    ) <= raw_self_free:
         return False
-    # The worktree half of the dispatcher's gate. A candidate the workspace
-    # preparation would refuse (uncommitted changes, an unfinished git
-    # operation, the wrong branch, an unresolvable submitted commit) is refused
-    # again at launch, so ending a worker for it only frees a slot nobody fills
-    # -- the same card then re-dispatches and is preempted again. Asked last,
-    # and only once a worker would otherwise be ended, because it is the one
-    # condition here that reads the candidate's checkout.
-    takeable = 0
-    for task_id in sorted(unserved_higher_priority):
-        if (
-            takeover_readiness(
-                config, effective_state, agent_name, task_map[task_id], candidate_reasons[task_id]
-            ).lease_refusal
-            is None
-        ):
-            takeable += 1
-            if takeable > free_slots:
-                if reserved_task_ids is not None:
-                    reserved_task_ids.add(task_id)
-                return True
+    # The worktree half of the dispatcher's gate, plus helper spare-slot
+    # accounting. A candidate the workspace preparation would refuse is refused
+    # again at launch, and a helper task that an owner or another eligible
+    # helper can already absorb in an uncommitted free slot needs no slot from
+    # this worker.
+    ordered_candidates = sorted(
+        unserved_higher_priority,
+        key=lambda tid: (
+            task_priority_rank(task_map[tid]),
+            dispatch_reason_priority(candidate_reasons[tid]) or 9,
+            tid,
+        ),
+    )
+    has_helper_candidates = any(candidate_reasons[tid] == REASON_HELPER_CLAIM for tid in ordered_candidates)
+    owner_spare: dict[str, int] = {}
+    other_helper_ids: list[str] = []
+    other_helper_spare: dict[str, int] = {}
+    other_helper_claim_budget: dict[str, int] = {}
+    self_helper_claim_budget = 0
+    tick_new_helper_budget = 0
+    excluded_for_demand = served_task_ids | set(reserved_task_ids or ())
+
+    if has_helper_candidates:
+        helper_settings = settings.get("helper_execution_lease", {}) or {}
+        max_claims_per_agent = int(helper_settings.get("max_claims_per_agent", 2))
+        chair_max = int(
+            (((effective_state.get("capacity_controller") or {}).get("chair_decision") or {}).get(
+                "max_helper_claims", helper_settings.get("max_claims_per_tick", 4)
+            ))
+            or 0
+        )
+        max_helper_per_tick = min(int(helper_settings.get("max_claims_per_tick", 4)), chair_max)
+        already_leased_this_tick = int(
+            (effective_state.get("ready_dispatcher") or {}).get("helper_dispatches_this_tick", 0) or 0
+        ) + sum((reserved_helper_claims or {}).values())
+        tick_new_helper_budget = max(0, max_helper_per_tick - already_leased_this_tick)
+
+        live_claims_by_agent: dict[str, int] = {}
+        for t in task_map.values():
+            c = t.get("helper_execution_lease") or {}
+            if helper_claim_is_live(c):
+                cb = normalize_agent_id(str(c.get("claimed_by") or ""))
+                if cb:
+                    live_claims_by_agent[cb] = live_claims_by_agent.get(cb, 0) + 1
+
+        def _claim_budget(aid: str) -> int:
+            return max(
+                0,
+                max_claims_per_agent
+                - live_claims_by_agent.get(aid, 0)
+                - int((reserved_helper_claims or {}).get(aid, 0)),
+            )
+
+        self_helper_claim_budget = _claim_budget(logical_agent_id)
+        max_helper_rank = max(
+            task_priority_rank(task_map[tid])
+            for tid in ordered_candidates
+            if candidate_reasons[tid] == REASON_HELPER_CLAIM
+        )
+        helper_candidate_set = {
+            tid for tid in ordered_candidates if candidate_reasons[tid] == REASON_HELPER_CLAIM
+        }
+        for other_id in dispatch_loop_agent_ids(config):
+            if other_id == logical_agent_id:
+                continue
+            raw_other = len(
+                takeover_readiness(config, effective_state, other_id, provider_report=report, pending=pending).free_slots
+            )
+            uncommitted_other = max(0, raw_other - int((reserved_agent_slots or {}).get(other_id, 0)))
+            if uncommitted_other <= 0:
+                continue
+            other_display = display_name_for(config, other_id)
+            own_demand = _unreserved_non_helper_demand(
+                config,
+                effective_state,
+                other_display,
+                task_map,
+                max_rank=max_helper_rank,
+                excluded_task_ids=excluded_for_demand,
+                max_needed=uncommitted_other,
+                review_statuses=review_statuses,
+                dependency_done_statuses=dependency_done_statuses,
+                owner_field=owner_field,
+                reviewer_field=reviewer_field,
+            )
+            spare = max(0, uncommitted_other - own_demand)
+            if spare > 0:
+                other_helper_ids.append(other_id)
+                other_helper_spare[other_id] = spare
+                other_helper_claim_budget[other_id] = _claim_budget(other_id)
+
+        for tid in helper_candidate_set:
+            owner_display = str(task_map[tid].get(owner_field) or "")
+            owner_id = normalize_agent_id(owner_display)
+            if not owner_id or owner_id == logical_agent_id or owner_id in owner_spare:
+                continue
+            raw_owner = len(
+                takeover_readiness(config, effective_state, owner_id, provider_report=report, pending=pending).free_slots
+            )
+            uncommitted_owner = max(0, raw_owner - int((reserved_agent_slots or {}).get(owner_id, 0)))
+            if uncommitted_owner <= 0:
+                owner_spare[owner_id] = 0
+                continue
+            owner_other_demand = _unreserved_non_helper_demand(
+                config,
+                effective_state,
+                display_name_for(config, owner_id) or owner_display,
+                task_map,
+                max_rank=max_helper_rank,
+                excluded_task_ids=excluded_for_demand | helper_candidate_set,
+                max_needed=uncommitted_owner,
+                review_statuses=review_statuses,
+                dependency_done_statuses=dependency_done_statuses,
+                owner_field=owner_field,
+                reviewer_field=reviewer_field,
+            )
+            owner_spare[owner_id] = max(0, uncommitted_owner - owner_other_demand)
+
+    absorbed_by_self: list[str] = []
+    self_new_helper_claims = 0
+    for task_id in ordered_candidates:
+        task = task_map[task_id]
+        reason = candidate_reasons[task_id]
+        if reason == REASON_HELPER_CLAIM:
+            claim = task.get("helper_execution_lease") or {}
+            claim_live = helper_claim_is_live(claim)
+            claimed_by = normalize_agent_id(str(claim.get("claimed_by") or "")) if claim_live else ""
+            owner_display = str(task.get(owner_field) or "")
+            owner_id = normalize_agent_id(owner_display)
+
+            if (
+                owner_id
+                and owner_id != logical_agent_id
+                and owner_spare.get(owner_id, 0) > 0
+                and agent_can_take_task(config, owner_display, task, role=ROLE_OWNER)
+            ):
+                owner_prio = dispatch_priority_for_task(
+                    config,
+                    task,
+                    owner_display,
+                    task_map=task_map,
+                    dependencies_done_statuses=dependency_done_statuses,
+                    readiness_force_refresh=False,
+                )
+                if owner_prio is not None and owner_prio < 4:
+                    owner_reason = dispatch_priority_reason(owner_prio)
+                    if (
+                        takeover_readiness(
+                            config, effective_state, owner_display, task, owner_reason
+                        ).lease_refusal
+                        is None
+                    ):
+                        owner_spare[owner_id] -= 1
+                        continue
+
+            absorbed_by_other = False
+            for other_id in other_helper_ids:
+                if other_helper_spare.get(other_id, 0) <= 0:
+                    continue
+                other_needs_new_claim = not (claim_live and claimed_by == other_id)
+                if other_needs_new_claim and (
+                    other_helper_claim_budget.get(other_id, 0) <= 0 or tick_new_helper_budget <= 0
+                ):
+                    continue
+                other_display = display_name_for(config, other_id)
+                if (
+                    _helper_dispatch_eligible(config, effective_state, task, other_display, task_map, loads, report)
+                    and agent_can_take_task(config, other_display, task, role=ROLE_HELPER)
+                    and takeover_readiness(
+                        config, effective_state, other_display, task, REASON_HELPER_CLAIM
+                    ).lease_refusal
+                    is None
+                ):
+                    other_helper_spare[other_id] -= 1
+                    if other_needs_new_claim:
+                        other_helper_claim_budget[other_id] -= 1
+                        tick_new_helper_budget -= 1
+                    absorbed_by_other = True
+                    break
+            if absorbed_by_other:
+                continue
+
+            self_needs_new_claim = not (claim_live and claimed_by == logical_agent_id)
+            if self_needs_new_claim and (self_helper_claim_budget <= 0 or tick_new_helper_budget <= 0):
+                continue
+            if (
+                takeover_readiness(config, effective_state, agent_name, task, reason).lease_refusal
+                is not None
+            ):
+                continue
+            if self_needs_new_claim:
+                self_helper_claim_budget -= 1
+                tick_new_helper_budget -= 1
+                self_new_helper_claims += 1
+            absorbed_by_self.append(task_id)
+        else:
+            if (
+                takeover_readiness(config, effective_state, agent_name, task, reason).lease_refusal
+                is not None
+            ):
+                continue
+            absorbed_by_self.append(task_id)
+
+        if len(absorbed_by_self) > free_slots:
+            if reserved_task_ids is not None:
+                reserved_task_ids.update(absorbed_by_self)
+            if reserved_agent_slots is not None:
+                reserved_agent_slots[logical_agent_id] = committed_self + len(absorbed_by_self)
+            if reserved_helper_claims is not None and self_new_helper_claims:
+                reserved_helper_claims[logical_agent_id] = (
+                    int(reserved_helper_claims.get(logical_agent_id, 0)) + self_new_helper_claims
+                )
+            return True
     return False
 
 @_entrypoint
