@@ -7669,7 +7669,7 @@ def test_native_helper_free_slot_on_another_helper_ends_no_worker(
         assert fleet.terminated == []
         assert workers["codex2"]["status"] == "running"
         assert workers["claude"]["status"] == "running"
-        assert [(l["task_id"], l["metadata"]["logical_agent_id"]) for l in fleet.launched] == [
+        assert [(launch["task_id"], launch["metadata"]["logical_agent_id"]) for launch in fleet.launched] == [
             ("P0-HELP-001", "codex2")
         ]
 
@@ -7689,7 +7689,7 @@ def test_native_two_helper_tasks_with_one_free_slot_yield_only_once(
         assert len(fleet.terminated) == 1
         assert sum(workers[aid]["status"] == "superseded" for aid in ("codex2", "claude")) == 1
         assert sum(workers[aid]["status"] == "running" for aid in ("codex2", "claude")) == 1
-        assert sorted(l["task_id"] for l in fleet.launched) == ["P0-HELP-001", "P0-HELP-002"]
+        assert sorted(launch["task_id"] for launch in fleet.launched) == ["P0-HELP-001", "P0-HELP-002"]
 
     leases = fleet.state["worker_worktrees"]["leases"]
     for launch in fleet.launched:
@@ -7705,7 +7705,7 @@ def test_native_three_helper_tasks_yield_for_remaining_deficit_after_committed_s
         assert len(fleet.terminated) == 2
         assert workers["codex2"]["status"] == "superseded"
         assert workers["claude"]["status"] == "superseded"
-        assert sorted(l["task_id"] for l in fleet.launched) == [
+        assert sorted(launch["task_id"] for launch in fleet.launched) == [
             "P0-HELP-001",
             "P0-HELP-002",
             "P0-HELP-003",
@@ -7736,7 +7736,7 @@ def test_native_helper_free_slot_needed_by_own_p0_still_allows_other_helper_to_y
 
     for _round in range(3):
         fleet.tick()
-        launched = {(l["task_id"], l["metadata"]["logical_agent_id"]) for l in fleet.launched}
+        launched = {(launch["task_id"], launch["metadata"]["logical_agent_id"]) for launch in fleet.launched}
         if occupy_order == ("claude", "codex2"):
             assert fleet.terminated == [workers["claude"]["pid"]]
             assert workers["codex2"]["status"] == "running"
