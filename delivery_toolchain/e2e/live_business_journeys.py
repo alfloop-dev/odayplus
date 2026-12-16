@@ -70,11 +70,12 @@ actually exists. Offline regressions live in
 
 ``--evidence-class SIMULATED`` requests diagnostic evidence, not admission.
 SIMULATED execution is currently BLOCKED before any network/UI activity: this
-runner has no trusted isolated-environment or approved simulation-tenant readback,
-nor business-role invitation/acceptance and store-scope provenance. Scope labels
-and caller-supplied assertions cannot supply those facts. The shared identity
-invitation predicate remains pure-admin-only; business support must come through
-the existing invitation owner, not a second verifier here. LIVE behavior and
+runner has no trusted isolated-environment or approved simulation-tenant readback.
+``shared.identity.invitation_provenance`` preserves the pure-admin predicate while
+providing business-role invitation, acceptance, principal, tenant, and store-scope
+verification, wired into ``JourneyRunner`` for SIMULATED per-journey diagnostics
+when authenticated same-version readbacks are supplied. Scope labels and
+caller-supplied assertions cannot supply those facts. LIVE behavior and
 dev-admin refusal remain unchanged. SIMULATED can never claim full acceptance.
 
 Secrets come from named environment variables and are never written: no
@@ -103,6 +104,12 @@ from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from shared.identity.invitation_provenance import (  # noqa: E402
+    verify_business_invitation_provenance as _verify_business_invitation_provenance,
+)
+
 LIVE_DATA_GATE = ROOT / "delivery_toolchain" / "e2e" / "check_live_production_data.py"
 LIVE_E2E_GATE = ROOT / "delivery_toolchain" / "e2e" / "check_live_e2e_gate.py"
 DEFAULT_OUTPUT = ROOT / ".odp_data" / "live-e2e-gate" / "business-journeys-receipt.json"
@@ -5004,6 +5011,95 @@ class PlaywrightUiDriver:
         return UiOutcome(status, command, int(completed.returncode), "live browser finished")
 
 
+#: Failures returned by ``verify_business_invitation_provenance`` that reflect
+#: tenant or store-scope isolation violations rather than invite/role faults.
+STORE_SCOPE_PROVENANCE_FAILURES = frozenset(
+    {
+        "expected_tenant_invalid",
+        "foreign_tenant_invalid",
+        "cross_tenant_record",
+        "record_tenant_mismatch",
+        "cross_tenant_principal",
+        "principal_tenant_mismatch",
+        "event_tenant_mismatch",
+        "scope_invalid",
+        "accept_scope_mismatch",
+        "preset_scope_mismatch",
+        "principal_scope_mismatch",
+        "store_scope_conflict",
+        "cross_store_scope",
+        "store_scope_missing",
+        "store_scope_mismatch",
+    }
+)
+INVITATION_UNAVAILABLE_MISSING_EVIDENCE = (
+    "authenticated_identity_accounts_readback",
+    "authenticated_identity_audit_trail_readback",
+    "authenticated_self_principal_readback",
+)
+SIMULATED_ACCEPTANCE_OWNER = "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001"
+
+
+def _denied_write_roles(spec: JourneySpec) -> frozenset[str]:
+    return (
+        spec.actor_roles.get(spec.writes[0].actor, frozenset())
+        if spec.writes
+        else frozenset()
+    )
+
+
+def _slot_business_role_requirements(
+    spec: JourneySpec, slot: str
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(required_any_roles, forbidden_roles)`` for ``slot`` under ``spec``."""
+    required = spec.actor_roles.get(slot, frozenset())
+    forbidden = _denied_write_roles(spec) if slot == "denied" else frozenset()
+    return required, forbidden
+
+
+def _slot_business_roles_authorized(
+    spec: JourneySpec, slot: str, roles: Collection[str]
+) -> bool:
+    """Single authoritative role rule shared by sign-in, provenance, and receipt checks."""
+    role_values = set(roles)
+    required, forbidden = _slot_business_role_requirements(spec, slot)
+    return (
+        bool(role_values & required)
+        and "platform_admin" not in role_values
+        and not (role_values & forbidden)
+    )
+
+
+@dataclass(frozen=True)
+class IdentityProvenanceReadback:
+    """Authenticated same-version identity/audit/principal readbacks for SIMULATED checks."""
+
+    release_sha: str
+    manifest_digest: str
+    evidence_class: str
+    tenant_id: str
+    users: Sequence[Mapping[str, Any]]
+    audit_events: Sequence[Mapping[str, Any]]
+    principals: Mapping[str, Mapping[str, Any]]
+
+
+class _NoNetworkHttp:
+    """Fails closed if any SIMULATED diagnostic attempts an HTTP request."""
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        authenticated: bool = True,
+        body: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        follow_redirects: bool = True,
+    ) -> Response:
+        del authenticated, body, headers, follow_redirects
+        raise PreflightViolation(f"SIMULATED diagnostic attempted unexpected HTTP call: {method} {path}")
+
+
 class JourneyRunner:
     """Execute one journey against the deployed Web origin."""
 
@@ -5024,11 +5120,17 @@ class JourneyRunner:
         poll_interval_seconds: float = 10.0,
         ui_driver: UiDriver | None = None,
         earlier_identities: Collection[tuple[str, str]] = (),
+        identity_provenance: IdentityProvenanceReadback | None = None,
+        seen_invitation_bindings: dict[tuple[str, str], str] | None = None,
     ) -> None:
         self.spec = spec
         self.scope = scope
         #: Audit identities the journeys before this one already rest on.
         self.earlier_identities = earlier_identities
+        self.identity_provenance = identity_provenance
+        self.seen_invitation_bindings = (
+            seen_invitation_bindings if seen_invitation_bindings is not None else {}
+        )
         self.binding = binding
         self.credentials = credentials
         self.run_id = run_id
@@ -5052,6 +5154,300 @@ class JourneyRunner:
         #: How the AdLift POST answered, with ADLIFT_POST_REPORT_FIELDS if it
         #: answered with the report itself.
         self._adlift_post: dict[str, Any] = {}
+
+    def _ensure_actor_summary(self) -> None:
+        if not self.result.actor:
+            self.result.actor = {
+                "tenant_id": self.scope.tenant_id,
+                "subjects": dict(self.scope.actors),
+                "account_ids": dict(self.scope.account_ids),
+                "expected_business_roles": {
+                    slot: sorted(self.spec.actor_roles.get(slot, frozenset()))
+                    for slot in self.spec.actors
+                },
+                # Filled only from served authorization decisions (prove_grants).
+                "verified_grants": self.result.grants,
+                "verified_business_roles": {},
+                "operator_role": self.spec.operator_role or None,
+                "approval_ref": self.scope.approval_ref or None,
+            }
+
+    def _slot_store_requirements(self, slot: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+        """Return ``(required_store_ids, forbidden_store_ids, require_explicit_store_scope)``."""
+        required: list[str] = []
+        forbidden: list[str] = []
+        explicit = False
+        foreign_store = self.scope.foreign.get("store_id")
+        if _nonempty_str(foreign_store):
+            forbidden.append(foreign_store.strip())
+
+        if self.spec.journey_id == "franchise":
+            own_store = self.scope.records.get("store_id")
+            if slot == "primary":
+                explicit = True
+                if _nonempty_str(own_store):
+                    required.append(own_store.strip())
+        elif self.spec.journey_id == "operations":
+            own_store = self.scope.records.get("store_id") or _as_dict(
+                _as_dict(self.scope.writes.get("transition")).get("body")
+            ).get("storeId")
+            if slot == "primary" and _nonempty_str(own_store):
+                required.append(str(own_store).strip())
+        elif self.spec.journey_id == "expansion":
+            own_store = self.scope.records.get("rebalance_store_id") or self.scope.records.get("store_id")
+            foreign_rebalance_store = self.scope.foreign.get("rebalance_store_id")
+            if _nonempty_str(foreign_rebalance_store):
+                forbidden.append(foreign_rebalance_store.strip())
+            if slot in {"primary", "approver"} and _nonempty_str(own_store):
+                required.append(own_store.strip())
+        elif self.spec.journey_id == "growth" and slot == "marketer":
+            campaigns = _as_dict(_as_dict(self.scope.writes.get("adlift_job")).get("body")).get("campaigns")
+            if isinstance(campaigns, list) and campaigns and isinstance(campaigns[0], Mapping):
+                treatment = _nonempty_string_list(campaigns[0].get("treatment_store_ids")) or []
+                required.extend(treatment)
+
+        return (
+            tuple(dict.fromkeys(required)),
+            tuple(dict.fromkeys(forbidden)),
+            explicit,
+        )
+
+    def verify_business_invitation_provenance(
+        self,
+        readback: IdentityProvenanceReadback | None = None,
+        *,
+        record_preflight_checks: bool = True,
+    ) -> bool:
+        """Verify all journey business actors against authenticated invite/accept/principal reads."""
+        self._ensure_actor_summary()
+        readback_input = readback if readback is not None else self.identity_provenance
+        provenance_summary = self.result.actor.setdefault("invitation_provenance", {})
+
+        if readback_input is None:
+            for slot in self.spec.actors:
+                provenance_summary[slot] = {
+                    "status": "UNVERIFIED",
+                    "evidence_class": EVIDENCE_SIMULATED,
+                    "account_id": self.scope.account_ids.get(slot),
+                    "username": self.scope.actors.get(slot),
+                    "missing_evidence": list(INVITATION_UNAVAILABLE_MISSING_EVIDENCE),
+                    "responsible_owner": SIMULATED_ACCEPTANCE_OWNER,
+                }
+            if record_preflight_checks:
+                self.result.check(
+                    False,
+                    "preflight:business_invitation",
+                    "business-role invitation/acceptance readback is unavailable; "
+                    "shared.identity.invitation_provenance supports pure administrators only for "
+                    "unauthenticated callers; provide authenticated same-version readbacks",
+                    "business-role",
+                )
+                self.result.check(
+                    False,
+                    "preflight:business_store_scope",
+                    "trusted invited business-actor tenant/store-scope readback is unavailable",
+                    "scope-authorization",
+                )
+            return False
+
+        version_errors: list[str] = []
+        if readback_input.evidence_class != EVIDENCE_SIMULATED:
+            version_errors.append(
+                f"evidence_class={readback_input.evidence_class!r} (expected {EVIDENCE_SIMULATED!r})"
+            )
+        if (
+            not isinstance(readback_input.release_sha, str)
+            or readback_input.release_sha.strip().lower() != self.binding.release_sha
+        ):
+            version_errors.append("release_sha differs from admitted release")
+        if readback_input.manifest_digest != self.binding.manifest_digest:
+            version_errors.append("manifest_digest differs from admitted release")
+        readback_tenant = _canonical_uuid(readback_input.tenant_id)
+        if readback_tenant is None or readback_tenant != self.scope.tenant_id:
+            version_errors.append("tenant_id differs from authorized SIMULATED tenant")
+        elif readback_tenant == self.scope.foreign_tenant_id:
+            version_errors.append("tenant_id matches foreign_tenant_id")
+
+        if version_errors:
+            detail = "; ".join(version_errors)
+            for slot in self.spec.actors:
+                provenance_summary[slot] = {
+                    "status": "UNVERIFIED",
+                    "evidence_class": EVIDENCE_SIMULATED,
+                    "account_id": self.scope.account_ids.get(slot),
+                    "username": self.scope.actors.get(slot),
+                    "failures": ["same_version_readback_mismatch"],
+                    "missing_evidence": list(INVITATION_UNAVAILABLE_MISSING_EVIDENCE),
+                    "responsible_owner": SIMULATED_ACCEPTANCE_OWNER,
+                }
+            self.result.check(False, "preflight:business_invitation", detail, "business-role")
+            self.result.check(False, "preflight:business_store_scope", detail, "scope-authorization")
+            return False
+
+        all_invitation_ok = True
+        all_store_scope_ok = True
+        failed_invitation_slots: list[str] = []
+        failed_store_slots: list[str] = []
+
+        for slot in self.spec.actors:
+            expected_account_id = self.scope.account_ids[slot]
+            expected_username = self.scope.actors[slot]
+            matched_users = [
+                user
+                for user in readback_input.users
+                if isinstance(user, Mapping)
+                and (
+                    user.get("subject_id") == expected_account_id
+                    or (
+                        isinstance(user.get("username"), str)
+                        and user["username"].lower() == expected_username.lower()
+                    )
+                )
+            ]
+            duplicate_record = len(matched_users) > 1
+            record = matched_users[0] if len(matched_users) == 1 else None
+            principal = (
+                readback_input.principals.get(expected_account_id)
+                if isinstance(readback_input.principals, Mapping)
+                else None
+            )
+            if not isinstance(principal, Mapping):
+                principal = None
+            required_stores, forbidden_stores, explicit_store = self._slot_store_requirements(slot)
+            required_roles, forbidden_roles = _slot_business_role_requirements(self.spec, slot)
+
+            check = _verify_business_invitation_provenance(
+                record,
+                readback_input.audit_events,
+                principal=principal,
+                expected_tenant_id=self.scope.tenant_id,
+                foreign_tenant_id=self.scope.foreign_tenant_id,
+                expected_account_id=expected_account_id,
+                expected_username=expected_username,
+                required_any_roles=required_roles,
+                forbidden_roles=forbidden_roles,
+                required_store_ids=required_stores,
+                forbidden_store_ids=forbidden_stores,
+                require_explicit_store_scope=explicit_store,
+            )
+            failures = list(check.failures)
+            if duplicate_record:
+                failures = [f for f in failures if f != "identity_record_missing"]
+                failures.insert(0, "duplicate_identity_record")
+
+            provenance = check.provenance if not duplicate_record else None
+            if slot == "denied" and "expected_role_missing" in failures:
+                failures.append("denied_role_not_in_journey_spec")
+            if provenance is not None:
+                if not _slot_business_roles_authorized(self.spec, slot, provenance["roles"]):
+                    failures.append("expected_role_missing")
+                    if slot == "denied":
+                        failures.append("denied_role_not_in_journey_spec")
+                    provenance = None
+            if provenance is not None:
+                binding_keys = (
+                    ("invitation_id", str(provenance["invitation_id"])),
+                    ("issue_event_id", str(provenance["issue_event_id"])),
+                    ("accept_event_id", str(provenance["accept_event_id"])),
+                )
+                conflict = any(
+                    key in self.seen_invitation_bindings
+                    and self.seen_invitation_bindings[key] != provenance["account_id"]
+                    for key in binding_keys
+                )
+                if conflict:
+                    failures.append("duplicate_invitation_across_accounts")
+                    provenance = None
+                else:
+                    for key in binding_keys:
+                        self.seen_invitation_bindings[key] = str(provenance["account_id"])
+
+            deduped_failures = tuple(dict.fromkeys(failures))
+            store_failures = [f for f in deduped_failures if f in STORE_SCOPE_PROVENANCE_FAILURES]
+            invitation_failures = [
+                f for f in deduped_failures if f not in STORE_SCOPE_PROVENANCE_FAILURES
+            ]
+            # Missing or duplicate identity/principal prevents proving store scope.
+            store_unprovable = bool(
+                {
+                    "identity_record_missing",
+                    "identity_record_invalid",
+                    "duplicate_identity_record",
+                    "principal_readback_missing",
+                }
+                & set(deduped_failures)
+            )
+            invitation_ok = provenance is not None and not invitation_failures
+            store_ok = provenance is not None and not store_failures and not store_unprovable
+
+            self.result.check(
+                invitation_ok,
+                f"actor:{slot}_invitation_provenance",
+                (
+                    f"invitation={provenance['invitation_id']} roles={provenance['roles']}"
+                    if invitation_ok and provenance is not None
+                    else f"failures={list(invitation_failures or deduped_failures)}"
+                ),
+                "business-role",
+            )
+            self.result.check(
+                store_ok,
+                f"actor:{slot}_store_scope",
+                (
+                    f"tenant={provenance['tenant_id']} store_ids={provenance['store_ids']}"
+                    if store_ok and provenance is not None
+                    else f"failures={list(store_failures or deduped_failures)}"
+                ),
+                "scope-authorization",
+            )
+            if not invitation_ok:
+                all_invitation_ok = False
+                failed_invitation_slots.append(slot)
+            if not store_ok:
+                all_store_scope_ok = False
+                failed_store_slots.append(slot)
+
+            if provenance is not None and invitation_ok and store_ok:
+                self.result.actor["verified_business_roles"][slot] = list(provenance["roles"])
+                provenance_summary[slot] = {
+                    "status": "VERIFIED",
+                    "evidence_class": EVIDENCE_SIMULATED,
+                    **provenance,
+                }
+            else:
+                failed_entry: dict[str, Any] = {
+                    "status": "FAILED",
+                    "evidence_class": EVIDENCE_SIMULATED,
+                    "account_id": expected_account_id,
+                    "username": expected_username,
+                    "failures": list(deduped_failures),
+                    "responsible_owner": SIMULATED_ACCEPTANCE_OWNER,
+                }
+                if slot == "denied" and "denied_role_not_in_journey_spec" in deduped_failures:
+                    failed_entry["missing_evidence"] = ["denied_role_not_in_journey_spec"]
+                provenance_summary[slot] = failed_entry
+
+        self.result.check(
+            all_invitation_ok,
+            "preflight:business_invitation",
+            (
+                f"verified SIMULATED invitation/acceptance/principal provenance for {list(self.spec.actors)}"
+                if all_invitation_ok
+                else f"failed business invitation provenance for slots={failed_invitation_slots}"
+            ),
+            "business-role",
+        )
+        self.result.check(
+            all_store_scope_ok,
+            "preflight:business_store_scope",
+            (
+                f"verified SIMULATED tenant/store scope for {list(self.spec.actors)}"
+                if all_store_scope_ok
+                else f"failed business tenant/store scope for slots={failed_store_slots}"
+            ),
+            "scope-authorization",
+        )
+        return all_invitation_ok and all_store_scope_ok
 
     # -- plumbing ---------------------------------------------------------
 
@@ -5221,19 +5617,12 @@ class JourneyRunner:
             if isinstance(roles, list) and all(isinstance(role, str) for role in roles)
             else set()
         )
-        denied_write_roles = (
-            self.spec.actor_roles.get(self.spec.writes[0].actor, frozenset())
-            if actor == "denied" and self.spec.writes
-            else frozenset()
-        )
         if not self.result.check(
             not principal.failed
             and principal.status == 200
             and principal.payload.get("account_id") == expected_account_id
             and _canonical_uuid(principal.payload.get("tenant_id")) == self.scope.tenant_id
-            and bool(role_values & self.spec.actor_roles.get(actor, frozenset()))
-            and not (role_values & denied_write_roles)
-            and "platform_admin" not in role_values,
+            and _slot_business_roles_authorized(self.spec, actor, role_values),
             f"actor:{actor}_authoritative_roles",
             f"status={principal.status} actualRoles={sorted(role_values)} account/tenant bound to scope",
             "business-role",
@@ -7887,20 +8276,7 @@ class JourneyRunner:
             self.result.settle()
 
     def _run(self) -> None:
-        self.result.actor = {
-            "tenant_id": self.scope.tenant_id,
-            "subjects": dict(self.scope.actors),
-            "account_ids": dict(self.scope.account_ids),
-            "expected_business_roles": {
-                slot: sorted(self.spec.actor_roles.get(slot, frozenset()))
-                for slot in self.spec.actors
-            },
-            # Filled only from served authorization decisions (prove_grants).
-            "verified_grants": self.result.grants,
-            "verified_business_roles": {},
-            "operator_role": self.spec.operator_role or None,
-            "approval_ref": self.scope.approval_ref or None,
-        }
+        self._ensure_actor_summary()
         for actor in self.spec.actors:
             if not self.sign_in(actor):
                 return
@@ -8161,6 +8537,7 @@ def run_journeys(
     job_deadline_seconds: float = 600.0,
     poll_interval_seconds: float = 10.0,
     ui_driver: UiDriver | None = None,
+    identity_provenance: IdentityProvenanceReadback | None = None,
 ) -> dict[str, Any]:
     """Run the selected journeys and return the sealed receipt."""
 
@@ -8224,26 +8601,29 @@ def run_journeys(
         )
         shared.extend(("scope:authorization", "scope-authorization", e) for e in scope_errors)
         if evidence_class == EVIDENCE_SIMULATED:
-            # No trusted readback is wired for these prerequisites. Do not let
-            # a full manifest plus a relabelled scope arm JourneyRunner writes.
-            # Keep each missing boundary visible; never trust uploaded claims
+            # No trusted readback is wired for isolated runtime or tenant approval.
+            # Never let a full manifest plus a relabelled scope arm JourneyRunner
+            # writes. Keep missing boundaries visible; never trust uploaded claims
             # or weaken shared.identity.invitation_provenance's admin predicate.
             shared.extend([
                 ("preflight:simulated_isolation", "release",
                  "trusted isolated simulation-environment readback is unavailable"),
                 ("preflight:simulated_tenant", "scope-authorization",
                  "trusted approval readback for the bounded SIMULATED tenant is unavailable"),
-                ("preflight:business_invitation", "business-role",
-                 "business-role invitation/acceptance readback is unavailable; "
-                 "shared.identity.invitation_provenance supports pure administrators only; "
-                 "extend through the existing invitation owner before enabling SIMULATED"),
-                ("preflight:business_store_scope", "scope-authorization",
-                 "trusted invited business-actor tenant/store-scope readback is unavailable"),
             ])
-        if not shared:
+            if identity_provenance is None:
+                shared.extend([
+                    ("preflight:business_invitation", "business-role",
+                     "business-role invitation/acceptance readback is unavailable; "
+                     "shared.identity.invitation_provenance supports pure administrators only "
+                     "without authenticated business-actor readback; supply readbacks to diagnose"),
+                    ("preflight:business_store_scope", "scope-authorization",
+                     "trusted invited business-actor tenant/store-scope readback is unavailable"),
+                ])
+        if not shared and evidence_class != EVIDENCE_SIMULATED:
             runtime_failures, api_identity = runtime_preflight(api, binding)
             shared.extend(runtime_failures)
-        if web is None:
+        if web is None and evidence_class != EVIDENCE_SIMULATED:
             shared.append(("web:origin", "web", f"no usable deployed Web origin ({WEB_URL_ENV})"))
 
     top_level_binding_valid = (
@@ -8259,6 +8639,7 @@ def run_journeys(
 
     results: list[JourneyResult] = []
     earlier_identities: set[tuple[str, str]] = set()
+    seen_invitation_bindings: dict[tuple[str, str], str] = {}
     for spec in specs:
         result = JourneyResult(journey_id=spec.journey_id, selector=spec.selector)
         results.append(result)
@@ -8320,7 +8701,44 @@ def run_journeys(
                 )
         if scope is not None:
             result.scope = scope.as_receipt()
-        if result.blockers or scope is None or web is None or evidence_class == EVIDENCE_SIMULATED:
+        if evidence_class == EVIDENCE_SIMULATED:
+            if scope is not None:
+                JourneyRunner(
+                    spec,
+                    web=_NoNetworkHttp(),
+                    web_origin=web_origin,
+                    scope=scope,
+                    binding=binding,
+                    credentials=credentials,
+                    run_id=run_id,
+                    result=result,
+                    monotonic=monotonic,
+                    sleep=sleep,
+                    job_deadline_seconds=job_deadline_seconds,
+                    poll_interval_seconds=poll_interval_seconds,
+                    ui_driver=ui_driver,
+                    earlier_identities=earlier_identities,
+                    identity_provenance=identity_provenance,
+                    seen_invitation_bindings=seen_invitation_bindings,
+                ).verify_business_invitation_provenance(
+                    record_preflight_checks=(identity_provenance is not None)
+                )
+            elif identity_provenance is not None:
+                result.check(
+                    False,
+                    "preflight:business_invitation",
+                    "journey scope invalid; cannot verify business invitation provenance",
+                    "business-role",
+                )
+                result.check(
+                    False,
+                    "preflight:business_store_scope",
+                    "journey scope invalid; cannot verify business tenant/store scope",
+                    "scope-authorization",
+                )
+            result.settle()
+            continue
+        if result.blockers or scope is None or web is None:
             result.settle()
             continue
         JourneyRunner(
@@ -8857,11 +9275,6 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
     if actor.get("operator_role") != (spec.operator_role or None):
         problems.append("actor operator_role mismatch")
     verified_roles = _as_dict(actor.get("verified_business_roles"))
-    denied_write_roles = (
-        spec.actor_roles.get(spec.writes[0].actor, frozenset())
-        if spec.writes
-        else frozenset()
-    )
     for slot in spec.actors:
         values = verified_roles.get(slot)
         roles = (
@@ -8869,12 +9282,17 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             if isinstance(values, list) and all(isinstance(value, str) for value in values)
             else set()
         )
-        if (
-            not roles.intersection(spec.actor_roles.get(slot, frozenset()))
-            or "platform_admin" in roles
-            or (slot == "denied" and bool(roles.intersection(denied_write_roles)))
-        ):
+        if not _slot_business_roles_authorized(spec, slot, roles):
             problems.append(f"authoritative business roles missing for {slot}")
+    if "invitation_provenance" in actor:
+        inv_prov = actor.get("invitation_provenance")
+        if not isinstance(inv_prov, Mapping) or any(
+            not isinstance(inv_prov.get(slot), Mapping)
+            or inv_prov[slot].get("status") != "VERIFIED"
+            or inv_prov[slot].get("evidence_class") == EVIDENCE_SIMULATED
+            for slot in spec.actors
+        ):
+            problems.append("business invitation provenance invalid or simulated")
     if spec.requires_named_approval and (
         not _nonempty_str(actor.get("approval_ref"))
         or actor.get("approval_ref") != scope_approval_ref
