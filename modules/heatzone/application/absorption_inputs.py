@@ -23,6 +23,9 @@ Refusal Rules Enforced:
    business-date window; missing days or paged subsets are refused rather than summed partially.
 8. No Look-Ahead: the window must end on or before `as_of`; revenue after the as-of date
    is refused rather than counted toward a result labelled as of that date.
+9. Ramp Aged at Window End: a store's ramp exclusion is decided by its age at the end of the
+   observation window, so revenue earned inside the ramp is never counted as mature
+   absorption just because the evaluation runs later (`as_of` may default to today).
 """
 
 from __future__ import annotations
@@ -376,7 +379,7 @@ def assemble_zone_absorption(
     ),
     original_demand: float,
     policy: DecisionPolicy,
-    as_of: date,
+    as_of: date | str,
     evaluated_at: datetime | None = None,
     observation_window_start: date | str | None = None,
     observation_window_end: date | str | None = None,
@@ -417,7 +420,7 @@ def assemble_zone_absorption(
     if window_end > as_of_date:
         # Revenue booked after as_of was not observable at as_of; summing it
         # would let a later period leak into a result labelled as of an earlier
-        # date, and the ramp check below would age stores against the wrong day.
+        # date.
         raise AbsorptionInputError(
             f"observation window ends {window_end.isoformat()}, after as_of "
             f"{as_of_date.isoformat()}; absorption as of a date cannot use later revenue"
@@ -594,7 +597,10 @@ def assemble_zone_absorption(
             observations,
             original_demand=original_demand,
             policy=policy,
-            as_of=as_of,
+            # Age stores at the window end, not as_of: every summed day lies in
+            # the window, so a store still in its ramp at window_end contributed
+            # ramp revenue regardless of how late the evaluation runs.
+            as_of=window_end,
             evaluated_at=eval_time,
             excluded_stores=excluded_stores,
         )
