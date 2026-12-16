@@ -665,3 +665,12 @@ def test_simulated_seven_business_roles_pg_invitation_provenance_roundtrip(invit
     )
     assert bad_fran_res.ok is False
     assert "store_scope_missing" in bad_fran_res.failures
+
+
+def test_invitation_provenance_exposes_only_wired_business_verifier() -> None:
+    """Regression for ODP-SIM-JOURNEY-INVITE-261213 defect 2: no unwired duplicate wrapper."""
+    import shared.identity.invitation_provenance as inv_prov
+
+    assert not hasattr(inv_prov, "business_invitation_provenance")
+    assert callable(inv_prov.verify_business_invitation_provenance)
+    assert callable(inv_prov.invitation_provenance)

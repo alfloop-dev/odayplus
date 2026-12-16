@@ -552,38 +552,3 @@ def verify_business_invitation_provenance(
     )
 
 
-def business_invitation_provenance(
-    record: Mapping[str, Any] | None,
-    events: Sequence[Mapping[str, Any]] | None,
-    *,
-    principal: Mapping[str, Any] | None,
-    expected_tenant_id: str,
-    foreign_tenant_id: str | None = None,
-    expected_account_id: str | None = None,
-    expected_username: str | None = None,
-    required_any_roles: Collection[str] | None = None,
-    forbidden_roles: Collection[str] | None = None,
-    required_store_ids: Collection[str] = (),
-    forbidden_store_ids: Collection[str] = (),
-    expected_store_ids: Collection[str] | None = None,
-    require_explicit_store_scope: bool = False,
-) -> dict[str, Any] | None:
-    """Return verified business invitation provenance dict, or ``None`` when invalid."""
-    result = verify_business_invitation_provenance(
-        record,
-        events,
-        principal=principal,
-        expected_tenant_id=expected_tenant_id,
-        foreign_tenant_id=foreign_tenant_id,
-        expected_account_id=expected_account_id,
-        expected_username=expected_username,
-        required_any_roles=required_any_roles,
-        forbidden_roles=forbidden_roles,
-        required_store_ids=required_store_ids,
-        forbidden_store_ids=forbidden_store_ids,
-        expected_store_ids=expected_store_ids,
-        require_explicit_store_scope=require_explicit_store_scope,
-    )
-    return result.provenance if result.ok else None
-
-
