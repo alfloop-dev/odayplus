@@ -6640,6 +6640,55 @@ def test_round23_evidence_said_to_be_both_expired_and_undated_has_no_cell(
     assert read("search-4") == read("search-3", ready="search-9") == 200
 
 
+def test_round23_cells_a_reason_counts_are_the_cells_its_gap_is_about(
+    sample_coverage_surface_payload: dict[str, Any], sample_data_gap_payload: dict[str, Any]
+) -> None:
+    def read(reason: dict[str, Any], *gaps: dict[str, Any], **options: Any) -> int:
+        surf = _gaps_beside_fresh(
+            sample_coverage_surface_payload, sample_data_gap_payload, *gaps, **options
+        )
+        for cell in surf["cells"]:
+            cell["business_date"] = "2026-08-13"
+        surf["readiness_reasons"] = [{**_reason("partial_partition_coverage"), **reason}]
+        return _read_ready(surf).status_code
+
+    # The reason needs a cell of the 12th, so the one left out is not the stale one.
+    partial = {"reason_code": "partial_partition_coverage", "gap_kind": "partial", "blocking": False}
+    gaps = [
+        {**_STALE_GAP, "business_date": "2026-08-13"},
+        {**partial, "business_date": "2026-08-12"},
+    ]
+    cites = {"gap_ids": ["gap-2"]}
+    assert read(cites, *gaps, alone=True, unlisted=1) == 422
+    assert read(cites, *gaps, alone=True, unlisted=2) == 200
+
+    # Two cells share the undated search; the stale cell is not one of them.
+    def count(unlisted: int) -> int:
+        surf = _blocked_beside_fresh(
+            sample_coverage_surface_payload,
+            label="stale",
+            state="stale",
+            unlisted=unlisted,
+            stale_cell_count=1,
+        )
+        surf["blockers"] = [
+            _invalidating_gap(
+                sample_data_gap_payload,
+                "freshness_unknown",
+                "partial",
+                gap_id="gap-1",
+                blocking=False,
+                search_execution_ids=["search-3"],
+            )
+        ]
+        surf["readiness_reasons"] = [
+            {**_reason("partial_partition_coverage"), "affected_cell_count": 2, "gap_ids": ["gap-1"]}
+        ]
+        return _read_ready(surf).status_code
+
+    assert (count(1), count(2)) == (422, 200)
+
+
 def test_round23_many_gaps_are_decided_in_bounded_time(
     sample_coverage_surface_payload: dict[str, Any], sample_data_gap_payload: dict[str, Any]
 ) -> None:

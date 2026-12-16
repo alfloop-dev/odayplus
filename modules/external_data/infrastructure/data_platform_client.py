@@ -4419,6 +4419,7 @@ class DataPlatformClient:
         """
         admin_code = coverage_cell_value(entry, "admin_code")
         named: dict[str, Any] = {
+            "cell_id": entry.cell_id,
             "entity_type": entry.entity_type or None,
             "entity_id": entry.entity_id or None,
             "admin_code": None if surface.spatial_grain == "global" else admin_code or None,
@@ -4471,7 +4472,7 @@ class DataPlatformClient:
     @staticmethod
     def _claims_fit_cells(
         claims: Sequence[tuple[str, frozenset[int], Mapping[str, Any]]],
-        known: Mapping[int, Sequence[Mapping[str, Any]]],
+        known: Sequence[Sequence[Mapping[str, Any]]],
         counted: Mapping[str, int],
         unpublished: int,
     ) -> bool:
@@ -4495,7 +4496,7 @@ class DataPlatformClient:
             }.values(),
             key=lambda claim: (len(claim[1]), -len(claim[2])),
         )
-        borne: dict[int, list[Mapping[str, Any]]] = {i: list(known[i]) for i in known}
+        borne = [list(said) for said in known]
         unlisted: list[tuple[list[str], list[Mapping[str, Any]]]] = []
 
         def enough_unlisted() -> bool:
@@ -4510,7 +4511,7 @@ class DataPlatformClient:
         ) -> Iterator[tuple[list[str], list[Mapping[str, Any]]]]:
             may_be = DataPlatformClient._may_be_one_cell
             for index in sorted(hosts):
-                scopes = borne.setdefault(index, [])
+                scopes = borne[index]
                 if all(may_be(scope, other) for other in scopes):
                     yield [], scopes
             for facts, scopes in list(unlisted):
@@ -4553,14 +4554,14 @@ class DataPlatformClient:
     @staticmethod
     def _coverage_claims(
         surface: CoverageSurface, blockers: Mapping[str, DataGap], timezone: ZoneInfo
-    ) -> tuple[list[_CoverageClaim], dict[int, list[DataGap]]]:
+    ) -> tuple[list[_CoverageClaim], list[list[dict[str, Any]]]]:
         """Everything a surface states about stale, undated or withdrawn cells.
 
         This is the one inventory of such statements: labels, ages, counts, gaps
         and reasons. Each only says what it states and which cells it is or may be
         about; what follows is decided for all alike in
-        :meth:`_coverage_claim_violations`. Beside them are the gaps naming each
-        cell by its ID, which may tell what the cell leaves out about itself.
+        :meth:`_coverage_claim_violations`. Beside them is what is said of
+        each cell's place and time, by itself and by gaps naming it by ID.
         """
         cells = surface.cells
         everywhere = frozenset(range(len(cells)))
@@ -4772,29 +4773,8 @@ class DataPlatformClient:
             )
             return scopes[gap.gap_id]
 
-        # What is said of evidence no cell holds: where, and of which cells silent on it.
-        told_of: dict[
-            tuple[str, str], dict[str, list[tuple[dict[str, Any], frozenset[int]]]]
-        ] = {}
-
-        def tell(fact: str, named: CoverageReason | DataGap, candidates: Iterable[int]) -> None:
-            scope = (
-                DataPlatformClient._place_and_time(named, surface, timezone)
-                if isinstance(named, DataGap)
-                else {}
-            )
-            for field_name in ("coverage_ids", "search_execution_ids"):
-                unsaid = frozenset(i for i in candidates if not getattr(cells[i], field_name))
-                for proof in getattr(named, field_name, ()):
-                    if unsaid and (field_name, proof) not in by_name:
-                        told = told_of.setdefault((field_name, proof), {})
-                        told.setdefault(fact, []).append((scope, unsaid))
-
-        settled: dict[int, list[DataGap]] = {}
+        gap_facts: dict[str, dict[str, bool]] = {}
         for gap in blockers.values():
-            if gap.cell_id is not None:
-                for index in by_name.get(("cell_id", gap.cell_id), ()):
-                    settled.setdefault(index, []).append(gap)
             aged = expired(stated_age(gap))  # A gap also dates the evidence it is about.
             facts = {
                 _STALE: aged or gap.reason_code == _STALE_REASON_CODE or gap.gap_kind == "stale",
@@ -4804,49 +4784,123 @@ class DataPlatformClient:
                 or gap.reason_code == _QUARANTINED_REASON_CODE
                 or gap.gap_kind == "quarantined",
             }
-            _, abouts, unlikely = gap_scope(gap)
-            for fact, stated in facts.items():
-                if stated:
-                    tell(fact, gap, abouts[-1][1])
+            # For each fact the gap states, whether its age alone proves it.
+            gap_facts[gap.gap_id] = {
+                fact: aged and fact == _STALE for fact, stated in facts.items() if stated
+            }
+
+        # A reason means the same wherever it is published: one on a cell is about that
+        # cell, and about others resting on what it names or making up its count.
+        # Whatever the code, a severity that denies it explains "ready" says that some
+        # cell cannot be used. An unsettled search only blocks if it says so.
+        declared: list[tuple[int | None, CoverageReason, str, bool]] = [
+            (
+                carrier,
+                reason,
+                _FACT_BY_REASON_CODE.get(reason.code, _WITHDRAWN),
+                reason.severity == "informational"
+                if reason.code in _READY_REASON_CODES
+                else reason.code in _REASON_CODES_OF_NO_CELL and reason.severity != "blocking",
+            )
+            for carrier, reason in (
+                *((None, reason) for reason in surface.readiness_reasons),
+                *((index, reason) for index, cell in enumerate(cells) for reason in cell.reasons),
+            )
+        ]
+
+        # What is said of each piece of evidence, where, and of which cells silent on it.
+        told_of: dict[
+            tuple[str, str], list[tuple[str, dict[str, Any], frozenset[int]]]
+        ] = {}
+        said: list[tuple[str, CoverageReason | DataGap]] = [
+            (fact, gap) for gap in blockers.values() for fact in gap_facts[gap.gap_id]
+        ]
+        for _, reason, fact, about_no_cell in declared:
+            if not about_no_cell:
+                said.append((fact, reason))
+                said.extend((fact, blockers[name]) for name in reason.gap_ids if name in blockers)
+        for fact, named_by in said:
+            scope: dict[str, Any] = {}
+            candidates = everywhere
+            if isinstance(named_by, DataGap):
+                if named_by.cell_id is not None:
+                    continue
+                scope = DataPlatformClient._place_and_time(named_by, surface, timezone)
+                candidates = gap_scope(named_by)[1][-1][1]
+            for field_name in ("coverage_ids", "search_execution_ids"):
+                for proof in getattr(named_by, field_name, ()):
+                    told_of.setdefault((field_name, proof), []).append(
+                        (
+                            fact,
+                            scope,
+                            frozenset(i for i in candidates if not getattr(cells[i], field_name)),
+                        )
+                    )
+
+        places = [DataPlatformClient._place_and_time(cell, surface, timezone) for cell in cells]
+        showing = {
+            _STALE: frozenset(i for i in everywhere if cells[i].freshness_state == "stale"),
+            _UNDATED: frozenset(i for i in everywhere if cells[i].freshness_state == "unknown"),
+            _WITHDRAWN: frozenset(i for i in everywhere if cells[i].readiness != "ready"),
+        }
+        unsaid_by = {
+            field_name: frozenset(i for i in everywhere if not getattr(cells[i], field_name))
+            for field_name in ("coverage_ids", "search_execution_ids")
+        }
+        # The cells silent about each piece that do not show all that is said of it.
+        unlike: dict[tuple[str, str], set[int]] = {
+            named_proof: {
+                index
+                for fact, scope, unsaid in told
+                for index in unsaid - showing[fact]
+                if scope.items() <= places[index].items()
+            }
+            for named_proof, told in told_of.items()
+        }
+
+        def may_rest_on(named: CoverageReason | DataGap) -> frozenset[int]:
+            """The silent cells that may rest on some evidence named, given all said of it."""
+            return frozenset().union(
+                *(
+                    unsaid - unlike.get((field_name, proof), set())
+                    for field_name, unsaid in unsaid_by.items()
+                    for proof in getattr(named, field_name, ())
+                )
+            )
+
+        doubtful: dict[str, frozenset[int]] = {}
+        for gap in blockers.values():
+            # The cells a gap leaves in doubt that cannot be relied on to bear it.
+            named, abouts, unlikely = gap_scope(gap)
+            in_doubt = abouts[-1][1] - named
+            likely = in_doubt.intersection(*(showing[fact] for fact in gap_facts[gap.gap_id]))
+            if gap.coverage_ids or gap.search_execution_ids:
+                likely &= may_rest_on(gap)
+            doubtful[gap.gap_id] = unlikely | (in_doubt - likely)
+
+        for gap in blockers.values():
             claims.extend(
                 _CoverageClaim(
                     fact,
                     "gap",
                     concerned=about,
                     possible=possible,
-                    proven_by_age=aged and fact == _STALE,
+                    proven_by_age=proven,
                     contradicted="cells.readiness:contradicts_declared_gap",
                     unattributed="cells.readiness:unattributed_declared_gap",
                     scope=gap,
-                    unlikely=unlikely,
+                    unlikely=doubtful[gap.gap_id],
                 )
-                for fact, stated in facts.items()
-                if stated
-                for about, possible in abouts
+                for fact, proven in gap_facts[gap.gap_id].items()
+                for about, possible in gap_scope(gap)[1]
             )
 
-        # A reason means the same wherever it is published: one on a cell is about that
-        # cell, and about others resting on what it names or making up its count.
-        declared: list[tuple[int | None, CoverageReason]] = [
-            *((None, reason) for reason in surface.readiness_reasons),
-            *((index, reason) for index, cell in enumerate(cells) for reason in cell.reasons),
-        ]
-        for carrier, reason in declared:
+        for carrier, reason, fact, about_no_cell in declared:
             named = resting_on("coverage_ids", reason.coverage_ids)
             cited = [blockers[gap_id] for gap_id in reason.gap_ids if gap_id in blockers]
             for gap in cited:
                 named |= gap_scope(gap)[0]
-            # Whatever the code, a severity that denies it explains "ready" says that
-            # some cell cannot be used. An unsettled search only blocks if it says so.
-            explains_ready = (
-                reason.code in _READY_REASON_CODES and reason.severity == "informational"
-            )
-            about_no_cell = explains_ready or (
-                reason.code in _REASON_CODES_OF_NO_CELL
-                and reason.code not in _READY_REASON_CODES
-                and reason.severity != "blocking"
-            )
-            if explains_ready:
+            if about_no_cell and reason.code in _READY_REASON_CODES:
                 if reason.code != _WITHHELD_REASON_CODE:
                     continue
                 concerned = named  # The proof it names was withheld, not the cell it is on.
@@ -4860,18 +4914,19 @@ class DataPlatformClient:
             open_to = left_open(reason, lambda index: True)
             if len(cited) < len(reason.gap_ids):
                 open_to.append(everywhere)
-            likely = named.union(*open_to)
-            if reason.coverage_ids:
-                # A cell silent about its proofs may share one that another cell holds.
-                likely |= {i for i, cell in enumerate(cells) if not cell.coverage_ids}
-            elif not reason.gap_ids:
+            # A cell silent about its proofs may rest on one named, even one that another
+            # cell holds, if it shows everything else that is said of that proof.
+            unsaid = unsaid_by["coverage_ids"] if reason.coverage_ids else frozenset()
+            unlikely = unsaid - may_rest_on(reason)
+            likely = named | (unsaid - unlikely)
+            if len(cited) < len(reason.gap_ids) or not (reason.coverage_ids or reason.gap_ids):
                 likely = everywhere
-            possible = likely
+            possible = likely | unsaid
             for gap in cited:
-                _, abouts, unlikely = gap_scope(gap)
-                for _, candidates in abouts:
+                # A cell is affected through a gap only if it shows what the gap says.
+                for _, candidates in gap_scope(gap)[1]:
                     possible |= candidates
-                    likely |= candidates - unlikely
+                    likely |= candidates - doubtful[gap.gap_id]
             # The cell it is on counts as affected unless it rests on other evidence.
             affected = named if carrier is None else named | (likely & {carrier})
             if about_no_cell:
@@ -4879,7 +4934,7 @@ class DataPlatformClient:
             elif affected and count <= len(affected):
                 possible = affected  # The count asks for no other cell.
             claim = _CoverageClaim(
-                _FACT_BY_REASON_CODE.get(reason.code, _WITHDRAWN),
+                fact,
                 "reason",
                 concerned=concerned,
                 possible=possible,
@@ -4893,31 +4948,39 @@ class DataPlatformClient:
             claims.append(claim)
             if about_no_cell:
                 continue
-            tell(claim.fact, reason, everywhere)
             # Each piece of evidence named needs a cell, not just the one that is easiest
             # to find, and so does each place and time of the gaps cited.
             claims.extend(
-                replace(claim, concerned=frozenset(), possible=candidates, count=0)
+                replace(
+                    claim,
+                    concerned=frozenset(),
+                    possible=candidates,
+                    count=0,
+                    unlikely=frozenset() if candidates == everywhere else unlikely,
+                )
                 for candidates in open_to
                 if not (concerned and concerned <= candidates)
             )
-            for gap in cited:
-                _, abouts, unlikely = gap_scope(gap)
-                tell(claim.fact, gap, abouts[-1][1])
-                claims.extend(
-                    replace(
-                        claim,
-                        concerned=about,
-                        possible=candidates,
-                        count=0,
-                        scope=gap,
-                        unlikely=unlikely,
-                    )
-                    for about, candidates in abouts
+            claims.extend(
+                replace(
+                    claim,
+                    concerned=about,
+                    possible=candidates,
+                    # If no listed cell can be affected, an unlisted one at the gap is.
+                    count=int(count > 0 and not possible),
+                    scope=gap,
+                    unlikely=doubtful[gap.gap_id],
                 )
-        for told in told_of.values():
-            for (here, left), (there, right) in product(told.get(_STALE, ()), told.get(_UNDATED, ())):
-                if left & right and DataPlatformClient._may_be_one_cell(here, there):
+                for gap in cited
+                for about, candidates in gap_scope(gap)[1]
+            )
+        for (field_name, proof), told in told_of.items():
+            if (field_name, proof) in by_name:
+                continue
+            stale = [(scope, unsaid) for fact, scope, unsaid in told if fact == _STALE]
+            undated = [(scope, unsaid) for fact, scope, unsaid in told if fact == _UNDATED]
+            for (here, left), (there, right) in product(stale, undated):
+                if left & right and (here.items() <= there.items() or there.items() <= here.items()):
                     # No cell is both, so whichever may rest on it cannot be on offer.
                     claims.append(
                         _CoverageClaim(
@@ -4928,7 +4991,14 @@ class DataPlatformClient:
                             contradicted="cells.readiness:contradicts_disputed_evidence",
                         )
                     )
-        return claims, settled
+        # What a cell says about itself goes before what a gap naming it by ID says.
+        known = [[own] for own in places]
+        for gap in blockers.values():
+            for index in by_name.get(("cell_id", gap.cell_id), ()) if gap.cell_id else ():
+                told_here = DataPlatformClient._place_and_time(gap, surface, timezone)
+                own = places[index]
+                known[index].append({k: v for k, v in told_here.items() if k not in own})
+        return claims, known
 
     @staticmethod
     def _coverage_claim_violations(surface: CoverageSurface, *, unpublished: int) -> list[str]:
@@ -4965,7 +5035,7 @@ class DataPlatformClient:
             _WITHDRAWN: frozenset(range(len(surface.cells))) - offered,
         }
         violations: list[str] = []
-        claims, settled = DataPlatformClient._coverage_claims(surface, blockers, timezone)
+        claims, known = DataPlatformClient._coverage_claims(surface, blockers, timezone)
         counted = dict.fromkeys(bearers, 0)
         scoped: list[tuple[str, frozenset[int], dict[str, Any]]] = []
         in_question = False
@@ -4979,11 +5049,14 @@ class DataPlatformClient:
             if not (claim.concerned <= bearers[claim.fact]):
                 violations.append(claim.contradicted)
             else:
-                if claim.scope is not None and claim.scope.cell_id is None and possible:
+                if claim.scope is not None and (
+                    claim.count > 0 or (possible and claim.scope.cell_id is None)
+                ):
                     scope = DataPlatformClient._place_and_time(claim.scope, surface, timezone)
                     scoped.append((claim.fact, bearing, scope))
                 if bearing != possible:
-                    in_question = in_question or claim.scope is not None
+                    doubted = (possible - bearing) & offered
+                    in_question = in_question or (claim.scope is not None and bool(doubted))
                     needed = max(needed, 1)
                 elif possible:
                     # No cell on offer is in question; the count alone must add up.
@@ -5018,18 +5091,9 @@ class DataPlatformClient:
             violations.append("freshness.stale_cell_count:understates_stale_cells")
 
         if in_question or unattributed:
-            known: dict[int, list[dict[str, Any]]] = {}
-            for index, cell in enumerate(surface.cells):
-                # What a cell says about itself goes before what a gap naming it says.
-                own = DataPlatformClient._place_and_time(cell, surface, timezone)
-                told = [
-                    DataPlatformClient._place_and_time(gap, surface, timezone)
-                    for gap in settled.get(index, ())
-                ]
-                known[index] = [
-                    own,
-                    *({name: scope[name] for name in scope.keys() - own.keys()} for scope in told),
-                ]
+            if not in_question:
+                # Gaps that no cell on offer can be about only need the cells they lack.
+                scoped = [claim for claim in scoped if not claim[1]]
             if not DataPlatformClient._claims_fit_cells(scoped, known, counted, unpublished):
                 violations.extend(unattributed or ["cells.readiness:unattributed_declared_gap"])
         return list(dict.fromkeys(violations))
