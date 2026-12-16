@@ -572,6 +572,27 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 run["status"] = "completed"
                 for _round in range(3):
                     self.tick(runtime)
+                # The finding waits, once, for Orchestrator's decision on the
+                # original card (worker_failure_policy.reassign_tasks_after_review_churn).
+                state = ai_status.load_state()
+                task = ai_status.get_task(state, self.TASK)
+                self.assertEqual((task["status"], task["waiting_for"], task["owner"]), ("blocked", "Orchestrator", self.OWNER))
+                self.assertEqual(sum(h["task_id"] == self.TASK and h["to"] == "Orchestrator" for h in state["handoffs"]), 1)
+                self.assertEqual(sum(b["task_id"] == self.TASK and b["status"] == "open" for b in state["blockers"]), 1)
+                self.assertEqual(self.agents(self.TASK), [self.OLD])
+
+                # The decision is a native Orchestrator note; the deployed decision
+                # layer then releases the card (it lives outside this repository).
+                self.command("Orchestrator", "note", self.TASK, f"{self.OWNER} fixes the finding")
+                self.edit(lambda state, task: (
+                    task.update(status="in_progress"), task.pop("waiting_for", None),
+                    [b.update(status="resolved", resolved_at=ai_status.iso_now())
+                     for b in state["blockers"] if b["task_id"] == self.TASK and b["status"] == "open"],
+                    [h.update(status="done", resolved_at=ai_status.iso_now())
+                     for h in state["handoffs"] if h["task_id"] == self.TASK and h["to"] == "Orchestrator"],
+                ))
+                for _round in range(3):
+                    self.tick(runtime)
                 self.assertEqual(self.agents(self.TASK), [self.OLD, self.OWNER])
                 self.assertNotIn((self.TASK, self.OLD), {row[:2] for row in self.queued()})
 
