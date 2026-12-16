@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+from modules.netplan.application.production import NETPLAN_PRODUCTION_SOLVER_VERSION
 from tests.e2e import test_live_business_journeys as fixtures
 
 
@@ -2678,10 +2679,10 @@ def test_expansion_split_scenario_and_production_solver_versions_pass_full_gate(
     assert set(receipt["summary"]["statuses"].values()) == {"PASSED"}
     expansion = receipt["journeys"]["expansion"]
     assert expansion["captured"]["scenario_solver_version"] == "netplan-ortools-mip-v1"
-    assert expansion["captured"]["solve_solver_version"] == "netplan-ortools-cp-sat-v2"
-    assert expansion["captured"]["solve_authoritative_contract_version"] == "netplan-ortools-cp-sat-v2"
+    assert expansion["captured"]["solve_solver_version"] == NETPLAN_PRODUCTION_SOLVER_VERSION
+    assert expansion["captured"]["solve_authoritative_contract_version"] == NETPLAN_PRODUCTION_SOLVER_VERSION
     assert expansion["after"]["state"]["solver_version"] == "netplan-ortools-mip-v1"
-    assert expansion["after"]["state"]["solve.result.solver_version"] == "netplan-ortools-cp-sat-v2"
+    assert expansion["after"]["state"]["solve.result.solver_version"] == NETPLAN_PRODUCTION_SOLVER_VERSION
     assert expansion["after"]["state"]["solve.result.solver_status"] == "optimal"
     assert expansion["after"]["state"]["solve.result.infeasible"] is False
     assert fixtures.failing_checks(receipt) == set()
@@ -2974,6 +2975,9 @@ def test_expansion_missing_or_non_production_execution_metadata_blocks_before_ui
                     resp.payload["store"]["netPlanScenarios"][0][
                         "solverVersion"
                     ] = "netplan-ortools-mip-v1"
+                    resp.payload["auditEvent"]["metadata"][
+                        "solverVersion"
+                    ] = "netplan-ortools-mip-v1"
                 return resp
             resp = deepcopy(super().request(method, path, **kwargs))
             if (
@@ -2990,11 +2994,7 @@ def test_expansion_missing_or_non_production_execution_metadata_blocks_before_ui
     receipt, web, _ = fixtures.run(NonProdSolveWeb(), ui=ui)
     expansion = receipt["journeys"]["expansion"]
     assert expansion["status"] == "FAILED"
-    expected_check = (
-        "write:solve:fresh_projection"
-        if fault == "remove_exec_meta_on_solved_get"
-        else "write:solve:projection_validity"
-    )
+    expected_check = "write:solve:fresh_projection"
     assert expansion["first_failure"]["check"] == expected_check
     assert ui.calls == []
     assert not any(
