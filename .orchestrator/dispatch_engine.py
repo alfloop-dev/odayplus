@@ -4,6 +4,7 @@ from __future__ import annotations
 # ruff: noqa: F821
 
 import re
+from functools import cached_property
 from typing import Any
 
 import ai_status as runtime_ai_status
@@ -2286,14 +2287,10 @@ def agent_dispatch_loads(
     active_statuses: set[str],
 ) -> dict[str, list[int]]:
     loads: dict[str, list[int]] = {}
-    active_event_ids: set[str] = set()
 
     for worker in state.get("workers", {}).values():
         if not worker_counts_as_active_capacity(config, worker, active_statuses):
             continue
-        event_id = str(worker.get("queue_event_id") or "")
-        if event_id:
-            active_event_ids.add(event_id)
         reason = str(worker.get("request_snapshot", {}).get("reason") or "")
         priority = dispatch_reason_priority(reason)
         if priority is None:
@@ -2307,7 +2304,9 @@ def agent_dispatch_loads(
             continue
         loads.setdefault(agent_name, []).append(priority)
 
-    for event, takeable in _pending_dispatch_events(config, state):
+    # Load is the queued work itself, so a wake the prune has yet to drop still
+    # counts here; only a retry whose lease is refused is no load on anyone.
+    for event, takeable in _pending_dispatch_events(config, state, including_stale=True):
         if not takeable:
             continue
         reason = str(event.get("reason") or "")
@@ -2545,11 +2544,36 @@ def _persisted_provider_report(config: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
-def _pending_dispatch_events(config, state, task_map=None):
-    """Unheld events the native prune keeps, and whether preparation can lease.
+def _worktree_lease_refusal(
+    config: dict[str, Any], state: dict[str, Any], task: dict[str, Any], reason: str, target_agent: str | None
+) -> str | None:
+    """The lease half of `takeover_readiness`; see there."""
+    try:
+        request = DeliveryRequest(
+            agent_id=normalize_agent_id(str(target_agent or "")),
+            provider="",
+            delivery_mode="",
+            message="",
+            task_id=str(task.get("id") or ""),
+            reason=reason,
+            context_files=required_execution_context_files(str(task.get("id") or "")),
+            metadata={"task": task},
+        )
+        return worker_workspace.worker_workspace_lease_refusal(config, state, request, target_agent=target_agent)
+    except Exception as exc:
+        # The launch fails closed on an unreadable record or checkout; so does
+        # the question, rather than taking the whole poll down with it.
+        return f"Worker workspace judgement failed closed: {type(exc).__name__}: {exc}"
 
-    A refused retry still serves its task (no duplicate wake), but reserves no
-    physical process. This is shared by selection and priority interruption.
+
+def _pending_dispatch_events(config, state, task_map=None, *, including_stale=False):
+    """Undelivered queue events, each with whether its target could lease it now.
+
+    No active worker holds them and no record has finished them. By default
+    these are the events the native prune keeps; `including_stale` also yields
+    the orphaned or stale wakes it is about to drop. A retry whose lease is
+    refused still serves its task (no duplicate wake) but holds no physical
+    process: `takeable` is False for it.
     """
     try:
         events = load_event_queue(config)
@@ -2565,32 +2589,30 @@ def _pending_dispatch_events(config, state, task_map=None):
         event_id = str(event.get("event_id") or "")
         if not event_id:
             continue
-        related = [w for w in (state.get("workers") or {}).values() if w.get("queue_event_id") == event_id]
         holders = queue_event_holders(state, event_id)
         if any(worker_counts_as_active_capacity(config, w, active_statuses) for w in holders):
             continue
         record = records.get(event_id, {})
-        if record.get("status") in {"completed", "failed"} or queue_event_is_orphaned(config, event, record, related):
+        if record.get("status") in {"completed", "failed"}:
             continue
-        if _supervisor_module().stale_dispatch_skip_message(config, event, task_map):
-            continue
+        if not including_stale:
+            related = [w for w in (state.get("workers") or {}).values() if w.get("queue_event_id") == event_id]
+            if queue_event_is_orphaned(config, event, record, related):
+                continue
+            if _supervisor_module().stale_dispatch_skip_message(config, event, task_map):
+                continue
         task = task_map.get(str(event.get("task_id") or ""))
         target = str(event.get("target_display_name") or display_name_for(config, event.get("target_agent")))
-        takeable = task is None or worktree_takeover_refusal(
+        takeable = task is None or _worktree_lease_refusal(
             config, state, task, str(event.get("reason") or ""), target
         ) is None
         yield event, takeable
 
 
-def _available_dispatch_slots(config, state, agent_id, provider_report=None, *, pending=None):
-    """Run native admission and physical-slot selection against virtual leases.
-
-    Never infer admission from a refusal string or the number of configured
-    slots: disabled/paused slots and shared pool quotas still apply. The
-    virtual worker map is local; no queue, worker or worktree lease is changed.
-    """
+def _available_dispatch_slots(config, state, agent_id, provider_report, pending):
+    """The slot half of `takeover_readiness`; see there."""
     if not ready_dispatch_settings(config).get("enabled", True):
-        return []
+        return ()
     active_statuses = active_worker_statuses(config)
     virtual = {**state, "workers": dict(state.get("workers") or {})}
 
@@ -2625,7 +2647,65 @@ def _available_dispatch_slots(config, state, agent_id, provider_report=None, *, 
         if slot is None:
             break
         slots.append(slot)
-    return slots
+    return tuple(slots)
+
+
+class TakeoverReadiness:
+    """Whether `target_agent` could start `task` right now; see `takeover_readiness`.
+
+    Each half is computed on first read, so a caller pays only for what it asks.
+    """
+
+    def __init__(self, config, state, target_agent, task, reason, provider_report, pending) -> None:
+        self._args = (config, state, target_agent, task, reason, provider_report, pending)
+
+    @cached_property
+    def lease_refusal(self) -> str | None:
+        """Why the target could not take the task's branch, worktree and lease now; None if it could."""
+        config, state, target_agent, task, reason, _report, _pending = self._args
+        return None if task is None else _worktree_lease_refusal(config, state, task, reason, target_agent)
+
+    @cached_property
+    def free_slots(self) -> tuple[str, ...]:
+        """The dispatch slots the target could start a worker in now, after every takeable pending wake."""
+        config, state, target_agent, _task, _reason, report, pending = self._args
+        return _available_dispatch_slots(config, state, target_agent, report, pending)
+
+
+@_entrypoint
+def takeover_readiness(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    target_agent: str | None,
+    task: dict[str, Any] | None = None,
+    reason: str = "",
+    *,
+    provider_report: dict[str, Any] | None = None,
+    pending: list[tuple[dict[str, Any], bool]] | None = None,
+) -> TakeoverReadiness:
+    """The one read-only judgement of whether a slot can be handed to a task.
+
+    Priority preemption, the dispatcher's capacity and candidate choice, the
+    occupancy of queued retries and the helper-lease fallback all ask this,
+    so none of them can decide a takeover the others would refuse:
+
+    - `lease_refusal`: what `prepare_worker_workspace` would refuse for this
+      task and agent now -- branch, checkout, commits, locks, protection, the
+      configuration writes a new checkout needs -- or None. It reads the
+      canonical record under the fleet's worktree root; without either the
+      takeover cannot be confirmed, and an unconfirmed takeover is a refusal.
+      Nothing but the checkout, branch and commits themselves changes it: not
+      an elapsed retry window, not a reassignment.
+    - `free_slots`: the native admission and physical-slot selection, run
+      against virtual leases for every pending wake whose own lease is not
+      refused. Paused, disabled and shared-pool limits apply as they do at
+      dispatch; a refused retry that has not started holds no slot.
+
+    It never fetches, writes a checkout or its index, records or clears a
+    lease block, or changes the queue or worker map, so it may be asked every
+    poll while another worker still holds the slot.
+    """
+    return TakeoverReadiness(config, state, target_agent, task, reason, provider_report, pending)
 
 
 def _helper_dispatch_eligible(
@@ -2780,10 +2860,10 @@ def higher_priority_ready_task_exists(
             candidate_priority = 4
             # Helpers are a last resort, not a reason to end a worker while
             # the eligible owner can take the card in an already free slot.
-            owner_id = normalize_agent_id(str(task.get(owner_field) or ""))
-            if agent_can_take_task(config, str(task.get(owner_field) or ""), task, role=ROLE_OWNER) and _available_dispatch_slots(
-                config, effective_state, owner_id, report, pending=pending
-            ):
+            owner = str(task.get(owner_field) or "")
+            if agent_can_take_task(config, owner, task, role=ROLE_OWNER) and takeover_readiness(
+                config, effective_state, normalize_agent_id(owner), provider_report=report, pending=pending
+            ).free_slots:
                 continue
         # The other half of the dispatcher's own gate: role/provider policy,
         # disabled and sidecar-only agents. `dispatch_priority_for_task` answers
@@ -2815,7 +2895,9 @@ def higher_priority_ready_task_exists(
     served_task_ids = {task_id for task_id, _agent in served_task_agents}
     served_task_ids.update(str(event.get("task_id")) for event, _takeable in pending if event.get("task_id"))
     unserved_higher_priority = higher_priority_task_ids - served_task_ids
-    free_slots = len(_available_dispatch_slots(config, effective_state, logical_agent_id, report, pending=pending))
+    free_slots = len(
+        takeover_readiness(config, effective_state, logical_agent_id, provider_report=report, pending=pending).free_slots
+    )
     if len(unserved_higher_priority) <= free_slots:
         return False
     worker_run_id = str(worker.get("run_id") or "")
@@ -2827,7 +2909,9 @@ def higher_priority_ready_task_exists(
             if other is not worker and not (worker_run_id and str(other.get("run_id") or run_id) == worker_run_id)
         },
     }
-    if len(_available_dispatch_slots(config, freed_state, logical_agent_id, report, pending=pending)) <= free_slots:
+    if len(
+        takeover_readiness(config, freed_state, logical_agent_id, provider_report=report, pending=pending).free_slots
+    ) <= free_slots:
         return False
     # The worktree half of the dispatcher's gate. A candidate the workspace
     # preparation would refuse (uncommitted changes, an unfinished git
@@ -2839,9 +2923,9 @@ def higher_priority_ready_task_exists(
     takeable = 0
     for task_id in sorted(unserved_higher_priority):
         if (
-            worktree_takeover_refusal(
-                config, effective_state, task_map[task_id], candidate_reasons[task_id], agent_name
-            )
+            takeover_readiness(
+                config, effective_state, agent_name, task_map[task_id], candidate_reasons[task_id]
+            ).lease_refusal
             is None
         ):
             takeable += 1
@@ -3124,70 +3208,6 @@ def _worktree_lease_block_entry(state: dict[str, Any] | None, task: dict[str, An
 
 
 @_entrypoint
-def worktree_takeover_refusal(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    task: dict[str, Any],
-    reason: str,
-    target_agent: str | None,
-) -> str | None:
-    """Why this agent could not lease the task's worktree now, or None.
-
-    This is the one worktree-takeover judgement shared by dispatch and by
-    priority preemption: the read-only half of the preparation every launch
-    runs. It needs no recorded block, so a candidate is confirmed before the
-    first worker is ended for it, and nothing but the checkout, branch and
-    commits themselves changes its answer -- not an elapsed retry window, and
-    not a reassignment.
-
-    Branch, commit and protection come from the canonical record, under the
-    fleet's worktree root. Without either the takeover cannot be confirmed, and
-    an unconfirmed takeover is a refusal: the running worker keeps its slot.
-    """
-    try:
-        request = DeliveryRequest(
-            agent_id=normalize_agent_id(str(target_agent or "")),
-            provider="",
-            delivery_mode="",
-            message="",
-            task_id=str(task.get("id") or ""),
-            reason=reason,
-            context_files=required_execution_context_files(str(task.get("id") or "")),
-            metadata={"task": task},
-        )
-        return worker_workspace.worker_workspace_lease_refusal(config, state, request, target_agent=target_agent)
-    except Exception as exc:
-        # The launch fails closed on an unreadable record or checkout; so does
-        # the question, rather than taking the whole poll down with it.
-        return f"Worker workspace judgement failed closed: {type(exc).__name__}: {exc}"
-
-
-@_entrypoint
-def unrepaired_worktree_lease_block(
-    state: dict[str, Any] | None,
-    task: dict[str, Any],
-    reason: str,
-    *,
-    config: dict[str, Any] | None = None,
-    target_agent: str | None = None,
-) -> dict[str, Any] | None:
-    """The recorded lease block on this task that is not verified repaired.
-
-    Verified means the workspace preparation would accept the task now. Without
-    the config that names the repository and branch nothing can be verified, so
-    the block stands and only its retry window or signature can expire it.
-    """
-    entry = _worktree_lease_block_entry(state, task)
-    if entry is None:
-        return None
-    if config is not None and (
-        worktree_takeover_refusal(config, state or {}, task, reason, target_agent) is None
-    ):
-        return None
-    return entry
-
-
-@_entrypoint
 def worktree_block_still_matches_dispatch(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -3218,7 +3238,10 @@ def worktree_block_still_matches_dispatch(
         return False
     if str(entry.get("dispatch_signature") or "") != ready_dispatch_signature(task, reason, task_map):
         return False
-    if unrepaired_worktree_lease_block(state, task, reason, config=config, target_agent=target_agent) is None:
+    # Verified repaired means the workspace preparation would accept the task
+    # now. Without the config that names the repository and branch nothing can
+    # be verified, so the block stands and only its window or signature expire it.
+    if config is not None and takeover_readiness(config, state, target_agent, task, reason).lease_refusal is None:
         return False
     if entry.get("escalated"):
         # An escalated block retries on a much longer window -- it does not stop.
@@ -3688,7 +3711,9 @@ def dispatch_ready_tasks(
         quota_used = active_quota_counts.get(quota_group, 0) + pending_quota_counts.get(quota_group, 0)
         if quota_limit is not None and quota_group and quota_used >= quota_limit:
             continue
-        available_agent_slots = len(_available_dispatch_slots(config, state, agent_id, provider_report))
+        available_agent_slots = len(
+            takeover_readiness(config, state, agent_id, provider_report=provider_report).free_slots
+        )
         if available_agent_slots <= 0:
             continue
         if quota_limit is not None and quota_group:
@@ -4119,7 +4144,7 @@ def dispatch_ready_tasks(
                 # does the first go out, as its ordinary retry attempt.
                 for candidate in candidates:
                     if (
-                        worktree_takeover_refusal(config, state, candidate[3], candidate[4], target_agent)
+                        takeover_readiness(config, state, target_agent, candidate[3], candidate[4]).lease_refusal
                         is None
                     ):
                         chosen = candidate

@@ -7049,9 +7049,9 @@ def test_asking_about_a_checkout_leaves_its_index_unwritten(tmp_path: Path) -> N
         fleet._native(),
         mock.patch.object(common, "write_task_brief", side_effect=AssertionError("read-only probe generated context")),
     ):
-        refusal = dispatch_engine.worktree_takeover_refusal(
-            fleet.config, fleet.state, fleet.candidate, REASON_OWNED_IN_PROGRESS, "Codex2"
-        )
+        refusal = dispatch_engine.takeover_readiness(
+            fleet.config, fleet.state, "Codex2", fleet.candidate, REASON_OWNED_IN_PROGRESS
+        ).lease_refusal
 
     assert refusal is None
     assert fleet.index_bytes(fleet.worktree) == before
@@ -7347,9 +7347,9 @@ def test_a_base_merge_a_moved_mtime_alone_does_not_hold_up_ends_one_worker(tmp_p
     worker = fleet.occupy("Codex2")
 
     with fleet._native():
-        refusal = dispatch_engine.worktree_takeover_refusal(
-            fleet.config, fleet.state, fleet.candidate, REASON_OWNED_IN_PROGRESS, "Codex2"
-        )
+        refusal = dispatch_engine.takeover_readiness(
+            fleet.config, fleet.state, "Codex2", fleet.candidate, REASON_OWNED_IN_PROGRESS
+        ).lease_refusal
     assert refusal is None
     assert fleet.index_bytes(fleet.worktree) == before
 
