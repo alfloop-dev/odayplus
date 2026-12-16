@@ -535,6 +535,10 @@ def process_queue(
             changed = True
             continue
         request_provider = getattr(request, "provider", event.get("provider"))
+        if pending_dispatch_failure(state, task_map.get(event.get("task_id")), event.get("target_agent")):
+            record.update(status="failed", processed_at=utc_now(), error="Awaiting Supervisor decision")
+            changed = True
+            continue
         pause_entry = current_provider_dispatch_pause(state, request_provider, config)
         if pause_entry:
             pause_summary = str(pause_entry.get("summary") or pause_entry.get("reason") or "capacity guardrail active.")
@@ -798,7 +802,7 @@ def process_queue(
                 "task_id": request_task_id,
                 "queue_event_id": event_id,
                 "run_id": record.get("run_id"),
-                "retry_count": max(0, int(record.get("attempt_count", 0)) - 1),
+                "request_snapshot": request_snapshot(request),
             }
             failure_reason = str(outcome or "")
             failure = classify_worker_failure(config, failure_worker, failure_reason)
@@ -809,7 +813,7 @@ def process_queue(
                 reason=failure_reason,
                 failure_kind=str(failure.get("kind") or ""),
             )
-            failure_count = record_task_failure_streak(
+            record_task_failure_streak(
                 state,
                 failure_worker,
                 failure_reason,
@@ -830,68 +834,6 @@ def process_queue(
                 )
             if is_terminal_quota_failure_kind(failure_kind):
                 fence_account_pool_workers(config, state, failure_worker, failure_reason)
-            if is_retryable_capacity_failure_kind(failure_kind):
-                retry = worker_retry_settings(config, request_provider)
-                retry_count = int(record.get("retry_count", 0))
-                max_attempts = int(retry.get("max_attempts", 5))
-                if retry_count < max_attempts:
-                    schedule_queue_event_retry(
-                        config,
-                        record,
-                        provider=request_provider,
-                        reason=failure_summary.get("summary") or failure_reason,
-                    )
-                    write_activity_log(
-                        config,
-                        {
-                            "type": "dispatch_retry_scheduled",
-                            "provider": request_provider,
-                            "task_id": request_task_id,
-                            "queue_event_id": event_id,
-                            "message": (
-                                f"Transient dispatch failure detected ({failure.get('label')}); "
-                                f"retry {record.get('retry_count')} scheduled at {record.get('next_retry_at')}: "
-                                f"{failure_summary.get('summary') or failure_reason}"
-                            ),
-                            "next_retry_at": record.get("next_retry_at"),
-                            "raw_ref": raw_ref,
-                        },
-                    )
-                    changed = True
-                    continue
-            preserve_owner_for_pool_fallback = (
-                is_terminal_quota_failure_kind(failure_kind)
-                and antigravity_pool_fallback_available(config, request_provider)
-            )
-            reassigned_to = None
-            if not preserve_owner_for_pool_fallback:
-                reassigned_to = maybe_reassign_task_after_worker_failure(
-                    config,
-                    state,
-                    failure_worker,
-                    failure_summary.get("summary") or failure_reason,
-                    terminal=True,
-                    force=is_terminal_quota_failure_kind(failure_kind),
-                    failure_count=failure_count,
-                )
-            if reassigned_to:
-                record["status"] = "completed"
-                record["processed_at"] = utc_now()
-                record["error"] = failure_summary.get("summary") or ""
-                if raw_ref:
-                    record["raw_ref"] = raw_ref
-                changed = True
-                continue
-            if preserve_owner_for_pool_fallback:
-                _reset_queue_record_for_redispatch(
-                    record,
-                    reason=(
-                        f"{failure_summary.get('summary') or failure_reason}; "
-                        "retrying same Antigravity owner on fallback model pool"
-                    ),
-                )
-                changed = True
-                continue
             record["status"] = "failed"
             record["error"] = failure_summary.get("summary") or outcome
             if raw_ref:
@@ -944,7 +886,6 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
     now = datetime.now(UTC)
     if provider_report is None:
         provider_report = load_provider_report(config)
-    changed = retry_due_workers(config, state, provider_report, now) or changed
     poll_counts = {
         "marker_updates": 0,
         "lease_refreshes": 0,
@@ -1283,21 +1224,13 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         ):
             changed = True
             continue
-        if not runner_reports_failure and manual_pending_inbox_can_auto_redeliver(
-            config, state, provider_report, worker
-        ):
-            changed = (
-                requeue_stale_manual_pending_worker(
-                    config,
-                    state,
-                    worker,
-                    reason=(
-                        "Cleared stale file_inbox/manual_pending worker after provider auto-delivery became available; "
-                        "queue event returned to queued for redispatch."
-                    ),
-                )
-                or changed
-            )
+        if (worker.get("status") == "manual_pending" and not alive and not runner_reports_failure
+                and worker.get("mode") == "file_inbox" and worker.get("run_id")
+                and not pending_by_run.get(worker["run_id"])
+                and task_map.get(worker.get("task_id"), {}).get("supervisor_retry") == worker["run_id"]):
+            changed = requeue_stale_manual_pending_worker(
+                config, state, worker, reason="Supervisor requested a fresh dispatch."
+            ) or changed
             continue
         dispatched_task = worker_dispatch_task_snapshot(worker)
         dispatched_claim = dispatched_task.get("helper_execution_lease")
@@ -1510,13 +1443,6 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         # failure that triggered the fallback -- replaying it would re-streak the
         # task and can reassign it away from the successor that is running now.
         if str(worker.get("status") or "").lower() in HANDED_OFF_WORKER_STATUSES:
-            continue
-        if not alive and model_rotation.has_dispatch_cooldown_wait(worker):
-            # retry_due_workers owns this pre-launch environmental wait. The
-            # dead parent's log/exit marker describes the *original* failure,
-            # already charged to its budget, not a new inference attempt.
-            # Keep assignment/orphan reconciliation above active while never
-            # replaying that failure or replacing the pool-reset deadline.
             continue
         pending = pending_by_run.get(worker["run_id"], [])
         resolved = resolved_by_run.get(worker["run_id"], [])
@@ -1833,7 +1759,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 reason=failure_reason,
                 failure_kind=str(failure.get("kind") or ""),
             )
-            failure_count = record_task_failure_streak(
+            record_task_failure_streak(
                 state,
                 worker,
                 failure_reason,
@@ -1859,7 +1785,6 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 )
             if is_terminal_quota_failure_kind(failure_kind):
                 fence_account_pool_workers(config, state, worker, failure_reason)
-            if is_terminal_quota_failure_kind(failure_kind):
                 # `fence_account_pool_workers` skips the triggering run, so this
                 # is the one worker in the fenced pool that never received the
                 # deferred handoff its siblings get. Changing the canonical owner
@@ -1869,7 +1794,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 # below marks the event completed, so no later poll comes back for
                 # it. Fence it exactly like a sibling instead and let the
                 # `pending_fence` path in `poll_workers` / `reconcile_runtime_on_boot`
-                # preserve, reseal and transfer once the writers are confirmed dead.
+                # preserve the worktree once the writers are confirmed dead.
                 if worker_writers_are_alive(worker):
                     terminate_worker_writers(worker)
                 if worker_writers_are_alive(worker):
@@ -1886,70 +1811,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     worker["last_event_at"] = utc_now()
                     changed = True
                     continue
-                reassigned_to = None
-                if not antigravity_pool_fallback_available(
-                    config, str(worker.get("provider") or worker.get("agent_id") or "")
-                ):
-                    reassigned_to = maybe_reassign_task_after_worker_failure(
-                        config,
-                        state,
-                        worker,
-                        failure_summary.get("summary") or failure_reason,
-                        terminal=True,
-                        force=True,
-                        failure_count=failure_count,
-                    )
-                if reassigned_to:
-                    worker["status"] = "reassigned"
-                    worker["reassigned_to"] = reassigned_to
-                    worker["last_error"] = failure_summary.get("summary") or failure_reason
-                    worker["last_error_raw_ref"] = raw_ref
-                    worker["last_event_at"] = utc_now()
-                    finalize_queue_event_record(config, state, worker, "completed")
-                    changed = True
-                    continue
-                worker["status"] = "failed"
-                worker["last_error"] = failure_summary.get("summary") or failure_reason
-                worker["last_error_raw_ref"] = raw_ref
-                worker["last_event_at"] = utc_now()
-                write_activity_log(
-                    config,
-                    {
-                        "type": "worker_failed",
-                        "provider": worker.get("provider"),
-                        "task_id": worker.get("task_id"),
-                        "message": failure_summary.get("summary") or failure_reason,
-                        "worker_run_id": worker["run_id"],
-                        "pr_url": worker.get("pr_url"),
-                        "session_url": worker.get("session_url"),
-                        "raw_ref": raw_ref,
-                    },
-                )
-                finalize_queue_event_record(config, state, worker, "failed", failure_reason)
-                changed = True
-                continue
-            if is_transient_worker_failure(config, worker, failure_reason):
-                handled, retry_changed = maybe_trigger_retry_or_fallback(config, state, provider_report, worker, failure_reason)
-                if handled:
-                    changed = changed or retry_changed
-                    continue
-            reassigned_to = maybe_reassign_task_after_worker_failure(
-                config,
-                state,
-                worker,
-                failure_summary.get("summary") or failure_reason,
-                terminal=True,
-                failure_count=failure_count,
-            )
-            if reassigned_to:
-                worker["status"] = "reassigned"
-                worker["reassigned_to"] = reassigned_to
-                worker["last_error"] = failure_summary.get("summary") or failure_reason
-                worker["last_error_raw_ref"] = raw_ref
-                worker["last_event_at"] = utc_now()
-                finalize_queue_event_record(config, state, worker, "completed")
-                changed = True
-                continue
+
             worker["status"] = "failed"
             worker["last_error"] = failure_summary.get("summary") or failure_reason
             worker["last_error_raw_ref"] = raw_ref
@@ -2092,44 +1954,17 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     record_unsealed_worker_handoff(config, state, worker, current_task, handoff_seal)
                     block = ((state.get("worker_worktrees") or {}).get("handoff_blocks") or {}).get(worker.get("task_id"))
                     rejection_count = int((block or {}).get("rejection_count", 1))
-                    max_rejections = int(
-                        (config.get("worker_reassignment") or {}).get("after_attempts", 2)
-                    )
                     record_task_failure_streak(
                         state,
                         worker,
                         f"Handoff seal rejected: {handoff_seal.reason}: {handoff_seal.detail}",
                         failure_kind="handoff_seal_rejected",
                     )
-                    if rejection_count > max_rejections:
-                        worker["status"] = "failed"
-                        worker["last_event_at"] = utc_now()
-                        worker["progress_outcome"] = "handoff_seal_rejected"
-                        worker["last_error"] = (
-                            f"Handoff seal rejected repeated {rejection_count} times exceeding limit "
-                            f"({max_rejections}): {handoff_seal.reason}: {handoff_seal.detail}"
-                        )
-                        finalize_queue_event_record(config, state, worker, "failed", worker["last_error"])
-                        write_activity_log(
-                            config,
-                            {
-                                "type": "worker_handoff_rejected",
-                                "provider": worker.get("provider"),
-                                "task_id": worker.get("task_id"),
-                                "message": worker["last_error"],
-                                "worker_run_id": worker.get("run_id"),
-                                "handoff_reason": handoff_seal.reason,
-                                "handoff_detail": handoff_seal.detail,
-                                "rejection_count": rejection_count,
-                            },
-                        )
-                        changed = True
-                        continue
-                    worker["status"] = "completed"
+                    worker["status"] = "failed"
                     worker["last_event_at"] = utc_now()
                     worker["progress_outcome"] = "handoff_seal_rejected"
                     worker["last_error"] = f"Handoff seal rejected: {handoff_seal.reason}: {handoff_seal.detail}"
-                    finalize_queue_event_record(config, state, worker, "completed", worker["last_error"])
+                    finalize_queue_event_record(config, state, worker, "failed", worker["last_error"])
                     write_activity_log(
                         config,
                         {
@@ -2181,32 +2016,12 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 finalize_queue_event_record(config, state, worker, "completed")
             elif task_status in redispatch_statuses:
                 failure_reason = NO_PROGRESS_WORKER_EXIT_REASON
-                failure_count = record_task_failure_streak(
+                record_task_failure_streak(
                     state,
                     worker,
                     failure_reason,
                     failure_kind="no_progress",
                 )
-                generic_threshold = max(1, int(provider_guardrail_settings(config).get("generic_exit_reassign_after", 2)))
-                reassigned_to = None
-                if failure_count >= generic_threshold:
-                    reassigned_to = maybe_reassign_task_after_worker_failure(
-                        config,
-                        state,
-                        worker,
-                        failure_reason,
-                        terminal=True,
-                        force=True,
-                        failure_count=failure_count,
-                    )
-                if reassigned_to:
-                    worker["status"] = "reassigned"
-                    worker["reassigned_to"] = reassigned_to
-                    worker["last_error"] = failure_reason
-                    worker["last_event_at"] = utc_now()
-                    finalize_queue_event_record(config, state, worker, "completed")
-                    changed = True
-                    continue
                 worker["status"] = "failed"
                 worker["last_event_at"] = utc_now()
                 worker["last_error"] = failure_reason

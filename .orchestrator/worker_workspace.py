@@ -1952,12 +1952,6 @@ def sealed_owner_continuation_allowed(
     record = ((state.get("worker_worktrees") or {}).get("handoff_blocks") or {}).get(task_id)
     if not isinstance(record, dict):
         return False, "no_handoff_block"
-    rejection_count = int(record.get("rejection_count", 1))
-    max_rejections = int(
-        (config.get("worker_reassignment") or {}).get("after_attempts", 2)
-    )
-    if rejection_count > max_rejections:
-        return False, f"unsealed_handoff_limit_exceeded (repeated {rejection_count} times)"
     schema = config.get("schema") if isinstance(config.get("schema"), dict) else {}
     owner = str((task or {}).get(schema.get("assignee_field", "owner")) or "")
     if not owner or normalize_agent_id(owner) != normalize_agent_id(str(target_agent or "")):
