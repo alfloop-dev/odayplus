@@ -8765,3 +8765,45 @@ def test_raw_unsealed_historical_two_passed_receipt_cannot_pass_full_or_dev_admi
     assert dev_admin_report["full_acceptance"]["status"] == "NOT_ADMITTED"
     assert dev_admin_report["full_acceptance"]["status"] != "PASSED"
     assert dev_admin_report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_simulated_seven_role_invitation_verification_cannot_claim_full_acceptance() -> None:
+    scope, env, readback = fixtures.simulated_six_journey_inputs()
+    receipt, web, api = fixtures.run(
+        scope=scope,
+        environ=env,
+        evidence_class="SIMULATED",
+        identity_provenance=readback,
+    )
+    assert web.calls == api.calls == []
+    assert receipt["summary"]["status"] == "BLOCKED"
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+    for jid in fixtures.bj.JOURNEY_IDS:
+        row = receipt["journeys"][jid]
+        assert fixtures.blockers(receipt, jid) == {
+            "preflight:simulated_isolation": "release",
+            "preflight:simulated_tenant": "scope-authorization",
+        }
+        assert all(
+            entry["status"] == "VERIFIED" and entry["evidence_class"] == "SIMULATED"
+            for entry in row["actor"]["invitation_provenance"].values()
+        )
+
+    assert fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["ok"] is True
+    assert report["full_acceptance"]["evidence_class"] == "SIMULATED"
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+    # Even if a resealed receipt relabels evidence_class to LIVE, SIMULATED
+    # actor.invitation_provenance entries must still be rejected per journey.
+    forged, _, _ = fixtures.run()
+    forged["journeys"]["operations"]["actor"]["invitation_provenance"] = deepcopy(
+        receipt["journeys"]["operations"]["actor"]["invitation_provenance"]
+    )
+    fixtures.reseal(forged)
+    assert fixtures.failing_checks(forged) == {"business_journey:operations"}
+    forged_report = fixtures.gate_report(forged)
+    assert forged_report["full_acceptance"]["status"] == "BLOCKED"
+    assert forged_report["release_profile"]["full_product_acceptance_claimed"] is False

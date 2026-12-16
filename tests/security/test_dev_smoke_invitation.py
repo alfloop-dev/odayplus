@@ -530,3 +530,138 @@ def test_general_actual_acceptance_web_login_password_rotation_and_api_boundary(
     assert consume(issued).status_code == 409
     assert _q(s, "SELECT count(*) FROM identity.accounts") == [(2,)]
     assert s.audit.verify_chain().ok
+
+
+def test_simulated_seven_business_roles_pg_invitation_provenance_roundtrip(invitations: Any) -> None:
+    """Real PG InvitationService -> IdentityUserRoleManagementService -> AuthBoundary -> provenance."""
+    from shared.identity.invitation_provenance import (
+        invitation_provenance,
+        verify_business_invitation_provenance,
+    )
+
+    s = invitations
+    simulated_store = "SIM-ST-0412"
+    foreign_store = "SIM-ST-0999"
+    simulated_roles: list[tuple[str, list[str], list[str]]] = [
+        ("sim-ops-mgr", ["operations_manager"], []),
+        ("sim-pricing-mgr", ["marketing_manager", "pricing_manager"], []),
+        ("sim-expansion-user", ["expansion_user"], []),
+        ("sim-site-reviewer", ["site_reviewer"], []),
+        ("sim-exec-approver", ["executive"], []),
+        ("sim-franchisee-s1", ["franchisee"], [simulated_store]),
+        ("sim-viewer-denied", ["operator_viewer"], []),
+    ]
+
+    # Pure-admin account created by issue() must pass invitation_provenance and fail business provenance.
+    pure_issued = s.invites.issue(s.principal, email="sim.pure.admin@example.invalid")
+    pure_accepted = _accept(s, pure_issued, username="sim.pure.admin")
+    pure_record = s.service.get_user(pure_accepted.account_id, tenant_id=TENANT)
+    pure_trail = s.service.get_audit_trail(tenant_id=TENANT)
+    assert invitation_provenance(pure_record, pure_trail) is not None
+    pure_biz = verify_business_invitation_provenance(
+        pure_record,
+        pure_trail,
+        principal={
+            "account_id": pure_accepted.account_id,
+            "tenant_id": TENANT,
+            "roles": ["platform_admin"],
+        },
+        expected_tenant_id=TENANT,
+        foreign_tenant_id=OTHER_TENANT,
+    )
+    assert pure_biz.ok is False
+    assert "platform_admin_forbidden" in pure_biz.failures
+
+    for username, roles, stores in simulated_roles:
+        issued = s.invites.issue_account(
+            s.principal,
+            username=username,
+            email=f"{username}@simulated.invalid",
+            display_name=f"SIMULATED {username}",
+            roles=roles,
+            scope={"tenant_id": TENANT, "store_ids": stores},
+            reason="SIMULATED PG invitation provenance check",
+        )
+        accepted = s.invites.accept(
+            invitation_id=issued.invitation_id,
+            token=issued.token,
+            username=username,
+            password=PASSWORD,
+        )
+        record = s.service.get_user(accepted.account_id, tenant_id=TENANT)
+        events = s.service.get_audit_trail(tenant_id=TENANT)
+        principal_obj = s.boundary.authenticate(
+            Credentials.from_headers(_sign_in(s, accepted.account_id))
+        ).principal
+        principal_payload = {
+            "account_id": principal_obj.subject_id,
+            "tenant_id": principal_obj.tenant_id,
+            "roles": sorted(r.value for r in principal_obj.roles),
+        }
+
+        assert invitation_provenance(record, events) is None
+        res = verify_business_invitation_provenance(
+            record,
+            events,
+            principal=principal_payload,
+            expected_tenant_id=TENANT,
+            foreign_tenant_id=OTHER_TENANT,
+            expected_account_id=accepted.account_id,
+            expected_username=username,
+            required_any_roles=roles,
+            required_store_ids=stores,
+            forbidden_store_ids=(foreign_store,),
+            require_explicit_store_scope=("franchisee" in roles),
+        )
+        assert res.ok is True, (username, res.failures)
+        assert res.provenance is not None
+        assert res.provenance["invitation_id"] == issued.invitation_id
+        assert res.provenance["issue_event_id"] == issued.audit_event_id
+        assert res.provenance["accept_event_id"] == accepted.audit_event_id
+        assert res.provenance["issuer_account_id"] == s.admin
+        assert res.provenance["store_ids"] == stores
+
+        # Cross-tenant check must fail closed.
+        cross_tenant = verify_business_invitation_provenance(
+            record,
+            events,
+            principal=principal_payload,
+            expected_tenant_id=OTHER_TENANT,
+            foreign_tenant_id=TENANT,
+            expected_account_id=accepted.account_id,
+            expected_username=username,
+        )
+        assert cross_tenant.ok is False
+        assert "cross_tenant_record" in cross_tenant.failures
+
+    # Franchisee without store scope must fail closed.
+    bad_fran_issued = s.invites.issue_account(
+        s.principal,
+        username="sim-franchisee-unscoped",
+        email="sim-franchisee-unscoped@simulated.invalid",
+        roles=["franchisee"],
+        scope={"tenant_id": TENANT, "store_ids": []},
+        reason="SIMULATED unscoped franchisee negative check",
+    )
+    bad_fran_accepted = s.invites.accept(
+        invitation_id=bad_fran_issued.invitation_id,
+        token=bad_fran_issued.token,
+        username="sim-franchisee-unscoped",
+        password=PASSWORD,
+    )
+    bad_fran_res = verify_business_invitation_provenance(
+        s.service.get_user(bad_fran_accepted.account_id, tenant_id=TENANT),
+        s.service.get_audit_trail(tenant_id=TENANT),
+        principal={
+            "account_id": bad_fran_accepted.account_id,
+            "tenant_id": TENANT,
+            "roles": ["franchisee"],
+        },
+        expected_tenant_id=TENANT,
+        foreign_tenant_id=OTHER_TENANT,
+        required_any_roles=("franchisee",),
+        required_store_ids=(simulated_store,),
+        require_explicit_store_scope=True,
+    )
+    assert bad_fran_res.ok is False
+    assert "store_scope_missing" in bad_fran_res.failures
