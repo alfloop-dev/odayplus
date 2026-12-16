@@ -1417,6 +1417,19 @@ class SupportedModelCompatibilityTests(unittest.TestCase):
         test_same_worker_failure_rotates_only_once(self.path)
 
 
+# A reopened card is dispatchable only after Orchestrator answered that round;
+# an unanswered reopen stops every lane (worker_failure_policy eligibility).
+DECIDED_REOPEN_FIELDS = {
+    "priority": "P2",
+    "review_reopen_count": 1,
+    "review_churn_supervisor_decision": {
+        "actor": "Orchestrator",
+        "count": 1,
+        "at": "2026-12-01T00:00:00Z",
+    },
+}
+
+
 class CooldownLifecycleTests(unittest.TestCase):
     """Real adapter -> launch -> queue wait/resume, with no live processes."""
 
@@ -1568,8 +1581,7 @@ class CooldownLifecycleTests(unittest.TestCase):
             sync.assert_called_once()
 
     def test_p0_p1_and_reopened_wait_then_resume_same_owner_exact_model(self):
-        for fields in ({"priority": "P0"}, {"priority": "P1"},
-                       {"priority": "P2", "review_reopen_count": 1}):
+        for fields in ({"priority": "P0"}, {"priority": "P1"}, DECIDED_REOPEN_FIELDS):
             with self.subTest(fields=fields):
                 self._run_queue(fields)
 
@@ -1711,7 +1723,7 @@ class CooldownLifecycleTests(unittest.TestCase):
             pause.assert_not_called()
 
     def test_poll_workers_waits_without_replaying_failed_parent_then_resumes(self):
-        for fields in ({"priority": "P0"}, {"priority": "P2", "review_reopen_count": 1}):
+        for fields in ({"priority": "P0"}, DECIDED_REOPEN_FIELDS):
             with self.subTest(fields=fields):
                 self._run_retry_poll(fields)
 
