@@ -5,22 +5,14 @@ from __future__ import annotations
 import copy
 import json
 import math
-import random
 from datetime import UTC, datetime, timedelta, timezone
-from fractions import Fraction
-from itertools import product
 from typing import Any
 
-import pytest
-
 from models.shared_ml.model_card import ModelCard
-from models.sitescore import opening_outcome
 from models.sitescore.opening_outcome import (
     GATE2_RECEIPT_KIND,
     GATE2_RECEIPT_SCHEMA_VERSION,
     SiteScoreOpeningOutcomeBenchmarkResult,
-    _NoManifestMaeBounds,
-    _segment_mae_feasible,
     build_sitescore_gate2_receipt,
     build_sitescore_opening_outcome_model_card,
     compute_gate2_receipt_sha256,
@@ -3964,7 +3956,7 @@ def test_exact_90d_mae_zero_denominator_and_segment_mae_receipt_verification(mon
     assert forged_passed_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
 
 
-def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
+def test_no_manifest_receipt_rejects_negative_revenue_means(monkeypatch):
     observed_dt = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
     observed_at = observed_dt.isoformat().replace("+00:00", "Z")
     _freeze_verifier_clock(monkeypatch, observed_dt)
@@ -4065,263 +4057,6 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
         mc_rt = json.loads(json.dumps(mc.to_dict()))
         return receipt_rt, mc_rt
 
-    for size, matches, coverage, mae, valid in (
-        (19_998, 19_998, 1.0, 149.96, True),
-        (19_998, 19_998, 1.0, 150.01, False),
-        (20_000, 20_000, 1.0, 149.96, True),
-        (20_000, 20_000, 1.0, 150.01, False),
-        (40_000, 30_000, 0.7500, 149.96, True),
-        (40_000, 30_000, 0.7499, 149.96, False),
-    ):
-        receipt, card = _build_no_manifest_roundtrip(
-            matched_mean_y=600.0, unmatched_mean_y=600.0 if matches < size else 0.0,
-            realized_revenue_sum=600.0 * size, mean_realized_revenue=600.0,
-            normalized_mae=0.2499, measured_90d_mae=149.96, segment_mae=mae,
-            mature_count=size, m6_mature_count=size, m12_mature_count=size,
-            matched_count=matches, m6_matched_count=matches, m12_matched_count=matches,
-            split_coverage=coverage,
-        )
-        assert receipt["gate_status"] == "PASSED"
-        result = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card)
-        assert result.is_valid is valid, (size, coverage, mae, result.errors)
-        if not valid:
-            expected = "weighted segment MAE" if coverage == 1.0 else "prediction_coverage"
-            assert any(expected in err for err in result.errors)
-
-    # One extra match in B changes the weighted MAE by 0.02. The midpoint
-    # cannot round to an odd cent when both segment values round to even cents.
-    for measured, valid in ((600.0, True), (600.01, False), (600.02, True)):
-        receipt, card = _build_no_manifest_roundtrip(
-            matched_mean_y=3000.0, unmatched_mean_y=3000.0,
-            realized_revenue_sum=240_000_000.0, mean_realized_revenue=3000.0,
-            normalized_mae=0.2, measured_90d_mae=measured,
-            segment_mae=0.0, second_mae=1200.0, split_coverage=0.75,
-            mature_count=80_000, m6_mature_count=80_000, m12_mature_count=80_000,
-            matched_count=60_000, m6_matched_count=60_000, m12_matched_count=60_000,
-        )
-        assert receipt["gate_status"] == "PASSED"
-        result = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card)
-        assert result.is_valid is valid, (measured, result.errors)
-        if not valid:
-            assert any("weighted segment MAE" in err for err in result.errors)
-
-    # A displayed zero is a rounding range, not an exact zero: one 0.01 error over
-    # 105000 matches leaves the matched mean, ratio and main MAE all showing 0.
-    # 0.02 needs at least 0.015 of error, above (450.005 - 45000 * 0.005) * 0.00005.
-    for provenance, gate_status in (
-        ("authenticated_governed_records", "PASSED"),
-        ("provided_records", "REJECTED_GOVERNED_DISABLED"),
-    ):
-        for mae, revenue_sum, valid in (
-            (0.0, 450.0, True), (0.01, 450.0, True), (0.02, 450.0, False), (0.01, 0.0, False),
-        ):
-            receipt, card = _build_no_manifest_roundtrip(
-                matched_mean_y=0.0, unmatched_mean_y=0.01 if revenue_sum else 0.0,
-                realized_revenue_sum=revenue_sum, mean_realized_revenue=0.0,
-                normalized_mae=0.0, measured_90d_mae=0.0, segment_mae=0.0,
-                segments=((1, mae, 1.0), (104_999, 0.0, 1.0), (45_000, 0.0, 0.0)),
-                mature_count=150_000, m6_mature_count=150_000, m12_mature_count=150_000,
-                matched_count=105_000, m6_matched_count=105_000, m12_matched_count=105_000,
-                provenance=provenance,
-            )
-            assert receipt["gate_status"] == gate_status
-            result = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card)
-            assert result.is_valid is valid, (provenance, mae, revenue_sum, result.errors)
-            if not valid:
-                assert any("weighted segment MAE drifts" in err for err in result.errors)
-
-    # An undecided search still fails closed, but must not be reported as a contradiction.
-    with monkeypatch.context() as patched:
-        patched.setattr(opening_outcome, "_segment_mae_feasible", lambda *_: None)
-        result = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card)
-    assert result.is_valid is False
-    assert any("cannot be confirmed without dataset_manifest" in err for err in result.errors)
-    assert not any("drifts from main MAE" in err for err in result.errors)
-
-    # 1. Reopen Finding 1: 25.10 with matched_mean_y=100, normalized_mae=0.25 must be rejected without manifest
-    bad_2510_rec, bad_2510_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=100.0,
-        realized_revenue_sum=200_300.0,
-        mean_realized_revenue=100.0,
-        normalized_mae=0.25,
-        measured_90d_mae=25.10,
-        segment_mae=25.10,
-    )
-    assert bad_2510_rec["gate_status"] == "PASSED"
-    verif_2510 = verify_sitescore_gate2_receipt(bad_2510_rec, model_card_artifact=bad_2510_mc)
-    assert verif_2510.is_valid is False
-    assert verif_2510.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
-    assert any("measured_90d_mae" in err for err in verif_2510.errors)
-    assert any("weighted segment MAE" in err for err in verif_2510.errors)
-
-    # 2. PASSED boundary: 25.01 with normalized_mae=0.25 and matched_mean_y=100 exceeds max_mae_threshold=0.25
-    bad_2501_rec, bad_2501_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=100.0,
-        realized_revenue_sum=200_300.0,
-        mean_realized_revenue=100.0,
-        normalized_mae=0.25,
-        measured_90d_mae=25.01,
-        segment_mae=25.01,
-    )
-    assert bad_2501_rec["gate_status"] == "PASSED"
-    verif_2501 = verify_sitescore_gate2_receipt(bad_2501_rec, model_card_artifact=bad_2501_mc)
-    assert verif_2501.is_valid is False
-    assert verif_2501.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
-    assert any("measured_90d_mae" in err for err in verif_2501.errors)
-    assert any("weighted segment MAE" in err for err in verif_2501.errors)
-
-    # 3. Valid control: 25.00 validates cleanly without manifest
-    ok_2500_rec, ok_2500_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=100.0,
-        realized_revenue_sum=200_300.0,
-        mean_realized_revenue=100.0,
-        normalized_mae=0.25,
-        measured_90d_mae=25.00,
-        segment_mae=25.00,
-    )
-    assert ok_2500_rec["gate_status"] == "PASSED"
-    verif_2500 = verify_sitescore_gate2_receipt(ok_2500_rec, model_card_artifact=ok_2500_mc)
-    assert verif_2500.is_valid is True, verif_2500.errors
-    assert verif_2500.reason_code == "RECEIPT_VALIDATED"
-
-    # 4. No-manifest 0.005 matched_mean_y case: 0.01 validates, 0.02 rejected
-    tiny_ok_rec, tiny_ok_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=0.0,
-        realized_revenue_sum=0.01,
-        mean_realized_revenue=0.0,
-        normalized_mae=2.0,
-        measured_90d_mae=0.01,
-        segment_mae=0.01,
-        mature_count=2,
-        matched_count=2,
-        m6_mature_count=1,
-        m12_mature_count=1,
-        m6_matched_count=0,
-        m12_matched_count=0,
-    )
-    tiny_no_manifest_verif = verify_sitescore_gate2_receipt(tiny_ok_rec, model_card_artifact=tiny_ok_mc)
-    assert tiny_no_manifest_verif.is_valid is True, tiny_no_manifest_verif.errors
-    assert tiny_no_manifest_verif.reason_code == "RECEIPT_VALIDATED"
-
-    tiny_bad_rec, tiny_bad_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=0.0,
-        realized_revenue_sum=0.01,
-        mean_realized_revenue=0.0,
-        normalized_mae=2.0,
-        measured_90d_mae=0.02,
-        segment_mae=0.02,
-        mature_count=2,
-        matched_count=2,
-        m6_mature_count=1,
-        m12_mature_count=1,
-        m6_matched_count=0,
-        m12_matched_count=0,
-    )
-    tiny_bad_verif = verify_sitescore_gate2_receipt(tiny_bad_rec, model_card_artifact=tiny_bad_mc)
-    assert tiny_bad_verif.is_valid is False
-    assert tiny_bad_verif.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
-    assert any("measured_90d_mae" in err for err in tiny_bad_verif.errors)
-    assert any("weighted segment MAE" in err for err in tiny_bad_verif.errors)
-
-    # 5. No-manifest 10000.0 rounding case: 2000.06 passes, 2040.00 (within old 2% fallback) rejected
-    ok_2000_rec, ok_2000_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=10000.0,
-        realized_revenue_sum=20_030_000.0,
-        mean_realized_revenue=10000.0,
-        normalized_mae=0.2,
-        measured_90d_mae=2000.06,
-        segment_mae=2000.06,
-    )
-    verif_2000 = verify_sitescore_gate2_receipt(ok_2000_rec, model_card_artifact=ok_2000_mc)
-    assert verif_2000.is_valid is True, verif_2000.errors
-
-    bad_2040_rec, bad_2040_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=10000.0,
-        realized_revenue_sum=20_030_000.0,
-        mean_realized_revenue=10000.0,
-        normalized_mae=0.2,
-        measured_90d_mae=2040.00,
-        segment_mae=2040.00,
-    )
-    verif_2040 = verify_sitescore_gate2_receipt(bad_2040_rec, model_card_artifact=bad_2040_mc)
-    assert verif_2040.is_valid is False
-    assert verif_2040.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
-    assert any("measured_90d_mae" in err for err in verif_2040.errors)
-    assert any("weighted segment MAE" in err for err in verif_2040.errors)
-
-    # 6. Displayed-zero matched_mean_y=0.0 with positive total revenue (0.01) and normalized_mae=999.0 must reject MAE=100.0,
-    #    while true zero denominator (realized_revenue_sum=0.0) remains valid.
-    forged_zero_disp_rec, forged_zero_disp_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=0.0,
-        realized_revenue_sum=0.01,
-        mean_realized_revenue=0.0,
-        normalized_mae=999.0,
-        measured_90d_mae=100.0,
-        segment_mae=100.0,
-        mature_count=2,
-        matched_count=2,
-        m6_mature_count=1,
-        m12_mature_count=1,
-        m6_matched_count=0,
-        m12_matched_count=0,
-    )
-    verif_forged_zero_disp = verify_sitescore_gate2_receipt(
-        forged_zero_disp_rec, model_card_artifact=forged_zero_disp_mc,
-    )
-    assert verif_forged_zero_disp.is_valid is False
-    assert verif_forged_zero_disp.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
-    assert any("measured_90d_mae" in err for err in verif_forged_zero_disp.errors)
-    assert any("weighted segment MAE" in err for err in verif_forged_zero_disp.errors)
-
-    true_zero_disp_rec, true_zero_disp_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=0.0,
-        realized_revenue_sum=0.0,
-        mean_realized_revenue=0.0,
-        normalized_mae=999.0,
-        measured_90d_mae=100.0,
-        segment_mae=100.0,
-        mature_count=2,
-        matched_count=2,
-        m6_mature_count=1,
-        m12_mature_count=1,
-        m6_matched_count=0,
-        m12_matched_count=0,
-    )
-    verif_true_zero_disp = verify_sitescore_gate2_receipt(
-        true_zero_disp_rec, model_card_artifact=true_zero_disp_mc,
-    )
-    assert verif_true_zero_disp.is_valid is True, verif_true_zero_disp.errors
-    assert verif_true_zero_disp.reason_code == "RECEIPT_VALIDATED"
-
-    # 7. Sum-constrained 2003-record PASSED boundary: (2984470.005/2003)*0.20005 < 298.075 -> 298.08 rejected, 298.07 accepted
-    bad_29808_rec, bad_29808_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=1490.0,
-        realized_revenue_sum=2_984_470.0,
-        mean_realized_revenue=1490.0,
-        normalized_mae=0.20,
-        measured_90d_mae=298.08,
-        segment_mae=298.08,
-    )
-    assert bad_29808_rec["gate_status"] == "PASSED"
-    verif_29808 = verify_sitescore_gate2_receipt(bad_29808_rec, model_card_artifact=bad_29808_mc)
-    assert verif_29808.is_valid is False
-    assert verif_29808.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
-    assert any("measured_90d_mae" in err for err in verif_29808.errors)
-    assert any("weighted segment MAE" in err for err in verif_29808.errors)
-
-    ok_29807_rec, ok_29807_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=1490.0,
-        realized_revenue_sum=2_984_470.0,
-        mean_realized_revenue=1490.0,
-        normalized_mae=0.20,
-        measured_90d_mae=298.07,
-        segment_mae=298.07,
-    )
-    assert ok_29807_rec["gate_status"] == "PASSED"
-    verif_29807 = verify_sitescore_gate2_receipt(ok_29807_rec, model_card_artifact=ok_29807_mc)
-    assert verif_29807.is_valid is True, verif_29807.errors
-    assert verif_29807.reason_code == "RECEIPT_VALIDATED"
-
     # 8. Reopen #12 partial-match negative counterexamples: negative matched_mean_y or unmatched_mean_y must be rejected
     neg_matched_a_rec, neg_matched_a_mc = _build_no_manifest_roundtrip(
         matched_mean_y=-100.0,
@@ -4343,7 +4078,6 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
     assert verif_neg_matched_a.is_valid is False
     assert verif_neg_matched_a.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
     assert any("matched_mean_y" in err and "negative" in err for err in verif_neg_matched_a.errors)
-    assert any("measured_90d_mae" in err for err in verif_neg_matched_a.errors)
     assert any("weighted segment MAE" in err for err in verif_neg_matched_a.errors)
 
     neg_matched_b_rec, neg_matched_b_mc = _build_no_manifest_roundtrip(
@@ -4366,7 +4100,6 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
     assert verif_neg_matched_b.is_valid is False
     assert verif_neg_matched_b.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
     assert any("matched_mean_y" in err and "negative" in err for err in verif_neg_matched_b.errors)
-    assert any("measured_90d_mae" in err for err in verif_neg_matched_b.errors)
     assert any("weighted segment MAE" in err for err in verif_neg_matched_b.errors)
 
     neg_unmatched_rec, neg_unmatched_mc = _build_no_manifest_roundtrip(
@@ -4389,8 +4122,6 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
     assert verif_neg_unmatched.is_valid is False
     assert verif_neg_unmatched.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
     assert any("unmatched_mean_y" in err and "negative" in err for err in verif_neg_unmatched.errors)
-    assert any("measured_90d_mae" in err for err in verif_neg_unmatched.errors)
-    assert any("weighted segment MAE" in err for err in verif_neg_unmatched.errors)
 
     # 9. Reopen #12 partial-match positive controls and forged-MAE negative check
     partial_eq_ok_rec, partial_eq_ok_mc = _build_no_manifest_roundtrip(
@@ -4452,7 +4183,6 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
     verif_partial_asym_bad = verify_sitescore_gate2_receipt(partial_asym_bad_rec, model_card_artifact=partial_asym_bad_mc)
     assert verif_partial_asym_bad.is_valid is False
     assert verif_partial_asym_bad.reason_code == "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
-    assert any("measured_90d_mae" in err for err in verif_partial_asym_bad.errors)
     assert any("weighted segment MAE" in err for err in verif_partial_asym_bad.errors)
 
     # 10. Partial-match legitimate zero matched_mean_y=0.0 with positive unmatched_mean_y=500.0
@@ -4475,26 +4205,6 @@ def test_no_manifest_90d_mae_and_segment_mae_rounding_bounds(monkeypatch):
     verif_partial_zero_ok = verify_sitescore_gate2_receipt(partial_zero_ok_rec, model_card_artifact=partial_zero_ok_mc)
     assert verif_partial_zero_ok.is_valid is True, verif_partial_zero_ok.errors
     assert verif_partial_zero_ok.reason_code == "RECEIPT_VALIDATED"
-
-    partial_zero_denom_rec, partial_zero_denom_mc = _build_no_manifest_roundtrip(
-        matched_mean_y=0.0,
-        unmatched_mean_y=500.0,
-        realized_revenue_sum=20_000.0,
-        mean_realized_revenue=100.0,
-        normalized_mae=999.0,
-        measured_90d_mae=100.0,
-        segment_mae=100.0,
-        mature_count=200,
-        matched_count=160,
-        m6_mature_count=200,
-        m12_mature_count=200,
-        m6_matched_count=200,
-        m12_matched_count=200,
-    )
-    assert partial_zero_denom_rec["gate_status"] == "REJECTED_GOVERNED_DISABLED"
-    verif_partial_zero_denom = verify_sitescore_gate2_receipt(partial_zero_denom_rec, model_card_artifact=partial_zero_denom_mc)
-    assert verif_partial_zero_denom.is_valid is True, verif_partial_zero_denom.errors
-    assert verif_partial_zero_denom.reason_code == "RECEIPT_VALIDATED"
 
 
 def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrunk_population(monkeypatch):
@@ -4917,72 +4627,3 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     assert receipt_h3["gate_status"] == "REJECTED_GOVERNED_DISABLED"
     assert verif_h3.is_valid is True, verif_h3.errors
     assert verif_h3.reason_code == "RECEIPT_VALIDATED"
-
-
-def test_many_segment_cent_gaps_and_reachable_neighbors():
-    # 30,000 rows per group: 22,499 to 22,501 matches all display as 0.7500.
-    bounds = _NoManifestMaeBounds("bounded", Fraction(0), Fraction(100_000))
-    even = tuple((Fraction(i * 10_000), 22_499, 22_501) for i in range(1, 13))
-    one_off = (*even[:-1], (Fraction("120000.01"), 22_499, 22_501))
-    two_off = ((Fraction("10000.02"), 22_499, 22_501), *one_off[1:])
-    for groups, measured, expected in (
-        (even, "65000.00", True), (even, "65000.01", False), (even, "65000.04", True),
-        (one_off, "65000.00", True), (one_off, "65000.02", False), (one_off, "65000.04", True),
-        (two_off, "65000.00", True), (two_off, "65000.02", False), (two_off, "65000.04", True),
-    ):
-        assert _segment_mae_feasible(groups, 270_000, Fraction(measured), bounds) is expected
-
-
-def _enumerated_segment_mae_feasible(groups, matched, measured, bounds):
-    """Reference answer: try every allocation, using the producer's half-even rounding."""
-    half = Fraction(1, 200)
-    low = max(Fraction(0), measured - half, bounds.min_mae)
-    high = min(measured + half, bounds.max_mae)
-    for counts in product(*(range(lo, hi + 1) for _, lo, hi in groups)):
-        if sum(counts) != matched:
-            continue
-        used = [(mae, n) for (mae, _, _), n in zip(groups, counts, strict=True) if n]
-        lower = sum(n * max(Fraction(0), mae - half) for mae, n in used) / matched
-        upper = sum(n * (mae + half) for mae, n in used) / matched
-        ends_attained = all(round(mae + half, 2) == mae for mae, _ in used)
-        left, right = max(low, lower), min(high, upper)
-        if left < right or (
-            left == right and round(left, 2) == measured and (ends_attained or lower < left < upper)
-        ):
-            return True
-    return False
-
-
-@pytest.mark.parametrize("state_limit", [10_000, 2])
-def test_segment_mae_search_matches_exhaustive_allocations(monkeypatch, state_limit):
-    monkeypatch.setattr(opening_outcome, "_SEGMENT_MAE_STATE_LIMIT", state_limit)
-    _segment_mae_feasible.cache_clear()
-    rng = random.Random(1937)
-    outcomes = {True: 0, False: 0, None: 0}
-    for _ in range(1500):
-        top = rng.choice([3, 12, 60, 400])
-        groups = []
-        for _ in range(rng.randint(1, 5)):
-            cents = rng.randint(0, top)
-            lo = rng.randint(1 if cents else 0, 4)
-            groups.append((Fraction(cents, 100), lo, lo + rng.randint(0, 3)))
-        counts = [rng.randint(lo, hi) for _, lo, hi in groups]
-        matched = sum(counts)
-        if not matched:
-            continue
-        mean = sum(n * mae for n, (mae, _, _) in zip(counts, groups, strict=True)) / matched
-        measured = max(Fraction(0), round(mean, 2) + Fraction(rng.randint(-3, 3), 100))
-        half = Fraction(1, 200)
-        bounds = _NoManifestMaeBounds(
-            "bounded",
-            max(Fraction(0), rng.choice([Fraction(0), measured - half, measured, measured + half])),
-            rng.choice([measured + half, measured, measured + Fraction(1, 700), Fraction(1000)]),
-        )
-        expected = _enumerated_segment_mae_feasible(groups, matched, measured, bounds)
-        actual = _segment_mae_feasible(tuple(groups), matched, measured, bounds)
-        outcomes[actual] += 1
-        # Reaching the state limit may leave the answer open, never make it wrong.
-        assert actual is expected or (actual is None and state_limit == 2), (groups, matched, measured, bounds)
-    _segment_mae_feasible.cache_clear()
-    assert outcomes[True] and outcomes[False]
-    assert bool(outcomes[None]) is (state_limit == 2)

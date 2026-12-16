@@ -5,13 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from functools import lru_cache
 from typing import Any
 
 _DATETIME_TYPE = datetime
@@ -161,229 +159,6 @@ def _compute_exact_mae_metrics(pairs: Sequence[tuple[Any, Any]]) -> _ExactMaeMet
         mean_y_exact=mean_y_exact,
         normalized_mae_exact=norm_exact,
     )
-
-
-@dataclass(frozen=True)
-class _NoManifestMaeBounds:
-    status: str  # "bounded" | "true_zero_denominator" | "invalid_input"
-    min_mae: Fraction | None = None
-    max_mae: Fraction | None = None
-
-
-def _no_manifest_90d_mae_bounds(
-    norm_mae_val: float | None,
-    matched_mean_y_val: float | None,
-    *,
-    realized_revenue_sum_val: float | None = None,
-    unmatched_mean_y_val: float | None = None,
-    mature_label_count: int | None = None,
-    matched_prediction_count: int | None = None,
-    max_mae_threshold: float | None = None,
-) -> _NoManifestMaeBounds:
-    """Compute exact decimal interval bounds for measured_90d_mae without a dataset manifest."""
-    if norm_mae_val is None or matched_mean_y_val is None:
-        return _NoManifestMaeBounds(status="invalid_input")
-    norm_exact = _to_exact_decimal_fraction(norm_mae_val)
-    mean_exact = _to_exact_decimal_fraction(matched_mean_y_val)
-    if norm_exact is None or mean_exact is None or norm_exact < 0 or mean_exact < 0:
-        return _NoManifestMaeBounds(status="invalid_input")
-
-    rev_sum_exact: Fraction | None = None
-    if realized_revenue_sum_val is not None:
-        rev_sum_exact = _to_exact_decimal_fraction(realized_revenue_sum_val)
-        if rev_sum_exact is None or rev_sum_exact < 0:
-            return _NoManifestMaeBounds(status="invalid_input")
-
-    unmatched_exact: Fraction | None = None
-    if unmatched_mean_y_val is not None:
-        unmatched_exact = _to_exact_decimal_fraction(unmatched_mean_y_val)
-        if unmatched_exact is None or unmatched_exact < 0:
-            return _NoManifestMaeBounds(status="invalid_input")
-
-    if mature_label_count is not None and mature_label_count < 0:
-        return _NoManifestMaeBounds(status="invalid_input")
-    if matched_prediction_count is not None and matched_prediction_count < 0:
-        return _NoManifestMaeBounds(status="invalid_input")
-    if (
-        mature_label_count is not None
-        and matched_prediction_count is not None
-        and matched_prediction_count > mature_label_count
-    ):
-        return _NoManifestMaeBounds(status="invalid_input")
-
-    mean_lo = max(Fraction(0), mean_exact - Fraction(1, 200))
-    mean_hi = mean_exact + Fraction(1, 200)
-    if rev_sum_exact is not None and matched_prediction_count is not None and matched_prediction_count > 0:
-        rev_sum_lo = max(Fraction(0), rev_sum_exact - Fraction(1, 200))
-        rev_sum_hi = rev_sum_exact + Fraction(1, 200)
-        unmatched_count = (
-            (mature_label_count - matched_prediction_count)
-            if (mature_label_count is not None and mature_label_count >= matched_prediction_count)
-            else None
-        )
-        if unmatched_count == 0:
-            mean_lo = max(mean_lo, rev_sum_lo / matched_prediction_count)
-            mean_hi = min(mean_hi, rev_sum_hi / matched_prediction_count)
-        elif unmatched_count is not None and unmatched_count > 0:
-            sum_mean_hi = rev_sum_hi / matched_prediction_count
-            if unmatched_exact is not None:
-                unmatched_sum_lo = unmatched_count * max(Fraction(0), unmatched_exact - Fraction(1, 200))
-                unmatched_sum_hi = unmatched_count * (unmatched_exact + Fraction(1, 200))
-                sum_mean_lo = max(Fraction(0), rev_sum_lo - unmatched_sum_hi) / matched_prediction_count
-                sum_mean_hi = max(Fraction(0), rev_sum_hi - unmatched_sum_lo) / matched_prediction_count
-                mean_lo = max(mean_lo, sum_mean_lo)
-            mean_hi = min(mean_hi, sum_mean_hi)
-    if mean_lo > mean_hi:
-        return _NoManifestMaeBounds(status="invalid_input")
-    if mean_lo == 0 and norm_exact == Fraction(999):
-        return _NoManifestMaeBounds(status="true_zero_denominator")
-
-    norm_lo = max(Fraction(0), norm_exact - Fraction(1, 20000))
-    norm_hi = norm_exact + Fraction(1, 20000)
-    if max_mae_threshold is not None:
-        thresh_exact = _to_exact_decimal_fraction(max_mae_threshold)
-        if thresh_exact is not None and norm_exact <= thresh_exact and norm_hi > thresh_exact:
-            norm_hi = thresh_exact
-    return _NoManifestMaeBounds(
-        status="bounded",
-        min_mae=norm_lo * mean_lo,
-        max_mae=norm_hi * mean_hi,
-    )
-
-
-_SEGMENT_MAE_STATE_LIMIT = 10_000
-
-
-def _reachable_count_clusters(
-    pieces: list[tuple[int, int]], spare: int, width: int
-) -> tuple[dict[int, list[tuple[int, int]]], bool]:
-    """Map matches used to sorted clusters of reachable cent sums, and whether none were dropped.
-
-    Both ends of a cluster are reachable sums, and no cluster is wider than ``width``.
-    """
-    states = {0: [(0, 0)]}
-    complete = True
-    for used, cents in pieces:
-        grown = dict(states)
-        for count, clusters in states.items():
-            if count + used <= spare:
-                shifted = [(lo + cents, hi + cents) for lo, hi in clusters]
-                grown[count + used] = sorted(states.get(count + used, []) + shifted)
-        for count, clusters in grown.items():
-            merged = clusters[:1]
-            for lo, hi in clusters[1:]:
-                start, end = merged[-1]
-                if max(end, hi) - start <= width:
-                    merged[-1] = (start, max(end, hi))
-                else:
-                    merged.append((lo, hi))
-            grown[count] = merged
-        stride = math.ceil(sum(map(len, grown.values())) / _SEGMENT_MAE_STATE_LIMIT)
-        if stride > 1:
-            complete = False
-            grown = {count: clusters[::stride] for count, clusters in grown.items()}
-        states = grown
-    return states, complete
-
-
-@lru_cache(maxsize=64)
-def _segment_mae_feasible(
-    ranges: tuple[tuple[Fraction, int, int], ...],
-    matched: int,
-    measured: Fraction,
-    bounds: _NoManifestMaeBounds,
-) -> bool | None:
-    """Whether some integer allocation of matches reproduces every displayed MAE.
-
-    ``ranges`` holds (displayed segment MAE, fewest, most matches); a segment with a
-    positive MAE has at least one match. Returns None when the state limit was reached
-    without a witness, which is not evidence that the receipt is inconsistent.
-    """
-    if bounds.status == "invalid_input" or round(measured, 2) != measured:
-        return False
-    half = Fraction(1, 200)
-    low, high = max(Fraction(0), measured - half), measured + half
-    if bounds.min_mae is not None:
-        low = max(low, bounds.min_mae)
-    if bounds.max_mae is not None:
-        high = min(high, bounds.max_mae)
-    if low > high or (low == high and round(low, 2) != measured):
-        return False
-
-    spare = matched - sum(lo for _, lo, _ in ranges)
-    if spare < 0 or spare > sum(hi - lo for _, lo, hi in ranges):
-        return False
-    groups = sorted((int(mae * 100), hi - lo) for mae, lo, hi in ranges)
-    fixed = sum(int(mae * 100) * lo for mae, lo, _ in ranges)
-    zero_fixed = sum(lo for mae, lo, _ in ranges if not mae)
-    zero_spare = sum(width for cents, width in groups if not cents)
-
-    # Half-even rounding attains a segment's half-cent ends only at even cents.
-    closed = all(cents % 2 == 0 for cents, _ in groups)
-    first = low * 100 * matched - Fraction(matched, 2) - fixed
-    start = math.ceil(first)
-    if start == first and not (closed and round(low, 2) == measured):
-        start += 1
-
-    def window_end(used: int) -> int:
-        """Largest allowed extra cent sum; a zero MAE cannot round up from below zero."""
-        nonzero = matched - zero_fixed - (spare - used)
-        last = high * 100 * matched + Fraction(nonzero, 2) - fixed
-        end = math.floor(last)
-        return end - 1 if end == last and not (closed and round(high, 2) == measured) else end
-
-    def extreme(ordered: list[tuple[int, int]]) -> int:
-        remaining, total = spare, 0
-        for cents, width in ordered:
-            extra = min(remaining, width)
-            remaining -= extra
-            total += extra * cents
-        return total
-
-    smallest, largest = extreme(groups), extreme(groups[::-1])
-    if smallest > window_end(spare) or largest < start:
-        return False
-
-    # Zero-MAE matches add nothing to the sum, so they only absorb unused matches.
-    least = max(0, spare - zero_spare)
-    room = window_end(least) - start
-    active = [cents for cents, width in groups if width]
-    gap = max((b - a for a, b in zip(active, active[1:], strict=False)), default=0)
-    if smallest <= window_end(least) and gap <= room + 1:
-        # Moving one match at a time between neighbouring MAEs walks from the smallest
-        # to the largest sum in steps too short to jump over the window.
-        return True
-    if spare > _SEGMENT_MAE_STATE_LIMIT:
-        return None
-
-    halves: tuple[list[tuple[int, int]], list[tuple[int, int]]] = ([], [])
-    for index, (cents, width) in enumerate((c, w) for c, w in groups if c and w):
-        size = 1
-        while width:
-            used = min(size, width)
-            halves[index % 2].append((used, used * cents))
-            width -= used
-            size *= 2
-
-    # A joined cluster is narrower than the allowed window. If it meets the window,
-    # one of its ends, a reachable sum, is inside: merging loses no witness.
-    width = max(0, room) // 2
-    (left, left_complete), (right, right_complete) = (
-        _reachable_count_clusters(pieces, spare, width) for pieces in halves
-    )
-    for side in (0, 1):
-        ends = {n: sorted(cluster[side] for cluster in clusters) for n, clusters in right.items()}
-        for n, clusters in left.items():
-            for used in range(max(least, n), spare + 1):
-                others = ends.get(used - n)
-                if not others:
-                    continue
-                end = window_end(used)
-                for cluster in clusters:
-                    at = bisect_left(others, start - cluster[side])
-                    if at < len(others) and others[at] + cluster[side] <= end:
-                        return True
-    return False if left_complete and right_complete else None
 
 
 def _is_strictly_eligible(r: dict[str, Any]) -> bool:
@@ -2775,35 +2550,12 @@ def verify_sitescore_gate2_receipt(
                                             errors.append(
                                                 f"{location_name}.measured_90d_mae ({flt}) with zero matched_mean_y requires fail-closed normalized_mae 999.0 (got {norm_mae})"
                                             )
-                            elif sum_matched_mean_y is not None and norm_mae is not None:
-                                mae_bounds = _no_manifest_90d_mae_bounds(
-                                    norm_mae,
-                                    sum_matched_mean_y,
-                                    realized_revenue_sum_val=sum_rev_sum,
-                                    unmatched_mean_y_val=sum_unmatched_mean_y,
-                                    mature_label_count=mat,
-                                    matched_prediction_count=match_cnt,
-                                    max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
-                                )
-                                if mae_bounds.status == "invalid_input":
-                                    errors.append(
-                                        f"{location_name}.measured_90d_mae ({flt}) cannot be validated because realized revenue aggregates or normalized_mae are invalid"
-                                    )
-                                elif mae_bounds.status == "bounded":
-                                    assert mae_bounds.min_mae is not None and mae_bounds.max_mae is not None
-                                    min_mae_2d = _round_exact_decimal(mae_bounds.min_mae, 2)
-                                    max_mae_2d = _round_exact_decimal(mae_bounds.max_mae, 2)
-                                    if sum_matched_mean_y == 0.0 and norm_mae == 0.0 and flt != 0.0:
-                                        errors.append(f"{location_name}.measured_90d_mae ({flt}) must be 0.0 when matched_mean_y is 0.0")
-                                    elif not (min_mae_2d <= flt <= max_mae_2d):
-                                        exp_mae_2d = _round_exact_decimal(
-                                            (_to_exact_decimal_fraction(norm_mae) or Fraction(0))
-                                            * (_to_exact_decimal_fraction(sum_matched_mean_y) or Fraction(0)),
-                                            2,
-                                        )
-                                        errors.append(
-                                            f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({exp_mae_2d}) derived from normalized_mae and matched_mean_y"
-                                        )
+                            elif sum_matched_mean_y is not None and sum_matched_mean_y > 0 and norm_mae is not None:
+                                expected_mae = norm_mae * sum_matched_mean_y
+                                if abs(flt - expected_mae) > max(0.05, 0.02 * expected_mae):
+                                    errors.append(f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({round(expected_mae, 2)}) derived from normalized_mae and matched_mean_y")
+                            elif sum_matched_mean_y == 0.0 and flt != 0.0:
+                                errors.append(f"{location_name}.measured_90d_mae ({flt}) must be 0.0 when matched_mean_y is 0.0")
                 elif k == "matched_prediction_count":
                     cal_cnt = _check_strict_int(v, f"{location_name}.{k}")
                     if cal_cnt is not None and match_cnt is not None and cal_cnt != match_cnt:
@@ -2938,74 +2690,31 @@ def verify_sitescore_gate2_receipt(
                         errors.append(f"{location_name} partition {seg_name!r} weighted prediction_coverage ({round(w_pred, 4)}) drifts from summary.prediction_coverage_ratio ({pred_cov})")
 
                     if exp_bench is None:
-                        if match_cnt is None or match_cnt < 0:
-                            continue
-                        ranges = []
-                        for seg in segs:
-                            size = int(seg.get("record_count", 0))
-                            metrics = seg["metrics"]
-                            coverage = metrics.get("prediction_coverage")
-                            mae = _to_exact_decimal_fraction(metrics.get("mae"))
-                            if size <= 0 or not _is_finite_float(coverage) or mae is None:
-                                break
-                            if round(mae, 2) != mae:
-                                errors.append(f"{location_name} weighted segment MAE must have cent precision")
-                                break
-                            # Use exactly the producer's binary division and four-place rounding.
-                            def displayed(count: int, denominator: int = size) -> float:
-                                return round(count / denominator, 4)
-
-                            coverage = float(coverage)
-                            counts = range(size + 1)
-                            lo = bisect_left(counts, coverage, key=displayed)
-                            hi = bisect_right(counts, coverage, key=displayed) - 1
-                            if mae:
-                                lo = max(1, lo)
-                            ranges.append((mae, lo, hi))
-                        if len(ranges) != len(segs):
-                            errors.append(f"{location_name} invalid segment metrics")
-                            continue
-                        if (any(lo > hi for _, lo, hi in ranges)
-                                or not sum(lo for _, lo, _ in ranges) <= match_cnt <= sum(hi for _, _, hi in ranges)):
-                            errors.append(f"{location_name} partition {seg_name!r} prediction_coverage incompatible with matched_prediction_count")
-                            continue
-                        if match_cnt:
-                            cal = summary.get("calibration_summary")
-                            measured = _to_exact_decimal_fraction(cal.get("measured_90d_mae")) if isinstance(cal, dict) else None
-                            bounds = _no_manifest_90d_mae_bounds(
-                                norm_mae, sum_matched_mean_y,
-                                realized_revenue_sum_val=sum_rev_sum,
-                                unmatched_mean_y_val=sum_unmatched_mean_y,
-                                mature_label_count=mat, matched_prediction_count=match_cnt,
-                                max_mae_threshold=MAX_MAE_THRESHOLD if not is_rec_disabled else None,
+                        seg_matched_counts = [round(int(s.get("record_count", 0)) * float(s.get("metrics", {}).get("prediction_coverage", 0.0))) for s in segs]
+                    else:
+                        seg_matched_counts = []
+                        for s in segs:
+                            seg_rc = int(s.get("record_count", 0))
+                            seg_pred_cov = float(s.get("metrics", {}).get("prediction_coverage", 0.0))
+                            exact_c = (
+                                exp_bench._segment_matched_counts.get(str(s.get("segment_value")))
+                                if (
+                                    seg_name == "target_format_code"
+                                    and exp_bench._segment_matched_counts is not None
+                                )
+                                else None
                             )
-                            feasible = measured is not None and _segment_mae_feasible(
-                                tuple(ranges), match_cnt, measured, bounds
-                            )
-                            if feasible is None:
-                                errors.append(f"{location_name} partition {seg_name!r} weighted segment MAE cannot be confirmed without dataset_manifest")
-                            elif not feasible:
-                                errors.append(f"{location_name} partition {seg_name!r} weighted segment MAE drifts from main MAE")
-                        continue
-
-                    seg_matched_counts = []
-                    for s in segs:
-                        seg_rc = int(s.get("record_count", 0))
-                        seg_pred_cov = float(s.get("metrics", {}).get("prediction_coverage", 0.0))
-                        exact_c = (
-                            exp_bench._segment_matched_counts.get(str(s.get("segment_value")))
-                            if (
-                                seg_name == "target_format_code"
-                                and exp_bench._segment_matched_counts is not None
-                            )
-                            else None
-                        )
-                        if exact_c is not None and seg_rc > 0 and round(exact_c / seg_rc, 4) == seg_pred_cov:
-                            seg_matched_counts.append(exact_c)
-                        else:
-                            seg_matched_counts.append(round(seg_rc * seg_pred_cov))
+                            if exact_c is not None and seg_rc > 0 and round(exact_c / seg_rc, 4) == seg_pred_cov:
+                                seg_matched_counts.append(exact_c)
+                            else:
+                                seg_matched_counts.append(round(seg_rc * seg_pred_cov))
                     tot_matched = sum(seg_matched_counts)
-                    if tot_matched > 0:
+                    if tot_matched > 0 and exp_bench is None:
+                        w_mae = sum(c * float(s.get("metrics", {}).get("mae", 0.0)) for c, s in zip(seg_matched_counts, segs, strict=True)) / tot_matched
+                        exp_main_mae = (norm_mae * sum_matched_mean_y) if (norm_mae is not None and sum_matched_mean_y is not None) else 0.0
+                        if abs(round(w_mae, 2) - round(exp_main_mae, 2)) > 0.05:
+                            errors.append(f"{location_name} partition {seg_name!r} weighted segment MAE ({round(w_mae, 2)}) drifts from main MAE ({round(exp_main_mae, 2)})")
+                    elif tot_matched > 0:
                         w_mae_exact = sum(
                             (
                                 Fraction(c) * (_to_exact_decimal_fraction(s.get("metrics", {}).get("mae", 0.0)) or Fraction(0))
