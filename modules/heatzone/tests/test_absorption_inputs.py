@@ -794,6 +794,83 @@ class TestZoneAbsorptionAssemblyAndScoring:
             )
 
 
+class TestRefusalRule8NoLookAheadPastAsOf:
+    """A result labelled as of a date may only sum revenue observable by then."""
+
+    @staticmethod
+    def _august(paid: float = 1000.0) -> list[StoreDailyPerformance]:
+        return [_perf(business_date=f"2026-08-{day:02d}", paid_amount=paid) for day in range(1, 32)]
+
+    def test_window_ending_after_as_of_is_refused(self) -> None:
+        # Before this rule, as_of 2026-08-10 with an August window summed all 31
+        # days (31000.0), 21 of them booked after the as-of date.
+        with pytest.raises(AbsorptionInputError, match="after as_of 2026-08-10"):
+            assemble_zone_absorption(
+                store_ids=["store-1"],
+                performances=self._august(),
+                operational_starts=[_op_start()],
+                original_demand=1_000_000.0,
+                policy=_policy(),
+                as_of=date(2026, 8, 10),
+                evaluated_at=EVALUATED_AT,
+                observation_window_start=date(2026, 8, 1),
+                observation_window_end=date(2026, 8, 31),
+            )
+
+    def test_window_ending_on_as_of_is_measured(self) -> None:
+        # The API route records a period with as_of=period_end; that stays admissible.
+        absorption = assemble_zone_absorption(
+            store_ids=["store-1"],
+            performances=self._august(),
+            operational_starts=[_op_start()],
+            original_demand=1_000_000.0,
+            policy=_policy(),
+            as_of=date(2026, 8, 31),
+            evaluated_at=EVALUATED_AT,
+            observation_window_start=date(2026, 8, 1),
+            observation_window_end=date(2026, 8, 31),
+        )
+        assert absorption is not None
+        assert absorption.absorbed_demand == 31_000.0
+        assert absorption.absorbing_store_count == 1
+
+    def test_ramp_is_aged_against_as_of_not_window_end(self) -> None:
+        # Opened 2026-06-01: 91 days at 2026-08-31 but only 70 at 2026-08-10. With
+        # the window capped at as_of the store is still in its 90-day ramp.
+        start = _op_start(start_date="2026-06-01")
+        assert (
+            assemble_zone_absorption(
+                store_ids=["store-1"],
+                performances=self._august(),
+                operational_starts=[start],
+                original_demand=1_000_000.0,
+                policy=_policy(min_days=90),
+                as_of=date(2026, 8, 10),
+                evaluated_at=EVALUATED_AT,
+                observation_window_start=date(2026, 8, 1),
+                observation_window_end=date(2026, 8, 10),
+            )
+            is None
+        )
+
+    def test_v3_adapter_surfaces_the_refusal(self) -> None:
+        # The v3 adapter passes as_of through unchanged, so a look-ahead window
+        # reaches its caller as an input error instead of a measured absorption.
+        legacy = {"h3_index": "8928308280fffff", "existing_store_count": 1, "poi_count": 10}
+        with pytest.raises(AbsorptionInputError, match="after as_of"):
+            from_legacy_feature_input(
+                legacy,
+                store_ids=["store-1"],
+                store_performances=self._august(),
+                operational_starts=[_op_start()],
+                decision_policy=_policy(),
+                original_demand=1_000_000.0,
+                as_of=date(2026, 8, 10),
+                observation_window_start=date(2026, 8, 1),
+                observation_window_end=date(2026, 8, 31),
+            )
+
+
 def _sample_cell_dict(cell_id: str = "8928308280fffff") -> dict:
     return {
         "cell_id": cell_id,
