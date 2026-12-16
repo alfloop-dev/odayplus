@@ -27,7 +27,7 @@ export function AssistedEntryForm({
   const [riskAcknowledged, setRiskAcknowledged] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const riskSummary =
-    "人工補錄內容由操作者依來源頁自行輸入，不具本系統擷取證據，將用於後續比對；前後值、原因與操作者會寫入 Audit。";
+    "人工補錄內容由操作者依來源資料自行輸入，不具本系統擷取證據，將用於後續比對；前後值、原因與操作者會寫入 Audit。";
 
   function update(key: keyof typeof values, value: string) {
     setValues((current) => ({ ...current, [key]: value }));
@@ -59,7 +59,7 @@ export function AssistedEntryForm({
   return (
     <section className={styles.sectionBox} data-testid="intake-assisted-entry" aria-labelledby="assisted-entry-heading">
       <div className={styles.sectionHead} id="assisted-entry-heading">
-        人工補錄 ASSISTED ENTRY — 僅輸入來源頁可見欄位；不得提供帳密、Cookie、Token 或私有端點
+        人工補錄 ASSISTED ENTRY — 僅輸入來源資料可見欄位；不得提供帳密、Cookie、Token 或私有端點
       </div>
       <div className={styles.grid2}>
         {([
@@ -68,7 +68,7 @@ export function AssistedEntryForm({
           ["areaPing", "坪數（必填）", "18"],
           ["floor", "樓層", "1F"],
           ["listingType", "型態／用途", "店面"],
-          ...(native ? [["providerListingId", "來源物件編號", "來源頁提供的物件編號"], ["listingStatus", "來源物件狀態", "出租中"]] as const : []),
+          ...(native ? [["providerListingId", "來源物件編號", "來源資料提供的物件編號"], ["listingStatus", "來源物件狀態", "出租中"]] as const : []),
         ] as const).map(([key, label, placeholder]) => (
           <label className={styles.fieldLabel} key={key}>
             {label}

@@ -14,6 +14,7 @@ from typing import Any, NamedTuple
 
 from adapters.base import DeliveryRequest
 from common import (
+    claude_login_launchable,
     claude_model_selection_args,
     config_path,
     load_json,
@@ -4565,7 +4566,17 @@ def manual_pending_inbox_can_auto_redeliver(
     agent_capability = (provider_report or {}).get("agent_adapters", {}).get(str(request.agent_id) or "", {}) or {}
     if not agent_capability.get("can_auto_deliver"):
         return False
-    return str(agent_capability.get("delivery_mode") or "") != "file_inbox"
+    if agent_capability.get("delivery_mode") == "file_inbox":
+        return False
+    # A cached ready report can predate a logout. Confirm this slot through
+    # the existing read-only adapter probe before discarding its pending inbox
+    # delivery and resetting the queue event. A probe never records login
+    # copies or starts work; those remain the launcher's responsibility.
+    agent = agent_config_for(config, request.agent_id)
+    if agent.get("adapter") == "claude_cli":
+        adapter = build_adapter(agent["adapter"], config=config, provider_capabilities=provider_report)
+        return adapter.capability(request.agent_id, provider_id=request.provider).can_auto_deliver
+    return True
 
 @_entrypoint
 def requeue_stale_manual_pending_worker(
@@ -5145,6 +5156,24 @@ def resume_claude_worker(
         command.extend(["--mcp-config", str(config_path(config, "claude_mcp_config"))])
     log_path = config_path(config, "state_file").parent / "logs" / f"{new_runtime_id(f'{provider_id}-resume')}.log"
     env = claude_runtime_env(config, provider_id)
+    if not claude_login_launchable(env):
+        # Same launch gate as ClaudeCLIAdapter.deliver(): the slot's token
+        # could not be settled, or a dropped copy of its login could not be
+        # recorded. Nothing starts, and the poll fails this worker through the
+        # refused-resume path instead of leaving it waiting.
+        reason = "Claude login for this slot could not be settled safely; the session was not resumed."
+        write_activity_log(
+            config,
+            {
+                "type": "worker_resume_login_unavailable",
+                "provider": provider_id,
+                "task_id": worker.get("task_id"),
+                "worker_run_id": worker.get("run_id"),
+                "message": reason,
+            },
+        )
+        worker["protected_resume_refused"] = reason
+        return None
     repo_root = config_path(config, "status_file").parents[0]
     request_metadata = (worker.get("request_snapshot") or {}).get("metadata", {}) if isinstance(worker.get("request_snapshot"), dict) else {}
     workspace_root = Path(str(worker.get("workspace_path") or request_metadata.get("workspace_path") or repo_root)).expanduser().resolve()

@@ -2255,6 +2255,8 @@ else:
             audit_log=audit_log,
             label_hooks=[label_registry],
             campaign_budget_authority=campaign_budget_authority,
+            priceops_repository=price_repo,
+            job_queue=job_queue,
         )
 
         from models.shared_ml import (
@@ -2617,8 +2619,9 @@ else:
             api,
             create_priceops_router(
                 repository=price_repo,
-                store_repository=bundle.store_repository if require_live_data else None,
-                brand_repository=bundle.brand_repository if require_live_data else None,
+                store_repository=bundle.store_repository if bundle.is_durable else None,
+                brand_repository=bundle.brand_repository if bundle.is_durable else None,
+                intervention_workflow=interventions_workflow if bundle.is_durable else None,
                 audit_log=audit_log,
                 job_queue=job_queue,
                 require_durable_commands=require_live_data,
@@ -2663,6 +2666,7 @@ else:
                 require_durable_jobs=require_live_data,
                 runtime_mode=domain_runtime_mode,
                 campaign_budget_authority=campaign_budget_authority,
+                intervention_workflow=interventions_workflow if bundle.is_durable else None,
                 campaign_repository=getattr(bundle, "adlift_campaign_repository", None),
                 store_repository=bundle.store_repository,
                 brand_repository=bundle.brand_repository,

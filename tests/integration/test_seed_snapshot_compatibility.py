@@ -13,6 +13,7 @@ Scope boundary:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sqlite3
@@ -20,16 +21,18 @@ import sys
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
-from dataclasses import replace
-from datetime import UTC, date, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from fastapi.testclient import TestClient
 from mlflow.tracking import MlflowClient
 
+from apps.api.oday_api.main import create_app
 from apps.data_platform.config import DataPlaneConfig
 from apps.data_platform.contracts import (
     BackfillWindow,
@@ -56,21 +59,39 @@ from apps.data_platform.source import SNAPSHOT_SOURCE_KINDS, MongoSource
 from apps.data_platform.store_opening import (
     STORE_OPENING_RUN_NAMESPACE,
     StoreOpeningBackfillEngine,
+    TenantIsolationError,
     UnauthoritativeStoreOpeningError,
 )
 from models.shared_ml.registry import ModelStage
 from modules.external_data.connectors.store_opening import StoreOpeningAuthorityConnector
-from modules.learninghub import InMemoryLearningHubRepository, MlflowRegistryAdapter
+from modules.learninghub import (
+    InMemoryLearningHubRepository,
+    LearningHubService,
+    MlflowRegistryAdapter,
+)
+from modules.learninghub.domain.dataset_snapshot import DatasetSnapshotError
 from modules.learninghub.infrastructure.mlflow_adapter import (
     LearningHubRuntimeConfigurationError,
 )
 from product_ops.data_platform.backfill import BACKFILL_RECEIPT_PREFIX
 from product_ops.data_platform.backfill import main as backfill_main
 from product_ops.modeling.release import MODEL_SPECS
+from shared.auth import Role
+from shared.infrastructure.persistence import (
+    DurableLearningHubRepository,
+    SqliteDocumentStore,
+    SqliteEngine,
+)
+from tests.data.test_pit_snapshot import geographic_row  # noqa: F401
+from tests.integration._authz import auth_headers
 from tests.integration._learninghub_fixtures import model_version
 
 MERCHANT_SITESCORE = "ODP-DEMO-SITESCORE-001"
 SIMULATED_SOURCE_ID = "store_opening_authority"
+SIMULATED_OPENING_PROVENANCE_NOTE = (
+    "SIMULATED per owner decision 2026-12-01: opening date modelled by the synthetic "
+    "generator for this demo store; not a real registry or merchant record."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +109,7 @@ def opening_sqlite_conn():
         CREATE TABLE stores (
             store_id TEXT PRIMARY KEY,
             tenant_id TEXT NOT NULL,
+            source_store_id TEXT,
             store_name TEXT NOT NULL,
             opened_on DATE,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -178,6 +200,7 @@ def _opening_record(
     snapshot_id: uuid.UUID | None = None,
     source_id: str = SIMULATED_SOURCE_ID,
     authority_type: str = "SIMULATED_ASSUMPTION",
+    provenance_note: str = SIMULATED_OPENING_PROVENANCE_NOTE,
 ) -> dict[str, str]:
     record: dict[str, str] = {
         "source_id": source_id,
@@ -185,7 +208,7 @@ def _opening_record(
         "store_id": str(store_id),
         "opened_on": opened_on,
         "authority_type": authority_type,
-        "provenance_note": "SIMULATED per owner decision 2026-12-01; offline compat test.",
+        "provenance_note": provenance_note,
     }
     if snapshot_id is not None:
         record["snapshot_id"] = str(snapshot_id)
@@ -366,6 +389,35 @@ def test_legacy_v1_settle_then_content_addressed_expansion_preserves_prior_snaps
         (str(snapshot_v1),),
     ).fetchall()
     assert len(v1_canonical) == len(v1_authority) == 2
+
+    # Missing coverage from the preserved supervisor-workspace regression:
+    # reject a bad daily batch AFTER scoped legacy settlement, without losing
+    # its completion clock, even when the new store is processed first.
+    settled_runs = opening_sqlite_conn.execute("SELECT * FROM ingestion_runs").fetchall()
+    existing = v2_records[0]
+    added = v2_records[-1]
+    for invalid, message in (
+        (dict(existing, source_id="UNKNOWN"), "Unapproved source identity"),
+        (v1_records[0], "does not match target snapshot"),
+        (dict(existing, opened_on="2026-09-09"), "Conflicting authoritative opened_on"),
+    ):
+        with pytest.raises(UnauthoritativeStoreOpeningError, match=message):
+            connector.backfill(
+                snapshot_id=snapshot_v2,
+                tenant_id=tenant_id,
+                records=[added, v2_records[1], invalid],
+                eligible_store_ids=store_ids,
+            )
+        assert opening_sqlite_conn.execute(
+            "SELECT opened_on FROM stores WHERE store_id = ?", (str(store_ids[2]),)
+        ).fetchone() == (None,)
+        assert opening_sqlite_conn.execute("SELECT * FROM ingestion_runs").fetchall() == settled_runs
+        assert opening_sqlite_conn.execute(
+            "SELECT * FROM canonical_lineage ORDER BY canonical_id"
+        ).fetchall() == v1_canonical
+        assert opening_sqlite_conn.execute(
+            "SELECT * FROM store_opening_authority_lineage ORDER BY store_id"
+        ).fetchall() == v1_authority
 
     # Apply expanded content-addressed snapshot.
     applied = connector.backfill(
@@ -1267,3 +1319,806 @@ def test_simulated_opening_snapshot_is_bound_to_content_without_derived_id() -> 
     bound[0]["opened_on"] = "2026-03-11"
     with pytest.raises(UnauthoritativeStoreOpeningError, match="does not match content"):
         readback.validate_simulated_opening_records(MERCHANT_SITESCORE, bound)
+
+
+@dataclass(frozen=True)
+class Sitescore360OpeningBundle:
+    """Unified ODP-SIM-DATA-UNIFIED-001 + #1899@6d0e0d9f1f 360-store source bundle."""
+
+    readback: object
+    forecast_spec: object
+    sitescore_spec: object
+    schedule: tuple[tuple[str, uuid.UUID, date], ...]
+    forecast_stores: tuple[tuple[str, uuid.UUID], ...]
+    base_360: tuple[dict[str, str], ...]
+    snapshot_v1: uuid.UUID
+    v1_records: tuple[dict[str, str], ...]
+    v1_uri: str
+    v1_sha256: str
+    v1_byte_length: int
+    snapshot_v2: uuid.UUID
+    v2_records: tuple[dict[str, str], ...]
+    v2_uri: str
+    v2_sha256: str
+    v2_byte_length: int
+    expected_sitescore_inventory: tuple[dict[str, str], ...]
+    expected_sitescore_inventory_sha256: str
+    expected_forecast_inventory: tuple[dict[str, str], ...]
+    expected_forecast_inventory_sha256: str
+
+
+def compute_v1_opening_binding(
+    merchant: str,
+    v1_rows: Sequence[dict[str, str]],
+) -> tuple[str, str, int]:
+    """Hash v1 legacy records in original cursor order, including snapshot_id."""
+    payload = json.dumps(list(v1_rows), sort_keys=True).encode("utf-8")
+    return (
+        f"simulated://seed-dev-data/store-opening/{merchant}/v1",
+        hashlib.sha256(payload).hexdigest(),
+        len(payload),
+    )
+
+
+def verify_v1_opening_binding(
+    bound: tuple[str, str, int] | None,
+    merchant: str,
+    v1_rows: Sequence[dict[str, str]],
+) -> None:
+    """Fail closed unless registered v1 metadata matches exact cursor-order bytes."""
+    if bound != compute_v1_opening_binding(merchant, v1_rows):
+        raise ValueError("legacy SiteScore opening rows do not reproduce the registered snapshot bytes")
+
+
+def compute_v2_opening_binding(
+    merchant: str,
+    source_rows: Sequence[dict[str, str]],
+) -> tuple[str, str, int]:
+    """Hash v2 source rows sorted by store_id without stripping derived snapshot_id."""
+    ordered = sorted(source_rows, key=lambda row: row["store_id"])
+    payload = json.dumps(ordered, sort_keys=True).encode("utf-8")
+    sha = hashlib.sha256(payload).hexdigest()
+    return (
+        f"simulated://seed-dev-data/store-opening/{merchant}/{sha}",
+        sha,
+        len(payload),
+    )
+
+
+def verify_v2_opening_binding(
+    bound: tuple[str, str, int] | None,
+    merchant: str,
+    source_rows: Sequence[dict[str, str]],
+) -> None:
+    """Fail closed unless registered v2 metadata matches sorted source-row bytes."""
+    if bound != compute_v2_opening_binding(merchant, source_rows):
+        raise ValueError("simulated opening snapshot is missing or differs from the source records")
+
+
+def reconcile_persisted_store_inventory(
+    readback,
+    spec,
+    persisted_rows: Sequence[tuple[str | None, str]],
+) -> tuple[list[str], str]:
+    """Compare actual DB readback (source_store_id, store_id) against ODP-SIM-DATA-UNIFIED-001."""
+    expected_place_ids = readback.expected_store_source_ids(
+        spec.merchant_source_id, spec.store_count
+    )
+    expected_inventory = readback.build_store_inventory(
+        spec.merchant_source_id, expected_place_ids
+    )
+    expected_sha = readback.sha256_json(expected_inventory)
+    expected_pairs = {(row["source_store_id"], row["store_id"]) for row in expected_inventory}
+
+    actual_pairs: list[tuple[str, str]] = []
+    for raw_place_id, raw_store_id in persisted_rows:
+        place_id = str(raw_place_id or "").strip()
+        if not place_id:
+            raise ValueError(
+                f"persisted store {raw_store_id} for {spec.merchant_source_id} is missing source_store_id"
+            )
+        actual_pairs.append((place_id, str(raw_store_id)))
+
+    if len(actual_pairs) != len(set(actual_pairs)):
+        raise ValueError(f"duplicate persisted stores for {spec.merchant_source_id}")
+
+    actual_pair_set = set(actual_pairs)
+    if actual_pair_set != expected_pairs:
+        missing = sorted(expected_pairs - actual_pair_set)
+        unexpected = sorted(actual_pair_set - expected_pairs)
+        raise ValueError(
+            f"persisted store inventory mismatch for {spec.merchant_source_id}: "
+            f"missing={missing[:3]} unexpected={unexpected[:3]}"
+        )
+
+    actual_inventory = readback.build_store_inventory(
+        spec.merchant_source_id, [place_id for place_id, _sid in actual_pairs]
+    )
+    actual_sha = readback.sha256_json(actual_inventory)
+    if actual_inventory != expected_inventory or actual_sha != expected_sha:
+        raise ValueError(
+            f"persisted store inventory digest mismatch for {spec.merchant_source_id}: "
+            f"{actual_sha} != {expected_sha}"
+        )
+    return [row["source_store_id"] for row in actual_inventory], actual_sha
+
+
+def build_sitescore_360_opening_bundle() -> Sitescore360OpeningBundle:
+    """Build deterministic 280->360 source data and exact v1/v2 snapshot bindings."""
+    readback = _load_readback_module()
+    forecast_spec = readback.forecast_simulated_spec()
+    sitescore_spec = readback.sitescore_1899_simulated_spec()
+    assert sitescore_spec.opening_start is not None and sitescore_spec.opening_end is not None
+    assert sitescore_spec.opening_baseline_count == 280
+    assert sitescore_spec.store_count == 360
+
+    span = (sitescore_spec.opening_end - sitescore_spec.opening_start).days
+    new_start = min(sitescore_spec.opening_end, sitescore_spec.opening_start + timedelta(days=80))
+    span2 = (sitescore_spec.opening_end - new_start).days
+    extra_count = sitescore_spec.store_count - sitescore_spec.opening_baseline_count
+
+    schedule_list: list[tuple[str, uuid.UUID, date]] = []
+    base_rows: list[dict[str, str]] = []
+    for index, place_id in enumerate(
+        readback.expected_store_source_ids(MERCHANT_SITESCORE, sitescore_spec.store_count)
+    ):
+        if index < sitescore_spec.opening_baseline_count:
+            opened = sitescore_spec.opening_start + timedelta(
+                days=int(index / max(sitescore_spec.opening_baseline_count - 1, 1) * span)
+            )
+        else:
+            opened = new_start + timedelta(
+                days=int(
+                    (index - sitescore_spec.opening_baseline_count)
+                    / max(extra_count - 1, 1)
+                    * span2
+                )
+            )
+        store_uuid = store_id_for_place(place_id)
+        schedule_list.append((place_id, store_uuid, opened))
+        base_rows.append(
+            _opening_record(
+                tenant_id=sitescore_spec.tenant_id,
+                store_id=store_uuid,
+                opened_on=opened.isoformat(),
+            )
+        )
+
+    forecast_places = readback.expected_store_source_ids(
+        forecast_spec.merchant_source_id, forecast_spec.store_count
+    )
+    forecast_stores = tuple((pid, store_id_for_place(pid)) for pid in forecast_places)
+
+    snapshot_v1 = uuid.uuid5(
+        uuid.NAMESPACE_URL, f"odayplus/simulated-store-opening/{MERCHANT_SITESCORE}/v1"
+    )
+    v1_records = tuple(dict(row, snapshot_id=str(snapshot_v1)) for row in base_rows[:280])
+    v1_uri, v1_sha256, v1_byte_length = compute_v1_opening_binding(
+        MERCHANT_SITESCORE, v1_records
+    )
+
+    v2_uri, v2_sha256, v2_byte_length = compute_v2_opening_binding(
+        MERCHANT_SITESCORE, base_rows
+    )
+    snapshot_v2 = uuid.uuid5(
+        uuid.NAMESPACE_URL, f"odayplus/simulated-store-opening/{MERCHANT_SITESCORE}/{v2_sha256}"
+    )
+    v2_records = tuple(dict(row, snapshot_id=str(snapshot_v2)) for row in base_rows)
+
+    expected_sitescore_inventory = tuple(
+        readback.build_store_inventory(
+            MERCHANT_SITESCORE, [pid for pid, _sid, _d in schedule_list]
+        )
+    )
+    expected_sitescore_inventory_sha256 = readback.sha256_json(
+        list(expected_sitescore_inventory)
+    )
+    expected_forecast_inventory = tuple(
+        readback.build_store_inventory(forecast_spec.merchant_source_id, forecast_places)
+    )
+    expected_forecast_inventory_sha256 = readback.sha256_json(
+        list(expected_forecast_inventory)
+    )
+
+    return Sitescore360OpeningBundle(
+        readback=readback,
+        forecast_spec=forecast_spec,
+        sitescore_spec=sitescore_spec,
+        schedule=tuple(schedule_list),
+        forecast_stores=forecast_stores,
+        base_360=tuple(base_rows),
+        snapshot_v1=snapshot_v1,
+        v1_records=v1_records,
+        v1_uri=v1_uri,
+        v1_sha256=v1_sha256,
+        v1_byte_length=v1_byte_length,
+        snapshot_v2=snapshot_v2,
+        v2_records=v2_records,
+        v2_uri=v2_uri,
+        v2_sha256=v2_sha256,
+        v2_byte_length=v2_byte_length,
+        expected_sitescore_inventory=expected_sitescore_inventory,
+        expected_sitescore_inventory_sha256=expected_sitescore_inventory_sha256,
+        expected_forecast_inventory=expected_forecast_inventory,
+        expected_forecast_inventory_sha256=expected_forecast_inventory_sha256,
+    )
+
+
+def test_sitescore_280_to_360_reconciliation_640_lineage_and_gap_diagnostics(
+    opening_sqlite_conn: sqlite3.Connection,
+) -> None:
+    bundle = build_sitescore_360_opening_bundle()
+    readback = bundle.readback
+    forecast_spec = bundle.forecast_spec
+    sitescore_spec = bundle.sitescore_spec
+    tenant_id = sitescore_spec.tenant_id
+    base_360 = list(bundle.base_360)
+    store_ids_360 = [sid for _pid, sid, _opened in bundle.schedule]
+
+    opening_sqlite_conn.executemany(
+        "INSERT INTO stores (store_id, tenant_id, source_store_id, store_name, opened_on) "
+        "VALUES (?, ?, ?, ?, NULL)",
+        [
+            (str(sid), str(tenant_id), place_id, f"SiteScore {place_id}")
+            for place_id, sid, _opened in bundle.schedule
+        ],
+    )
+    opening_sqlite_conn.executemany(
+        "INSERT INTO stores (store_id, tenant_id, source_store_id, store_name, opened_on) "
+        "VALUES (?, ?, ?, ?, NULL)",
+        [
+            (str(sid), str(forecast_spec.tenant_id), place_id, f"Forecast {place_id}")
+            for place_id, sid in bundle.forecast_stores
+        ],
+    )
+    opening_sqlite_conn.commit()
+
+    connector = StoreOpeningAuthorityConnector(db_conn=opening_sqlite_conn)
+    snapshot_v1 = bundle.snapshot_v1
+    run_v1 = uuid.uuid5(STORE_OPENING_RUN_NAMESPACE, f"{tenant_id}:{snapshot_v1}")
+    v1_records = list(bundle.v1_records)
+
+    assert bundle.v1_byte_length > 1
+    assert bundle.v1_sha256 != "1" * 64
+    verify_v1_opening_binding(
+        (bundle.v1_uri, bundle.v1_sha256, bundle.v1_byte_length),
+        MERCHANT_SITESCORE,
+        v1_records,
+    )
+
+    # 1. Baseline 280-store v1 apply, then simulate pre-#1900 NULL finished_at.
+    v1_result = connector.backfill(
+        snapshot_id=snapshot_v1,
+        tenant_id=tenant_id,
+        records=v1_records,
+        eligible_store_ids=store_ids_360[:280],
+    )
+    assert v1_result.updated_count == 280
+    opening_sqlite_conn.execute(
+        "UPDATE ingestion_runs SET finished_at = NULL WHERE run_id = ?",
+        (str(run_v1),),
+    )
+    opening_sqlite_conn.commit()
+
+    # Expanding snapshot_v1 or partially replaying unfinished run_v1 fails closed.
+    for dry in (True, False):
+        with pytest.raises(UnauthoritativeStoreOpeningError, match="membership"):
+            connector.backfill(
+                snapshot_id=snapshot_v1,
+                tenant_id=tenant_id,
+                records=[dict(row, snapshot_id=str(snapshot_v1)) for row in base_360],
+                eligible_store_ids=store_ids_360,
+                dry_run=dry,
+            )
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="complete legacy ingestion run"):
+        connector.backfill(
+            snapshot_id=snapshot_v1,
+            tenant_id=tenant_id,
+            records=v1_records[:279],
+            eligible_store_ids=store_ids_360[:279],
+        )
+
+    # Settle v1 via exact 280-store replay.
+    connector.backfill(
+        snapshot_id=snapshot_v1,
+        tenant_id=tenant_id,
+        records=v1_records,
+        eligible_store_ids=store_ids_360[:280],
+    )
+    v1_clocks = opening_sqlite_conn.execute(
+        "SELECT started_at, finished_at FROM ingestion_runs WHERE run_id = ?",
+        (str(run_v1),),
+    ).fetchone()
+    assert v1_clocks[1] is not None and v1_clocks[1] >= v1_clocks[0]
+
+    # 2. Validate content-addressed 360-store snapshot_v2, dry-run, and apply.
+    validated = readback.validate_simulated_opening_records(MERCHANT_SITESCORE, base_360)
+    assert validated["label"] == "SIMULATED"
+    assert validated["record_count"] == 360
+    snapshot_v2 = uuid.UUID(validated["snapshot_id"])
+    assert snapshot_v2 == bundle.snapshot_v2
+    assert validated["content_sha256"] == bundle.v2_sha256
+    assert bundle.v2_byte_length > 1
+    assert snapshot_v2 == _content_addressed_snapshot_id(MERCHANT_SITESCORE, base_360)
+    assert snapshot_v2 != snapshot_v1
+    verify_v2_opening_binding(
+        (bundle.v2_uri, bundle.v2_sha256, bundle.v2_byte_length),
+        MERCHANT_SITESCORE,
+        base_360,
+    )
+    verify_v2_opening_binding(
+        (bundle.v2_uri, bundle.v2_sha256, bundle.v2_byte_length),
+        MERCHANT_SITESCORE,
+        list(reversed(base_360)),
+    )
+    v2_records = list(bundle.v2_records)
+
+    preview = connector.backfill(
+        snapshot_id=snapshot_v2,
+        tenant_id=tenant_id,
+        records=v2_records,
+        eligible_store_ids=store_ids_360,
+        dry_run=True,
+    )
+    assert preview.processed_count == 360
+    assert preview.updated_count == 360
+    assert opening_sqlite_conn.execute(
+        "SELECT COUNT(*) FROM stores WHERE opened_on IS NOT NULL"
+    ).fetchone() == (280,)
+
+    applied = connector.backfill(
+        snapshot_id=snapshot_v2,
+        tenant_id=tenant_id,
+        records=v2_records,
+        eligible_store_ids=store_ids_360,
+        dry_run=False,
+    )
+    assert applied.updated_count == 360
+    run_v2 = uuid.uuid5(STORE_OPENING_RUN_NAMESPACE, f"{tenant_id}:{snapshot_v2}")
+    v2_clocks = opening_sqlite_conn.execute(
+        "SELECT started_at, finished_at FROM ingestion_runs WHERE run_id = ?",
+        (str(run_v2),),
+    ).fetchone()
+    assert v2_clocks[1] is not None and v2_clocks[1] >= v2_clocks[0]
+
+    # Verify 360/360 provenance and 640-row lineage across v1 (280) + v2 (360).
+    persisted_query = """
+        SELECT s.source_store_id, s.store_id, s.opened_on, l.opened_on
+        FROM stores s
+        LEFT JOIN store_opening_authority_lineage l
+          ON l.store_id = s.store_id
+         AND l.tenant_id = s.tenant_id
+         AND l.source_snapshot_id = ?
+         AND l.source_id = ?
+        WHERE s.tenant_id = ?
+        """
+    persisted_params = (str(snapshot_v2), SIMULATED_SOURCE_ID, str(tenant_id))
+    persisted_rows = opening_sqlite_conn.execute(persisted_query, persisted_params).fetchall()
+    assert len(persisted_rows) == 360
+    persisted = {store_id: opened for _pid, store_id, opened, _auth in persisted_rows}
+    assert all(
+        opened == authority and persisted[row["store_id"]] == row["opened_on"]
+        for (_pid, _sid, opened, authority), row in zip(
+            sorted(persisted_rows, key=lambda r: str(r[0])),
+            sorted(
+                base_360,
+                key=lambda r: next(
+                    pid for pid, sid, _d in bundle.schedule if str(sid) == r["store_id"]
+                ),
+            ),
+            strict=True,
+        )
+    )
+    persisted_forecast_rows = opening_sqlite_conn.execute(
+        "SELECT source_store_id, store_id FROM stores WHERE tenant_id = ? AND opened_on IS NULL",
+        (str(forecast_spec.tenant_id),),
+    ).fetchall()
+    assert len(persisted_forecast_rows) == 10
+    actual_sitescore_place_ids, actual_sitescore_sha = reconcile_persisted_store_inventory(
+        readback,
+        sitescore_spec,
+        [(pid, sid) for pid, sid, _opened, _auth in persisted_rows],
+    )
+    actual_forecast_place_ids, actual_forecast_sha = reconcile_persisted_store_inventory(
+        readback, forecast_spec, persisted_forecast_rows
+    )
+    assert actual_sitescore_sha == bundle.expected_sitescore_inventory_sha256
+    assert actual_forecast_sha == bundle.expected_forecast_inventory_sha256
+
+    # An already-open 361st store is invisible to the engine's default
+    # missing-date selection, but must NOT disappear from tenant reconciliation.
+    extra_place = f"{MERCHANT_SITESCORE}-STORE-361"
+    extra_store = str(store_id_for_place(extra_place))
+    opening_sqlite_conn.execute(
+        "INSERT INTO stores (store_id, tenant_id, source_store_id, store_name, opened_on) "
+        "VALUES (?, ?, ?, 'unexpected extra store', '2024-01-01')",
+        (extra_store, str(tenant_id), extra_place),
+    )
+    opening_sqlite_conn.commit()
+    StoreOpeningBackfillEngine(db_conn=opening_sqlite_conn).run_backfill(
+        snapshot_id=snapshot_v2, tenant_id=tenant_id, records=v2_records,
+    )
+    extra_readback = opening_sqlite_conn.execute(persisted_query, persisted_params).fetchall()
+    assert len(extra_readback) == 361
+    assert next(row for row in extra_readback if row[1] == extra_store)[3] is None
+    with pytest.raises(ValueError, match="persisted store inventory mismatch"):
+        reconcile_persisted_store_inventory(
+            readback, sitescore_spec, [(pid, sid) for pid, sid, *_ in extra_readback],
+        )
+    opening_sqlite_conn.execute("DELETE FROM stores WHERE store_id = ?", (extra_store,))
+    assert opening_sqlite_conn.execute(
+        "SELECT COUNT(*) FROM store_opening_authority_lineage WHERE source_snapshot_id = ?",
+        (str(snapshot_v1),),
+    ).fetchone() == (280,)
+    assert opening_sqlite_conn.execute(
+        "SELECT COUNT(*) FROM store_opening_authority_lineage WHERE source_snapshot_id = ?",
+        (str(snapshot_v2),),
+    ).fetchone() == (360,)
+    assert opening_sqlite_conn.execute(
+        "SELECT COUNT(*) FROM store_opening_authority_lineage"
+    ).fetchone() == (640,)
+    assert opening_sqlite_conn.execute("SELECT COUNT(*) FROM canonical_lineage").fetchone() == (640,)
+    assert opening_sqlite_conn.execute("SELECT COUNT(*) FROM ingestion_runs").fetchone() == (2,)
+    assert opening_sqlite_conn.execute(
+        "SELECT DISTINCT source_id, authority_type FROM store_opening_authority_lineage"
+    ).fetchall() == [(SIMULATED_SOURCE_ID, "SIMULATED_ASSUMPTION")]
+
+    authority_before = opening_sqlite_conn.execute(
+        "SELECT * FROM store_opening_authority_lineage ORDER BY source_snapshot_id, store_id"
+    ).fetchall()
+    canonical_before = opening_sqlite_conn.execute(
+        "SELECT * FROM canonical_lineage ORDER BY source_snapshot_id, canonical_id"
+    ).fetchall()
+
+    # Replaying reversed v2 and v1 stays idempotent with identical 640-row lineage & clocks.
+    connector.backfill(
+        snapshot_id=snapshot_v2,
+        tenant_id=tenant_id,
+        records=list(reversed(v2_records)),
+        eligible_store_ids=store_ids_360,
+    )
+    connector.backfill(
+        snapshot_id=snapshot_v1,
+        tenant_id=tenant_id,
+        records=v1_records,
+        eligible_store_ids=store_ids_360[:280],
+    )
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM store_opening_authority_lineage ORDER BY source_snapshot_id, store_id"
+    ).fetchall() == authority_before
+    assert opening_sqlite_conn.execute(
+        "SELECT * FROM canonical_lineage ORDER BY source_snapshot_id, canonical_id"
+    ).fetchall() == canonical_before
+    assert opening_sqlite_conn.execute(
+        "SELECT started_at, finished_at FROM ingestion_runs WHERE run_id = ?",
+        (str(run_v1),),
+    ).fetchone() == v1_clocks
+    assert opening_sqlite_conn.execute(
+        "SELECT started_at, finished_at FROM ingestion_runs WHERE run_id = ?",
+        (str(run_v2),),
+    ).fetchone() == v2_clocks
+
+    # 3. Cross-version reconciliation & gap diagnostics from actual persisted readback.
+    assert sitescore_spec.is_comparison_only is True
+    assert sitescore_spec.requires_extended_generator_ref == "#1899@6d0e0d9f1"
+    comparison = readback.compare_store_populations(
+        forecast_spec,
+        actual_forecast_place_ids,
+        sitescore_spec,
+        actual_sitescore_place_ids,
+        require_complete_populations=True,
+    )
+    assert comparison["populations_complete"] is True
+    assert comparison["disjointness_verified"] is True
+    assert comparison["forced_pairing_forbidden"] is True
+    assert comparison["mappable_count"] == 0
+    assert comparison["left"]["dataset_version"] == "sim-unified-v1"
+    assert comparison["right"]["dataset_version"] == "sim-unified-v1"
+    assert comparison["right"]["config_sha256"] == sitescore_spec.config_sha256()
+    assert comparison["left"]["store_inventory_sha256"] == bundle.expected_forecast_inventory_sha256
+    assert comparison["right"]["store_inventory_sha256"] == bundle.expected_sitescore_inventory_sha256
+    assert "DIFFERENT_TENANT_IDENTITY" in comparison["non_mappable_reasons"]
+    assert "NO_SHARED_OPENING_SNAPSHOT" in comparison["non_mappable_reasons"]
+
+
+def test_sitescore_280_to_360_negative_cases_wrong_tenant_wrong_snapshot_and_date_conflict(
+    opening_sqlite_conn: sqlite3.Connection,
+) -> None:
+    bundle = build_sitescore_360_opening_bundle()
+    readback = bundle.readback
+    forecast_spec = bundle.forecast_spec
+    sitescore_spec = bundle.sitescore_spec
+    tenant_id = sitescore_spec.tenant_id
+    base_360 = list(bundle.base_360)
+    store_ids_360 = [sid for _pid, sid, _opened in bundle.schedule]
+
+    opening_sqlite_conn.executemany(
+        "INSERT INTO stores (store_id, tenant_id, source_store_id, store_name, opened_on) "
+        "VALUES (?, ?, ?, ?, NULL)",
+        [
+            (str(sid), str(tenant_id), place_id, f"SiteScore {place_id}")
+            for place_id, sid, _opened in bundle.schedule
+        ],
+    )
+    opening_sqlite_conn.commit()
+
+    engine = StoreOpeningBackfillEngine(db_conn=opening_sqlite_conn)
+    snapshot_v2 = bundle.snapshot_v2
+    v2_records = list(bundle.v2_records)
+    engine.run_backfill(
+        snapshot_id=snapshot_v2,
+        tenant_id=tenant_id,
+        records=v2_records,
+        eligible_store_ids=store_ids_360,
+    )
+
+    # Wrong tenant: Forecast tenant cannot backfill SiteScore stores.
+    wrong_tenant_records = [
+        dict(row, tenant_id=str(forecast_spec.tenant_id)) for row in v2_records
+    ]
+    with pytest.raises(TenantIsolationError, match="belongs to tenant"):
+        engine.run_backfill(
+            snapshot_id=snapshot_v2,
+            tenant_id=forecast_spec.tenant_id,
+            records=wrong_tenant_records,
+            eligible_store_ids=store_ids_360,
+        )
+
+    # Wrong snapshot: content tampering & mismatched record snapshot_id fail closed.
+    tampered_content = [dict(row) for row in v2_records]
+    tampered_content[0]["opened_on"] = "2026-09-09"
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="does not match content"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, tampered_content)
+
+    tampered_note = [dict(row) for row in v2_records]
+    tampered_note[0]["provenance_note"] = "tampered provenance note"
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="does not match content"):
+        readback.validate_simulated_opening_records(MERCHANT_SITESCORE, tampered_note)
+
+    # v1 snapshot binding rejects reordered rows, missing snapshot_id, tampered content, and 1-byte / fake hash.
+    expected_v1_bound = (bundle.v1_uri, bundle.v1_sha256, bundle.v1_byte_length)
+    for bad_v1_rows in (
+        list(reversed(bundle.v1_records)),
+        sorted(bundle.v1_records, key=lambda row: row["store_id"]),
+        list(bundle.base_360[:280]),
+        [{**bundle.v1_records[0], "opened_on": "2026-09-09"}, *bundle.v1_records[1:]],
+        [{**bundle.v1_records[0], "provenance_note": "wrong note"}, *bundle.v1_records[1:]],
+    ):
+        with pytest.raises(ValueError, match="registered snapshot bytes"):
+            verify_v1_opening_binding(expected_v1_bound, MERCHANT_SITESCORE, bad_v1_rows)
+    for bad_v1_bound in (
+        None,
+        (bundle.v1_uri, "1" * 64, 1),
+        (bundle.v1_uri, bundle.v1_sha256, 1),
+        (f"simulated://seed-dev-data/store-opening/{MERCHANT_SITESCORE}/v2", bundle.v1_sha256, bundle.v1_byte_length),
+    ):
+        with pytest.raises(ValueError, match="registered snapshot bytes"):
+            verify_v1_opening_binding(bad_v1_bound, MERCHANT_SITESCORE, bundle.v1_records)
+
+    # v2 snapshot binding rejects derived snapshot_id inclusion, tampered content, and 1-byte / wrong URI.
+    expected_v2_bound = (bundle.v2_uri, bundle.v2_sha256, bundle.v2_byte_length)
+    for bad_v2_rows in (
+        list(bundle.v2_records),
+        [{**bundle.base_360[0], "opened_on": "2026-09-09"}, *bundle.base_360[1:]],
+        [{**bundle.base_360[0], "provenance_note": "wrong note"}, *bundle.base_360[1:]],
+    ):
+        with pytest.raises(ValueError, match="differs from the source records"):
+            verify_v2_opening_binding(expected_v2_bound, MERCHANT_SITESCORE, bad_v2_rows)
+    for bad_v2_bound in (
+        None,
+        (bundle.v2_uri, bundle.v2_sha256, 1),
+        (bundle.v2_uri, "1" * 64, bundle.v2_byte_length),
+        (f"simulated://seed-dev-data/store-opening/{MERCHANT_SITESCORE}/wrong", bundle.v2_sha256, bundle.v2_byte_length),
+    ):
+        with pytest.raises(ValueError, match="differs from the source records"):
+            verify_v2_opening_binding(bad_v2_bound, MERCHANT_SITESCORE, bundle.base_360)
+
+    wrong_snapshot = uuid.uuid4()
+    mismatched_records = [dict(row) for row in v2_records]
+    mismatched_records[-1]["snapshot_id"] = str(wrong_snapshot)
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="does not match target snapshot"):
+        engine.run_backfill(
+            snapshot_id=snapshot_v2,
+            tenant_id=tenant_id,
+            records=mismatched_records,
+            eligible_store_ids=store_ids_360,
+        )
+
+    # Opening-date conflict on a new content-addressed snapshot_v3 rolls back cleanly.
+    conflicting_base = [dict(row) for row in base_360]
+    conflicting_base[-1]["opened_on"] = "2026-09-09"
+    snapshot_v3 = _content_addressed_snapshot_id(MERCHANT_SITESCORE, conflicting_base)
+    v3_records = [dict(row, snapshot_id=str(snapshot_v3)) for row in conflicting_base]
+    with pytest.raises(UnauthoritativeStoreOpeningError, match="Conflicting authoritative opened_on"):
+        engine.run_backfill(
+            snapshot_id=snapshot_v3,
+            tenant_id=tenant_id,
+            records=v3_records,
+            eligible_store_ids=store_ids_360,
+        )
+
+    assert opening_sqlite_conn.execute(
+        "SELECT COUNT(*) FROM store_opening_authority_lineage"
+    ).fetchone() == (360,)
+    assert opening_sqlite_conn.execute("SELECT COUNT(*) FROM ingestion_runs").fetchone() == (1,)
+
+    # Same-count wrong-store ("同筆數錯店") & wrong source-version negative cases.
+    persisted_360 = opening_sqlite_conn.execute(
+        "SELECT source_store_id, store_id FROM stores WHERE tenant_id = ? ORDER BY source_store_id",
+        (str(tenant_id),),
+    ).fetchall()
+    wrong_store_360 = [
+        *persisted_360[:-1],
+        (
+            f"{MERCHANT_SITESCORE}-STORE-999",
+            str(store_id_for_place(f"{MERCHANT_SITESCORE}-STORE-999")),
+        ),
+    ]
+    assert len(wrong_store_360) == 360
+    with pytest.raises(ValueError, match="persisted store inventory mismatch"):
+        reconcile_persisted_store_inventory(readback, sitescore_spec, wrong_store_360)
+
+    wrong_store_comparison = readback.compare_store_populations(
+        forecast_spec,
+        [pid for pid, _sid in bundle.forecast_stores],
+        sitescore_spec,
+        [pid for pid, _sid in wrong_store_360],
+        require_complete_populations=True,
+    )
+    assert wrong_store_comparison["populations_complete"] is True
+    assert (
+        wrong_store_comparison["right"]["store_inventory_sha256"]
+        != bundle.expected_sitescore_inventory_sha256
+    )
+
+    cross_tenant_swap = [
+        *persisted_360[:-1],
+        (bundle.forecast_stores[0][0], str(bundle.forecast_stores[0][1])),
+    ]
+    assert len(cross_tenant_swap) == 360
+    with pytest.raises(ValueError, match="persisted store inventory mismatch"):
+        reconcile_persisted_store_inventory(readback, sitescore_spec, cross_tenant_swap)
+    conflict_comparison = readback.compare_store_populations(
+        forecast_spec,
+        [pid for pid, _sid in bundle.forecast_stores],
+        sitescore_spec,
+        [pid for pid, _sid in cross_tenant_swap],
+        require_complete_populations=True,
+    )
+    assert conflict_comparison["has_identity_conflict"] is True
+    assert conflict_comparison["disjointness_verified"] is False
+    assert "CROSS_TENANT_IDENTITY_CONFLICT" in conflict_comparison["non_mappable_reasons"]
+
+    drifted_spec = readback.sitescore_1899_simulated_spec(dataset_version="sim-wrong-v999")
+    assert drifted_spec.dataset_version != forecast_spec.dataset_version
+    assert drifted_spec.config_sha256() != sitescore_spec.config_sha256()
+
+
+def test_daily_orders_scope_differs_from_sitescore_batch_training_prerequisites() -> None:
+    readback = _load_readback_module()
+    forecast_spec = readback.forecast_simulated_spec()
+    sitescore_spec = readback.sitescore_1899_simulated_spec()
+
+    assert str(forecast_spec.tenant_id) == "d4fe5181-da2c-5438-bd12-230036ea6f59"
+    assert sitescore_spec.tenant_id != forecast_spec.tenant_id
+    assert MODEL_SPECS["forecastops"].minimum_rows == 90
+    assert MODEL_SPECS["sitescore"].relation == "model_ready.candidate_site_view"
+    assert MODEL_SPECS["sitescore"].temporal_column == "opened_on"
+    assert MODEL_SPECS["sitescore"].minimum_rows == 200
+    assert MODEL_SPECS["heatzone"].relation == "model_ready.heatzone_training_view"
+    assert MODEL_SPECS["heatzone"].minimum_rows == 200
+    assert sitescore_spec.store_count == 360 > MODEL_SPECS["sitescore"].minimum_rows
+
+    # A daily UTC orders tick (as in seed-dev-orders-daily) loads only SourceKind.ORDERS
+    # for the Forecast tenant and never backfills dimensions or SiteScore openings.
+    place_id = f"{forecast_spec.merchant_source_id}-STORE-001"
+    orders_docs = [
+        {
+            "_id": f"{place_id}-ORD-20261213-01",
+            "state": "TRADE_SUCCESS",
+            "merchant": forecast_spec.merchant_source_id,
+            "place": place_id,
+            "amount": 150,
+            "currency": "TWD",
+            "payment": {"payGateway": "card"},
+            "createdAt": datetime(2026, 12, 13, 8, 0, tzinfo=UTC),
+            "updatedAt": datetime(2026, 12, 13, 8, 0, tzinfo=UTC),
+        }
+    ]
+    config = _offline_data_plane_config()
+    db = _FakeMongoDatabase({"orders": _FakeMongoCollection(orders_docs)})
+    store = _MemoryCanonicalStore(_MemoryLookup(forecast_spec.merchant_source_id, [place_id]))
+    runner = DataPlaneRunner(
+        config,
+        source=MongoSource(config, database=db),
+        raw_loader=_MemoryRawLoader(),
+        canonical_store=store,
+    )
+    daily_window = BackfillWindow(
+        datetime(2026, 12, 13, 0, 0, tzinfo=UTC),
+        datetime(2026, 12, 14, 0, 0, tzinfo=UTC),
+        "2026-12-13__2026-12-14",
+    )
+    summary = runner.run_partition(SourceKind.ORDERS, daily_window)
+    assert summary.status == "SUCCEEDED"
+    assert summary.processed_count == 1
+    assert store.place_store_ids == set()
+    assert store.run_windows == [(SourceKind.ORDERS, "2026-12-13__2026-12-14", daily_window)]
+
+
+# ---------------------------------------------------------------------------
+# Geographic training lineage: raw source types at the service and HTTP callers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("via_api", [False, True], ids=["service", "http-api"])
+def test_geographic_lineage_types_are_refused_by_real_callers_without_traces(
+    geographic_row, tmp_path: Path, via_api: bool,  # noqa: F811
+) -> None:
+    """``geographic_row`` is parametrized over SiteScore and HeatZone."""
+    database = tmp_path / "lineage.sqlite3"
+    marker = f"postgres:model_ready.{geographic_row['view_name']}:sha256:{'a' * 64}"
+    label = next(iter(geographic_row["labels"]))
+    rejected = {
+        "empty-nested": [[]],
+        "boolean": [False],
+        "nested-marker": [[marker]],
+        "marker-only": [marker],
+        "valid-plus-boolean": ["canonical-orders", False],
+        "scalar-boolean": False,
+    }
+    admitted = {
+        "single": ({label: 900.0}, ["canonical-orders"]),
+        "mixed": ({label: 900.0}, [marker, "canonical-orders", "canonical-place"]),
+        "zero-revenue": ({label: 0.0}, ["canonical-orders"]),
+    }
+
+    def register(repository, snapshot_id: str, row: dict[str, object]) -> str | None:
+        """Submit through the real caller; return the refusal, or None if saved."""
+        if not via_api:
+            try:
+                LearningHubService(
+                    repository=repository,
+                    registry=MlflowRegistryAdapter(repository, client=Mock(spec=MlflowClient)),
+                ).register_dataset_snapshot([row], dataset_snapshot_id=snapshot_id)
+            except DatasetSnapshotError as exc:
+                return str(exc)
+            return None
+        response = TestClient(
+            create_app(learninghub_repository=repository), headers=auth_headers(Role.MODEL_OWNER),
+        ).post("/api/v1/learninghub/dataset-snapshots", json=json.loads(json.dumps(
+            {"rows": [row], "dataset_snapshot_id": snapshot_id}, default=datetime.isoformat,
+        )))
+        if response.status_code == 201:
+            return None
+        assert response.status_code == 422, response.text
+        return str(response.json())
+
+    def persisted() -> dict[str, int]:
+        """Training rows per snapshot after a restart, read from storage only."""
+        engine = SqliteEngine(database)
+        try:
+            stored = DurableLearningHubRepository(SqliteDocumentStore(engine))
+            return {
+                name: snapshot.training_record_count
+                for name in (*rejected, *admitted)
+                if (snapshot := stored.get_dataset_snapshot(name)) is not None
+            }
+        finally:
+            engine.close()
+
+    engine = SqliteEngine(database)
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(engine))
+        for name, (labels, sources) in admitted.items():
+            row = {**geographic_row, "labels": labels, "source_snapshot_ids": sources}
+            assert register(repository, name, row) is None
+            saved = repository.get_dataset_snapshot(name)
+            assert set(saved.source_snapshot_ids) == set(sources)
+            assert saved.records[0].labels == labels
+        for name, sources in rejected.items():
+            refusal = register(repository, name, {**geographic_row, "source_snapshot_ids": sources})
+            assert refusal is not None and "source_snapshot_ids" in refusal, name
+    finally:
+        engine.close()
+    assert persisted() == dict.fromkeys(admitted, 1)

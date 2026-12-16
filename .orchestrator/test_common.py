@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
-from urllib.error import HTTPError
 
 import common
 
@@ -360,263 +360,334 @@ class GithubCliEnvTests(unittest.TestCase):
 
 
 class ClaudeAuthTests(unittest.TestCase):
-    def test_claude_auth_ready_accepts_long_lived_oauth_token_env(self) -> None:
-        env = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-test-token"}
+    """`claude_auth_ready` is one offline, read-only rule for probe and delivery."""
 
-        with (
-            mock.patch.object(common, "load_claude_oauth_tokens", return_value=None),
-            mock.patch.object(common, "run_command") as run_command,
-        ):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.config_dir = Path(tmp.name) / "claude-slot"
+        self.config_dir.mkdir()
+        self.now_ms = int(common.time.time() * 1000)
+        # Any token-endpoint call would be a paid/online side effect.
+        urlopen = mock.patch("urllib.request.urlopen", side_effect=AssertionError("network used"))
+        urlopen.start()
+        self.addCleanup(urlopen.stop)
+
+    def _write_credentials(self, **oauth: object) -> bytes:
+        path = self.config_dir / ".credentials.json"
+        path.write_text(json.dumps({"claudeAiOauth": oauth}), encoding="utf-8")
+        return path.read_bytes()
+
+    def _env(self, **extra: str) -> dict[str, str]:
+        return {"CLAUDE_CONFIG_DIR": str(self.config_dir), **extra}
+
+    def _supervisor_home(self) -> str:
+        """A home of the supervisor's own, empty, so no test reads a real login."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return tmp.name
+
+    def _status(self, payload: object = None, returncode: int = 0) -> mock.Mock:
+        stdout = json.dumps({"loggedIn": True} if payload is None else payload)
+        return mock.Mock(returncode=returncode, stdout=stdout)
+
+    def test_manual_token_refresh_branch_is_gone(self) -> None:
+        self.assertFalse(hasattr(common, "refresh_claude_oauth_tokens"))
+        self.assertFalse(hasattr(common, "CLAUDE_OAUTH_TOKEN_URL"))
+
+    def test_long_lived_env_token_without_stored_login_is_ready(self) -> None:
+        # Short, non-sensitive fakes retain the prefix required by the env parser.
+        env = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-fake")
+        with mock.patch.object(common, "run_command") as run_command:
             self.assertTrue(common.claude_auth_ready("claude", env=env))
-
         run_command.assert_not_called()
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-fake")
 
-    def test_claude_auth_ready_refreshes_expired_env_oauth_token(self) -> None:
-        env = {"HOME": "/tmp/test-home", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}
-        expired_oauth = {
-            "accessToken": "sk-ant-oat01-old",
-            "refreshToken": "old-refresh",
-            "expiresAt": 1,
-            "scopes": ["user:profile"],
-        }
-        refreshed_oauth = {
-            "accessToken": "sk-ant-oat01-new",
-            "refreshToken": "new-refresh",
-            "expiresAt": int(common.time.time() * 1000) + 3_600_000,
-            "scopes": ["user:profile", "user:inference"],
-        }
-        with (
-            mock.patch.object(common, "load_claude_oauth_tokens", return_value=({}, expired_oauth, Path("/tmp/.credentials.json"))),
-            mock.patch.object(common, "refresh_claude_oauth_tokens", return_value=refreshed_oauth) as refresh,
-            mock.patch.object(common, "run_command") as run_command,
-        ):
+    def test_idle_slot_with_lapsed_access_token_is_ready_without_refreshing(self) -> None:
+        before = self._write_credentials(
+            accessToken="sk-ant-oat01-old",
+            refreshToken="old-refresh",
+            expiresAt=self.now_ms - 3_600_000,
+            refreshTokenExpiresAt=self.now_ms + 86_400_000,
+        )
+        env = self._env()
+        with mock.patch.object(common, "run_command", return_value=self._status()) as run_command:
             self.assertTrue(common.claude_auth_ready("claude", env=env))
+        run_command.assert_called_once_with(
+            ["claude", "auth", "status"], env=env, timeout=common.CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS
+        )
+        self.assertEqual((self.config_dir / ".credentials.json").read_bytes(), before)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
 
-        refresh.assert_called_once_with(env)
-        run_command.assert_not_called()
-        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-new")
+    def test_fresh_stored_login_is_ready(self) -> None:
+        self._write_credentials(accessToken="sk-ant-oat01-new", expiresAt=self.now_ms + 3_600_000)
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertTrue(common.claude_auth_ready("claude", env=self._env()))
 
-    def test_claude_auth_ready_prefers_fresh_credentials_over_stale_env_token(self) -> None:
-        env = {"HOME": "/tmp/test-home", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}
-        fresh_oauth = {
-            "accessToken": "sk-ant-oat01-new",
-            "refreshToken": "new-refresh",
-            "expiresAt": int(common.time.time() * 1000) + 3_600_000,
-            "scopes": ["user:profile", "user:inference"],
-        }
-        with (
-            mock.patch.object(common, "load_claude_oauth_tokens", return_value=({}, fresh_oauth, Path("/tmp/.credentials.json"))),
-            mock.patch.object(common, "refresh_claude_oauth_tokens") as refresh,
-            mock.patch.object(common, "run_command") as run_command,
-        ):
-            self.assertTrue(common.claude_auth_ready("claude", env=env))
-
-        refresh.assert_not_called()
-        run_command.assert_not_called()
-        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-new")
-
-    def test_claude_auth_ready_accepts_distinct_long_lived_env_token_when_oauth_expired(self) -> None:
-        env = {"HOME": "/tmp/test-home", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-long-lived"}
-        expired_oauth = {
-            "accessToken": "sk-ant-oat01-expired",
-            "refreshToken": "old-refresh",
-            "expiresAt": 1,
-            "scopes": ["user:profile"],
-        }
-        with (
-            mock.patch.object(common, "load_claude_oauth_tokens", return_value=({}, expired_oauth, Path("/tmp/.credentials.json"))),
-            mock.patch.object(common, "refresh_claude_oauth_tokens") as refresh,
-            mock.patch.object(common, "run_command") as run_command,
-        ):
-            self.assertTrue(common.claude_auth_ready("claude", env=env))
-
-        refresh.assert_not_called()
-        run_command.assert_not_called()
-        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-long-lived")
-
-    def test_claude_auth_ready_refreshes_expired_oauth(self) -> None:
-        env = {"HOME": "/tmp/test-home"}
-        status = mock.Mock(returncode=0, stdout=json.dumps({"loggedIn": True}))
-        expired_oauth = {
-            "accessToken": "old-access",
-            "refreshToken": "old-refresh",
-            "expiresAt": 1,
-            "scopes": ["user:profile"],
-        }
-        refreshed_oauth = {
-            "accessToken": "new-access",
-            "refreshToken": "new-refresh",
-            "expiresAt": int(common.time.time() * 1000) + 3_600_000,
-            "scopes": ["user:profile", "user:inference"],
-        }
-        with (
-            mock.patch.object(common, "run_command", return_value=status),
-            mock.patch.object(common, "load_claude_oauth_tokens", return_value=({}, expired_oauth, Path("/tmp/.credentials.json"))),
-            mock.patch.object(common, "refresh_claude_oauth_tokens", return_value=refreshed_oauth) as refresh,
-        ):
-            self.assertTrue(common.claude_auth_ready("claude", env=env))
-        refresh.assert_called_once_with(env)
-
-    def test_claude_auth_ready_fails_when_refresh_of_expired_oauth_fails(self) -> None:
-        status = mock.Mock(returncode=0, stdout=json.dumps({"loggedIn": True}))
-        expired_oauth = {
-            "accessToken": "old-access",
-            "refreshToken": "old-refresh",
-            "expiresAt": 1,
-        }
-        with (
-            mock.patch.object(common, "run_command", return_value=status),
-            mock.patch.object(common, "load_claude_oauth_tokens", return_value=({}, expired_oauth, Path("/tmp/.credentials.json"))),
-            mock.patch.object(common, "refresh_claude_oauth_tokens", return_value=None),
-        ):
-            self.assertFalse(common.claude_auth_ready("claude"))
-
-    def test_probe_accepts_expired_access_token_with_valid_refresh_token(self) -> None:
-        status = mock.Mock(returncode=0, stdout=json.dumps({"loggedIn": True}))
-        now_ms = int(common.time.time() * 1000)
-        expired_oauth = {
-            "accessToken": "old-access",
-            "refreshToken": "old-refresh",
-            "expiresAt": now_ms - 60_000,
-            "refreshTokenExpiresAt": now_ms + 86_400_000,
-        }
-        with (
-            mock.patch.object(common, "run_command", return_value=status),
-            mock.patch.object(common, "load_claude_oauth_tokens", return_value=({}, expired_oauth, Path("/tmp/.credentials.json"))),
-            mock.patch.object(common, "refresh_claude_oauth_tokens") as refresh,
-        ):
-            self.assertTrue(common.claude_auth_ready("claude", env={"HOME": "/tmp/test-home"}, refresh_if_needed=False))
-
-        refresh.assert_not_called()
-
-    def test_probe_leaves_expired_env_token_branch_unchanged(self) -> None:
-        # Scoped out of this fix: an env token that mirrors the expired stored
-        # token still needs deliver()'s refresh before it counts as ready.
-        env = {"HOME": "/tmp/test-home", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}
-        expired_oauth = {
-            "accessToken": "sk-ant-oat01-old",
-            "refreshToken": "old-refresh",
-            "expiresAt": 1,
-            "refreshTokenExpiresAt": int(common.time.time() * 1000) + 86_400_000,
-        }
-        with (
-            mock.patch.object(common, "load_claude_oauth_tokens", return_value=({}, expired_oauth, Path("/tmp/.credentials.json"))),
-            mock.patch.object(common, "refresh_claude_oauth_tokens") as refresh,
-            mock.patch.object(common, "run_command") as run_command,
-        ):
-            self.assertFalse(common.claude_auth_ready("claude", env=env, refresh_if_needed=False))
-
-        refresh.assert_not_called()
-        run_command.assert_not_called()
-        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-old")
-
-    def test_probe_rejects_expired_access_token_without_usable_refresh_token(self) -> None:
-        status = mock.Mock(returncode=0, stdout=json.dumps({"loggedIn": True}))
-        now_ms = int(common.time.time() * 1000)
+    def test_lapsed_login_without_usable_refresh_token_is_not_ready(self) -> None:
         for refresh_fields in (
             {},
             {"refreshToken": ""},
-            {"refreshToken": "old-refresh", "refreshTokenExpiresAt": now_ms - 60_000},
+            {"refreshToken": "old-refresh", "refreshTokenExpiresAt": self.now_ms - 60_000},
             {"refreshToken": "old-refresh", "refreshTokenExpiresAt": "not-a-timestamp"},
         ):
             with self.subTest(refresh_fields=refresh_fields):
-                expired_oauth = {"accessToken": "old-access", "expiresAt": now_ms - 60_000, **refresh_fields}
-                with (
-                    mock.patch.object(common, "run_command", return_value=status),
-                    mock.patch.object(common, "load_claude_oauth_tokens", return_value=({}, expired_oauth, Path("/tmp/.credentials.json"))),
-                    mock.patch.object(common, "refresh_claude_oauth_tokens") as refresh,
-                ):
-                    self.assertFalse(common.claude_auth_ready("claude", env={"HOME": "/tmp/test-home"}, refresh_if_needed=False))
+                before = self._write_credentials(
+                    accessToken="sk-ant-oat01-old", expiresAt=self.now_ms - 60_000, **refresh_fields
+                )
+                with mock.patch.object(common, "run_command", return_value=self._status()):
+                    self.assertFalse(common.claude_auth_ready("claude", env=self._env()))
+                self.assertEqual((self.config_dir / ".credentials.json").read_bytes(), before)
 
-                refresh.assert_not_called()
-
-    def test_probe_rejects_logged_in_status_without_stored_credentials(self) -> None:
-        status = mock.Mock(returncode=0, stdout=json.dumps({"loggedIn": True}))
-        with (
-            mock.patch.object(common, "run_command", return_value=status),
-            mock.patch.object(common, "load_claude_oauth_tokens", return_value=None),
-            mock.patch.object(common, "refresh_claude_oauth_tokens") as refresh,
+    def test_logged_out_or_unreadable_status_is_not_ready(self) -> None:
+        self._write_credentials(accessToken="sk-ant-oat01-new", expiresAt=self.now_ms + 3_600_000)
+        for status in (
+            self._status({"loggedIn": False}),
+            self._status([1]),
+            self._status(returncode=1),
+            mock.Mock(returncode=0, stdout=""),
+            mock.Mock(returncode=0, stdout="not json"),
         ):
-            self.assertFalse(common.claude_auth_ready("claude", env={"HOME": "/tmp/test-home"}, refresh_if_needed=False))
-            # Delivery still defers to the CLI's own login when no file is present.
-            self.assertTrue(common.claude_auth_ready("claude", env={"HOME": "/tmp/test-home"}))
+            with self.subTest(status=status), mock.patch.object(common, "run_command", return_value=status):
+                self.assertFalse(common.claude_auth_ready("claude", env=self._env()))
 
-        refresh.assert_not_called()
+    def test_hung_or_vanished_cli_status_is_not_ready(self) -> None:
+        self._write_credentials(accessToken="sk-ant-oat01-new", expiresAt=self.now_ms + 3_600_000)
+        for error in (
+            subprocess.TimeoutExpired(["claude", "auth", "status"], common.CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS),
+            FileNotFoundError("claude"),
+        ):
+            with self.subTest(error=type(error).__name__), mock.patch.object(common, "run_command", side_effect=error):
+                env = common.ClaudeRuntimeEnv(self._env())
+                self.assertFalse(common.claude_auth_ready("claude", env=env))
+                # No answer about the login, which is not the same as logged out.
+                self.assertTrue(env.login_status_unanswered)
+                self.assertFalse(common.claude_auth_ready("claude", env=self._env()))
+        # The next check that answers clears it, whatever the answer.
+        for status, ready in ((self._status({"loggedIn": False}), False), (self._status(), True)):
+            with self.subTest(answered=ready), mock.patch.object(common, "run_command", return_value=status):
+                self.assertEqual(common.claude_auth_ready("claude", env=env), ready)
+                self.assertFalse(env.login_status_unanswered)
+
+    def test_logged_in_status_without_stored_credentials_is_not_ready(self) -> None:
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertFalse(common.claude_auth_ready("claude", env=self._env()))
+        self.assertFalse((self.config_dir / ".credentials.json").exists())
+
+    def test_missing_binary_is_not_ready(self) -> None:
+        with mock.patch.object(common, "run_command") as run_command:
+            self.assertFalse(common.claude_auth_ready(None, env=self._env()))
+        run_command.assert_not_called()
+
+    def test_env_token_mirroring_lapsed_login_is_dropped_so_cli_renews_it(self) -> None:
+        self._write_credentials(
+            accessToken="sk-ant-fake-old",
+            refreshToken="old-refresh",
+            expiresAt=self.now_ms - 60_000,
+            refreshTokenExpiresAt=self.now_ms + 86_400_000,
+        )
+        # Even one the slot configures itself: a copy of the stored access token
+        # is not a login of its own.
+        for runtime in ({}, {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-fake-old"}}):
+            with self.subTest(runtime=runtime):
+                env = common.apply_claude_oauth_token_file(
+                    self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-fake-old"), runtime
+                )
+                self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+                with mock.patch.object(common, "run_command", return_value=self._status()):
+                    self.assertTrue(common.claude_auth_ready("claude", env=env))
+
+    def test_env_token_mirroring_unrenewable_login_is_not_ready(self) -> None:
+        self._write_credentials(accessToken="sk-ant-oat01-old", expiresAt=self.now_ms - 60_000)
+        runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}
+        env = common.apply_claude_oauth_token_file(self._env(**runtime["env"]), runtime)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertFalse(common.claude_auth_ready("claude", env=env))
+
+    def test_fresh_stored_login_wins_over_stale_env_token_without_copying_it(self) -> None:
+        self._write_credentials(
+            accessToken="sk-ant-oat01-new", refreshToken="new-refresh", expiresAt=self.now_ms + 3_600_000
+        )
+        parent = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-fake-env")
+        with mock.patch.dict(os.environ, parent, clear=True):
+            env = common.apply_claude_oauth_token_file(dict(parent), {})
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertTrue(common.claude_auth_ready("claude", env=env))
+        self.assertNotIn("sk-ant-oat01-new", env.values())
+        self.assertNotIn("new-refresh", env.values())
+
+    def test_distinct_long_lived_env_token_stays_when_stored_login_lapsed(self) -> None:
+        self._write_credentials(
+            accessToken="sk-ant-oat01-expired", refreshToken="old-refresh", expiresAt=self.now_ms - 60_000
+        )
+        env = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-fake")
+        self.assertTrue(common.claude_auth_ready("claude", env=env))
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-fake")
+
+    def test_malformed_credentials_are_no_login_instead_of_an_error(self) -> None:
+        path = self.config_dir / ".credentials.json"
+        overflow = b'{"claudeAiOauth": {"accessToken": "sk-ant-oat01-old", "expiresAt": 1e999}}'
+        for content in (b"[1]", b'"text"', b"not json", b"\xff\xfe", b'{"claudeAiOauth": [1]}', overflow):
+            with self.subTest(content=content), mock.patch.object(common.time, "sleep"):
+                path.write_bytes(content)
+                with mock.patch.object(common, "run_command", return_value=self._status()):
+                    self.assertFalse(common.claude_auth_ready("claude", env=self._env()))
+                # A configured long-lived token does not depend on that file.
+                runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-explicit"}}
+                env = common.apply_claude_oauth_token_file(self._env(**runtime["env"]), runtime)
+                self.assertTrue(common.claude_auth_ready("claude", env=env))
+                self.assertEqual(path.read_bytes(), content)
+        path.unlink()
+        path.mkdir()
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertFalse(common.claude_auth_ready("claude", env=self._env()))
+
+    def test_env_none_reads_process_env_without_mutating_it(self) -> None:
+        self._write_credentials(
+            accessToken="sk-ant-oat01-old",
+            refreshToken="old-refresh",
+            expiresAt=self.now_ms - 60_000,
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"CLAUDE_CONFIG_DIR": str(self.config_dir), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"},
+            clear=False,
+        ):
+            self.assertTrue(common.claude_auth_ready("claude"))
+            self.assertEqual(os.environ["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-old")
+
+    def test_token_inherited_from_another_profile_is_not_this_slots_login(self) -> None:
+        parent = {"HOME": self._supervisor_home(), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
+        with mock.patch.dict(os.environ, parent, clear=True):
+            env = {**parent, "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+            common.apply_claude_oauth_token_file(env, {"env": {"CLAUDE_CONFIG_DIR": str(self.config_dir)}})
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+
+            # Same profile as the supervisor: the token is this slot's own env.
+            same = dict(parent)
+            common.apply_claude_oauth_token_file(same, {})
+            self.assertEqual(same["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-parent")
+            self.assertEqual(os.environ["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-parent")
+
+    def test_inherited_token_on_same_profile_yields_only_to_a_usable_stored_login(self) -> None:
+        lapsed = self.now_ms - 60_000
+        cases = (
+            ("fresh", {"expiresAt": self.now_ms + 3_600_000}, False),
+            ("renewable", {"expiresAt": lapsed, "refreshToken": "old-refresh"}, False),
+            ("unrenewable", {"expiresAt": lapsed}, True),
+            ("refresh_expired", {"expiresAt": lapsed, "refreshToken": "old-refresh",
+                                 "refreshTokenExpiresAt": lapsed}, True),
+        )
+        parent = self._env(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-fake-env")
+        with mock.patch.dict(os.environ, parent, clear=True):
+            for name, oauth, kept in cases:
+                with self.subTest(stored_login=name):
+                    before = self._write_credentials(accessToken="sk-ant-oat01-renewed", **oauth)
+                    env = common.apply_claude_oauth_token_file(dict(parent), {})
+                    self.assertEqual("CLAUDE_CODE_OAUTH_TOKEN" in env, kept)
+                    self.assertEqual((self.config_dir / ".credentials.json").read_bytes(), before)
+
+                    # A token this slot configures itself is not an inherited one.
+                    runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-explicit"}}
+                    explicit = common.apply_claude_oauth_token_file({**parent, **runtime["env"]}, runtime)
+                    self.assertEqual(explicit["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-explicit")
+
+    def test_slot_configured_token_wins_over_inherited_one(self) -> None:
+        token_file = self.config_dir.parent / "slot-token"
+        token_file.write_text("sk-ant-oat01-from-file\n", encoding="utf-8")
+        parent = {"HOME": self._supervisor_home(), "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-parent"}
+        slot_env = {"CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        with mock.patch.dict(os.environ, parent, clear=True):
+            explicit = {**parent, **slot_env, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-explicit"}
+            common.apply_claude_oauth_token_file(
+                explicit,
+                {"env": {**slot_env, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-explicit"},
+                 "oauth_token_file": str(token_file)},
+            )
+            self.assertEqual(explicit["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-explicit")
+
+            # The token file wins on this slot's own profile and on the supervisor's.
+            for own_profile in (True, False):
+                env = {**parent, **slot_env} if own_profile else dict(parent)
+                runtime = {"oauth_token_file": str(token_file)}
+                if own_profile:
+                    runtime["env"] = slot_env
+                common.apply_claude_oauth_token_file(env, runtime)
+                self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-from-file")
+
+            missing = {**parent, **slot_env}
+            common.apply_claude_oauth_token_file(
+                missing, {"env": slot_env, "oauth_token_file": str(token_file.parent / "absent")}
+            )
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", missing)
+
+    def _runtime_env(self, copies_dir: Path, **extra: str) -> common.ClaudeRuntimeEnv:
+        return common.ClaudeRuntimeEnv(self._env(**extra), login_copies_dir=copies_dir)
+
+    def test_unreadable_copy_record_leaves_the_slot_unsettled_and_not_ready(self) -> None:
+        self._write_credentials(
+            accessToken="sk-ant-oat01-renewed", refreshToken="new-refresh", expiresAt=self.now_ms + 3_600_000
+        )
+        copies_dir = self.config_dir.parent / "claude-login-copies"
+        copies_dir.mkdir(mode=0o000)
+        self.addCleanup(copies_dir.chmod, 0o755)
+        runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}
+        # A copy of an earlier login, or a login of its own: the record that
+        # would tell cannot be read, so neither guess reaches a worker.
+        env = common.apply_claude_oauth_token_file(self._runtime_env(copies_dir, **runtime["env"]), runtime)
+        self.assertTrue(env.login_unsettled)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        with mock.patch.object(common, "run_command") as run_command:
+            self.assertFalse(common.claude_auth_ready("claude", env=env))
+            self.assertFalse(common.claude_auth_ready(None, env=env))
+        run_command.assert_not_called()
+        self.assertFalse(common.claude_login_launchable(env))
+
+        # The stored login itself still shows a copy without reading the record.
+        self._write_credentials(accessToken="sk-ant-oat01-old", refreshToken="old-refresh", expiresAt=self.now_ms - 60_000)
+        env = common.apply_claude_oauth_token_file(self._runtime_env(copies_dir, **runtime["env"]), runtime)
+        self.assertFalse(env.login_unsettled)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+
+    def test_copy_is_recorded_only_by_a_launch_and_a_failed_record_blocks_it(self) -> None:
+        self._write_credentials(accessToken="sk-ant-oat01-old", refreshToken="old-refresh", expiresAt=self.now_ms - 60_000)
+        runtime = {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}
+        copies_dir = self.config_dir.parent / "runtime" / "claude-login-copies"
+        env = common.apply_claude_oauth_token_file(self._runtime_env(copies_dir, **runtime["env"]), runtime)
+        # Settling the token writes nothing; the launch records the copy.
+        self.assertFalse(copies_dir.parent.exists())
+        self.assertIsNotNone(env.login_copy_marker)
+        with mock.patch.object(common, "run_command", return_value=self._status()):
+            self.assertTrue(common.claude_auth_ready("claude", env=env))
+        self.assertFalse(copies_dir.parent.exists())
+
+        for blocked in ("parent", "record"):
+            with self.subTest(blocked=blocked):
+                if blocked == "parent":
+                    copies_dir.parent.mkdir(mode=0o500)
+                    restore = copies_dir.parent
+                else:
+                    copies_dir.parent.chmod(0o755)
+                    copies_dir.mkdir(mode=0o500)
+                    restore = copies_dir
+                try:
+                    self.assertFalse(common.claude_login_launchable(env))
+                finally:
+                    restore.chmod(0o755)
+                self.assertEqual(list(copies_dir.iterdir()) if copies_dir.exists() else [], [])
+
+        self.assertTrue(common.claude_login_launchable(env))
+        markers = list(copies_dir.iterdir())
+        self.assertEqual(len(markers), 1)
+        self.assertRegex(markers[0].name, r"^[0-9a-f]{64}$")
+        self.assertEqual(markers[0].read_bytes(), b"")
+        self.assertIsNone(env.login_copy_marker)
 
     def test_claude_oauth_refreshable_treats_missing_refresh_expiry_as_valid(self) -> None:
         self.assertTrue(common.claude_oauth_refreshable({"refreshToken": "old-refresh"}))
         self.assertFalse(common.claude_oauth_refreshable({"refreshToken": "  "}))
-
-    def test_refresh_claude_oauth_tokens_updates_credentials_file(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            credentials_path = Path(tmpdir) / ".claude" / ".credentials.json"
-            credentials_path.parent.mkdir(parents=True)
-            credentials_path.write_text(
-                json.dumps(
-                    {
-                        "claudeAiOauth": {
-                            "accessToken": "old-access",
-                            "refreshToken": "old-refresh",
-                            "expiresAt": 1,
-                            "scopes": ["user:profile"],
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            class _Response:
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, exc_type, exc, tb):
-                    return False
-
-                def read(self):
-                    return json.dumps(
-                        {
-                            "access_token": "new-access",
-                            "refresh_token": "new-refresh",
-                            "expires_in": 3600,
-                            "scope": "user:profile user:inference",
-                        }
-                    ).encode("utf-8")
-
-            with mock.patch.object(common.urllib.request, "urlopen", return_value=_Response()):
-                refreshed = common.refresh_claude_oauth_tokens({"HOME": tmpdir})
-
-            self.assertIsNotNone(refreshed)
-            stored = json.loads(credentials_path.read_text(encoding="utf-8"))
-            self.assertEqual(stored["claudeAiOauth"]["accessToken"], "new-access")
-            self.assertEqual(stored["claudeAiOauth"]["refreshToken"], "new-refresh")
-            self.assertEqual(stored["claudeAiOauth"]["scopes"], ["user:profile", "user:inference"])
-
-    def test_refresh_claude_oauth_tokens_returns_none_on_http_error(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            credentials_path = Path(tmpdir) / ".claude" / ".credentials.json"
-            credentials_path.parent.mkdir(parents=True)
-            credentials_path.write_text(
-                json.dumps(
-                    {
-                        "claudeAiOauth": {
-                            "accessToken": "old-access",
-                            "refreshToken": "old-refresh",
-                            "expiresAt": 1,
-                            "scopes": ["user:profile"],
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            with mock.patch.object(
-                common.urllib.request,
-                "urlopen",
-                side_effect=HTTPError(common.CLAUDE_OAUTH_TOKEN_URL, 401, "bad", hdrs=None, fp=None),
-            ):
-                refreshed = common.refresh_claude_oauth_tokens({"HOME": tmpdir})
-
-            self.assertIsNone(refreshed)
 
 
 class RecentTaskActivityTests(unittest.TestCase):
