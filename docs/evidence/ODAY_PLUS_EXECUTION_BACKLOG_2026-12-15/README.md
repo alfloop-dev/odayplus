@@ -23,6 +23,8 @@
 
 此基準後再合併的工作應先重查，不得拿這份快照否認後續進度。此次未操作正式資料、外部來源啟用、主機或部署。
 
+工作卡狀態讀取截至 2026-12-15T15:30Z。之後的合併與結案不再回頭更新本文件，由接手者依 §8 第 1 點重查。
+
 ### 1.2 先修正舊報告容易誤導的地方
 
 | 舊敘述/容易誤解處 | 這次確認後的執行依據 |
@@ -45,8 +47,8 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 | 工作卡 | 優先級 | 內容 | 既有任務接回 |
 |---|---|---|---|
 | [W01](#w01) | P0 | 接回統一模擬資料版本，完成跨模組同批次對帳 | `ODP-SIM-DATA-UNIFIED-001` |
-| [W02](#w02) | P0（待結案） | #1960 已合併；原母卡 owner 核對證據後結案 | `ODP-SIM-FORECAST-COMPLETE-001` |
-| [W03](#w03) | P0 | 完成 SiteScore 360 店資料回填、PIT 資格與 registry 讀回 | `ODP-SIM-SITESCORE-SEED-001` |
+| [W02](#w02) | P0（已結案，餘一項待決定） | 四週期資料已交付；剩歷史中段訂單更正的處理方式待決定 | `ODP-SIM-FORECAST-COMPLETE-001` |
+| [W03](#w03) | P0 | 完成 SiteScore 360 店資料回填、PIT 資格與 registry 讀回 | `ODP-PRODUCTION-MODEL-REGISTRY-001` |
 | [W04](#w04) | P0 | 實作獨立 Collector 主機的單一 job 執行入口 | `DPF-COLLECTOR-RUNTIME-001` |
 | [W05](#w05) | P0 | 提供有驗證與不可變內容的 HTTPS Pull bundle | `DPF-COLLECTOR-BUNDLE-001` |
 | [W06](#w06) | P0 | 把 EMGI Pull bundle 接進既有 retention、normalizer 與隔離流程 | `DPF-COLLECTOR-INTAKE-001` |
@@ -191,10 +193,10 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 ### W03｜完成 SiteScore 360 店資料回填、PIT 資格與 registry 讀回
 
 **優先級／責任：** P0／資料工程 / SiteScore。  
-**接回任務：** `ODP-SIM-SITESCORE-SEED-001`。  
-**現況：** #1958 開啟；360 開店資料與少量因果 SQL 驗證不能當成全量模型訓練完成。
+**接回任務：** `ODP-PRODUCTION-MODEL-REGISTRY-001`。  
+**現況：** #1958 已於 2026-12-15T14:18:47Z 合併，原卡 ODP-SIM-SITESCORE-SEED-001 於 14:28:08Z 結案；只驗過隔離環境與本機 MLflow。剩餘工作接回 ODP-PRODUCTION-MODEL-REGISTRY-001。
 
-**未完成內容與原因：** #1958 已明列 360/360 opening、640 lineage，但合格 SQL 控制組是每模型 3 列且 registry artifact/metrics 是 deterministic 測試輸入，尚非訓練。#1900 已合併，12/11 billing 記錄不能沿用為現在 blocker。
+**未完成內容與原因：** 360 店開店資料的可訓練列為零；registry 讀回用的是另一組每模型三列的資料，尚非真正訓練。Dev 回填、資料版本、整批訓練及正式 registry 讀回未完成。產品發布入口核對 validation 所屬模型及版本的既有缺口也未處理。#1900 已合併，12/11 billing 記錄不是現在的 blocker。
 
 **唯一入口與實作 owner：** StoreOpeningBackfillEngine → model-ready geo SQL → register_dataset_snapshot → build_dataset_snapshot/validate_point_in_time → prepare/train → 原 MLflow/product registry
 
@@ -211,7 +213,7 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 
 **實作工作：**
 
-1. 沿原 #1958 核對 opening v1/v2 的 authority、來源店號、完成時間與重放；不複製 #1899 frozen seed driver 進產品。
+1. 沿用 #1958 已合併的開店回填、來源驗證與讀回測試，不重做；不複製 #1899 frozen seed driver 進產品。
 2. 在同一模擬 360 店資料中補所需交易、商圈特徵及 point-in-time lineage；列出合格門市/列與每種排除原因。
 3. 使用真正訓練入口及 artifact 執行，依原最低樣本/成熟窗口要求決定可訓練與否；不得以裸 UUID 或人工 metrics 補足。
 4. 在指定開發環境讀回 batch、dataset、model version、artifact hash 及重啟後持久化；本機和遠端證據分開。
@@ -1685,7 +1687,7 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 **接回任務：** 原 owner 先去重並接回既有任務；不另建重複任務。
 **負責人決定（2026-12-15）：** 下一候選改選工作啟動當下符合條件的較新 dev tip，不沿用 f2a97f430890；這不代表 staging 或 production GO。
 
-**現況：** Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。目前 dev tip 已前進至 dab2c2d4ee（push CI run 49511692000、Deploy Dev run 49513548402）；此 SHA 僅為目前觀察到的 tip，不代表 W35 已選定候選，實際候選仍須在工作啟動當下重新讀取並按規則確認。
+**現況：** Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。
 
 **未完成內容與原因：** 新候選沒有任何閘門收據。registry 上 gate-1、gate-4 為 blocked，gate-3、5、6 無收據，gate-2 只有限 staging 的偏離核准，均不得沿用。migration 0033 套用後能否退回 23959badb6e5 尚未驗證。
 
@@ -1887,8 +1889,8 @@ P0：目前工程閉環與入口缺口；P1：完整功能、品質與遷移收�
 | 既有工作 | 當次狀態 | 本文件如何接回 |
 |---|---|---|
 | ODP-SIM-DATA-UNIFIED-001 #1932、子卡#1943 | 已合併 | W01消費現有清單與跨模組對帳，不重新開發generator |
-| ODP-SIM-FORECAST-COMPLETE-001 #1960；子卡#1941/#1955 | #1960 已合併；待母卡 owner 核對證據並結案 | W02不再列程式缺口，只保留原卡證據讀回與結案 |
-| ODP-SIM-SITESCORE-SEED-001 #1958 | 開啟 | W03分開opening-only、合格SQL與真正訓練分母 |
+| ODP-SIM-FORECAST-COMPLETE-001 #1960；子卡#1941/#1955 | #1960 與子卡均已合併，母卡已結案 | W02不重開；只由原 owner 決定歷史中段訂單更正的處理方式 |
+| ODP-SIM-SITESCORE-SEED-001 #1958 | 已合併並結案 | W03剩餘的 Dev 回填、真正訓練與 registry 讀回接回 ODP-PRODUCTION-MODEL-REGISTRY-001；分開opening-only、合格SQL與真正訓練分母 |
 | DPF-COLLECTOR-* #86 | 四卡catalog已合併，功能未實作 | W04/W05/W06/W32沿精確四ID，取消舊報告ODP-COLLECTOR-*提案重複派工 |
 | DPF-DP五種products | builder/contracts已有，durable發布未閉合 | W07各原owner補自身asset，共用writer序列整合 |
 | DPF-EMGI-MASKED-RELEASE-SNAPSHOT-001 #63 | 開啟、未入dev | 接回原release_snapshot/materializer，不在Collector複製 |

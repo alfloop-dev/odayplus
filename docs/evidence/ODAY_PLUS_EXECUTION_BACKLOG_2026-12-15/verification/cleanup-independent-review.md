@@ -79,4 +79,4 @@
 
 ## 複查補充 — full-index diff 雜湊（2026-12-15）
 
-命令：`git diff --binary --full-index 33a04ad810 67694885da755795916a0c4408356b97f628f7b9 -- apps/web modules/heatzone/application/absorption_inputs.py modules/opsboard/application/network_scoring.py modules/site_economics/domain/format_conversion.py tests/domain/test_canonical_measurement_nullable.py`。複查提供 SHA-256 `4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73`、70,060 bytes。此次同步更新兩份 JSON；執行環境無法 clone GitHub，沒有宣稱本機重算。合併前 reviewer 必須在完整 clone 重跑並核對 SHA/byte size。
+命令：`git diff --binary --full-index 33a04ad810 67694885da755795916a0c4408356b97f628f7b9 -- apps/web modules/heatzone/application/absorption_inputs.py modules/opsboard/application/network_scoring.py modules/site_economics/domain/format_conversion.py tests/domain/test_canonical_measurement_nullable.py`。複查提供 SHA-256 `4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73`、70,060 bytes。此次同步更新兩份 JSON；執行環境無法 clone GitHub，沒有宣稱本機重算。合併前 reviewer 必須在完整 clone 重跑並核對 SHA/byte size。複查方已於 2026-12-15 在完整 clone 重算，SHA-256 與 70,060 bytes 均一致。

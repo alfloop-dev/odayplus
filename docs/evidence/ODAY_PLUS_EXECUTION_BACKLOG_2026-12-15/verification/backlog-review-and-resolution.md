@@ -123,7 +123,7 @@
 - A2：W21 移除 W32，因 runner Intake 接受 approved listing source 或 authorized manual assisted entry；W32 加入 W26；W18/W19 改 P0。
 - A3：W11 加 geocoderClient.ts、HeatZoneMap.tsx、geocoderClient.test.ts 及測試命令；程式碼核對環境變數與 map config 呼叫。
 - A4：同步指定 full-index SHA 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73 / 70,060 bytes；複查方已於 2026-12-15 在完整 clone 重算一致：SHA-256 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73、70,060 bytes。
-- A5：WEB_API_BINDING_MATRIX 不再把 DataSourceBadge 列為 active；各 feature binding region 顯示來源狀態。
+- A5：WEB_API_BINDING_MATRIX 不再把 DataSourceBadge 列為 active；資料可用性由 operatorDataMode 與 OperatorDataUnavailableGate 顯示；loadApiBinding() 只供 Network find-areas loader 使用。
 - W35/W36：新增 core-ops staging→production 與 main follows production 工作卡；只新增文件，沒有執行部署/GO/main promotion。
 - 去重：補列 #1806、23959 closeout、Terraform IAM、#137/#138 原 owner 判斷。
 

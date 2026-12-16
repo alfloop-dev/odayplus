@@ -104,8 +104,8 @@
       "title": "完成 SiteScore 360 店資料回填、PIT 資格與 registry 讀回",
       "priority": "P0",
       "responsible_role": "資料工程 / SiteScore",
-      "canonical_task_id": "ODP-SIM-SITESCORE-SEED-001",
-      "observed_status": "#1958 開啟；360 開店資料與少量因果 SQL 驗證不能當成全量模型訓練完成",
+      "canonical_task_id": "ODP-PRODUCTION-MODEL-REGISTRY-001",
+      "observed_status": "#1958 已於 2026-12-15T14:18:47Z 合併，原卡 ODP-SIM-SITESCORE-SEED-001 於 14:28:08Z 結案；只驗過隔離環境與本機 MLflow。剩餘工作接回 ODP-PRODUCTION-MODEL-REGISTRY-001。",
       "entrypoint_and_owner": "StoreOpeningBackfillEngine → model-ready geo SQL → register_dataset_snapshot → build_dataset_snapshot/validate_point_in_time → prepare/train → 原 MLflow/product registry",
       "owned_paths": [
         "product_ops/modeling/store_opening_backfill.py",
@@ -117,9 +117,9 @@
         "tests/integration/test_model_ready_geo_views.py",
         "tests/integration/test_model_registry_artifacts.py"
       ],
-      "current_gap": "#1958 已明列 360/360 opening、640 lineage，但合格 SQL 控制組是每模型 3 列且 registry artifact/metrics 是 deterministic 測試輸入，尚非訓練。#1900 已合併，12/11 billing 記錄不能沿用為現在 blocker。",
+      "current_gap": "360 店開店資料的可訓練列為零；registry 讀回用的是另一組每模型三列的資料，尚非真正訓練。Dev 回填、資料版本、整批訓練及正式 registry 讀回未完成。產品發布入口核對 validation 所屬模型及版本的既有缺口也未處理。#1900 已合併，12/11 billing 記錄不是現在的 blocker。",
       "implementation_steps": [
-        "沿原 #1958 核對 opening v1/v2 的 authority、來源店號、完成時間與重放；不複製 #1899 frozen seed driver 進產品。",
+        "沿用 #1958 已合併的開店回填、來源驗證與讀回測試，不重做；不複製 #1899 frozen seed driver 進產品。",
         "在同一模擬 360 店資料中補所需交易、商圈特徵及 point-in-time lineage；列出合格門市/列與每種排除原因。",
         "使用真正訓練入口及 artifact 執行，依原最低樣本/成熟窗口要求決定可訓練與否；不得以裸 UUID 或人工 metrics 補足。",
         "在指定開發環境讀回 batch、dataset、model version、artifact hash 及重啟後持久化；本機和遠端證據分開。"
@@ -1806,7 +1806,7 @@
       "priority": "P1",
       "responsible_role": "Release、Platform/Ops、各閘門 owner",
       "canonical_task_id": null,
-      "observed_status": "Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。目前 dev tip 已前進至 dab2c2d4ee（push CI run 49511692000、Deploy Dev run 49513548402）；此 SHA 僅為目前觀察到的 tip，不代表 W35 已選定候選，實際候選仍須在工作啟動當下重新讀取並按規則確認。",
+      "observed_status": "Production 現行版本為 23959badb6e5（staging run 47775487887、production run 47809053296；觀察期於 2026-12-08T03:20Z～04:00Z 通過，staging 由 run 48015386038 清理）。f2a97f430890 只做過 staging build，registry 仍綁著它的 staging GO。下一候選尚未選定；截至 b357fcc760，dev 比 production 多 279 個 commit、328 個檔案，含 migration 0033_store_opening_authority_lineage 與 Terraform 變更。",
       "entrypoint_and_owner": "deploy-dev.yml Runtime Release → RELEASE_GATE_REGISTRY / RELEASE_MANIFEST → 既有 lease/admission",
       "owned_paths": [
         ".github/workflows/deploy-dev.yml",
