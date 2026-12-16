@@ -6534,6 +6534,112 @@ def test_round23_what_a_gap_says_about_a_cell_is_known_of_that_cell(
     assert read("store-2", entity_id="store-1") == 200
 
 
+@pytest.mark.parametrize(
+    "cell,gaps",
+    [
+        # One store on two days: the blocked cell says which store, but not which day.
+        (
+            {"entity_id": "store-2"},
+            [
+                {"entity_id": "store-2", "business_date": "2026-08-13"},
+                {"entity_id": "store-2", "business_date": "2026-08-12"},
+            ],
+        ),
+        # Two stores on one search: holding it settles only which search.
+        (
+            {"search_execution_ids": ["search-3"]},
+            [
+                {"entity_id": "store-1"},
+                {"entity_id": "store-2", "search_execution_ids": ["search-3"]},
+            ],
+        ),
+        # The proof is held by a cell of another day.
+        (
+            {"coverage_ids": ["proof-2"], "business_date": "2026-08-13"},
+            [{"business_date": "2026-08-12", "coverage_ids": ["proof-2"]}],
+        ),
+        # A cell on another search is no witness for the proof it leaves out.
+        ({"search_execution_ids": ["search-1"]}, [{"coverage_ids": ["proof-3"]}]),
+    ],
+    ids=["two_days", "shared_search", "proof_of_another_day", "other_search"],
+)
+def test_round23_matching_in_part_does_not_settle_the_rest(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    cell: dict[str, Any],
+    gaps: list[dict[str, Any]],
+) -> None:
+    facts = [_STALE_GAP, _QUARANTINED_GAP]
+    args = (
+        sample_coverage_surface_payload,
+        sample_data_gap_payload,
+        *({**fact, **gap} for fact, gap in zip(facts, gaps, strict=False)),
+    )
+    assert _read_gaps(*args, cell=cell) == 422
+    assert _read_gaps(*args, cell=cell, unlisted=1) == 200
+    # A ready cell that says what it rests on, and is not it, stays usable.
+    surf = _gaps_beside_fresh(*args, cell=cell)
+    surf["cells"][0].update({"coverage_ids": ["proof-1"], "search_execution_ids": ["search-9"]})
+    assert _read_ready(surf).status_code == 200
+
+
+def test_round23_reason_on_a_cell_may_name_the_proof_of_another(
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """The blocked cell rests on proof-2, so the proof-3 it complains of is elsewhere."""
+
+    def read(*, ready: list[str], blocked: list[str], unlisted: int = 0) -> int:
+        surf = _two_proof_surface(sample_coverage_surface_payload)
+        surf["cells"][0]["coverage_ids"] = ready
+        surf["cells"][1]["coverage_ids"] = blocked
+        reason = {**_reason("quarantined_partition"), "coverage_ids": ["proof-3"]}
+        surf["cells"][1]["reasons"] = [reason]
+        surf["state_breakdown"]["complete"] += unlisted
+        return _read_ready(surf).status_code
+
+    assert read(ready=[], blocked=["proof-2"]) == 422
+    assert read(ready=[], blocked=["proof-2"], unlisted=1) == 200
+    assert read(ready=[], blocked=["proof-3"]) == read(ready=[], blocked=[]) == 200
+
+
+@pytest.mark.parametrize("told_by", ["two_gaps", "gap_and_reason", "one_gap"])
+def test_round23_evidence_said_to_be_both_expired_and_undated_has_no_cell(
+    sample_coverage_surface_payload: dict[str, Any],
+    sample_data_gap_payload: dict[str, Any],
+    told_by: str,
+) -> None:
+    def read(second: str, *, ready: str | None = None) -> int:
+        gaps = [{**_STALE_GAP, "search_execution_ids": ["search-3"]}]
+        if told_by == "two_gaps":
+            gaps.append({**_UNDATED_GAP, "search_execution_ids": [second]})
+        elif told_by == "one_gap" and second == "search-3":
+            gaps[0]["reason_code"] = "freshness_unknown"
+        elif told_by == "gap_and_reason":
+            gaps.append(
+                {
+                    **_QUARANTINED_GAP,
+                    "reason_code": "partial_partition_coverage",
+                    "gap_kind": "partial",
+                    "blocking": False,
+                    "search_execution_ids": [second],
+                }
+            )
+        surf = _gaps_beside_fresh(
+            sample_coverage_surface_payload, sample_data_gap_payload, *gaps, unlisted=1
+        )
+        # One blocked cell of each kind, so that each statement alone has a cell.
+        surf["cells"][1]["freshness_state"] = "stale"
+        surf["freshness"].update({"state": "stale", "stale_cell_count": 1, "unknown_cell_count": 1})
+        if told_by == "gap_and_reason":
+            surf["readiness_reasons"] = [{**_reason("freshness_unknown"), "gap_ids": ["gap-2"]}]
+        if ready:
+            surf["cells"][0]["search_execution_ids"] = [ready]
+        return _read_ready(surf).status_code
+
+    assert read("search-3") == 422
+    assert read("search-4") == read("search-3", ready="search-9") == 200
+
+
 def test_round23_many_gaps_are_decided_in_bounded_time(
     sample_coverage_surface_payload: dict[str, Any], sample_data_gap_payload: dict[str, Any]
 ) -> None:
