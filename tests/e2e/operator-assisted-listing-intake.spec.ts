@@ -212,6 +212,78 @@ async function recoverNativeCommandResponse<R extends { audit_event_id: string; 
     same_provider_receipt_before_reload: Boolean(options.beforeReload) };
 }
 
+// The same mounted form and case detail, without any URL: an explicit source
+// identifier creates the Intake and assisted entry continues that same Intake.
+// Its own session context keeps each command's request evidence separate.
+async function submitNativeManualIntake(browser: Browser, origin: string, input: ReturnType<typeof nativeBrowserInput>,
+  manual: NonNullable<ReturnType<typeof nativeBrowserInput>["pure_manual"]>) {
+  const context = await browser.newContext({ baseURL: origin, extraHTTPHeaders: {} });
+  try {
+    const page = await context.newPage();
+    page.setDefaultTimeout(30_000);
+    await loginNativeSession(page, input);
+    await openNativeIntakeList(page);
+    await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
+    const method = page.getByRole("combobox", { name: "進件方式", exact: true });
+    await method.selectOption("MANUAL");
+    await expect(page.getByTestId("intake-url-input")).toHaveCount(0);
+    await expect(page.getByTestId("intake-submit-button")).toBeDisabled();
+    await method.focus();
+    await page.keyboard.press("Tab");
+    await expect(page.getByLabel("人工資料來源識別碼", { exact: true })).toBeFocused();
+    await page.keyboard.type(manual.source_id);
+    await page.getByRole("combobox", { name: /^正式收件範圍/ })
+      .selectOption({ label: "不指定範圍（依目前帳號權限核對）" });
+    const reason = "以已核准的無網址人工來源識別碼建立收件，並於同一收件補錄。";
+    await page.getByLabel("送件原因", { exact: true }).fill(reason);
+    const post = page.waitForRequest((request) => request.method() === "POST"
+      && new URL(request.url()).pathname === "/api/v1/canonical-intakes");
+    const submitted = await recoverNativeCommandResponse<CanonicalIntakeReceipt>(page, input,
+      "/api/v1/canonical-intakes", 201, () => page.getByTestId("intake-submit-button").click(),
+      { receiptPath: "/api/v1/canonical-intakes/submissions/receipt" });
+    const body = (await post).postDataJSON();
+    expect(body).toEqual({ intake_method: "MANUAL", source_id: manual.source_id, reason,
+      scope: { brand_id: null, region_id: null, assigned_area_id: null, heat_zone_id: null } });
+    expect(submitted.receipt).toMatchObject({ intake_method: "MANUAL", processing_state: "SUBMITTED", version: 1 });
+    const intakeId = submitted.receipt.intake_id;
+    const references = () => page.evaluate(() => JSON.stringify(Object.entries(sessionStorage)
+      .filter(([key]) => key.startsWith("oday.canonicalIntake.receipt.v1:"))));
+    expect(await references()).toContain("manual-submission");
+    expect(await references()).not.toContain(manual.source_id);
+    const awaitState = (state: string) => expect.poll(async () => {
+      const actual = await page.request.get(`/api/v1/canonical-intakes/${intakeId}`);
+      // The registered worker may commit between the API's fenced reads.
+      if (actual.status() === 409) return "CONFLICT";
+      expect(actual.status(), await actual.text()).toBe(200);
+      return (await actual.json()).processing_state;
+    }, { timeout: 60_000 }).toBe(state);
+    await awaitState("AWAITING_ASSISTED_ENTRY");
+    await page.getByTestId("intake-add-dialog").getByRole("button", { name: "取消", exact: true }).click();
+    await expect(page.getByTestId("intake-add-dialog")).toHaveCount(0);
+    await page.getByRole("button", { name: new RegExp(intakeId) }).click();
+    await expect(page.getByTestId("intake-detail-id")).toHaveText(intakeId);
+    await expect(page.getByTestId("intake-detail-stage")).toHaveText("待人工補錄");
+    await page.getByTestId("assisted-address").fill(manual.fields.address);
+    await page.getByTestId("assisted-rent").fill(String(manual.fields.rent));
+    await page.getByTestId("assisted-area").fill(String(manual.fields.areaPing));
+    await page.getByLabel("補錄原因", { exact: true }).fill("依合成人工來源資料補錄同一收件，並確認風險聲明。");
+    await page.getByTestId("assisted-risk-ack").check();
+    const entry = await recoverNativeCommandResponse<CanonicalIntakeAssistedEntryRequestReceipt>(page,
+      { ...input, intake_id: intakeId }, `/api/v1/canonical-intakes/${intakeId}/assisted-entry-completions`, 202,
+      () => page.getByTestId("assisted-save").click());
+    expect(entry.receipt).toMatchObject({ status: "REQUESTED", intake_id: intakeId });
+    expect(await references()).not.toContain(manual.fields.address);
+    await awaitState("PARSING");
+    await selectNativeIntake(page, intakeId, true);
+    await expect(page.getByTestId("intake-detail-id")).toHaveText(intakeId);
+    await page.screenshot({ path: test.info().outputPath("native-no-url-manual-same-intake.png"), fullPage: true });
+    return [
+      { ...submitted, variant: "manual-submit" as const, intake_id: intakeId, original_http_status: 201 as const, body },
+      { ...entry, variant: "manual-entry" as const, intake_id: intakeId, original_http_status: 202 as const },
+    ].map(({ postCount: count, sentKeys, ...proof }) => ({ ...proof, postCount: count(), post_keys_seen: sentKeys() }));
+  } finally { await context.close(); }
+}
+
 // Both existing selections exercise the same original identity journey. The
 // fixed product packet composes it with its submission/replay case instead of
 // registering a 131st case; the separate native5 selection keeps its own case.
@@ -242,9 +314,11 @@ async function confirmNativePersistedResult({ page, request, browser }: {
     const submissionRecoveries: Array<Awaited<ReturnType<typeof recoverNativeCommandResponse<CanonicalIntakeReceipt | CanonicalIntakeAssistedEntryRequestReceipt>>> & {
       variant: "url-submit" | "manual-entry"; intake_id: string; original_http_status: 201 | 202;
     }> = [];
+    const pureManualRecoveries = input.pure_manual
+      ? await submitNativeManualIntake(browser, new URL(page.url()).origin, input, input.pure_manual) : [];
     if (input.url_manual) {
       await openNativeIntakeList(page);
-      await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+      await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
       await page.getByLabel("物件頁網址", { exact: true }).fill(input.url_manual.original_url);
       await page.getByRole("combobox", { name: /^正式收件範圍/ })
         .selectOption({ label: "不指定範圍（依目前帳號權限核對）" });
@@ -510,6 +584,7 @@ async function confirmNativePersistedResult({ page, request, browser }: {
       submission_command_recoveries: submissionRecoveries.map(({ postCount: count, sentKeys, ...proof }) => ({
         ...proof, postCount: count(), post_keys_seen: sentKeys(),
       })),
+      pure_manual_command_recoveries: pureManualRecoveries,
     }), { mode: 0o600 });
     } finally {
       await confirmationContext?.close();
@@ -638,7 +713,7 @@ test("canonical native: 1 exact submission replay keeps one durable Intake witho
   const input = nativeBrowserInput();
   await loginNativeSession(page, input);
   await openNativeIntakeList(page);
-  await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+  await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
   const command = await submitNativeURL(page, input, input.fresh_urls.replay,
     "明確核對同一正式送件識別的合法重播，不能以相同網址猜測回執。");
   const replay = await page.request.post("/api/v1/canonical-intakes", {
@@ -1211,7 +1286,7 @@ test("canonical native: source policy fails closed for fresh blocked and unknown
   await openNativeIntakeList(page);
   for (const policy of ["SOURCE_BLOCKED", "POLICY_UNKNOWN"] as const) {
     const source = input.policy_sources[policy];
-    await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+    await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
     await expect(page.getByTestId("intake-submit-button")).toBeDisabled();
     await page.getByTestId("intake-url-input").fill(source.original_url);
     await page.getByRole("combobox", { name: /^正式收件範圍/ })
