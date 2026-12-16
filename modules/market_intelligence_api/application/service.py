@@ -15,11 +15,16 @@ from modules.external_data.application.market_data_facade import (
     MarketDataFacade,
 )
 from modules.external_data.infrastructure.data_platform_client import (
+    DataPlatformValidationError,
     normalize_domain_key,
+    select_matching_market_cell_profile,
+    select_matching_site_market_context,
+    validate_component_digests,
 )
 from modules.market_intelligence_api.application.auth import (
     MarketIntelligenceError,
     MarketIntelligenceNotFoundError,
+    MarketIntelligenceValidationError,
     authorize_market_intelligence,
 )
 from modules.market_intelligence_api.domain.contracts import (
@@ -54,10 +59,12 @@ from packages.oday_data_product_contracts_client.models.data_acquisition_plan im
 )
 from packages.oday_data_product_contracts_client.models.market_cell_profile import (
     MarketCellProfile,
+    MarketCellProfileDocument,
 )
 from packages.oday_data_product_contracts_client.models.site_market_context import (
     PeriodGrain,
     SiteMarketContext,
+    SiteMarketContextDocument,
 )
 from shared.auth import Action, Principal
 from shared.auth.engine import AuthorizationEngine
@@ -120,6 +127,12 @@ def _domain_is_rankable(
         coverage = candidate.raw_cell.coverage
     if coverage is None:
         return True
+    domain_cov = getattr(coverage, "domain_coverage", None)
+    if domain_cov is not None and not isinstance(domain_cov, Mapping):
+        return False
+    domain_fresh = getattr(coverage, "domain_freshness", None)
+    if domain_fresh is not None and not isinstance(domain_fresh, Mapping):
+        return False
     if _canonical_domain_freshness(coverage, domain) == "stale":
         return False
 
@@ -127,14 +140,19 @@ def _domain_is_rankable(
     wanted = set(_CANONICAL_DOMAIN_ALIASES.get(norm_domain, (norm_domain,)))
 
     for blocked in getattr(coverage, "blocked_domains", None) or ():
+        if not isinstance(blocked, str):
+            return False
         if normalize_domain_key(blocked) in wanted:
             return False
 
     for reason in getattr(coverage, "readiness_reasons", None) or ():
         sev = getattr(reason, "severity", None)
-        if getattr(sev, "value", sev) == "blocking":
+        sev_val = getattr(sev, "value", sev)
+        if not isinstance(sev_val, str):
+            return False
+        if sev_val == "blocking":
             reason_dom = getattr(reason, "domain", None)
-            if reason_dom is None or not str(reason_dom).strip():
+            if not isinstance(reason_dom, str) or not reason_dom.strip():
                 return False
             if normalize_domain_key(reason_dom) in wanted:
                 return False
@@ -142,8 +160,13 @@ def _domain_is_rankable(
     domain_cov = getattr(coverage, "domain_coverage", None)
     if isinstance(domain_cov, Mapping):
         for key, state in domain_cov.items():
+            if not isinstance(key, str):
+                return False
+            state_raw = getattr(state, "value", state)
+            if not isinstance(state_raw, str):
+                return False
             if normalize_domain_key(key) in wanted:
-                state_val = str(getattr(state, "value", state)).strip().casefold()
+                state_val = state_raw.strip().casefold()
                 if state_val in _UNUSABLE_RANKING_COVERAGE_STATES:
                     return False
     return True
@@ -293,16 +316,19 @@ class MarketIntelligenceService:
             enforce_auth=self._enforce_auth,
         )
         results: list[SiteMarketContext] = []
+        seen_digests: dict[tuple[str, ...], str] = {}
         for site_id in site_ids:
             try:
-                ctx = self._repo.get_site_context(
-                    site_id,
-                    period_grain=period_grain,
-                    period_key=period_key,
-                    tenant_id=effective_tenant,
-                    principal=principal,
+                results.append(
+                    self._read_site(
+                        site_id,
+                        period_grain=period_grain,
+                        period_key=period_key,
+                        tenant_id=effective_tenant,
+                        principal=principal,
+                        seen_digests=seen_digests,
+                    )
                 )
-                results.append(ctx)
             except MarketIntelligenceNotFoundError:
                 continue
         return results
@@ -361,15 +387,20 @@ class MarketIntelligenceService:
         )
         if cell_ids:
             results: list[MarketCellProfile] = []
+            seen_digests: dict[tuple[str, ...], str] = {}
+            seen_cells: dict[str, MarketCellProfile] = {}
             for cell_id in cell_ids:
                 try:
-                    cell = self._repo.get_market_cell_profile(
+                    cell = self._read_cell(
                         cell_id,
                         period_grain=period_grain,
                         period_key=period_key,
                         tenant_id=effective_tenant,
                         principal=principal,
+                        seen_digests=seen_digests,
                     )
+                    # Before filtering: a filter must not choose between two cells.
+                    self._already_read(cell.cell_id, cell, seen_cells, collection="cells")
                     if h3_resolution is not None and cell.h3_resolution != h3_resolution:
                         continue
                     if admin_code is not None and cell.admin_code != admin_code:
@@ -388,6 +419,9 @@ class MarketIntelligenceService:
                 principal=principal,
             )
             filtered = list(doc.cells)
+            listed: dict[str, MarketCellProfile] = {}
+            for cell in filtered:
+                self._already_read(cell.cell_id, cell, listed, collection="cells")
             if h3_resolution is not None:
                 filtered = [c for c in filtered if c.h3_resolution == h3_resolution]
             if admin_code is not None:
@@ -395,6 +429,119 @@ class MarketIntelligenceService:
             return filtered
         except MarketIntelligenceNotFoundError:
             return []
+
+    # -----------------------------------------------------------------------
+    # Reads of several documents as one result
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _check_shared_digests(
+        doc: SiteMarketContextDocument | MarketCellProfileDocument,
+        item_id: str,
+        seen_digests: dict[tuple[str, ...], str],
+    ) -> None:
+        """Hold a document to the component digests of those already read with it.
+
+        A batch or comparison is one use of all its documents, so a component
+        published with two digests is refused whether or not one file carries both.
+        """
+        violations: list[str] = []
+        validate_component_digests(doc, violations, seen_digests=seen_digests)
+        if violations:
+            raise MarketIntelligenceValidationError(
+                "Documents read together publish conflicting component manifests",
+                details={"resource_id": item_id, "integrity_violations": violations},
+            )
+
+    @staticmethod
+    def _already_read(
+        item_id: str, item: Any, seen: dict[str, Any], *, collection: str
+    ) -> bool:
+        """Whether one result already holds this item, refusing two items under one ID.
+
+        An item may be asked for twice, by its ID and by its H3 index; but two
+        places, or two accounts of one, cannot share an ID within a result.
+        """
+        if item_id not in seen:
+            seen[item_id] = item
+            return False
+        if seen[item_id] != item:
+            raise MarketIntelligenceValidationError(
+                f"Ambiguous duplicate identifier in {collection}: {item_id}",
+                details={
+                    "candidate_id": item_id,
+                    "integrity_violations": [f"{collection}:ambiguous_target"],
+                },
+            )
+        return True
+
+    def _read_site(
+        self,
+        site_id: str,
+        *,
+        period_grain: PeriodGrain | str,
+        period_key: str | None,
+        tenant_id: str | None,
+        principal: Principal | None,
+        seen_digests: dict[tuple[str, ...], str],
+    ) -> SiteMarketContext:
+        """Read one site of a batch or comparison, authorized on its own."""
+        doc = self._repo.get_site_context_document(
+            site_id=site_id,
+            period_grain=period_grain,
+            period_key=period_key,
+            tenant_id=tenant_id,
+            principal=principal,
+        )
+        self._check_shared_digests(doc, site_id, seen_digests)
+        try:
+            item = select_matching_site_market_context(
+                doc.contexts,
+                site_id=site_id,
+                period_grain=PeriodGrain(period_grain),
+                period_key=period_key,
+            )
+        except DataPlatformValidationError as err:
+            raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+        if item is None:
+            raise MarketIntelligenceNotFoundError(
+                f"Site market context not found: {site_id}", details={"site_id": site_id}
+            )
+        return item
+
+    def _read_cell(
+        self,
+        cell_id: str,
+        *,
+        period_grain: PeriodGrain | str,
+        period_key: str | None,
+        tenant_id: str | None,
+        principal: Principal | None,
+        seen_digests: dict[tuple[str, ...], str],
+    ) -> MarketCellProfile:
+        """Read one market cell of a batch or comparison, authorized on its own."""
+        doc = self._repo.get_market_cell_profile_document(
+            cell_id=cell_id,
+            period_grain=period_grain,
+            period_key=period_key,
+            tenant_id=tenant_id,
+            principal=principal,
+        )
+        self._check_shared_digests(doc, cell_id, seen_digests)
+        try:
+            item = select_matching_market_cell_profile(
+                doc.cells,
+                cell_id=cell_id,
+                period_grain=PeriodGrain(period_grain),
+                period_key=period_key,
+            )
+        except DataPlatformValidationError as err:
+            raise MarketIntelligenceValidationError(str(err), details=err.details) from err
+        if item is None:
+            raise MarketIntelligenceNotFoundError(
+                f"Market cell profile not found: {cell_id}", details={"cell_id": cell_id}
+            )
+        return item
 
     # -----------------------------------------------------------------------
     # Candidate Compare
@@ -434,15 +581,18 @@ class MarketIntelligenceService:
             )
         )
 
+        seen_digests: dict[tuple[str, ...], str] = {}
+
         # 1. Fetch site contexts
         for site_id in request.site_ids:
             try:
-                ctx = self._repo.get_site_context(
+                ctx = self._read_site(
                     site_id,
                     period_grain=request.period_grain,
                     period_key=request.period_key,
                     tenant_id=effective_tenant,
                     principal=principal,
+                    seen_digests=seen_digests,
                 )
                 summary = CandidateSiteSummary.from_site_context(ctx)
                 candidates.append(summary)
@@ -471,12 +621,13 @@ class MarketIntelligenceService:
         # 2. Fetch market cells
         for cell_id in request.cell_ids:
             try:
-                cell = self._repo.get_market_cell_profile(
+                cell = self._read_cell(
                     cell_id,
                     period_grain=request.period_grain,
                     period_key=request.period_key,
                     tenant_id=effective_tenant,
                     principal=principal,
+                    seen_digests=seen_digests,
                 )
                 summary = CandidateCellSummary.from_cell_profile(cell)
                 candidates.append(summary)
@@ -507,10 +658,21 @@ class MarketIntelligenceService:
         readiness_breakdown: dict[str, str] = {}
         missing_domains_by_candidate: dict[str, list[str]] = {}
 
+        seen_candidates: dict[str, CandidateSiteSummary | CandidateCellSummary] = {}
+        deduped_candidates: list[CandidateSiteSummary | CandidateCellSummary] = []
         for c in candidates:
             cand_id = c.site_id if isinstance(c, CandidateSiteSummary) else c.cell_id
+            if not isinstance(cand_id, str) or not cand_id.strip():
+                raise MarketIntelligenceValidationError(
+                    "Candidate identifier must be a non-empty string",
+                    details={"integrity_violations": ["candidate_id:invalid"]},
+                )
+            if self._already_read(cand_id, c, seen_candidates, collection="candidates"):
+                continue
+            deduped_candidates.append(c)
             readiness_breakdown[cand_id] = c.overall_readiness
             missing_domains_by_candidate[cand_id] = list(c.missing_domains)
+        candidates = deduped_candidates
 
         # Demand delta (highest population)
         pop_values: dict[str, Any] = {}

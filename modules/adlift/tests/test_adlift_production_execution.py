@@ -64,11 +64,11 @@ def test_production_adlift_executes_statsmodels_did(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
-    calls = {"statsmodels": 0}
+    calls = []
     original = incrementality._fit_statsmodels_matched_did
 
     def spy(*args, **kwargs):
-        calls["statsmodels"] += 1
+        calls.append(kwargs["metric"])
         return original(*args, **kwargs)
 
     monkeypatch.setattr(incrementality, "_fit_statsmodels_matched_did", spy)
@@ -76,7 +76,9 @@ def test_production_adlift_executes_statsmodels_did(
 
     report = service.evaluate([_campaign()]).reports[0]
 
-    assert calls["statsmodels"] == 2
+    # Revenue and margin are fitted for the campaign and each original store.
+    assert calls.count("did_revenue_per_store_day") == 1 + len(report.store_results)
+    assert calls.count("did_gm_per_store_day") == 1 + len(report.store_results)
     assert report.estimator_metadata["library"] == "statsmodels"
     assert report.estimator_metadata["estimator"] == "WLS"
     assert report.estimator_metadata["execution_mode"] == "production_oss"

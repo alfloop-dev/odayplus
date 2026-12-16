@@ -80,7 +80,9 @@ from dispatch_policy import (
 )
 from multi_repo_registry import (
     canonical_repository_id_for_root,
+    checkout_origin_slug,
     cross_repo_delivery_requirements,
+    normalized_repository_slug,
     repository_local_path,
     repository_slug,
     resolve_task_repository,
@@ -2594,18 +2596,24 @@ def task_pr_ci_status(
     task: dict[str, Any] | None = None,
     *,
     expected_head: str | None = None,
+    expected_branch: str | None = None,
+    expected_base: str | None = None,
 ) -> tuple[str | None, str]:
     now = time.time()
-    if expected_head:
+    strict_identity = bool(expected_head or expected_branch or expected_base)
+    if strict_identity:
         task = loaded_task_record(task_id, task)
     submission = (task or {}).get("review_submission") or {}
-    number = submission.get("pr_number") if expected_head else None
-    if expected_head and (
+    number = submission.get("pr_number") if strict_identity else None
+    if strict_identity and (
         not number or not str(number).isdigit()
         or str((task or {}).get("pr_number") or number) != str(number)
     ):
         return None, "unknown"
-    cache_key = f"{task_id}:{repository_root}:{(task or {}).get('repository')}:{number}:{expected_head}"
+    cache_key = (
+        f"{task_id}:{repository_root}:{(task or {}).get('repository')}:{number}:"
+        f"{expected_head}:{expected_branch}:{expected_base}"
+    )
     if max_age_seconds > 0 and cache_key in _CI_STATUS_CACHE:
         ts, val = _CI_STATUS_CACHE[cache_key]
         if now - ts < max_age_seconds:
@@ -2617,21 +2625,41 @@ def task_pr_ci_status(
     # The recorded PR number is exact; the branch names are the fallback for
     # records that predate it.
     selectors: list[str] = []
-    if expected_head:
+    if strict_identity:
         # Never fall back to a similarly named branch for a verified submission.
         selectors = [str(number)]
     else:
         if pr_number:
             selectors.append(str(pr_number))
         selectors.extend([f"task/{task_id}", f"task-{task_id}"])
-    fields = "state,statusCheckRollup" + (",headRefOid" if expected_head else "")
+    extra_fields: list[str] = []
+    if expected_head:
+        extra_fields.append("headRefOid")
+    if expected_branch:
+        extra_fields.append("headRefName")
+    if expected_base:
+        extra_fields.append("baseRefName")
+    fields = ",".join(["state", "statusCheckRollup", *extra_fields])
     for selector in selectors:
         res = run_gh_json_command(
             ["pr", "view", selector, "--json", fields, *repo_args],
             cwd=root,
         )
         if res and isinstance(res, dict):
-            if expected_head and res.get("headRefOid") != expected_head:
+            if expected_head and (
+                not isinstance(res.get("headRefOid"), str)
+                or res["headRefOid"].strip().lower() != expected_head.strip().lower()
+            ):
+                return None, "unknown"
+            if expected_branch and (
+                not isinstance(res.get("headRefName"), str)
+                or res["headRefName"].strip() != expected_branch.strip()
+            ):
+                return None, "unknown"
+            if expected_base and (
+                not isinstance(res.get("baseRefName"), str)
+                or res["baseRefName"].strip() != expected_base.strip()
+            ):
                 return None, "unknown"
             pr_state = res.get("state")
             raw_rollup = res.get("statusCheckRollup")
@@ -3134,14 +3162,25 @@ def task_delivery_checkout(
     return resolved["checkout"], resolved["branch"]
 
 
+_GITHUB_REMOTE_URL_RE = re.compile(
+    r"^(?:(?:https?|ssh|git)://(?:[^/@\s]+@)?github\.com(?::\d+)?/|git@github\.com:)([^/\s]+/[^/\s]+)$",
+    re.IGNORECASE,
+)
+
+
+def _github_remote_repository_slug(remote_url: str) -> str | None:
+    cleaned = re.sub(r"\.git$", "", remote_url.strip().rstrip("/"), flags=re.IGNORECASE).rstrip("/")
+    match = _GITHUB_REMOTE_URL_RE.fullmatch(cleaned)
+    return match.group(1) if match else None
+
+
 def git_remote_repository_slug(repository_root: Path, remote: str) -> str | None:
     remote_url = run_git_command(
         ["remote", "get-url", remote],
         cwd=repository_root,
         required=False,
     )
-    match = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", remote_url)
-    return match.group(1) if match else None
+    return _github_remote_repository_slug(remote_url)
 
 
 def enforce_delivery_merged_gate(
@@ -6331,6 +6370,21 @@ def mark_handoffs_done_for_actor(state: dict[str, Any], task_id: str, actor: str
 # needs the record. Not settled, so it is not `done`; not waiting for anyone
 # either, so it is not `pending` and the watcher wakes nobody for it.
 HANDOFF_SUPERSEDED = "superseded"
+FORMER_REVIEW_HANDOFF_SOURCE = "former_review_submission"
+OWNER_TRANSFER_HANDOFF_SOURCE = "owner_transfer"
+REVIEWER_TRANSFER_HANDOFF_SOURCE = "reviewer_transfer"
+# The role a scheduler transfer handed over, and the source its handoff is settled by.
+ROLE_TRANSFER_HANDOFF_SOURCES = {
+    "owner": OWNER_TRANSFER_HANDOFF_SOURCE,
+    "reviewer": REVIEWER_TRANSFER_HANDOFF_SOURCE,
+}
+# What the scheduler logs after moving a task to another owner or reviewer, with
+# the actors it moved the role between.
+ROLE_TRANSFER_LOG_TYPES = frozenset({
+    "task_reassigned", "task_owner_reassigned", "task_reviewer_reassigned", "review_churn_reassigned",
+})
+# The one transfer it logs without those fields; its message names them.
+ASSIGNMENT_REPAIR_LOG_TYPE = "task_assignment_integrity_repaired"
 
 MERGE_GROUP_FAILURE_HANDOFF_REASON = "merge_group_failure"
 MERGE_GROUP_QUEUE_REF_PATTERN = re.compile(
@@ -7643,32 +7697,433 @@ def live_handoff_holder(task: dict[str, Any], agent_name: str) -> bool:
     )
 
 
+_GITHUB_PULL_URL_RE = re.compile(
+    r"^https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)$",
+    re.IGNORECASE,
+)
+
+
+def _review_pr_repository_gap(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    submission: dict[str, Any],
+) -> tuple[str | None, Any]:
+    """Verify the task, its submitted PR URL, and checkout origin resolve to the same repository."""
+    def _binding_error_category(binding_obj: Any) -> str:
+        detail = str(getattr(binding_obj, "error", None) or getattr(binding_obj, "source", None) or "unresolved")
+        return detail.split(":", 1)[0].strip() or "unresolved"
+
+    binding = resolve_task_repository(config, task)
+    if not binding.resolved or not binding.repo_id or binding.root is None:
+        return f"the task repository could not be resolved ({_binding_error_category(binding)})", None
+
+    raw_pr_url = submission.get("pr_url")
+    pr_url = raw_pr_url.strip().rstrip("/") if isinstance(raw_pr_url, str) else ""
+    match = _GITHUB_PULL_URL_RE.fullmatch(pr_url)
+    if not match:
+        return "its pr_url does not identify a GitHub repository pull request", None
+
+    url_repo = match.group(1)
+    url_slug = normalized_repository_slug(url_repo)
+    url_pr_number = int(match.group(2))
+    pr_number = submission.get("pr_number")
+    if isinstance(pr_number, bool) or pr_number != url_pr_number:
+        return f"its pr_url for {url_repo!r} names PR #{url_pr_number}, not PR #{pr_number!r}", None
+
+    url_binding = resolve_task_repository(config, {"repository": url_repo})
+    task_root = binding.root.resolve(strict=False)
+    binding_slug = normalized_repository_slug(binding.slug)
+
+    # Phase 1: Task binding and PR URL binding agreement.
+    if url_binding.resolved and url_binding.root is not None:
+        url_root = url_binding.root.resolve(strict=False)
+        url_binding_slug = normalized_repository_slug(url_binding.slug)
+        if (
+            url_root != task_root
+            or (binding_slug and binding_slug != url_slug)
+            or (url_binding_slug and url_binding_slug != url_slug)
+        ):
+            return (
+                f"the task resolves to repository {binding.slug or binding.repo_id!r}, "
+                f"but the submitted PR URL belongs to {url_repo!r}"
+            ), None
+    elif binding_slug is None and not url_binding.repo_id:
+        # Unconfigured slug on the default binding: require Phase 2 origin proof.
+        pass
+    elif url_binding.repo_id and url_binding.repo_id != binding.repo_id:
+        return (
+            f"the task resolves to repository {binding.slug or binding.repo_id!r}, "
+            f"but the submitted PR URL belongs to {url_repo!r} ({_binding_error_category(url_binding)})"
+        ), None
+    elif binding_slug and binding_slug != url_slug:
+        return (
+            f"the task resolves to repository {binding.slug!r}, "
+            f"but the submitted PR URL belongs to {url_repo!r}"
+        ), None
+    else:
+        return (
+            f"the submitted PR URL repository {url_repo!r} could not be resolved "
+            f"({_binding_error_category(url_binding)})"
+        ), None
+
+    # Phase 2: Checkout git root and origin remote verification (mandatory before returning None).
+    repo_label = binding.slug or binding.repo_id
+    toplevel_raw = run_git_command(["rev-parse", "--show-toplevel"], cwd=task_root, required=False).strip()
+    if not toplevel_raw or Path(toplevel_raw).resolve(strict=False) != task_root:
+        return f"repository {repo_label!r} checkout is not a git repository root to prove it belongs to {url_repo!r}", None
+
+    origin_url = run_git_command(["remote", "get-url", "origin"], cwd=task_root, required=False).strip()
+    if not origin_url:
+        return f"repository {repo_label!r} checkout has no origin remote to prove it belongs to {url_repo!r}", None
+
+    origin_slug = normalized_repository_slug(_github_remote_repository_slug(origin_url))
+    registry_origin_slug = checkout_origin_slug(task_root)
+    if origin_slug is None:
+        return f"repository {repo_label!r} origin remote does not identify GitHub repository {url_repo!r}", None
+    if origin_slug != url_slug:
+        return (
+            f"repository {repo_label!r} origin remote resolves to {origin_slug!r}, "
+            f"not {url_repo!r}"
+        ), None
+    if registry_origin_slug is not None and registry_origin_slug != url_slug:
+        return (
+            f"repository {repo_label!r} origin remote resolves to an unexpected repository, "
+            f"not {url_repo!r}"
+        ), None
+    return None, binding
+
+
+def _review_target_base_branch_gap(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    repository_id: str,
+    submission_base: str,
+) -> str | None:
+    """Cross-check a task's effective target branch rules against the submission base branch."""
+    from github_bus import (
+        task_pr_base_branch,  # lazy: github_bus imports github_reconciliation -> ai_status
+    )
+
+    raw_base = task.get("base_branch")
+    if raw_base is not None:
+        if not isinstance(raw_base, str):
+            return f"the task names invalid base_branch {raw_base!r}"
+        explicit = raw_base.strip()
+        if explicit:
+            if explicit != submission_base:
+                return (
+                    f"the task targets base_branch {explicit!r}, "
+                    f"but its submission targets {submission_base!r}"
+                )
+            return None
+    pr_base = str(task_pr_base_branch(config) or "").strip()
+    delivery_base = str(delivery_merge_target_branch(config, repository_id) or "").strip()
+    if not pr_base or not delivery_base:
+        return f"the task repository {repository_id!r} has no effective target branch"
+    if pr_base != submission_base:
+        return (
+            f"the task targets base_branch {pr_base!r} (via task_pr_base_branch), "
+            f"but its submission targets {submission_base!r}"
+        )
+    if delivery_base != submission_base:
+        return (
+            f"the task repository {repository_id!r} targets base_branch {delivery_base!r}, "
+            f"but its submission targets {submission_base!r}"
+        )
+    return None
+
+
+def _review_submission_remote_head_gap(
+    task: dict[str, Any],
+    submission: dict[str, Any],
+    *,
+    expected_branch: str | None = None,
+    expected_base: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Verify the remote branch and PR still match the submitted head and branches, or return the gap reason."""
+    task_id = str(task.get("id") or "").strip()
+    branch = str(expected_branch or submission.get("branch") or task.get("branch") or "").strip()
+    base_branch = str(expected_base or submission.get("base_branch") or "").strip()
+    pr_number = submission.get("pr_number")
+    submitted_sha = str(submission.get("remote_sha") or "").strip()
+    if not submitted_sha:
+        return "the current review submission has no remote_sha", None
+    if not branch:
+        return "the current review submission has no branch", None
+    if not base_branch:
+        return "the current review submission has no base_branch", None
+
+    is_merged_submission = bool(submission.get("merged_at") or submission.get("merge_commit"))
+    try:
+        current_head = resolve_task_sha(task_id, force_refresh=True, task=task)
+    except Exception as exc:
+        detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        return f"remote branch head could not be verified ({detail})", None
+
+    if not is_merged_submission:
+        if not current_head:
+            return (
+                f"remote branch {branch!r} is missing on origin; cannot prove it still matches submitted {submitted_sha[:12]}",
+                None,
+            )
+        if current_head != submitted_sha:
+            return (
+                f"remote branch {branch!r} is now at {current_head[:12]}, not submitted {submitted_sha[:12]}",
+                None,
+            )
+        verified_head = current_head
+    elif current_head:
+        if current_head != submitted_sha:
+            return (
+                f"remote branch {branch!r} drifted to {current_head[:12]}, not merged submission {submitted_sha[:12]}",
+                None,
+            )
+        verified_head = current_head
+    else:
+        merged_sha = resolve_immutable_merged_task_sha(task)
+        if not merged_sha:
+            return (
+                f"remote branch {branch!r} is absent and merged submission {submitted_sha[:12]} could not be verified in git history",
+                None,
+            )
+        if merged_sha != submitted_sha:
+            return (
+                f"merged submission resolved to {merged_sha[:12]}, not submitted {submitted_sha[:12]}",
+                None,
+            )
+        verified_head = merged_sha
+
+    try:
+        pr_status, _ci_status = task_pr_ci_status(
+            task_id,
+            task=task,
+            expected_head=verified_head,
+            expected_branch=branch,
+            expected_base=base_branch,
+            max_age_seconds=0,
+        )
+    except Exception as exc:
+        return f"submitted PR #{pr_number} could not be verified ({type(exc).__name__})", None
+
+    pr_state_str = str(pr_status or "").strip().upper()
+    if not pr_state_str:
+        return (
+            f"submitted PR #{pr_number} does not match {verified_head[:12]} "
+            f"({branch!r} -> {base_branch!r}) or could not be verified",
+            None,
+        )
+    if not is_merged_submission:
+        if pr_state_str != "OPEN":
+            return f"submitted PR #{pr_number} state is {pr_state_str!r}, not 'OPEN'", None
+    elif pr_state_str not in {"MERGED", "OPEN"}:
+        return (
+            f"merged submission PR #{pr_number} state is {pr_state_str!r}, not 'MERGED' or 'OPEN'",
+            None,
+        )
+    return None, verified_head
+
+
+def _matching_review_submission_events(
+    task_id: str,
+    handoff: dict[str, Any],
+    logs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return `review_submission` log payloads whose recorded submission could have sent `handoff`."""
+    if handoff.get("reason"):
+        return []
+    return [
+        entry["submission"]
+        for entry in logs
+        if isinstance(entry, dict)
+        and entry.get("type") == "review_submission"
+        and entry.get("task_id") == task_id
+        and entry.get("ts") == handoff.get("created_at")
+        and entry.get("agent") == handoff.get("from")
+        and isinstance(entry.get("submission"), dict)
+        # A recovery publication sends no handoff of its own.
+        and not entry.get("merge_group_recovery_publication")
+        and entry.get("message")
+        == f"Submitted PR #{entry['submission'].get('pr_number')} to {handoff.get('to')}: {handoff.get('message')}"
+    ]
+
+
+def _role_transfer_named_by(message: str, sender: str, target: str) -> str:
+    """The role a scheduler reassignment message says it moved from `sender` to `target`, or ""."""
+    old, new = re.escape(sender), re.escape(target)
+    for role, title in (("owner", "ownership"), ("reviewer", "review")):
+        if re.match(
+            rf"(?:Auto-reassigned {title} from {old} to {new} after "
+            rf"|Automatically reassigned {role} to {new} while {role} {old} is "
+            rf"|(?:Auto-reconciled task assignment integrity: |Auto-reassigned \S+ away from unavailable lane [^;]*; )"
+            rf"(?:[^.]*, )?{role} {old} -> {new}[,.])",
+            message,
+        ):
+            return role
+    # Only a review is moved for want of independence.
+    return "reviewer" if re.match(rf"Reassigned review to {new}: (?:reviewer )?{old} ", message) else ""
+
+
+def _recorded_role_transfer(
+    task: dict[str, Any], handoff: dict[str, Any], logs: list[dict[str, Any]]
+) -> str:
+    """The role the scheduler recorded handing `handoff`'s addressee when it sent it, or "".
+
+    `persist_task_reassignment` writes one message into the handoff and into
+    `assignment_note` in one write; its callers then log that message, with the
+    actors they moved the role between. Either record names the role: the event
+    by those actors, the note by the takeover authorization written with it or
+    by its own words, so a transfer stays provable once the log rotates. Holding
+    a seat before or after does not: the same addressee may have been sent the
+    work in another role.
+    """
+    message = handoff.get("message")
+    sender = canonical_agent_name(handoff.get("from"))
+    target = canonical_agent_name(handoff.get("to"))
+    if not (message and sender and target) or handoff.get("reason"):
+        return ""
+    for entry in logs:
+        if (
+            not isinstance(entry, dict)
+            or entry.get("task_id") != task.get("id")
+            or entry.get("message") != message
+        ):
+            continue
+        if entry.get("type") in ROLE_TRANSFER_LOG_TYPES:
+            for role in ROLE_TRANSFER_HANDOFF_SOURCES:
+                if (
+                    canonical_agent_name(entry.get(f"to_{role}")) == target
+                    and canonical_agent_name(entry.get(f"from_{role}")) == sender
+                ):
+                    return role
+        elif entry.get("type") == ASSIGNMENT_REPAIR_LOG_TYPE:
+            role = _role_transfer_named_by(message, sender, target)
+            if role:
+                return role
+    if task.get("assignment_note") != message:
+        return ""
+    authorization = task.get("handoff_authorization")
+    if (
+        isinstance(authorization, dict)
+        and canonical_agent_name(authorization.get("authorized_successor")) == target
+        and canonical_agent_name(authorization.get("transferred_from")) == sender
+    ):
+        return "owner"
+    return _role_transfer_named_by(message, sender, target)
+
+
+def former_review_handoff_gap(
+    task: dict[str, Any],
+    handoff: dict[str, Any],
+    handoffs: list[dict[str, Any]],
+    logs: list[dict[str, Any]],
+) -> str | None:
+    """Why `handoff` is not provably the one `submit_review` sent for the current submission, or None.
+
+    `submit_review` writes its handoff and a `review_submission` event in one
+    transaction, so that event is the original record of whom the handoff
+    addressed, in which role, and for which PR, branch and head. A different
+    addressee proves none of that. One event sent one handoff: `re_review` and
+    `handoff` can repeat its words to the same reviewer within the second the
+    timestamps resolve, so a handoff that shares them with another, settled or
+    not, is not provably the submitted one. The submission it names has to be
+    the one the task still carries, and the current reviewer has to be
+    independent of it, or nobody has taken the former reviewer's place.
+    """
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict) or not submission:
+        return "the task has no review submission it could belong to"
+    if handoff.get("reason"):
+        return f"it is a {handoff['reason']} handoff, not one a review submission sent"
+    sent = _matching_review_submission_events(task["id"], handoff, logs)
+    if len(sent) != 1:
+        return f"the activity log holds {len(sent)} review submissions that could have sent it, not exactly one"
+    identity = ("task_id", "from", "to", "created_at", "message")
+    alike = sum(all(other.get(field) == handoff.get(field) for field in identity) for other in handoffs)
+    if alike != 1:
+        return f"{alike} handoffs match the one review submission that could have sent it"
+    for field in (
+        "pr_number", "pr_url", "branch", "base_branch", "remote_sha", "source_base", "source_head",
+        "source_authors", "submitted_by",
+    ):
+        if sent[0].get(field) != submission.get(field):
+            return (
+                f"it was sent for {field} {sent[0].get(field)!r}, "
+                f"but the current submission has {submission.get(field)!r}"
+            )
+    for field in ("pr_number", "pr_url", "branch"):
+        if task.get(field) != submission.get(field):
+            return f"the task names {field} {task.get(field)!r}, but its submission has {submission.get(field)!r}"
+    raw_submission_branch = submission.get("branch")
+    submission_branch = raw_submission_branch.strip() if isinstance(raw_submission_branch, str) else ""
+    if not submission_branch:
+        return "the current review submission has no branch"
+    raw_submission_base = submission.get("base_branch")
+    submission_base = raw_submission_base.strip() if isinstance(raw_submission_base, str) else ""
+    if not submission_base:
+        return "the current review submission has no base_branch"
+
+    config = status_runtime_config()
+    repo_gap, binding = _review_pr_repository_gap(config, task, submission)
+    if repo_gap is not None or binding is None:
+        return repo_gap or "the task repository could not be resolved"
+    base_gap = _review_target_base_branch_gap(config, task, binding.repo_id, submission_base)
+    if base_gap is not None:
+        return base_gap
+    remote_gap, verified_head = _review_submission_remote_head_gap(
+        task,
+        submission,
+        expected_branch=submission_branch,
+        expected_base=submission_base,
+    )
+    if remote_gap is not None or not verified_head:
+        return remote_gap or "remote review submission head could not be verified"
+    return review_source_independence_block_reason(
+        task, task.get("reviewer"), verified_head
+    )
+
+
 def retire_superseded_assignment_handoffs(
     state: dict[str, Any],
     task: dict[str, Any],
     *,
-    previous_owner: str,
-    previous_reviewer: str,
+    previous: dict[str, Any],
     actor: str,
     timestamp: str,
 ) -> dict[str, Any]:
     """Close what an assignment replaced; return the audit fields for its log entry.
 
+    `task` is the complete record this assignment writes, its metadata included,
+    and `previous` the one it replaces. Metadata can change the PR, the branch or
+    a helper lease in the same write, so identity has to hold in both records,
+    and a lease or recovery either of them carries protects the handoff.
+
     `persist_task_reassignment` closes the replaced actor's handoffs in the same
-    write that moves a task; this is that rule for `assign`. A pending handoff is
-    closed only when its addressee provably lost the role it was sent for: this
-    assignment replaced them, an earlier one did and recorded it on the handoff,
-    or they are the successor of a recorded transfer and hold neither role now
-    (what an older `assign` left behind). Any other addressee stays pending.
+    write that moves a task; this is that rule for `assign`. Which role a handoff
+    was sent for is read from what recorded sending it, never from a seat its
+    addressee held before, holds now or is leaving: the `review_submission` event
+    of the submission the task still carries, the scheduler's transfer of the
+    owner or reviewer role, or the merge_group failure the handoff itself names.
+    It is closed only when its addressee no longer holds that role, and a
+    submitted one only when `former_review_handoff_gap` finds nothing that
+    contradicts the candidate the current reviewer takes over.
+
+    Without that evidence, because the log rotated it out or because it names
+    another candidate, the handoff stays as it is and is reported as
+    `unproven_handoffs` with the reason, even when this very assignment replaced
+    its addressee: a submission whose event is gone looks exactly like an
+    ordinary handoff, and closing it would skip the candidate check. Staying
+    pending starts nobody: the launch gate drops a wake whose addressee no
+    longer holds the task.
 
     The replaced handoffs of a live holder, and those a merge_group recovery is
     judged by, are kept as `superseded` instead of closed: the record and its
     authorization stay, but from this write on it wakes nobody, neither during
     the hold nor between its end and the next `assign`. They carry
-    `superseded_by_assignment` because nothing else on the board still says
-    which role was replaced: the actors already changed and a transfer may have
-    no authorization record. Regaining that role makes the handoff pending again
-    and drops the record.
+    `superseded_by_assignment` with the role and the evidence that named it, so
+    the role need not be proven again when the hold ends; the candidate still
+    has to be. A record an older `assign` wrote without that source is judged
+    like any other. Regaining the role makes the handoff pending again and drops
+    the record.
 
     Records are closed in place and the takeover authorization moves to history
     once its own handoff is settled; nothing is issued to the new actors.
@@ -7677,17 +8132,21 @@ def retire_superseded_assignment_handoffs(
     owner = canonical_agent_name(task.get("owner"))
     reviewer = canonical_agent_name(task.get("reviewer"))
     holders = {"owner": owner, "reviewer": reviewer}
-    recovery_held = bool(
+    previous_owner = canonical_agent_name(previous.get("owner"))
+    previous_reviewer = canonical_agent_name(previous.get("reviewer"))
+    recovery_held = any(
         merge_group_route_recovery_hold(
-            {**task, "reviewer": previous_reviewer}, state.get("handoffs")
+            {**record, "reviewer": previous_reviewer}, state.get("handoffs")
         )
+        for record in (previous, task)
     )
 
-    replaced: dict[str, str] = {}
-    if previous_reviewer and previous_reviewer != reviewer:
-        replaced[previous_reviewer] = "reviewer"
-    if previous_owner and previous_owner != owner:
-        replaced[previous_owner] = "owner"
+    # Who lost a seat decides which handoffs are worth a report, not their role.
+    replaced = {
+        actor_name
+        for actor_name, current in ((previous_owner, owner), (previous_reviewer, reviewer))
+        if actor_name and actor_name != current
+    }
 
     authorization = task.get("handoff_authorization")
     successor = transferred_from = ""
@@ -7697,44 +8156,91 @@ def retire_superseded_assignment_handoffs(
 
     audit: dict[str, Any] = {}
     transfer_unsettled = False
+    logs: list[dict[str, Any]] | None = None
+
+    def recorded_source(handoff: dict[str, Any], target: str, recorded: dict[str, Any]) -> tuple[str, str]:
+        """The role `handoff` was sent for and the record that says so, or two empty strings."""
+        if _matching_review_submission_events(task_id, handoff, logs):
+            return "reviewer", FORMER_REVIEW_HANDOFF_SOURCE
+        if handoff.get("reason") == MERGE_GROUP_FAILURE_HANDOFF_REASON and (
+            target == previous_reviewer or recorded.get("role") == "reviewer"
+        ):
+            # Its producer addresses the reviewer, and the owner only without one.
+            return "reviewer", MERGE_GROUP_FAILURE_HANDOFF_REASON
+        # A hold can outlive the log, so the source it was recorded with still counts.
+        role = recorded.get("role")
+        if role not in ROLE_TRANSFER_HANDOFF_SOURCES or recorded.get("source") != ROLE_TRANSFER_HANDOFF_SOURCES[role]:
+            role = _recorded_role_transfer(task, handoff, logs)
+        return (role, ROLE_TRANSFER_HANDOFF_SOURCES[role]) if role else ("", "")
+
+    def former_review_gap(handoff: dict[str, Any]) -> str | None:
+        gap = former_review_handoff_gap(task, handoff, state["handoffs"], logs)
+        if gap is None:
+            gap = former_review_handoff_gap(
+                {**previous, "owner": owner, "reviewer": reviewer},
+                handoff,
+                state["handoffs"],
+                logs,
+            )
+            gap = gap and f"before this assignment, {gap}"
+        return gap
+
     for handoff in state.get("handoffs", []):
         if handoff.get("task_id") != task_id or handoff.get("status") == "done":
             continue
+        if logs is None:
+            logs = load_logs()
         target = canonical_agent_name(handoff.get("to"))
-        is_transfer = bool(
-            target
+        recorded = handoff.get("superseded_by_assignment")
+        if not isinstance(recorded, dict) or recorded.get("role") not in holders:
+            recorded = {}
+        role, source = recorded_source(handoff, target, recorded)
+        # The authorization stays while a handoff it may belong to does.
+        may_be_transfer = bool(
+            role != "reviewer"
+            and target
             and target == successor
             and canonical_agent_name(handoff.get("from")) == transferred_from
         )
-        recorded = handoff.get("superseded_by_assignment")
-        role = recorded.get("role") if isinstance(recorded, dict) else None
-        if role in holders:
-            if holders[role] == target:
+        if holders.get(role or recorded.get("role")) == target:
+            if recorded:
                 handoff.pop("superseded_by_assignment")
                 handoff["status"] = "pending"
-                role = None
-        else:
-            role = replaced.get(target)
-            if role is None and is_transfer and target not in holders.values():
-                role = "owner"
-            if role is not None:
-                handoff["superseded_by_assignment"] = {
-                    "role": role,
-                    "replaced_by": holders[role],
-                    "by": actor,
-                }
-        if role is None:
-            transfer_unsettled = transfer_unsettled or is_transfer
+            transfer_unsettled = transfer_unsettled or may_be_transfer
             continue
+        if not role and not recorded and target in holders.values() and target not in replaced:
+            transfer_unsettled = transfer_unsettled or may_be_transfer
+            continue
+        held = recovery_held or any(live_handoff_holder(rec, target) for rec in (previous, task))
         record = {
             "from": handoff.get("from"),
             "to": handoff.get("to"),
             "created_at": handoff.get("created_at"),
-            "role": role,
         }
-        if recovery_held or live_handoff_holder(task, target):
+        gap = None
+        if source in {"", FORMER_REVIEW_HANDOFF_SOURCE} and not (recorded and held):
+            gap = former_review_gap(handoff)
+            if gap is not None and not source and not handoff.get("reason"):
+                gap = f"no recorded role transfer sent it, and {gap}"
+        if gap is not None:
+            transfer_unsettled = transfer_unsettled or may_be_transfer
+            if str(task.get("status") or "").strip().lower() == "review_approved":
+                continue  # `normalize_handoffs` settles all but the owner's in this same write.
+            if recorded:
+                record["status"] = HANDOFF_SUPERSEDED
+            audit.setdefault("unproven_handoffs", []).append({**record, "reason": gap})
+            continue
+        if not (recorded and held):
+            handoff["superseded_by_assignment"] = {
+                "role": role,
+                "replaced_by": holders[role],
+                "by": actor,
+                "source": source,
+            }
+        record["role"] = role or recorded["role"]
+        if held:
             handoff["status"] = HANDOFF_SUPERSEDED
-            transfer_unsettled = transfer_unsettled or is_transfer
+            transfer_unsettled = transfer_unsettled or may_be_transfer
             audit.setdefault("protected_handoffs", []).append(record)
             continue
         handoff["status"] = "done"
@@ -7745,7 +8251,7 @@ def retire_superseded_assignment_handoffs(
         successor
         and successor != owner
         and not (recovery_held or transfer_unsettled)
-        and not live_handoff_holder(task, successor)
+        and not any(live_handoff_holder(record, successor) for record in (previous, task))
     ):
         history = task.get("handoff_authorization_history", [])
         if not isinstance(history, list):
@@ -7919,24 +8425,18 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             task["last_update"] = timestamp
             task["next"] = task.get("next") or "Assignment created"
         else:
-            previous_owner = canonical_agent_name(task.get("owner"))
-            previous_reviewer = canonical_agent_name(task.get("reviewer"))
+            previous = dict(task)
             task["owner"] = owner
             task["reviewer"] = reviewer
-            superseded_audit = retire_superseded_assignment_handoffs(
-                state,
-                task,
-                previous_owner=previous_owner,
-                previous_reviewer=previous_reviewer,
-                actor=actor,
-                timestamp=timestamp,
-            )
             if title:
                 task["title"] = title
             if summary_zh:
                 task["summary_zh"] = summary_zh
             if effective_metadata:
                 task.update(effective_metadata)
+            superseded_audit = retire_superseded_assignment_handoffs(
+                state, task, previous=previous, actor=actor, timestamp=timestamp
+            )
             task["last_update"] = timestamp
             task["next"] = "Ownership updated"
 
@@ -7952,6 +8452,9 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         "message": f"Assigned {task_id} to {owner} with reviewer {reviewer}",
         **superseded_audit,
     }
+    for kept in superseded_audit.get("unproven_handoffs", []):
+        kept_status = kept.get("status") or "pending"
+        print(f"Kept {kept_status} handoff {kept['from']} -> {kept['to']} of {task_id}: {kept['reason']}")
     if clearing_optional_pin and previous_optional_pin is not None:
         log_entry.update(
             {
