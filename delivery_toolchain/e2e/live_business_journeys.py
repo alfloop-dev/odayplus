@@ -5040,6 +5040,36 @@ INVITATION_UNAVAILABLE_MISSING_EVIDENCE = (
 SIMULATED_ACCEPTANCE_OWNER = "ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001"
 
 
+def _denied_write_roles(spec: JourneySpec) -> frozenset[str]:
+    return (
+        spec.actor_roles.get(spec.writes[0].actor, frozenset())
+        if spec.writes
+        else frozenset()
+    )
+
+
+def _slot_business_role_requirements(
+    spec: JourneySpec, slot: str
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(required_any_roles, forbidden_roles)`` for ``slot`` under ``spec``."""
+    required = spec.actor_roles.get(slot, frozenset())
+    forbidden = _denied_write_roles(spec) if slot == "denied" else frozenset()
+    return required, forbidden
+
+
+def _slot_business_roles_authorized(
+    spec: JourneySpec, slot: str, roles: Collection[str]
+) -> bool:
+    """Single authoritative role rule shared by sign-in, provenance, and receipt checks."""
+    role_values = set(roles)
+    required, forbidden = _slot_business_role_requirements(spec, slot)
+    return (
+        bool(role_values & required)
+        and "platform_admin" not in role_values
+        and not (role_values & forbidden)
+    )
+
+
 @dataclass(frozen=True)
 class IdentityProvenanceReadback:
     """Authenticated same-version identity/audit/principal readbacks for SIMULATED checks."""
@@ -5254,11 +5284,6 @@ class JourneyRunner:
             self.result.check(False, "preflight:business_store_scope", detail, "scope-authorization")
             return False
 
-        denied_write_roles = (
-            self.spec.actor_roles.get(self.spec.writes[0].actor, frozenset())
-            if self.spec.writes
-            else frozenset()
-        )
         all_invitation_ok = True
         all_store_scope_ok = True
         failed_invitation_slots: list[str] = []
@@ -5289,12 +5314,7 @@ class JourneyRunner:
             if not isinstance(principal, Mapping):
                 principal = None
             required_stores, forbidden_stores, explicit_store = self._slot_store_requirements(slot)
-            required_roles = (
-                self.spec.actor_roles.get(slot, frozenset()) | frozenset({"operator_viewer"})
-                if slot == "denied"
-                else self.spec.actor_roles.get(slot, frozenset())
-            )
-            forbidden_roles = denied_write_roles if slot == "denied" else frozenset()
+            required_roles, forbidden_roles = _slot_business_role_requirements(self.spec, slot)
 
             check = _verify_business_invitation_provenance(
                 record,
@@ -5316,6 +5336,14 @@ class JourneyRunner:
                 failures.insert(0, "duplicate_identity_record")
 
             provenance = check.provenance if not duplicate_record else None
+            if slot == "denied" and "expected_role_missing" in failures:
+                failures.append("denied_role_not_in_journey_spec")
+            if provenance is not None:
+                if not _slot_business_roles_authorized(self.spec, slot, provenance["roles"]):
+                    failures.append("expected_role_missing")
+                    if slot == "denied":
+                        failures.append("denied_role_not_in_journey_spec")
+                    provenance = None
             if provenance is not None:
                 binding_keys = (
                     ("invitation_id", str(provenance["invitation_id"])),
@@ -5387,7 +5415,7 @@ class JourneyRunner:
                     **provenance,
                 }
             else:
-                provenance_summary[slot] = {
+                failed_entry: dict[str, Any] = {
                     "status": "FAILED",
                     "evidence_class": EVIDENCE_SIMULATED,
                     "account_id": expected_account_id,
@@ -5395,6 +5423,9 @@ class JourneyRunner:
                     "failures": list(deduped_failures),
                     "responsible_owner": SIMULATED_ACCEPTANCE_OWNER,
                 }
+                if slot == "denied" and "denied_role_not_in_journey_spec" in deduped_failures:
+                    failed_entry["missing_evidence"] = ["denied_role_not_in_journey_spec"]
+                provenance_summary[slot] = failed_entry
 
         self.result.check(
             all_invitation_ok,
@@ -5586,19 +5617,12 @@ class JourneyRunner:
             if isinstance(roles, list) and all(isinstance(role, str) for role in roles)
             else set()
         )
-        denied_write_roles = (
-            self.spec.actor_roles.get(self.spec.writes[0].actor, frozenset())
-            if actor == "denied" and self.spec.writes
-            else frozenset()
-        )
         if not self.result.check(
             not principal.failed
             and principal.status == 200
             and principal.payload.get("account_id") == expected_account_id
             and _canonical_uuid(principal.payload.get("tenant_id")) == self.scope.tenant_id
-            and bool(role_values & self.spec.actor_roles.get(actor, frozenset()))
-            and not (role_values & denied_write_roles)
-            and "platform_admin" not in role_values,
+            and _slot_business_roles_authorized(self.spec, actor, role_values),
             f"actor:{actor}_authoritative_roles",
             f"status={principal.status} actualRoles={sorted(role_values)} account/tenant bound to scope",
             "business-role",
@@ -9251,11 +9275,6 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
     if actor.get("operator_role") != (spec.operator_role or None):
         problems.append("actor operator_role mismatch")
     verified_roles = _as_dict(actor.get("verified_business_roles"))
-    denied_write_roles = (
-        spec.actor_roles.get(spec.writes[0].actor, frozenset())
-        if spec.writes
-        else frozenset()
-    )
     for slot in spec.actors:
         values = verified_roles.get(slot)
         roles = (
@@ -9263,11 +9282,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             if isinstance(values, list) and all(isinstance(value, str) for value in values)
             else set()
         )
-        if (
-            not roles.intersection(spec.actor_roles.get(slot, frozenset()))
-            or "platform_admin" in roles
-            or (slot == "denied" and bool(roles.intersection(denied_write_roles)))
-        ):
+        if not _slot_business_roles_authorized(spec, slot, roles):
             problems.append(f"authoritative business roles missing for {slot}")
     if "invitation_provenance" in actor:
         inv_prov = actor.get("invitation_provenance")

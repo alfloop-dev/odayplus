@@ -4716,7 +4716,17 @@ def _make_simulated_actor_bundle(
 
 
 def simulated_six_journey_inputs() -> tuple[dict[str, Any], dict[str, str], bj.IdentityProvenanceReadback]:
-    """Explicitly SIMULATED-marked 6-journey scope, credentials, and authenticated readbacks."""
+    """Explicitly SIMULATED-marked 6-journey scope, credentials, and authenticated readbacks.
+
+    Includes the 7 approved historical actors from ``SIMULATED_ASSUMPTIONS.md`` plus
+    2 supplemental test-only fixtures (``sim-marketing-mgr``, ``sim-exec-planner``)
+    because ``growth`` requires distinct ``primary``/``marketer`` accounts and
+    ``expansion`` requires distinct ``primary``/``approver`` accounts. The historical
+    ``sim-viewer-denied`` (``operator_viewer``) is also provisioned in ``readback``
+    but is outside every journey's ``spec.actor_roles["denied"]``, so the spec-compliant
+    matrix below assigns spec-matching denied actors from ``SIMULATED_SEVEN_ACTORS``;
+    ``sim-viewer-denied`` gap behavior is verified in its own negative regression test.
+    """
     extra_actors: dict[str, tuple[list[str], list[str]]] = {
         **SIMULATED_SEVEN_ACTORS,
         "sim-marketing-mgr": (["marketing_manager"], []),
@@ -4736,20 +4746,20 @@ def simulated_six_journey_inputs() -> tuple[dict[str, Any], dict[str, str], bj.I
         acct_ids[uname] = rec["subject_id"]
 
     journey_actor_map: dict[str, dict[str, str]] = {
-        "operations": {"primary": "sim-ops-mgr", "denied": "sim-viewer-denied"},
+        "operations": {"primary": "sim-ops-mgr", "denied": "sim-pricing-mgr"},
         "growth": {
             "primary": "sim-pricing-mgr",
             "marketer": "sim-marketing-mgr",
-            "denied": "sim-viewer-denied",
+            "denied": "sim-ops-mgr",
         },
         "expansion": {
             "primary": "sim-exec-planner",
             "approver": "sim-exec-approver",
-            "denied": "sim-viewer-denied",
+            "denied": "sim-pricing-mgr",
         },
         "governance": {"primary": "sim-ops-mgr", "denied": "sim-expansion-user"},
         "franchise": {"primary": "sim-franchisee-s1", "denied": "sim-ops-mgr"},
-        "intake": {"primary": "sim-site-reviewer", "denied": "sim-viewer-denied"},
+        "intake": {"primary": "sim-site-reviewer", "denied": "sim-pricing-mgr"},
     }
     scope = scope_document()
     scope["evidence_class"] = bj.EVIDENCE_SIMULATED
@@ -4817,7 +4827,13 @@ def test_seven_simulated_business_roles_verified_while_pure_admin_predicate_stay
         assert res.provenance["issuer_account_id"] == SIM_ISSUER_ID
 
 
-def test_simulated_six_journeys_verify_all_seven_roles_with_zero_network_and_stay_blocked() -> None:
+def test_simulated_six_journeys_verify_spec_actors_with_supplemental_slot_fixtures_and_stay_blocked() -> None:
+    """Verify 6-journey runner wiring with 6 approved actors + 2 supplemental test-only slot fixtures.
+
+    Note: The 7 approved historical actors alone cannot fill distinct ``growth.marketer``
+    and ``expansion.primary`` slots or ``operator_viewer``-as-``denied`` under current
+    ``JOURNEYS_BY_ID`` specs (missing acceptance evidence for ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001).
+    """
     scope, env, readback = simulated_six_journey_inputs()
     ui = OfflineUi()
     receipt, web, api = run(
@@ -4856,6 +4872,9 @@ def test_simulated_six_journeys_verify_all_seven_roles_with_zero_network_and_sta
         for slot in spec.actors:
             assert checks[f"actor:{slot}_invitation_provenance"]["ok"] is True
             assert checks[f"actor:{slot}_store_scope"]["ok"] is True
+            assert bj._slot_business_roles_authorized(
+                spec, slot, row["actor"]["verified_business_roles"][slot]
+            ) is True
             entry = inv_map[slot]
             assert entry["status"] == "VERIFIED"
             assert entry["evidence_class"] == bj.EVIDENCE_SIMULATED
@@ -4865,8 +4884,47 @@ def test_simulated_six_journeys_verify_all_seven_roles_with_zero_network_and_sta
             assert entry["issue_event_id"]
             assert entry["accept_event_id"]
             assert entry["issuer_account_id"] == SIM_ISSUER_ID
+        assert not any(
+            "authoritative business roles missing" in problem
+            for problem in bj.journey_receipt_problems(spec, row)
+        )
     assert receipt["journeys"]["franchise"]["actor"]["invitation_provenance"]["primary"]["store_ids"] == ["ST-0412"]
     assert receipt["journeys"]["franchise"]["actor"]["invitation_provenance"]["primary"]["store_scoped"] is True
+
+
+def test_simulated_runner_rejects_operator_viewer_denied_slot_outside_journey_spec() -> None:
+    scope, env, readback = simulated_six_journey_inputs()
+    viewer_user = next(u for u in readback.users if u["username"] == "sim-viewer-denied")
+    viewer_id = viewer_user["subject_id"]
+    affected_journeys = ("operations", "growth", "expansion", "intake")
+    for jid in affected_journeys:
+        scope["journeys"][jid]["actors"]["denied"] = "sim-viewer-denied"
+        scope["journeys"][jid]["account_ids"]["denied"] = viewer_id
+        prefix = bj.JOURNEYS_BY_ID[jid].env_prefix("denied")
+        env[f"{prefix}_USERNAME"] = "sim-viewer-denied"
+        env[f"{prefix}_PASSWORD"] = password_for("sim-viewer-denied")
+
+    receipt, web, api = run(
+        scope=scope,
+        environ=env,
+        evidence_class=bj.EVIDENCE_SIMULATED,
+        identity_provenance=readback,
+    )
+    assert web.calls == api.calls == []
+    for jid in affected_journeys:
+        row = receipt["journeys"][jid]
+        spec = bj.JOURNEYS_BY_ID[jid]
+        checks = {c["name"]: c for c in row["checks"]}
+        assert checks["actor:denied_invitation_provenance"]["ok"] is False
+        assert checks["preflight:business_invitation"]["ok"] is False
+        assert "denied" not in row["actor"]["verified_business_roles"]
+        denied_entry = row["actor"]["invitation_provenance"]["denied"]
+        assert denied_entry["status"] == "FAILED"
+        assert "expected_role_missing" in denied_entry["failures"]
+        assert "denied_role_not_in_journey_spec" in denied_entry["failures"]
+        assert "denied_role_not_in_journey_spec" in denied_entry["missing_evidence"]
+        assert denied_entry["responsible_owner"] == bj.SIMULATED_ACCEPTANCE_OWNER
+        assert "authoritative business roles missing for denied" in bj.journey_receipt_problems(spec, row)
 
 
 @pytest.mark.parametrize(
