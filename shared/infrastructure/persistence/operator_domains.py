@@ -134,6 +134,9 @@ class TenantScopedDocumentStore:
             return self._store.list_all(scoped)
         return self._store.list_all(scoped, limit=limit)
 
+    def list_items(self, collection: str) -> list[tuple[str, Any]]:
+        return self._store.list_items(self._collection(collection))
+
     def list_by_group(
         self, collection: str, group_key: str, *, limit: int | None = None
     ) -> list[Any]:

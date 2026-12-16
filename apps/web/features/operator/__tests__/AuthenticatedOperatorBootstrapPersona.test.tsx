@@ -198,7 +198,7 @@ async function beginCanonicalCommand(boundary: "HTTP" | "JSON" | "ERROR_JSON" | 
     } });
   fireEvent.click(await screen.findByTestId("network-tab-1"));
   fireEvent.click(await screen.findByRole("button", { name: "選取收件／比對案件" }));
-  fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+  fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
   fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/console-owned-command" } });
   fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
   fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "保留同一個送件及查詢編號" } });
@@ -246,7 +246,7 @@ describe("authenticated bootstrap persona ownership", () => {
       }, nativeIntake: () => json({ items: [], next_cursor: null }) });
     fireEvent.click(await screen.findByTestId("network-tab-1"));
     fireEvent.click(await screen.findByRole("button", { name: "選取收件／比對案件" }));
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/storage-boundary" } });
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "核對等待期間的真實儲存拒絕" } });
@@ -414,7 +414,7 @@ describe("authenticated bootstrap persona ownership", () => {
       window.history.replaceState(null, "", browseHref);
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
-    await screen.findByRole("button", { name: "從網址建立正式收件" });
+    await screen.findByRole("button", { name: "建立正式收件（網址或人工）" });
     expect(screen.queryByRole("region", { name: "所選收件與比對案件" })).not.toBeInTheDocument();
     act(() => {
       window.history.replaceState(null, "", exactHref);
@@ -581,7 +581,7 @@ describe("authenticated bootstrap persona ownership", () => {
       expect(reference()[0][1]).toContain(originalKey!);
       fireEvent.click(await screen.findByTestId("network-tab-1"));
       fireEvent.click(await screen.findByRole("button", { name: "選取收件／比對案件" }));
-      fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+      fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
       expect(screen.queryByTestId("intake-url-input")).not.toBeInTheDocument();
       expect(state.writes).toHaveLength(1);
       expect(reference()[0][1]).toContain(originalKey!);

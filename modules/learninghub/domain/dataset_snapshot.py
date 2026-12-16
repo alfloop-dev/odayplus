@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from math import isfinite
 from typing import Any
+
+_GEOGRAPHIC_LABEL_WINDOWS = {
+    "candidate_site_view": ("candidate-site-view-v2", "realized_90d_net_revenue", 90),
+    "heatzone_training_view": ("heatzone-training-view-v2", "realized_28d_cell_net_revenue", 28),
+}
+# The formal preparation (product_ops.modeling.release.prepare_model_rows) adds
+# ``postgres:<relation>:sha256:<query_sha256>`` to every row. It identifies the
+# query that read the view, not a source snapshot, so it never counts as lineage.
+_QUERY_LINEAGE_MARKER = re.compile(r"postgres:[^:\s]+:sha256:[0-9a-fA-F]+")
 
 
 @dataclass(frozen=True)
@@ -124,16 +135,28 @@ def _parse_float_or_none(value: Any) -> float | None:
     return float(value)
 
 
-def _tuple_of_strings(value: Any) -> tuple[str, ...]:
-    if value in (None, ""):
+def _source_snapshot_ids(value: Any) -> tuple[str, ...]:
+    """Read raw lineage identifiers without manufacturing identity from bad types.
+
+    The raw types only exist here: stringifying first turned ``[[]]`` into the
+    identifier ``"[]"`` and ``[False]`` into ``"False"``, which no later
+    admission check could tell apart from an actual source snapshot.
+    """
+    if value is None:
         return ()
     if isinstance(value, str):
-        return (value,)
-    return tuple(str(item) for item in value if item not in (None, ""))
+        return (value,) if value else ()
+    if not isinstance(value, (list, tuple, set, frozenset)) or any(
+        item is not None and not isinstance(item, str) for item in value
+    ):
+        raise DatasetSnapshotError(
+            "source_snapshot_ids must be a string or a flat collection of string identifiers"
+        )
+    return tuple(item for item in value if item)
 
 
 def model_ready_record_from_mapping(row: Mapping[str, Any]) -> ModelReadyRecord:
-    source_snapshot_ids = _tuple_of_strings(row.get("source_snapshot_ids"))
+    source_snapshot_ids = _source_snapshot_ids(row.get("source_snapshot_ids"))
     known_fields = {
         "view_name",
         "view_version",
@@ -232,7 +255,16 @@ def validate_point_in_time(
                     "feature_snapshot_time",
                 )
             )
-        if record.label_maturity_time and record.label_maturity_time > record.feature_snapshot_time:
+        geographic_contract = _GEOGRAPHIC_LABEL_WINDOWS.get(
+            record.view_name.removeprefix("model_ready.")
+        )
+        geographic_label = geographic_contract is not None and bool(
+            record.labels or record.label_maturity_time
+            or (record.view_version == geographic_contract[0] and record.is_training_eligible)
+        )
+        if geographic_label or (
+            record.label_maturity_time and record.label_maturity_time > record.feature_snapshot_time
+        ):
             issues.extend(_future_label_maturity_issues(record, row_index))
         for field_name in ("event_time", "observation_time", "available_from"):
             value = record.features.get(field_name)
@@ -278,14 +310,99 @@ def _future_label_maturity_issues(
     proves no leakage: a declared ``horizon_weeks`` observation window that
     bounds the maturity time, and a ``training_as_of_time`` cutoff showing the
     label had matured before it entered training. Rows without both pieces of
-    evidence keep the strict point-in-time rejection.
+    evidence keep the strict point-in-time rejection. Geographic v2 contracts
+    instead require the full 90/28-day window and permit actual late settlement
+    up to the training cutoff; view, version and label must match exactly,
+    features must strictly precede the origin and source lineage is mandatory.
     """
+    # Geographic v2 labels observe a complete post-origin window, unlike
+    # Forecast's bounded horizon maturity. Late settlement is valid evidence:
+    # never clamp it back to the window end or to the feature snapshot.
+    contract = _GEOGRAPHIC_LABEL_WINDOWS.get(record.view_name.removeprefix("model_ready."))
+    if contract is not None:
+        version, label, days = contract
+        issues: list[PointInTimeIssue] = []
+        # Same causal order and lineage rule as the formal training preparation
+        # (product_ops.modeling.release): features strictly precede the origin
+        # and every row names its actual source snapshots.
+        if record.feature_snapshot_time >= record.prediction_origin_time:
+            issues.append(PointInTimeIssue(
+                "feature_snapshot_not_before_prediction_origin",
+                "geographic training requires feature_snapshot_time before prediction_origin_time",
+                row_index,
+                "feature_snapshot_time",
+            ))
+        source_ids = tuple(source_id.strip() for source_id in record.source_snapshot_ids)
+        if not source_ids or not all(source_ids) or all(
+            _QUERY_LINEAGE_MARKER.fullmatch(source_id) for source_id in source_ids
+        ):
+            issues.append(PointInTimeIssue(
+                "geographic_source_lineage_missing",
+                "geographic training requires actual source_snapshot_ids lineage "
+                "beyond the model-ready query marker",
+                row_index,
+                "source_snapshot_ids",
+            ))
+        if record.view_version != version or set(record.labels) != {label}:
+            issues.append(PointInTimeIssue(
+                "label_window_contract_mismatch",
+                "future geographic label requires the declared v2 view and matching label",
+                row_index,
+                "labels",
+            ))
+        label_value = record.labels.get(label)
+        try:
+            finite_label = not isinstance(label_value, bool) and isfinite(float(label_value))
+        except (TypeError, ValueError, OverflowError):
+            finite_label = False
+        if not finite_label:
+            issues.append(PointInTimeIssue(
+                "label_value_missing_or_nonfinite",
+                f"geographic training requires a finite numeric label: {label}",
+                row_index,
+                "labels",
+            ))
+        window_end = record.prediction_origin_time + timedelta(days=days)
+        if record.label_maturity_time is None or record.label_maturity_time < window_end:
+            issues.append(PointInTimeIssue(
+                "label_maturity_before_complete_window",
+                f"label_maturity_time must cover the complete {days}-day observation window",
+                row_index,
+                "label_maturity_time",
+            ))
+        if record.training_as_of_time is None:
+            issues.append(PointInTimeIssue(
+                "label_missing_training_cutoff_evidence",
+                "future-maturing label requires training_as_of_time cutoff evidence",
+                row_index,
+                "training_as_of_time",
+            ))
+        else:
+            if record.prediction_origin_time > record.training_as_of_time:
+                issues.append(PointInTimeIssue(
+                    "prediction_origin_after_training_cutoff",
+                    "prediction_origin_time must not be after training_as_of_time",
+                    row_index,
+                    "prediction_origin_time",
+                ))
+            if record.label_maturity_time and record.label_maturity_time > record.training_as_of_time:
+                issues.append(PointInTimeIssue(
+                    "label_not_mature_at_training_cutoff",
+                    "label_maturity_time must not be after training_as_of_time",
+                    row_index,
+                    "label_maturity_time",
+                ))
+        return tuple(issues)
+
     horizon_raw = record.features.get("horizon_weeks")
     try:
         horizon_weeks = float(horizon_raw) if horizon_raw not in (None, "") else None
     except (TypeError, ValueError):
         horizon_weeks = None
-    if horizon_weeks is None or horizon_weeks <= 0:
+    if (
+        record.view_name.removeprefix("model_ready.") != "forecast_training_view"
+        or horizon_weeks is None or horizon_weeks <= 0
+    ):
         return (
             PointInTimeIssue(
                 "label_not_mature",

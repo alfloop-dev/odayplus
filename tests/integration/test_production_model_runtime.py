@@ -206,14 +206,19 @@ def _registered_governed_runtime(
     enable_model_publish(service, tenant_id="tenant-a")
     model = repository.get_model_version(SITESCORE_MODEL_NAME, "2026.07.24")
     rows = _training_rows()
+    # Training labels observe a full post-origin window and settle before the
+    # training cutoff. Keep NOW for live inference freshness, not as its origin.
+    training_origin = NOW - timedelta(days=91)
+    training_feature_time = training_origin - timedelta(hours=1)
+    label_maturity_time = training_origin + timedelta(days=90)
     service.register_dataset_snapshot(
         [
             {
                 "view_name": "candidate_site_view",
                 "view_version": SITESCORE_FEATURE_VERSION,
                 "entity_id": f"synthetic-sitescore-training-{index}",
-                "feature_snapshot_time": NOW.isoformat(),
-                "prediction_origin_time": NOW.isoformat(),
+                "feature_snapshot_time": training_feature_time.isoformat(),
+                "prediction_origin_time": training_origin.isoformat(),
                 "source_snapshot_ids": [f"synthetic-sitescore-source-{index}"],
                 "data_quality_score": 1.0,
                 "confidence": 1.0,
@@ -224,7 +229,8 @@ def _registered_governed_runtime(
                     + row["prior_90d_cell_transaction_count"] * 1500.0
                     - row["prior_90d_cell_store_count"] * 20000.0
                 },
-                "label_maturity_time": NOW.isoformat(),
+                "label_maturity_time": label_maturity_time.isoformat(),
+                "training_as_of_time": NOW.isoformat(),
             }
             for index, row in enumerate(rows)
         ],

@@ -161,11 +161,11 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
     const input = nativeBrowserInput();
     await loginNativeSession(page, input);
     await openNativeIntakeList(page);
-    await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+    await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
     const first = await submitNativeURL(page, input, input.fresh_urls.duplicate,
       "第一份正式網址送件，後續身分與來源檢查仍由既有worker負責。");
     await page.getByTestId("intake-return-button").click();
-    await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+    await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
     const second = await submitNativeURL(page, input, input.fresh_urls.duplicate,
       "同網址的新送件意圖，不能以URL相等冒充原識別的歷史重播。");
     expect(second.key).not.toBe(first.key);
@@ -796,7 +796,7 @@ test.describe("Assisted Listing Intake — Package 7 product surfaces", () => {
       expect(source, "The original full packet must supply all five owned policy premises").toBeTruthy();
       const original_url = source!.original_url + "/FetchPolicy";
       const reason = `核對 ${path.policy} 的真實來源政策與擷取界線，不將送件或政策核准宣稱為完成解析。`;
-      await page.getByRole("button", { name: "從網址建立正式收件", exact: true }).click();
+      await page.getByRole("button", { name: "建立正式收件（網址或人工）", exact: true }).click();
       await expect(page.getByTestId("intake-submit-button")).toBeDisabled();
       await page.getByTestId("intake-url-input").fill(original_url);
       await page.getByRole("combobox", { name: /^正式收件範圍/ })

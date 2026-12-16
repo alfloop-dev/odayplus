@@ -16,7 +16,7 @@ type Lifetime = { context: CanonicalIntakeReadContext; controller: AbortControll
   referenceKey: string | null; referenceBlocked: boolean; inFlight: boolean; probing: boolean; error: { source: symbol; value: unknown } | null };
 
 function receiptDescription(reference: CanonicalCommandReceiptReference, receipt: Receipt): string {
-  if (reference.kind === "url" && "processing_state" in receipt)
+  if ((reference.kind === "url" || reference.kind === "manual-submission") && "processing_state" in receipt)
     return `收件 ${receipt.intake_id} · 版本 ${receipt.version} · ${receipt.processing_state}`;
   if (reference.kind === "case" && "candidate_ids" in receipt)
     return `收件 ${receipt.intake_id} · 版本 ${receipt.intake_version} · 比對案件 ${receipt.match_case_id} · 版本 ${receipt.version}`;
@@ -71,7 +71,7 @@ function useCommandOwner(context: CanonicalIntakeReadContext | null, requireRefe
           if (!reference) throw new Error("CANONICAL_RECEIPT_REFERENCE_INVALID");
           if (initialBinding.current && initialBinding.current !== active.context) active.referenceBlocked = true;
           else active.command = { source: Symbol("restored canonical receipt"), reference,
-            description: reference.kind === "url" ? "先前網址送件" : reference.kind === "identity"
+            description: reference.kind === "url" ? "先前網址送件" : reference.kind === "manual-submission" ? "先前無網址人工進件" : reference.kind === "identity"
               ? `案件 ${reference.matchCaseId} 的先前操作` : reference.kind === "workflow"
                 ? `${reference.action === "pause" || reference.action === "resume" ? "SLA" : "指派"} ${reference.resourceId} 的先前操作`
                 : `收件 ${reference.intakeId} 的先前操作`,

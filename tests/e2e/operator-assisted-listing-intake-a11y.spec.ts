@@ -52,6 +52,46 @@ test.describe("VDC-003 Keyboard Navigation & Focus Management", () => {
     await expect(addButton).toBeFocused();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     expect(new URL(page.url()).searchParams.get("dialog")).toBeNull();
+
+    // Locked: the browser loses this one POST before it reaches the server, so
+    // the original command stays unconfirmed. Its captured inputs leave the Tab
+    // order and only the dialog's dismissal and exact-retry controls remain.
+    await addButton.click();
+    await expect(page.getByTestId("intake-url-input")).toBeFocused();
+    await page.getByTestId("intake-url-input").fill(input.fresh_urls.keyboard);
+    const scope = page.getByRole("combobox", { name: /^正式收件範圍/ });
+    await scope.selectOption({ label: "不指定範圍（依目前帳號權限核對）" });
+    const dialog = page.getByTestId("intake-add-dialog");
+    // The wrapping label's text gains the typed value, so bind the element.
+    const reason = dialog.locator("textarea");
+    await reason.fill("核對未確認送件鎖定時的鍵盤焦點順序。");
+    let posts = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/canonical-intakes") posts += 1;
+    });
+    await page.route("**/api/v1/canonical-intakes", (route) => route.abort("failed"), { times: 1 });
+    await page.getByTestId("intake-submit-button").click();
+    const retry = page.getByRole("button", { name: "重試同一請求", exact: true });
+    await expect(retry).toBeEnabled();
+    const method = page.getByRole("combobox", { name: "進件方式", exact: true });
+    for (const control of [method, page.getByTestId("intake-url-input"), scope, reason]) await expect(control).toBeDisabled();
+    const close = dialog.getByRole("button", { name: "關閉", exact: true });
+    const cancel = dialog.getByRole("button", { name: "取消", exact: true });
+    await close.focus();
+    for (const control of [cancel, retry, close]) {
+      await page.keyboard.press("Tab");
+      await expect(control).toBeFocused();
+    }
+    for (const control of [retry, cancel, close]) {
+      await page.keyboard.press("Shift+Tab");
+      await expect(control).toBeFocused();
+    }
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    // Dismissing the form never discards or resends the unconfirmed command.
+    await expect(page.getByRole("region", { name: "先前收件操作", exact: true })
+      .getByRole("button", { name: "重試原操作", exact: true })).toBeEnabled();
+    expect(posts).toBe(1);
   });
 
   test("canonical native: dialog controls are navigable via Tab and Enter", async ({ page }) => {
@@ -61,8 +101,13 @@ test.describe("VDC-003 Keyboard Navigation & Focus Management", () => {
     await expect(page.getByTestId("intake-add-dialog")).toBeVisible();
 
     await expect(page.getByTestId("intake-url-input")).toBeFocused();
+    const method = page.getByRole("combobox", { name: "進件方式", exact: true });
+    await page.keyboard.press("Shift+Tab");
+    await expect(method).toBeFocused();
     await page.keyboard.press("Shift+Tab");
     await expect(page.getByTestId("intake-add-dialog").getByRole("button", { name: "關閉", exact: true })).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(method).toBeFocused();
     await page.keyboard.press("Tab");
     await expect(page.getByTestId("intake-url-input")).toBeFocused();
     // URL alone is not a valid command. Tab through the actual explicit scope
