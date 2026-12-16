@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from importlib.metadata import version
 from typing import Any
@@ -196,8 +196,11 @@ class AdCampaign:
     channel: str = "paid_search"
     audience: str | None = None
     creative: str | None = None
-    # The ad intervention's own id; excluded when scanning for contamination.
+    # Caller-declared reference. It is descriptive only and excludes nothing.
     campaign_intervention_id: str | None = None
+    # (treatment store, native case) pairs resolved by the campaign authority.
+    # Never read from a request: a caller cannot declare its own exposure clean.
+    verified_own_exposures: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AdCampaign:
@@ -331,6 +334,40 @@ class IncrementalityEstimate:
 
 
 @dataclass(frozen=True)
+class StoreIncrementalityResult:
+    """Observed store actuals and its original matched-pair estimate.
+
+    Spend is observed panel spend, never an allocation of campaign budget.
+    These rows live inside the versioned report, not in a second repository.
+    """
+
+    store_id: str
+    incremental_revenue: float
+    incremental_gross_margin: float
+    ad_spend: float
+    control_store_ids: tuple[str, ...]
+    pre_trend_status: PreTrendStatus
+    evidence_assessable: bool
+    insufficiency_reason: EvidenceInsufficiencyReason | None
+    source_snapshot_ids: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "store_id": self.store_id,
+            "incremental_revenue": self.incremental_revenue,
+            "incremental_gross_margin": self.incremental_gross_margin,
+            "ad_spend": self.ad_spend,
+            "control_store_ids": list(self.control_store_ids),
+            "pre_trend_status": self.pre_trend_status.value,
+            "evidence_assessable": self.evidence_assessable,
+            "insufficiency_reason_code": (
+                self.insufficiency_reason.value if self.insufficiency_reason is not None else None
+            ),
+            "source_snapshot_ids": list(self.source_snapshot_ids),
+        }
+
+
+@dataclass(frozen=True)
 class IncrementalityReport:
     report_id: str
     campaign_id: str
@@ -363,6 +400,17 @@ class IncrementalityReport:
     source_snapshot_ids: tuple[str, ...] = ()
     estimator_metadata: dict[str, Any] = field(default_factory=dict)
     report_version: int = 1
+    store_results: tuple[StoreIncrementalityResult, ...] = ()
+    campaign_period_start: date | None = None
+    campaign_period_end: date | None = None
+
+    @property
+    def observed_window(self) -> tuple[datetime, datetime] | None:
+        """UTC bounds of the inclusive daily campaign panel, end exclusive."""
+        if self.campaign_period_start is None or self.campaign_period_end is None:
+            return None
+        return (datetime.combine(self.campaign_period_start, time.min, tzinfo=UTC),
+                datetime.combine(self.campaign_period_end + timedelta(days=1), time.min, tzinfo=UTC))
 
     def with_version(self, *, report_version: int, report_id: str) -> IncrementalityReport:
         return IncrementalityReport(
@@ -432,6 +480,9 @@ class IncrementalityReport:
             "policy_version": self.policy_version,
             "generated_at": self.generated_at.isoformat(),
             "source_snapshot_ids": list(self.source_snapshot_ids),
+            "store_results": [result.to_dict() for result in self.store_results],
+            "campaign_period_start": self.campaign_period_start.isoformat() if self.campaign_period_start else None,
+            "campaign_period_end": self.campaign_period_end.isoformat() if self.campaign_period_end else None,
             "report_card": self.to_report_card(),
         }
 
@@ -532,6 +583,9 @@ def detect_contamination(
 ) -> list[ContaminationFinding]:
     """Flag stores carrying non-ad interventions inside the campaign window.
 
+    Only the verified native case on its own treatment store is the campaign
+    itself. The same identifier on a control store is still contamination.
+
     Overlapping interventions make the effect unidentifiable (ODP-ML-05 §8.3,
     §15.3) and cap the evidence level at L2.
     """
@@ -542,7 +596,9 @@ def detect_contamination(
             intervention_ids: set[str] = set()
             for metric in _in_period(by_store.get(store_id, []), campaign, period="campaign"):
                 for intervention_id in metric.active_intervention_ids:
-                    if intervention_id and intervention_id != campaign.campaign_intervention_id:
+                    own = (role == "treatment"
+                        and (store_id, intervention_id) in campaign.verified_own_exposures)
+                    if intervention_id and not own:
                         intervention_ids.add(intervention_id)
             if intervention_ids:
                 findings.append(
@@ -759,7 +815,14 @@ def run_incrementality(
         feature_version=ADLIFT_FEATURE_VERSION,
         policy_version=ADLIFT_EVIDENCE_POLICY_VERSION,
         generated_at=generated,
+        campaign_period_start=campaign.campaign_period_start,
+        campaign_period_end=campaign.campaign_period_end,
         source_snapshot_ids=source_snapshot_ids,
+        store_results=tuple(
+            _store_incrementality_result(campaign, store_id=store_id, by_store=by_store,
+                matches=matches, pre_trend_threshold=pre_trend_threshold)
+            for store_id in treatment_store_ids
+        ),
         estimator_metadata=(
             {
                 **estimate.estimator_metadata,
@@ -770,6 +833,41 @@ def run_incrementality(
             if require_statsmodels
             else estimate.estimator_metadata
         ),
+    )
+
+
+def _store_incrementality_result(
+    campaign: AdCampaign, *, store_id: str,
+    by_store: Mapping[str, list[StoreDayMetric]], matches: Sequence[MatchedControl],
+    pre_trend_threshold: float,
+) -> StoreIncrementalityResult:
+    # Use the original match, not another matching pass or a share of totals.
+    store_matches = tuple(match for match in matches if match.treatment_store_id == store_id)
+    controls = tuple(match.control_store_id for match in store_matches)
+    estimate = _estimate_incrementality(campaign, by_store=by_store,
+        matches=store_matches, treatment_store_ids=(store_id,))
+    pre_trend = evaluate_pre_trend(campaign, by_store=by_store,
+        treatment_store_ids=(store_id,), control_store_ids=controls, threshold=pre_trend_threshold)
+    contamination = detect_contamination(campaign, by_store=by_store,
+        treatment_store_ids=(store_id,), control_store_ids=controls)
+    assessment = assess_evidence(
+        has_treatment_data=bool(_in_period(by_store.get(store_id, []), campaign, period="campaign")),
+        control_store_ids=controls, pre_trend_status=pre_trend.status, contamination=contamination)
+    snapshots = tuple(dict.fromkeys(
+        snapshot for metric in campaign.observations
+        if metric.store_id in (store_id, *controls)
+        and (campaign.pre_period_start <= metric.business_date <= campaign.pre_period_end
+            or campaign.campaign_period_start <= metric.business_date <= campaign.campaign_period_end)
+        for snapshot in metric.source_snapshot_ids
+    ))
+    return StoreIncrementalityResult(
+        store_id=store_id, incremental_revenue=estimate.incremental_revenue,
+        incremental_gross_margin=estimate.incremental_gross_margin,
+        ad_spend=round(sum(metric.ad_spend
+            for metric in _in_period(by_store.get(store_id, []), campaign, period="campaign")), 2),
+        control_store_ids=controls, pre_trend_status=pre_trend.status,
+        evidence_assessable=assessment.assessable, insufficiency_reason=assessment.insufficiency_reason,
+        source_snapshot_ids=snapshots,
     )
 
 

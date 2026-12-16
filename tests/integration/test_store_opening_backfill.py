@@ -31,6 +31,15 @@ from modules.external_data.connectors.store_opening import (
     StoreOpeningAuthorityConnector,
 )
 from product_ops.modeling.store_opening_backfill import main as cli_main
+from tests.integration.test_model_registry_artifacts import (
+    assert_opening_only_cohort_registry_gaps,
+)
+from tests.integration.test_seed_snapshot_compatibility import (
+    build_sitescore_360_opening_bundle,
+    reconcile_persisted_store_inventory,
+    verify_v1_opening_binding,
+    verify_v2_opening_binding,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTROL_SCHEMA_SQL = (
@@ -1212,6 +1221,794 @@ def test_cli_backfill_under_intake_rls_as_non_superuser(intake_blank_db, tmp_pat
                 "SELECT count(*) FROM data_plane.canonical_lineage WHERE canonical_id = %s",
                 (unapproved_store,),
             ).fetchone()[0] == 0
+    finally:
+        with intake_blank_db.connect() as conn:
+            conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s",
+                (role,),
+            )
+            conn.execute(f'DROP OWNED BY "{role}"')
+            conn.execute(f'DROP ROLE IF EXISTS "{role}"')
+
+
+def test_empty_records_batch_fails_closed_without_creating_ingestion_run(test_db_conn):
+    tenant_id = uuid.uuid4()
+    store_id = uuid.uuid4()
+    snapshot_id = uuid.uuid4()
+    test_db_conn.execute(
+        "INSERT INTO stores (store_id, tenant_id, store_name, opened_on) VALUES (?, ?, ?, ?)",
+        (str(store_id), str(tenant_id), "Already Backfilled Store", "2026-06-01"),
+    )
+    test_db_conn.commit()
+
+    engine = StoreOpeningBackfillEngine(db_conn=test_db_conn)
+    for eligible in (None, []):
+        with pytest.raises(
+            UnauthoritativeStoreOpeningError,
+            match="requires at least one authoritative record",
+        ):
+            engine.run_backfill(
+                snapshot_id=snapshot_id,
+                tenant_id=tenant_id,
+                records=[],
+                eligible_store_ids=eligible,
+            )
+
+    assert test_db_conn.execute("SELECT COUNT(*) FROM ingestion_runs").fetchone() == (0,)
+    assert test_db_conn.execute("SELECT COUNT(*) FROM canonical_lineage").fetchone() == (0,)
+
+
+def test_same_batch_conflicting_authority_metadata_fails_closed(test_db_conn):
+    tenant_id = uuid.uuid4()
+    store_id = uuid.uuid4()
+    snapshot_id = uuid.uuid4()
+    test_db_conn.execute(
+        "INSERT INTO stores (store_id, tenant_id, store_name, opened_on) VALUES (?, ?, ?, NULL)",
+        (str(store_id), str(tenant_id), "Conflict Store"),
+    )
+    test_db_conn.commit()
+
+    base = {
+        "source_id": "store_opening_authority",
+        "snapshot_id": str(snapshot_id),
+        "tenant_id": str(tenant_id),
+        "store_id": str(store_id),
+        "opened_on": "2026-03-10",
+        "authority_type": "SIMULATED_ASSUMPTION",
+        "provenance_note": "SIMULATED note A",
+    }
+    engine = StoreOpeningBackfillEngine(db_conn=test_db_conn)
+    with pytest.raises(
+        UnauthoritativeStoreOpeningError,
+        match="Conflicting authoritative opening record",
+    ):
+        engine.run_backfill(
+            snapshot_id=snapshot_id,
+            tenant_id=tenant_id,
+            records=[base, {**base, "authority_type": "APPROVED_GOVERNMENT_REGISTRY"}],
+        )
+
+    with pytest.raises(
+        UnauthoritativeStoreOpeningError,
+        match="Conflicting authoritative opening record",
+    ):
+        engine.run_backfill(
+            snapshot_id=snapshot_id,
+            tenant_id=tenant_id,
+            records=[base, {**base, "provenance_note": "SIMULATED note B"}],
+        )
+
+    assert test_db_conn.execute("SELECT opened_on FROM stores WHERE store_id = ?", (str(store_id),)).fetchone() == (None,)
+    assert test_db_conn.execute("SELECT COUNT(*) FROM ingestion_runs").fetchone() == (0,)
+
+
+def test_cli_dry_run_fails_closed_on_unreachable_db_or_invalid_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    for env_name in (
+        "ODAY_DATABASE_URL",
+        "ODP_DATABASE_URL",
+        "INTAKE_TEST_DATABASE_URL",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    snapshot_id = uuid.uuid4()
+    tenant_id = uuid.uuid4()
+    store_id = uuid.uuid4()
+    input_file = tmp_path / "opening_records.json"
+    input_file.write_text(
+        json.dumps([
+            {
+                "source_id": "store_opening_authority",
+                "snapshot_id": str(snapshot_id),
+                "tenant_id": str(tenant_id),
+                "store_id": str(store_id),
+                "opened_on": "2026-03-10",
+                "authority_type": "SIMULATED_ASSUMPTION",
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    assert (
+        cli_main([
+            "--tenant-id", "not-a-uuid",
+            "--snapshot-id", str(snapshot_id),
+            "--input-json", str(input_file),
+            "--dry-run",
+        ])
+        == 1
+    )
+    assert "Invalid UUID argument" in capsys.readouterr().err
+
+    assert (
+        cli_main([
+            "--tenant-id", str(tenant_id),
+            "--snapshot-id", str(snapshot_id),
+            "--input-json", str(input_file),
+            "--db-url", "sqlite:///bad.db",
+            "--dry-run",
+        ])
+        == 1
+    )
+    assert "must be a PostgreSQL URL" in capsys.readouterr().err
+
+    assert (
+        cli_main([
+            "--tenant-id", str(tenant_id),
+            "--snapshot-id", str(snapshot_id),
+            "--input-json", str(input_file),
+            "--db-url", "postgresql://invalid:invalid@127.0.0.1:1/nonexistent",
+            "--dry-run",
+        ])
+        == 1
+    )
+    assert "Database connection failed" in capsys.readouterr().err
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_sitescore_280_to_360_backfill_rls_and_640_lineage_idempotency(
+    intake_blank_db, tmp_path, capsys
+):
+    """Reproduce 280->360 SiteScore backfill under PG16, Alembic 0033, intake RLS, and CLI."""
+    import psycopg
+    from psycopg import sql
+
+    from apps.data_platform.identifiers import (
+        brand_id_for_merchant,
+        store_id_for_place,
+        tenant_id_for_merchant,
+    )
+    from apps.data_platform.store_opening import STORE_OPENING_RUN_NAMESPACE
+
+    _stamped_intake_database(intake_blank_db)
+    bundle = build_sitescore_360_opening_bundle()
+    readback = bundle.readback
+
+    sitescore_merchant = bundle.sitescore_spec.merchant_source_id
+    forecast_merchant = bundle.forecast_spec.merchant_source_id
+    sitescore_tenant = tenant_id_for_merchant(sitescore_merchant)
+    forecast_tenant = tenant_id_for_merchant(forecast_merchant)
+    sitescore_brand = brand_id_for_merchant(sitescore_merchant)
+    forecast_brand = brand_id_for_merchant(forecast_merchant)
+
+    schedule = list(bundle.schedule)
+    forecast_stores = list(bundle.forecast_stores)
+    source_id = "store_opening_authority"
+    owner = uuid.uuid5(uuid.NAMESPACE_URL, "odayplus/simulated-data-owner/2026-12-01")
+    intake_id = uuid.uuid5(
+        uuid.NAMESPACE_URL, f"odayplus/simulated-store-opening-intake/{sitescore_merchant}/v1"
+    )
+    snapshot_v1 = bundle.snapshot_v1
+    run_v1 = uuid.uuid5(STORE_OPENING_RUN_NAMESPACE, f"{sitescore_tenant}:{snapshot_v1}")
+
+    def make_records(items, snapshot_uuid=None):
+        rows = []
+        for _place_id, sid, opened in items:
+            row = {
+                "source_id": source_id,
+                "tenant_id": str(sitescore_tenant),
+                "store_id": str(sid),
+                "opened_on": opened.isoformat(),
+                "authority_type": "SIMULATED_ASSUMPTION",
+                "provenance_note": bundle.base_360[0]["provenance_note"],
+            }
+            if snapshot_uuid is not None:
+                row["snapshot_id"] = str(snapshot_uuid)
+            rows.append(row)
+        return rows
+
+    base_360 = list(bundle.base_360)
+    validated_360 = readback.validate_simulated_opening_records(sitescore_merchant, base_360)
+    assert validated_360["record_count"] == 360
+    snapshot_v2 = uuid.UUID(validated_360["snapshot_id"])
+    assert snapshot_v2 == bundle.snapshot_v2
+    assert validated_360["content_sha256"] == bundle.v2_sha256
+    assert snapshot_v2 != snapshot_v1
+    run_v2 = uuid.uuid5(STORE_OPENING_RUN_NAMESPACE, f"{sitescore_tenant}:{snapshot_v2}")
+
+    v1_records = list(bundle.v1_records)
+    v2_records = list(bundle.v2_records)
+
+    role = f"sitescore_cli_{uuid.uuid4().hex[:10]}"
+    password = uuid.uuid4().hex
+
+    with intake_blank_db.connect() as conn:
+        conn.execute(CONTROL_SCHEMA_SQL.replace("{{control_schema}}", "data_plane"))
+        for tid, name in (
+            (sitescore_tenant, "SIMULATED SiteScore Tenant"),
+            (forecast_tenant, "SIMULATED Forecast Tenant"),
+        ):
+            conn.execute(
+                "INSERT INTO core.tenants (tenant_id, tenant_name) VALUES (%s, %s)",
+                (tid, name),
+            )
+        for bid, tid, code, name in (
+            (sitescore_brand, sitescore_tenant, "sitescore-sim", "SIMULATED SiteScore"),
+            (forecast_brand, forecast_tenant, "forecast-sim", "SIMULATED Forecast"),
+        ):
+            conn.execute(
+                "INSERT INTO core.brands (brand_id, tenant_id, brand_code, brand_name) "
+                "VALUES (%s, %s, %s, %s)",
+                (bid, tid, code, name),
+            )
+        # Seed baseline 280 SiteScore stores + 10 Forecast stores (all opened_on=NULL).
+        for place_id, sid, _opened in schedule[:280]:
+            conn.execute(
+                "INSERT INTO core.stores (store_id, tenant_id, brand_id, source_store_id, store_name, opened_on) "
+                "VALUES (%s, %s, %s, %s, %s, NULL)",
+                (sid, sitescore_tenant, sitescore_brand, place_id, f"SiteScore {place_id}"),
+            )
+        for place_id, sid in forecast_stores:
+            conn.execute(
+                "INSERT INTO core.stores (store_id, tenant_id, brand_id, source_store_id, store_name, opened_on) "
+                "VALUES (%s, %s, %s, %s, %s, NULL)",
+                (sid, forecast_tenant, forecast_brand, place_id, f"Forecast {place_id}"),
+            )
+        conn.execute(
+            """
+            INSERT INTO intake.source_registry (
+                source_id, display_name, canonicalization_rule_version, retrieval_mode,
+                license_approval_ref, policy_owner_subject_id, kill_switch, production_enabled
+            ) VALUES (%s, 'SIMULATED dev store opening dates', 'v1', 'APPROVED_RETRIEVAL',
+                      'SIMULATED-DEV-ONLY: 2026-12-01', %s, FALSE, TRUE)
+            """,
+            (source_id, owner),
+        )
+        conn.execute(
+            """
+            INSERT INTO intake.intakes (
+                intake_id, tenant_id, submitter_subject_id, intake_method,
+                source_id, source_policy_state, processing_state, correlation_id
+            ) VALUES (%s, %s, %s, 'APPROVED_FEED', %s, 'APPROVED_RETRIEVAL', 'READY', %s)
+            """,
+            (intake_id, sitescore_tenant, owner, source_id, intake_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO intake.source_snapshots (
+                source_snapshot_id, tenant_id, intake_id, source_id, raw_object_uri,
+                content_sha256, media_type, byte_length, captured_at, observed_at,
+                capture_method, retention_class, encryption_key_ref
+            ) VALUES (%s, %s, %s, %s, %s, %s, 'application/json', %s, now(), now(),
+                      'APPROVED_FEED', 'BUSINESS_5Y', 'none:simulated-dev-seed')
+            """,
+            (
+                snapshot_v1,
+                sitescore_tenant,
+                intake_id,
+                source_id,
+                bundle.v1_uri,
+                bundle.v1_sha256,
+                bundle.v1_byte_length,
+            ),
+        )
+        conn.execute(
+            sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
+                sql.Identifier(role), sql.Literal(password)
+            )
+        )
+        conn.execute(f'GRANT USAGE ON SCHEMA core, intake, data_plane TO "{role}"')
+        conn.execute(f'GRANT SELECT, UPDATE ON core.stores TO "{role}"')
+        conn.execute(
+            f'GRANT SELECT ON intake.source_snapshots, intake.intakes, intake.source_registry TO "{role}"'
+        )
+        conn.execute(
+            f'GRANT SELECT, INSERT ON {LEDGER}, data_plane.ingestion_runs TO "{role}"'
+        )
+        conn.execute(
+            f'GRANT SELECT, INSERT, UPDATE ON data_plane.canonical_lineage TO "{role}"'
+        )
+
+    role_url = _role_url(intake_blank_db, role, password)
+
+    def fetch_snapshot_binding(snapshot_uuid: uuid.UUID, bound_tenant_uuid: uuid.UUID):
+        with psycopg.connect(role_url, autocommit=True) as rls_conn:
+            rls_conn.execute(
+                "SELECT set_config('app.tenant_id', %s, false)",
+                (str(bound_tenant_uuid),),
+            )
+            return rls_conn.execute(
+                """
+                SELECT s.raw_object_uri, s.content_sha256, s.byte_length
+                FROM intake.source_snapshots s
+                JOIN intake.intakes i
+                  ON (i.intake_id, i.tenant_id, i.source_id)
+                   = (s.intake_id, s.tenant_id, s.source_id)
+                WHERE s.source_snapshot_id = %s
+                  AND s.tenant_id = %s
+                  AND s.source_id = %s
+                  AND s.intake_id = %s
+                  AND s.capture_method = 'APPROVED_FEED'
+                  AND i.intake_method = 'APPROVED_FEED'
+                  AND i.source_policy_state = 'APPROVED_RETRIEVAL'
+                  AND i.processing_state = 'READY'
+                  AND i.deleted_at IS NULL
+                """,
+                (snapshot_uuid, bound_tenant_uuid, source_id, intake_id),
+            ).fetchone()
+
+    try:
+        # Verify v1 snapshot registration matches #1899's exact cursor-order bytes, SHA256, and URI.
+        bound_v1 = fetch_snapshot_binding(snapshot_v1, sitescore_tenant)
+        assert bound_v1 == (bundle.v1_uri, bundle.v1_sha256, bundle.v1_byte_length)
+        verify_v1_opening_binding(bound_v1, sitescore_merchant, v1_records)
+        for bad_v1_rows in (
+            list(reversed(v1_records)),
+            base_360[:280],
+            [{**v1_records[0], "opened_on": "2026-09-09"}, *v1_records[1:]],
+            [{**v1_records[0], "provenance_note": "wrong note"}, *v1_records[1:]],
+        ):
+            with pytest.raises(ValueError, match="registered snapshot bytes"):
+                verify_v1_opening_binding(bound_v1, sitescore_merchant, bad_v1_rows)
+        assert fetch_snapshot_binding(snapshot_v1, forecast_tenant) is None
+        with pytest.raises(ValueError, match="registered snapshot bytes"):
+            verify_v1_opening_binding(
+                fetch_snapshot_binding(snapshot_v1, forecast_tenant),
+                sitescore_merchant,
+                v1_records,
+            )
+
+        def run_cli(
+            *,
+            tenant_uuid: uuid.UUID,
+            snapshot_uuid: uuid.UUID,
+            records: list[dict[str, str]],
+            eligible: list[uuid.UUID] | None,
+            name: str,
+            dry_run: bool = False,
+        ) -> int:
+            input_file = tmp_path / f"{name}.json"
+            input_file.write_text(json.dumps(records), encoding="utf-8")
+            argv = [
+                "--tenant-id", str(tenant_uuid),
+                "--snapshot-id", str(snapshot_uuid),
+                "--input-json", str(input_file),
+                "--db-url", role_url,
+            ]
+            if eligible is not None:
+                eligible_file = tmp_path / f"{name}-eligible.json"
+                eligible_file.write_text(
+                    json.dumps([str(sid) for sid in eligible]),
+                    encoding="utf-8",
+                )
+                argv.extend(["--eligible-stores-json", str(eligible_file)])
+            if dry_run:
+                argv.append("--dry-run")
+            return cli_main(argv)
+
+        # Phase 1: Baseline 280-store v1 apply, then simulate legacy NULL finished_at.
+        store_ids_280 = [sid for _pid, sid, _opened in schedule[:280]]
+        assert (
+            run_cli(
+                tenant_uuid=sitescore_tenant,
+                snapshot_uuid=snapshot_v1,
+                records=v1_records,
+                eligible=store_ids_280,
+                name="v1-apply",
+            )
+            == 0
+        ), capsys.readouterr().err
+        capsys.readouterr()
+
+        with intake_blank_db.connect() as conn:
+            assert conn.execute(
+                "SELECT count(*) FROM core.stores WHERE tenant_id = %s AND opened_on IS NOT NULL",
+                (sitescore_tenant,),
+            ).fetchone() == (280,)
+            assert conn.execute(
+                f"SELECT count(*) FROM {LEDGER} WHERE source_snapshot_id = %s",
+                (snapshot_v1,),
+            ).fetchone() == (280,)
+            assert conn.execute(
+                "SELECT count(*) FROM data_plane.canonical_lineage WHERE run_id = %s",
+                (run_v1,),
+            ).fetchone() == (280,)
+            v1_started, v1_finished = conn.execute(
+                "SELECT started_at, finished_at FROM data_plane.ingestion_runs WHERE run_id = %s",
+                (run_v1,),
+            ).fetchone()
+            assert v1_finished is not None and v1_finished >= v1_started
+            conn.execute(
+                "UPDATE data_plane.ingestion_runs SET finished_at = NULL WHERE run_id = %s",
+                (run_v1,),
+            )
+
+            # Expand tenant inventory to 360 stores (80 new stores with opened_on=NULL).
+            for place_id, sid, _opened in schedule[280:]:
+                conn.execute(
+                    "INSERT INTO core.stores (store_id, tenant_id, brand_id, source_store_id, store_name, opened_on) "
+                    "VALUES (%s, %s, %s, %s, %s, NULL)",
+                    (sid, sitescore_tenant, sitescore_brand, place_id, f"SiteScore {place_id}"),
+                )
+
+        # Phase 2: Negative cases before settling v1 & expanding to 360.
+        store_ids_360 = [sid for _pid, sid, _opened in schedule]
+        expanded_on_v1 = make_records(schedule, snapshot_v1)
+        for dry in (True, False):
+            assert (
+                run_cli(
+                    tenant_uuid=sitescore_tenant,
+                    snapshot_uuid=snapshot_v1,
+                    records=expanded_on_v1,
+                    eligible=store_ids_360,
+                    name=f"v1-expand-{dry}",
+                    dry_run=dry,
+                )
+                == 1
+            )
+            assert "membership" in capsys.readouterr().err
+
+        assert (
+            run_cli(
+                tenant_uuid=sitescore_tenant,
+                snapshot_uuid=snapshot_v1,
+                records=v1_records[:279],
+                eligible=store_ids_280[:279],
+                name="v1-partial",
+            )
+            == 1
+        )
+        assert "complete legacy ingestion run" in capsys.readouterr().err
+
+        # Exact replay without UPDATE (finished_at) privilege must fail closed.
+        assert (
+            run_cli(
+                tenant_uuid=sitescore_tenant,
+                snapshot_uuid=snapshot_v1,
+                records=v1_records,
+                eligible=store_ids_280,
+                name="v1-no-update-priv",
+            )
+            != 0
+        )
+        capsys.readouterr()
+
+        # Wrong tenant under RLS: Forecast tenant cannot use SiteScore's snapshot.
+        foreign_tenant_record = {
+            **v1_records[0],
+            "tenant_id": str(forecast_tenant),
+            "store_id": str(forecast_stores[0][1]),
+        }
+        assert (
+            run_cli(
+                tenant_uuid=forecast_tenant,
+                snapshot_uuid=snapshot_v1,
+                records=[foreign_tenant_record],
+                eligible=[forecast_stores[0][1]],
+                name="wrong-tenant-rls",
+            )
+            == 1
+        )
+        assert "not bound to an enabled, approved source registry identity" in capsys.readouterr().err
+
+        # Cross-tenant store mix inside SiteScore batch fails closed.
+        mixed_store_batch = [*v1_records, {**v1_records[0], "store_id": str(forecast_stores[0][1])}]
+        assert (
+            run_cli(
+                tenant_uuid=sitescore_tenant,
+                snapshot_uuid=snapshot_v1,
+                records=mixed_store_batch,
+                eligible=store_ids_280,
+                name="wrong-tenant-store",
+            )
+            == 1
+        )
+        assert "belongs to tenant" in capsys.readouterr().err
+
+        # Unregistered snapshot ID fails closed.
+        unregistered_snapshot = uuid.uuid4()
+        assert (
+            run_cli(
+                tenant_uuid=sitescore_tenant,
+                snapshot_uuid=unregistered_snapshot,
+                records=make_records(schedule, unregistered_snapshot),
+                eligible=store_ids_360,
+                name="wrong-snapshot",
+            )
+            == 1
+        )
+        assert "not bound to an enabled, approved source registry identity" in capsys.readouterr().err
+
+        # Phase 3: Grant UPDATE (finished_at), settle v1, register v2, dry-run RO & apply 360.
+        with intake_blank_db.connect() as conn:
+            assert conn.execute(
+                "SELECT finished_at FROM data_plane.ingestion_runs WHERE run_id = %s",
+                (run_v1,),
+            ).fetchone() == (None,)
+            conn.execute(f'GRANT UPDATE (finished_at) ON data_plane.ingestion_runs TO "{role}"')
+
+        assert (
+            run_cli(
+                tenant_uuid=sitescore_tenant,
+                snapshot_uuid=snapshot_v1,
+                records=v1_records,
+                eligible=store_ids_280,
+                name="v1-settle",
+            )
+            == 0
+        ), capsys.readouterr().err
+        capsys.readouterr()
+
+        with intake_blank_db.connect() as conn:
+            v1_clocks = conn.execute(
+                "SELECT started_at, finished_at FROM data_plane.ingestion_runs WHERE run_id = %s",
+                (run_v1,),
+            ).fetchone()
+            assert v1_clocks[1] is not None and v1_clocks[1] >= v1_clocks[0]
+            v1_authority_before = conn.execute(
+                f"SELECT lineage_id, source_snapshot_id, source_id, tenant_id, store_id, opened_on, content_sha256 "
+                f"FROM {LEDGER} WHERE source_snapshot_id = %s ORDER BY store_id",
+                (snapshot_v1,),
+            ).fetchall()
+            v1_canonical_before = conn.execute(
+                "SELECT source_snapshot_id, source_id, content_sha256, run_id, tenant_id, canonical_id "
+                "FROM data_plane.canonical_lineage WHERE source_snapshot_id = %s ORDER BY canonical_id",
+                (snapshot_v1,),
+            ).fetchall()
+            assert len(v1_authority_before) == len(v1_canonical_before) == 280
+
+            conn.execute(
+                """
+                INSERT INTO intake.source_snapshots (
+                    source_snapshot_id, tenant_id, intake_id, source_id, raw_object_uri,
+                    content_sha256, media_type, byte_length, captured_at, observed_at,
+                    capture_method, retention_class, encryption_key_ref
+                ) VALUES (%s, %s, %s, %s, %s, %s, 'application/json', %s, now(), now(),
+                          'APPROVED_FEED', 'BUSINESS_5Y', 'none:simulated-dev-seed')
+                """,
+                (
+                    snapshot_v2,
+                    sitescore_tenant,
+                    intake_id,
+                    source_id,
+                    bundle.v2_uri,
+                    bundle.v2_sha256,
+                    bundle.v2_byte_length,
+                ),
+            )
+
+        # Verify v2 snapshot registration matches sorted source-row bytes (excluding derived snapshot_id).
+        bound_v2 = fetch_snapshot_binding(snapshot_v2, sitescore_tenant)
+        assert bound_v2 == (bundle.v2_uri, bundle.v2_sha256, bundle.v2_byte_length)
+        verify_v2_opening_binding(bound_v2, sitescore_merchant, base_360)
+        verify_v2_opening_binding(bound_v2, sitescore_merchant, list(reversed(base_360)))
+        for bad_v2_rows in (
+            v2_records,
+            [{**base_360[0], "opened_on": "2026-09-09"}, *base_360[1:]],
+            [{**base_360[0], "provenance_note": "wrong note"}, *base_360[1:]],
+        ):
+            with pytest.raises(ValueError, match="differs from the source records"):
+                verify_v2_opening_binding(bound_v2, sitescore_merchant, bad_v2_rows)
+        with pytest.raises(ValueError, match="differs from the source records"):
+            verify_v2_opening_binding(
+                (bundle.v2_uri, bundle.v2_sha256, 1),
+                sitescore_merchant,
+                base_360,
+            )
+        assert fetch_snapshot_binding(snapshot_v2, forecast_tenant) is None
+        with pytest.raises(ValueError, match="differs from the source records"):
+            verify_v2_opening_binding(
+                fetch_snapshot_binding(snapshot_v2, forecast_tenant),
+                sitescore_merchant,
+                base_360,
+            )
+
+        # Read-only PostgreSQL transaction dry-run succeeds without FOR UPDATE errors.
+        with psycopg.connect(role_url, autocommit=False) as ro_conn:
+            ro_conn.execute("SELECT set_config('app.tenant_id', %s, false)", (str(sitescore_tenant),))
+            ro_conn.commit()
+            ro_conn.execute("SET TRANSACTION READ ONLY")
+            preview = StoreOpeningBackfillEngine(db_conn=ro_conn).run_backfill(
+                snapshot_id=snapshot_v2,
+                tenant_id=sitescore_tenant,
+                records=v2_records,
+                eligible_store_ids=store_ids_360,
+                dry_run=True,
+            )
+            assert preview.processed_count == 360
+            assert preview.updated_count == 360
+            ro_conn.rollback()
+
+        with intake_blank_db.connect() as conn:
+            assert conn.execute(
+                "SELECT count(*) FROM core.stores WHERE tenant_id = %s AND opened_on IS NOT NULL",
+                (sitescore_tenant,),
+            ).fetchone() == (280,)
+
+        # Apply content-addressed 360-store snapshot_v2 via official CLI.
+        assert (
+            run_cli(
+                tenant_uuid=sitescore_tenant,
+                snapshot_uuid=snapshot_v2,
+                records=v2_records,
+                eligible=None,
+                name="v2-apply",
+            )
+            == 0
+        ), capsys.readouterr().err
+        capsys.readouterr()
+
+        with intake_blank_db.connect() as conn:
+            persisted_query = f"""
+                SELECT s.source_store_id, s.store_id, s.opened_on, l.opened_on, l.source_id, l.authority_type
+                FROM core.stores s
+                LEFT JOIN {LEDGER} l
+                  ON l.store_id = s.store_id
+                 AND l.tenant_id = s.tenant_id
+                 AND l.source_snapshot_id = %s
+                 AND l.source_id = %s
+                WHERE s.tenant_id = %s
+                ORDER BY s.source_store_id
+                """
+            persisted_params = (snapshot_v2, source_id, sitescore_tenant)
+            persisted_360 = conn.execute(persisted_query, persisted_params).fetchall()
+            assert len(persisted_360) == 360
+            expected_by_store = {sid: opened for _pid, sid, opened in schedule}
+            assert all(
+                opened == authority == expected_by_store[sid]
+                and rec_source == source_id
+                and auth_type == "SIMULATED_ASSUMPTION"
+                for _pid, sid, opened, authority, rec_source, auth_type in persisted_360
+            )
+            persisted_forecast = conn.execute(
+                "SELECT source_store_id, store_id FROM core.stores "
+                "WHERE tenant_id = %s AND opened_on IS NULL ORDER BY source_store_id",
+                (forecast_tenant,),
+            ).fetchall()
+            assert len(persisted_forecast) == 10
+            actual_sitescore_ids, actual_sitescore_sha = reconcile_persisted_store_inventory(
+                readback,
+                bundle.sitescore_spec,
+                [(pid, str(sid)) for pid, sid, *_rest in persisted_360],
+            )
+            actual_forecast_ids, actual_forecast_sha = reconcile_persisted_store_inventory(
+                readback,
+                bundle.forecast_spec,
+                [(pid, str(sid)) for pid, sid in persisted_forecast],
+            )
+            assert actual_sitescore_sha == bundle.expected_sitescore_inventory_sha256
+            assert actual_forecast_sha == bundle.expected_forecast_inventory_sha256
+            extra_place = f"{sitescore_merchant}-STORE-361"
+            extra_store = store_id_for_place(extra_place)
+            conn.execute(
+                "INSERT INTO core.stores "
+                "(store_id, tenant_id, brand_id, source_store_id, store_name, opened_on) "
+                "VALUES (%s, %s, %s, %s, 'unexpected extra store', '2024-01-01')",
+                (extra_store, sitescore_tenant, sitescore_brand, extra_place),
+            )
+            # CLI success alone cannot prove the source/canonical population:
+            # the default engine scope only requires stores lacking opened_on.
+            assert run_cli(
+                tenant_uuid=sitescore_tenant, snapshot_uuid=snapshot_v2,
+                records=v2_records, eligible=None, name="v2-extra-open-store",
+            ) == 0, capsys.readouterr().err
+            capsys.readouterr()
+            extra_readback = conn.execute(persisted_query, persisted_params).fetchall()
+            assert len(extra_readback) == 361
+            assert next(row for row in extra_readback if row[1] == extra_store)[3] is None
+            with pytest.raises(ValueError, match="persisted store inventory mismatch"):
+                reconcile_persisted_store_inventory(
+                    readback, bundle.sitescore_spec,
+                    [(pid, str(sid)) for pid, sid, *_ in extra_readback],
+                )
+            conn.execute("DELETE FROM core.stores WHERE store_id = %s", (extra_store,))
+            pg_comparison = readback.compare_store_populations(
+                bundle.forecast_spec,
+                actual_forecast_ids,
+                bundle.sitescore_spec,
+                actual_sitescore_ids,
+                require_complete_populations=True,
+            )
+            assert pg_comparison["populations_complete"] is True
+            assert pg_comparison["disjointness_verified"] is True
+            assert (
+                pg_comparison["right"]["store_inventory_sha256"]
+                == bundle.expected_sitescore_inventory_sha256
+            )
+            assert (
+                pg_comparison["left"]["store_inventory_sha256"]
+                == bundle.expected_forecast_inventory_sha256
+            )
+            assert conn.execute(
+                "SELECT count(*) FROM core.stores WHERE tenant_id = %s AND opened_on IS NOT NULL",
+                (forecast_tenant,),
+            ).fetchone() == (0,)
+            assert conn.execute(f"SELECT count(*) FROM {LEDGER}").fetchone() == (640,)
+            assert conn.execute("SELECT count(*) FROM data_plane.canonical_lineage").fetchone() == (640,)
+            assert conn.execute("SELECT count(*) FROM data_plane.ingestion_runs").fetchone() == (2,)
+            v2_clocks = conn.execute(
+                "SELECT started_at, finished_at FROM data_plane.ingestion_runs WHERE run_id = %s",
+                (run_v2,),
+            ).fetchone()
+            assert v2_clocks[1] is not None and v2_clocks[1] >= v2_clocks[0]
+            all_authority_before = conn.execute(
+                f"SELECT lineage_id, source_snapshot_id, source_id, tenant_id, store_id, opened_on, content_sha256 "
+                f"FROM {LEDGER} ORDER BY source_snapshot_id, store_id"
+            ).fetchall()
+            all_canonical_before = conn.execute(
+                "SELECT source_snapshot_id, source_id, content_sha256, run_id, tenant_id, canonical_id "
+                "FROM data_plane.canonical_lineage ORDER BY source_snapshot_id, canonical_id"
+            ).fetchall()
+
+        # Phase 4: Idempotent replay of reversed 360-store v2 and 280-store v1.
+        assert (
+            run_cli(
+                tenant_uuid=sitescore_tenant,
+                snapshot_uuid=snapshot_v2,
+                records=list(reversed(v2_records)),
+                eligible=store_ids_360,
+                name="v2-replay-reversed",
+            )
+            == 0
+        ), capsys.readouterr().err
+        assert (
+            run_cli(
+                tenant_uuid=sitescore_tenant,
+                snapshot_uuid=snapshot_v1,
+                records=v1_records,
+                eligible=store_ids_280,
+                name="v1-replay-after-v2",
+            )
+            == 0
+        ), capsys.readouterr().err
+        capsys.readouterr()
+
+        with intake_blank_db.connect() as conn:
+            assert conn.execute(f"SELECT count(*) FROM {LEDGER}").fetchone() == (640,)
+            assert conn.execute("SELECT count(*) FROM data_plane.canonical_lineage").fetchone() == (640,)
+            assert conn.execute("SELECT count(*) FROM data_plane.ingestion_runs").fetchone() == (2,)
+            assert conn.execute(
+                "SELECT started_at, finished_at FROM data_plane.ingestion_runs WHERE run_id = %s",
+                (run_v1,),
+            ).fetchone() == v1_clocks
+            assert conn.execute(
+                "SELECT started_at, finished_at FROM data_plane.ingestion_runs WHERE run_id = %s",
+                (run_v2,),
+            ).fetchone() == v2_clocks
+            assert conn.execute(
+                f"SELECT lineage_id, source_snapshot_id, source_id, tenant_id, store_id, opened_on, content_sha256 "
+                f"FROM {LEDGER} WHERE source_snapshot_id = %s ORDER BY store_id",
+                (snapshot_v1,),
+            ).fetchall() == v1_authority_before
+            assert conn.execute(
+                "SELECT source_snapshot_id, source_id, content_sha256, run_id, tenant_id, canonical_id "
+                "FROM data_plane.canonical_lineage WHERE source_snapshot_id = %s ORDER BY canonical_id",
+                (snapshot_v1,),
+            ).fetchall() == v1_canonical_before
+            assert conn.execute(
+                f"SELECT lineage_id, source_snapshot_id, source_id, tenant_id, store_id, opened_on, content_sha256 "
+                f"FROM {LEDGER} ORDER BY source_snapshot_id, store_id"
+            ).fetchall() == all_authority_before
+            assert conn.execute(
+                "SELECT source_snapshot_id, source_id, content_sha256, run_id, tenant_id, canonical_id "
+                "FROM data_plane.canonical_lineage ORDER BY source_snapshot_id, canonical_id"
+            ).fetchall() == all_canonical_before
+            gaps = assert_opening_only_cohort_registry_gaps(
+                conn, bundle, str(tmp_path / "opening-only-registry.sqlite3"),
+            )
+            assert gaps["opening_store_count"] == 360
+            assert all(model["eligible_rows"] == 0 for model in gaps["models"].values())
     finally:
         with intake_blank_db.connect() as conn:
             conn.execute(
