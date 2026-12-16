@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -107,15 +108,25 @@ def _sum_exact_decimal_values(values: Sequence[Any]) -> Fraction:
 
 @dataclass(frozen=True)
 class _ExactMaeMetrics:
-    """Exact rational MAE metrics paired with float accessors for serialized summary fields."""
+    """Exact matched-population sums; MAE, mean and ratio are always derived, never stored."""
 
-    mae_exact: Fraction | None
-    mean_y_exact: Fraction
-    normalized_mae_exact: Fraction
+    count: int
+    abs_error_sum: Fraction
+    realized_revenue_sum: Fraction
 
     @property
-    def mae(self) -> float | None:
-        return float(self.mae_exact) if self.mae_exact is not None else None
+    def mae_exact(self) -> Fraction | None:
+        return self.abs_error_sum / self.count if self.count else None
+
+    @property
+    def mean_y_exact(self) -> Fraction:
+        return self.realized_revenue_sum / self.count if self.count else Fraction(0)
+
+    @property
+    def normalized_mae_exact(self) -> Fraction:
+        if self.realized_revenue_sum > 0:
+            return self.abs_error_sum / self.realized_revenue_sum
+        return Fraction(0) if self.abs_error_sum == 0 else Fraction(999)
 
     @property
     def mean_y(self) -> float:
@@ -127,7 +138,7 @@ class _ExactMaeMetrics:
 
 
 def _compute_exact_mae_metrics(pairs: Sequence[tuple[Any, Any]]) -> _ExactMaeMetrics:
-    """Compute exact rational MAE, mean_y, and normalized_mae preserving decimal precision."""
+    """Sum absolute errors and realized revenue as exact rationals preserving decimal precision."""
     abs_error_sum = Fraction(0)
     y_true_sum = Fraction(0)
     count = 0
@@ -144,21 +155,155 @@ def _compute_exact_mae_metrics(pairs: Sequence[tuple[Any, Any]]) -> _ExactMaeMet
         abs_error_sum += abs(y_true_exact - y_pred_exact)
         y_true_sum += y_true_exact
         count += 1
-    if count == 0:
-        return _ExactMaeMetrics(mae_exact=None, mean_y_exact=Fraction(0), normalized_mae_exact=Fraction(0))
-    mae_exact = abs_error_sum / count
-    mean_y_exact = y_true_sum / count
-    if y_true_sum > 0:
-        norm_exact = abs_error_sum / y_true_sum
-    elif abs_error_sum == 0:
-        norm_exact = Fraction(0)
-    else:
-        norm_exact = Fraction(999)
-    return _ExactMaeMetrics(
-        mae_exact=mae_exact,
-        mean_y_exact=mean_y_exact,
-        normalized_mae_exact=norm_exact,
-    )
+    return _ExactMaeMetrics(count, abs_error_sum, y_true_sum)
+
+
+_EXACT_SUM_PATTERN = re.compile(r"(?:0|[1-9][0-9]*)(?:/[1-9][0-9]*)?")
+
+
+@dataclass(frozen=True)
+class _ExactMaeEvidence:
+    """Unrounded sums behind every MAE and revenue figure that a Gate 2 receipt displays."""
+
+    matched_90d: _ExactMaeMetrics
+    m6: _ExactMaeMetrics
+    m12: _ExactMaeMetrics
+    unmatched_revenue_sum: Fraction
+    segments: dict[str, _ExactMaeMetrics]
+
+    @property
+    def realized_revenue_sum(self) -> Fraction:
+        return self.matched_90d.realized_revenue_sum + self.unmatched_revenue_sum
+
+    def to_payload(self) -> dict[str, Any]:
+        """Serialize sums as canonical "n" or "n/d" strings so JSON cannot round them."""
+
+        def _sums(metrics: _ExactMaeMetrics) -> dict[str, Any]:
+            return {
+                "matched_count": metrics.count,
+                "abs_error_sum": str(metrics.abs_error_sum),
+                "realized_revenue_sum": str(metrics.realized_revenue_sum),
+            }
+
+        return {
+            "matched_90d": _sums(self.matched_90d),
+            "m6": _sums(self.m6),
+            "m12": _sums(self.m12),
+            "unmatched_revenue_sum": str(self.unmatched_revenue_sum),
+            "segments": {value: _sums(metrics) for value, metrics in self.segments.items()},
+        }
+
+    @classmethod
+    def from_payload(cls, payload: Any) -> _ExactMaeEvidence:
+        """Parse receipt evidence, raising ValueError on anything but the canonical form."""
+
+        def _mapping(raw: Any, keys: set[str] | None, path: str) -> dict[str, Any]:
+            if not isinstance(raw, dict) or (keys is not None and set(raw) != keys):
+                raise ValueError(f"{path} must be an object" + (f" with keys {sorted(keys)}" if keys else ""))
+            return raw
+
+        def _sum(raw: Any, path: str) -> Fraction:
+            if isinstance(raw, str) and _EXACT_SUM_PATTERN.fullmatch(raw):
+                value = Fraction(raw)
+                if str(value) == raw:
+                    return value
+            raise ValueError(f"{path} must be a non-negative reduced integer or fraction string")
+
+        def _sums(raw: Any, path: str) -> _ExactMaeMetrics:
+            raw = _mapping(raw, {"matched_count", "abs_error_sum", "realized_revenue_sum"}, path)
+            count = raw["matched_count"]
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise ValueError(f"{path}.matched_count must be a non-negative integer")
+            metrics = _ExactMaeMetrics(
+                count,
+                _sum(raw["abs_error_sum"], f"{path}.abs_error_sum"),
+                _sum(raw["realized_revenue_sum"], f"{path}.realized_revenue_sum"),
+            )
+            if count == 0 and (metrics.abs_error_sum or metrics.realized_revenue_sum):
+                raise ValueError(f"{path} sums must be 0 when matched_count is 0")
+            return metrics
+
+        body = _mapping(payload, {"matched_90d", "m6", "m12", "unmatched_revenue_sum", "segments"}, "evidence")
+        return cls(
+            matched_90d=_sums(body["matched_90d"], "matched_90d"),
+            m6=_sums(body["m6"], "m6"),
+            m12=_sums(body["m12"], "m12"),
+            unmatched_revenue_sum=_sum(body["unmatched_revenue_sum"], "unmatched_revenue_sum"),
+            segments={
+                value: _sums(raw, f"segments[{value!r}]")
+                for value, raw in _mapping(body["segments"], None, "segments").items()
+            },
+        )
+
+    def calibration_display(self) -> dict[str, Any]:
+        """Return the rounded calibration_summary fields derived from the matched sums."""
+        horizons = (("90d", self.matched_90d), ("m6", self.m6), ("m12", self.m12))
+        display: dict[str, Any] = {
+            f"measured_{name}_mae": _round_exact_decimal(metrics.mae_exact, 2) if metrics.mae_exact is not None else None
+            for name, metrics in horizons
+        }
+        display["matched_prediction_count"] = self.matched_90d.count
+        for name, metrics in horizons[1:]:
+            display[f"{name}_matched_prediction_count"] = metrics.count
+            display[f"{name}_normalized_mae"] = _round_exact_decimal(metrics.normalized_mae_exact, 4)
+        return display
+
+    def display_drifts(self, summary: dict[str, Any], mature_count: int) -> list[str]:
+        """List every displayed figure that these sums do not reproduce exactly."""
+        unmatched_count = mature_count - self.matched_90d.count
+        if unmatched_count < 0 or (unmatched_count == 0 and self.unmatched_revenue_sum):
+            return ["exact_mae_evidence matched and unmatched population does not fit mature_label_count"]
+
+        errors: list[str] = []
+
+        def _compare(path: str, declared: Any, expected: Any) -> None:
+            if declared != expected:
+                errors.append(f"{path} ({declared!r}) drifts from exact_mae_evidence ({expected!r})")
+
+        total = self.realized_revenue_sum
+        unmatched_mean = self.unmatched_revenue_sum / unmatched_count if unmatched_count else Fraction(0)
+        for key, exact, ndigits in (
+            ("matched_mean_y", self.matched_90d.mean_y_exact, 2),
+            ("unmatched_mean_y", unmatched_mean, 2),
+            ("realized_revenue_sum", total, 2),
+            ("mean_realized_revenue", total / mature_count if mature_count else Fraction(0), 2),
+            ("normalized_mae", self.matched_90d.normalized_mae_exact, 4),
+        ):
+            _compare(f"summary.{key}", summary.get(key), _round_exact_decimal(exact, ndigits))
+        _compare("summary.matched_prediction_count", summary.get("matched_prediction_count"), self.matched_90d.count)
+
+        calibration = summary.get("calibration_summary")
+        if isinstance(calibration, dict):
+            for key, expected in self.calibration_display().items():
+                _compare(f"summary.calibration_summary.{key}", calibration.get(key), expected)
+
+        declared_segments = summary.get("segment_metrics")
+        seen: list[str] = []
+        for segment in declared_segments if isinstance(declared_segments, (list, tuple)) else ():
+            displayed = segment.get("metrics") if isinstance(segment, dict) else None
+            record_count = segment.get("record_count") if isinstance(segment, dict) else None
+            if not isinstance(displayed, dict) or not isinstance(record_count, int) or record_count <= 0:
+                continue  # already rejected by the segment structure checks
+            value = str(segment.get("segment_value"))
+            path = f"summary.segment_metrics {value!r}"
+            metrics = self.segments.get(value) if segment.get("segment_name") == "target_format_code" else None
+            if metrics is None:
+                errors.append(f"{path} has no exact_mae_evidence")
+                continue
+            seen.append(value)
+            mae = _round_exact_decimal(metrics.mae_exact, 2) if metrics.mae_exact is not None else 0.0
+            _compare(f"{path} mae", displayed.get("mae"), mae)
+            _compare(
+                f"{path} prediction_coverage",
+                displayed.get("prediction_coverage"),
+                round(metrics.count / record_count, 4),
+            )
+        if sorted(seen) != sorted(self.segments):
+            errors.append("exact_mae_evidence segments do not match summary.segment_metrics")
+        for attr in ("count", "abs_error_sum", "realized_revenue_sum"):
+            if sum(getattr(metrics, attr) for metrics in self.segments.values()) != getattr(self.matched_90d, attr):
+                errors.append(f"exact_mae_evidence segment {attr} does not add up to matched_90d")
+        return errors
 
 
 def _is_strictly_eligible(r: dict[str, Any]) -> bool:
@@ -552,8 +697,7 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
     _unmatched_mean_y_exact: Fraction | None = field(default=None, repr=False, compare=False)
     _realized_revenue_sum_exact: Fraction | None = field(default=None, repr=False, compare=False)
     _mean_realized_revenue_exact: Fraction | None = field(default=None, repr=False, compare=False)
-    _measured_90d_mae_exact: Fraction | None = field(default=None, repr=False, compare=False)
-    _segment_matched_counts: dict[str, int] | None = field(default=None, repr=False, compare=False)
+    _exact_mae_evidence: _ExactMaeEvidence | None = field(default=None, repr=False, compare=False)
 
     @property
     def _effective_m6_prediction_coverage_ratio(self) -> float | Fraction | None:
@@ -898,6 +1042,8 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
             "segment_metrics": list(self.segment_metrics),
             "observed_at": self.observed_at,
         }
+        if self._exact_mae_evidence is not None and self.mature_label_count > 0:
+            res["exact_mae_evidence"] = self._exact_mae_evidence.to_payload()
         if self.db_error:
             res["db_error"] = self.db_error
         return res
@@ -1207,39 +1353,20 @@ def evaluate_sitescore_opening_outcome_benchmark(
     p80_coverage = (in_p80_count / mature_label_count) if mature_label_count > 0 else 0.0
     interval_bounds_coverage_ratio = (interval_bounds_count / mature_label_count) if mature_label_count > 0 else 0.0
 
-    calibration_summary = {
-        "measured_90d_mae": _round_exact_decimal(matched_90d_metrics.mae_exact, 2) if matched_90d_metrics.mae_exact is not None else None,
-        "measured_m6_mae": _round_exact_decimal(m6_metrics.mae_exact, 2) if m6_metrics.mae_exact is not None else None,
-        "measured_m12_mae": _round_exact_decimal(m12_metrics.mae_exact, 2) if m12_metrics.mae_exact is not None else None,
-        "matched_prediction_count": matched_prediction_count,
-        "m6_matched_prediction_count": m6_matched_count,
-        "m12_matched_prediction_count": m12_matched_count,
-        "m6_prediction_coverage_ratio": round(m6_prediction_coverage_ratio, 4),
-        "m12_prediction_coverage_ratio": round(m12_prediction_coverage_ratio, 4),
-        "m6_normalized_mae": _round_exact_decimal(m6_normalized_mae_exact, 4) if _is_finite_float(m6_normalized_mae_exact) else 999.0,
-        "m12_normalized_mae": _round_exact_decimal(m12_normalized_mae_exact, 4) if _is_finite_float(m12_normalized_mae_exact) else 999.0,
-        "matched_mean_realized_revenue": _round_exact_decimal(matched_mean_y_exact, 2),
-        "unmatched_mean_realized_revenue": _round_exact_decimal(unmatched_mean_y_exact, 2),
-        "prediction_coverage_ratio": round(prediction_coverage_ratio, 4),
-        "interval_bounds_coverage_ratio": round(interval_bounds_coverage_ratio, 4),
-        "p80_coverage_ratio": round(p80_coverage, 4),
-        "mean_realized_revenue": _round_exact_decimal(overall_mean_y_exact, 2),
-    }
-
     segments: dict[str, list[dict[str, Any]]] = {}
     for r in mature_records:
         fmt = str(r.get("target_format_code", "UNKNOWN"))
         segments.setdefault(fmt, []).append(r)
 
     segment_metrics = []
-    segment_matched_counts: dict[str, int] = {}
+    segment_mae_metrics: dict[str, _ExactMaeMetrics] = {}
     for fmt, seg_records in sorted(segments.items()):
         seg_count = len(seg_records)
         seg_pred_records = [r for r in seg_records if _is_finite_float(r.get("predicted_revenue"))]
-        segment_matched_counts[fmt] = len(seg_pred_records)
         seg_mae_metrics = _compute_exact_mae_metrics(
             [(r.get("realized_90d_net_revenue", 0), r["predicted_revenue"]) for r in seg_pred_records]
         )
+        segment_mae_metrics[fmt] = seg_mae_metrics
         seg_mae = _round_exact_decimal(seg_mae_metrics.mae_exact, 2) if seg_mae_metrics.mae_exact is not None else 0.0
         segment_metrics.append({
             "segment_name": "target_format_code",
@@ -1252,6 +1379,25 @@ def evaluate_sitescore_opening_outcome_benchmark(
                 "prediction_coverage": round(len(seg_pred_records) / seg_count, 4),
             },
         })
+
+    exact_mae_evidence = _ExactMaeEvidence(
+        matched_90d=matched_90d_metrics,
+        m6=m6_metrics,
+        m12=m12_metrics,
+        unmatched_revenue_sum=realized_revenue_sum_exact - matched_90d_metrics.realized_revenue_sum,
+        segments=segment_mae_metrics,
+    )
+    calibration_summary = {
+        **exact_mae_evidence.calibration_display(),
+        "m6_prediction_coverage_ratio": round(m6_prediction_coverage_ratio, 4),
+        "m12_prediction_coverage_ratio": round(m12_prediction_coverage_ratio, 4),
+        "matched_mean_realized_revenue": _round_exact_decimal(matched_mean_y_exact, 2),
+        "unmatched_mean_realized_revenue": _round_exact_decimal(unmatched_mean_y_exact, 2),
+        "prediction_coverage_ratio": round(prediction_coverage_ratio, 4),
+        "interval_bounds_coverage_ratio": round(interval_bounds_coverage_ratio, 4),
+        "p80_coverage_ratio": round(p80_coverage, 4),
+        "mean_realized_revenue": _round_exact_decimal(overall_mean_y_exact, 2),
+    }
 
     if mature_label_count > 0:
         sorted_mature = sorted(mature_records, key=lambda r: str(r.get("store_id") or r.get("entity_id") or ""))
@@ -1320,8 +1466,7 @@ def evaluate_sitescore_opening_outcome_benchmark(
         _unmatched_mean_y_exact=unmatched_mean_y_exact,
         _realized_revenue_sum_exact=realized_revenue_sum_exact,
         _mean_realized_revenue_exact=overall_mean_y_exact,
-        _measured_90d_mae_exact=matched_90d_metrics.mae_exact,
-        _segment_matched_counts=segment_matched_counts,
+        _exact_mae_evidence=exact_mae_evidence,
     )
 
 
@@ -1529,6 +1674,22 @@ class Gate2ReceiptVerificationResult:
     errors: Sequence[str] = field(default_factory=tuple)
 
 
+_INSUFFICIENT_EVIDENCE_ERROR = (
+    "Insufficient evidence to verify MAE thresholds: no dataset_manifest was provided and the receipt has no "
+    "exact_mae_evidence; rounded display values cannot decide a threshold"
+)
+
+
+def _rejected_receipt(errors: Sequence[str]) -> Gate2ReceiptVerificationResult:
+    if any("Integrity hash mismatch:" in e for e in errors):
+        reason = "INTEGRITY_HASH_MISMATCH"
+    elif all(e == _INSUFFICIENT_EVIDENCE_ERROR for e in errors):
+        reason = "INSUFFICIENT_EXACT_EVIDENCE"
+    else:
+        reason = "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
+    return Gate2ReceiptVerificationResult(False, reason, tuple(errors))
+
+
 def verify_sitescore_gate2_receipt(
     receipt: dict[str, Any],
     *,
@@ -1536,7 +1697,6 @@ def verify_sitescore_gate2_receipt(
     dataset_manifest: Sequence[dict[str, Any]] | None = None,
 ) -> Gate2ReceiptVerificationResult:
     """Fail-closed verifier for Gate 2 receipt content, duplicate drift, and integrity (Fix for B1-B3)."""
-    import re
     HEX64_PATTERN = r"^[0-9a-f]{64}$"
     errors: list[str] = []
 
@@ -1723,7 +1883,7 @@ def verify_sitescore_gate2_receipt(
             "status", "reason_code", "handback_payload", "calibration_summary",
             "segment_metrics", "observed_at",
         }
-        ALLOWED_BENCHMARK_SUMMARY_KEYS = REQUIRED_BENCHMARK_SUMMARY_KEYS | {"unmatched_mean_y", "db_error", "prediction_source_verified", "prediction_receipt_hash"}
+        ALLOWED_BENCHMARK_SUMMARY_KEYS = REQUIRED_BENCHMARK_SUMMARY_KEYS | {"unmatched_mean_y", "db_error", "prediction_source_verified", "prediction_receipt_hash", "exact_mae_evidence"}
         for k in summary.keys():
             if k not in ALLOWED_BENCHMARK_SUMMARY_KEYS:
                 errors.append(f"Forbidden or unknown metric field in benchmark_summary: {k!r}")
@@ -1867,6 +2027,8 @@ def verify_sitescore_gate2_receipt(
         sum_mean_rev = _check_strict_float(summary.get("mean_realized_revenue"), "benchmark_summary.mean_realized_revenue")
 
         exp_bench: SiteScoreOpeningOutcomeBenchmarkResult | None = None
+        # Every MAE and revenue check below uses these exact sums, never the rounded display values.
+        exact_evidence: _ExactMaeEvidence | None = None
         if dataset_manifest is not None:
             exp_bench = evaluate_sitescore_opening_outcome_benchmark(
                 records=dataset_manifest,
@@ -1939,6 +2101,23 @@ def verify_sitescore_gate2_receipt(
                 errors.append(f"summary.calibration_summary ({summary.get('calibration_summary')}) drifts from authoritative dataset manifest ({exp_bench.calibration_summary})")
             if summary.get("segment_metrics") != list(exp_bench.segment_metrics):
                 errors.append("summary.segment_metrics drifts from authoritative dataset manifest")
+            exact_evidence = exp_bench._exact_mae_evidence
+            if "exact_mae_evidence" in summary and summary["exact_mae_evidence"] != exp_bench.to_dict().get("exact_mae_evidence"):
+                errors.append("summary.exact_mae_evidence drifts from authoritative dataset manifest")
+        elif "exact_mae_evidence" in summary:
+            try:
+                exact_evidence = _ExactMaeEvidence.from_payload(summary["exact_mae_evidence"])
+            except ValueError as exc:
+                errors.append(f"Invalid benchmark_summary.exact_mae_evidence: {exc}")
+            else:
+                if mat is not None:
+                    errors.extend(exact_evidence.display_drifts(summary, mat))
+        elif mat == 0:
+            # Nothing is matched in an empty population, so every sum is exactly zero.
+            no_matches = _ExactMaeMetrics(0, Fraction(0), Fraction(0))
+            exact_evidence = _ExactMaeEvidence(no_matches, no_matches, no_matches, Fraction(0), {})
+        else:
+            errors.append(_INSUFFICIENT_EVIDENCE_ERROR)
 
         if mat == 0 or (dataset_manifest is None and not lineage_governed):
             if sum_pop_dig != "UNAVAILABLE":
@@ -2018,40 +2197,15 @@ def verify_sitescore_gate2_receipt(
             if sum_mean_rev is not None and sum_mean_rev != 0.0:
                 errors.append(f"benchmark_summary.mean_realized_revenue must be 0.0 when mature_label_count is 0 (got {sum_mean_rev})")
         elif mat is not None and mat > 0:
-            if sum_rev_sum is not None and sum_mean_rev is not None:
-                if exp_bench is not None and exp_bench._realized_revenue_sum_exact is not None:
-                    rev_sum_exact: Fraction | None = exp_bench._realized_revenue_sum_exact
-                else:
-                    rev_sum_exact = _to_exact_decimal_fraction(sum_rev_sum)
-                exp_mean_rev = _round_exact_decimal(rev_sum_exact / mat, 2) if rev_sum_exact is not None else round(sum_rev_sum / mat, 2)
+            if exact_evidence is not None and sum_rev_sum is not None and sum_mean_rev is not None:
+                exp_mean_rev = _round_exact_decimal(exact_evidence.realized_revenue_sum / mat, 2)
                 if sum_mean_rev != exp_mean_rev:
                     errors.append(f"benchmark_summary.mean_realized_revenue ({sum_mean_rev}) drifts from expected mean ({exp_mean_rev}) derived from realized_revenue_sum ({sum_rev_sum}) and mature_label_count ({mat})")
-            if sum_matched_mean_y is not None and sum_unmatched_mean_y is not None and match_cnt is not None and sum_rev_sum is not None:
-                r_exact = _to_exact_decimal_fraction(sum_rev_sum)
-                if (
-                    exp_bench is not None
-                    and exp_bench._matched_mean_y_exact is not None
-                    and exp_bench._unmatched_mean_y_exact is not None
-                ):
-                    if r_exact is not None:
-                        exp_rev_sum_exact = round(
-                            exp_bench._matched_mean_y_exact * match_cnt
-                            + exp_bench._unmatched_mean_y_exact * (mat - match_cnt),
-                            2,
-                        )
-                        if r_exact != exp_rev_sum_exact:
-                            errors.append(
-                                f"benchmark_summary.realized_revenue_sum ({sum_rev_sum}) drifts from expected sum ({float(exp_rev_sum_exact)}) derived from matched and unmatched population means"
-                            )
-                else:
-                    m_exact = _to_exact_decimal_fraction(sum_matched_mean_y)
-                    u_exact = _to_exact_decimal_fraction(sum_unmatched_mean_y)
-                    if m_exact is not None and u_exact is not None and r_exact is not None:
-                        exp_rev_sum_exact = round(m_exact * match_cnt + u_exact * (mat - match_cnt), 2)
-                        if abs(r_exact - exp_rev_sum_exact) > Fraction(5, 100):
-                            errors.append(
-                                f"benchmark_summary.realized_revenue_sum ({sum_rev_sum}) drifts from expected sum ({float(exp_rev_sum_exact)}) derived from matched and unmatched population means"
-                            )
+                exp_rev_sum = _round_exact_decimal(exact_evidence.realized_revenue_sum, 2)
+                if sum_rev_sum != exp_rev_sum:
+                    errors.append(
+                        f"benchmark_summary.realized_revenue_sum ({sum_rev_sum}) drifts from expected sum ({exp_rev_sum}) derived from matched and unmatched population means"
+                    )
             if match_cnt == mat and sum_matched_mean_y is not None and sum_mean_rev is not None:
                 exp_matched_mean = _round_exact_decimal(sum_matched_mean_y, 2)
                 if sum_mean_rev != exp_matched_mean:
@@ -2529,33 +2683,22 @@ def verify_sitescore_gate2_receipt(
                         if flt is not None:
                             if flt < 0.0:
                                 errors.append(f"{location_name}.measured_90d_mae cannot be negative (got {flt})")
-                            if exp_bench is not None:
-                                if exp_bench._measured_90d_mae_exact is None:
+                            if exact_evidence is not None:
+                                exact_90d = exact_evidence.matched_90d
+                                if exact_90d.mae_exact is None:
                                     errors.append(
-                                        f"{location_name}.measured_90d_mae must be None when authoritative dataset manifest has 0 matched predictions (got {flt})"
+                                        f"{location_name}.measured_90d_mae must be None when exact evidence has 0 matched predictions (got {flt})"
                                     )
                                 else:
-                                    exp_mae_exact = exp_bench._measured_90d_mae_exact
-                                    exp_mae_2d = _round_exact_decimal(exp_mae_exact, 2)
-                                    exp_matched_mean_exact = exp_bench._matched_mean_y_exact
-                                    if exp_matched_mean_exact == 0 and exp_mae_exact == 0:
-                                        if flt != 0.0:
-                                            errors.append(f"{location_name}.measured_90d_mae ({flt}) must be 0.0 when matched_mean_y is 0.0")
-                                    else:
-                                        if flt != exp_mae_2d:
-                                            errors.append(
-                                                f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({exp_mae_2d}) derived from authoritative dataset manifest"
-                                            )
-                                        if exp_matched_mean_exact == 0 and exp_mae_exact > 0 and norm_mae is not None and norm_mae != 999.0:
-                                            errors.append(
-                                                f"{location_name}.measured_90d_mae ({flt}) with zero matched_mean_y requires fail-closed normalized_mae 999.0 (got {norm_mae})"
-                                            )
-                            elif sum_matched_mean_y is not None and sum_matched_mean_y > 0 and norm_mae is not None:
-                                expected_mae = norm_mae * sum_matched_mean_y
-                                if abs(flt - expected_mae) > max(0.05, 0.02 * expected_mae):
-                                    errors.append(f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({round(expected_mae, 2)}) derived from normalized_mae and matched_mean_y")
-                            elif sum_matched_mean_y == 0.0 and flt != 0.0:
-                                errors.append(f"{location_name}.measured_90d_mae ({flt}) must be 0.0 when matched_mean_y is 0.0")
+                                    exp_mae_2d = _round_exact_decimal(exact_90d.mae_exact, 2)
+                                    if flt != exp_mae_2d:
+                                        errors.append(
+                                            f"{location_name}.measured_90d_mae ({flt}) drifts from expected MAE ({exp_mae_2d}) derived from exact evidence"
+                                        )
+                                    if exact_90d.mean_y_exact == 0 and exact_90d.mae_exact > 0 and norm_mae is not None and norm_mae != 999.0:
+                                        errors.append(
+                                            f"{location_name}.measured_90d_mae ({flt}) with zero matched_mean_y requires fail-closed normalized_mae 999.0 (got {norm_mae})"
+                                        )
                 elif k == "matched_prediction_count":
                     cal_cnt = _check_strict_int(v, f"{location_name}.{k}")
                     if cal_cnt is not None and match_cnt is not None and cal_cnt != match_cnt:
@@ -2689,32 +2832,23 @@ def verify_sitescore_gate2_receipt(
                     if pred_cov is not None and abs(round(w_pred, 4) - pred_cov) > 0.001:
                         errors.append(f"{location_name} partition {seg_name!r} weighted prediction_coverage ({round(w_pred, 4)}) drifts from summary.prediction_coverage_ratio ({pred_cov})")
 
-                    if exp_bench is None:
-                        seg_matched_counts = [round(int(s.get("record_count", 0)) * float(s.get("metrics", {}).get("prediction_coverage", 0.0))) for s in segs]
-                    else:
-                        seg_matched_counts = []
-                        for s in segs:
-                            seg_rc = int(s.get("record_count", 0))
-                            seg_pred_cov = float(s.get("metrics", {}).get("prediction_coverage", 0.0))
-                            exact_c = (
-                                exp_bench._segment_matched_counts.get(str(s.get("segment_value")))
-                                if (
-                                    seg_name == "target_format_code"
-                                    and exp_bench._segment_matched_counts is not None
-                                )
-                                else None
-                            )
-                            if exact_c is not None and seg_rc > 0 and round(exact_c / seg_rc, 4) == seg_pred_cov:
-                                seg_matched_counts.append(exact_c)
-                            else:
-                                seg_matched_counts.append(round(seg_rc * seg_pred_cov))
+                    seg_matched_counts = []
+                    for s in segs:
+                        seg_rc = int(s.get("record_count", 0))
+                        seg_pred_cov = float(s.get("metrics", {}).get("prediction_coverage", 0.0))
+                        exact_segment = (
+                            exact_evidence.segments.get(str(s.get("segment_value")))
+                            if exact_evidence is not None and seg_name == "target_format_code"
+                            else None
+                        )
+                        if exact_segment is not None and seg_rc > 0 and round(exact_segment.count / seg_rc, 4) == seg_pred_cov:
+                            seg_matched_counts.append(exact_segment.count)
+                        else:
+                            seg_matched_counts.append(round(seg_rc * seg_pred_cov))
                     tot_matched = sum(seg_matched_counts)
-                    if tot_matched > 0 and exp_bench is None:
-                        w_mae = sum(c * float(s.get("metrics", {}).get("mae", 0.0)) for c, s in zip(seg_matched_counts, segs, strict=True)) / tot_matched
-                        exp_main_mae = (norm_mae * sum_matched_mean_y) if (norm_mae is not None and sum_matched_mean_y is not None) else 0.0
-                        if abs(round(w_mae, 2) - round(exp_main_mae, 2)) > 0.05:
-                            errors.append(f"{location_name} partition {seg_name!r} weighted segment MAE ({round(w_mae, 2)}) drifts from main MAE ({round(exp_main_mae, 2)})")
-                    elif tot_matched > 0:
+                    if tot_matched > 0:
+                        if exact_evidence is None:
+                            continue  # insufficient evidence is already reported
                         w_mae_exact = sum(
                             (
                                 Fraction(c) * (_to_exact_decimal_fraction(s.get("metrics", {}).get("mae", 0.0)) or Fraction(0))
@@ -2723,17 +2857,15 @@ def verify_sitescore_gate2_receipt(
                             Fraction(0),
                         ) / tot_matched
                         w_mae_2d = _round_exact_decimal(w_mae_exact, 2)
-                        if exp_bench._measured_90d_mae_exact is None:
+                        exp_main_mae_exact = exact_evidence.matched_90d.mae_exact
+                        if exp_main_mae_exact is None:
                             errors.append(
                                 f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE (None)"
                             )
-                        else:
-                            exp_main_mae_exact = exp_bench._measured_90d_mae_exact
-                            exp_main_mae_2d = _round_exact_decimal(exp_main_mae_exact, 2)
-                            if abs(w_mae_exact - exp_main_mae_exact) > Fraction(1, 200):
-                                errors.append(
-                                    f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({exp_main_mae_2d})"
-                                )
+                        elif abs(w_mae_exact - exp_main_mae_exact) > Fraction(1, 200):
+                            errors.append(
+                                f"{location_name} partition {seg_name!r} weighted segment MAE ({w_mae_2d}) drifts from main MAE ({_round_exact_decimal(exp_main_mae_exact, 2)})"
+                            )
                     else:
                         for s in segs:
                             if s.get("metrics", {}).get("mae") != 0.0:
@@ -2943,64 +3075,14 @@ def verify_sitescore_gate2_receipt(
             if p80_cov is not None
             else None
         )
-        effective_norm_mae: float | Fraction | None = (
-            (exp_bench._effective_normalized_mae if exp_bench is not None else norm_mae)
-            if norm_mae is not None
-            else None
-        )
+        if exact_evidence is None:
+            # The verdict cannot be re-derived, so do not report the declared one as contradicted.
+            return _rejected_receipt(errors)
 
-        cal_summary = summary.get("calibration_summary") if isinstance(summary.get("calibration_summary"), dict) else {}
-
-        def _resolve_horizon_pred_cov(
-            exp_val: float | Fraction | None,
-            h_mat: int | None,
-            matched_key: str,
-            ratio_key: str,
-        ) -> float | Fraction | None:
-            if exp_bench is not None:
-                return exp_val
-            raw_ratio = cal_summary.get(ratio_key)
-            if isinstance(raw_ratio, bool) or not _is_finite_float(raw_ratio):
+        def _exact_horizon_pred_cov(metrics: _ExactMaeMetrics, h_mat: int | None) -> Fraction | None:
+            if h_mat is None:
                 return None
-            raw_matched = cal_summary.get(matched_key)
-            if (
-                h_mat is not None
-                and h_mat > 0
-                and not isinstance(raw_matched, bool)
-                and isinstance(raw_matched, int)
-                and raw_matched >= 0
-            ):
-                return Fraction(raw_matched, h_mat)
-            return float(raw_ratio)
-
-        def _resolve_horizon_norm_mae(exp_val: float | Fraction | None, mae_key: str) -> float | Fraction | None:
-            if exp_bench is not None:
-                return exp_val
-            raw_mae = cal_summary.get(mae_key)
-            if isinstance(raw_mae, bool) or not _is_finite_float(raw_mae):
-                return None
-            return float(raw_mae)
-
-        exact_m6_pred_cov = _resolve_horizon_pred_cov(
-            exp_bench._effective_m6_prediction_coverage_ratio if exp_bench is not None else None,
-            m6_mat,
-            "m6_matched_prediction_count",
-            "m6_prediction_coverage_ratio",
-        )
-        exact_m12_pred_cov = _resolve_horizon_pred_cov(
-            exp_bench._effective_m12_prediction_coverage_ratio if exp_bench is not None else None,
-            m12_mat,
-            "m12_matched_prediction_count",
-            "m12_prediction_coverage_ratio",
-        )
-        effective_m6_norm_mae = _resolve_horizon_norm_mae(
-            exp_bench._effective_m6_normalized_mae if exp_bench is not None else None,
-            "m6_normalized_mae",
-        )
-        effective_m12_norm_mae = _resolve_horizon_norm_mae(
-            exp_bench._effective_m12_normalized_mae if exp_bench is not None else None,
-            "m12_normalized_mae",
-        )
+            return Fraction(metrics.count, h_mat) if h_mat > 0 else Fraction(0)
 
         gate2_eval = _evaluate_gate2_thresholds(
             provenance=rec_prov,
@@ -3009,15 +3091,15 @@ def verify_sitescore_gate2_receipt(
             m6_mature_count=m6_mat,
             m12_mature_count=m12_mat,
             prediction_coverage_ratio=exact_pred_cov,
-            m6_prediction_coverage_ratio=exact_m6_pred_cov,
-            m12_prediction_coverage_ratio=exact_m12_pred_cov,
+            m6_prediction_coverage_ratio=_exact_horizon_pred_cov(exact_evidence.m6, m6_mat),
+            m12_prediction_coverage_ratio=_exact_horizon_pred_cov(exact_evidence.m12, m12_mat),
             m6_coverage_ratio=exact_m6_cov,
             m12_coverage_ratio=exact_m12_cov,
             interval_bounds_coverage_ratio=exact_bounds_cov,
             p80_coverage=exact_p80_cov,
-            normalized_mae=effective_norm_mae,
-            m6_normalized_mae=effective_m6_norm_mae,
-            m12_normalized_mae=effective_m12_norm_mae,
+            normalized_mae=exact_evidence.matched_90d.normalized_mae_exact,
+            m6_normalized_mae=exact_evidence.m6.normalized_mae_exact,
+            m12_normalized_mae=exact_evidence.m12.normalized_mae_exact,
             activation_threshold=act_thresh_val,
             min_coverage_threshold=min_cov_thresh_val,
             max_mae_threshold=max_mae_thresh_val,
@@ -3091,8 +3173,7 @@ def verify_sitescore_gate2_receipt(
         errors.append(f"Unhandled exception during receipt verification: {exc}")
 
     if errors:
-        reason = "INTEGRITY_HASH_MISMATCH" if any("Integrity hash mismatch:" in e for e in errors) else "FORGED_ACTIVE_OR_MALFORMED_RECEIPT"
-        return Gate2ReceiptVerificationResult(False, reason, tuple(errors))
+        return _rejected_receipt(errors)
 
     return Gate2ReceiptVerificationResult(True, "RECEIPT_VALIDATED", ())
 
