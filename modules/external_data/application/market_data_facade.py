@@ -16,7 +16,8 @@ Architectural Invariants:
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, NoReturn
 
 from modules.external_data.infrastructure.data_platform_client import (
@@ -27,9 +28,13 @@ from modules.external_data.infrastructure.data_platform_client import (
     DataPlatformTenantConflictError,
     DataPlatformTransport,
     DataPlatformValidationError,
+    PropertyListingEvidence,
     extract_authoritative_envelope_tenants,
     extract_envelope_tenants,
-    select_matching_listing_observation,
+    select_matching_catchment_profile,
+    select_matching_market_cell_profile,
+    select_matching_site_market_context,
+    with_document_tenant,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -736,6 +741,64 @@ class MarketDataFacade:
                 decision=decision,
             )
 
+    def _document_authorizer(
+        self,
+        resource_type: str,
+        resource_id: str | None,
+        *,
+        tenant_id: str | None,
+        principal: Principal | None,
+        waiver: TenantAccessWaiver | str | None,
+    ) -> tuple[Callable[[PropertyObservationDocument], None], Callable[..., None]]:
+        """Authorize each document a read touches; record allows only on acceptance.
+
+        Returns the check to run on every document as published, and the function
+        that records one allow audit per document that contributed to the result
+        (every checked document when none is named).
+        """
+        checked: list[
+            tuple[PropertyObservationDocument, tuple[str | None, Decision] | None]
+        ] = []
+
+        def publication(doc: PropertyObservationDocument) -> PropertyObservationDocument:
+            # Returned documents differ from the checked ones only in the settled
+            # status of their listings and the tenant restated on their properties.
+            return replace(
+                doc,
+                listing_observations=[],
+                properties=[with_document_tenant(prop, doc) for prop in doc.properties],
+            )
+
+        def check(doc: PropertyObservationDocument) -> None:
+            pending = self._check_envelope_tenant(
+                resource_type,
+                resource_id,
+                doc,
+                requested_tenant_id=tenant_id,
+                principal=principal,
+                waiver=waiver,
+            )
+            checked.append((publication(doc), pending))
+
+        def accept(*documents: PropertyObservationDocument) -> None:
+            contributed = [
+                next(pending for seen, pending in checked if seen == publication(doc))
+                for doc in documents
+            ] or [pending for _, pending in checked]
+            for pending in contributed:
+                if pending is not None:
+                    resolved_tenant, decision = pending
+                    self._record_audit(
+                        resource_type,
+                        resource_id,
+                        tenant_id=resolved_tenant,
+                        principal=principal,
+                        classification=DataClassification.CONFIDENTIAL,
+                        decision=decision,
+                    )
+
+        return check, accept
+
     # -----------------------------------------------------------------------
     # Product Reads: Site Market Context (emgi.site-market-context.v1)
     # -----------------------------------------------------------------------
@@ -766,7 +829,7 @@ class MarketDataFacade:
                 period_key=period_key,
                 tenant_id=effective_tenant_id,
             )
-            self._verify_envelope_and_audit(
+            pending_audit = self._check_envelope_tenant(
                 "site_market_context",
                 site_id,
                 doc,
@@ -777,23 +840,33 @@ class MarketDataFacade:
             normalized_grain = (
                 PeriodGrain(period_grain) if isinstance(period_grain, str) else period_grain
             )
-            for ctx in doc.contexts:
-                if ctx.identity.site_id == site_id:
-                    if ctx.period_grain != normalized_grain:
-                        continue
-                    if period_key is not None and ctx.period_key != period_key:
-                        continue
-                    return ctx
-
-            raise DataPlatformDocumentNotFoundError(
-                f"SiteMarketContext not found for site_id={site_id}, period_grain={normalized_grain.value}, period_key={period_key}",
-                details={
-                    "site_id": site_id,
-                    "period_grain": normalized_grain.value,
-                    "period_key": period_key,
-                    "tenant_id": effective_tenant_id,
-                },
+            ctx = select_matching_site_market_context(
+                doc.contexts,
+                site_id=site_id,
+                period_grain=normalized_grain,
+                period_key=period_key,
             )
+            if ctx is None:
+                raise DataPlatformDocumentNotFoundError(
+                    f"SiteMarketContext not found for site_id={site_id}, period_grain={normalized_grain.value}, period_key={period_key}",
+                    details={
+                        "site_id": site_id,
+                        "period_grain": normalized_grain.value,
+                        "period_key": period_key,
+                        "tenant_id": effective_tenant_id,
+                    },
+                )
+            if pending_audit is not None:
+                resolved_tenant, decision = pending_audit
+                self._record_audit(
+                    "site_market_context",
+                    site_id,
+                    tenant_id=resolved_tenant,
+                    principal=principal,
+                    classification=DataClassification.CONFIDENTIAL,
+                    decision=decision,
+                )
+            return ctx
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
                 f"Site market context not found for site_id={site_id}: {err}", details=err.details
@@ -898,7 +971,7 @@ class MarketDataFacade:
                 period_key=period_key,
                 tenant_id=effective_tenant_id,
             )
-            self._verify_envelope_and_audit(
+            pending_audit = self._check_envelope_tenant(
                 "market_cell_profile",
                 cell_id,
                 doc,
@@ -909,23 +982,33 @@ class MarketDataFacade:
             normalized_grain = (
                 PeriodGrain(period_grain) if isinstance(period_grain, str) else period_grain
             )
-            for cell in doc.cells:
-                if cell.cell_id == cell_id or cell.h3_index == cell_id:
-                    if cell.period_grain != normalized_grain:
-                        continue
-                    if period_key is not None and cell.period_key != period_key:
-                        continue
-                    return cell
-
-            raise DataPlatformDocumentNotFoundError(
-                f"MarketCellProfile not found for cell_id={cell_id}, period_grain={normalized_grain.value}, period_key={period_key}",
-                details={
-                    "cell_id": cell_id,
-                    "period_grain": normalized_grain.value,
-                    "period_key": period_key,
-                    "tenant_id": effective_tenant_id,
-                },
+            cell = select_matching_market_cell_profile(
+                doc.cells,
+                cell_id=cell_id,
+                period_grain=normalized_grain,
+                period_key=period_key,
             )
+            if cell is None:
+                raise DataPlatformDocumentNotFoundError(
+                    f"MarketCellProfile not found for cell_id={cell_id}, period_grain={normalized_grain.value}, period_key={period_key}",
+                    details={
+                        "cell_id": cell_id,
+                        "period_grain": normalized_grain.value,
+                        "period_key": period_key,
+                        "tenant_id": effective_tenant_id,
+                    },
+                )
+            if pending_audit is not None:
+                resolved_tenant, decision = pending_audit
+                self._record_audit(
+                    "market_cell_profile",
+                    cell_id,
+                    tenant_id=resolved_tenant,
+                    principal=principal,
+                    classification=DataClassification.CONFIDENTIAL,
+                    decision=decision,
+                )
+            return cell
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
                 f"Market cell profile not found for cell_id={cell_id}: {err}", details=err.details
@@ -1030,7 +1113,7 @@ class MarketDataFacade:
                 period_key=period_key,
                 tenant_id=effective_tenant_id,
             )
-            self._verify_envelope_and_audit(
+            pending_audit = self._check_envelope_tenant(
                 "catchment_profile",
                 catchment_id,
                 doc,
@@ -1041,23 +1124,33 @@ class MarketDataFacade:
             normalized_grain = (
                 PeriodGrain(period_grain) if isinstance(period_grain, str) else period_grain
             )
-            for prof in doc.profiles:
-                if prof.profile_id == catchment_id or prof.boundary.catchment_id == catchment_id:
-                    if prof.period_grain != normalized_grain:
-                        continue
-                    if period_key is not None and prof.period_key != period_key:
-                        continue
-                    return prof
-
-            raise DataPlatformDocumentNotFoundError(
-                f"CatchmentProfile not found for catchment_id={catchment_id}, period_grain={normalized_grain.value}, period_key={period_key}",
-                details={
-                    "catchment_id": catchment_id,
-                    "period_grain": normalized_grain.value,
-                    "period_key": period_key,
-                    "tenant_id": effective_tenant_id,
-                },
+            prof = select_matching_catchment_profile(
+                doc.profiles,
+                catchment_id=catchment_id,
+                period_grain=normalized_grain,
+                period_key=period_key,
             )
+            if prof is None:
+                raise DataPlatformDocumentNotFoundError(
+                    f"CatchmentProfile not found for catchment_id={catchment_id}, period_grain={normalized_grain.value}, period_key={period_key}",
+                    details={
+                        "catchment_id": catchment_id,
+                        "period_grain": normalized_grain.value,
+                        "period_key": period_key,
+                        "tenant_id": effective_tenant_id,
+                    },
+                )
+            if pending_audit is not None:
+                resolved_tenant, decision = pending_audit
+                self._record_audit(
+                    "catchment_profile",
+                    catchment_id,
+                    tenant_id=resolved_tenant,
+                    principal=principal,
+                    classification=DataClassification.CONFIDENTIAL,
+                    decision=decision,
+                )
+            return prof
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
                 f"Catchment profile not found for catchment_id={catchment_id}: {err}",
@@ -1154,26 +1247,12 @@ class MarketDataFacade:
             waiver=waiver,
             record_allow_audit=False,
         )
+        check, accept = self._document_authorizer(
+            "property_entity", property_id, tenant_id=tenant_id, principal=principal, waiver=waiver
+        )
         try:
-            doc = self._client.get_property_observation_document(
-                property_id=property_id,
-                tenant_id=effective_tenant_id,
-            )
-            self._verify_envelope_and_audit(
-                "property_entity",
-                property_id,
-                doc,
-                requested_tenant_id=tenant_id,
-                principal=principal,
-                waiver=waiver,
-            )
-            for prop in doc.properties:
-                if prop.property_id == property_id:
-                    return prop
-
-            raise DataPlatformDocumentNotFoundError(
-                f"PropertyEntity not found for property_id={property_id}",
-                details={"property_id": property_id, "tenant_id": effective_tenant_id},
+            return self._client.get_property_entity(
+                property_id, tenant_id=effective_tenant_id, document_check=check, accept=accept
             )
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
@@ -1202,64 +1281,93 @@ class MarketDataFacade:
         waiver: TenantAccessWaiver | str | None = None,
     ) -> PropertyListingObservation:
         """Authorized read of a property listing observation."""
-        effective_tenant_id = self._authorize_read(
+        evidence = self._read_property_listing_evidence(
             "listing_observation",
-            listing_id,
+            listing_id=listing_id,
+            tenant_id=tenant_id,
+            principal=principal,
+            waiver=waiver,
+        )
+        assert evidence.listing_observation is not None
+        return evidence.listing_observation
+
+    def get_property_listing_evidence(
+        self,
+        *,
+        listing_id: str | None = None,
+        source_listing_id: str | None = None,
+        property_id: str | None = None,
+        tenant_id: str | None = None,
+        principal: Principal | None = None,
+        waiver: TenantAccessWaiver | str | None = None,
+    ) -> PropertyListingEvidence:
+        """Authorized read of one listing/property with its status across related documents."""
+        return self._read_property_listing_evidence(
+            "property_observation_document",
+            listing_id=listing_id,
+            source_listing_id=source_listing_id,
+            property_id=property_id,
+            tenant_id=tenant_id,
+            principal=principal,
+            waiver=waiver,
+        )
+
+    def _read_property_listing_evidence(
+        self,
+        resource_type: str,
+        *,
+        listing_id: str | None = None,
+        source_listing_id: str | None = None,
+        property_id: str | None = None,
+        tenant_id: str | None = None,
+        principal: Principal | None = None,
+        waiver: TenantAccessWaiver | str | None = None,
+    ) -> PropertyListingEvidence:
+        """Resolve evidence, authorizing each contributing document before use.
+
+        An allow audit is recorded per contributing document, and only once the
+        evidence as a whole has been accepted.
+        """
+        resource_id = listing_id or source_listing_id or property_id
+        effective_tenant_id = self._authorize_read(
+            resource_type,
+            resource_id,
             tenant_id=tenant_id,
             principal=principal,
             waiver=waiver,
             record_allow_audit=False,
         )
+        check, accept = self._document_authorizer(
+            resource_type, resource_id, tenant_id=tenant_id, principal=principal, waiver=waiver
+        )
         try:
-            doc = self._client.get_property_observation_document(
+            evidence = self._client.resolve_property_listing_evidence(
                 listing_id=listing_id,
+                source_listing_id=source_listing_id,
+                property_id=property_id,
                 tenant_id=effective_tenant_id,
-            )
-            pending_audit = self._check_envelope_tenant(
-                "listing_observation",
-                listing_id,
-                doc,
-                requested_tenant_id=tenant_id,
-                principal=principal,
-                waiver=waiver,
-            )
-            obs = select_matching_listing_observation(
-                doc.listing_observations, listing_id=listing_id
-            )
-            if obs is not None:
-                if pending_audit is not None:
-                    resolved_tenant, decision = pending_audit
-                    self._record_audit(
-                        "listing_observation",
-                        listing_id,
-                        tenant_id=resolved_tenant,
-                        principal=principal,
-                        classification=DataClassification.CONFIDENTIAL,
-                        decision=decision,
-                    )
-                return obs
-
-            raise DataPlatformDocumentNotFoundError(
-                f"PropertyListingObservation not found for listing_id={listing_id}",
-                details={"listing_id": listing_id, "tenant_id": effective_tenant_id},
+                document_check=check,
             )
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(
-                f"Listing observation not found for listing_id={listing_id}: {err}",
+                f"Property listing evidence not found for {resource_id}: {err}",
                 details=err.details,
             ) from err
         except DataPlatformTenantConflictError as err:
             self._handle_tenant_conflict_error(
-                "listing_observation", listing_id, err, principal=principal
+                resource_type, resource_id, err, principal=principal
             )
         except DataPlatformValidationError as err:
             raise MarketDataValidationError(
-                f"Invalid listing observation schema: {err}", details=err.details
+                f"Invalid property listing evidence: {err}", details=err.details
             ) from err
         except DataPlatformClientError as err:
             raise MarketDataFacadeError(
                 f"Data platform client error: {err}", details=err.details
             ) from err
+
+        accept(*evidence.documents)
+        return evidence
 
     def get_property_observation_document(
         self,
@@ -1271,7 +1379,11 @@ class MarketDataFacade:
         principal: Principal | None = None,
         waiver: TenantAccessWaiver | str | None = None,
     ) -> PropertyObservationDocument:
-        """Authorized read of a complete PropertyObservationDocument."""
+        """Authorized read of a complete PropertyObservationDocument.
+
+        Listing observations carry their status across related documents, so a
+        withdrawn listing is never handed out as active.
+        """
         effective_tenant_id = self._authorize_read(
             "property_observation_document",
             document_id or property_id or listing_id,
@@ -1280,21 +1392,23 @@ class MarketDataFacade:
             waiver=waiver,
             record_allow_audit=False,
         )
+        resource_id = document_id or property_id or listing_id
+        check, accept = self._document_authorizer(
+            "property_observation_document",
+            resource_id,
+            tenant_id=tenant_id,
+            principal=principal,
+            waiver=waiver,
+        )
         try:
             doc = self._client.get_property_observation_document(
                 document_id=document_id,
                 property_id=property_id,
                 listing_id=listing_id,
                 tenant_id=effective_tenant_id,
+                document_check=check,
             )
-            self._verify_envelope_and_audit(
-                "property_observation_document",
-                document_id or property_id or listing_id,
-                doc,
-                requested_tenant_id=tenant_id,
-                principal=principal,
-                waiver=waiver,
-            )
+            accept(doc)
             return doc
         except DataPlatformDocumentNotFoundError as err:
             raise MarketDataNotFoundError(

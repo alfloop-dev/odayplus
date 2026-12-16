@@ -12,11 +12,55 @@ from modules.adlift.domain.incrementality import IncrementalityReport
 from shared.audit.integrity import canonical_json
 
 
+def _unsigned_zero(value: Any) -> Any:
+    """PostgreSQL JSONB stores -0.0 as 0.0; equal numbers must digest equally."""
+    if isinstance(value, dict):
+        return {key: _unsigned_zero(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unsigned_zero(item) for item in value]
+    return 0.0 if isinstance(value, float) and value == 0 else value
+
+
 def content_digest(value: Any) -> str:
+    """Compare a persisted record with its readback on either SQL dialect."""
     try:
-        return sha256(canonical_json(value).encode()).hexdigest()
+        return sha256(canonical_json(_unsigned_zero(value)).encode()).hexdigest()
     except (TypeError, ValueError, OverflowError) as exc:
         raise CampaignUnavailable("CAMPAIGN_CANONICAL_CONTENT_INVALID") from exc
+
+
+def _signed_digest(value: Any) -> str:
+    """The digest as written before zero signs were ignored."""
+    return sha256(canonical_json(value).encode()).hexdigest()
+
+
+def matches_digest(value: Any, expected: str) -> bool:
+    """Accept either digest generation; both bind every other byte of content."""
+    return expected in (content_digest(value), _signed_digest(value))
+
+
+_STORE_RESULT_KEYS = frozenset({"store_results", "campaign_period_start", "campaign_period_end"})
+
+
+def is_pre_store_result_output(output: Any) -> bool:
+    """A serialized report written before store actuals and period existed."""
+    return isinstance(output, dict) and not _STORE_RESULT_KEYS & set(output)
+
+
+def pre_store_result_content(report: IncrementalityReport) -> dict[str, Any] | None:
+    """The content such a report was digested with, or None for a current one.
+
+    The calculation now always records its period, so a report cannot pass as
+    an old one by leaving the newer evidence empty.
+    """
+    if report.store_results or report.campaign_period_start or report.campaign_period_end:
+        return None
+    return {key: value for key, value in report.to_dict().items() if key not in _STORE_RESULT_KEYS}
+
+
+def report_matches_digest(report: IncrementalityReport, expected: str) -> bool:
+    content = pre_store_result_content(report)
+    return matches_digest(report.to_dict() if content is None else content, expected)
 
 
 @dataclass(frozen=True)
@@ -29,6 +73,9 @@ class CampaignReadiness:
     report: IncrementalityReport
     report_sha256: str
     analysis_store_ids: tuple[str, ...] = ()
+    # Actual canonical store/tenant/brand ownership at analysis time. A later
+    # same-tenant brand transfer is not the same panel, even if IDs still match.
+    store_ownership: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -68,6 +115,9 @@ class NativeCampaignRound:
     # Each identity is created by the existing native workflow, never a body
     # APPROVED flag or caller-supplied list of supposed approval records.
     cases: tuple[tuple[str, str], ...] = ()
+    # Only a completed canonical job computed after every native execution may
+    # bind an outcome. Readiness remains immutable approval evidence.
+    outcome: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

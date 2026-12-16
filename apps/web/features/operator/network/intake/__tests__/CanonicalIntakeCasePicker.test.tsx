@@ -70,7 +70,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 const receiptOwner = { subject: id(11), tenantId: id(10), roleId: "expansion-manager" };
 const reloadReceipt = () => ({ intake_id: id(95), intake_method: "URL", processing_state: "SUBMITTED", version: 1,
   submitted_at: "2026-10-19T08:00:00Z", correlation_id: id(96), transition_id: id(97), audit_event_id: id(98), outbox_event_id: id(99) });
-async function captureURLForProviderReplacement() {
+async function captureSubmissionForProviderReplacement(method: "URL" | "MANUAL" = "URL") {
   window.sessionStorage.clear();
   let originalKey = "";
   const context = entryContext("AWAITING_SOURCE_AUTHORIZATION", (init) => {
@@ -79,8 +79,13 @@ async function captureURLForProviderReplacement() {
   });
   context.receiptOwner = receiptOwner;
   const view = render(<CanonicalIntakeCasePicker context={context} />); open();
-  fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
-  fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/confidential-original-input" } });
+  fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
+  if (method === "MANUAL") {
+    fireEvent.change(screen.getByLabelText("進件方式"), { target: { value: method } });
+    fireEvent.change(screen.getByLabelText("人工資料來源識別碼"), { target: { value: "confidential-original-input" } });
+  } else {
+    fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/confidential-original-input" } });
+  }
   fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
   fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "confidential original reason" } });
   fireEvent.click(screen.getByTestId("intake-submit-button"));
@@ -103,9 +108,10 @@ function contextForRestoredReference(owner = receiptOwner, lookup = () => json({
 describe("sole native owner reference after complete provider replacement", () => {
   afterEach(() => window.sessionStorage.clear());
 
-  it("restores the exact URL receipt after the old provider and sender are destroyed", async () => {
-    const { originalKey } = await captureURLForProviderReplacement();
-    const restored = contextForRestoredReference();
+  it.each(["URL", "MANUAL"] as const)("restores the exact %s receipt after the old provider and sender are destroyed", async (method) => {
+    const { originalKey } = await captureSubmissionForProviderReplacement(method);
+    const restored = contextForRestoredReference(receiptOwner, () => json({ observation: "RECEIPT_COMMITTED",
+      observed_at: "2026-10-29T07:00:00Z", original_http_status: 201, receipt: { ...reloadReceipt(), intake_method: method } }));
     render(<CanonicalIntakeCasePicker context={restored} />);
     expect(await screen.findByText(/原操作已收到回執/)).toHaveTextContent(id(98));
     const calls = vi.mocked(restored.fetchImpl).mock.calls.filter(([path]) => String(path).endsWith("submissions/receipt"));
@@ -126,7 +132,7 @@ describe("sole native owner reference after complete provider replacement", () =
   });
 
   it("restores the original reference across StrictMode effect replay without a sender", async () => {
-    const { originalKey } = await captureURLForProviderReplacement();
+    const { originalKey } = await captureSubmissionForProviderReplacement();
     const restored = contextForRestoredReference();
     render(<StrictMode><CanonicalIntakeCasePicker context={restored} /></StrictMode>);
     expect(await screen.findByText(/原操作已收到回執/)).toHaveTextContent(id(98));
@@ -144,7 +150,7 @@ describe("sole native owner reference after complete provider replacement", () =
     const context = entryContext("AWAITING_SOURCE_AUTHORIZATION", () => json(reloadReceipt(), 201));
     context.receiptOwner = receiptOwner;
     render(<CanonicalIntakeCasePicker context={context} />); open();
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/unsent-input" } });
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "original unsent reason" } });
@@ -165,7 +171,7 @@ describe("sole native owner reference after complete provider replacement", () =
   });
 
   it("keeps the guarded provider mounted and retains its reference when storage reads are denied", async () => {
-    const { originalKey } = await captureURLForProviderReplacement();
+    const { originalKey } = await captureSubmissionForProviderReplacement();
     const context = contextForRestoredReference();
     const storage = window.sessionStorage;
     const unavailable = vi.spyOn(storage, "getItem").mockImplementation(() => { throw new DOMException("Denied", "SecurityError"); });
@@ -180,7 +186,7 @@ describe("sole native owner reference after complete provider replacement", () =
   });
 
   it.each([403, 409, 503, "absent", "malformed"] as const)("retains a reference-only %s outcome without exposing POST retry", async (outcome) => {
-    const { originalKey } = await captureURLForProviderReplacement();
+    const { originalKey } = await captureSubmissionForProviderReplacement();
     const restored = contextForRestoredReference(receiptOwner, () => outcome === "absent"
       ? json({ observation: "NOT_OBSERVED", observed_at: "2026-10-29T07:00:00Z" }) : outcome === "malformed"
         ? json({ observation: "RECEIPT_COMMITTED", observed_at: "2026-10-29T07:00:00Z", original_http_status: 201, receipt: {} })
@@ -194,7 +200,7 @@ describe("sole native owner reference after complete provider replacement", () =
   });
 
   it("rechecks the same reference with the original GET control after a concurrent-change refusal", async () => {
-    const { originalKey } = await captureURLForProviderReplacement();
+    const { originalKey } = await captureSubmissionForProviderReplacement();
     let reads = 0;
     const restored = contextForRestoredReference(receiptOwner, () => ++reads === 1
       ? json({ detail: "CANONICAL_MATCH_CASE_CONCURRENT_CHANGE" }, 409)
@@ -217,7 +223,7 @@ describe("sole native owner reference after complete provider replacement", () =
 
   it.each([{ ...receiptOwner, subject: "different-account" }, { ...receiptOwner, tenantId: id(999) },
     { ...receiptOwner, roleId: "site-reviewer" }])("isolates references from a different verified scope %j", async (owner) => {
-    const { originalKey } = await captureURLForProviderReplacement();
+    const { originalKey } = await captureSubmissionForProviderReplacement();
     const restored = contextForRestoredReference(owner);
     render(<CanonicalIntakeCasePicker context={restored} />);
     await screen.findByRole("button", { name: "選取收件／比對案件" });
@@ -293,14 +299,14 @@ describe("native Intake and case selection", () => {
     expect(legacyFetch.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
   });
 
-  it("restores the native add URL through the existing collection, submits explicit input and follows only its native reader", async () => {
+  it.each(["URL", "MANUAL"] as const)("submits a %s intake through the existing collection and follows its receipt to the same case", async (method) => {
     const params = new URLSearchParams(`ws=network&selected=IN-old&dialog=decide&decision=create&extra=a&extra=b&heatZoneId=HZ-old`);
     const href = buildInboxReturnHref({ ...parseUrlState(params), intakeKind: "canonical", canonicalCursor: "",
       selectedId: null, dialog: "add", fixFieldKey: null, decisionKind: null, receiptId: null }, params, "#intake/IN-old");
     window.history.replaceState(null, "", href);
     const pending = deferred<Response>();
-    const receipt = reloadReceipt();
-    const saved = { ...intake(95), intake_method: "URL", processing_state: "SUBMITTED", version: 1,
+    const receipt = { ...reloadReceipt(), intake_method: method };
+    const saved = { ...intake(95), intake_method: method, processing_state: "SUBMITTED", version: 1,
       processing_history: { ...intake(95).processing_history, intake_version: 1 },
       processing_evidence: { ...intake(95).processing_evidence, intake_version: 1 } };
     const context = makeContext((path, init) => {
@@ -318,7 +324,14 @@ describe("native Intake and case selection", () => {
     expect(screen.getByLabelText("正式收件範圍")).toHaveValue("");
     expect(screen.getByLabelText("送件原因")).toHaveValue("");
     expect(screen.queryByTestId("intake-area-select")).not.toBeInTheDocument();
-    fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/explicit-url" } });
+    if (method === "MANUAL") {
+      fireEvent.change(screen.getByLabelText("進件方式"), { target: { value: "MANUAL" } });
+      expect(screen.queryByTestId("intake-url-input")).not.toBeInTheDocument();
+      expect(screen.getByTestId("intake-submit-button")).toBeDisabled();
+      fireEvent.change(screen.getByLabelText("人工資料來源識別碼"), { target: { value: " synthetic-manual " } });
+    } else {
+      fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/explicit-url" } });
+    }
     fireEvent.click(screen.getByTestId("intake-submit-button"));
     expect(posts(context)).toHaveLength(0);
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
@@ -332,7 +345,8 @@ describe("native Intake and case selection", () => {
     const sent = posts(context);
     expect(sent).toHaveLength(1);
     expect(sent[0][0]).toBe("/api/v1/canonical-intakes");
-    expect(JSON.parse(String(sent[0][1]?.body))).toEqual({ intake_method: "URL", original_url: "https://source.example/explicit-url",
+    expect(JSON.parse(String(sent[0][1]?.body))).toEqual({ intake_method: method,
+      ...(method === "URL" ? { original_url: "https://source.example/explicit-url" } : { source_id: "synthetic-manual" }),
       reason: "明確選取範圍後提交這個正式來源頁", scope: intake(1).scope });
     expect(new Headers(sent[0][1]?.headers).has("if-match")).toBe(false);
     expect(vi.mocked(context.fetchImpl).mock.calls.map(([path]) => String(path)).every((path) => !path.includes("network-listings"))).toBe(true);
@@ -358,7 +372,7 @@ describe("native Intake and case selection", () => {
   it("records native form open and close in the existing URL and restores it through history without submitting", async () => {
     const context = makeContext();
     render(<CanonicalIntakeCasePicker context={context} />); open();
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     await screen.findByTestId("intake-add-dialog");
     const addHref = window.location.href;
     expect(new URL(addHref).searchParams.get("dialog")).toBe("add");
@@ -408,7 +422,7 @@ describe("native Intake and case selection", () => {
       submitted_at: "2026-10-19T08:00:00Z", correlation_id: id(96), transition_id: id(97), audit_event_id: id(98), outbox_event_id: id(99) };
     const first = entryContext("AWAITING_SOURCE_AUTHORIZATION", () => json(receipt, 201));
     const view = render(<CanonicalIntakeCasePicker context={first} />); open();
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/private-first-context" } });
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "第一個已驗證帳號的正式收件" } });
@@ -869,8 +883,8 @@ function acknowledge(kind: "CREATE" | "REVISE" | "DUPLICATE", listing?: string) 
 }
 const posts = (context: CanonicalIntakeReadContext) => vi.mocked(context.fetchImpl).mock.calls.filter(([, init]) => init?.method === "POST");
 
-function entryContext(stage: string, post: (init: RequestInit) => Response | Promise<Response>) {
-  const parent = { ...intake(1), intake_method: "URL", processing_state: stage, scope: { ...intake(1).scope, region_id: id(88) } };
+function entryContext(stage: string, post: (init: RequestInit) => Response | Promise<Response>, method = "URL") {
+  const parent = { ...intake(1), intake_method: method, processing_state: stage, scope: { ...intake(1).scope, region_id: id(88) } };
   return makeContext((path, init) => {
     if (init?.method === "POST") return post(init);
     if (path.startsWith("/api/v1/canonical-intakes?")) return json({ items: [parent], next_cursor: null });
@@ -1060,7 +1074,7 @@ describe("canonical confirmation and independent review in the existing picker",
         audit_event_id: id(98), outbox_event_id: id(99) }, 201);
     });
     render(<CanonicalIntakeCasePicker context={context} />); open();
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/original" } });
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "保留這一筆原始網址送件" } });
@@ -1090,7 +1104,7 @@ describe("canonical confirmation and independent review in the existing picker",
         audit_event_id: id(98), outbox_event_id: id(99) }, 201);
     });
     render(<CanonicalIntakeCasePicker context={context} />); open();
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/settled" } });
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "完成後不能從原表單重建另一筆" } });
@@ -1103,7 +1117,7 @@ describe("canonical confirmation and independent review in the existing picker",
     expect(screen.getByText(/正式收件 .*已送出/)).toHaveTextContent(id(95));
     expect(posts(context)).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "返回收件" }));
-    fireEvent.click(screen.getByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(screen.getByRole("button", { name: "建立正式收件（網址或人工）" }));
     expect(screen.getByTestId("intake-url-input")).toBeEnabled();
     expect(screen.getByTestId("intake-url-input")).toHaveValue("");
   });
@@ -1117,7 +1131,7 @@ describe("canonical confirmation and independent review in the existing picker",
         audit_event_id: id(98), outbox_event_id: id(99) }, 201);
     });
     render(<CanonicalIntakeCasePicker context={context} />); open();
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/rejected" } });
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "第一次送件的原因" } });
@@ -1187,7 +1201,7 @@ describe("canonical confirmation and independent review in the existing picker",
       submitted_at: "2026-10-19T08:00:00Z", correlation_id: id(96), transition_id: id(97), audit_event_id: id(98), outbox_event_id: id(99) };
     const context = entryContext("AWAITING_SOURCE_AUTHORIZATION", () => json(receipt, 201));
     render(<CanonicalIntakeCasePicker context={context} />); open();
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     expect(screen.queryByTestId("intake-area-select")).not.toBeInTheDocument();
     fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/new?utm_source=original" } });
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "1" } });
@@ -1207,7 +1221,7 @@ describe("canonical confirmation and independent review in the existing picker",
       return json({ detail: "source submission denied" }, 403);
     });
     render(<CanonicalIntakeCasePicker context={context} />); open();
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/new" } });
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "提交新網址並檢查來源權限" } });
@@ -1220,10 +1234,10 @@ describe("canonical confirmation and independent review in the existing picker",
     expect(screen.queryByText(/正式收件 .*已送出/)).not.toBeInTheDocument();
   });
 
-  it("submits initial manual fields as typed proposals with the actual Intake version", async () => {
+  it.each(["URL", "MANUAL"])("submits typed fields on the same %s intake with the actual version", async (method) => {
     const context = entryContext("AWAITING_ASSISTED_ENTRY", () => json({ intake_id: id(1), status: "REQUESTED", version: 3,
       request_id: id(91), requested_at: "2026-10-19T08:00:00Z", audit_event_id: id(92), outbox_event_id: id(93),
-      correlation_id: id(94), correction_ids: [id(61), id(62), id(63)] }, 202));
+      correlation_id: id(94), correction_ids: [id(61), id(62), id(63)] }, 202), method);
     render(<CanonicalIntakeCasePicker context={context} />); open(); await screen.findByRole("button", { name: new RegExp(id(1)) }); await select(1);
     fireEvent.change(await screen.findByTestId("assisted-address"), { target: { value: "正式來源頁顯示的地址" } });
     fireEvent.change(screen.getByTestId("assisted-rent"), { target: { value: "43210" } });
