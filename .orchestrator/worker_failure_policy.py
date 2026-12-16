@@ -2500,17 +2500,36 @@ def agent_can_take_task(
         or bool(task.get("non_dispatchable"))
     ):
         return False
-    if str(task.get("status") or "").strip().lower() in {"todo", "in_progress"}:
+    task_status = str(task.get("status") or "").strip().lower()
+    if task_status in {"todo", "in_progress", "blocked"}:
+        if task.get("human_continuation_approval") is not None:
+            return False
         waiting_for = str(task.get("waiting_for") or "").strip()
-        if task.get("human_continuation_approval") is not None or (
-            waiting_for
-            and (
-                is_human_gate_agent(waiting_for)
-                or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+        if waiting_for:
+            waiting_is_human = is_human_gate_agent(waiting_for)
+            waiting_is_non_worker = (
+                waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+                or waiting_for.casefold() not in known_names
+            )
+            # On blocked cards, an ordinary OpsBus question (bare waiting_for=Human/Ops
+            # with no open board blocker, pending handoff, continuation permit,
+            # structural human gate, or unconsumed review-churn escalation) must remain
+            # reachable by owner_notification_block_reason (github_retry / PR #1666).
+            # Non-human non-worker waiters (e.g. Orchestrator or external actors) and
+            # any active board obligation still fail closed here.
+            if task_status != "blocked":
+                if waiting_is_human or waiting_is_non_worker:
+                    return False
+            elif waiting_is_non_worker and not waiting_is_human:
+                return False
+        if any(
+            _task_active_board_obligations(
+                config,
+                task,
+                status=status,
+                allow_worker_dependency_blocker=(task_status == "blocked"),
             )
         ):
-            return False
-        if any(_task_active_board_obligations(config, task, status=status)):
             return False
     # A note or reopen nobody has ruled on stops every lane alike, including
     # while its handover is deferred by a concurrent board write.
@@ -3355,12 +3374,14 @@ def _blocker_is_active_obligation(
     blocker: dict[str, Any],
     *,
     known_worker_names: set[str] | None = None,
+    allow_worker_dependency_blocker: bool = False,
 ) -> bool:
     if str(blocker.get("status") or "").strip().lower() == "resolved":
         return False
     if runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker):
         return True
-    if str(blocker.get("kind") or "").strip():
+    kind = str(blocker.get("kind") or "").strip().casefold()
+    if kind and not (allow_worker_dependency_blocker and kind == "dependency"):
         return True
     waiting_for = str(blocker.get("waiting_for") or "").strip()
     if not waiting_for:
@@ -3380,6 +3401,7 @@ def _task_active_board_obligations(
     task: dict[str, Any] | None,
     *,
     status: dict[str, Any] | None = None,
+    allow_worker_dependency_blocker: bool = False,
 ) -> tuple[bool, bool]:
     if not isinstance(task, dict):
         return False, False
@@ -3398,6 +3420,7 @@ def _task_active_board_obligations(
             config,
             blocker,
             known_worker_names=known_worker_names,
+            allow_worker_dependency_blocker=allow_worker_dependency_blocker,
         )
         for blocker in (board.get("blockers") or [])
         if isinstance(blocker, dict)
@@ -3689,8 +3712,15 @@ def reassign_tasks_after_review_churn(
     """
     del provider_report  # No lane is selected here, so capacity is irrelevant.
     _remember_board_snapshot(config, status)
-    if not review_churn_settings(config).get("enabled", True):
+    settings = review_churn_settings(config)
+    if not settings.get("enabled", True):
         return False
+    eligible_statuses = {
+        str(value).strip().lower()
+        for value in settings.get("eligible_statuses", [])
+        if str(value).strip()
+    }
+    eligible_statuses.discard("blocked")
     skipped = {str(value) for value in (skip_task_ids or set())}
     schema = config.get("schema", {}) or {}
     tasks_path = schema.get("tasks_path", "tasks")
@@ -3741,7 +3771,7 @@ def reassign_tasks_after_review_churn(
             # This policy is not authority to release or redirect an existing
             # wait or permit; eligibility already refuses to dispatch over one.
             if (
-                str(task.get("status") or "").strip().lower() == "blocked"
+                str(task.get("status") or "").strip().lower() not in eligible_statuses
                 or not owner
                 or is_human_gate_agent(owner)
                 or task_is_human_gate(task)

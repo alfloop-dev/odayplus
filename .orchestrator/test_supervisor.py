@@ -13627,6 +13627,281 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertTrue(supervisor.reassign_tasks_after_review_churn(self._escalation_config(), {}, status))
         self.assertEqual(persist.call_args.kwargs["new_waiting_for"], "Orchestrator")
 
+    def test_blocked_task_gates_and_github_retry_until_unblocked(self) -> None:
+        provider_report = {
+            "providers": {
+                name: {"available": True}
+                for name in ("antigravity", "codex", "claude", "pi")
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            config, path, state = self._enter_event_harness(stack, root)
+            self._native("Claude", "reopen", "EVENT-1", "Regression missing", "--reason=review_finding")
+            self.assertEqual(self._tick(config, state), [])
+            self._assert_waiting_once(path)
+
+            # Orchestrator updates assignment/note while card remains blocked: still undispatchable.
+            self._native("Orchestrator", "assign", "EVENT-1", "Antigravity", "Pi")
+            self._native("Orchestrator", "note", "EVENT-1", "Investigate and prepare fix while blocked")
+            blocked_board = json.loads(path.read_text())
+            blocked_task = blocked_board["tasks"][0]
+            self.assertEqual((blocked_task["status"], blocked_task["waiting_for"]), ("blocked", "Orchestrator"))
+
+            for lane, role in (
+                ("Antigravity", "owner"),
+                ("Codex", "owner"),
+                ("Pi", "helper"),
+                ("Pi", "reviewer"),
+                ("Claude", "reviewer"),
+            ):
+                self.assertFalse(
+                    supervisor.agent_can_take_task(config, lane, blocked_task, role=role, status=blocked_board),
+                    f"{lane}/{role} should be blocked while waiting_for=Orchestrator",
+                )
+
+            Path(config["paths"]["event_queue"]).unlink(missing_ok=True)
+            self.assertTrue(github_bus.queue_resume_for_task(config, blocked_task))
+            queued = supervisor.load_event_queue(config)
+            self.assertEqual(len(queued), 1)
+            event_id = str(queued[0]["event_id"])
+            task_map = {blocked_task["id"]: blocked_task}
+            self.assertIsNotNone(supervisor.owner_notification_block_reason(config, queued[0], task_map))
+            self.assertIsNotNone(supervisor.stale_dispatch_skip_message(config, queued[0], task_map))
+            with (
+                mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
+                mock.patch.object(supervisor, "build_adapter") as adapter_mock,
+            ):
+                self.assertTrue(supervisor.process_queue(config, state, provider_report))
+                adapter_mock.assert_not_called()
+            self.assertEqual(state["queue"]["events"][event_id]["skip_reason"], "stale_dispatch_event")
+            self.assertEqual(state["workers"], {})
+
+            # Independent blocked obligations still fail closed even when task waiting_for is cleared or a worker.
+            obligation_cases = (
+                (
+                    "deployment_blocker_human",
+                    {"status": "blocked"},
+                    [{"task_id": "EVENT-1", "kind": "deployment", "waiting_for": "Human/Ops", "status": "open"}],
+                    [],
+                ),
+                (
+                    "deployment_blocker_worker",
+                    {"status": "blocked", "waiting_for": "Claude"},
+                    [{"task_id": "EVENT-1", "kind": "deployment", "waiting_for": "Claude", "status": "open"}],
+                    [],
+                ),
+                (
+                    "deployment_blocker_orchestrator",
+                    {"status": "blocked"},
+                    [{"task_id": "EVENT-1", "kind": "deployment", "waiting_for": "Orchestrator", "status": "open"}],
+                    [],
+                ),
+                (
+                    "deployment_blocker_empty_waiter",
+                    {"status": "blocked"},
+                    [{"task_id": "EVENT-1", "kind": "deployment", "status": "open"}],
+                    [],
+                ),
+                (
+                    "pending_non_worker_handoff_human",
+                    {"status": "blocked"},
+                    [],
+                    [{"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops", "status": "pending"}],
+                ),
+                (
+                    "pending_non_worker_handoff_orchestrator",
+                    {"status": "blocked"},
+                    [],
+                    [{"task_id": "EVENT-1", "from": "Antigravity", "to": "Orchestrator", "status": "pending"}],
+                ),
+                (
+                    "pending_human_continuation_approval",
+                    {"status": "blocked", "human_continuation_approval": {"approval_id": "apr-1"}},
+                    [],
+                    [],
+                ),
+                (
+                    "non_worker_waiting_for",
+                    {"status": "blocked", "waiting_for": "Vendor contract"},
+                    [],
+                    [],
+                ),
+                (
+                    "dependency_blocker_human_waiter",
+                    {"status": "blocked", "depends_on": ["UP-1"]},
+                    [{"task_id": "EVENT-1", "kind": "dependency", "waiting_for": "Human/Ops", "status": "open"}],
+                    [],
+                ),
+                (
+                    "dependency_blocker_orchestrator_waiter",
+                    {"status": "blocked", "depends_on": ["UP-1"]},
+                    [{"task_id": "EVENT-1", "kind": "dependency", "waiting_for": "Orchestrator", "status": "open"}],
+                    [],
+                ),
+                (
+                    "dependency_blocker_empty_waiter",
+                    {"status": "blocked", "depends_on": ["UP-1"]},
+                    [{"task_id": "EVENT-1", "kind": "dependency", "status": "open"}],
+                    [],
+                ),
+                (
+                    "open_human_ops_blocker_without_kind",
+                    {"status": "blocked", "waiting_for": "Human/Ops"},
+                    [{"task_id": "EVENT-1", "owner": "Antigravity", "waiting_for": "Human/Ops", "status": "open", "message": "Manual sign-off required"}],
+                    [],
+                ),
+                (
+                    "orchestrator_waiting_for_without_blocker",
+                    {"status": "blocked", "waiting_for": "Orchestrator"},
+                    [],
+                    [],
+                ),
+            )
+            for label, task_fields, blockers, handoffs in obligation_cases:
+                with self.subTest(label=label):
+                    case_task = {
+                        "id": "EVENT-1",
+                        "owner": "Antigravity",
+                        "reviewer": "Pi",
+                        "task_class": "implementation",
+                        "priority": "P1",
+                        "branch": "task/EVENT-1",
+                        "artifacts": ["existing.py"],
+                        **task_fields,
+                    }
+                    case_board = {
+                        "tasks": [case_task, {"id": "UP-1", "status": "done", "depends_on": []}],
+                        "blockers": blockers,
+                        "handoffs": handoffs,
+                        "_status_write_revision": "rev-obligation",
+                    }
+                    path.write_text(json.dumps(case_board))
+                    self.assertFalse(
+                        supervisor.agent_can_take_task(config, "Antigravity", case_task, role="owner", status=case_board),
+                        label,
+                    )
+                    self.assertFalse(
+                        supervisor.agent_can_take_task(config, "Codex", case_task, role="helper", status=case_board),
+                        label,
+                    )
+                    retry_event = {
+                        "event_key": f"github-resume:{label}",
+                        "task_id": "EVENT-1",
+                        "target_agent": "antigravity",
+                        "target_display_name": "Antigravity",
+                        "provider": "antigravity",
+                        "reason": "github_retry",
+                        "metadata": {"task": {"id": "EVENT-1", "owner": "Antigravity", "reviewer": "Pi"}},
+                    }
+                    self.assertIsNotNone(
+                        supervisor.owner_notification_block_reason(config, retry_event, {"EVENT-1": case_task}),
+                        label,
+                    )
+                    self.assertIsNotNone(
+                        supervisor.stale_dispatch_skip_message(config, retry_event, {"EVENT-1": case_task}),
+                        label,
+                    )
+
+            # Worker-side dependency blocker auto-recovery path remains intact (supervisor.py:5008-5023).
+            dep_task = {
+                "id": "EVENT-1",
+                "status": "blocked",
+                "owner": "Antigravity",
+                "reviewer": "Pi",
+                "task_class": "implementation",
+                "depends_on": ["UP-1"],
+                "waiting_for": "Claude",
+                "blocked_reason": "waiting for dependencies: UP-1",
+                "next": "waiting for dependencies: UP-1",
+            }
+            dep_board = {
+                "tasks": [dep_task, {"id": "UP-1", "status": "done", "depends_on": []}],
+                "blockers": [{
+                    "task_id": "EVENT-1",
+                    "owner": "Antigravity",
+                    "waiting_for": "Claude",
+                    "kind": "dependency",
+                    "status": "open",
+                    "message": "waiting for dependencies: UP-1",
+                }],
+                "handoffs": [],
+                "_status_write_revision": "rev-dep-recover",
+            }
+            path.write_text(json.dumps(dep_board))
+            self.assertTrue(
+                supervisor.agent_can_take_task(config, "Antigravity", dep_task, role="owner", status=dep_board)
+            )
+            task_index = supervisor.task_index_from_status(config, dep_board)
+            self.assertTrue(
+                supervisor.normalize_mainline_task_assignment(config, dep_task, task_index, status_snapshot=dep_board)
+            )
+            recovered_board = json.loads(path.read_text())
+            self.assertEqual(recovered_board["tasks"][0]["status"], "todo")
+            self.assertEqual(recovered_board["blockers"][0]["status"], "resolved")
+
+    def test_reassign_tasks_after_review_churn_ignores_non_eligible_and_blocked_statuses(self) -> None:
+        for task_status, include_blocked_in_eligible in (
+            ("review", False),
+            ("review_approved", False),
+            ("done", False),
+            ("blocked", False),
+            ("blocked", True),
+        ):
+            for reopen_count in (0, 1):
+                with (
+                    self.subTest(
+                        task_status=task_status,
+                        include_blocked_in_eligible=include_blocked_in_eligible,
+                        reopen_count=reopen_count,
+                    ),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    root = Path(directory)
+                    status_path = root / "ai-status.json"
+                    config = self._escalation_config()
+                    config["paths"] = {"status_file": str(status_path), "activity_log": str(root / "activity.jsonl")}
+                    if include_blocked_in_eligible:
+                        config["worker_reassignment"]["review_churn"]["eligible_statuses"] = [
+                            "todo",
+                            "in_progress",
+                            "blocked",
+                        ]
+                    task: dict[str, Any] = {
+                        "id": f"RESIDUAL-{task_status.upper()}-{reopen_count}",
+                        "status": task_status,
+                        "owner": "Antigravity",
+                        "reviewer": "Claude",
+                        "task_class": "implementation",
+                        "last_update": "2026-12-15T00:00:00Z",
+                        "assignment_note": "Original assignment note",
+                        "next": "Original next step",
+                        "review_reopen_count": reopen_count,
+                        "review_churn_reassigned_at_count": 3,
+                        "review_churn_previous_owner": "Pi",
+                        "review_churn_last_reassigned_at": "2026-12-14T02:00:00Z",
+                        "review_churn_epoch_failed_owners": ["Pi", "Antigravity"],
+                    }
+                    if task_status == "review_approved":
+                        task["approved_head"] = "a" * 40
+                    board = {
+                        "tasks": [task],
+                        "blockers": [],
+                        "handoffs": [],
+                        "_status_write_revision": "initial-rev",
+                    }
+                    status_path.write_text(json.dumps(board), encoding="utf-8")
+                    before_text = status_path.read_text(encoding="utf-8")
+                    with mock.patch.object(
+                        supervisor,
+                        "persist_task_reassignment",
+                        wraps=supervisor.persist_task_reassignment,
+                    ) as persist:
+                        changed = supervisor.reassign_tasks_after_review_churn(config, {}, board)
+                    self.assertFalse(changed)
+                    persist.assert_not_called()
+                    self.assertEqual(status_path.read_text(encoding="utf-8"), before_text)
+
     def test_failed_owners_come_from_each_rejected_round_of_the_current_epoch(self) -> None:
         def reopen(count: int, owner: str, **extra: Any) -> dict[str, Any]:
             return {"count": count, "at": f"2026-08-27T0{count}:00:00Z", "by": "Claude", "owner": owner, **extra}
