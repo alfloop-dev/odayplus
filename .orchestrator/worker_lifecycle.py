@@ -1064,6 +1064,34 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         alive = process_alive and not runner_reports_failure
         worktree_preserved = False
 
+        # Bind the result before releasing this run's helper claim. A replacement
+        # generation must never inherit its exit or its failure.
+        dispatched_task = worker_dispatch_task_snapshot(worker)
+        dispatched_claim = dispatched_task.get("helper_execution_lease")
+        is_bound_helper = (
+            str((worker.get("request_snapshot") or {}).get("reason") or "")
+            == "helper_claim_dispatch"
+            and isinstance(dispatched_claim, dict)
+        )
+        assignment_matches = worker_matches_current_assignment(config, worker, task_map)
+        if is_bound_helper:
+            # The generic assignment predicate only knows claimant/lease
+            # liveness. Helper workers additionally require the dispatch
+            # generation and run binding, otherwise an old worker can keep a
+            # replacement helper's claim alive.
+            assignment_matches = _helper_claim_dispatch_matches(
+                config,
+                worker,
+                task_map.get(str(worker.get("task_id") or "")),
+            )
+        elif not assignment_matches and alive:
+            assignment_matches = _helper_worker_runtime_assignment_is_valid(
+                config,
+                worker,
+                task_map,
+                now,
+            )
+
         helper_disposition, helper_claim_changed = _reconcile_helper_claim(
             config,
             worker,
@@ -1232,31 +1260,6 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 config, state, worker, reason="Supervisor requested a fresh dispatch."
             ) or changed
             continue
-        dispatched_task = worker_dispatch_task_snapshot(worker)
-        dispatched_claim = dispatched_task.get("helper_execution_lease")
-        is_bound_helper = (
-            str((worker.get("request_snapshot") or {}).get("reason") or "")
-            == "helper_claim_dispatch"
-            and isinstance(dispatched_claim, dict)
-        )
-        assignment_matches = worker_matches_current_assignment(config, worker, task_map)
-        if is_bound_helper:
-            # The generic assignment predicate only knows claimant/lease
-            # liveness. Helper workers additionally require the dispatch
-            # generation and run binding, otherwise an old worker can keep a
-            # replacement helper's claim alive.
-            assignment_matches = _helper_claim_dispatch_matches(
-                config,
-                worker,
-                task_map.get(str(worker.get("task_id") or "")),
-            )
-        elif not assignment_matches and alive:
-            assignment_matches = _helper_worker_runtime_assignment_is_valid(
-                config,
-                worker,
-                task_map,
-                now,
-            )
         accepted_dead_worker_transition = local_handoff_verified
         if (
             not accepted_dead_worker_transition
