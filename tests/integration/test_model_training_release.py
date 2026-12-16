@@ -4182,6 +4182,108 @@ def test_candidate_registration_excludes_a_concurrent_release(
             engine.close()
 
 
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+@pytest.mark.parametrize(
+    "release_type", [ReleaseType.FULL, ReleaseType.CANARY], ids=["full", "canary"]
+)
+def test_failed_retraining_between_gate_and_release_guard_blocks_the_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    durable: bool,
+    release_type: ReleaseType,
+) -> None:
+    """1.1.0 passes the first gate check; a retrain records FAILED before the guard."""
+    spec = MODEL_SPECS["forecastops"]
+    policy = default_model_performance_drift_policy()
+    loaded = _loaded(_raw_forecast_rows(80))
+    engine, service = _release_backend(tmp_path, durable)
+    repository = service.repository
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        for version in ("1.0.0", "1.1.0"):
+            prepare_candidate(service, version, decision_policy=policy)
+        _request_isolated_release(
+            service,
+            version="1.0.0",
+            release_type=ReleaseType.FULL,
+            rollback_target="1.0.0",
+            approval_id="approval-1.0.0",
+        )
+        approved = repository.get_backtest_receipt(spec.model_name, "1.0.0")
+        passed = repository.get_backtest_receipt(spec.model_name, "1.1.0")
+        assert approved.passed and passed.passed
+        candidate_before = repository.get_model_version(spec.model_name, "1.1.0")
+        failed: list[Any] = []
+        guard = repository.release_guard
+
+        @contextmanager
+        def retrain_then_guard(model_name: str, **kwargs: Any) -> Any:
+            # request_release has already admitted 1.1.0 on its PASSED receipt.
+            if not failed:
+                with pytest.raises(ModelReadyDataError, match="clean rows are below minimum 90"):
+                    _policy_application(service, loaded).train(
+                        spec=spec, version="1.1.0", bounds=loaded.bounds
+                    )
+                failed.append(repository.get_backtest_receipt(spec.model_name, "1.1.0"))
+            with guard(model_name, **kwargs) as revision:
+                yield revision
+
+        monkeypatch.setattr(repository, "release_guard", retrain_then_guard)
+        with pytest.raises(LearningHubError) as refused:
+            _request_isolated_release(
+                service,
+                version="1.1.0",
+                release_type=release_type,
+                rollback_target="1.0.0",
+                approval_id=f"approval-1.1.0-{release_type.value}",
+            )
+        monkeypatch.setattr(repository, "release_guard", guard)
+
+        # The interleaving happened: the FAILED receipt replaced the passing one.
+        assert len(failed) == 1
+        assert failed[0].status is ValidationStatus.FAILED
+        assert failed[0].receipt_id != passed.receipt_id
+        assert repository.get_backtest_receipt(spec.model_name, "1.1.0") == failed[0]
+        chain = [refused.value, refused.value.__cause__]
+        assert any("backtest gate failed" in str(error) for error in chain)
+        assert any("clean rows are below minimum 90" in str(error) for error in chain)
+
+        # Nothing was promoted: production, canary and the candidate are unchanged.
+        production = repository.get_alias(spec.model_name, ModelAlias.PRODUCTION)
+        assert production.version == "1.0.0"
+        assert production.monitoring_config["backtest_receipt_id"] == approved.receipt_id
+        assert repository.get_alias(spec.model_name, ModelAlias.CANARY) is None
+        assert repository.get_model_version(spec.model_name, "1.1.0").stage is (
+            candidate_before.stage
+        )
+        assert repository.get_backtest_receipt(spec.model_name, "1.0.0") == approved
+
+        # Rolling 1.1.0 back to 1.0.0 still binds the original approved receipt.
+        decision = _request_isolated_release(
+            service,
+            version="1.1.0",
+            release_type=ReleaseType.ROLLBACK,
+            rollback_target="1.0.0",
+            approval_id="approval-rollback",
+        )
+        production = repository.get_alias(spec.model_name, ModelAlias.PRODUCTION)
+        assert production.version == decision.to_version == "1.0.0"
+        assert production.monitoring_config["backtest_status"] == "PASSED"
+        assert (
+            production.monitoring_config["backtest_receipt_id"]
+            == decision.backtest_receipt_id
+            == approved.receipt_id
+        )
+        assert (
+            production.dataset_snapshot_id
+            == decision.dataset_snapshot_id
+            == approved.dataset_snapshot_id
+        )
+    finally:
+        if engine is not None:
+            engine.close()
+
+
 class _LosingTransport(FakeGcsTransport):
     """Accept uploads but lose every object of one artifact kind."""
 
