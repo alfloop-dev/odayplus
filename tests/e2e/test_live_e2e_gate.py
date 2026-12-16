@@ -2945,3 +2945,27 @@ def test_api_client_still_follows_a_same_origin_redirect(redirecting_api: Any) -
     assert result.status == 200
     assert result.payload == {"landed": True}
     assert collected == []
+
+
+def test_to_response_preserves_idempotency_replayed_without_leaking_cookies() -> None:
+    import email.message
+
+    headers = email.message.Message()
+    headers["Idempotency-Replayed"] = "true"
+    headers["Set-Cookie"] = "oday_session=secret-cookie; HttpOnly"
+    response = gate._to_response(201, headers, b'{"ok": true}')
+    assert response.headers == {"idempotency-replayed": "true"}
+    assert "set-cookie" not in response.headers
+    assert response.cookies == {"oday_session": "secret-cookie"}
+
+    multi = email.message.Message()
+    multi["Idempotency-Replayed"] = "false"
+    multi["Idempotency-Replayed"] = "true"
+    assert gate._to_response(201, multi, b"{}").headers == {"idempotency-replayed": "false, true"}
+
+    fresh = email.message.Message()
+    fresh["Idempotency-Replayed"] = "False"
+    assert gate._to_response(201, fresh, b"{}").headers == {"idempotency-replayed": "False"}
+
+    absent = email.message.Message()
+    assert gate._to_response(201, absent, b"{}").headers == {}
