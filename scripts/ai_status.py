@@ -6372,8 +6372,19 @@ def mark_handoffs_done_for_actor(state: dict[str, Any], task_id: str, actor: str
 HANDOFF_SUPERSEDED = "superseded"
 FORMER_REVIEW_HANDOFF_SOURCE = "former_review_submission"
 OWNER_TRANSFER_HANDOFF_SOURCE = "owner_transfer"
-# What the scheduler logs after moving a task to another owner.
-OWNER_TRANSFER_LOG_TYPES = frozenset({"task_reassigned", "task_owner_reassigned", "review_churn_reassigned"})
+REVIEWER_TRANSFER_HANDOFF_SOURCE = "reviewer_transfer"
+# The role a scheduler transfer handed over, and the source its handoff is settled by.
+ROLE_TRANSFER_HANDOFF_SOURCES = {
+    "owner": OWNER_TRANSFER_HANDOFF_SOURCE,
+    "reviewer": REVIEWER_TRANSFER_HANDOFF_SOURCE,
+}
+# What the scheduler logs after moving a task to another owner or reviewer, with
+# the actors it moved the role between.
+ROLE_TRANSFER_LOG_TYPES = frozenset({
+    "task_reassigned", "task_owner_reassigned", "task_reviewer_reassigned", "review_churn_reassigned",
+})
+# The one transfer it logs without those fields; its message names them.
+ASSIGNMENT_REPAIR_LOG_TYPE = "task_assignment_integrity_repaired"
 
 MERGE_GROUP_FAILURE_HANDOFF_REASON = "merge_group_failure"
 MERGE_GROUP_QUEUE_REF_PATTERN = re.compile(
@@ -7936,39 +7947,68 @@ def _matching_review_submission_events(
     ]
 
 
-def _recorded_as_owner_transfer(
+def _role_transfer_named_by(message: str, sender: str, target: str) -> str:
+    """The role a scheduler reassignment message says it moved from `sender` to `target`, or ""."""
+    old, new = re.escape(sender), re.escape(target)
+    for role, title in (("owner", "ownership"), ("reviewer", "review")):
+        if re.match(
+            rf"(?:Auto-reassigned {title} from {old} to {new} after "
+            rf"|Automatically reassigned {role} to {new} while {role} {old} is "
+            rf"|(?:Auto-reconciled task assignment integrity: |Auto-reassigned \S+ away from unavailable lane [^;]*; )"
+            rf"(?:[^.]*, )?{role} {old} -> {new}[,.])",
+            message,
+        ):
+            return role
+    # Only a review is moved for want of independence.
+    return "reviewer" if re.match(rf"Reassigned review to {new}: (?:reviewer )?{old} ", message) else ""
+
+
+def _recorded_role_transfer(
     task: dict[str, Any], handoff: dict[str, Any], logs: list[dict[str, Any]]
-) -> bool:
-    """Did the scheduler record sending `handoff` to hand its addressee the owner role?
+) -> str:
+    """The role the scheduler recorded handing `handoff`'s addressee when it sent it, or "".
 
     `persist_task_reassignment` writes one message into the handoff and into
-    `assignment_note`, in the write that records the takeover authorization;
-    its callers then log that message with the owners it moved the task
-    between. Either record names the role. Holding the owner seat before or
-    after does not: the same addressee may have been sent the work to review.
+    `assignment_note` in one write; its callers then log that message, with the
+    actors they moved the role between. Either record names the role: the event
+    by those actors, the note by the takeover authorization written with it or
+    by its own words, so a transfer stays provable once the log rotates. Holding
+    a seat before or after does not: the same addressee may have been sent the
+    work in another role.
     """
     message = handoff.get("message")
     sender = canonical_agent_name(handoff.get("from"))
     target = canonical_agent_name(handoff.get("to"))
     if not (message and sender and target) or handoff.get("reason"):
-        return False
+        return ""
+    for entry in logs:
+        if (
+            not isinstance(entry, dict)
+            or entry.get("task_id") != task.get("id")
+            or entry.get("message") != message
+        ):
+            continue
+        if entry.get("type") in ROLE_TRANSFER_LOG_TYPES:
+            for role in ROLE_TRANSFER_HANDOFF_SOURCES:
+                if (
+                    canonical_agent_name(entry.get(f"to_{role}")) == target
+                    and canonical_agent_name(entry.get(f"from_{role}")) == sender
+                ):
+                    return role
+        elif entry.get("type") == ASSIGNMENT_REPAIR_LOG_TYPE:
+            role = _role_transfer_named_by(message, sender, target)
+            if role:
+                return role
+    if task.get("assignment_note") != message:
+        return ""
     authorization = task.get("handoff_authorization")
     if (
         isinstance(authorization, dict)
-        and task.get("assignment_note") == message
         and canonical_agent_name(authorization.get("authorized_successor")) == target
         and canonical_agent_name(authorization.get("transferred_from")) == sender
     ):
-        return True
-    return any(
-        isinstance(entry, dict)
-        and entry.get("type") in OWNER_TRANSFER_LOG_TYPES
-        and entry.get("task_id") == task.get("id")
-        and entry.get("message") == message
-        and canonical_agent_name(entry.get("to_owner")) == target
-        and canonical_agent_name(entry.get("from_owner")) == sender
-        for entry in logs
-    )
+        return "owner"
+    return _role_transfer_named_by(message, sender, target)
 
 
 def former_review_handoff_gap(
@@ -8061,13 +8101,19 @@ def retire_superseded_assignment_handoffs(
     write that moves a task; this is that rule for `assign`. Which role a handoff
     was sent for is read from what recorded sending it, never from a seat its
     addressee held before, holds now or is leaving: the `review_submission` event
-    of the submission the task still carries, the scheduler's owner transfer, or
-    the merge_group failure the handoff itself names. It is closed only when its
-    addressee no longer holds that role, and a submitted one only when
-    `former_review_handoff_gap` finds nothing that contradicts the candidate the
-    current reviewer takes over. Without that evidence, because the log rotated
-    it out or because it names another candidate, the handoff stays as it is
-    and is reported as `unproven_handoffs` with the reason.
+    of the submission the task still carries, the scheduler's transfer of the
+    owner or reviewer role, or the merge_group failure the handoff itself names.
+    It is closed only when its addressee no longer holds that role, and a
+    submitted one only when `former_review_handoff_gap` finds nothing that
+    contradicts the candidate the current reviewer takes over.
+
+    Without that evidence, because the log rotated it out or because it names
+    another candidate, the handoff stays as it is and is reported as
+    `unproven_handoffs` with the reason, even when this very assignment replaced
+    its addressee: a submission whose event is gone looks exactly like an
+    ordinary handoff, and closing it would skip the candidate check. Staying
+    pending starts nobody: the launch gate drops a wake whose addressee no
+    longer holds the task.
 
     The replaced handoffs of a live holder, and those a merge_group recovery is
     judged by, are kept as `superseded` instead of closed: the record and its
@@ -8121,11 +8167,11 @@ def retire_superseded_assignment_handoffs(
         ):
             # Its producer addresses the reviewer, and the owner only without one.
             return "reviewer", MERGE_GROUP_FAILURE_HANDOFF_REASON
-        if (
-            recorded.get("role") == "owner" and recorded.get("source") == OWNER_TRANSFER_HANDOFF_SOURCE
-        ) or _recorded_as_owner_transfer(task, handoff, logs):
-            return "owner", OWNER_TRANSFER_HANDOFF_SOURCE
-        return "", ""
+        # A hold can outlive the log, so the source it was recorded with still counts.
+        role = recorded.get("role")
+        if role not in ROLE_TRANSFER_HANDOFF_SOURCES or recorded.get("source") != ROLE_TRANSFER_HANDOFF_SOURCES[role]:
+            role = _recorded_role_transfer(task, handoff, logs)
+        return (role, ROLE_TRANSFER_HANDOFF_SOURCES[role]) if role else ("", "")
 
     def former_review_gap(handoff: dict[str, Any]) -> str | None:
         gap = former_review_handoff_gap(task, handoff, state["handoffs"], logs)
@@ -8175,7 +8221,7 @@ def retire_superseded_assignment_handoffs(
         if source in {"", FORMER_REVIEW_HANDOFF_SOURCE} and not (recorded and held):
             gap = former_review_gap(handoff)
             if gap is not None and not source and not handoff.get("reason"):
-                gap = f"no recorded owner transfer sent it, and {gap}"
+                gap = f"no recorded role transfer sent it, and {gap}"
         if gap is not None:
             transfer_unsettled = transfer_unsettled or may_be_transfer
             if str(task.get("status") or "").strip().lower() == "review_approved":

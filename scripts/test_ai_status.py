@@ -8745,7 +8745,7 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
 
         It records an authorization only when the failed run had a workspace.
         """
-        message = f"Auto-reassigned ownership from {owner} to {new_owner}"
+        message = f"Auto-reassigned ownership from {owner} to {new_owner} after repeated {owner} quota terminal: 402"
         self.assertTrue(
             self.worker_failure_policy.persist_task_reassignment(
                 ai_status.status_runtime_config(),
@@ -9003,11 +9003,11 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             # roles: an owner moved to the review seat no longer takes over.
             "owner_becomes_reviewer": (to_old_owner, (self.NEW, self.OLD), True, None),
             # The seat its addressee is leaving does not say why it was sent.
-            "owner_replaced_unrecorded": (to_old_owner, (self.NEW, self.REVIEWER), False, "no recorded owner transfer"),
-            "owner_becomes_reviewer_unrecorded": (to_old_owner, (self.NEW, self.OLD), False, "no recorded owner transfer"),
-            "reviewer_replaced_unrecorded": (to_reviewer, (self.OLD, "Codex"), False, "no recorded owner transfer"),
-            "reviewer_becomes_owner_unrecorded": (to_reviewer, (self.REVIEWER, "Codex"), False, "no recorded owner transfer"),
-            "third_party": (self.handoff(self.OLD, "Codex"), (self.NEW, self.REVIEWER), False, "no recorded owner transfer"),
+            "owner_replaced_unrecorded": (to_old_owner, (self.NEW, self.REVIEWER), False, "no recorded role transfer"),
+            "owner_becomes_reviewer_unrecorded": (to_old_owner, (self.NEW, self.OLD), False, "no recorded role transfer"),
+            "reviewer_replaced_unrecorded": (to_reviewer, (self.OLD, "Codex"), False, "no recorded role transfer"),
+            "reviewer_becomes_owner_unrecorded": (to_reviewer, (self.REVIEWER, "Codex"), False, "no recorded role transfer"),
+            "third_party": (self.handoff(self.OLD, "Codex"), (self.NEW, self.REVIEWER), False, "no recorded role transfer"),
             # Still its addressee's role, so neither touched nor reported.
             "unchanged_reviewer": (to_reviewer, (self.NEW, self.REVIEWER), False, ""),
         }
@@ -9031,7 +9031,9 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
             ("authorization_outlives_the_event", True, True, None, True),
             ("event_without_authorization", False, False, None, True),
             ("event_after_a_later_reassignment_note", True, False, "Escalated to Human/Ops", True),
-            ("neither_record", False, True, None, False),
+            # Without a workspace there is no authorization, but the note still says what it moved.
+            ("note_outlives_the_event", False, True, None, True),
+            ("neither_record", False, True, "Escalated to Human/Ops", False),
             # The authorization alone names the pair, not this handoff.
             ("authorization_of_unnamed_handoff", True, True, "Escalated to Human/Ops", False),
         ):
@@ -9061,13 +9063,14 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                     kept["superseded_by_assignment"].pop("source")
                     self.edit_state(lambda state, _task, kept=kept: state.update(handoffs=[kept]))
                 self.write_workers({})
-                ai_status.LOG_FILE.write_text("", encoding="utf-8")
+                self.forget_events()
+                self.edit_state(lambda _state, task: task.update(assignment_note="Escalated to Human/Ops"))
                 state = self.assign(self.NEW)
                 self.assertEqual(self.pending(state), [] if sourced else [kept])
                 if not sourced:
                     (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
                     self.assertEqual(reported["status"], ai_status.HANDOFF_SUPERSEDED)
-                    self.assertIn("no recorded owner transfer", reported["reason"])
+                    self.assertIn("no recorded role transfer", reported["reason"])
                 self.assertEqual(self.replayed_handoff_targets(), [])
 
     def test_a_current_review_handoff_is_not_mistaken_for_a_left_behind_transfer(self) -> None:
@@ -9807,6 +9810,220 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
                             self.assertEqual(self.subject_handoffs(self.sync()), [sent])
                         reviews = [r for r in launched if r.reason == "review_ready_dispatch"]
                         self.assertEqual(self.launched_agents(reviews), [self.CURRENT] if restored else [])
+
+    # -- a reviewer the scheduler itself replaced ------------------------------
+
+    STANDIN = "Antigravity4"
+
+    def reviewer_failover(self, to: str = STANDIN, *, producer: str = "failover") -> dict[str, Any]:
+        """The scheduler's own reviewer replacement: its write, its message and its event."""
+        sv, config = self.supervisor, ai_status.status_runtime_config()
+        status = ai_status.load_state()
+        before, former = self.pending(status), self.task(status)["reviewer"]
+        if producer == "failover":
+            def paused(_config: Any, _state: Any, agent_id: str, *_args: Any) -> str | None:
+                return None if sv.display_name_for(config, agent_id) == to else "account pool is cooldown"
+
+            with mock.patch.object(sv, "agent_auto_dispatch_block_reason", side_effect=paused):
+                self.assertTrue(sv.reassign_unavailable_reviewers(config, {"workers": {}}, status))
+        else:
+            with (
+                mock.patch.object(
+                    sv, "task_assignment_integrity_issues", return_value=["reviewer_unavailable:disabled"]
+                ),
+                mock.patch.object(sv, "first_viable_agent", return_value=to),
+            ):
+                self.assertTrue(sv.normalize_task_assignment_integrity(config, {}, status, self.task(status)))
+        state = ai_status.load_state()
+        self.assertEqual((self.task(state)["status"], self.task(state)["reviewer"]), ("review", to))
+        (sent,) = [h for h in self.pending(state) if h not in before]
+        self.assertEqual((sent["from"], sent["to"], sent["status"]), (former, to, "pending"))
+        self.assertEqual(ai_status.load_logs()[-1]["message"], sent["message"])
+        return sent
+
+    def forget_events(self) -> None:
+        ai_status.LOG_FILE.write_text("", encoding="utf-8")
+
+    def settled_transfer(self, sent: dict[str, Any], replaced_by: str = CURRENT) -> dict[str, Any]:
+        return {
+            **self.held(sent, "reviewer", replaced_by, source=ai_status.REVIEWER_TRANSFER_HANDOFF_SOURCE),
+            "status": "done", "resolved_at": "2026-12-14T14:00:00Z",
+        }
+
+    def test_a_recorded_reviewer_transfer_wakes_only_the_reviewer_assigned_after_it(self) -> None:
+        """The shape the live board held: failover handed the review on, then `assign` replaced that reviewer."""
+        for producer, event in (("failover", "task_reviewer_reassigned"), ("repair", "task_assignment_integrity_repaired")):
+            for left_behind in (False, True):
+                for record in ("event_and_note", "event_only", "note_only"):
+                    with self.subTest(producer=producer, left_behind=left_behind, record=record):
+                        self.fresh()
+                        self.submitted()
+                        sent = self.reviewer_failover(producer=producer)
+                        self.assertEqual(ai_status.load_logs()[-1]["type"], event)
+                        if record == "event_only":
+                            self.edit_state(lambda _s, task: task.update(assignment_note="Escalated to Human/Ops"))
+                        if record == "note_only":
+                            self.forget_events()
+                        if left_behind:
+                            self.older_assign("Claude", self.CURRENT)
+                            self.assertEqual(self.pending(self.sync()), [sent])
+
+                        config = self.scan_config()
+                        config["events"]["enqueue_runtime_events"] = True
+                        runtime = self.runtime_state.load_runtime_state(config)
+                        launched: list[Any] = []
+                        for round_ in range(3):
+                            state = self.assign("Claude", self.CURRENT)
+                            entry = [e for e in ai_status.load_logs() if e["type"] == "assign"][-1]
+                            self.assertNotIn("unproven_handoffs", entry)
+                            self.assertEqual("superseded_handoffs" in entry, round_ == 0)
+                            self.assertEqual(self.pending(state), [])
+                            self.assertEqual(self.subject_handoffs(self.sync())[-1], self.settled_transfer(sent))
+                            self.assertEqual(self.replayed_handoff_targets(), [])
+                            self.tick(config, runtime, launched)
+                        restarted = json.loads(json.dumps(runtime))
+                        for key in ("initialized_at", "tasks", "pending_handoff_keys", "seen_event_keys"):
+                            restarted.pop(key, None)
+                        for _round in range(2):
+                            self.sync()
+                            self.tick(config, restarted, launched, replay=True)
+                        self.assertEqual(self.launched_agents(launched), [self.CURRENT])
+                        self.assertEqual(self.task()["review_submission"]["remote_sha"], self.head)
+
+    def test_a_reviewer_transfer_is_only_settled_by_a_record_of_this_transfer(self) -> None:
+        def event(**fields: Any) -> Any:
+            def edit() -> None:
+                entries = [
+                    {**e, **fields} if e["type"] == "task_reviewer_reassigned" else e for e in ai_status.load_logs()
+                ]
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+            return edit
+
+        for name, edit in {
+            "no_record": self.forget_events,
+            "another_task": event(task_id="ODP-OTHER"),
+            "another_message": event(message="Automatically reassigned reviewer"),
+            "another_addressee": event(to_reviewer="Antigravity5"),
+            "another_sender": event(from_reviewer="Antigravity5"),
+            "another_type": event(type="note"),
+        }.items():
+            with self.subTest(case=name):
+                self.fresh()
+                self.submitted()
+                sent = self.reviewer_failover()
+                self.edit_state(lambda _s, task: task.update(assignment_note="Escalated to Human/Ops"))
+                edit()
+                config = self.scan_config()
+                runtime = self.runtime_state.load_runtime_state(config)
+                launched: list[Any] = []
+                for replay in (False, False, True):
+                    self.assertEqual(self.pending(self.assign("Claude", self.CURRENT)), [sent])
+                    (reported,) = ai_status.load_logs()[-1]["unproven_handoffs"]
+                    self.assertIn("no recorded role transfer", reported["reason"])
+                    self.sync()
+                    # Kept as evidence, not as work: its addressee holds no role to start in.
+                    self.tick(config, runtime, launched, replay=replay)
+                self.assertEqual(self.launched_agents(launched), [self.CURRENT])
+
+    def test_the_transferred_reviewer_keeps_the_handoff_until_replaced(self) -> None:
+        self.submitted()
+        sent = self.reviewer_failover()
+        for owner in ("Claude", "Codex2"):  # another owner is not another reviewer
+            self.assertEqual(self.pending(self.assign(owner, self.STANDIN)), [sent])
+            self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+        # The owner seat is not the role it was sent for.
+        self.assertEqual(self.pending(self.assign(self.STANDIN, self.CURRENT)), [])
+        self.assertEqual(self.subject_handoffs(ai_status.load_state())[-1], self.settled_transfer(sent))
+
+    def test_a_reviewer_transfer_never_vouches_for_a_submitted_handoff(self) -> None:
+        """Beside a settled transfer the submission still has to match the candidate and its reviewer."""
+        for rotated in (False, True):
+            with self.subTest(submission_event_rotated_out=rotated):
+                self.fresh()
+                submitted = self.left_behind()
+                transfer = self.reviewer_failover()
+                if rotated:
+                    self.forget_events()
+                # Every save keeps only the newest of two pending handoffs, so judge both in one state.
+                state = ai_status.load_state()
+                state["handoffs"] = [dict(submitted), dict(transfer)]
+                previous = dict(self.task(state))
+                self.task(state).update(reviewer=self.CURRENT)
+
+                def retire(state: dict[str, Any] = state, previous: dict[str, Any] = previous) -> dict[str, Any]:
+                    return ai_status.retire_superseded_assignment_handoffs(
+                        state, self.task(state), previous=previous, actor="Orchestrator",
+                        timestamp="2026-12-14T14:00:00Z",
+                    )
+
+                with mock.patch.object(ai_status, "resolve_task_sha", return_value="2" * 40):
+                    for _round in range(2):
+                        (reported,) = retire()["unproven_handoffs"]
+                        self.assertEqual(state["handoffs"], [submitted, self.settled_transfer(transfer)])
+                        self.assertEqual(reported["to"], self.FORMER)
+                        self.assertIn("holds 0 review" if rotated else "2" * 12, reported["reason"])
+                retire()
+                self.assertEqual(self.pending(state), [submitted] if rotated else [])
+
+    def test_a_reviewer_transfer_held_by_a_live_run_settles_after_its_records_are_gone(self) -> None:
+        self.submitted()
+        sent = self.reviewer_failover()
+        self.write_workers({"r": {"task_id": self.TASK_ID, "logical_agent_id": self.STANDIN.lower(),
+                                  "provider": self.STANDIN.lower(), "status": "running", "pid": os.getpid()}})
+        held = self.held(sent, "reviewer", self.CURRENT, source=ai_status.REVIEWER_TRANSFER_HANDOFF_SOURCE)
+        self.assertEqual(self.pending(self.assign("Claude", self.CURRENT)), [held])
+        self.assertEqual(self.replayed_handoff_targets(), [])
+        # Regaining the review makes it current again, and losing it supersedes it again.
+        self.assertEqual(self.pending(self.assign("Claude", self.STANDIN)), [sent])
+        self.assertEqual(self.pending(self.assign("Claude", self.CURRENT)), [held])
+        self.write_workers({})
+        self.forget_events()
+        self.edit_state(lambda _s, task: task.update(assignment_note="Escalated to Human/Ops"))
+        self.assertEqual(self.pending(self.assign("Claude", self.CURRENT)), [])
+        self.assertEqual(self.subject_handoffs(ai_status.load_state())[-1], self.settled_transfer(sent))
+
+    def test_a_reviewer_transfer_beside_a_merge_group_cause_is_held_not_closed(self) -> None:
+        """Closing it would make an ambiguous record the one licensed recovery."""
+        self.submitted()
+        sent = self.reviewer_failover()
+        cause = self.handoff(
+            "Claude", self.CURRENT, reason=ai_status.MERGE_GROUP_FAILURE_HANDOFF_REASON, run_id=7,
+            queue_ref="refs/heads/gh-readonly-queue/dev/pr-4242-" + "3" * 40, head_sha="2" * 40,
+            pr_number=4242, source_head=self.head,
+        )
+        self.edit_state(lambda state, task: (
+            task.update(merge_route={"head": self.head, "pr_number": 4242, "at": "2026-12-14T12:00:00Z"}),
+            state["handoffs"].append(dict(cause)),
+        ))
+        state = self.assign("Claude", self.CURRENT)
+        held = self.held(sent, "reviewer", self.CURRENT, source=ai_status.REVIEWER_TRANSFER_HANDOFF_SOURCE)
+        self.assertEqual(self.pending(state), [held, cause])
+        self.assertIsNone(ai_status.merge_group_recovery_cause(self.task(state), state["handoffs"]))
+
+    def test_a_transfer_message_names_only_the_role_and_actors_it_moved(self) -> None:
+        repaired = "Auto-reconciled task assignment integrity: "
+        unavailable = "Auto-reassigned ODP-X-1 away from unavailable lane Pi, Codex; "
+        for message, role in (
+            ("Reassigned review to Codex2: reviewer Codex is itself a source author, so a different pool.", "reviewer"),
+            ("Reassigned review to Codex2: Codex shares account pool with owner Pi, so a different pool.", "reviewer"),
+            ("Automatically reassigned reviewer to Codex2 while reviewer Codex is dispatch-paused: cooldown", "reviewer"),
+            ("Auto-reassigned review from Codex to Codex2 after repeated Codex quota terminal: 402", "reviewer"),
+            (f"{repaired}reviewer Codex -> Codex2.", "reviewer"),
+            (f"{repaired}owner Codex -> Codex2, reviewer Pi -> Claude.", "owner"),
+            (f"{unavailable}owner Codex -> Codex2, reviewer Codex2 -> Codex. No gate remains.", "owner"),
+            (f"{unavailable}reviewer Codex -> Codex2.", "reviewer"),
+            ("Automatically reassigned owner to Codex2 while owner Codex is dispatch-paused: cooldown", "owner"),
+            ("Auto-reassigned ownership from Codex to Codex2 after 2 reviewer reopens.", "owner"),
+            # Other actors, a longer name, and the same words quoted by somebody else.
+            (f"{repaired}reviewer Codex2 -> Codex.", ""),
+            (f"{repaired}reviewer Codex -> Codex21.", ""),
+            ("Auto-reassigned review from Codex to Codex21 after repeated quota", ""),
+            ("Reassigned review to Codex2: Codex2 shares account pool with owner Pi", ""),
+            ("Please look: reviewer Codex -> Codex2.", ""),
+            ("Auto-reassigned ownership from Pi to Claude after 402: reviewer Codex -> Codex2.", ""),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(ai_status._role_transfer_named_by(message, "Codex", "Codex2"), role)
 
     def test_a_directly_replaced_reviewer_is_judged_like_a_left_behind_one(self) -> None:
         """Leaving the review seat in this very assignment proves neither the head nor the successor."""
