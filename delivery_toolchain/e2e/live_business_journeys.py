@@ -173,6 +173,8 @@ PRICEOPS_DEFAULT_REASONS: Mapping[str, str] = {
     "optimize": "constrained price optimization",
     "activate": "price treatment executed",
 }
+#: apps/api/app/routes/netplan.py default submit reason when omitted/blank.
+NETPLAN_SUBMIT_DEFAULT_REASON = "submitted for network planning approval"
 #: ``ApprovalRecord.to_dict`` of modules/priceops/domain/pricing.py: the root of
 #: the approve response and one row of the plan's served ``approvals``.
 PRICEOPS_APPROVAL_FIELDS = (
@@ -1259,6 +1261,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
             ),
         ),
         state_paths=(
+            "correlation_id",
             "status",
             "status_history",
             "options_by_entity",
@@ -2137,58 +2140,130 @@ def netplan_approvals_history_valid(
     )
 
 
-def _netplan_status_transition_valid(
-    row: Any, *, from_status: str, to_status: str
-) -> bool:
-    """Validate one ``StatusTransition.to_dict()`` entry from ``domain/planning.py``."""
-
-    return (
-        isinstance(row, dict)
-        and row.get("from_status") == from_status
-        and row.get("to_status") == to_status
-        and _nonempty_str(row.get("actor"))
-        and isinstance(row.get("reason"), str)
-        and _parse_aware_datetime(row.get("occurred_at")) is not None
-        and _nonempty_str(row.get("correlation_id"))
-    )
+def _netplan_submit_reason(writes: Mapping[str, Mapping[str, Any]]) -> str:
+    raw = _as_dict(_as_dict(writes.get("submit")).get("body")).get("reason")
+    return raw.strip() if isinstance(raw, str) and raw.strip() else NETPLAN_SUBMIT_DEFAULT_REASON
 
 
-def netplan_approved_transition_valid(
-    before_history: Any,
-    after_history: Any,
+def _netplan_transition_matches(
+    row: Any,
     *,
-    approval: Mapping[str, Any],
+    from_status: str,
+    to_status: str,
+    actor: Any,
+    correlation_id: Any,
+    reason: str | None = None,
+    reason_digest: Any = None,
+    occurred_at: Any = None,
 ) -> bool:
-    """Validate draft->solved->pending_approval->approved transitions against ``approval``."""
+    """Validate one ``StatusTransition.to_dict()`` entry against exact actor/reason/time/correlation."""
 
-    if not _object_rows(before_history) or not _object_rows(after_history):
+    if not isinstance(row, dict):
         return False
-    if len(after_history) != len(before_history) + 3:
+    if row.get("from_status") != from_status or row.get("to_status") != to_status:
         return False
-    if not _same_json(after_history[: len(before_history)], before_history):
+    if _canonical_uuid(actor) is None or row.get("actor") != actor:
         return False
-    solved_move, submit_move, approve_move = after_history[len(before_history) :]
-    if not (
-        _netplan_status_transition_valid(solved_move, from_status="draft", to_status="solved")
-        and _netplan_status_transition_valid(
-            submit_move, from_status="solved", to_status="pending_approval"
-        )
-        and _netplan_status_transition_valid(
-            approve_move, from_status="pending_approval", to_status="approved"
-        )
+    if not _nonempty_str(correlation_id) or row.get("correlation_id") != correlation_id:
+        return False
+    row_reason = row.get("reason")
+    if not _nonempty_str(row_reason):
+        return False
+    if reason is not None and row_reason != reason:
+        return False
+    if reason_digest is not None and (
+        not isinstance(reason_digest, str)
+        or not bool(DIGEST_PATTERN.fullmatch(reason_digest))
+        or outcome_content_digest({"reason": row_reason}) != reason_digest
     ):
         return False
+    row_time = _parse_aware_datetime(row.get("occurred_at"))
+    if row_time is None:
+        return False
+    if occurred_at is not None:
+        expected_time = _parse_aware_datetime(occurred_at)
+        if expected_time is None or row_time != expected_time:
+            return False
+    return True
+
+
+def netplan_status_history_valid(
+    *,
+    stage: str,
+    before_history: Any,
+    solved_history: Any,
+    submitted_history: Any = None,
+    after_history: Any = None,
+    scenario_correlation_id: Any,
+    primary_actor: Any,
+    solve_reason_digest: Any,
+    solve_completed_at: Any,
+    submit_reason_digest: Any = None,
+    approval: Mapping[str, Any] | None = None,
+    approver_actor: Any = None,
+) -> bool:
+    """Shared NetPlan status_history validator across runner stages and gate verification."""
+
+    if stage not in {"solved", "submitted", "approved"}:
+        return False
+    if not _object_rows(before_history) or not _object_rows(solved_history):
+        return False
+    if len(solved_history) != len(before_history) + 1:
+        return False
+    if not _same_json(solved_history[:-1], before_history):
+        return False
+    if not _netplan_transition_matches(
+        solved_history[-1],
+        from_status="draft",
+        to_status="solved",
+        actor=primary_actor,
+        correlation_id=scenario_correlation_id,
+        reason_digest=solve_reason_digest,
+        occurred_at=solve_completed_at,
+    ):
+        return False
+    if stage == "solved":
+        return True
+    if not _object_rows(submitted_history):
+        return False
+    if len(submitted_history) != len(solved_history) + 1:
+        return False
+    if not _same_json(submitted_history[:-1], solved_history):
+        return False
+    if not _netplan_transition_matches(
+        submitted_history[-1],
+        from_status="solved",
+        to_status="pending_approval",
+        actor=primary_actor,
+        correlation_id=scenario_correlation_id,
+        reason_digest=submit_reason_digest,
+    ):
+        return False
+    if stage == "submitted":
+        return True
+    if not isinstance(approval, Mapping) or not _object_rows(after_history):
+        return False
+    if len(after_history) != len(submitted_history) + 1:
+        return False
+    if not _same_json(after_history[:-1], submitted_history):
+        return False
     actor_id = approval.get("actor_id")
-    reason = approval.get("reason")
-    decided_at = _parse_aware_datetime(approval.get("decided_at"))
-    approved_at = _parse_aware_datetime(approve_move.get("occurred_at"))
-    return (
-        _canonical_uuid(actor_id) is not None
-        and approve_move.get("actor") == actor_id
-        and _nonempty_str(reason)
-        and approve_move.get("reason") == reason
-        and decided_at is not None
-        and approved_at == decided_at
+    approval_reason = approval.get("reason")
+    decided_at = approval.get("decided_at")
+    if _canonical_uuid(actor_id) is None or actor_id == primary_actor:
+        return False
+    if approver_actor is not None and actor_id != approver_actor:
+        return False
+    if not _nonempty_str(approval_reason) or _parse_aware_datetime(decided_at) is None:
+        return False
+    return _netplan_transition_matches(
+        after_history[-1],
+        from_status="pending_approval",
+        to_status="approved",
+        actor=actor_id,
+        correlation_id=scenario_correlation_id,
+        reason=approval_reason,
+        occurred_at=decided_at,
     )
 
 
@@ -2580,6 +2655,7 @@ def netplan_draft_admissible(state: Mapping[str, Any], store_id: Any) -> bool:
 
     return (
         state.get("status") == "draft"
+        and _nonempty_str(state.get("correlation_id"))
         and _netplan_options_by_entity_valid(state.get("options_by_entity"), store_id)
         and _netplan_approval_ids(state.get("approvals")) is not None
         and _object_rows(state.get("status_history"))
@@ -4107,10 +4183,7 @@ class JourneyScope:
                     else None
                 ),
                 "submit_reason_digest": outcome_content_digest({
-                    "reason": str(
-                        _as_dict(_as_dict(self.writes.get("submit")).get("body")).get("reason")
-                        or "submitted for network planning approval"
-                    ).strip()
+                    "reason": _netplan_submit_reason(self.writes)
                 }) if self.journey_id == "expansion" else None,
                 "approval_reason_digest": outcome_content_digest({
                     "reason": _as_dict(_as_dict(self.writes.get("decide")).get("body")).get("reason")
@@ -6317,10 +6390,12 @@ class JourneyRunner:
                 solved_approval_ids = _netplan_approval_ids(canonical.payload.get("approvals"))
                 before_history = self.before_payload.get("status_history")
                 solved_history = canonical.payload.get("status_history")
+                outcomes = _as_dict(self.scope.as_receipt().get("authorized_outcomes"))
                 if not self.result.check(
                     not canonical.failed and canonical.status == 200
                     and not find_surrogate_values(canonical.payload)
                     and canonical.payload.get("status") == "solved"
+                    and canonical.payload.get("correlation_id") == self.before_payload.get("correlation_id")
                     and _netplan_options_by_entity_valid(
                         canonical.payload.get("options_by_entity"),
                         self.scope.records.get("rebalance_store_id"),
@@ -6354,15 +6429,15 @@ class JourneyRunner:
                     )
                     and before_approval_ids is not None
                     and solved_approval_ids == before_approval_ids
-                    and _object_rows(before_history)
-                    and _object_rows(solved_history)
-                    and len(solved_history) == len(before_history) + 1
-                    and _same_json(solved_history[:-1], before_history)
-                    and _netplan_status_transition_valid(
-                        solved_history[-1], from_status="draft", to_status="solved"
+                    and netplan_status_history_valid(
+                        stage="solved",
+                        before_history=before_history,
+                        solved_history=solved_history,
+                        scenario_correlation_id=self.before_payload.get("correlation_id"),
+                        primary_actor=self.scope.account_ids.get("primary"),
+                        solve_reason_digest=outcomes.get("solve_reason_digest"),
+                        solve_completed_at=completed_at,
                     )
-                    and _parse_aware_datetime(solved_history[-1].get("occurred_at"))
-                    == _parse_aware_datetime(completed_at)
                     and dig(canonical.payload, "solve.solved_at") == completed_at,
                     "write:solve:fresh_projection", "projection must match this fresh canonical solve",
                     "disclosure",
@@ -6397,6 +6472,9 @@ class JourneyRunner:
                 self.result.captured["solved_approvals"] = copy.deepcopy(
                     canonical.payload["approvals"]
                 )
+                self.result.captured["solved_history"] = copy.deepcopy(
+                    canonical.payload["status_history"]
+                )
             if self.spec.journey_id == "expansion" and step.name == "submit":
                 submit_markers = [
                     *find_surrogate_values(payload),
@@ -6411,9 +6489,24 @@ class JourneyRunner:
                     "data-binding",
                 ):
                     return False
+                outcomes = _as_dict(self.scope.as_receipt().get("authorized_outcomes"))
                 if (
                     ("feature_version" in payload and payload.get("feature_version") != self.captured.get("scenario_feature_version"))
                     or ("solver_version" in payload and payload.get("solver_version") != self.captured.get("scenario_solver_version"))
+                    or (
+                        "status_history" in payload
+                        and not netplan_status_history_valid(
+                            stage="submitted",
+                            before_history=self.before_payload.get("status_history"),
+                            solved_history=self.result.captured.get("solved_history"),
+                            submitted_history=payload.get("status_history"),
+                            scenario_correlation_id=self.before_payload.get("correlation_id"),
+                            primary_actor=self.scope.account_ids.get("primary"),
+                            solve_reason_digest=outcomes.get("solve_reason_digest"),
+                            solve_completed_at=self.captured.get("solve_completed_at"),
+                            submit_reason_digest=outcomes.get("submit_reason_digest"),
+                        )
+                    )
                     or (
                         "options_by_entity" in payload
                         and (
@@ -6478,6 +6571,7 @@ class JourneyRunner:
                     and submitted.status == 200
                     and not find_surrogate_values(submitted.payload)
                     and submitted.payload.get("status") == "pending_approval"
+                    and submitted.payload.get("correlation_id") == self.before_payload.get("correlation_id")
                     and _netplan_options_by_entity_valid(
                         submitted.payload.get("options_by_entity"),
                         self.scope.records.get("rebalance_store_id"),
@@ -6518,17 +6612,16 @@ class JourneyRunner:
                     )
                     and solved_approval_ids is not None
                     and submitted_approval_ids == solved_approval_ids
-                    and _object_rows(before_history)
-                    and _object_rows(submitted_history)
-                    and len(submitted_history) == len(before_history) + 2
-                    and _same_json(submitted_history[: len(before_history)], before_history)
-                    and _netplan_status_transition_valid(
-                        submitted_history[-2], from_status="draft", to_status="solved"
-                    )
-                    and _netplan_status_transition_valid(
-                        submitted_history[-1],
-                        from_status="solved",
-                        to_status="pending_approval",
+                    and netplan_status_history_valid(
+                        stage="submitted",
+                        before_history=before_history,
+                        solved_history=self.result.captured.get("solved_history"),
+                        submitted_history=submitted_history,
+                        scenario_correlation_id=self.before_payload.get("correlation_id"),
+                        primary_actor=self.scope.account_ids.get("primary"),
+                        solve_reason_digest=outcomes.get("solve_reason_digest"),
+                        solve_completed_at=completed_at,
+                        submit_reason_digest=outcomes.get("submit_reason_digest"),
                     )
                     and all(
                         dig(submitted.payload, f"approval_disclosure_readiness.{key}")
@@ -6548,6 +6641,9 @@ class JourneyRunner:
                     return False
                 self.result.captured["submitted_approvals"] = copy.deepcopy(
                     submitted.payload["approvals"]
+                )
+                self.result.captured["submitted_history"] = copy.deepcopy(
+                    submitted.payload["status_history"]
                 )
             if self.spec.journey_id == "expansion" and step.name == "decide":
                 decide_markers = [
@@ -6999,12 +7095,23 @@ class JourneyRunner:
         same = _object_rows(durable_rows) and len(written) == len(durable) == 1 and all(
             _present(written[0].get(key)) and written[0].get(key) == durable[0].get(key) for key in keys
         )
+        outcomes = _as_dict(self.scope.as_receipt().get("authorized_outcomes"))
         authentic = not is_approval or (
             same
-            and netplan_approved_transition_valid(
-                self.before_payload.get("status_history"),
-                payload.get("status_history"),
+            and payload.get("correlation_id") == self.before_payload.get("correlation_id")
+            and netplan_status_history_valid(
+                stage="approved",
+                before_history=self.before_payload.get("status_history"),
+                solved_history=self.result.captured.get("solved_history"),
+                submitted_history=self.result.captured.get("submitted_history"),
+                after_history=payload.get("status_history"),
+                scenario_correlation_id=self.before_payload.get("correlation_id"),
+                primary_actor=self.scope.account_ids.get("primary"),
+                solve_reason_digest=outcomes.get("solve_reason_digest"),
+                solve_completed_at=self.captured.get("solve_completed_at"),
+                submit_reason_digest=outcomes.get("submit_reason_digest"),
                 approval=durable[0],
+                approver_actor=self.scope.account_ids.get("approver"),
             )
             and durable[0].get("authentic_approval_verified") is True
             # POST and GET serialize the same stored ApprovalRecord.
@@ -9184,10 +9291,20 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 not find_netplan_simulated_lease_markers(pre_state)
                 and not find_netplan_simulated_lease_markers(post_state)
                 and not find_netplan_simulated_lease_markers(captures)
-                and netplan_approved_transition_valid(
-                    pre_state.get("status_history"),
-                    post_state.get("status_history"),
+                and post_state.get("correlation_id") == pre_state.get("correlation_id")
+                and netplan_status_history_valid(
+                    stage="approved",
+                    before_history=pre_state.get("status_history"),
+                    solved_history=captures.get("solved_history"),
+                    submitted_history=captures.get("submitted_history"),
+                    after_history=post_state.get("status_history"),
+                    scenario_correlation_id=pre_state.get("correlation_id"),
+                    primary_actor=accounts.get("primary"),
+                    solve_reason_digest=outcomes.get("solve_reason_digest"),
+                    solve_completed_at=solved_at,
+                    submit_reason_digest=outcomes.get("submit_reason_digest"),
                     approval=row,
+                    approver_actor=accounts.get("approver"),
                 )
                 and _nonempty_str(captures.get("solve_workflow_audit_id"))
                 and netplan_draft_admissible(pre_state, records.get("rebalance_store_id"))

@@ -3847,6 +3847,7 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
                 self.actual_solve_model_version = actual_solve.model_version
                 self.modelled_classes = list(actual_solve.result.modelled_constraint_classes)
                 self.unmodelled_classes = list(actual_solve.result.unmodelled_constraint_classes)
+                self.scenario["correlation_id"] = scenario.correlation_id
                 self.scenario["model_version"] = scenario.model_version
                 self.scenario["feature_version"] = scenario.feature_version
                 self.scenario["solver_version"] = scenario.solver_version
@@ -4329,6 +4330,17 @@ def test_franchise_contract_matches_real_shell_service() -> None:
 
 # ODP-FULL-ACCEPTANCE-CALLER-261021: OFFLINE subprocess controls of the original
 # Bash caller, gate CLI, runtime checks and six-journey verifier. No live proof.
+_DEPLOY_GATE_BASE_RECEIPT: dict[str, Any] | None = None
+
+
+def _base_deploy_gate_receipt() -> dict[str, Any]:
+    global _DEPLOY_GATE_BASE_RECEIPT
+    if _DEPLOY_GATE_BASE_RECEIPT is None:
+        receipt, _, _ = run()  # Existing six-journey OFFLINE producer/HTTP doubles.
+        _DEPLOY_GATE_BASE_RECEIPT = receipt
+    return deepcopy(_DEPLOY_GATE_BASE_RECEIPT)
+
+
 def _run_original_final_deploy_gate(
     tmp_path: Path,
     *,
@@ -4354,20 +4366,20 @@ def _run_original_final_deploy_gate(
         if line.startswith("export ODP_RELEASE_MANIFEST_DIGEST=")
     )
 
-    receipt, _, _ = run()  # Existing six-journey OFFLINE producer/HTTP doubles.
     receipt_path = tmp_path / "offline six journey receipt.json"
-    if receipt_case == "other-sha":
-        receipt["source_sha"] = receipt["release"]["release_sha"] = "c" * 40
-    elif receipt_case == "other-digest":
-        receipt["release"]["manifest_digest"] = "sha256:" + "0" * 64
-    elif receipt_case == "missing-journey":
-        receipt["journeys"].pop("franchise")
-    elif receipt_case == "offline-marker":
-        receipt["offline_fixture"] = True
-    if receipt_case not in {"missing-env", "missing-file"}:
-        receipt_path.write_text(
-            "{malformed" if receipt_case == "malformed" else json.dumps(reseal(receipt))
-        )
+    if receipt_case == "malformed":
+        receipt_path.write_text("{malformed")
+    elif receipt_case not in {"missing-env", "missing-file"}:
+        receipt = _base_deploy_gate_receipt()
+        if receipt_case == "other-sha":
+            receipt["source_sha"] = receipt["release"]["release_sha"] = "c" * 40
+        elif receipt_case == "other-digest":
+            receipt["release"]["manifest_digest"] = "sha256:" + "0" * 64
+        elif receipt_case == "missing-journey":
+            receipt["journeys"].pop("franchise")
+        elif receipt_case == "offline-marker":
+            receipt["offline_fixture"] = True
+        receipt_path.write_text(json.dumps(reseal(receipt)))
 
     # The bridge replaces only network/worker boundaries with existing doubles.
     # It executes the original gate main/evaluator/verifier/exit rule unchanged.
@@ -4383,19 +4395,22 @@ root = Path(os.environ["PYTHONPATH"])
 sys.path.insert(0, str(root))
 import importlib.util
 
-spec = importlib.util.spec_from_file_location(
-    "offline_original_deploy_gate_fixtures", root / "tests/e2e/test_live_business_journeys.py"
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+fixtures = load_mod(
+    "offline_original_deploy_gate_fixtures", root / "tests/e2e/test_live_e2e_gate.py"
 )
-module = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = module
-spec.loader.exec_module(module)
-fixtures = module.fixtures
 gate = fixtures.gate
 profile = os.environ.get("ODP_RELEASE_PROFILE", "full") or "full"
 web = fixtures.passing_web_http()
 routes = fixtures.live_routes()
 if profile in {"core-ops", "dev-admin"}:
-    limited = module._load(
+    limited = load_mod(
         "offline_original_limited_gate_fixtures", root / "tests/e2e/test_live_e2e_gate_dev_admin.py"
     )
     if profile == "core-ops":
@@ -4447,14 +4462,16 @@ ROLLBACK_ARMED=true
 SCHEDULER_ROLLBACK_ARMED=true
 release_recovery_mode() { printf 'rollback'; }
 cleanup() { printf 'cleanup committed=%s\n' "$DEPLOYMENT_COMMITTED" >> "$TEST_EVENTS"; }
-run_locked_python() { "$TEST_PYTHON" -B "$TEST_GATE_DRIVER" "$@"; }
+run_locked_python() { "$TEST_PYTHON" "$TEST_GATE_DRIVER" "$@"; }
 '''
     harness += actual_trap + "\n" + digest_export + "\n" + actual_caller
     harness += '\nprintf "commit reached\\n" >> "$TEST_EVENTS"\n'
+    pycache_dir = tmp_path.parent / "deploy-gate-pycache"
+    pycache_dir.mkdir(parents=True, exist_ok=True)
     environment = {
         "PATH": os.defpath,
         "PYTHONPATH": str(ROOT),
-        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(pycache_dir),
         "TMPDIR": str(tmp_path),
         "TEST_PYTHON": sys.executable,
         "TEST_GATE_DRIVER": str(driver),

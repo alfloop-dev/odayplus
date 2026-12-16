@@ -46,11 +46,13 @@ def test_relabelled_full_scope_cannot_arm_simulated_execution(asserted_proof: st
             "preflight:business_invitation", "preflight:business_store_scope",
         }
         assert "pure administrators only" in row["blockers"][2]["detail"]
+    assert fixtures.failing_checks(receipt)
     report = fixtures.gate_report(receipt)
     assert report["ok"] is True  # Offline platform fixture, not business proof.
     assert report["full_acceptance"]["evidence_class"] == "SIMULATED"
     assert report["full_acceptance"]["journeys"] == {j: "BLOCKED" for j in fixtures.bj.JOURNEY_IDS}
     assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["full_acceptance"]["status"] != "PASSED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is False
 
 
@@ -154,7 +156,11 @@ def test_simulated_does_not_admit_dev_admin_or_bypass_any_request_guard() -> Non
     assert web.calls == api.calls == []
     assert all(row["first_failure"]["check"] == "preflight:release_profile_admission"
                for row in receipt["journeys"].values())
-    assert fixtures.gate_report(receipt)["full_acceptance"]["status"] == "BLOCKED"
+    assert fixtures.failing_checks(receipt)
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["full_acceptance"]["status"] != "PASSED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
 
 
 def test_historical_two_passed_shape_cannot_replace_six_journey_proof() -> None:
@@ -167,11 +173,13 @@ def test_historical_two_passed_shape_cannot_replace_six_journey_proof() -> None:
         if journey_id in {"operations", "franchise"}:
             row["passed"] = True
     fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt)
     report = fixtures.gate_report(receipt)
     assert report["full_acceptance"]["journeys"] == {
         journey_id: "BLOCKED" for journey_id in fixtures.bj.JOURNEY_IDS
     }
     assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["full_acceptance"]["status"] != "PASSED"
     assert {f"business_journey:{j}" for j in fixtures.bj.JOURNEY_IDS} <= {
         b["check"] for b in report["full_acceptance"]["blockers"]
     }
@@ -8409,3 +8417,351 @@ def test_store_ops_review_contracts_match_domain_models() -> None:
         assert set(fixtures.bj.STORE_OPS_WORKFLOW_FIXED_FIELDS[action]) == fixed
         for field_name, expected in fixtures.bj.STORE_OPS_WORKFLOW_FIXED_FIELDS[action].items():
             assert model_cls.model_fields[field_name].default == expected
+
+
+# ---------------------------------------------------------------------------
+# Review round 26: Expansion solve/submit/approved status_history binding
+# ---------------------------------------------------------------------------
+
+
+def _netplan_transition_row(
+    payload: dict[str, Any], from_status: str, to_status: str
+) -> dict[str, Any]:
+    return next(
+        row
+        for row in payload["status_history"]
+        if row["from_status"] == from_status and row["to_status"] == to_status
+    )
+
+
+@pytest.mark.parametrize(
+    "case_id,mutate",
+    [
+        (
+            "submit_actor_denied",
+            lambda p: _netplan_transition_row(p, "solved", "pending_approval").update(
+                actor=fixtures.account_id(fixtures.ACTORS["expansion"]["denied"])
+            ),
+        ),
+        (
+            "submit_reason_other",
+            lambda p: _netplan_transition_row(p, "solved", "pending_approval").update(
+                reason="Other submit reason"
+            ),
+        ),
+        (
+            "solve_actor_denied",
+            lambda p: _netplan_transition_row(p, "draft", "solved").update(
+                actor=fixtures.account_id(fixtures.ACTORS["expansion"]["denied"])
+            ),
+        ),
+        (
+            "solve_reason_other",
+            lambda p: _netplan_transition_row(p, "draft", "solved").update(
+                reason="Other solve reason"
+            ),
+        ),
+        (
+            "submit_correlation_other",
+            lambda p: _netplan_transition_row(p, "solved", "pending_approval").update(
+                correlation_id="corr-other"
+            ),
+        ),
+        (
+            "scenario_correlation_other",
+            lambda p: p.update(correlation_id="corr-other"),
+        ),
+    ],
+)
+def test_expansion_submit_readback_status_history_tampering_stops_before_decide(
+    case_id: str, mutate: Any
+) -> None:
+    web = _OneReplyWeb(
+        "GET",
+        SCENARIO_PATH,
+        mutate,
+        lambda p: p["status"] == "pending_approval",
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1, case_id
+    _assert_only_journey_fails(receipt, "expansion", "write:submit:fresh_projection")
+    assert not web.writes_to(f"{SCENARIO_PATH}/decide")
+
+
+@pytest.mark.parametrize(
+    "case_id,mutate",
+    [
+        (
+            "submit_actor_denied",
+            lambda p: _netplan_transition_row(p, "solved", "pending_approval").update(
+                actor=fixtures.account_id(fixtures.ACTORS["expansion"]["denied"])
+            ),
+        ),
+        (
+            "submit_reason_other",
+            lambda p: _netplan_transition_row(p, "solved", "pending_approval").update(
+                reason="Other submit reason"
+            ),
+        ),
+        (
+            "solve_actor_denied",
+            lambda p: _netplan_transition_row(p, "draft", "solved").update(
+                actor=fixtures.account_id(fixtures.ACTORS["expansion"]["denied"])
+            ),
+        ),
+        (
+            "solve_reason_other",
+            lambda p: _netplan_transition_row(p, "draft", "solved").update(
+                reason="Other solve reason"
+            ),
+        ),
+        (
+            "solve_occurred_at_changed",
+            lambda p: _netplan_transition_row(p, "draft", "solved").update(
+                occurred_at="2026-10-01T00:00:00Z"
+            ),
+        ),
+        (
+            "submit_correlation_other",
+            lambda p: _netplan_transition_row(p, "solved", "pending_approval").update(
+                correlation_id="corr-other"
+            ),
+        ),
+        (
+            "approve_correlation_other",
+            lambda p: _netplan_transition_row(p, "pending_approval", "approved").update(
+                correlation_id="corr-other"
+            ),
+        ),
+        (
+            "solve_correlation_other",
+            lambda p: _netplan_transition_row(p, "draft", "solved").update(
+                correlation_id="corr-other"
+            ),
+        ),
+        (
+            "scenario_correlation_other",
+            lambda p: p.update(correlation_id="corr-other"),
+        ),
+    ],
+)
+def test_expansion_final_readback_prior_transition_tampering_is_refused(
+    case_id: str, mutate: Any
+) -> None:
+    web = _OneReplyWeb(
+        "GET",
+        SCENARIO_PATH,
+        mutate,
+        lambda p: p["status"] == "approved",
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed >= 1, case_id
+    _assert_only_journey_fails(receipt, "expansion", "readback:written_record_identity")
+
+
+def test_expansion_consistent_submit_actor_denied_across_submit_and_final_fails_before_decide() -> None:
+    web = _OneReplyWeb(
+        "GET",
+        SCENARIO_PATH,
+        lambda p: _netplan_transition_row(p, "solved", "pending_approval").update(
+            actor=fixtures.account_id(fixtures.ACTORS["expansion"]["denied"])
+        ),
+        lambda p: p["status"] in {"pending_approval", "approved"},
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1
+    _assert_only_journey_fails(receipt, "expansion", "write:submit:fresh_projection")
+    assert not web.writes_to(f"{SCENARIO_PATH}/decide")
+
+
+@pytest.mark.parametrize(
+    "case_id,mutate",
+    [
+        (
+            "solve_actor_denied",
+            lambda p: _netplan_transition_row(p, "draft", "solved").update(
+                actor=fixtures.account_id(fixtures.ACTORS["expansion"]["denied"])
+            ),
+        ),
+        (
+            "solve_reason_other",
+            lambda p: _netplan_transition_row(p, "draft", "solved").update(
+                reason="Other solve reason"
+            ),
+        ),
+        (
+            "solve_correlation_other",
+            lambda p: _netplan_transition_row(p, "draft", "solved").update(
+                correlation_id="corr-other"
+            ),
+        ),
+        (
+            "scenario_correlation_other",
+            lambda p: p.update(correlation_id="corr-other"),
+        ),
+    ],
+)
+def test_expansion_consistent_solve_forgery_across_all_readbacks_fails_before_submit_and_decide(
+    case_id: str, mutate: Any
+) -> None:
+    web = _OneReplyWeb(
+        "GET",
+        SCENARIO_PATH,
+        mutate,
+        lambda p: p["status"] in {"solved", "pending_approval", "approved"},
+    )
+    receipt, _, _ = fixtures.run(web)
+    assert web.changed == 1, case_id
+    _assert_only_journey_fails(receipt, "expansion", "write:solve:fresh_projection")
+    assert not web.writes_to(f"{SCENARIO_PATH}/submit")
+    assert not web.writes_to(f"{SCENARIO_PATH}/decide")
+
+
+@pytest.mark.parametrize("bad_corr", ["", "   ", None])
+def test_expansion_missing_draft_correlation_id_blocks_before_write(bad_corr: Any) -> None:
+    web = fixtures.BusinessWeb()
+    if bad_corr is None:
+        web.scenario.pop("correlation_id", None)
+    else:
+        web.scenario["correlation_id"] = bad_corr
+    receipt, _, _ = fixtures.run(web)
+    _assert_only_journey_fails(receipt, "expansion", "read:operator_solve_binding", status="BLOCKED")
+    requests = receipt["journeys"]["expansion"]["requests"]
+    assert requests["business_writes"] == requests["worker_or_provider_triggers"] == 0
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_solved_history",
+        "null_solved_history",
+        "truncated_solved_history",
+        "missing_submitted_history",
+        "null_submitted_history",
+        "truncated_submitted_history",
+        "consistent_solve_actor_denied",
+        "consistent_solve_reason_other",
+        "consistent_solve_time_other",
+        "consistent_solve_corr_other",
+        "consistent_submit_actor_denied",
+        "consistent_submit_reason_other",
+        "consistent_submit_corr_other",
+        "approve_corr_other",
+        "drift_solved_vs_submitted",
+        "drift_submitted_vs_after",
+        "before_correlation_other",
+        "after_correlation_other",
+    ],
+)
+def test_resealed_expansion_status_history_shared_validator_refuses_all_forgeries(
+    fault: str,
+) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    exp = receipt["journeys"]["expansion"]
+    captured = exp["captured"]
+    solved_hist = captured["solved_history"]
+    submitted_hist = captured["submitted_history"]
+    after_hist = exp["after"]["state"]["status_history"]
+    denied_actor = fixtures.account_id(fixtures.ACTORS["expansion"]["denied"])
+
+    if fault == "missing_solved_history":
+        del captured["solved_history"]
+    elif fault == "null_solved_history":
+        captured["solved_history"] = [None]
+    elif fault == "truncated_solved_history":
+        captured["solved_history"] = []
+    elif fault == "missing_submitted_history":
+        del captured["submitted_history"]
+    elif fault == "null_submitted_history":
+        captured["submitted_history"] = [None]
+    elif fault == "truncated_submitted_history":
+        captured["submitted_history"] = solved_hist
+    elif fault == "consistent_solve_actor_denied":
+        for hist in (solved_hist, submitted_hist, after_hist):
+            hist[0]["actor"] = denied_actor
+    elif fault == "consistent_solve_reason_other":
+        for hist in (solved_hist, submitted_hist, after_hist):
+            hist[0]["reason"] = "Other solve reason"
+    elif fault == "consistent_solve_time_other":
+        for hist in (solved_hist, submitted_hist, after_hist):
+            hist[0]["occurred_at"] = "2026-10-01T00:00:00Z"
+    elif fault == "consistent_solve_corr_other":
+        for hist in (solved_hist, submitted_hist, after_hist):
+            hist[0]["correlation_id"] = "corr-other"
+    elif fault == "consistent_submit_actor_denied":
+        for hist in (submitted_hist, after_hist):
+            hist[1]["actor"] = denied_actor
+    elif fault == "consistent_submit_reason_other":
+        for hist in (submitted_hist, after_hist):
+            hist[1]["reason"] = "Other submit reason"
+    elif fault == "consistent_submit_corr_other":
+        for hist in (submitted_hist, after_hist):
+            hist[1]["correlation_id"] = "corr-other"
+    elif fault == "approve_corr_other":
+        after_hist[2]["correlation_id"] = "corr-other"
+    elif fault == "drift_solved_vs_submitted":
+        submitted_hist[0]["reason"] = "Drifted solve reason"
+        after_hist[0]["reason"] = "Drifted solve reason"
+    elif fault == "drift_submitted_vs_after":
+        after_hist[1]["reason"] = "Drifted submit reason"
+    elif fault == "before_correlation_other":
+        exp["before"]["state"]["correlation_id"] = "corr-other"
+    else:
+        exp["after"]["state"]["correlation_id"] = "corr-other"
+
+    _resealed_refusal(receipt, "expansion")
+
+
+def test_expansion_explicit_submit_reason_passes_and_default_fallback_cannot_substitute() -> None:
+    scope = fixtures.scope_document()
+    custom_reason = "Approved Q4 network expansion submission"
+    scope["journeys"]["expansion"]["writes"]["submit"] = {
+        "action": "submit",
+        "body": {"reason": custom_reason},
+    }
+    receipt, _, _ = fixtures.run(scope=scope)
+    _assert_full(receipt)
+    submit_row = receipt["journeys"]["expansion"]["after"]["state"]["status_history"][1]
+    assert submit_row["reason"] == custom_reason
+
+    # If the server silently stores the default reason when a custom reason was
+    # authorized, both runner and gate refuse it.
+    web = _OneReplyWeb(
+        "GET",
+        SCENARIO_PATH,
+        lambda p: _netplan_transition_row(p, "solved", "pending_approval").update(
+            reason=fixtures.bj.NETPLAN_SUBMIT_DEFAULT_REASON
+        ),
+        lambda p: p["status"] == "pending_approval",
+    )
+    bad_receipt, _, _ = fixtures.run(web, scope=scope)
+    _assert_only_journey_fails(bad_receipt, "expansion", "write:submit:fresh_projection")
+
+
+def test_raw_unsealed_historical_two_passed_receipt_cannot_pass_full_or_dev_admin_gate() -> None:
+    # Mirrors the unsealed #1891 shape (no summary, no command, no receipt_digest,
+    # only operations/franchise passed=True) without reading any external file.
+    raw_historical = {
+        "flag": "SIMULATED",
+        "evidence_class": "SIMULATED",
+        "executed_at": "2026-12-09T13:07:42.829222+00:00",
+        "journeys": {
+            "operations": {"passed": True},
+            "growth": {},
+            "expansion": {},
+            "governance": {},
+            "franchise": {"passed": True},
+            "intake": {},
+        },
+    }
+    assert fixtures.failing_checks(raw_historical)
+    full_report = fixtures.gate_report(raw_historical)
+    assert full_report["full_acceptance"]["status"] == "BLOCKED"
+    assert full_report["full_acceptance"]["status"] != "PASSED"
+    assert full_report["release_profile"]["full_product_acceptance_claimed"] is False
+
+    dev_admin_report = fixtures.gate_report(raw_historical, release_profile="dev-admin")
+    assert dev_admin_report["full_acceptance"]["status"] == "NOT_ADMITTED"
+    assert dev_admin_report["full_acceptance"]["status"] != "PASSED"
+    assert dev_admin_report["release_profile"]["full_product_acceptance_claimed"] is False
