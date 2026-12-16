@@ -4258,7 +4258,31 @@ def test_failed_retraining_between_gate_and_release_guard_blocks_the_release(
         )
         assert repository.get_backtest_receipt(spec.model_name, "1.0.0") == approved
 
-        # Rolling 1.1.0 back to 1.0.0 still binds the original approved receipt.
+        # A new passing backtest of the registered 1.1.0 lets it ship; rolling
+        # it back to 1.0.0 must still bind the original approved receipt.
+        repassed = service.evaluate_backtest(
+            model_name=spec.model_name,
+            model_version="1.1.0",
+            dataset_snapshot_id=passed.dataset_snapshot_id,
+            code_version=passed.code_version,
+            metrics=passed.metrics,
+            baseline_metrics=passed.baseline_metrics,
+            thresholds=passed.thresholds,
+            decision_policy=policy,
+            calibration_summary=passed.calibration_summary,
+        )
+        assert repassed.passed and repassed.receipt_id not in {
+            passed.receipt_id,
+            failed[0].receipt_id,
+        }
+        _request_isolated_release(
+            service,
+            version="1.1.0",
+            release_type=ReleaseType.FULL,
+            rollback_target="1.0.0",
+            approval_id="approval-1.1.0-retested",
+        )
+        assert repository.get_alias(spec.model_name, ModelAlias.PRODUCTION).version == "1.1.0"
         decision = _request_isolated_release(
             service,
             version="1.1.0",
