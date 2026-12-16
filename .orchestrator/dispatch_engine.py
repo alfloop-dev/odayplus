@@ -2532,18 +2532,6 @@ def is_sidecar_review_of_current_parent(
     return task_class == "sidecar" or bool(candidate_task.get("helper_kind"))
 
 
-def _persisted_provider_report(config: dict[str, Any]) -> dict[str, Any]:
-    """The provider report the running loop last wrote, without rebuilding it.
-
-    The poll that asks about preemption refreshed and wrote it moments before;
-    rebuilding it per worker would probe every provider again.
-    """
-    try:
-        return load_json(config_path(config, "provider_capabilities"), default={}) or {}
-    except (KeyError, OSError, ValueError):
-        return {}
-
-
 def _worktree_lease_refusal(
     config: dict[str, Any], state: dict[str, Any], task: dict[str, Any], reason: str, target_agent: str | None
 ) -> str | None:
@@ -2782,7 +2770,10 @@ def higher_priority_ready_task_exists(
         return False
     effective_state = state or {"workers": {str(worker.get("run_id") or "__current__"): worker}, "queue": {"events": {}}}
     reserved_task_ids = effective_state.get("_priority_yield_task_ids")
-    report = _persisted_provider_report(config)
+    # The report `poll_workers` built this tick and dispatch acts on, not a
+    # file another writer may have left; asked without one, no provider
+    # capability is assumed missing.
+    report = effective_state.get("_provider_report")
     pending = list(_pending_dispatch_events(config, effective_state, task_map))
     loads = agent_dispatch_loads(config, effective_state, active_worker_statuses(config))
     active_statuses = active_worker_statuses(config)

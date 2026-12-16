@@ -1422,8 +1422,14 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             continue
         # The query may propose a candidate reservation, but it becomes real
         # only after the existing safe-boundary check permits interruption.
-        # Do not put these transient sets in the persisted runtime state.
-        preemption_view = {**state, "_priority_yield_task_ids": set(priority_yields)}
+        # It judges provider readiness on this poll's own report, not on a
+        # file some other writer left. Do not put these transient keys in the
+        # persisted runtime state.
+        preemption_view = {
+            **state,
+            "_priority_yield_task_ids": set(priority_yields),
+            "_provider_report": provider_report,
+        }
         if (
             worker.get("queue_event_id")
             and worker.get("status") in active_statuses

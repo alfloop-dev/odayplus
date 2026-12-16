@@ -6537,6 +6537,9 @@ class _NativeFleet:
         # Whether the launch's own agent gate runs unreplaced: pauses, pools,
         # provider readiness and slot occupancy as the fleet records them.
         self.native_agent_gate = False
+        # What this tick's provider probe reports; the poll and the dispatcher
+        # both act on it.
+        self.provider_report: dict = {}
         self.dispatch_agents: list[str] | None = None
         self.save_board()
 
@@ -6633,7 +6636,7 @@ class _NativeFleet:
         stack = ExitStack()
         for name, replacement in {
             "load_approval_state": mock.Mock(return_value={"pending": [], "history": []}),
-            "load_provider_report": mock.Mock(return_value={}),
+            "load_provider_report": mock.Mock(side_effect=lambda *_args, **_kwargs: self.provider_report),
             "retry_due_workers": mock.Mock(return_value=False),
             "pid_is_alive": mock.Mock(return_value=True),
             "detect_worker_failure": mock.Mock(return_value=None),
@@ -7462,6 +7465,37 @@ def test_native_disabled_second_slot_is_not_spare_capacity(tmp_path: Path) -> No
         fleet.tick()
     assert fleet.terminated == [worker["pid"]]
     assert len(fleet.launched) == 1
+    lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
+    assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
+
+
+def test_provider_readiness_comes_from_the_polls_own_report_not_a_left_file(tmp_path: Path) -> None:
+    """The poll and the dispatcher judge the provider on one report.
+
+    A capabilities file some other writer left says nothing about this tick:
+    while it calls the provider unready and this tick's probe calls it ready,
+    the P0 takes the slot once. While the probe itself calls it unready the
+    dispatcher would launch nothing, so no worker is ended for it.
+    """
+    fleet = _NativeFleet(tmp_path, _takeover_task())
+    fleet.native_agent_gate = True
+    left = tmp_path / "provider_capabilities.json"
+    left.write_text(json.dumps({"providers": {"codex": {"local_cli_worker_supported": False}}}), encoding="utf-8")
+    fleet.config["paths"]["provider_capabilities"] = str(left)
+    worker = fleet.occupy("Codex2")
+
+    fleet.provider_report = {"providers": {"codex": {"local_cli_worker_supported": False}}}
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == []
+        assert worker["status"] == "running"
+        assert fleet.launched == []
+
+    fleet.provider_report = {}
+    for _round in range(3):
+        fleet.tick()
+        assert fleet.terminated == [worker["pid"]]
+        assert len(fleet.launched) == 1
     lease = fleet.state["worker_worktrees"]["leases"][TAKEOVER_TASK_ID]
     assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"] == str(fleet.worktree)
 
