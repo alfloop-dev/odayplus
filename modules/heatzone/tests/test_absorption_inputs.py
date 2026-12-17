@@ -794,6 +794,192 @@ class TestZoneAbsorptionAssemblyAndScoring:
             )
 
 
+class TestRefusalRule8NoLookAheadPastAsOf:
+    """A result labelled as of a date may only sum revenue observable by then."""
+
+    @staticmethod
+    def _august(paid: float = 1000.0) -> list[StoreDailyPerformance]:
+        return [_perf(business_date=f"2026-08-{day:02d}", paid_amount=paid) for day in range(1, 32)]
+
+    def test_window_ending_after_as_of_is_refused(self) -> None:
+        # Before this rule, as_of 2026-08-10 with an August window summed all 31
+        # days (31000.0), 21 of them booked after the as-of date.
+        with pytest.raises(AbsorptionInputError, match="after as_of 2026-08-10"):
+            assemble_zone_absorption(
+                store_ids=["store-1"],
+                performances=self._august(),
+                operational_starts=[_op_start()],
+                original_demand=1_000_000.0,
+                policy=_policy(),
+                as_of=date(2026, 8, 10),
+                evaluated_at=EVALUATED_AT,
+                observation_window_start=date(2026, 8, 1),
+                observation_window_end=date(2026, 8, 31),
+            )
+
+    def test_window_ending_on_as_of_is_measured(self) -> None:
+        # The API route records a period with as_of=period_end; that stays admissible.
+        absorption = assemble_zone_absorption(
+            store_ids=["store-1"],
+            performances=self._august(),
+            operational_starts=[_op_start()],
+            original_demand=1_000_000.0,
+            policy=_policy(),
+            as_of=date(2026, 8, 31),
+            evaluated_at=EVALUATED_AT,
+            observation_window_start=date(2026, 8, 1),
+            observation_window_end=date(2026, 8, 31),
+        )
+        assert absorption is not None
+        assert absorption.absorbed_demand == 31_000.0
+        assert absorption.absorbing_store_count == 1
+
+    def test_ramp_window_capped_at_as_of_excludes_young_store(self) -> None:
+        # Opened 2026-06-01: 91 days at 2026-08-31 but only 70 at 2026-08-10. With
+        # the window capped at as_of the store is still in its 90-day ramp.
+        start = _op_start(start_date="2026-06-01")
+        assert (
+            assemble_zone_absorption(
+                store_ids=["store-1"],
+                performances=self._august(),
+                operational_starts=[start],
+                original_demand=1_000_000.0,
+                policy=_policy(min_days=90),
+                as_of=date(2026, 8, 10),
+                evaluated_at=EVALUATED_AT,
+                observation_window_start=date(2026, 8, 1),
+                observation_window_end=date(2026, 8, 10),
+            )
+            is None
+        )
+
+    @staticmethod
+    def _june(store_id: str = "store-1", paid: float = 1000.0) -> list[StoreDailyPerformance]:
+        return [
+            _perf(store_id=store_id, business_date=f"2026-06-{day:02d}", paid_amount=paid)
+            for day in range(1, 31)
+        ]
+
+    def test_ramp_is_aged_at_window_end_when_as_of_is_later(self) -> None:
+        # Counterexample from review: opened 2026-06-01, June window, as_of
+        # 2026-10-01. The store is 122 days old at as_of but only 29 at the
+        # window end, so every summed day is ramp revenue. Ageing against as_of
+        # returned absorbed_demand=30000.0 and under_realized=True.
+        assert (
+            assemble_zone_absorption(
+                store_ids=["store-1"],
+                performances=self._june(),
+                operational_starts=[_op_start(start_date="2026-06-01")],
+                original_demand=1_000_000.0,
+                policy=_policy(min_days=90),
+                as_of=date(2026, 10, 1),
+                evaluated_at=EVALUATED_AT,
+                observation_window_start=date(2026, 6, 1),
+                observation_window_end=date(2026, 6, 30),
+            )
+            is None
+        )
+
+    def test_ramp_store_is_named_beside_a_mature_store_when_as_of_is_later(self) -> None:
+        # A mature store keeps the zone measurable; the ramp store's June revenue
+        # must not be summed and its exclusion must say why.
+        absorption = assemble_zone_absorption(
+            store_ids=["store-1", "store-2"],
+            performances=self._june("store-1") + self._june("store-2", paid=500.0),
+            operational_starts=[
+                _op_start(store_id="store-1", start_date="2026-06-01"),
+                _op_start(store_id="store-2", start_date="2026-01-01"),
+            ],
+            original_demand=1_000_000.0,
+            policy=_policy(min_days=90),
+            as_of=date(2026, 10, 1),
+            evaluated_at=EVALUATED_AT,
+            observation_window_start=date(2026, 6, 1),
+            observation_window_end=date(2026, 6, 30),
+        )
+        assert absorption is not None
+        assert absorption.absorbed_demand == 15_000.0
+        assert absorption.absorbing_store_count == 1
+        assert absorption.excluded_store_ids == ("store-1",)
+        assert absorption.excluded_reasons == {"store-1": "ramp_window (<90d)"}
+
+    @pytest.mark.parametrize(
+        "as_of",
+        [datetime(2026, 8, 31, 23, 0, tzinfo=UTC), "2026-08-31", "2026-08-31T23:00:00+00:00"],
+    )
+    def test_datetime_and_iso_as_of_are_normalised(self, as_of: object) -> None:
+        # as_of is parsed for the look-ahead check; the raw value used to be
+        # forwarded to compute_absorbed_demand and crashed with TypeError.
+        absorption = assemble_zone_absorption(
+            store_ids=["store-1"],
+            performances=self._august(),
+            operational_starts=[_op_start()],
+            original_demand=1_000_000.0,
+            policy=_policy(),
+            as_of=as_of,  # type: ignore[arg-type]
+            evaluated_at=EVALUATED_AT,
+            observation_window_start=date(2026, 8, 1),
+            observation_window_end=date(2026, 8, 31),
+        )
+        assert absorption is not None
+        assert absorption.absorbed_demand == 31_000.0
+
+    @pytest.mark.parametrize("as_of", [None, "", "not-a-date"])
+    def test_unparseable_as_of_is_refused(self, as_of: object) -> None:
+        with pytest.raises(AbsorptionInputError, match="valid as_of"):
+            assemble_zone_absorption(
+                store_ids=["store-1"],
+                performances=self._august(),
+                operational_starts=[_op_start()],
+                original_demand=1_000_000.0,
+                policy=_policy(),
+                as_of=as_of,  # type: ignore[arg-type]
+                evaluated_at=EVALUATED_AT,
+                observation_window_start=date(2026, 8, 1),
+                observation_window_end=date(2026, 8, 31),
+            )
+
+    def test_v3_adapter_default_today_as_of_does_not_unramp_old_window(self) -> None:
+        # The adapter defaults as_of to today; a June window for a store opened
+        # 2026-06-01 must stay excluded as ramp regardless of how late it runs.
+        legacy = {"h3_index": "8928308280fffff", "existing_store_count": 1, "poi_count": 10}
+
+        def adapt(opened_on: str) -> HeatZoneV3Input:
+            return from_legacy_feature_input(
+                legacy,
+                store_ids=["store-1"],
+                store_performances=self._june(),
+                operational_starts=[_op_start(start_date=opened_on)],
+                decision_policy=_policy(min_days=90),
+                original_demand=1_000_000.0,
+                observation_window_start=date(2026, 6, 1),
+                observation_window_end=date(2026, 6, 30),
+            )
+
+        assert adapt("2026-06-01").absorption is None
+        # Control: the same window for a store mature by 2026-06-30 is measured.
+        mature = adapt("2026-01-01").absorption
+        assert mature is not None
+        assert mature.absorbed_demand == 30_000.0
+
+    def test_v3_adapter_surfaces_the_refusal(self) -> None:
+        # The v3 adapter passes as_of through unchanged, so a look-ahead window
+        # reaches its caller as an input error instead of a measured absorption.
+        legacy = {"h3_index": "8928308280fffff", "existing_store_count": 1, "poi_count": 10}
+        with pytest.raises(AbsorptionInputError, match="after as_of"):
+            from_legacy_feature_input(
+                legacy,
+                store_ids=["store-1"],
+                store_performances=self._august(),
+                operational_starts=[_op_start()],
+                decision_policy=_policy(),
+                original_demand=1_000_000.0,
+                as_of=date(2026, 8, 10),
+                observation_window_start=date(2026, 8, 1),
+                observation_window_end=date(2026, 8, 31),
+            )
+
+
 def _sample_cell_dict(cell_id: str = "8928308280fffff") -> dict:
     return {
         "cell_id": cell_id,

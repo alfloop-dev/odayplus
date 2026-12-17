@@ -5,19 +5,25 @@ import argparse
 import re
 import sys
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
+SCRIPTS_DIR = THIS_DIR.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
+import ai_status as runtime_ai_status
 from common import (
     agent_config_for,
     display_name_for,
     execution_context_files,
     load_config,
     load_status,
+    normalize_agent_id,
     render_template,
     resolve_path,
     snapshot_task,
@@ -27,6 +33,8 @@ from common import (
 from provider_runtime import provider_config
 from runtime_state import enqueue_event, load_runtime_state, save_runtime_state
 from task_archive import DEFAULT_RECENT_LIMIT, recent_terminal_summaries
+
+HANDOFF_REASON = "handoff_pending"
 
 
 def parse_args() -> argparse.Namespace:
@@ -49,6 +57,64 @@ def handoff_key(handoff: dict[str, Any]) -> str:
     return "|".join(parts)
 
 
+def pending_handoffs(config: dict[str, Any], status: dict[str, Any]) -> list[dict[str, Any]]:
+    pending = {s.lower() for s in config.get("events", {}).get("pending_handoff_statuses", ["pending"])}
+    return [
+        handoff
+        for handoff in status.get(config.get("schema", {}).get("handoffs_path", "handoffs")) or []
+        if isinstance(handoff, dict) and str(handoff.get("status") or "").lower() in pending
+    ]
+
+
+def review_statuses(config: dict[str, Any]) -> set[str]:
+    return {value.lower() for value in config.get("events", {}).get("review_statuses", ["review"])}
+
+
+def is_role_notification(config: dict[str, Any], reason: str) -> bool:
+    """Whether a watcher wake asks a task's reviewer to review or an addressee to take a handoff."""
+    lowered = reason.lower()
+    return lowered == HANDOFF_REASON or lowered in {f"status:{value}" for value in review_statuses(config)}
+
+
+def stale_role_notification_reason(
+    config: dict[str, Any],
+    event: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+    pending_handoff_keys: Collection[str],
+) -> str | None:
+    """Why the board no longer supports a wake `is_role_notification` accepts, or None.
+
+    The watcher's own rules answer it: a handoff is the one it was queued for only
+    while that exact handoff is pending, and a review wake is current only while
+    the board would still produce it for the same reviewer. `seen_event_keys` is
+    not consulted, so dropping a wake neither repeats nor forgets one.
+    """
+    reason = str(event.get("reason") or "").lower()
+    if reason == HANDOFF_REASON:
+        handoff = (event.get("metadata") or {}).get("handoff")
+        if not isinstance(handoff, dict):
+            return "event carries no original handoff."
+        if handoff_key(handoff) not in pending_handoff_keys:
+            return "the handoff it was queued for is no longer pending."
+        if str(handoff.get("task_id") or "") != str(event.get("task_id") or "") or normalize_agent_id(
+            str(handoff.get("to") or "")
+        ) != normalize_agent_id(str(event.get("target_agent") or "")):
+            return "event does not address its original handoff."
+        return None
+    task_id = str(event.get("task_id") or "")
+    task = task_map.get(task_id)
+    if not task:
+        return "task is not on the board."
+    current = build_task_status_event(
+        task_id, snapshot_task(task, config["schema"]), str(task.get(config["schema"]["status_field"]) or ""), config
+    )
+    if current is None or current["reason"].lower() != reason:
+        return f"task is no longer in {reason.removeprefix('status:')}."
+    if normalize_agent_id(current["target_agent"]) != normalize_agent_id(str(event.get("target_agent") or "")):
+        return f"the reviewer is now {current['target_agent']}."
+    return None
+
+
 def enqueue_runtime_events_enabled(config: dict[str, Any]) -> bool:
     return bool(config.get("events", {}).get("enqueue_runtime_events", False))
 
@@ -56,23 +122,31 @@ def enqueue_runtime_events_enabled(config: dict[str, Any]) -> bool:
 def build_snapshot(config: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
     schema = config["schema"]
     tasks_path = schema["tasks_path"]
-    handoffs_path = schema["handoffs_path"]
     tasks = {
         task.get(schema["task_id_field"]): snapshot_task(task, schema)
         for task in status.get(tasks_path, [])
         if task.get(schema["task_id_field"])
     }
-    pending_handoffs = [
-        handoff
-        for handoff in status.get(handoffs_path, [])
-        if str(handoff.get("status") or "").lower() in {s.lower() for s in config.get("events", {}).get("pending_handoff_statuses", ["pending"])}
-    ]
+    # Role notifications carry the version and pre-review they observed, including
+    # handoffs. A later submission by the same people cannot authorize an old
+    # wake/retry, and a run is not credited with a pre-review it started after.
+    for task in status.get(tasks_path, []):
+        snapshot = tasks.get(task.get(schema["task_id_field"]))
+        if snapshot is None:
+            continue
+        submission = task.get("review_submission")
+        if isinstance(submission, dict):
+            snapshot["review_head"] = submission.get("remote_sha")
+            snapshot["pre_review_at"] = (runtime_ai_status.current_pre_review(task) or {}).get("at")
+        if task.get("approved_head"):
+            snapshot["approved_head"] = task["approved_head"]
+    pending = pending_handoffs(config, status)
     recent_limit = int(config.get("watcher", {}).get("recent_terminal_limit", DEFAULT_RECENT_LIMIT))
     return {
         "tasks": tasks,
         "recent_terminal_tasks": recent_terminal_summaries(limit=recent_limit),
-        "pending_handoff_keys": [handoff_key(item) for item in pending_handoffs],
-        "pending_handoffs": pending_handoffs,
+        "pending_handoff_keys": [handoff_key(item) for item in pending],
+        "pending_handoffs": pending,
         "status_updated_at": status.get("updated_at"),
     }
 
@@ -101,9 +175,7 @@ def resolve_target_for_waiting_status(status_value: str, config: dict[str, Any])
 
 def build_task_status_event(task_id: str, task: dict[str, Any], new_status: str, config: dict[str, Any]) -> dict[str, Any] | None:
     lower_status = new_status.lower()
-    review_statuses = {value.lower() for value in config.get("events", {}).get("review_statuses", ["review"])}
-
-    if lower_status in review_statuses and task.get("reviewer"):
+    if lower_status in review_statuses(config) and task.get("reviewer"):
         return {
             "key": f"{task_id}:status:{lower_status}:{task.get('reviewer')}",
             "task_id": task_id,
@@ -151,10 +223,10 @@ def compute_replay_events(current: dict[str, Any], config: dict[str, Any]) -> li
                     "key": f"handoff:{handoff_key(handoff)}",
                     "task_id": handoff.get("task_id"),
                     "target_agent": handoff.get("to"),
-                    "reason": "handoff_pending",
+                    "reason": HANDOFF_REASON,
                     "task": {
+                        **current.get("tasks", {}).get(handoff.get("task_id"), {}),
                         "id": handoff.get("task_id"),
-                        "artifacts": [],
                         "next": handoff.get("message"),
                     },
                     "handoff": handoff,
@@ -214,10 +286,10 @@ def compute_events(previous: dict[str, Any], current: dict[str, Any], config: di
                     "key": f"handoff:{key}",
                     "task_id": handoff.get("task_id"),
                     "target_agent": handoff.get("to"),
-                    "reason": "handoff_pending",
+                    "reason": HANDOFF_REASON,
                     "task": {
+                        **current.get("tasks", {}).get(handoff.get("task_id"), {}),
                         "id": handoff.get("task_id"),
-                        "artifacts": [],
                         "next": handoff.get("message"),
                     },
                     "handoff": handoff,

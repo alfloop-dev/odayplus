@@ -6,8 +6,8 @@ import type { CanonicalIntakeAssistedEntryRequestReceipt, CanonicalIntakePage, C
 import { IntakeDialogShell } from "./IntakeDialogShell";
 import { IntakeProcessingDetail } from "./IntakeProcessingDetail";
 import {
-  CANONICAL_INTAKE_STAGE_LABEL, CanonicalIntakeReadError, readCanonicalIntakeCase, readCanonicalIntakePage, submitCanonicalAssistedEntry, submitCanonicalURL,
-  type CanonicalAssistedEntryCommand, type CanonicalIntakeReadContext, type CanonicalURLCommand,
+  CANONICAL_INTAKE_STAGE_LABEL, CanonicalIntakeReadError, readCanonicalIntakeCase, readCanonicalIntakePage, submitCanonicalAssistedEntry, submitCanonicalIntake,
+  type CanonicalAssistedEntryCommand, type CanonicalIntakeReadContext, type CanonicalSubmissionCommand,
 } from "./canonicalIntakeReadClient";
 import { CanonicalIdentityDecisionPanel, CanonicalIntakeFailure as ReadFailure } from "./CanonicalIdentityDecisionPanel";
 import { AddListingFromUrlDialog } from "./AddListingFromUrlDialog";
@@ -142,7 +142,7 @@ function SelectionDialog({ context, selectedId, cursor, onClose, onSelect, onPag
             </>
           )}
         </section> : null);
-  const submission = (adding && list.status === "ready" ? <CanonicalURLSubmission context={context}
+  const submission = (adding && list.status === "ready" ? <CanonicalSubmission context={context}
         scopes={[{ label: "不指定範圍（依目前帳號權限核對）", scope: { brand_id: null, region_id: null, assigned_area_id: null, heat_zone_id: null } },
           ...list.value.items.map((row) => ({ label: `沿用收件 ${row.intake_id} 的範圍`, scope: row.scope }))]}
         onClose={() => onPage(cursor ?? null)} onCreated={(value) => { setCreated(value); onSelect(value.intake_id); }} /> : null);
@@ -153,7 +153,7 @@ function SelectionDialog({ context, selectedId, cursor, onClose, onSelect, onPag
     activeSection={activeSection} onSectionChange={onSectionChange} busy={commandBusy}
     recovery={detail.status === "ready" && ["AWAITING_ASSISTED_ENTRY", "AWAITING_SOURCE_AUTHORIZATION"].includes(detail.value.intake.processing_state)
       ? <section data-intake-section="error" aria-label="人工補錄與來源恢復" className={styles.sectionBox}>
-        {detail.value.intake.intake_method === "URL" && detail.value.intake.processing_state === "AWAITING_ASSISTED_ENTRY"
+        {["URL", "MANUAL"].includes(detail.value.intake.intake_method) && detail.value.intake.processing_state === "AWAITING_ASSISTED_ENTRY"
           ? <CanonicalAssistedEntry key={`${detail.value.intake.intake_id}:${detail.value.intake.version}`}
             context={context} intake={detail.value.intake} /> : null}
         {detail.value.intake.processing_state === "AWAITING_SOURCE_AUTHORIZATION"
@@ -173,7 +173,7 @@ function SelectionDialog({ context, selectedId, cursor, onClose, onSelect, onPag
       <div className={styles.dialogBody}>
         <p>選取收件以查看目前的比對案件與候選主體。</p>
         {cursor !== undefined && list.status === "ready" ? <button className={styles.secondaryButton} disabled={commandBusy} type="button"
-          onClick={onAdd}>從網址建立正式收件</button> : null}
+          onClick={onAdd}>建立正式收件（網址或人工）</button> : null}
         {createdReceipt}
 
         {cursor === undefined ? <button className={styles.secondaryButton} disabled={commandBusy} type="button" onClick={() => onPage(null)}>選取其他收件</button> : list.status === "loading" ? <p role="status">正在讀取收件…</p> : list.status === "error" ? <ReadFailure error={list.error} /> : (
@@ -203,13 +203,13 @@ function SelectionDialog({ context, selectedId, cursor, onClose, onSelect, onPag
   );
 }
 
-function CanonicalURLSubmission({ context, scopes, onClose, onCreated }: {
+function CanonicalSubmission({ context, scopes, onClose, onCreated }: {
   context: CanonicalIntakeReadContext; scopes: ReadonlyArray<{ label: string; scope: NativeIntakeScope }>;
   onClose: () => void; onCreated: (receipt: CanonicalIntakeReceipt) => void;
 }) {
-  const command = useCanonicalIntakeCommand<CanonicalURLCommand, CanonicalIntakeReceipt>(context,
-    (packet, signal) => submitCanonicalURL(context, packet, signal), (packet) => `網址送件：${packet.body.original_url}`,
-    (packet) => ({ kind: "url", key: packet.key }));
+  const command = useCanonicalIntakeCommand<CanonicalSubmissionCommand, CanonicalIntakeReceipt>(context,
+    (packet, signal) => submitCanonicalIntake(context, packet, signal), (packet) => packet.body.intake_method === "URL" ? `網址送件：${packet.body.original_url}` : `人工送件：${packet.body.source_id}`,
+    (packet) => ({ kind: packet.body.intake_method === "URL" ? "url" : "manual-submission", key: packet.key }));
   if (command.receipt) return <div role="status" className={styles.noteBox}>
     <p>正式收件 {command.receipt.intake_id} · 已送出 · 版本 {command.receipt.version}</p>
     <p>稽核紀錄 {command.receipt.audit_event_id} · 查詢編號 {command.receipt.correlation_id}</p>
@@ -223,8 +223,11 @@ function CanonicalURLSubmission({ context, scopes, onClose, onCreated }: {
     onSubmit={async (input) => {
       const receipt = await command.submit(() => {
         if (!input.reason || !input.scope) throw new Error("EXPLICIT_NATIVE_SUBMISSION_REQUIRED");
-        return { key: `canonical-url:${crypto.randomUUID()}`, body: { intake_method: "URL", original_url: input.url,
-          scope: input.scope, reason: input.reason } };
+        const source = "url" in input
+          ? { intake_method: "URL" as const, original_url: input.url }
+          : { intake_method: "MANUAL" as const, source_id: input.sourceId };
+        return { key: `canonical-${source.intake_method.toLowerCase()}:${crypto.randomUUID()}`,
+          body: { ...source, scope: input.scope, reason: input.reason } };
       });
       if (receipt) onCreated(receipt);
     }} />;

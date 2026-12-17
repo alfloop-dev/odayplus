@@ -7,12 +7,14 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Iterable
+import tempfile
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from capacity_controller import is_capacity_sidecar, parent_sidecar_refusal
-from common import normalize_agent_id, utc_now
+from common import execution_context_files, normalize_agent_id, utc_now
 from dispatch_policy import REASON_HELPER_CLAIM, REASON_OWNED_FINALIZE, REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, REASON_REVIEW_READY, worker_logical_dispatch_agent_id
 import verification_evidence
 from runtime_state import ACTIVE_WORKER_STATUSES, queue_event_moved_from_worker, worker_queue_record
@@ -137,6 +139,31 @@ def _worker_base_cache_key(repo_root: Path, repository_id: str, default_branch: 
     return f"{common}|{repository_id}|{default_branch}"
 
 
+def _origin_remote_refusal(repo_root: Path) -> str | None:
+    """The remote a non-frozen base is fetched from, configured in this repository.
+
+    A tracking ref can outlive its remote: ``refs/remotes/origin/<branch>``
+    still resolves after ``remote.origin`` is removed, yet nothing can fetch
+    it again. The launch fetches, so it refuses here; a takeover question
+    does not fetch, so it has to ask the same thing without the network.
+    """
+    # A name/fetch refspec alone is not a fetch target. Never return the URL
+    # (or Git's stderr, which may contain credentials) in a refusal.
+    code, url = _git_output(repo_root, "config", "--get", "remote.origin.url")
+    return None if code == 0 and url.strip() else "missing_origin_remote"
+
+
+def _tracked_worker_base(
+    repo_root: Path, repository_id: str, branch: str
+) -> tuple[WorkerBaseResolution | None, str | None]:
+    """The registry default branch as this repository already tracks it."""
+    remote_ref = f"refs/remotes/origin/{branch}"
+    sha = _git_commit_oid(repo_root, remote_ref)
+    if not sha:
+        return None, f"base_sha_missing:{remote_ref}"
+    return WorkerBaseResolution(repository_id, branch, sha, f"origin/{branch}"), None
+
+
 @_entrypoint
 def resolve_worker_base(
     repo_root: Path,
@@ -165,9 +192,8 @@ def resolve_worker_base(
     if isinstance(cached, str):
         return None, cached
 
-    has_origin = "origin" in _git_output(repo_root, "remote")[1].splitlines()
-    if not has_origin:
-        error = "missing_origin_remote"
+    error = _origin_remote_refusal(repo_root)
+    if error:
         cache[key] = error
         return None, error
     fetch_proc, network_error = _run_git_network_command(
@@ -184,15 +210,9 @@ def resolve_worker_base(
         error = f"base_fetch_failed:{details or branch}"
         cache[key] = error
         return None, error
-    remote_ref = f"refs/remotes/origin/{branch}"
-    sha = _git_commit_oid(repo_root, remote_ref)
-    if not sha:
-        error = f"base_sha_missing:{remote_ref}"
-        cache[key] = error
-        return None, error
-    resolved = WorkerBaseResolution(repository_id, branch, sha, f"origin/{branch}")
-    cache[key] = resolved
-    return resolved, None
+    resolved, error = _tracked_worker_base(repo_root, repository_id, branch)
+    cache[key] = resolved if resolved is not None else str(error)
+    return resolved, error
 
 
 @_entrypoint
@@ -256,7 +276,11 @@ def branch_name_is_usable(name: str) -> bool:
         return False
     if name.endswith(".lock") or ".." in name or "@{" in name:
         return False
-    return _INVALID_BRANCH_CHARS.search(name) is None
+    if _INVALID_BRANCH_CHARS.search(name) is not None:
+        return False
+    return subprocess.run(
+        ["git", "check-ref-format", "--branch", name], capture_output=True, check=False
+    ).returncode == 0
 
 
 @_entrypoint
@@ -441,6 +465,135 @@ def _existing_worktree_for_branch(
 
 
 
+def _held_git_lock(git_dir: Path, names: Iterable[str]) -> str | None:
+    """The first lock file already sitting where Git must create its own.
+
+    Git never waits for or reclaims one of these, so a lock a killed process
+    left behind refuses the write until somebody removes it.
+    """
+    for name in names:
+        returncode, raw_path = _git_output(git_dir, "rev-parse", "--git-path", f"{name}.lock")
+        if returncode != 0 or not raw_path:
+            return f"git_lock_unverifiable: {name}.lock"
+        if os.path.lexists(git_dir / raw_path):
+            return f"git_lock_held: {name}.lock"
+    return None
+
+
+def _branch_creation_refusal(repo_root: Path, branch: str) -> str | None:
+    """Why Git could not create this local branch, from its refs alone.
+
+    A ref is a path: `task/X` cannot exist beside `task` or `task/X/wip`,
+    whether those are loose or packed. A loose path that holds anything else
+    -- a broken ref, a lock left by a dead process -- blocks it the same way.
+    """
+    ref = f"refs/heads/{branch}"
+    parts = branch.split("/")
+    for depth in range(1, len(parts)):
+        parent = "refs/heads/" + "/".join(parts[:depth])
+        if _git_ref_exists(repo_root, parent):
+            return f"branch_ref_conflict: {parent} exists; cannot create {ref}"
+    returncode, children = _git_output(repo_root, "for-each-ref", "--count=1", "--format=%(refname)", f"{ref}/")
+    if returncode != 0:
+        return f"branch_ref_conflict: cannot list refs under {ref}"
+    if children:
+        return f"branch_ref_conflict: {children} exists; cannot create {ref}"
+    returncode, raw_path = _git_output(repo_root, "rev-parse", "--git-path", ref)
+    if returncode != 0 or not raw_path:
+        return f"branch_ref_conflict: cannot locate {ref}"
+    loose = repo_root / raw_path
+    # Git removes empty directories itself; anything inside one stops it.
+    if any(not entry.is_dir() for entry in loose.rglob("*")) if loose.is_dir() else os.path.lexists(loose):
+        return f"branch_ref_conflict: {loose} is occupied; cannot create {ref}"
+    return _held_git_lock(repo_root, (ref,))
+
+
+def _creation_writes_shared_config(repo_root: Path, command: tuple[str, ...], branch: str) -> bool:
+    """Whether creating a checkout writes the repository's shared config file.
+
+    Starting from a remote-tracking branch records its upstream there. Every
+    creation also installs the protected sparse exclusion, and the first one in
+    a repository turns per-worktree config on in that same file; once it is on,
+    the sparse settings go only to the new checkout's own config.
+    """
+    if command[-1] == f"origin/{branch}":
+        return True
+    returncode, enabled = _git_output(repo_root, "config", "--type=bool", "--get", "extensions.worktreeConfig")
+    return returncode != 0 or enabled != "true"
+
+
+class _WorktreeCreationPlan(NamedTuple):
+    """What ``git worktree add`` would register for a task, or why it may not."""
+
+    refusal: str | None
+    expected_sha: str | None = None
+    command: tuple[str, ...] = ()
+    protected: tuple[str, ...] = ()
+
+
+def _plan_worker_worktree_creation(
+    repo_root: Path,
+    path: Path,
+    branch: str,
+    base_sha: str,
+    *,
+    protected_paths: Iterable[str] = (),
+    frozen_base: str | None = None,
+) -> _WorktreeCreationPlan:
+    """Judge one task checkout's creation without creating anything."""
+    if path.exists():
+        if not path.is_dir():
+            return _WorktreeCreationPlan(f"Worker worktree path already exists and is not empty: {path}")
+        if any(path.iterdir()) and (
+            not (path / ".git").exists() or not _worktree_matches_repo_common_dir(repo_root, path)
+        ):
+            return _WorktreeCreationPlan(f"Worker worktree path is not a registered worktree: {path}")
+        elif any(path.iterdir()) and (path / ".git").exists():
+            return _WorktreeCreationPlan(f"Worker worktree path already exists and is not empty: {path}")
+
+    # Metadata first: the worktree is registered without a checkout, its
+    # actual HEAD/ref is proven to be the exact commit validated here, and
+    # only then are files materialized from that commit.
+    remote_ref = f"refs/remotes/origin/{branch}"
+    if _git_ref_exists(repo_root, f"refs/heads/{branch}"):
+        expected_sha = _git_commit_oid(repo_root, f"refs/heads/{branch}")
+        command = ("git", "worktree", "add", "--no-checkout", str(path), branch)
+    elif _git_ref_exists(repo_root, remote_ref):
+        expected_sha = _git_commit_oid(repo_root, remote_ref)
+        command = ("git", "worktree", "add", "--no-checkout", "-b", branch, str(path), f"origin/{branch}")
+    else:
+        expected_sha = _git_commit_oid(repo_root, base_sha)
+        if not expected_sha:
+            return _WorktreeCreationPlan(f"Worker base SHA is unavailable in repository: {base_sha}")
+        command = ("git", "worktree", "add", "--no-checkout", "-b", branch, str(path), expected_sha)
+    if not expected_sha:
+        return _WorktreeCreationPlan(f"Worker branch {branch} has no resolvable commit")
+    refusal = (_branch_creation_refusal(repo_root, branch) if "-b" in command else None) or (
+        _held_git_lock(repo_root, ("config",)) if _creation_writes_shared_config(repo_root, command, branch) else None
+    )
+    if refusal:
+        return _WorktreeCreationPlan(f"Failed to create worker worktree {path} for {branch}: {refusal}")
+    # Git refuses to add a path or branch another registration still holds,
+    # including one whose directory was deleted without `git worktree prune`.
+    for record in _git_worktree_records(repo_root):
+        registered = record.get("worktree")
+        if registered and (_worktree_record_branch(record) == branch or Path(registered).resolve() == path.resolve()):
+            return _WorktreeCreationPlan(
+                f"Worker worktree {path} for {branch} is still registered at {registered}"
+            )
+    try:
+        protected = normalize_protected_paths(list(protected_paths or ()))
+    except ProtectedPathPolicyError as error:
+        return _WorktreeCreationPlan(f"Refusing worker worktree {path}: {error}")
+    if protected:
+        # The registry repository's own hooks/filters and the target tree are
+        # judged before Git writes a single file for this task.
+        refusal = _protected_commit_refusal(repo_root, expected_sha, protected, frozen_base=frozen_base)
+        if refusal:
+            return _WorktreeCreationPlan(f"Refusing worker worktree {path}: {refusal}")
+    return _WorktreeCreationPlan(None, expected_sha, command, protected)
+
+
 @_entrypoint
 def _create_worker_worktree(
     repo_root: Path,
@@ -458,46 +611,15 @@ def _create_worker_worktree(
     repository into a second, competing source authority.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        if not path.is_dir():
-            return False, f"Worker worktree path already exists and is not empty: {path}"
-        if any(path.iterdir()) and (
-            not (path / ".git").exists() or not _worktree_matches_repo_common_dir(repo_root, path)
-        ):
-            return False, f"Worker worktree path is not a registered worktree: {path}"
-        elif any(path.iterdir()) and (path / ".git").exists():
-            return False, f"Worker worktree path already exists and is not empty: {path}"
-
-    # Metadata first: the worktree is registered without a checkout, its
-    # actual HEAD/ref is proven to be the exact commit validated here, and
-    # only then are files materialized from that commit.
-    remote_ref = f"refs/remotes/origin/{branch}"
-    if _git_ref_exists(repo_root, f"refs/heads/{branch}"):
-        expected_sha = _git_commit_oid(repo_root, f"refs/heads/{branch}")
-        command = ["git", "worktree", "add", "--no-checkout", str(path), branch]
-    elif _git_ref_exists(repo_root, remote_ref):
-        expected_sha = _git_commit_oid(repo_root, remote_ref)
-        command = ["git", "worktree", "add", "--no-checkout", "-b", branch, str(path), f"origin/{branch}"]
-    else:
-        expected_sha = _git_commit_oid(repo_root, base_sha)
-        if not expected_sha:
-            return False, f"Worker base SHA is unavailable in repository: {base_sha}"
-        command = ["git", "worktree", "add", "--no-checkout", "-b", branch, str(path), expected_sha]
-    if not expected_sha:
-        return False, f"Worker branch {branch} has no resolvable commit"
-    try:
-        protected = normalize_protected_paths(list(protected_paths or ()))
-    except ProtectedPathPolicyError as error:
-        return False, f"Refusing worker worktree {path}: {error}"
-    if protected:
-        # The registry repository's own hooks/filters and the target tree are
-        # judged before Git writes a single file for this task.
-        refusal = _protected_commit_refusal(repo_root, expected_sha, protected, frozen_base=frozen_base)
-        if refusal:
-            return False, f"Refusing worker worktree {path}: {refusal}"
+    plan = _plan_worker_worktree_creation(
+        repo_root, path, branch, base_sha, protected_paths=protected_paths, frozen_base=frozen_base
+    )
+    if plan.refusal:
+        return False, plan.refusal
+    expected_sha, protected = plan.expected_sha, plan.protected
 
     proc = subprocess.run(
-        command,
+        list(plan.command),
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -575,7 +697,7 @@ def _classify_worktree_dirt(
     return "real", []
 
 @_entrypoint
-def _git_output(cwd: Path, *args: str) -> tuple[int, str]:
+def _git_output(cwd: Path, *args: str, env: dict[str, str] | None = None) -> tuple[int, str]:
     if not cwd or not Path(cwd).exists():
         return 1, ""
     try:
@@ -585,6 +707,7 @@ def _git_output(cwd: Path, *args: str) -> tuple[int, str]:
             capture_output=True,
             text=True,
             check=False,
+            env={**os.environ, **env} if env else None,
         )
         return proc.returncode, (proc.stdout or "").strip()
     except (OSError, ValueError):
@@ -1140,23 +1263,6 @@ def observe_worker_worktree_activity(
 
 
 @_entrypoint
-def is_worktree_lease_block_repaired(entry: dict[str, Any]) -> bool:
-    """Return True when a recorded lease block's worktree is verified clean and idle."""
-    if not isinstance(entry, dict):
-        return False
-    raw_path = entry.get("worktree_path")
-    if not raw_path:
-        return False
-    identity = compute_worktree_state_identity(
-        raw_path,
-        materialized_paths=entry.get("materialized_paths"),
-        protected_paths=entry.get("protected_paths") or (),
-        frozen_base=entry.get("frozen_evidence_base_sha"),
-    )
-    return identity.startswith("clean:") or identity.startswith("orchestrator_seed_only:")
-
-
-@_entrypoint
 def _record_worktree_lease_block(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -1276,6 +1382,186 @@ def _dirty_worktree_detail(refresh_status: str | None) -> str:
     return "dirty changes"
 
 
+def _checkout_metadata_refusal(
+    worktree_path: Path,
+    commit: str,
+    protected: tuple[str, ...],
+    frozen_base: str | None,
+    *,
+    current: bool = False,
+) -> str | None:
+    """Why a reused checkout may not be read (``current``) or moved to ``commit``.
+
+    A target is judged for this very checkout too: its domain entries need the
+    exclusion in place before any checkout/merge writes them.
+    """
+    return _protected_commit_refusal(
+        worktree_path,
+        commit,
+        protected,
+        worktree_path=worktree_path if current else None,
+        check_index=current,
+        checkout_into=None if current else worktree_path,
+        frozen_base=frozen_base,
+    )
+
+
+def _inspect_reused_checkout(
+    repo_root: Path,
+    worktree_path: Path,
+    protected: tuple[str, ...],
+    materialized_paths,
+    frozen_base: str | None,
+) -> tuple[str | None, str | None]:
+    """``(refusal, HEAD)`` for what a reused checkout holds right now."""
+    # The shared repository-identity rule (exact top level, same resolved Git
+    # common directory); any unanswerable metadata is a refusal.
+    if not shares_git_common_dir(repo_root, worktree_path):
+        return "wrong_worktree: path is not the expected repository worktree", None
+
+    if _git_operation_in_progress(worktree_path):
+        return "unresolved_git_operation", None
+
+    # Status, hashing and every later checkout/merge happen only after the
+    # current checkout's immutable metadata has been proven safe.
+    refusal = _checkout_metadata_refusal(worktree_path, "HEAD", protected, frozen_base, current=True)
+    if refusal:
+        return refusal, None
+
+    status_proc = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        cwd=worktree_path,
+        capture_output=True,
+        check=False,
+    )
+    if status_proc.returncode != 0:
+        return "status_failed", None
+    if status_proc.stdout:
+        inspection = _inspect_porcelain(
+            status_proc.stdout,
+            worktree_path=worktree_path,
+            materialized_paths=materialized_paths,
+        )
+        if not inspection.handoff_clean:
+            return f"{_SKIPPED_DIRTY_WORKTREE}: {inspection.detail}", None
+
+    local_head = _git_commit_oid(worktree_path, "HEAD")
+    if not local_head:
+        return "unverifiable_refs: missing local HEAD", None
+    return None, local_head
+
+
+class _LeaseHeadPlan(NamedTuple):
+    """The commit a lease must sit on, and how a checkout gets there."""
+
+    refusal: str | None
+    target: str | None = None
+    #: ``keep``, ``merge`` (fast-forward the attached branch), ``checkout``
+    #: (pin detached) or ``attach`` (return a detached checkout to its branch).
+    action: str = "keep"
+
+
+def _plan_lease_head(
+    repo_root: Path,
+    git_dir: Path,
+    local_head: str,
+    attached_branch: str | None,
+    expected_branch: str,
+    required_head: str | None,
+) -> _LeaseHeadPlan:
+    """Judge branch and commit identity for a lease from refs and ancestry alone.
+
+    ``attached_branch`` is None for a detached HEAD.  ``git_dir`` is where the
+    checkout's history is read: the checkout itself, or the registry repository
+    for one that does not exist yet.
+    """
+    if required_head:
+        required_head = str(required_head).strip()
+        expected_head = _git_commit_oid(repo_root, required_head)
+        if not expected_head or expected_head != required_head:
+            return _LeaseHeadPlan("review_head_unavailable")
+        if local_head == expected_head:
+            return _LeaseHeadPlan(None, expected_head)
+        review_contains_rc, _ = _git_output(git_dir, "merge-base", "--is-ancestor", local_head, expected_head)
+        if review_contains_rc == 0:
+            # local_head is an ancestor of expected_head: fast-forward task branch if attached, or checkout.
+            return _LeaseHeadPlan(None, expected_head, "merge" if attached_branch == expected_branch else "checkout")
+        # R1: Check if expected_head is an ancestor of local_head (workspace
+        # advanced past submitted source, e.g. post-merge dev fast-forward).
+        # The reviewer needs the exact submitted source, so checkout to it.
+        reverse_rc, _ = _git_output(git_dir, "merge-base", "--is-ancestor", expected_head, local_head)
+        if reverse_rc != 0:
+            return _LeaseHeadPlan(f"review_head_mismatch: local={local_head}, expected={expected_head}")
+        # A backward pin must not orphan clean, committed detached work.
+        if attached_branch is None:
+            # Restrict preservation to durable branch refs, not HEAD/reflog.
+            preserved_rc, preserved_refs = _git_output(
+                git_dir, "for-each-ref", "--format=%(refname)",
+                "--contains", local_head, "refs/heads/", "refs/remotes/",
+            )
+            if preserved_rc != 0 or not preserved_refs.strip():
+                return _LeaseHeadPlan(f"review_head_mismatch: unpreserved detached work at {local_head}")
+        return _LeaseHeadPlan(None, expected_head, "checkout")
+
+    # Mutable owner lease: ensure attached to the expected branch.
+    if attached_branch is not None:
+        if attached_branch != expected_branch:
+            return _LeaseHeadPlan(f"wrong_branch: expected {expected_branch}, found {attached_branch}")
+        return _LeaseHeadPlan(None, local_head)
+    # HEAD is detached (e.g. left by reviewer lease). Re-attach to expected_branch.
+    expected_head = (
+        _git_commit_oid(repo_root, f"refs/heads/{expected_branch}")
+        or _git_commit_oid(repo_root, f"origin/{expected_branch}")
+        or _git_commit_oid(repo_root, expected_branch)
+    )
+    if not expected_head:
+        return _LeaseHeadPlan(f"wrong_branch: expected {expected_branch}, branch ref not found in repo")
+    # Validate that the detached checkout is a legitimate saved review pin (i.e. contained in expected_head)
+    # before switching to avoid losing unreferenced committed commits (drift D).
+    if local_head != expected_head:
+        is_anc_rc, _ = _git_output(git_dir, "merge-base", "--is-ancestor", local_head, expected_head)
+        if is_anc_rc != 0:
+            return _LeaseHeadPlan(
+                f"wrong_branch: expected {expected_branch} ({expected_head}), "
+                f"found detached HEAD at {local_head} with unmerged commits"
+            )
+    if not _git_ref_exists(repo_root, f"refs/heads/{expected_branch}"):
+        refusal = _branch_creation_refusal(repo_root, expected_branch)
+        if refusal:
+            return _LeaseHeadPlan(refusal)
+    return _LeaseHeadPlan(None, expected_head, "attach")
+
+
+def _lease_move_lock_refusal(worktree_path: Path, action: str, branch: str) -> str | None:
+    """A lock that would stop this move, even one that stays on the same commit."""
+    names = ["HEAD", "index"]
+    if action == "merge":
+        names += ["ORIG_HEAD", f"refs/heads/{branch}"]
+    return _held_git_lock(worktree_path, names)
+
+
+def _attached_branch(worktree_path: Path) -> str | None:
+    returncode, branch = _git_output(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD")
+    return branch if returncode == 0 else None
+
+
+def _lease_base_relation(git_dir: Path, head: str, base_sha: str) -> tuple[str | None, str | None, int]:
+    """``(refusal, base commit, rc)``; rc 0 means ``head`` fast-forwards to the base.
+
+    A head already at the base has nothing to fast-forward: no merge runs, so
+    neither the refresh nor the question about it needs the branch's lock.
+    """
+    base_head = _git_commit_oid(git_dir, base_sha)
+    if not base_head:
+        return "unverifiable_refs: missing local HEAD or immutable base", None, 1
+    if head == base_head:
+        return None, base_head, 1
+    returncode, _ = _git_output(git_dir, "merge-base", "--is-ancestor", head, base_head)
+    if returncode not in {0, 1}:
+        return "unverifiable_refs: cannot compare local HEAD with immutable base", base_head, returncode
+    return None, base_head, returncode
+
+
 @_entrypoint
 def _refresh_reused_worker_worktree(
     repo_root: Path,
@@ -1297,177 +1583,71 @@ def _refresh_reused_worker_worktree(
     moving branch heads.  A clean branch behind the base is fast-forwarded only
     to the supplied SHA; a branch containing or diverging from that base stays
     untouched and the relation is returned for the worker/review workflow.
+
+    Every refusal that can be known before Git writes comes from the same
+    read-only steps ``worker_workspace_lease_refusal`` asks.
     """
     try:
         worktree_path = worktree_path.resolve()
         repo_root = repo_root.resolve()
     except (OSError, RuntimeError, ValueError):
         return False, "wrong_worktree: unable to resolve repository identity"
-    # The shared repository-identity rule (exact top level, same resolved Git
-    # common directory); any unanswerable metadata is a refusal.
-    if not shares_git_common_dir(repo_root, worktree_path):
-        return False, "wrong_worktree: path is not the expected repository worktree"
-
-    if _git_operation_in_progress(worktree_path):
-        return False, "unresolved_git_operation"
-
     try:
         protected = normalize_protected_paths(list(protected_paths or ()))
     except ProtectedPathPolicyError as error:
         return False, f"protected_metadata_refused: {error}"
 
-    def _metadata_refusal(commit: str, *, current: bool = False) -> str | None:
-        # A target is judged for this very checkout too: its domain entries
-        # need the exclusion in place before any checkout/merge writes them.
-        return _protected_commit_refusal(
-            worktree_path,
-            commit,
-            protected,
-            worktree_path=worktree_path if current else None,
-            check_index=current,
-            checkout_into=None if current else worktree_path,
-            frozen_base=frozen_base,
-        )
-
-    # Status, hashing and every later checkout/merge happen only after the
-    # current checkout's immutable metadata has been proven safe.
-    refusal = _metadata_refusal("HEAD", current=True)
-    if refusal:
-        return False, refusal
-
-    status_proc = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        cwd=worktree_path,
-        capture_output=True,
-        check=False,
+    refusal, local_head = _inspect_reused_checkout(
+        repo_root, worktree_path, protected, materialized_paths, frozen_base
     )
-    if status_proc.returncode != 0:
-        return False, "status_failed"
-    if status_proc.stdout:
-        inspection = _inspect_porcelain(
-            status_proc.stdout,
-            worktree_path=worktree_path,
-            materialized_paths=materialized_paths,
-        )
-        if not inspection.handoff_clean:
-            return False, f"{_SKIPPED_DIRTY_WORKTREE}: {inspection.detail}"
-
-    local_head = _git_commit_oid(worktree_path, "HEAD")
-    if not local_head:
-        return False, "unverifiable_refs: missing local HEAD"
+    if refusal or not local_head:
+        return False, refusal or "unverifiable_refs: missing local HEAD"
     precheck_ref = _git_output(worktree_path, "symbolic-ref", "--quiet", "HEAD")
 
-    def _drift_or_refusal(target: str) -> str | None:
+    def _drift_or_refusal(target: str, action: str) -> str | None:
         """Re-prove HEAD and the target immediately before Git mutates files."""
         if (
             _git_output(worktree_path, "symbolic-ref", "--quiet", "HEAD") != precheck_ref
             or _git_commit_oid(worktree_path, "HEAD") != local_head
         ):
             return "head_drift_after_precheck"
-        return _metadata_refusal(target)
+        return _checkout_metadata_refusal(
+            worktree_path, target, protected, frozen_base
+        ) or _lease_move_lock_refusal(worktree_path, action, expected_branch)
+
+    plan = _plan_lease_head(
+        repo_root, worktree_path, local_head, _attached_branch(worktree_path), expected_branch, required_head
+    )
+    if plan.refusal or not plan.target:
+        return False, plan.refusal or "unverifiable_refs: missing lease target"
+    expected_head = plan.target
+    if plan.action != "keep":
+        refusal = _drift_or_refusal(expected_head, plan.action)
+        if refusal:
+            return False, refusal
 
     if required_head:
-        required_head = str(required_head).strip()
-        expected_head = _git_commit_oid(repo_root, required_head)
-        if not expected_head or expected_head != required_head:
-            return False, "review_head_unavailable"
-        if local_head != expected_head:
-            review_contains_rc, _ = _git_output(
-                worktree_path, "merge-base", "--is-ancestor", local_head, expected_head
+        if plan.action != "keep":
+            move_proc = subprocess.run(
+                ["git", "merge", "--ff-only", expected_head]
+                if plan.action == "merge"
+                else ["git", "checkout", expected_head],
+                cwd=worktree_path,
+                capture_output=True,
+                text=True,
+                check=False,
             )
-            if review_contains_rc == 0:
-                # local_head is an ancestor of expected_head: fast-forward task branch if attached, or checkout.
-                refusal = _drift_or_refusal(expected_head)
-                if refusal:
-                    return False, refusal
-                branch_rc, current_branch = _git_output(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD")
-                if branch_rc == 0 and current_branch == expected_branch:
-                    merge_proc = subprocess.run(
-                        ["git", "merge", "--ff-only", expected_head],
-                        cwd=worktree_path,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if merge_proc.returncode != 0:
-                        details = (merge_proc.stderr or merge_proc.stdout or "").strip().splitlines()
-                        return False, f"review_head_checkout_failed: {details[0] if details else 'unknown'}"
-                else:
-                    checkout_proc = subprocess.run(
-                        ["git", "checkout", expected_head],
-                        cwd=worktree_path,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if checkout_proc.returncode != 0:
-                        details = (checkout_proc.stderr or checkout_proc.stdout or "").strip().splitlines()
-                        return False, f"review_head_checkout_failed: {details[0] if details else 'unknown'}"
-            else:
-                # R1: Check if expected_head is an ancestor of local_head (workspace
-                # advanced past submitted source, e.g. post-merge dev fast-forward).
-                # The reviewer needs the exact submitted source, so checkout to it.
-                reverse_rc, _ = _git_output(
-                    worktree_path, "merge-base", "--is-ancestor", expected_head, local_head
-                )
-                if reverse_rc != 0:
-                    return False, f"review_head_mismatch: local={local_head}, expected={expected_head}"
-                # A backward pin must not orphan clean, committed detached work.
-                branch_rc, _ = _git_output(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD")
-                if branch_rc != 0:
-                    # Restrict preservation to durable branch refs, not HEAD/reflog.
-                    preserved_rc, preserved_refs = _git_output(
-                        worktree_path, "for-each-ref", "--format=%(refname)",
-                        "--contains", local_head, "refs/heads/", "refs/remotes/",
-                    )
-                    if preserved_rc != 0 or not preserved_refs.strip():
-                        return False, f"review_head_mismatch: unpreserved detached work at {local_head}"
-                refusal = _drift_or_refusal(expected_head)
-                if refusal:
-                    return False, refusal
-                checkout_proc = subprocess.run(
-                    ["git", "checkout", expected_head],
-                    cwd=worktree_path,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if checkout_proc.returncode != 0:
-                    details = (checkout_proc.stderr or checkout_proc.stdout or "").strip().splitlines()
-                    return False, f"review_head_checkout_failed: {details[0] if details else 'unknown'}"
-            local_head = _git_commit_oid(worktree_path, "HEAD")
-            if local_head != expected_head:
+            if move_proc.returncode != 0:
+                details = (move_proc.stderr or move_proc.stdout or "").strip().splitlines()
+                return False, f"review_head_checkout_failed: {details[0] if details else 'unknown'}"
+            if _git_commit_oid(worktree_path, "HEAD") != expected_head:
                 return False, "review_head_fast_forward_incomplete"
         # A reviewer must see the exact submitted commit. Once that commit has
         # been established, the ordinary base refresh below must not advance
         # this checkout when dev already contains it.
         return True, f"review_head_pinned_at_{expected_head[:12]}"
 
-    # Mutable owner lease: ensure attached to the expected branch.
-    branch_rc, current_branch = _git_output(worktree_path, "symbolic-ref", "--quiet", "--short", "HEAD")
-    if branch_rc == 0:
-        if current_branch != expected_branch:
-            return False, f"wrong_branch: expected {expected_branch}, found {current_branch}"
-    else:
-        # HEAD is detached (e.g. left by reviewer lease). Re-attach to expected_branch.
-        expected_head = (
-            _git_commit_oid(repo_root, f"refs/heads/{expected_branch}")
-            or _git_commit_oid(repo_root, f"origin/{expected_branch}")
-            or _git_commit_oid(repo_root, expected_branch)
-        )
-        if not expected_head:
-            return False, f"wrong_branch: expected {expected_branch}, branch ref not found in repo"
-        # Validate that the detached checkout is a legitimate saved review pin (i.e. contained in expected_head)
-        # before switching to avoid losing unreferenced committed commits (drift D).
-        if local_head != expected_head:
-            is_anc_rc, _ = _git_output(
-                worktree_path, "merge-base", "--is-ancestor", local_head, expected_head
-            )
-            if is_anc_rc != 0:
-                return False, f"wrong_branch: expected {expected_branch} ({expected_head}), found detached HEAD at {local_head} with unmerged commits"
-        refusal = _drift_or_refusal(expected_head)
-        if refusal:
-            return False, refusal
+    if plan.action == "attach":
         # Materialize the exact validated commit, never whatever the branch
         # name resolves to a moment later, then attach only if the branch
         # still names that same commit.
@@ -1514,17 +1694,11 @@ def _refresh_reused_worker_worktree(
 
     # Production passes the SHA resolved once at the beginning of this cycle.
     # Symbolic refs remain accepted only for direct diagnostic/test callers.
-    base_head = _git_commit_oid(worktree_path, base_sha)
-    if not local_head or not base_head:
-        return False, "unverifiable_refs: missing local HEAD or immutable base"
-
-    base_contains_rc, _ = _git_output(
-        worktree_path, "merge-base", "--is-ancestor", local_head, base_head
-    )
-    if base_contains_rc not in {0, 1}:
-        return False, "unverifiable_refs: cannot compare local HEAD with immutable base"
+    refusal, base_head, base_contains_rc = _lease_base_relation(worktree_path, local_head, base_sha)
+    if refusal or not base_head:
+        return False, refusal or "unverifiable_refs: missing local HEAD or immutable base"
     if base_contains_rc == 0:
-        refusal = _drift_or_refusal(base_head)
+        refusal = _drift_or_refusal(base_head, "merge")
         if refusal:
             return False, refusal
         merge_proc = subprocess.run(
@@ -2257,6 +2431,28 @@ def _local_exclude_pattern(rel_path: str) -> str:
     return "/" + _GITIGNORE_MAGIC.sub(r"\\\1", normalized)
 
 
+def _context_path_refusal(rel_path: str, roots: tuple[Path, ...], protected_paths: tuple[str, ...]) -> str | None:
+    """Context protection metadata only, shared by lease planning and seeding.
+
+    Check aliases and directory children before any content read or copy.
+    """
+    for root in roots:
+        error = context_path_protection_error(root, rel_path, protected_paths)
+        if error:
+            return error
+        base = root / rel_path
+        try:
+            if base.is_dir():
+                for child in base.rglob("*"):
+                    child_rel = (Path(rel_path) / child.relative_to(base)).as_posix()
+                    error = context_path_protection_error(root, child_rel, protected_paths)
+                    if error:
+                        return error
+        except OSError:
+            return f"context metadata for {rel_path!r} is unreadable"
+    return None
+
+
 @_entrypoint
 def materialize_worker_context_files(
     config: dict[str, Any],
@@ -2293,30 +2489,9 @@ def materialize_worker_context_files(
         the requested one (a task-brief compatibility candidate, which is read
         from, or generated into, the status root only).
         """
-        for root in roots or (status_root, workspace_path):
-            error = context_path_protection_error(root, rel_path, protected_paths)
-            if error:
-                raise ValueError(f"Fail-closed on workspace materialization for task {request.task_id}: {error}")
-            base = root / rel_path
-            try:
-                is_tree = base.is_dir()
-            except OSError as os_error:
-                raise ValueError(
-                    f"Fail-closed on workspace materialization for task {request.task_id}: "
-                    f"context metadata for {rel_path!r} is unreadable ({os_error})"
-                ) from os_error
-            if is_tree:
-                # A context directory is not protected (checked above, through
-                # any alias to its resolved path), so listing its entry names
-                # is safe; each child is judged by metadata, through the same
-                # aliases the copy follows, before anything is hashed or copied.
-                for child in base.rglob("*"):
-                    child_rel = (Path(rel_path) / child.relative_to(base)).as_posix()
-                    error = context_path_protection_error(root, child_rel, protected_paths)
-                    if error:
-                        raise ValueError(
-                            f"Fail-closed on workspace materialization for task {request.task_id}: {error}"
-                        )
+        error = _context_path_refusal(rel_path, roots or (status_root, workspace_path), protected_paths)
+        if error:
+            raise ValueError(f"Fail-closed on workspace materialization for task {request.task_id}: {error}")
 
     status_data = load_status(config)
     tasks = status_data.get("tasks", []) or []
@@ -2727,22 +2902,58 @@ def launch_protection_refusal(
     return None
 
 
-@_entrypoint
-def prepare_worker_workspace(
+class WorkerLeaseTarget(NamedTuple):
+    """Which repository, branch, commit and path one request may lease."""
+
+    workspace_task_id: str
+    canonical_record: dict[str, Any] | None
+    task_record: dict[str, Any] | None
+    finalizing: bool
+    required_head: str | None
+    protected_paths: tuple[str, ...]
+    frozen_base: str | None
+    frozen_evidence: bool
+    repo_root: Path
+    repo_root_source: str
+    repository_id: str
+    default_branch: str
+    branch: str
+    worktree_path: Path
+
+
+def _context_files_refusal(
     config: dict[str, Any],
-    state: dict[str, Any],
+    workspace_task_id: str,
+    context_files: Iterable[str],
+    worktree_path: Path,
+    protected_paths: tuple[str, ...],
+) -> str | None:
+    roots = (config_path(config, "status_file").parents[0].resolve(), worktree_path)
+    for context_path in context_files or ():
+        rel_path = str(context_path or "").strip().replace("\\", "/")
+        if not rel_path or Path(rel_path).is_absolute():
+            continue
+        error = _context_path_refusal(rel_path, roots, protected_paths)
+        if error:
+            return f"Cannot lease isolated worker worktree for {workspace_task_id}: {error}"
+    return None
+
+
+def _resolve_worker_lease_target(
+    config: dict[str, Any],
     request: DeliveryRequest,
-    *,
-    queue_event_id: str | None,
-    target_agent: str | None,
-    base_cache: dict[str, WorkerBaseResolution | str] | None = None,
-) -> tuple[bool, str | None]:
-    settings = worker_worktree_settings(config)
+    settings: dict[str, Any],
+) -> tuple[WorkerLeaseTarget | None, str | None, str | None]:
+    """``(target, refusal, unresolved repository)`` from the task record alone.
+
+    Reads the board, the archive and the repository registry; writes nothing
+    and contacts no remote.
+    """
     if not settings.get("root_configured", False):
-        return False, "Cannot lease isolated worker worktree: worker_worktrees.root is not configured."
+        return None, "Cannot lease isolated worker worktree: worker_worktrees.root is not configured.", None
     workspace_task_id = worker_workspace_task_id(request)
     if not workspace_task_id:
-        return False, "Cannot lease isolated worker worktree: execution request has no task id."
+        return None, "Cannot lease isolated worker worktree: execution request has no task id.", None
 
     # The dispatch event carries a progress snapshot, not the task record: it
     # has no `branch` and no `repository`, so resolving either from it silently
@@ -2768,7 +2979,7 @@ def prepare_worker_workspace(
         # the canonical approved commit and must never refresh to that base.
         required_head = str((canonical_record or {}).get("approved_head") or "").strip()
         if not required_head:
-            return False, f"Cannot lease finalization worktree for {workspace_task_id}: no canonical approved head."
+            return None, f"Cannot lease finalization worktree for {workspace_task_id}: no canonical approved head.", None
     elif reason == REASON_REVIEW_READY and isinstance(review_submission, dict):
         required_head = str(review_submission.get("remote_sha") or "").strip()
     # Only the canonical record carries protection authority.  A dispatch
@@ -2780,37 +2991,24 @@ def prepare_worker_workspace(
             task_protected_paths(task_metadata) if isinstance(task_metadata, dict) else ()
         ) + normalize_protected_paths(request.metadata.get("protected_paths"))
     except ProtectedPathPolicyError as error:
-        return False, f"Cannot lease isolated worker worktree for {workspace_task_id}: {error}"
+        return None, f"Cannot lease isolated worker worktree for {workspace_task_id}: {error}", None
     if set(echoed_protection) - set(protected_paths):
-        return False, (
+        return None, (
             f"Cannot lease isolated worker worktree for {workspace_task_id}: the request carries "
             "protected_paths the canonical task record does not; refusing to prepare from a snapshot."
-        )
+        ), None
     sidecar_refusal = _capacity_sidecar_authority_refusal(config, canonical_record, protected_paths)
     if sidecar_refusal:
-        return False, f"Cannot lease isolated worker worktree for {workspace_task_id}: {sidecar_refusal}"
+        return None, f"Cannot lease isolated worker worktree for {workspace_task_id}: {sidecar_refusal}", None
     binding = worker_task_repository_binding(config, task_record)
     repo_root = binding.root
     repo_root_source = binding.source if binding.resolved else (binding.error or binding.source)
     if repo_root is None:
-        message = (
+        return None, (
             f"Cannot lease isolated worker worktree for {workspace_task_id}: "
             f"{repo_root_source}. Refusing to create the task branch in the "
             "supervisor repository, which would publish it to the wrong origin."
-        )
-        write_activity_log(
-            config,
-            {
-                "type": "dispatch_blocked_worktree_lease",
-                "task_id": request.task_id,
-                "workspace_task_id": workspace_task_id,
-                "target_agent": target_agent,
-                "queue_event_id": queue_event_id,
-                "message": message,
-                "repo_root_source": repo_root_source,
-            },
-        )
-        return False, message
+        ), str(repo_root_source)
 
     # Use the registry's first id for this checkout.  Alias ids such as
     # `pantheon` and `odayplus` may name the same root, but must share a single
@@ -2822,30 +3020,354 @@ def prepare_worker_workspace(
         repo_root,
         fallback=binding.repo_id or "pantheon",
     )
-    branch = worker_task_branch(config, workspace_task_id, task_record)
+    recorded_branch = str((task_record or {}).get("branch") or "").strip()
+    branch = recorded_branch or worker_task_branch(config, workspace_task_id, task_record)
+    if not branch_name_is_usable(branch):
+        return None, "Cannot lease isolated worker worktree: invalid task branch.", None
+    worktree_path = worker_task_worktree_path(
+        config, workspace_task_id, settings, repo_root, repository_id=repository_id
+    )
+    context_error = _context_files_refusal(
+        config, workspace_task_id, request.context_files or (), worktree_path, protected_paths
+    )
+    if context_error:
+        return None, context_error, None
     frozen_evidence = (
         str(request.reason or "") in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS, REASON_HELPER_CLAIM}
         and isinstance(task_record, dict)
         and "frozen_evidence_base_sha" in task_record
     )
-    if frozen_evidence:
-        if canonical_record is None:
-            base, base_error = None, "frozen_evidence_base_requires_canonical_task"
+    return WorkerLeaseTarget(
+        workspace_task_id=workspace_task_id,
+        canonical_record=canonical_record,
+        task_record=task_record,
+        finalizing=finalizing,
+        required_head=required_head,
+        protected_paths=protected_paths,
+        frozen_base=frozen_base,
+        frozen_evidence=frozen_evidence,
+        repo_root=repo_root,
+        repo_root_source=repo_root_source,
+        repository_id=repository_id,
+        default_branch=binding.default_branch,
+        branch=branch,
+        worktree_path=worktree_path,
+    ), None, None
+
+
+def _resolve_frozen_lease_base(target: WorkerLeaseTarget) -> tuple[WorkerBaseResolution | None, str | None]:
+    if target.canonical_record is None:
+        return None, "frozen_evidence_base_requires_canonical_task"
+    return resolve_frozen_evidence_base(
+        target.repo_root,
+        repository_id=target.repository_id,
+        default_branch=target.default_branch,
+        branch=target.branch,
+        sha=target.canonical_record["frozen_evidence_base_sha"],
+    )
+
+
+def _new_checkout_start(target: WorkerLeaseTarget, base_sha: str) -> tuple[str | None, str]:
+    """``(refusal, commit)`` a task with no checkout would be created from."""
+    if _branch_checked_out_in_root(target.repo_root, target.branch):
+        return "branch_checked_out_in_root", base_sha
+    if target.required_head:
+        resolved_head = _git_commit_oid(target.repo_root, target.required_head)
+        if not resolved_head or resolved_head != target.required_head:
+            return "review_head_unavailable", base_sha
+        return None, resolved_head
+    return None, base_sha
+
+
+def _checkout_move_refusal(worktree_path: Path, local_head: str, target: str) -> str | None:
+    """Git's own two-tree checkout test, dry-run.
+
+    A handoff-clean checkout can still hold an orchestrator-seeded file the
+    target commit tracks; Git then refuses the merge or checkout itself.
+    """
+    if local_head == target:
+        return None
+    # The real merge or checkout refreshes the index's stat data before it
+    # compares files, so a file whose mtime alone moved is not "not uptodate"
+    # to it. A reader may not refresh the checkout's own index, so the dry run
+    # gets a refreshed copy: content changes and untracked files in the way are
+    # still refused, a pure timestamp difference is not.
+    returncode, index = _git_output(worktree_path, "rev-parse", "--git-path", "index")
+    index_path = Path(index) if Path(index).is_absolute() else Path(worktree_path) / index
+    with tempfile.TemporaryDirectory(prefix="lease-probe-index-") as scratch:
+        probe = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        if returncode == 0 and index and index_path.is_file():
+            shutil.copyfile(index_path, probe["GIT_INDEX_FILE"])
+            _git_output(worktree_path, "update-index", "-q", "--refresh", env=probe)
+        returncode, _ = _git_output(worktree_path, "read-tree", "-n", "-m", "-u", local_head, target, env=probe)
+    return None if returncode == 0 else f"checkout_move_refused: {local_head} -> {target}"
+
+
+def _reused_worktree_lease_refusal(
+    target: WorkerLeaseTarget, worktree_path: Path, base_sha: str, materialized_paths
+) -> str | None:
+    """What ``_refresh_reused_worker_worktree`` would refuse, without moving the checkout."""
+    repo_root, worktree_path = target.repo_root.resolve(), worktree_path.resolve()
+    protected, frozen_base = target.protected_paths, target.frozen_base
+    refusal, local_head = _inspect_reused_checkout(
+        repo_root, worktree_path, protected, materialized_paths, frozen_base
+    )
+    if refusal or not local_head:
+        return refusal or "unverifiable_refs: missing local HEAD"
+    plan = _plan_lease_head(
+        repo_root, worktree_path, local_head, _attached_branch(worktree_path), target.branch, target.required_head
+    )
+    if plan.refusal or not plan.target:
+        return plan.refusal or "unverifiable_refs: missing lease target"
+    moves = [(plan.action, plan.target)] if plan.action != "keep" else []
+    if not target.required_head:
+        refusal, base_head, relation = _lease_base_relation(worktree_path, plan.target, base_sha)
+        if refusal:
+            return refusal
+        if relation == 0 and base_head:
+            moves.append(("merge", base_head))
+    for action, commit in moves:
+        refusal = (
+            _checkout_metadata_refusal(worktree_path, commit, protected, frozen_base)
+            or _lease_move_lock_refusal(worktree_path, action, target.branch)
+            or _checkout_move_refusal(worktree_path, local_head, commit)
+        )
+        if refusal:
+            return refusal
+    return None
+
+
+def _new_worktree_lease_refusal(target: WorkerLeaseTarget, base_sha: str) -> str | None:
+    """What creating this task's checkout, then refreshing it, would refuse."""
+    refusal, creation_sha = _new_checkout_start(target, base_sha)
+    if refusal:
+        return refusal
+    creation = _plan_worker_worktree_creation(
+        target.repo_root,
+        target.worktree_path,
+        target.branch,
+        creation_sha,
+        protected_paths=target.protected_paths,
+        frozen_base=target.frozen_base,
+    )
+    if creation.refusal or not creation.expected_sha:
+        return creation.refusal or "unresolvable creation commit"
+    # The new checkout starts attached to the task branch at `expected_sha`.
+    plan = _plan_lease_head(
+        target.repo_root, target.repo_root, creation.expected_sha, target.branch, target.branch, target.required_head
+    )
+    if plan.refusal or not plan.target:
+        return plan.refusal or "unverifiable_refs: missing lease target"
+    destination, advances_branch = plan.target, plan.action == "merge"
+    if not target.required_head:
+        refusal, base_head, relation = _lease_base_relation(target.repo_root, destination, base_sha)
+        if refusal:
+            return refusal
+        if relation == 0 and base_head:
+            destination, advances_branch = base_head, True
+    if advances_branch:
+        # The checkout's own HEAD and index are still to be made; the branch is not.
+        refusal = _held_git_lock(target.repo_root, (f"refs/heads/{target.branch}",))
+        if refusal:
+            return refusal
+    return _protected_commit_refusal(
+        target.repo_root, destination, target.protected_paths, frozen_base=target.frozen_base
+    )
+
+
+@contextmanager
+def _without_optional_git_locks() -> Iterator[None]:
+    """Git as a reader: no index refresh or other optional write as a side effect.
+
+    A plain ``git status`` rewrites the index whenever a file's stat data moved,
+    which would make a question about someone else's checkout change it.
+    """
+    previous = os.environ.get("GIT_OPTIONAL_LOCKS")
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("GIT_OPTIONAL_LOCKS", None)
         else:
-            base, base_error = resolve_frozen_evidence_base(
-                repo_root,
-                repository_id=repository_id,
-                default_branch=binding.default_branch,
-                branch=branch,
-                sha=canonical_record["frozen_evidence_base_sha"],
+            os.environ["GIT_OPTIONAL_LOCKS"] = previous
+
+
+@_entrypoint
+def worker_workspace_lease_refusal(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    request: DeliveryRequest,
+    *,
+    target_agent: str | None,
+) -> str | None:
+    """Why ``prepare_worker_workspace`` would refuse this request now, or None.
+
+    The same target, checkout, branch, commit, creation and owner-continuation
+    rules the preparation itself runs, asked without creating, moving, sealing
+    or recording anything -- not even an index refresh -- so it may be repeated
+    every poll while another worker still holds the slot.  The base is the
+    default branch as last fetched: preparation fetches it first, a question
+    about taking over does not touch the network.
+    """
+    with _without_optional_git_locks():
+        return _worker_workspace_lease_refusal(config, state, request, target_agent=target_agent)
+
+
+def _worker_workspace_lease_refusal(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    request: DeliveryRequest,
+    *,
+    target_agent: str | None,
+) -> str | None:
+    target, refusal, _ = _resolve_worker_lease_target(config, request, worker_worktree_settings(config))
+    if target is None:
+        return refusal
+    if target.canonical_record is None:
+        # A caller's copy of the task is no confirmation of its branch, commit
+        # or protection, and a failed board read looks exactly like this.
+        return f"canonical task record for {target.workspace_task_id} is unavailable"
+    try:
+        read_only_context = execution_context_files(config, target.workspace_task_id, materialize=False)
+    except Exception as exc:
+        return f"Cannot lease isolated worker worktree for {target.workspace_task_id}: {exc}"
+    checked_context = {
+        str(path or "").strip().replace("\\", "/")
+        for path in (request.context_files or ())
+        if str(path or "").strip()
+    }
+    extra_context = [
+        path
+        for path in read_only_context
+        if str(path or "").strip().replace("\\", "/") not in checked_context
+    ]
+    context_error = _context_files_refusal(
+        config, target.workspace_task_id, extra_context, target.worktree_path, target.protected_paths
+    )
+    if context_error:
+        return context_error
+    if target.frozen_evidence:
+        base, base_error = _resolve_frozen_lease_base(target)
+    else:
+        # What `resolve_worker_base` checks before its fetch, then the base as
+        # last fetched: the question itself never touches the network.
+        base_error = _origin_remote_refusal(target.repo_root)
+        base, base_error = (
+            (None, base_error)
+            if base_error
+            else _tracked_worker_base(target.repo_root, target.repository_id, target.default_branch)
+        )
+    if base is None:
+        return f"failed to resolve worker base ({base_error or 'unknown error'})"
+    if target.frozen_base is not None:
+        refusal = frozen_task_upstream_refusal(
+            target.repo_root, target.frozen_base, f"refs/remotes/origin/{target.default_branch}"
+        )
+        if refusal:
+            return refusal
+    existing = _existing_worktree_for_branch(
+        target.repo_root, target.branch, exclude_root=True, expected_path=target.worktree_path
+    )
+    if existing is None:
+        return _new_worktree_lease_refusal(target, base.sha)
+    materialized_paths = _orchestrator_materialized_paths(state, request, target.workspace_task_id)
+    refusal = _reused_worktree_lease_refusal(target, existing, base.sha, materialized_paths)
+    if refusal and _owner_continuation_allowed(
+        config,
+        state,
+        request,
+        target,
+        refusal,
+        target_agent=target_agent,
+        worktree_path=existing,
+        materialized_paths=materialized_paths,
+    )[0]:
+        return None
+    return refusal
+
+
+def _sealed_interrupted_merge(state: dict[str, Any], workspace_task_id: str) -> bool:
+    record = ((state.get("worker_worktrees") or {}).get("handoff_blocks") or {}).get(workspace_task_id)
+    return isinstance(record, dict) and record.get("reason") == "interrupted_merge"
+
+
+def _owner_continuation_allowed(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    request: DeliveryRequest,
+    target: WorkerLeaseTarget,
+    refresh_status: str,
+    *,
+    target_agent: str | None,
+    worktree_path: Path,
+    materialized_paths,
+) -> tuple[bool, str]:
+    """Whether the refused checkout is this owner's own sealed work to finish."""
+    # `unresolved_git_operation` becomes a continuation candidate only when
+    # the seal captured that exact merge.  An ordinary dirty seal never
+    # covered Git operation state, so for it the refresh verdict stands.
+    if not (
+        _is_skipped_dirty_worktree(refresh_status)
+        or (
+            refresh_status == "unresolved_git_operation"
+            and _sealed_interrupted_merge(state, target.workspace_task_id)
+        )
+    ):
+        return False, "not_sealable"
+    return sealed_owner_continuation_allowed(
+        config,
+        state,
+        request,
+        target.task_record,
+        target_agent=target_agent,
+        worktree_path=worktree_path,
+        branch=target.branch,
+        materialized_paths=materialized_paths,
+    )
+
+
+@_entrypoint
+def prepare_worker_workspace(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    request: DeliveryRequest,
+    *,
+    queue_event_id: str | None,
+    target_agent: str | None,
+    base_cache: dict[str, WorkerBaseResolution | str] | None = None,
+) -> tuple[bool, str | None]:
+    settings = worker_worktree_settings(config)
+    target, refusal, unresolved_repository = _resolve_worker_lease_target(config, request, settings)
+    if target is None:
+        if unresolved_repository is not None:
+            write_activity_log(
+                config,
+                {
+                    "type": "dispatch_blocked_worktree_lease",
+                    "task_id": request.task_id,
+                    "workspace_task_id": worker_workspace_task_id(request),
+                    "target_agent": target_agent,
+                    "queue_event_id": queue_event_id,
+                    "message": refusal,
+                    "repo_root_source": unresolved_repository,
+                },
             )
+        return False, refusal
+    workspace_task_id = target.workspace_task_id
+    finalizing, required_head = target.finalizing, target.required_head
+    protected_paths, frozen_base = target.protected_paths, target.frozen_base
+    repo_root, repository_id, branch = target.repo_root, target.repository_id, target.branch
+    worktree_path = target.worktree_path
+    if target.frozen_evidence:
+        base, base_error = _resolve_frozen_lease_base(target)
     else:
         # Review/approved-head pinning and ordinary tasks keep their existing
         # registry base path. A stale request snapshot cannot pin a task base.
         base, base_error = resolve_worker_base(
             repo_root,
             repository_id=repository_id,
-            default_branch=binding.default_branch,
+            default_branch=target.default_branch,
             base_cache=base_cache,
             network_timeout_seconds=float(settings["git_network_timeout_seconds"]),
         )
@@ -2863,7 +3385,7 @@ def prepare_worker_workspace(
                 "target_agent": target_agent,
                 "queue_event_id": queue_event_id,
                 "repository_id": repository_id,
-                "default_branch": binding.default_branch,
+                "default_branch": target.default_branch,
                 "message": message,
             },
         )
@@ -2871,18 +3393,11 @@ def prepare_worker_workspace(
 
     if frozen_base is not None:
         refusal = frozen_task_upstream_refusal(
-            repo_root, frozen_base, f"refs/remotes/origin/{binding.default_branch}",
+            repo_root, frozen_base, f"refs/remotes/origin/{target.default_branch}",
         )
         if refusal:
             return False, f"Cannot lease isolated worker worktree for {workspace_task_id}: {refusal}"
 
-    worktree_path = worker_task_worktree_path(
-        config,
-        workspace_task_id,
-        settings,
-        repo_root,
-        repository_id=repository_id,
-    )
     reused = False
     base_relation = "created_from_exact_base"
     materialized_paths = _orchestrator_materialized_paths(state, request, workspace_task_id)
@@ -2908,23 +3423,15 @@ def prepare_worker_workspace(
             protected_paths=protected_paths,
             **({"frozen_base": frozen_base} if frozen_base is not None else {}),
         )
-        handoff_record = ((state.get("worker_worktrees") or {}).get("handoff_blocks") or {}).get(workspace_task_id)
-        sealed_interrupted_merge = isinstance(handoff_record, dict) and handoff_record.get("reason") == "interrupted_merge"
-        # `unresolved_git_operation` becomes a continuation candidate only when
-        # the seal captured that exact merge.  An ordinary dirty seal never
-        # covered Git operation state, so for it the refresh verdict stands.
-        if not refresh_ok and (
-            _is_skipped_dirty_worktree(refresh_status)
-            or (refresh_status == "unresolved_git_operation" and sealed_interrupted_merge)
-        ):
-            allowed, continuation_detail = sealed_owner_continuation_allowed(
+        if not refresh_ok:
+            allowed, continuation_detail = _owner_continuation_allowed(
                 config,
                 state,
                 request,
-                task_record,
+                target,
+                refresh_status,
                 target_agent=target_agent,
                 worktree_path=worktree_path,
-                branch=branch,
                 materialized_paths=materialized_paths,
             )
             if allowed:
@@ -2933,7 +3440,7 @@ def prepare_worker_workspace(
                 refresh_status = "sealed_owner_continuation"
                 base_relation = "sealed_owner_continuation"
                 request.metadata["worktree_continuation"] = "sealed_owner_dirt"
-                if sealed_interrupted_merge:
+                if _sealed_interrupted_merge(state, workspace_task_id):
                     request.metadata["worktree_continuation"] = "sealed_owner_merge"
                     request.message = (
                         "INTERRUPTED MERGE RECOVERY: the previous writer has exited. The exact "
@@ -3092,7 +3599,8 @@ def prepare_worker_workspace(
                 )
 
     if not reused:
-        if _branch_checked_out_in_root(repo_root, branch):
+        start_refusal, creation_sha = _new_checkout_start(target, base.sha)
+        if start_refusal == "branch_checked_out_in_root":
             message = (
                 f"Cannot lease isolated worker worktree for {workspace_task_id}: "
                 f"branch {branch} is currently checked out in repository root {repo_root}. "
@@ -3116,30 +3624,26 @@ def prepare_worker_workspace(
             _git_ref_exists(repo_root, f"refs/heads/{branch}")
             or _git_ref_exists(repo_root, f"refs/remotes/origin/{branch}")
         )
-        creation_sha = base.sha
-        if required_head:
-            resolved_head = _git_commit_oid(repo_root, required_head)
-            if not resolved_head or resolved_head != required_head:
-                refresh_status = "review_head_unavailable"
-                source = "approved finalization head" if finalizing else "submitted review head"
-                message = (
-                    f"Cannot lease isolated worker worktree for {workspace_task_id}: "
-                    f"{source} is unavailable locally; refusing to create a "
-                    f"{'finalization' if finalizing else 'review'} checkout at the cycle base."
-                )
-                _record_worktree_lease_block(
-                    config,
-                    state,
-                    task_id=str(request.task_id or workspace_task_id),
-                    refresh_status=refresh_status,
-                    message=message,
-                    worktree_path=worktree_path,
-                    materialized_paths=materialized_paths,
-                    protected_paths=protected_paths,
-                    **({"frozen_base": frozen_base} if frozen_base is not None else {}),
-                )
-                return False, message
-            creation_sha = resolved_head
+        if start_refusal:
+            refresh_status = start_refusal
+            source = "approved finalization head" if finalizing else "submitted review head"
+            message = (
+                f"Cannot lease isolated worker worktree for {workspace_task_id}: "
+                f"{source} is unavailable locally; refusing to create a "
+                f"{'finalization' if finalizing else 'review'} checkout at the cycle base."
+            )
+            _record_worktree_lease_block(
+                config,
+                state,
+                task_id=str(request.task_id or workspace_task_id),
+                refresh_status=refresh_status,
+                message=message,
+                worktree_path=worktree_path,
+                materialized_paths=materialized_paths,
+                protected_paths=protected_paths,
+                **({"frozen_base": frozen_base} if frozen_base is not None else {}),
+            )
+            return False, message
         # Unprotected tasks keep the original call shape; protection is
         # passed only when the canonical record carries it.
         created, error = _create_worker_worktree(
@@ -3152,6 +3656,20 @@ def prepare_worker_workspace(
         )
         if not created:
             message = error or f"Failed to create worker worktree for {workspace_task_id}."
+            # A refused creation is a lease block like any refused refresh: the
+            # dispatcher holds the identical wake until the checkout, branch or
+            # commits change instead of re-sending it every tick.
+            _record_worktree_lease_block(
+                config,
+                state,
+                task_id=str(request.task_id or workspace_task_id),
+                refresh_status=message,
+                message=message,
+                worktree_path=worktree_path,
+                materialized_paths=materialized_paths,
+                protected_paths=protected_paths,
+                **({"frozen_base": frozen_base} if frozen_base is not None else {}),
+            )
             write_activity_log(
                 config,
                 {
@@ -3222,6 +3740,10 @@ def prepare_worker_workspace(
                         }
                     )
 
+        # The checkout exists now, so a refusal recorded while it could not be
+        # created is no longer part of a consecutive streak.
+        _clear_worktree_lease_block(state, str(request.task_id or workspace_task_id))
+
     if base_relation == "review_head_pinned":
         request.metadata["worktree_refresh_status"] = refresh_status
         if finalizing:
@@ -3230,7 +3752,7 @@ def prepare_worker_workspace(
         else:
             request.metadata.update({"review_head_immutable": True, "review_head": required_head})
 
-    if frozen_evidence:
+    if target.frozen_evidence:
         rc, _ = _git_output(worktree_path, "merge-base", "--is-ancestor", base.sha, "HEAD")
         if rc != 0:
             return False, "Cannot lease frozen evidence task: base is not an ancestor of workspace HEAD."
@@ -3272,7 +3794,7 @@ def prepare_worker_workspace(
         "branch": branch,
         "path": str(worktree_path),
         "status_root": str(fleet_root),
-        "repo_root_source": repo_root_source,
+        "repo_root_source": target.repo_root_source,
         "repository_id": repository_id,
         "base_ref": base.remote_ref,
         "base_sha": base.sha,

@@ -815,6 +815,24 @@ class RollbackPlan:
 
 
 @dataclass(frozen=True)
+class StorePricingActuals:
+    """Observed store deltas, never a share of the plan's aggregate result."""
+
+    store_id: str
+    incremental_revenue: float
+    actual_incremental_gross_margin: float
+    source_snapshot_ids: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "store_id": self.store_id,
+            "incremental_revenue": self.incremental_revenue,
+            "actual_incremental_gross_margin": self.actual_incremental_gross_margin,
+            "source_snapshot_ids": list(self.source_snapshot_ids),
+        }
+
+
+@dataclass(frozen=True)
 class PricingEffectEvaluation:
     """Outcome output; carries the required outcome fields (§5.1)."""
 
@@ -831,6 +849,8 @@ class PricingEffectEvaluation:
     rollback: RollbackRecommendation
     recommended_next_status: PlanStatus
     generated_at: datetime
+    store_results: tuple[StorePricingActuals, ...] = ()
+    store_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -852,6 +872,8 @@ class PricingEffectEvaluation:
             "rollback": self.rollback.to_dict(),
             "recommended_next_status": self.recommended_next_status.value,
             "generated_at": self.generated_at.isoformat(),
+            "store_results": [row.to_dict() for row in self.store_results],
+            "store_ids": list(self.store_ids),
         }
 
 
@@ -1226,6 +1248,7 @@ __all__ = [
     "PriceElasticityEstimate",
     "PriceTreatment",
     "PricingEffectEvaluation",
+    "StorePricingActuals",
     "PricingExecution",
     "PricingPlan",
     "PricingPlanItem",

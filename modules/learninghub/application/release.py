@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -25,6 +26,10 @@ from models.shared_ml import (
     SegmentMetricThreshold,
 )
 from models.shared_ml.artifact_store import compute_content_digest
+from models.shared_ml.backtest import (
+    backtest_receipts_match,
+    enforce_backtest_receipt_horizon_rules,
+)
 from models.shared_ml.model_card import ModelCard
 from models.shared_ml.registry import ModelAlias, ModelRegistryError, ModelStage, ModelVersion
 from models.shared_ml.validation import (
@@ -68,6 +73,7 @@ from modules.learninghub.infrastructure import (
 from modules.learninghub.infrastructure.repositories import (
     LearningHubReleaseConflict,
     LearningHubReleaseFenced,
+    assert_release_saga_fence,
 )
 from modules.learninghub.runtime import (
     LearningHubRuntimeConfigurationError,
@@ -106,6 +112,8 @@ DEFAULT_RELEASE_LEASE_SECONDS = 300.0
 # Roles that may carry a release approval, mirroring the approval-document
 # contract enforced by ``product_ops/modeling/contracts.require_approval_document``.
 _GOVERNANCE_APPROVAL_ROLES = frozenset({"model-review-board", "model-risk-owner"})
+
+_BACKTEST_RECEIPT_EVENT_TYPE = "learninghub.backtest_receipt.v1"
 
 
 class ReleaseType(StrEnum):
@@ -467,9 +475,42 @@ class LearningHubService:
         if not receipt.decision_policy_version_id:
             raise LearningHubError("backtest receipt requires decision_policy_version_id")
 
-        audit_event = self.audit_log.record(
-            AuditEvent(
-                event_type="learninghub.backtest_receipt.v1",
+        # BacktestReceipt.__post_init__ deep-copies nested inputs and applies the
+        # shared horizon rules, so validation, audit, storage and the returned
+        # value all derive from this private snapshot, never the caller's object.
+        receipt = replace(receipt)
+        # Share the model writer key with release execution, including audit:
+        # a completed registration must never slip between the gate and aliases.
+        # Receipt IDs are global, so the ID is reserved across models as well.
+        with self.repository.backtest_receipt_guard(receipt.model_name, receipt.receipt_id):
+            existing = self.repository.get_backtest_receipt_by_id(receipt.receipt_id)
+            if existing is not None:
+                # Replaying a historical receipt must not move the latest pointer
+                # (re-promoting a superseded pass) or record another audit event.
+                if receipt.audit_event_id is None:
+                    receipt = replace(receipt, audit_event_id=existing.audit_event_id)
+                # Compare raw evidence: the JSON form folds NaN and infinities
+                # together, and durable readback does not keep NaN identity.
+                if not backtest_receipts_match(receipt, existing):
+                    raise LearningHubConflictError(
+                        f"backtest receipt {receipt.receipt_id!r} already registered with different evidence"
+                    )
+                return replace(existing)
+            # Earlier storage could overwrite a registered receipt's only row.
+            # Registration alone assigns an audit identity, so a receipt that
+            # carries one, or whose ID has a registration event, is history and
+            # not a new backtest. Its stored evidence is gone, so refuse it
+            # instead of making it the latest evidence again.
+            if receipt.audit_event_id is not None or any(
+                event.event_type == _BACKTEST_RECEIPT_EVENT_TYPE
+                for event in self.audit_log.list_events(correlation_id=receipt.receipt_id)
+            ):
+                raise LearningHubConflictError(
+                    f"backtest receipt {receipt.receipt_id!r} was already registered but its "
+                    "stored evidence is unavailable; run a new backtest with a new receipt ID"
+                )
+            audit_event = AuditEvent(
+                event_type=_BACKTEST_RECEIPT_EVENT_TYPE,
                 actor=receipt.requested_by,
                 action="register_backtest_receipt",
                 resource=f"model/{receipt.model_name}:{receipt.model_version}",
@@ -477,9 +518,13 @@ class LearningHubService:
                 correlation_id=receipt.receipt_id,
                 metadata=receipt.to_dict(),
             )
-        )
-        persisted = replace(receipt, audit_event_id=audit_event.event_id)
-        return self.repository.save_backtest_receipt(persisted)
+            saved = self.repository.save_backtest_receipt(
+                replace(receipt, audit_event_id=audit_event.event_id)
+            )
+            # Record last: the WORM copy cannot be rolled back, so nothing that
+            # can still fail may follow it before the guard commits.
+            self.audit_log.record(audit_event)
+            return replace(saved)
 
     def evaluate_backtest(
         self,
@@ -844,173 +889,197 @@ class LearningHubService:
         self,
         saga: ModelReleaseSaga,
     ) -> ModelReleaseDecision:
+        # Not release_guard: the intent already reserved its revision. This
+        # holds no transaction, so each checkpoint below commits on its own and
+        # survives a process exit; effects run in _release_effects steps.
+        with self.repository.release_execution_guard(saga.model_name):
+            return self._execute_guarded_release_saga(saga)
+
+    @contextmanager
+    def _release_effects(self, saga: ModelReleaseSaga) -> Iterator[None]:
+        """Run one step of release effects under the durable model writer key.
+
+        The key is released between steps, so another process may have fenced
+        this saga or registered newer evidence. Check the fence here; callers
+        check the evidence. Save the step's checkpoint after leaving the step,
+        never inside it, or it would not be durable when the save returns.
+        """
+        with self.repository.release_recovery_guard(saga.model_name):
+            assert_release_saga_fence(
+                self.repository.get_release_saga(saga.release_id), saga
+            )
+            yield
+
+    def _execute_guarded_release_saga(
+        self,
+        saga: ModelReleaseSaga,
+    ) -> ModelReleaseDecision:
         command = saga.command
         release_type = ReleaseType(command["release_type"])
         model_name = saga.model_name
         version = str(command["version"])
         rollback_target = command.get("rollback_target")
         approved_by = str(command["approved_by"])
-        model_version = self._require_model_version(model_name, version)
         target_stage = _stage_for_release_type(release_type)
         self._require_production_release_flag(release_type)
-        rollback_version = (
-            self._require_model_version(model_name, str(rollback_target))
+        released_version = (
+            str(rollback_target)
             if release_type is ReleaseType.ROLLBACK and rollback_target
-            else None
+            else version
         )
+        released_alias = {
+            ReleaseType.SHADOW: ModelAlias.SHADOW,
+            ReleaseType.CANARY: ModelAlias.CANARY,
+        }.get(release_type, ModelAlias.PRODUCTION)
+        alias_mutations: list[tuple[ModelAlias, str | None]]
+        effects_started = False
         try:
             # Claiming the attempt is itself a fenced write: a worker that was
             # taken over between reserving the revision and starting execution
             # must fail here rather than mutate MLflow.
             saga = self._save_saga(saga, attempt=saga.attempt + 1, last_error=None)
-            governance = self._release_governance_metadata(
-                model_name=model_name,
-                version=(
-                    rollback_version.version if rollback_version is not None else version
-                ),
-                saga=saga,
-                command=command,
-            )
-            if release_type is ReleaseType.FULL:
-                alias_mutations: list[tuple[ModelAlias, str | None]] = []
-                current_production = self.repository.get_alias(
-                    model_name,
-                    ModelAlias.PRODUCTION,
+            with self._release_effects(saga):
+                model_version = self._require_model_version(model_name, version)
+                rollback_version = (
+                    self._require_model_version(model_name, released_version)
+                    if release_type is ReleaseType.ROLLBACK and rollback_target
+                    else None
                 )
-                for existing in self.repository.list_model_versions(model_name):
-                    if (
-                        existing.version != version
-                        and existing.stage is ModelStage.PRODUCTION
-                        and (
-                            current_production is None
-                            or existing.version != current_production.version
-                        )
-                    ):
+                governance = self._release_governance_metadata(
+                    model_name=model_name,
+                    version=released_version,
+                    saga=saga,
+                    command=command,
+                )
+                effects_started = True
+                if release_type is ReleaseType.FULL:
+                    alias_mutations = []
+                    current_production = self.repository.get_alias(
+                        model_name,
+                        ModelAlias.PRODUCTION,
+                    )
+                    for existing in self.repository.list_model_versions(model_name):
+                        if (
+                            existing.version != version
+                            and existing.stage is ModelStage.PRODUCTION
+                            and (
+                                current_production is None
+                                or existing.version != current_production.version
+                            )
+                        ):
+                            self.registry.transition_stage(
+                                model_name=model_name,
+                                version=existing.version,
+                                stage=ModelStage.RETIRED,
+                            )
+                            self.repository.save_model_version(
+                                existing.with_stage(ModelStage.RETIRED)
+                            )
+                    if current_production and current_production.version != version:
                         self.registry.transition_stage(
                             model_name=model_name,
-                            version=existing.version,
+                            version=current_production.version,
                             stage=ModelStage.RETIRED,
                         )
                         self.repository.save_model_version(
-                            existing.with_stage(ModelStage.RETIRED)
+                            current_production.with_stage(ModelStage.RETIRED)
                         )
-                if current_production and current_production.version != version:
+                        alias_mutations.append(
+                            (ModelAlias.PREVIOUS_PRODUCTION, current_production.version)
+                        )
+                    approved_version = (
+                        model_version.with_stage(target_stage)
+                        ._replace(
+                            rollback_target=rollback_target,
+                            monitoring_config={
+                                **dict(model_version.monitoring_config),
+                                **governance,
+                            },
+                        )
+                        .with_approval(approved_by)
+                    )
+                    self.registry.sync_release_metadata(approved_version)
+                    self.registry.transition_stage(
+                        model_name=model_name, version=version, stage=target_stage
+                    )
+                    self.repository.save_model_version(approved_version)
+                    alias_mutations.extend(
+                        (
+                            (ModelAlias.PRODUCTION, version),
+                            (ModelAlias.CHAMPION, version),
+                        )
+                    )
+                elif release_type is ReleaseType.ROLLBACK:
+                    if rollback_version is None:
+                        raise LearningHubError("rollback target resolution failed")
+                    for existing in self.repository.list_model_versions(model_name):
+                        if existing.stage is not ModelStage.PRODUCTION:
+                            continue
+                        replacement_stage = (
+                            ModelStage.ROLLED_BACK
+                            if existing.version == model_version.version
+                            else ModelStage.RETIRED
+                        )
+                        self.registry.transition_stage(
+                            model_name=model_name,
+                            version=existing.version,
+                            stage=replacement_stage,
+                        )
+                        self.repository.save_model_version(
+                            existing.with_stage(replacement_stage)
+                        )
+                    approved_rollback = (
+                        rollback_version.with_stage(ModelStage.PRODUCTION)
+                        ._replace(
+                            monitoring_config={
+                                **dict(rollback_version.monitoring_config),
+                                **governance,
+                            }
+                        )
+                        .with_approval(approved_by)
+                    )
+                    self.registry.sync_release_metadata(approved_rollback)
                     self.registry.transition_stage(
                         model_name=model_name,
-                        version=current_production.version,
-                        stage=ModelStage.RETIRED,
+                        version=rollback_version.version,
+                        stage=ModelStage.PRODUCTION,
                     )
-                    self.repository.save_model_version(
-                        current_production.with_stage(ModelStage.RETIRED)
-                    )
-                    alias_mutations.append(
-                        (ModelAlias.PREVIOUS_PRODUCTION, current_production.version)
-                    )
-                approved_version = (
-                    model_version.with_stage(target_stage)
-                    ._replace(
-                        rollback_target=rollback_target,
-                        monitoring_config={
-                            **dict(model_version.monitoring_config),
-                            **governance,
-                        },
-                    )
-                    .with_approval(approved_by)
-                )
-                self.registry.sync_release_metadata(approved_version)
-                self.registry.transition_stage(
-                    model_name=model_name, version=version, stage=target_stage
-                )
-                self.repository.save_model_version(approved_version)
-                alias_mutations.extend(
-                    (
-                        (ModelAlias.PRODUCTION, version),
-                        (ModelAlias.CHAMPION, version),
-                    )
-                )
-                saga = self._save_saga(saga, state=ReleaseSagaState.MODEL_STATE_APPLIED)
-                self._synchronize_aliases(model_name, alias_mutations)
-                self.registry.assert_release_governance(
-                    model_name=model_name,
-                    version=version,
-                    expected=governance,
-                    alias=ModelAlias.PRODUCTION,
-                )
-            elif release_type is ReleaseType.ROLLBACK:
-                if rollback_version is None:
-                    raise LearningHubError("rollback target resolution failed")
-                for existing in self.repository.list_model_versions(model_name):
-                    if existing.stage is not ModelStage.PRODUCTION:
-                        continue
-                    replacement_stage = (
-                        ModelStage.ROLLED_BACK
-                        if existing.version == model_version.version
-                        else ModelStage.RETIRED
-                    )
-                    self.registry.transition_stage(
-                        model_name=model_name,
-                        version=existing.version,
-                        stage=replacement_stage,
-                    )
-                    self.repository.save_model_version(
-                        existing.with_stage(replacement_stage)
-                    )
-                approved_rollback = (
-                    rollback_version.with_stage(ModelStage.PRODUCTION)
-                    ._replace(
-                        monitoring_config={
-                            **dict(rollback_version.monitoring_config),
-                            **governance,
-                        }
-                    )
-                    .with_approval(approved_by)
-                )
-                self.registry.sync_release_metadata(approved_rollback)
-                self.registry.transition_stage(
-                    model_name=model_name,
-                    version=rollback_version.version,
-                    stage=ModelStage.PRODUCTION,
-                )
-                self.repository.save_model_version(approved_rollback)
-                saga = self._save_saga(saga, state=ReleaseSagaState.MODEL_STATE_APPLIED)
-                self._synchronize_aliases(
-                    model_name,
-                    (
+                    self.repository.save_model_version(approved_rollback)
+                    alias_mutations = [
                         (ModelAlias.PRODUCTION, rollback_version.version),
                         (ModelAlias.CHAMPION, rollback_version.version),
                         (ModelAlias.PREVIOUS_PRODUCTION, model_version.version),
-                    ),
-                )
+                    ]
+                else:
+                    staged_version = model_version.with_stage(target_stage)._replace(
+                        monitoring_config={
+                            **dict(model_version.monitoring_config),
+                            **governance,
+                        }
+                    )
+                    self.registry.sync_release_metadata(staged_version)
+                    self.registry.transition_stage(
+                        model_name=model_name, version=version, stage=target_stage
+                    )
+                    self.repository.save_model_version(staged_version)
+                    alias_mutations = [(released_alias, version)]
+            saga = self._save_saga(saga, state=ReleaseSagaState.MODEL_STATE_APPLIED)
+            with self._release_effects(saga):
+                if release_type in {ReleaseType.FULL, ReleaseType.CANARY}:
+                    # Same gate again: another process may have registered a
+                    # failed or newer receipt since the model-state step.
+                    self._release_governance_metadata(
+                        model_name=model_name,
+                        version=released_version,
+                        saga=saga,
+                        command=command,
+                    )
+                self._synchronize_aliases(model_name, alias_mutations)
                 self.registry.assert_release_governance(
                     model_name=model_name,
-                    version=rollback_version.version,
+                    version=released_version,
                     expected=governance,
-                    alias=ModelAlias.PRODUCTION,
-                )
-            else:
-                alias = (
-                    ModelAlias.SHADOW
-                    if release_type is ReleaseType.SHADOW
-                    else ModelAlias.CANARY
-                )
-                staged_version = model_version.with_stage(target_stage)._replace(
-                    monitoring_config={
-                        **dict(model_version.monitoring_config),
-                        **governance,
-                    }
-                )
-                self.registry.sync_release_metadata(staged_version)
-                self.registry.transition_stage(
-                    model_name=model_name, version=version, stage=target_stage
-                )
-                self.repository.save_model_version(staged_version)
-                saga = self._save_saga(saga, state=ReleaseSagaState.MODEL_STATE_APPLIED)
-                self._synchronize_aliases(model_name, ((alias, version),))
-                self.registry.assert_release_governance(
-                    model_name=model_name,
-                    version=version,
-                    expected=governance,
-                    alias=alias,
+                    alias=released_alias,
                 )
             saga = self._save_saga(saga, state=ReleaseSagaState.ALIASES_APPLIED)
             audit_event = command["audit_event"]
@@ -1045,7 +1114,9 @@ class LearningHubService:
             ) from exc
         except Exception as exc:
             try:
-                compensated = self._compensate_release_saga(saga, failure=exc)
+                compensated = self._compensate_release_saga(
+                    saga, failure=exc, restore_state=effects_started
+                )
             except LearningHubReleaseFenced as fenced:
                 raise LearningHubConflictError(
                     f"release {saga.release_id} was fenced by a recovery owner "
@@ -1123,7 +1194,27 @@ class LearningHubService:
             "validation_run_id": model_card.validation_run_id,
             "validation_status": validation_run.status.value,
         }
-        backtest_receipt = self.repository.get_backtest_receipt(model_name, version)
+        if ReleaseType(command["release_type"]) in {ReleaseType.FULL, ReleaseType.CANARY}:
+            model_version = self._require_model_version(model_name, version)
+            backtest_receipt = self._assert_backtest_gate(
+                model_version=model_version,
+                model_card=model_card,
+                validation_run=validation_run,
+                release_type=ReleaseType(command["release_type"]),
+            )
+            decision = command["decision"]
+            if (
+                decision.model_name != model_name
+                or decision.to_version != version
+                or decision.dataset_snapshot_id != model_version.dataset_snapshot_id
+                or decision.backtest_receipt_id != backtest_receipt.receipt_id
+            ):
+                raise LearningHubError(
+                    "backtest receipt bound to release decision was superseded or does not match target"
+                )
+        else:
+            # SHADOW and ROLLBACK retain their existing admission semantics.
+            backtest_receipt = self.repository.get_backtest_receipt(model_name, version)
         if backtest_receipt is not None:
             metadata["backtest_receipt_id"] = backtest_receipt.receipt_id
             metadata["backtest_status"] = backtest_receipt.status.value
@@ -1269,6 +1360,7 @@ class LearningHubService:
         saga: ModelReleaseSaga,
         *,
         failure: BaseException,
+        restore_state: bool = True,
     ) -> ModelReleaseSaga:
         compensation_errors: list[str] = []
         saga = self._save_saga(
@@ -1294,7 +1386,7 @@ class LearningHubService:
                 compensation_errors.append(
                     f"alias-reconciliation={type(exc).__name__}: {exc}"
                 )
-        else:
+        elif restore_state:
             compensation_errors.extend(
                 self._restore_release_state(
                     model_name=saga.model_name,
@@ -2253,7 +2345,7 @@ class LearningHubService:
         model_card: ModelCard,
         validation_run: ValidationRun,
         release_type: ReleaseType,
-    ) -> None:
+    ) -> BacktestReceipt:
         """Enforce versioned backtest release gate for production release admission.
 
         FULL and CANARY releases fail closed if a backtest receipt is missing,
@@ -2269,11 +2361,21 @@ class LearningHubService:
                 f"release target {model_version.model_name}:{model_version.version} "
                 f"requires a recorded backtest receipt for {release_type.value} release"
             )
+        receipt = enforce_backtest_receipt_horizon_rules(receipt)
         if not receipt.passed:
             failed_msgs = [f.message for f in receipt.failed_rules] or [f"status={receipt.status.value}"]
             raise LearningHubError(
                 f"release target {model_version.model_name}:{model_version.version} "
                 f"backtest gate failed ({'; '.join(failed_msgs)})"
+            )
+        # The decision records only the receipt ID. Earlier code let another
+        # model or version overwrite that ID, so refuse evidence that the ID
+        # no longer resolves to.
+        registered = self.repository.get_backtest_receipt_by_id(receipt.receipt_id)
+        if registered is None or not backtest_receipts_match(receipt, registered):
+            raise LearningHubError(
+                f"backtest receipt {receipt.receipt_id!r} does not read back as the same "
+                f"evidence for {model_version.model_name}:{model_version.version}"
             )
         if receipt.model_name != model_version.model_name:
             raise LearningHubError(
@@ -2312,6 +2414,7 @@ class LearningHubService:
                 f"stale backtest receipt: decision policy {receipt.decision_policy_version_id!r} "
                 f"does not match validation run decision policy {validation_run.decision_policy_version_id!r}"
             )
+        return receipt
 
     @staticmethod
     def _assert_release_authority(

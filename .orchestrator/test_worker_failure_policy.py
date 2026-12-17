@@ -1051,6 +1051,12 @@ class OwnerPreferenceSharedPoolCapacityTests(unittest.TestCase):
         self.root = Path(self.tmpdir.name)
         self.queue_path = self.root / "event_queue.jsonl"
         self.queue_path.write_text("", encoding="utf-8")
+        (self.root / "ai-status.json").write_text('{"tasks": []}', encoding="utf-8")
+        # These account-pool tests have no Git repository. Confirm only the
+        # workspace half here; native fleet tests exercise it with real leases.
+        takeover = mock.patch.object(worker_workspace, "worker_workspace_lease_refusal", return_value=None)
+        takeover.start()
+        self.addCleanup(takeover.stop)
         # Supervisor-owned names reach this module through the scope its
         # entrypoints sync; tests that read them directly must sync too.
         worker_failure_policy._sync_supervisor_scope()
@@ -1117,6 +1123,14 @@ class OwnerPreferenceSharedPoolCapacityTests(unittest.TestCase):
         }
 
     def _queue(self, events: list[dict[str, Any]]) -> None:
+        # A pending execution wake must still name a current, dispatchable
+        # assignment. The native prune drops taskless/stale wakes; they cannot
+        # stand in for the five genuinely occupied pool slots under test.
+        tasks = [
+            {"id": event["task_id"], "status": "todo", "owner": event["target_display_name"]}
+            for event in events
+        ]
+        (self.root / "ai-status.json").write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
         self.queue_path.write_text(
             "".join(f"{json.dumps(event)}\n" for event in events), encoding="utf-8"
         )
@@ -1125,6 +1139,7 @@ class OwnerPreferenceSharedPoolCapacityTests(unittest.TestCase):
     def _pending(event_id: str, target: str = "Antigravity2") -> dict[str, Any]:
         return {
             "event_id": event_id,
+            "task_id": f"T-QUEUED-{event_id}",
             "target_agent": target,
             "target_display_name": target,
             "provider": "antigravity",

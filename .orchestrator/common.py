@@ -12,8 +12,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from collections.abc import Mapping
 from copy import deepcopy
@@ -58,24 +56,6 @@ DEFAULT_PLANNING_SHARED_FILES = [
     ROOT / "docs" / "02-architecture" / "consensus" / "phase1" / "planning-session.json",
     ROOT / "docs" / "02-architecture" / "consensus" / "phase1" / "pantheon-backend-completion-checklist.md",
 ]
-CLAUDE_OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
-CLAUDE_OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-CLAUDE_OAUTH_SCOPES = (
-    "user:profile",
-    "user:inference",
-    "user:sessions:claude_code",
-    "user:mcp_servers",
-    "user:file_upload",
-)
-CLAUDE_OAUTH_REFRESH_HEADERS = {
-    "Content-Type": "application/json",
-    "Accept": "application/json",
-    "Origin": "https://claude.ai",
-    "Referer": "https://claude.ai/",
-    "User-Agent": "claude-code/2.1.117",
-}
-
-
 def utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -611,13 +591,18 @@ def claude_credentials_path(env: dict[str, str] | None = None) -> Path:
     return config_dir / ".credentials.json"
 
 
-def load_claude_oauth_tokens(env: dict[str, str] | None = None) -> tuple[dict[str, Any], dict[str, Any], Path] | None:
-    credentials_path = claude_credentials_path(env)
-    payload = load_json(credentials_path, default={}) or {}
-    oauth = payload.get("claudeAiOauth")
-    if not isinstance(oauth, dict):
+def load_claude_oauth_tokens(env: dict[str, str] | None = None) -> dict[str, Any] | None:
+    """The stored login of the profile `env` selects, or None without one.
+
+    A credentials file that cannot be read or is not shaped like one is no
+    login, not an error: the slot has to reach the unavailable/reroute flow.
+    """
+    try:
+        payload = load_json(claude_credentials_path(env))
+    except (OSError, ValueError):
         return None
-    return payload, oauth, credentials_path
+    oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
+    return oauth if isinstance(oauth, dict) else None
 
 
 def claude_oauth_token_expired(oauth: dict[str, Any], *, skew_seconds: int = 300) -> bool:
@@ -628,7 +613,7 @@ def claude_oauth_token_expired(oauth: dict[str, Any], *, skew_seconds: int = 300
         return False
     try:
         expires_at_ms = int(expires_at)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return True
     return expires_at_ms <= int(time.time() * 1000) + (skew_seconds * 1000)
 
@@ -649,9 +634,14 @@ def claude_oauth_refreshable(oauth: dict[str, Any], *, skew_seconds: int = 300) 
         return True
     try:
         expires_at_ms = int(expires_at)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return expires_at_ms > int(time.time() * 1000) + (skew_seconds * 1000)
+
+
+def _claude_stored_login_usable(oauth: dict[str, Any]) -> bool:
+    """Whether the CLI can run on this stored login, renewing it if it lapsed."""
+    return not claude_oauth_token_expired(oauth) or claude_oauth_refreshable(oauth)
 
 
 def claude_oauth_token_from_env(env: dict[str, str] | None = None) -> str | None:
@@ -660,67 +650,139 @@ def claude_oauth_token_from_env(env: dict[str, str] | None = None) -> str | None
     return token if token.startswith("sk-ant-") else None
 
 
-def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) -> dict[str, str]:
-    if claude_oauth_token_from_env(env):
-        return env
-    token_file = str(runtime.get("oauth_token_file") or runtime.get("oauth_token_path") or "").strip()
-    if not token_file:
-        return env
-    path = Path(os.path.expanduser(token_file))
-    try:
-        token = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return env
-    if token:
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-    return env
+# Fingerprints of tokens this process has seen to be a copy of a stored login.
+_CLAUDE_LOGIN_COPIES_SEEN: set[str] = set()
 
 
-def refresh_claude_oauth_tokens(env: dict[str, str] | None = None, *, timeout: float = 15.0) -> dict[str, Any] | None:
-    loaded = load_claude_oauth_tokens(env)
-    if not loaded:
-        return None
-    payload, oauth, credentials_path = loaded
-    refresh_token = str(oauth.get("refreshToken") or "").strip()
-    if not refresh_token:
-        return None
-    request_body = json.dumps(
-        {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": CLAUDE_OAUTH_CLIENT_ID,
-            "scope": " ".join(CLAUDE_OAUTH_SCOPES),
-        }
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        CLAUDE_OAUTH_TOKEN_URL,
-        data=request_body,
-        headers=CLAUDE_OAUTH_REFRESH_HEADERS,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            response_payload = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-        return None
+class ClaudeRuntimeEnv(dict):
+    """One Claude slot's process env, plus what settling its token left to a launch.
 
-    updated = deepcopy(oauth)
-    updated["accessToken"] = response_payload.get("access_token") or updated.get("accessToken") or ""
-    updated["refreshToken"] = response_payload.get("refresh_token") or refresh_token
-    expires_in = response_payload.get("expires_in")
-    if expires_in is not None:
+    `claude_runtime_env()` builds it without writing anything. Its token
+    settlement leaves two facts here instead of acting on them:
+
+    - `login_unsettled`: a token whose origin could not be checked, because the
+      record of past login copies could not be read. Neither keeping nor
+      dropping it is known to be right, so the slot is not ready.
+    - `login_copy_marker`: a dropped token was a copy of the stored login that
+      is not yet on record; a launch records it first (see
+      `claude_login_launchable`).
+
+    `claude_auth_ready()` adds one more: `login_status_unanswered`, set when
+    `auth status` hung or could not run. That is no answer about the login,
+    so the slot is unavailable rather than logged out.
+    """
+
+    def __init__(self, *args: Any, login_copies_dir: Path | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.login_copies_dir = login_copies_dir
+        self.login_unsettled = False
+        self.login_copy_marker: Path | None = None
+        self.login_status_unanswered = False
+
+
+def _known_claude_login_copy(env: dict[str, str], token: str, stored: dict[str, Any] | None) -> bool | None:
+    """Whether `token` is, or is known to have been, a copy of this profile's stored login.
+
+    Once the CLI renews that login a copy left in the slot's configuration no
+    longer matches it and looks like a login of its own, so the match is
+    remembered while it can be seen: in this process, and as an empty marker
+    in the orchestrator's runtime state named by a one-way digest of profile
+    and token, which a launch writes. Credentials are never written. None
+    means that record exists but cannot be read.
+    """
+    fingerprint = hashlib.sha256(f"{claude_credentials_path(env)}\0{token}".encode()).hexdigest()
+    copies_dir = getattr(env, "login_copies_dir", None)
+    marker = copies_dir / fingerprint if copies_dir else None
+    on_record = False
+    if not (
+        (stored and str(stored.get("accessToken") or "").strip() == token)
+        or fingerprint in _CLAUDE_LOGIN_COPIES_SEEN
+    ):
+        if marker is None:
+            return False
         try:
-            updated["expiresAt"] = int(time.time() * 1000) + (int(expires_in) * 1000)
-        except (TypeError, ValueError):
-            pass
-    scopes = response_payload.get("scope")
-    if isinstance(scopes, str) and scopes.strip():
-        updated["scopes"] = scopes.split()
-    elif not updated.get("scopes"):
-        updated["scopes"] = list(CLAUDE_OAUTH_SCOPES)
-    payload["claudeAiOauth"] = updated
-    write_json(credentials_path, payload)
-    return updated
+            # os.stat, not Path.exists: newer Pythons read an unreadable
+            # directory as "no marker", which would bring the copy back.
+            os.stat(marker)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        on_record = True
+    _CLAUDE_LOGIN_COPIES_SEEN.add(fingerprint)
+    if marker is not None and not on_record:
+        env.login_copy_marker = marker  # type: ignore[attr-defined]
+    return True
+
+
+def claude_login_launchable(env: dict[str, str]) -> bool:
+    """Whether a Claude worker may be started on `env` from `claude_runtime_env()`.
+
+    The launch-side half of the token settlement, shared by `deliver()` and
+    the approval resume. It is called only once the slot is otherwise ready
+    to start, and records a dropped copy of the stored login before the CLI
+    renews that login. A slot whose token could not be settled, or whose copy
+    cannot be recorded, must not start: after the renewal the copy would look
+    like a login of its own to the next supervisor process and come back.
+    """
+    if getattr(env, "login_unsettled", False):
+        return False
+    marker = getattr(env, "login_copy_marker", None)
+    if marker is None:
+        return True
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        return False
+    env.login_copy_marker = None  # type: ignore[attr-defined]
+    return True
+
+
+def apply_claude_oauth_token_file(env: dict[str, str], runtime: dict[str, Any]) -> dict[str, str]:
+    """Settle which `CLAUDE_CODE_OAUTH_TOKEN`, if any, belongs to this slot.
+
+    `env` is the supervisor's process env with the slot's runtime settings
+    applied. The variable overrides the CLI's stored login and cannot be
+    renewed by it, so it is kept only when it is a login of its own:
+
+    - A copy of the slot's stored access token adds nothing and goes stale, so
+      it is removed and the CLI uses, and renews, the stored login. It stays
+      removed after that renewal (see `_known_claude_login_copy`).
+    - Any other token the slot configures itself, in `runtime.env` or in
+      `oauth_token_file`, is a legitimate long-lived login and always wins.
+    - A token only inherited from the supervisor's env belongs to the
+      supervisor's own Claude profile, so it is removed when this slot runs on
+      a different one. On the same profile it is as old as the supervisor
+      process and cannot be told from a stale copy, so it also yields to a
+      stored login the CLI can use or renew.
+    """
+    configured = bool(str((runtime.get("env", {}) or {}).get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip())
+    token_file = str(runtime.get("oauth_token_file") or runtime.get("oauth_token_path") or "").strip()
+    if token_file and not configured:
+        try:
+            file_token = Path(os.path.expanduser(token_file)).read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            file_token = ""
+        if file_token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = file_token
+            configured = True
+    token = str(env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
+    if not token:
+        return env
+    if not configured and claude_credentials_path(env) != claude_credentials_path(dict(os.environ)):
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        return env
+    stored = load_claude_oauth_tokens(env)
+    known_copy = _known_claude_login_copy(env, token, stored)
+    if known_copy or (stored and not configured and _claude_stored_login_usable(stored)):
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    elif known_copy is None:
+        # Possibly a stale copy, possibly a login of its own: carry neither
+        # guess into a worker. The slot reports not ready instead.
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        env.login_unsettled = True  # type: ignore[attr-defined]
+    return env
 
 
 CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
@@ -749,53 +811,59 @@ def claude_model_selection_args(runtime: dict[str, Any]) -> list[str]:
     return args
 
 
-def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None, refresh_if_needed: bool = True) -> bool:
+CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS = 30
+
+
+def claude_auth_ready(binary: str | None, *, env: dict[str, str] | None = None) -> bool:
+    """Whether this Claude slot's own CLI login can run a worker.
+
+    One offline, read-only rule shared by the dispatch probe and `deliver()`:
+    it never contacts the token endpoint and never rewrites credentials. The
+    official CLI owns its login lifecycle and renews a lapsed access token
+    itself on the next run, so an access token that expired while the slot sat
+    idle is ready as long as the stored refresh token is still usable. A
+    refresh the server rejects (revoked login) fails that single run, and the
+    worker-failure classifier hands it to the existing unavailable/reroute flow.
+
+    `env` comes from `claude_runtime_env()`, which has already settled the
+    slot's profile and token; a `CLAUDE_CODE_OAUTH_TOKEN` still present there
+    is a login of its own, so the stored one is not consulted. A token that
+    could not be settled leaves the slot not ready. Launchers follow a ready
+    answer with `claude_login_launchable()`.
+
+    A status check that hangs or cannot run is not ready either, but it says
+    nothing about the login: it is marked `login_status_unanswered` on `env`
+    so callers keep it apart from a missing login, whose inbox policy does not
+    apply to it.
+    """
+    if isinstance(env, ClaudeRuntimeEnv):
+        env.login_status_unanswered = False
     if not binary:
         return False
-    env_token = claude_oauth_token_from_env(env)
-    if env_token:
-        loaded = load_claude_oauth_tokens(env)
-        if not loaded:
-            return True
-        _, oauth, _ = loaded
-        stored_token = str(oauth.get("accessToken") or "").strip()
-        if stored_token and stored_token != env_token:
-            if not claude_oauth_token_expired(oauth):
-                if env is not None:
-                    env["CLAUDE_CODE_OAUTH_TOKEN"] = stored_token
-            return True
-        if stored_token and stored_token == env_token and not claude_oauth_token_expired(oauth):
-            return True
-        if not refresh_if_needed:
-            return False
-        refreshed = refresh_claude_oauth_tokens(env)
-        if refreshed and not claude_oauth_token_expired(refreshed, skew_seconds=0):
-            refreshed_token = str(refreshed.get("accessToken") or "").strip()
-            if refreshed_token.startswith("sk-ant-") and env is not None:
-                env["CLAUDE_CODE_OAUTH_TOKEN"] = refreshed_token
-            return True
+    if getattr(env, "login_unsettled", False):
         return False
-    status = run_command([binary, "auth", "status"], env=env)
+    if claude_oauth_token_from_env(env):
+        return True
+    try:
+        status = run_command(
+            [binary, "auth", "status"], env=env, timeout=CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        # A hung or vanished CLI is not a login this slot can run on.
+        if isinstance(env, ClaudeRuntimeEnv):
+            env.login_status_unanswered = True
+        return False
     if status.returncode != 0 or not status.stdout:
         return False
     try:
         payload = json.loads(status.stdout)
     except json.JSONDecodeError:
         return False
-    if not payload.get("loggedIn"):
+    if not isinstance(payload, dict) or not payload.get("loggedIn"):
         return False
-    loaded = load_claude_oauth_tokens(env)
-    if not loaded:
-        # `loggedIn` alone is not proof of credentials; the probe stays offline
-        # and reports not-ready, while delivery keeps letting the CLI decide.
-        return refresh_if_needed
-    _, oauth, _ = loaded
-    if not claude_oauth_token_expired(oauth):
-        return True
-    if not refresh_if_needed:
-        return claude_oauth_refreshable(oauth)
-    refreshed = refresh_claude_oauth_tokens(env)
-    return bool(refreshed and not claude_oauth_token_expired(refreshed, skew_seconds=0))
+    # `loggedIn` alone is not proof of credentials this slot can renew.
+    stored = load_claude_oauth_tokens(env)
+    return stored is not None and _claude_stored_login_usable(stored)
 
 
 # Every provider wrapper in `.orchestrator/bin/` reports a missing target with
@@ -1339,6 +1407,7 @@ def worker_runtime_paths(config: dict[str, Any], run_id: str) -> dict[str, Path]
     return {
         "heartbeat_path": root / "heartbeats" / f"{safe_run_id}.json",
         "status_path": root / "status" / f"{safe_run_id}.json",
+        "claude_login_copies": root / "claude-login-copies",
     }
 
 
@@ -1689,25 +1758,32 @@ def validate_source_doc_path(
     *,
     task: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
+    materialize: bool = True,
 ) -> tuple[bool, str, str | None]:
     raw_str = str(rel_path or "").strip().replace("\\", "/")
     if raw_str.startswith("/") or Path(raw_str).is_absolute():
         return False, raw_str, "raw absolute path rejected"
     if config is not None:
         try:
-            from source_document_router import (
-                SourceDocumentRoutingError,
-                resolve_source_document,
-            )
-            resolved = resolve_source_document(
-                config,
-                status_root,
-                raw_str,
-                task=task,
-            )
-            return True, resolved.context_path, None
-        except SourceDocumentRoutingError as exc:
-            return False, raw_str, str(exc)
+            import source_document_router as sdr
+
+            if materialize:
+                resolved = sdr.resolve_source_document(config, status_root, raw_str, task=task)
+                return True, resolved.context_path, None
+            repository_slug, _requested_ref, _repository_path, explicit = sdr._parse_reference(raw_str, task)
+            current_slug = sdr._git_remote_slug(status_root)
+            if not explicit and (not repository_slug or repository_slug == current_slug):
+                resolved = sdr.resolve_source_document(config, status_root, raw_str, task=task)
+                return True, resolved.context_path, None
+            with tempfile.TemporaryDirectory(prefix="source-doc-probe-") as tmpdir:
+                resolved = sdr.resolve_source_document(config, Path(tmpdir), raw_str, task=task)
+                return True, resolved.context_path, None
+        except Exception as exc:
+            from source_document_router import SourceDocumentRoutingError
+
+            if isinstance(exc, SourceDocumentRoutingError):
+                return False, raw_str, str(exc)
+            raise
     norm = normalize_source_doc_path(rel_path)
     if not norm:
         return False, norm, "empty path"
@@ -2107,7 +2183,22 @@ def write_task_brief(config: dict[str, Any], task_id: str | None) -> Path | None
     return path
 
 
-def execution_context_files(config: dict[str, Any], task_id: str | None) -> list[str]:
+def required_execution_context_files(task_id: str | None, *, brief: Path | None = None) -> list[str]:
+    """Mandatory worker context names without generating briefs or source caches."""
+    files = ["AI_COLLABORATION_GUIDE.md"]
+    if task_id:
+        files.append(relpath(brief or task_brief_path(task_id)))
+    if WORKER_ANCHOR_SPEC_PATH.exists():
+        files.append(relpath(WORKER_ANCHOR_SPEC_PATH))
+    if CLOSEOUT_SPEC_PATH.exists():
+        files.append(relpath(CLOSEOUT_SPEC_PATH))
+    files.append("ai-status.json")
+    return unique_strings(files)
+
+
+def execution_context_files(
+    config: dict[str, Any], task_id: str | None, *, materialize: bool = True
+) -> list[str]:
     files = ["AI_COLLABORATION_GUIDE.md"]
     try:
         status_root = config_path(config, "status_file", default=str(ROOT / "ai-status.json")).parents[0].resolve()
@@ -2131,13 +2222,24 @@ def execution_context_files(config: dict[str, Any], task_id: str | None) -> list
         source_docs = task.get("source_docs") or []
         for doc_entry in source_docs:
             valid, norm_path, err_reason = validate_source_doc_path(
-                doc_entry, status_root, task=task, config=config
+                doc_entry, status_root, task=task, config=config, materialize=materialize
             )
             if not valid:
                 if is_mutating_or_p0:
                     raise ValueError(f"Fail-closed on task {task_id}: {err_reason} for source_doc '{doc_entry}'")
             else:
                 files.append(norm_path)
+
+    if not materialize:
+        try:
+            validate_task_archive_ambiguity(config, task_id)
+        except Exception:
+            if is_mutating_or_p0:
+                raise
+            files.append("ai-status.json")
+            return unique_strings(files)
+        files.extend(required_execution_context_files(task_id if task is not None else None))
+        return unique_strings(files)
 
     try:
         brief = write_task_brief(config, task_id)
@@ -2155,13 +2257,7 @@ def execution_context_files(config: dict[str, Any], task_id: str | None) -> list
         files.append("ai-status.json")
         return unique_strings(files)
 
-    if brief is not None:
-        files.append(relpath(brief))
-    if WORKER_ANCHOR_SPEC_PATH.exists():
-        files.append(relpath(WORKER_ANCHOR_SPEC_PATH))
-    if CLOSEOUT_SPEC_PATH.exists():
-        files.append(relpath(CLOSEOUT_SPEC_PATH))
-    files.append("ai-status.json")
+    files.extend(required_execution_context_files(task_id if brief is not None else None, brief=brief))
     return unique_strings(files)
 
 

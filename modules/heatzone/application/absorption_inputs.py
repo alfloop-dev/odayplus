@@ -21,6 +21,11 @@ Refusal Rules Enforced:
 6. Traceable Snapshot ID: `source_snapshot_id` comes from `raw_contract_fingerprint` of the source row.
 7. Explicit Observation Window: absorption is measured only over a caller-supplied complete
    business-date window; missing days or paged subsets are refused rather than summed partially.
+8. No Look-Ahead: the window must end on or before `as_of`; revenue after the as-of date
+   is refused rather than counted toward a result labelled as of that date.
+9. Ramp Aged at Window End: a store's ramp exclusion is decided by its age at the end of the
+   observation window, so revenue earned inside the ramp is never counted as mature
+   absorption just because the evaluation runs later (`as_of` may default to today).
 """
 
 from __future__ import annotations
@@ -335,7 +340,7 @@ def assemble_zone_absorption(
     ),
     original_demand: float,
     policy: DecisionPolicy,
-    as_of: date,
+    as_of: date | str,
     evaluated_at: datetime | None = None,
     observation_window_start: date | str | None = None,
     observation_window_end: date | str | None = None,
@@ -357,7 +362,8 @@ def assemble_zone_absorption(
         or all stores are inside the ramp window.
 
     Raises:
-        AbsorptionInputError: If policy parameters are missing or invalid, or original_demand is invalid.
+        AbsorptionInputError: If policy parameters are missing or invalid, original_demand is invalid,
+            or the observation window ends after `as_of`.
     """
     if original_demand < 0:
         raise AbsorptionInputError("original_demand must not be negative")
@@ -368,11 +374,22 @@ def assemble_zone_absorption(
         # is safer than making absorption depend on the caller's page size.
         return None
 
+    window_start, window_end = window
+    as_of_date = _parse_date(as_of)
+    if as_of_date is None:
+        raise AbsorptionInputError("absorption requires a valid as_of business date")
+    if window_end > as_of_date:
+        # Revenue booked after as_of was not observable at as_of; summing it
+        # would let a later period leak into a result labelled as of an earlier
+        # date.
+        raise AbsorptionInputError(
+            f"observation window ends {window_end.isoformat()}, after as_of "
+            f"{as_of_date.isoformat()}; absorption as of a date cannot use later revenue"
+        )
+
     target_store_ids = set(store_ids)
     if not target_store_ids:
         return None
-
-    window_start, window_end = window
 
     allow_declared = _required_bool(
         policy,
@@ -541,7 +558,10 @@ def assemble_zone_absorption(
             observations,
             original_demand=original_demand,
             policy=policy,
-            as_of=as_of,
+            # Age stores at the window end, not as_of: every summed day lies in
+            # the window, so a store still in its ramp at window_end contributed
+            # ramp revenue regardless of how late the evaluation runs.
+            as_of=window_end,
             evaluated_at=eval_time,
             excluded_stores=excluded_stores,
         )

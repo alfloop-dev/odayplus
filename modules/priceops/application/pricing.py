@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from math import isclose, isfinite
 from typing import Any
 from uuid import uuid4
 
@@ -53,6 +54,7 @@ from modules.priceops.domain.pricing import (
     PricingPlanComparison,
     PricingPlanItem,
     RollbackPlan,
+    StorePricingActuals,
     UnavailableSimulationResultError,
     build_observation_window,
     build_rollback_plan,
@@ -139,6 +141,13 @@ class EvaluationResult:
             "plan": self.plan.to_dict(),
             "evaluation": self.evaluation.to_dict(),
         }
+
+
+def _required_measurement_method(value: str) -> str:
+    """One recorded method for the label, the evaluation and its consumers."""
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidScenarioError("PRICEOPS_MEASUREMENT_METHOD_REQUIRED")
+    return value.strip()
 
 
 class PriceOpsService:
@@ -791,6 +800,7 @@ class PriceOpsService:
                 f"plan {plan_id} cannot be executed without a rollback plan"
             )
         now = executed_at or datetime.now(UTC)
+        measurement_method = _required_measurement_method(measurement_method)
 
         # Re-validate the same authorization boundary immediately before any
         # execution records are written.  In particular, a gate that was
@@ -992,6 +1002,8 @@ class PriceOpsService:
         plan_id: str,
         *,
         actual_gross_margin: float,
+        incremental_revenue: float | None = None,
+        store_actuals: Sequence[Mapping[str, Any]] | None = None,
         actor: str = "system",
         measurement_method: str = "before_after",
         # A rung name or None. evaluate_effect() refuses anything else rather
@@ -1009,6 +1021,7 @@ class PriceOpsService:
                 f"plan {plan_id} must be simulated and optimized before evaluation"
             )
         now = generated_at or datetime.now(UTC)
+        measurement_method = _required_measurement_method(measurement_method)
         window = self.repository.get_window(plan_id)
         if outcome_window is not None:
             resolved_window = outcome_window
@@ -1018,18 +1031,63 @@ class PriceOpsService:
             resolved_window = (plan.created_at, now)
 
         baseline_gross_margin = simulation.expected_gross_margin
+        store_ids = {item.store_id for item in plan.items}
+        if not isfinite(actual_gross_margin) or (incremental_revenue is not None and not isfinite(incremental_revenue)):
+            raise InvalidScenarioError("PRICEOPS_OBSERVED_ACTUALS_INVALID")
+        # Keep the legacy plan-only evaluation when no observed revenue was
+        # provided. It cannot be auto-collected into a native store outcome.
+        actual_rows = store_actuals
+        if actual_rows is None and incremental_revenue is not None and len(store_ids) == 1:
+            actual_rows = [{"store_id": next(iter(store_ids)), "actual_gross_margin": actual_gross_margin,
+                "incremental_revenue": incremental_revenue,
+                "source_snapshot_ids": tuple(dict.fromkeys(s for item in plan.items for s in item.source_snapshot_ids))}]
+        store_results = []
+        if actual_rows is not None:
+            if (not actual_rows or any(not isinstance(row, Mapping)
+                    or not isinstance(row.get("store_id"), str) for row in actual_rows)
+                    or len(actual_rows) != len(store_ids)
+                    or {row.get("store_id") for row in actual_rows} != store_ids):
+                raise InvalidScenarioError("PRICEOPS_STORE_ACTUALS_SET_INVALID")
+            if ({(item.item_id, item.store_id) for item in simulation.items}
+                    != {(item.item_id, item.store_id) for item in plan.items}
+                    or len(simulation.items) != len(plan.items)
+                    or any(not isfinite(item.simulation.expected_gross_margin) for item in simulation.items)):
+                raise InvalidScenarioError("PRICEOPS_STORE_BASELINE_REQUIRED")
+            for row in actual_rows:
+                store_id = row["store_id"]
+                revenue, margin = row.get("incremental_revenue"), row.get("actual_gross_margin")
+                snapshots = row.get("source_snapshot_ids")
+                if (type(revenue) not in (float, int) or type(margin) not in (float, int)
+                        or not isfinite(revenue) or not isfinite(margin)
+                        or not isinstance(snapshots, (list, tuple)) or not snapshots
+                        or any(not isinstance(s, str) or not s.strip() for s in snapshots)):
+                    raise InvalidScenarioError("PRICEOPS_OBSERVED_STORE_ACTUALS_REQUIRED")
+                baseline = sum(item.simulation.expected_gross_margin for item in simulation.items if item.store_id == store_id)
+                store_results.append(StorePricingActuals(store_id=store_id, incremental_revenue=float(revenue),
+                    actual_incremental_gross_margin=round(float(margin) - baseline, 4),
+                    source_snapshot_ids=tuple(dict.fromkeys(snapshots))))
+            if (not isclose(sum(row["actual_gross_margin"] for row in actual_rows), actual_gross_margin,
+                    rel_tol=0, abs_tol=0.0001)
+                    or (incremental_revenue is not None and not isclose(
+                        sum(row.incremental_revenue for row in store_results), incremental_revenue, rel_tol=0, abs_tol=0.0001))):
+                raise InvalidScenarioError("PRICEOPS_STORE_ACTUALS_TOTAL_MISMATCH")
         evaluation = evaluate_effect(
             plan_id=plan.plan_id,
             baseline_gross_margin=baseline_gross_margin,
             expected_incremental_gross_margin=optimization.total_incremental_gross_margin,
             actual_gross_margin=actual_gross_margin,
             outcome_window=resolved_window,
-            label_maturity_time=resolved_window[1],
+            # An observed window that closes earlier never shortens the label
+            # deadline registered for this plan at activation.
+            label_maturity_time=max((resolved_window[1], *(
+                entry.label_maturity_time for entry in self.repository.list_label_entries(plan_id)))),
             measurement_method=measurement_method,
             evidence_level=evidence_level,
             negative_impact_threshold=negative_impact_threshold,
             generated_at=now,
         )
+        evaluation = replace(evaluation, store_results=tuple(store_results),
+            store_ids=tuple(sorted(store_ids)) if store_results else ())
         self.repository.save_evaluation(evaluation)
 
         evaluated = self._advance(
