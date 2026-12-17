@@ -914,7 +914,7 @@ class ReviewTransferPoolRecoveryTests(unittest.TestCase):
                     mock.patch.object(
                         supervisor,
                         "build_adapter",
-                        return_value=mock.Mock(deliver=lambda req: direct_launched.append(req)),
+                        return_value=mock.Mock(deliver=direct_launched.append),
                     ),
                 ):
                     supervisor.process_queue(config, direct_runtime, self._provider_report(config))
