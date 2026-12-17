@@ -30,8 +30,6 @@ _ORIGINAL_STATUS_ROOT = os.environ.get("PANTHEON_STATUS_ROOT")
 _ORIGINAL_ORCH_STATUS_ROOT = os.environ.get("ORCH_STATUS_ROOT")
 _TEST_STATUS_ROOT_HANDLE = tempfile.TemporaryDirectory(prefix="pantheon-supervisor-tests-")
 _TEST_STATUS_ROOT = Path(_TEST_STATUS_ROOT_HANDLE.name).resolve()
-(_TEST_STATUS_ROOT / ".orchestrator").mkdir(parents=True, exist_ok=True)
-shutil.copyfile(THIS_DIR / "config.example.json", _TEST_STATUS_ROOT / ".orchestrator" / "config.json")
 os.environ["PANTHEON_STATUS_ROOT"] = str(_TEST_STATUS_ROOT)
 os.environ["ORCH_STATUS_ROOT"] = str(_TEST_STATUS_ROOT)
 

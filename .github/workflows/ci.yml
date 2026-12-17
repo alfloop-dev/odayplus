@@ -462,7 +462,16 @@ jobs:
       # receipt-module unit file tests/e2e/test_acceptance_coverage.py exercises
       # delivery_toolchain/e2e, which that same scope admits, so it is owned here
       # too; product-lint-unit ignores the exact file so it runs once.
+      # `test_supervisor.py` isolates `PANTHEON_STATUS_ROOT` / `ORCH_STATUS_ROOT`
+      # to a fresh temp directory before importing `ai_status`. In the former
+      # monolithic pytest run, an alphabetically earlier `.orchestrator` test
+      # imported `ai_status` first so `CONFIG_FILE` stayed anchored to the
+      # bootstrapped repo config; when `test_supervisor.py` runs alone, pass
+      # the bootstrapped `.orchestrator/config.json` explicitly via
+      # `ORCH_CONFIG_PATH` (created by `make bootstrap` above).
       - name: Test orchestrator and infrastructure code
+        env:
+          ORCH_CONFIG_PATH: ${{ matrix.shard == 'supervisor' && format('{0}/.orchestrator/config.json', github.workspace) || '' }}
         run: uv run pytest -m "not requires_live_env" ${{ matrix.tests }}
 
   # The required `orchestrator` check. It must report on every run: a skipped
