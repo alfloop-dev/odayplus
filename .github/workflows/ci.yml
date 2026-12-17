@@ -183,10 +183,13 @@ jobs:
   # or omitted and that a failed, cancelled or skipped shard fails the check.
   #
   # Allocation follows measured per-file time of the former single selection
-  # (local JUnit, same marker filter, 1262s in total): test_ai_status 169s,
-  # test_worker_failure_policy 138s, test_supervisor 105s, test_watch_events
-  # 102s and test_dispatch_policy 78s run alone; everything else (~670s) is
-  # `rest`, which also owns the repository-wide governance checks.
+  # (local JUnit, same marker filter, 1262s in total): test_ai_status,
+  # test_worker_failure_policy, test_supervisor, test_watch_events and
+  # test_dispatch_policy run alone; `orchestrator-other` runs the rest of
+  # `.orchestrator`; `tooling` runs `tests/tooling`; `rest` runs
+  # `delivery_toolchain`, the rest of `scripts`, `infra` and
+  # `tests/e2e/test_acceptance_coverage.py` plus the repository-wide governance
+  # checks.
   orchestrator-shard:
     name: orchestrator-shard (${{ matrix.shard }})
     needs: freeze-policy
@@ -213,14 +216,19 @@ jobs:
             tests: .orchestrator/test_watch_events.py
           - shard: ai-status
             tests: scripts/test_ai_status.py
-          - shard: rest
+          - shard: orchestrator-other
             tests: >-
               --ignore=.orchestrator/test_supervisor.py
               --ignore=.orchestrator/test_worker_failure_policy.py
               --ignore=.orchestrator/test_dispatch_policy.py
               --ignore=.orchestrator/test_watch_events.py
+              .orchestrator
+          - shard: tooling
+            tests: tests/tooling
+          - shard: rest
+            tests: >-
               --ignore=scripts/test_ai_status.py
-              .orchestrator delivery_toolchain scripts tests/tooling infra tests/e2e/test_acceptance_coverage.py
+              delivery_toolchain scripts infra tests/e2e/test_acceptance_coverage.py
     env:
       ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}
     steps:

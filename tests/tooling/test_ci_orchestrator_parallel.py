@@ -267,13 +267,17 @@ def test_the_largest_files_run_alone(ci_workflow: dict[str, Any], synthetic_sele
     argvs = orchestrator_shard_argvs(ci_workflow["jobs"])
     alone = {}
     for shard, argv in argvs.items():
-        if shard == "rest":
-            continue
         files = collected_files(synthetic_selection_tree, argv)
-        assert len(files) == 1, f"{shard} must run one file alone, selects {files}"
-        alone[files[0]] = shard
-    for name in ("test_supervisor.py", "test_worker_failure_policy.py", "test_dispatch_policy.py"):
-        assert f".orchestrator/{name}" in alone, f"{name} must have a shard of its own"
+        if len(files) == 1:
+            alone[files[0]] = shard
+    for path in (
+        ".orchestrator/test_supervisor.py",
+        ".orchestrator/test_worker_failure_policy.py",
+        ".orchestrator/test_dispatch_policy.py",
+        ".orchestrator/test_watch_events.py",
+        "scripts/test_ai_status.py",
+    ):
+        assert path in alone, f"{path} must have a shard of its own"
 
 
 def _rest_entry(jobs: dict[str, Any]) -> dict[str, Any]:
