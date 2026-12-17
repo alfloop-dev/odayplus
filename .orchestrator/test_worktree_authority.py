@@ -315,12 +315,61 @@ class LeaseRefusalParityTests(unittest.TestCase):
     _config = RegistryBaseCacheTests._config
     tearDown = RegistryBaseCacheTests.tearDown
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_tmp = tempfile.TemporaryDirectory(prefix="lease-parity-template-")
+        tpl = Path(cls._template_tmp.name)
+        origin = tpl / "origin.git"
+        seed = tpl / "seed"
+        checkout = tpl / "checkout"
+        cls._git(tpl, "init", "--bare", str(origin))
+        cls._git(tpl, "init", "-b", "dev", str(seed))
+        cls._git(seed, "config", "user.name", "Test")
+        cls._git(seed, "config", "user.email", "test@example.invalid")
+        (seed / "README.md").write_text("one\n", encoding="utf-8")
+        cls._git(seed, "add", "README.md")
+        cls._git(seed, "commit", "-m", "base one")
+        cls._git(seed, "remote", "add", "origin", str(origin))
+        cls._git(seed, "push", "-u", "origin", "dev")
+        cls._template_base_one = cls._git(seed, "rev-parse", "HEAD").stdout.strip()
+        cls._git(tpl, "clone", "--no-local", "--branch", "dev", str(origin), str(checkout))
+        cls._git(checkout, "config", "user.name", "Test")
+        cls._git(checkout, "config", "user.email", "test@example.invalid")
+        cls._template_root = tpl
+        cls._template_origin = str(origin)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._template_tmp.cleanup()
+
+    @staticmethod
+    def _rewrite_origin(repo: Path, old_origin: str, new_origin: str) -> None:
+        cfg_path = repo / ".git" / "config"
+        text = cfg_path.read_text(encoding="utf-8")
+        assert old_origin in text, f"expected {old_origin!r} in {cfg_path}"
+        cfg_path.write_text(text.replace(old_origin, new_origin), encoding="utf-8")
+
     def setUp(self) -> None:
-        RegistryBaseCacheTests.setUp(self)
-        self._git(self.checkout, "config", "user.name", "Test")
-        self._git(self.checkout, "config", "user.email", "test@example.invalid")
-        self.worktree = Path(self.tmp.name) / "worktrees" / "pantheon" / self.TASK.lower()
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.origin = root / "origin.git"
+        self.checkout = root / "checkout"
+        shutil.copytree(self._template_root / "origin.git", self.origin)
+        shutil.copytree(self._template_root / "checkout", self.checkout)
+        self._rewrite_origin(self.checkout, self._template_origin, str(self.origin))
+        self.base_one = self._template_base_one
+        self._seed_path: Path | None = None
+        self.worktree = root / "worktrees" / "pantheon" / self.TASK.lower()
         self.state: dict = {}
+
+    @property
+    def seed(self) -> Path:
+        if self._seed_path is None:
+            dest = Path(self.tmp.name) / "seed"
+            shutil.copytree(self._template_root / "seed", dest)
+            self._rewrite_origin(dest, self._template_origin, str(self.origin))
+            self._seed_path = dest
+        return self._seed_path
 
     def _out(self, cwd: Path, *args: str) -> str:
         return self._git(cwd, *args).stdout.strip()
@@ -345,7 +394,17 @@ class LeaseRefusalParityTests(unittest.TestCase):
         trees = [self.checkout] + ([self.worktree] if (self.worktree / ".git").exists() else [])
         indexes = []
         for tree in trees:
-            index = Path(self._out(tree, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+            dot_git = tree / ".git"
+            if dot_git.is_dir():
+                git_dir = dot_git
+            elif dot_git.is_file():
+                raw = dot_git.read_text(encoding="utf-8").strip()
+                target = Path(raw.split(":", 1)[1].strip())
+                git_dir = target if target.is_absolute() else (tree / target).resolve()
+            else:
+                indexes.append(None)
+                continue
+            index = git_dir / "index"
             indexes.append(index.read_bytes() if index.exists() else None)
         with mock.patch.dict(os.environ, {"GIT_OPTIONAL_LOCKS": "0"}):
             seen = [self._out(self.checkout, "for-each-ref"), self._out(self.checkout, "worktree", "list", "--porcelain")]

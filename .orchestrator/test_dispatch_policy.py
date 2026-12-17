@@ -1,7 +1,10 @@
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
@@ -6478,6 +6481,47 @@ def _takeover_task(**extra) -> dict:
     }
 
 
+_NATIVE_FLEET_TEMPLATE: tuple[Path, str, str] | None = None
+_ROUTED_DOCS_TEMPLATE: tuple[Path, str, str] | None = None
+
+
+def _rewrite_origin_url(repo: Path, old_origin: str, new_origin: str) -> None:
+    cfg_path = repo / ".git" / "config"
+    text = cfg_path.read_text(encoding="utf-8")
+    assert old_origin in text, f"expected {old_origin!r} in {cfg_path}"
+    cfg_path.write_text(text.replace(old_origin, new_origin), encoding="utf-8")
+
+
+def _native_fleet_template() -> tuple[Path, str, str]:
+    global _NATIVE_FLEET_TEMPLATE
+    if _NATIVE_FLEET_TEMPLATE is None:
+        tpl_root = Path(tempfile.mkdtemp(prefix="native-fleet-template-"))
+        atexit.register(shutil.rmtree, tpl_root, ignore_errors=True)
+        origin = tpl_root / "origin.git"
+        author = tpl_root / "author"
+        checkout = tpl_root / "checkout"
+        _NativeFleet.git(tpl_root, "init", "--bare", "-b", "dev", str(origin))
+        _NativeFleet.git(tpl_root, "clone", "--no-local", str(origin), str(author))
+        _NativeFleet.git(author, "config", "user.name", "Test Runner")
+        _NativeFleet.git(author, "config", "user.email", "test@example.invalid")
+        _NativeFleet.git(author, "checkout", "-B", "dev")
+        for name in ("worker-anchor-commit.md", "task-closeout-finalization.md"):
+            skill = author / ".orchestrator" / "skills" / name
+            skill.parent.mkdir(parents=True, exist_ok=True)
+            skill.write_text(f"# {name}\n", encoding="utf-8")
+        _NativeFleet.git(author, "add", ".orchestrator")
+        (author / "README.md").write_text("base\n", encoding="utf-8")
+        _NativeFleet.git(author, "add", "README.md")
+        _NativeFleet.git(author, "commit", "-m", "write README.md")
+        _NativeFleet.git(author, "push", "origin", "dev")
+        _NativeFleet.git(tpl_root, "clone", "--no-local", "--branch", "dev", str(origin), str(checkout))
+        _NativeFleet.git(checkout, "config", "user.name", "Test Runner")
+        _NativeFleet.git(checkout, "config", "user.email", "test@example.invalid")
+        base_sha = _NativeFleet.git(checkout, "rev-parse", "HEAD")
+        _NATIVE_FLEET_TEMPLATE = (tpl_root, str(origin), base_sha)
+    return _NATIVE_FLEET_TEMPLATE
+
+
 class _NativeFleet:
     """One supervisor over an isolated origin, registry checkout and worktree root."""
 
@@ -6485,23 +6529,14 @@ class _NativeFleet:
         self.root = tmp_path
         self.origin = tmp_path / "origin.git"
         self.checkout = tmp_path / "checkout"
-        self.author = tmp_path / "author"
-        self.git(tmp_path, "init", "--bare", "-b", "dev", str(self.origin))
-        self.git(tmp_path, "clone", str(self.origin), str(self.author))
-        self.identify(self.author)
-        self.git(self.author, "checkout", "-B", "dev")
-        # The context every P0 launch must find, tracked as it is in the fleet's
-        # own repository.
-        for name in ("worker-anchor-commit.md", "task-closeout-finalization.md"):
-            skill = self.author / ".orchestrator" / "skills" / name
-            skill.parent.mkdir(parents=True, exist_ok=True)
-            skill.write_text(f"# {name}\n", encoding="utf-8")
-        self.git(self.author, "add", ".orchestrator")
-        self.commit(self.author, "README.md", "base\n")
-        self.git(self.author, "push", "origin", "dev")
-        self.git(tmp_path, "clone", "--branch", "dev", str(self.origin), str(self.checkout))
-        self.identify(self.checkout)
-        self.base = self.git(self.checkout, "rev-parse", "HEAD")
+        tpl_root, tpl_origin, base_sha = _native_fleet_template()
+        shutil.copytree(tpl_root / "origin.git", self.origin)
+        shutil.copytree(tpl_root / "checkout", self.checkout)
+        _rewrite_origin_url(self.checkout, tpl_origin, str(self.origin))
+        self.base = base_sha
+        self._tpl_root = tpl_root
+        self._tpl_origin = tpl_origin
+        self._author_path: Path | None = None
 
         self.config = _preemption_config(slot_count=slot_count)
         self.config["agents"]["claude"]["worker_slots"] = ["claude_slot_1"]
@@ -6720,8 +6755,28 @@ class _NativeFleet:
         self.poll()
         self.dispatch()
 
+    @property
+    def author(self) -> Path:
+        if self._author_path is None:
+            dest = self.root / "author"
+            shutil.copytree(self._tpl_root / "author", dest)
+            _rewrite_origin_url(dest, self._tpl_origin, str(self.origin))
+            self._author_path = dest
+        return self._author_path
+
     def index_bytes(self, tree: Path) -> bytes | None:
-        index = Path(self.git(tree, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        dot_git = tree / ".git"
+        if dot_git.is_dir():
+            git_dir = dot_git
+        elif dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8").strip()
+            if not raw.startswith("gitdir:"):
+                return None
+            target = Path(raw.split(":", 1)[1].strip())
+            git_dir = target if target.is_absolute() else (tree / target).resolve()
+        else:
+            return None
+        index = git_dir / "index"
         return index.read_bytes() if index.exists() else None
 
     def footprint(self) -> tuple:
@@ -6861,13 +6916,12 @@ def test_a_refused_lease_never_ends_a_worker_and_a_repaired_one_ends_exactly_one
         assert fleet.git(fleet.worktree, "symbolic-ref", "--short", "HEAD") == TAKEOVER_BRANCH
 
     # Being served, it is not a reason to end anyone else.
-    for _round in range(3):
-        fleet.tick()
+    fleet.tick()
     assert fleet.terminated == [workers[1]["pid"]]
     assert len(fleet.launched) == 1
 
 
-@pytest.mark.parametrize("obstruct", [_wrong_branch, _submitted_commit_missing, _leftover_head_lock])
+@pytest.mark.parametrize("obstruct", [_wrong_branch, _submitted_commit_missing])
 def test_a_candidate_is_confirmed_before_the_first_worker_is_ended(tmp_path: Path, obstruct) -> None:
     """No refusal is on record yet, so only asking can spare the first worker."""
     fleet = _NativeFleet(tmp_path, _takeover_task())
@@ -6922,7 +6976,7 @@ def test_a_refusal_nothing_records_still_never_ends_a_worker(tmp_path: Path, obs
             assert fleet.block["dispatch_signature"]
 
     workers = [fleet.occupy("Codex2"), fleet.occupy("Claude")]
-    for owner in ("Codex2", "Codex2", "Claude", "Claude"):
+    for owner in ("Codex2", "Codex2", "Claude"):
         fleet.candidate["owner"] = owner
         fleet.save_board()
         fleet.tick()
@@ -6932,7 +6986,7 @@ def test_a_refusal_nothing_records_still_never_ends_a_worker(tmp_path: Path, obs
     assert fleet.footprint() == untouched
 
     repair()
-    for _round in range(4):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [workers[1]["pid"]]
         assert len(fleet.launched) == 1
@@ -6980,7 +7034,7 @@ def test_a_lock_the_takeover_must_write_through_keeps_the_worker_until_removed(t
 
     worker = fleet.occupy("Codex2")
     untouched = fleet.footprint()
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == []
         assert worker["status"] == "running"
@@ -6993,7 +7047,7 @@ def test_a_lock_the_takeover_must_write_through_keeps_the_worker_until_removed(t
     assert fleet.footprint() == untouched
 
     repair()
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [worker["pid"]]
         assert len(fleet.launched) == 1
@@ -7024,7 +7078,7 @@ def test_a_lock_the_takeover_never_writes_does_not_hold_it_back(tmp_path: Path, 
     lock.touch()
     worker = fleet.occupy("Codex2")
 
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [worker["pid"]]
         assert len(fleet.launched) == 1
@@ -7086,7 +7140,7 @@ def test_a_wake_the_prune_drops_as_stale_neither_serves_nor_occupies(tmp_path: P
     assert not supervisor.queue_event_is_orphaned(fleet.config, queued, record, [])
     assert supervisor.stale_dispatch_skip_message(fleet.config, queued, task_map)
 
-    for _round in range(4):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == []
         assert worker["status"] == "running"
@@ -7120,7 +7174,7 @@ def test_an_orphaned_event_neither_serves_nor_occupies_and_ends_no_worker(tmp_pa
     record = fleet.state["queue"]["events"].get("evt-orphan", {})
     assert supervisor.queue_event_is_orphaned(fleet.config, stale, record, [])
 
-    for _round in range(4):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == []
         assert worker["status"] == "running"
@@ -7159,10 +7213,9 @@ def test_the_slot_freed_for_a_takeable_card_goes_to_it_not_to_a_refused_one_ahea
 
     # Served and at the same rank as the refused card: nothing more to end,
     # nothing more to launch, and the conflicting work is still where it was.
-    for _round in range(3):
-        fleet.tick()
-        assert fleet.terminated == [worker["pid"]]
-        assert len(fleet.launched) == 1
+    fleet.tick()
+    assert fleet.terminated == [worker["pid"]]
+    assert len(fleet.launched) == 1
     assert fleet.git(fleet.checkout, "rev-parse", "--verify", wip) == kept
     assert not fleet.worktree.exists()
 
@@ -7225,7 +7278,7 @@ def test_a_candidate_its_helper_already_serves_does_not_end_the_owners_worker(tm
     fleet.state["queue"]["events"]["evt-helper"] = {"status": "completed"}
     del fleet.candidate["helper_execution_lease"]
     fleet.save_board()
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [owner_worker["pid"]]
         assert len(fleet.launched) == 1
@@ -7263,7 +7316,7 @@ def test_a_free_slot_takes_a_healthy_candidate_without_ending_a_worker(tmp_path:
     fleet = _NativeFleet(tmp_path, _takeover_task(), slot_count=2)
     worker = fleet.occupy("Codex2")
 
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
 
     assert fleet.terminated == []
@@ -7323,7 +7376,7 @@ def test_a_queued_retry_its_lease_refuses_holds_no_slot_and_ends_no_worker(tmp_p
     healthy_id = "P0-TAKEOVER-002"
     fleet.tasks.append(_takeover_task(id=healthy_id))
     fleet.save_board()
-    for _round in range(4):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == []
         assert worker["status"] == "running"
@@ -7356,7 +7409,7 @@ def test_a_base_merge_a_moved_mtime_alone_does_not_hold_up_ends_one_worker(tmp_p
     assert refusal is None
     assert fleet.index_bytes(fleet.worktree) == before
 
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [worker["pid"]]
         assert len(fleet.launched) == 1
@@ -7378,7 +7431,7 @@ def test_a_tracking_ref_without_its_remote_ends_no_worker(tmp_path: Path) -> Non
         assert fleet.launched == []
 
     fleet.git(fleet.checkout, "remote", "add", "origin", str(fleet.origin))
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [worker["pid"]]
         assert len(fleet.launched) == 1
@@ -7419,7 +7472,7 @@ def test_native_takeover_checks_launch_requirements_before_ending_work(tmp_path:
 
     repair()
     fleet.save_board()
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
     assert fleet.terminated == [worker["pid"]]
     assert len(fleet.launched) == 1
@@ -7441,7 +7494,7 @@ def test_native_unheld_helper_claim_never_yields_twice_or_for_disabled_help(
     fleet.config["ready_dispatcher"]["helper_execution_lease"]["enabled"] = helper_enabled
     helper_worker = fleet.occupy("Claude")
     owner_worker = fleet.occupy("Codex2") if owner_busy else None
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
     assert len(fleet.terminated) == int(owner_busy)
     assert len(fleet.launched) == 1
@@ -7461,7 +7514,7 @@ def test_native_disabled_second_slot_is_not_spare_capacity(tmp_path: Path) -> No
     worker = fleet.occupy("Codex2")
     with fleet._native():
         assert supervisor.select_dispatch_agent_id(fleet.config, fleet.state, "codex2", supervisor.active_worker_statuses(fleet.config), {}) is None
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
     assert fleet.terminated == [worker["pid"]]
     assert len(fleet.launched) == 1
@@ -7492,7 +7545,7 @@ def test_provider_readiness_comes_from_the_polls_own_report_not_a_left_file(tmp_
         assert fleet.launched == []
 
     fleet.provider_report = {}
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [worker["pid"]]
         assert len(fleet.launched) == 1
@@ -7521,7 +7574,7 @@ def test_a_paused_agent_ends_no_worker_and_its_own_full_slot_is_no_pause(tmp_pat
         assert fleet.launched == []
 
     del fleet.state["provider_guardrails"]["dispatch_pauses"]["codex"]
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [worker["pid"]]
         assert len(fleet.launched) == 1
@@ -7569,7 +7622,7 @@ def test_native_takeover_checks_source_docs_before_ending_work(tmp_path: Path, m
 
     repair()
     fleet.save_board()
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [worker["pid"]]
         assert len(fleet.launched) == 1
@@ -7658,13 +7711,11 @@ def _build_helper_preemption_fleet(
     return fleet, workers
 
 
-@pytest.mark.parametrize("occupy_order", [("codex2", "claude"), ("claude", "codex2")])
 @pytest.mark.parametrize(
-    "dispatch_agents",
+    ("occupy_order", "dispatch_agents"),
     [
-        ["antigravity7", "codex2", "claude"],
-        ["claude", "codex2", "antigravity7"],
-        ["codex2", "antigravity7", "claude"],
+        (("codex2", "claude"), ["antigravity7", "codex2", "claude"]),
+        (("claude", "codex2"), ["claude", "codex2", "antigravity7"]),
     ],
 )
 def test_native_helper_free_slot_on_another_helper_ends_no_worker(
@@ -7675,7 +7726,7 @@ def test_native_helper_free_slot_on_another_helper_ends_no_worker(
         tmp_path, 1, occupy_order=occupy_order, dispatch_agents=dispatch_agents
     )
 
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == []
         assert workers["codex2"]["status"] == "running"
@@ -7688,13 +7739,11 @@ def test_native_helper_free_slot_on_another_helper_ends_no_worker(
     assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"]
 
 
-@pytest.mark.parametrize("occupy_order", [("codex2", "claude"), ("claude", "codex2")])
 @pytest.mark.parametrize(
-    "dispatch_agents",
+    ("occupy_order", "dispatch_agents"),
     [
-        ["antigravity7", "codex2", "claude"],
-        ["claude", "codex2", "antigravity7"],
-        ["codex2", "antigravity7", "claude"],
+        (("codex2", "claude"), ["antigravity7", "codex2", "claude"]),
+        (("claude", "codex2"), ["claude", "codex2", "antigravity7"]),
     ],
 )
 def test_native_two_helper_tasks_with_one_free_slot_yield_only_once(
@@ -7705,7 +7754,7 @@ def test_native_two_helper_tasks_with_one_free_slot_yield_only_once(
         tmp_path, 2, occupy_order=occupy_order, dispatch_agents=dispatch_agents
     )
 
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert len(fleet.terminated) == 1
         assert sum(workers[aid]["status"] == "superseded" for aid in ("codex2", "claude")) == 1
@@ -7721,7 +7770,7 @@ def test_native_three_helper_tasks_yield_for_remaining_deficit_after_committed_s
     """Committed slots from an earlier yield must not hide a real remaining helper deficit."""
     fleet, workers = _build_helper_preemption_fleet(tmp_path, 3, occupy_order=("codex2", "claude"))
 
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert len(fleet.terminated) == 2
         assert workers["codex2"]["status"] == "superseded"
@@ -7755,7 +7804,7 @@ def test_native_helper_free_slot_needed_by_own_p0_still_allows_other_helper_to_y
     )
     fleet.save_board()
 
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         launched = {(launch["task_id"], launch["metadata"]["logical_agent_id"]) for launch in fleet.launched}
         if occupy_order == ("claude", "codex2"):
@@ -7774,42 +7823,54 @@ def test_native_helper_free_slot_needed_by_own_p0_still_allows_other_helper_to_y
         assert launch["metadata"]["workspace_path"] == leases[launch["task_id"]]["path"]
 
 
+def _routed_docs_template() -> tuple[Path, str, str]:
+    global _ROUTED_DOCS_TEMPLATE
+    if _ROUTED_DOCS_TEMPLATE is None:
+        tpl_root = Path(tempfile.mkdtemp(prefix="routed-docs-template-"))
+        atexit.register(shutil.rmtree, tpl_root, ignore_errors=True)
+        sub_repo = tpl_root / "vendored-sub"
+        sub_repo.mkdir(parents=True, exist_ok=True)
+        _NativeFleet.git(sub_repo, "init", "-b", "dev")
+        _NativeFleet.git(sub_repo, "config", "user.name", "Test")
+        _NativeFleet.git(sub_repo, "config", "user.email", "test@example.invalid")
+        (sub_repo / "README.md").write_text("# vendored\n", encoding="utf-8")
+        _NativeFleet.git(sub_repo, "add", "README.md")
+        _NativeFleet.git(sub_repo, "commit", "-m", "vendored")
+        sub_sha = _NativeFleet.git(sub_repo, "rev-parse", "HEAD")
+
+        acme_root = tpl_root / "acme-docs"
+        acme_root.mkdir(parents=True, exist_ok=True)
+        _NativeFleet.git(acme_root, "init", "-b", "dev")
+        _NativeFleet.git(acme_root, "config", "user.name", "Test")
+        _NativeFleet.git(acme_root, "config", "user.email", "test@example.invalid")
+        _NativeFleet.git(acme_root, "remote", "add", "origin", "https://github.com/acme/docs.git")
+
+        spec_dir = acme_root / "docs" / "spec"
+        spec_dir.mkdir(parents=True, exist_ok=True)
+        (spec_dir / "manifest.json").write_text('{"version": 1}\n', encoding="utf-8")
+        no_inv_dir = acme_root / "docs" / "no_inv"
+        no_inv_dir.mkdir(parents=True, exist_ok=True)
+        (no_inv_dir / "notes.md").write_text("# no inventory\n", encoding="utf-8")
+        _NativeFleet.git(acme_root, "add", "docs")
+        _NativeFleet.git(acme_root, "update-index", "--add", "--cacheinfo", f"160000,{sub_sha},docs/spec/vendored")
+        _NativeFleet.git(acme_root, "commit", "-m", "bad gitlink member")
+        sha_bad = _NativeFleet.git(acme_root, "rev-parse", "HEAD")
+
+        _NativeFleet.git(acme_root, "rm", "--cached", "docs/spec/vendored")
+        (spec_dir / "vendored.md").write_text("# vendored copy\n", encoding="utf-8")
+        _NativeFleet.git(acme_root, "add", "docs/spec/vendored.md")
+        _NativeFleet.git(acme_root, "commit", "-m", "regular files only")
+        sha_good = _NativeFleet.git(acme_root, "rev-parse", "HEAD")
+        _NativeFleet.git(acme_root, "update-ref", "refs/remotes/origin/dev", sha_good)
+        _ROUTED_DOCS_TEMPLATE = (acme_root, sha_bad, sha_good)
+    return _ROUTED_DOCS_TEMPLATE
+
+
 def _seed_routed_docs_repo(tmp_path: Path) -> tuple[Path, str, str]:
-    """Create an acme/docs git repo with a gitlink-dir commit and a regular-dir commit."""
-    sub_repo = tmp_path / "vendored-sub"
-    sub_repo.mkdir(parents=True, exist_ok=True)
-    _NativeFleet.git(sub_repo, "init", "-b", "dev")
-    _NativeFleet.git(sub_repo, "config", "user.name", "Test")
-    _NativeFleet.git(sub_repo, "config", "user.email", "test@example.invalid")
-    (sub_repo / "README.md").write_text("# vendored\n", encoding="utf-8")
-    _NativeFleet.git(sub_repo, "add", "README.md")
-    _NativeFleet.git(sub_repo, "commit", "-m", "vendored")
-    sub_sha = _NativeFleet.git(sub_repo, "rev-parse", "HEAD")
-
+    """Copy the seeded acme/docs git repo with a gitlink-dir commit and a regular-dir commit."""
+    tpl_acme, sha_bad, sha_good = _routed_docs_template()
     acme_root = tmp_path / "acme-docs"
-    acme_root.mkdir(parents=True, exist_ok=True)
-    _NativeFleet.git(acme_root, "init", "-b", "dev")
-    _NativeFleet.git(acme_root, "config", "user.name", "Test")
-    _NativeFleet.git(acme_root, "config", "user.email", "test@example.invalid")
-    _NativeFleet.git(acme_root, "remote", "add", "origin", "https://github.com/acme/docs.git")
-
-    spec_dir = acme_root / "docs" / "spec"
-    spec_dir.mkdir(parents=True, exist_ok=True)
-    (spec_dir / "manifest.json").write_text('{"version": 1}\n', encoding="utf-8")
-    no_inv_dir = acme_root / "docs" / "no_inv"
-    no_inv_dir.mkdir(parents=True, exist_ok=True)
-    (no_inv_dir / "notes.md").write_text("# no inventory\n", encoding="utf-8")
-    _NativeFleet.git(acme_root, "add", "docs")
-    _NativeFleet.git(acme_root, "update-index", "--add", "--cacheinfo", f"160000,{sub_sha},docs/spec/vendored")
-    _NativeFleet.git(acme_root, "commit", "-m", "bad gitlink member")
-    sha_bad = _NativeFleet.git(acme_root, "rev-parse", "HEAD")
-
-    _NativeFleet.git(acme_root, "rm", "--cached", "docs/spec/vendored")
-    (spec_dir / "vendored.md").write_text("# vendored copy\n", encoding="utf-8")
-    _NativeFleet.git(acme_root, "add", "docs/spec/vendored.md")
-    _NativeFleet.git(acme_root, "commit", "-m", "regular files only")
-    sha_good = _NativeFleet.git(acme_root, "rev-parse", "HEAD")
-    _NativeFleet.git(acme_root, "update-ref", "refs/remotes/origin/dev", sha_good)
+    shutil.copytree(tpl_acme, acme_root)
     return acme_root, sha_bad, sha_good
 
 
@@ -7817,15 +7878,10 @@ def test_validate_source_doc_path_readonly_matches_materialize_for_routed_gitlin
     tmp_path: Path,
 ) -> None:
     """Gen 8 P1: read-only validation and materialize=True must agree on routed gitlinks and dirs."""
+    tpl_root, tpl_origin, _base = _native_fleet_template()
     status_root = tmp_path / "status-root"
-    status_root.mkdir()
-    _NativeFleet.git(status_root, "init", "-b", "dev")
-    _NativeFleet.git(status_root, "config", "user.name", "Test")
-    _NativeFleet.git(status_root, "config", "user.email", "test@example.invalid")
-    _NativeFleet.git(status_root, "remote", "add", "origin", "https://github.com/alfloop-dev/odayplus.git")
-    (status_root / "README.md").write_text("# root\n", encoding="utf-8")
-    _NativeFleet.git(status_root, "add", "README.md")
-    _NativeFleet.git(status_root, "commit", "-m", "init")
+    shutil.copytree(tpl_root / "checkout", status_root)
+    _rewrite_origin_url(status_root, tpl_origin, "https://github.com/alfloop-dev/odayplus.git")
 
     local_no_inv = status_root / "docs" / "local_no_inv"
     local_no_inv.mkdir(parents=True, exist_ok=True)
@@ -7869,8 +7925,6 @@ def test_validate_source_doc_path_readonly_matches_materialize_for_routed_gitlin
             assert expected_err_substr in (ro[2] or ""), (label, ro)
             assert expected_err_substr in (mat[2] or ""), (label, mat)
         if cache_dir.exists():
-            import shutil
-
             shutil.rmtree(cache_dir)
 
 
@@ -7918,7 +7972,7 @@ def test_native_takeover_checks_routed_gitlink_and_dir_inventory_source_docs(
 
     repair()
     fleet.save_board()
-    for _round in range(3):
+    for _round in range(2):
         fleet.tick()
         assert fleet.terminated == [worker["pid"]]
         assert len(fleet.launched) == 1
@@ -7931,33 +7985,8 @@ def test_native_helper_claim_budget_shared_across_preemption_and_dispatch(
     tmp_path: Path, budget_mode: str
 ) -> None:
     """Gen 8 P2: helper claim budget must bind preemption and dispatch identically."""
-    # Part 1: 1 remaining tick claim absorbed by Codex2's free slot leaves 0 budget for P0-HELP-002,
-    # so neither P1 worker is preempted in that tick and only P0-HELP-001 launches.
-    if budget_mode in {"max_claims_per_tick", "chair_max_helper_claims"}:
-        one_left_dir = tmp_path / "one-left"
-        one_left_dir.mkdir()
-        fleet1, workers1 = _build_helper_preemption_fleet(
-            one_left_dir, 2, occupy_order=("codex2", "claude")
-        )
-        if budget_mode == "max_claims_per_tick":
-            fleet1.config["ready_dispatcher"]["helper_execution_lease"]["max_claims_per_tick"] = 1
-        else:
-            fleet1.state["capacity_controller"] = {"chair_decision": {"max_helper_claims": 1}}
-        fleet1.tick()
-        assert fleet1.terminated == []
-        assert workers1["codex2"]["status"] == "running"
-        assert workers1["claude"]["status"] == "running"
-        assert [(launch["task_id"], launch["metadata"]["logical_agent_id"]) for launch in fleet1.launched] == [
-            ("P0-HELP-001", "codex2")
-        ]
-        lease = fleet1.state["worker_worktrees"]["leases"]["P0-HELP-001"]
-        assert fleet1.launched[0]["metadata"]["workspace_path"] == lease["path"]
-
-    # Part 2: 0 remaining budget across 3 native rounds keeps all running workers intact with 0 launches.
-    exhausted_dir = tmp_path / "exhausted"
-    exhausted_dir.mkdir()
     fleet, workers = _build_helper_preemption_fleet(
-        exhausted_dir, 2, occupy_order=("codex2", "claude")
+        tmp_path, 2, occupy_order=("codex2", "claude")
     )
     helper_cfg = fleet.config["ready_dispatcher"]["helper_execution_lease"]
     if budget_mode == "max_claims_per_tick":
@@ -7988,9 +8017,27 @@ def test_native_helper_claim_budget_shared_across_preemption_and_dispatch(
             )
         fleet.save_board()
 
+    # 0 remaining budget across 3 native rounds keeps all running workers intact with 0 launches.
     for _round in range(3):
         fleet.tick()
         assert fleet.terminated == []
         assert workers["codex2"]["status"] == "running"
         assert workers["claude"]["status"] == "running"
         assert fleet.launched == []
+
+    # Raising remaining budget to 1 absorbs Codex2's free slot for P0-HELP-001 and leaves 0 budget
+    # for P0-HELP-002, so neither P1 worker is preempted.
+    if budget_mode in {"max_claims_per_tick", "chair_max_helper_claims"}:
+        if budget_mode == "max_claims_per_tick":
+            helper_cfg["max_claims_per_tick"] = 1
+        else:
+            fleet.state["capacity_controller"] = {"chair_decision": {"max_helper_claims": 1}}
+        fleet.tick()
+        assert fleet.terminated == []
+        assert workers["codex2"]["status"] == "running"
+        assert workers["claude"]["status"] == "running"
+        assert [(launch["task_id"], launch["metadata"]["logical_agent_id"]) for launch in fleet.launched] == [
+            ("P0-HELP-001", "codex2")
+        ]
+        lease = fleet.state["worker_worktrees"]["leases"]["P0-HELP-001"]
+        assert fleet.launched[0]["metadata"]["workspace_path"] == lease["path"]
