@@ -1752,50 +1752,6 @@ def normalize_source_doc_path(rel_path: str) -> str:
     return path_str.lstrip("/")
 
 
-def _validate_routed_source_doc_readonly(
-    config: dict[str, Any],
-    status_root: Path,
-    raw_str: str,
-    *,
-    task: dict[str, Any] | None = None,
-) -> str:
-    """Validate a source_doc reference and return its context path without writing."""
-    import source_document_router as sdr
-
-    repository_slug, requested_ref, repository_path, explicit = sdr._parse_reference(raw_str, task)
-    current_slug = sdr._git_remote_slug(status_root)
-    if not explicit and (not repository_slug or repository_slug == current_slug):
-        sdr._validate_local_path(status_root, repository_path)
-        return repository_path
-    if not repository_slug:
-        raise sdr.SourceDocumentRoutingError("task source repository is not declared")
-    repo_id, root, repo = sdr._registered_repository(config, repository_slug)
-    default_branch = str((task or {}).get("base_branch") or repo.get("default_branch") or "").strip() or None
-    commit = sdr._resolve_commit(root, requested_ref, default_branch)
-    object_type = sdr._git_object_type(root, commit, repository_path)
-    if object_type == "tree":
-        listing = sdr._run_git(root, "ls-tree", "-r", "--name-only", commit, "--", repository_path)
-        if listing.returncode != 0:
-            raise sdr.SourceDocumentRoutingError(
-                f"unable to enumerate source document directory: {repository_path}"
-            )
-        names = [line.strip() for line in str(listing.stdout or "").splitlines() if line.strip()]
-        prefix = repository_path.rstrip("/") + "/"
-        if not names or any(not name.startswith(prefix) for name in names):
-            raise sdr.SourceDocumentRoutingError(
-                f"source document directory is empty or escaped its repository path: {repository_path}"
-            )
-        inventory_names = {"manifest.json", "inventory.json", ".inventory", "LATEST.json"}
-        if not any(Path(name).name in inventory_names for name in names):
-            raise sdr.SourceDocumentRoutingError("directory without inventory manifest")
-        for name in names:
-            relative = Path(name[len(prefix) :]).as_posix()
-            if not relative or ".." in Path(relative).parts:
-                raise sdr.SourceDocumentRoutingError("invalid source document directory member")
-    safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "__", repository_slug).strip("_") or repo_id
-    return (sdr.CACHE_PREFIX / safe_repo / commit / repository_path).as_posix()
-
-
 def validate_source_doc_path(
     rel_path: str,
     status_root: Path,
@@ -1809,11 +1765,19 @@ def validate_source_doc_path(
         return False, raw_str, "raw absolute path rejected"
     if config is not None:
         try:
-            if materialize:
-                from source_document_router import resolve_source_document
+            import source_document_router as sdr
 
-                return True, resolve_source_document(config, status_root, raw_str, task=task).context_path, None
-            return True, _validate_routed_source_doc_readonly(config, status_root, raw_str, task=task), None
+            if materialize:
+                resolved = sdr.resolve_source_document(config, status_root, raw_str, task=task)
+                return True, resolved.context_path, None
+            repository_slug, _requested_ref, _repository_path, explicit = sdr._parse_reference(raw_str, task)
+            current_slug = sdr._git_remote_slug(status_root)
+            if not explicit and (not repository_slug or repository_slug == current_slug):
+                resolved = sdr.resolve_source_document(config, status_root, raw_str, task=task)
+                return True, resolved.context_path, None
+            with tempfile.TemporaryDirectory(prefix="source-doc-probe-") as tmpdir:
+                resolved = sdr.resolve_source_document(config, Path(tmpdir), raw_str, task=task)
+                return True, resolved.context_path, None
         except Exception as exc:
             from source_document_router import SourceDocumentRoutingError
 

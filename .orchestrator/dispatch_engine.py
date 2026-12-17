@@ -4,6 +4,7 @@ from __future__ import annotations
 # ruff: noqa: F821
 
 import re
+from collections.abc import Iterable
 from functools import cached_property
 from typing import Any
 
@@ -2592,9 +2593,13 @@ def _pending_dispatch_events(config, state, task_map=None, *, including_stale=Fa
                 continue
         task = task_map.get(str(event.get("task_id") or ""))
         target = str(event.get("target_display_name") or display_name_for(config, event.get("target_agent")))
-        takeable = task is None or _worktree_lease_refusal(
-            config, state, task, str(event.get("reason") or ""), target
-        ) is None
+        takeable = (
+            task is None
+            or takeover_readiness(
+                config, state, target, task, str(event.get("reason") or "")
+            ).lease_refusal
+            is None
+        )
         yield event, takeable
 
 
@@ -2697,6 +2702,44 @@ def takeover_readiness(
     return TakeoverReadiness(config, state, target_agent, task, reason, provider_report, pending)
 
 
+def _helper_claim_budget(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    tasks: Iterable[dict[str, Any]],
+    agent_id: str | None = None,
+    *,
+    reserved_claims: dict[str, int] | None = None,
+) -> tuple[int, int]:
+    """Return ``(remaining_tick_claims, remaining_agent_claims)`` under one shared rule."""
+    helper = ready_dispatch_settings(config).get("helper_execution_lease", {}) or {}
+    default_tick_max = int(helper.get("max_claims_per_tick", 4))
+    chair_max = int(
+        (((state.get("capacity_controller") or {}).get("chair_decision") or {}).get(
+            "max_helper_claims", default_tick_max
+        ))
+        or 0
+    )
+    max_per_tick = min(default_tick_max, chair_max)
+    used_this_tick = int(
+        (state.get("ready_dispatcher") or {}).get("helper_dispatches_this_tick", 0) or 0
+    ) + sum(int(v or 0) for v in (reserved_claims or {}).values())
+    remaining_tick = max(0, max_per_tick - used_this_tick)
+    if not agent_id:
+        return remaining_tick, 0
+    target = normalize_agent_id(agent_id)
+    max_per_agent = int(helper.get("max_claims_per_agent", 2))
+    active_for_agent = sum(
+        1
+        for candidate in tasks
+        if helper_claim_is_live(candidate.get("helper_execution_lease") or {})
+        and normalize_agent_id(str((candidate.get("helper_execution_lease") or {}).get("claimed_by") or ""))
+        == target
+    )
+    reserved_for_agent = int((reserved_claims or {}).get(target, 0) or 0)
+    remaining_agent = max(0, max_per_agent - active_for_agent - reserved_for_agent)
+    return remaining_tick, remaining_agent
+
+
 def _helper_dispatch_eligible(
     config, state, task, target_agent, task_map, agent_loads, provider_report=None,
     *, active_quota_counts=None, pending_quota_counts=None, dispatchable_agent_ids=None, handoffs=None,
@@ -2728,18 +2771,12 @@ def _helper_dispatch_eligible(
         return False
     if live:
         return normalize_agent_id(str(claim.get("claimed_by") or "")) == target
-    dispatch_state = state.get("ready_dispatcher", {}) or {}
-    chair_max = int((((state.get("capacity_controller") or {}).get("chair_decision") or {}).get(
-        "max_helper_claims", helper.get("max_claims_per_tick", 4))) or 0)
-    max_helper = min(int(helper.get("max_claims_per_tick", 4)), chair_max)
-    active_claims = sum(
-        helper_claim_is_live(t.get("helper_execution_lease") or {})
-        and normalize_agent_id(str((t.get("helper_execution_lease") or {}).get("claimed_by") or "")) == target
-        for t in task_map.values()
+    remaining_tick, remaining_agent = _helper_claim_budget(
+        config, state, task_map.values(), target, reserved_claims=state.get("_priority_yield_helper_claims")
     )
     return (
-        int(dispatch_state.get("helper_dispatches_this_tick", 0) or 0) < max_helper
-        and active_claims < int(helper.get("max_claims_per_agent", 2))
+        remaining_tick > 0
+        and remaining_agent > 0
         and (not helper.get("require_owner_saturated", True) or helper_owner_is_saturated(
             config, task, agent_loads, helper, state=state, provider_report=provider_report,
             active_quota_counts=active_quota_counts, pending_quota_counts=pending_quota_counts,
@@ -2974,37 +3011,9 @@ def higher_priority_ready_task_exists(
     excluded_for_demand = served_task_ids | set(reserved_task_ids or ())
 
     if has_helper_candidates:
-        helper_settings = settings.get("helper_execution_lease", {}) or {}
-        max_claims_per_agent = int(helper_settings.get("max_claims_per_agent", 2))
-        chair_max = int(
-            (((effective_state.get("capacity_controller") or {}).get("chair_decision") or {}).get(
-                "max_helper_claims", helper_settings.get("max_claims_per_tick", 4)
-            ))
-            or 0
+        tick_new_helper_budget, self_helper_claim_budget = _helper_claim_budget(
+            config, effective_state, task_map.values(), logical_agent_id, reserved_claims=reserved_helper_claims
         )
-        max_helper_per_tick = min(int(helper_settings.get("max_claims_per_tick", 4)), chair_max)
-        already_leased_this_tick = int(
-            (effective_state.get("ready_dispatcher") or {}).get("helper_dispatches_this_tick", 0) or 0
-        ) + sum((reserved_helper_claims or {}).values())
-        tick_new_helper_budget = max(0, max_helper_per_tick - already_leased_this_tick)
-
-        live_claims_by_agent: dict[str, int] = {}
-        for t in task_map.values():
-            c = t.get("helper_execution_lease") or {}
-            if helper_claim_is_live(c):
-                cb = normalize_agent_id(str(c.get("claimed_by") or ""))
-                if cb:
-                    live_claims_by_agent[cb] = live_claims_by_agent.get(cb, 0) + 1
-
-        def _claim_budget(aid: str) -> int:
-            return max(
-                0,
-                max_claims_per_agent
-                - live_claims_by_agent.get(aid, 0)
-                - int((reserved_helper_claims or {}).get(aid, 0)),
-            )
-
-        self_helper_claim_budget = _claim_budget(logical_agent_id)
         max_helper_rank = max(
             task_priority_rank(task_map[tid])
             for tid in ordered_candidates
@@ -3040,7 +3049,9 @@ def higher_priority_ready_task_exists(
             if spare > 0:
                 other_helper_ids.append(other_id)
                 other_helper_spare[other_id] = spare
-                other_helper_claim_budget[other_id] = _claim_budget(other_id)
+                _, other_helper_claim_budget[other_id] = _helper_claim_budget(
+                    config, effective_state, task_map.values(), other_id, reserved_claims=reserved_helper_claims
+                )
 
         for tid in helper_candidate_set:
             owner_display = str(task_map[tid].get(owner_field) or "")
@@ -4393,15 +4404,6 @@ def dispatch_ready_tasks(
 
             if reason == REASON_HELPER_CLAIM:
                 helper_settings = settings.get("helper_execution_lease", {}) or {}
-                active_claims_for_agent = sum(
-                    1
-                    for candidate in tasks
-                    if helper_claim_is_live(candidate.get("helper_execution_lease") or {})
-                    and normalize_agent_id(
-                        str((candidate.get("helper_execution_lease") or {}).get("claimed_by") or "")
-                    )
-                    == normalize_agent_id(target_agent)
-                )
                 existing_claim = live_task.get("helper_execution_lease") or {}
                 existing_claim_live = helper_claim_is_live(existing_claim)
                 existing_claimant = normalize_agent_id(str(existing_claim.get("claimed_by") or ""))
@@ -4410,18 +4412,10 @@ def dispatch_ready_tasks(
                 )
 
                 if not is_existing_live_for_agent:
-                    if active_claims_for_agent >= int(helper_settings.get("max_claims_per_agent", 2)):
-                        agent_deferred_task_ids.add(task_id)
-                        continue
-                    helper_dispatches = int(dispatch_state.get("helper_dispatches_this_tick", 0) or 0)
-                    chair_max = int(
-                        ((state.get("capacity_controller", {}) or {}).get("chair_decision", {}) or {}).get(
-                            "max_helper_claims", helper_settings.get("max_claims_per_tick", 4)
-                        )
-                        or 0
+                    remaining_tick, remaining_agent = _helper_claim_budget(
+                        config, state, tasks, target_agent
                     )
-                    max_helper = min(int(helper_settings.get("max_claims_per_tick", 4)), chair_max or 0)
-                    if helper_dispatches >= max_helper:
+                    if remaining_agent <= 0 or remaining_tick <= 0:
                         agent_deferred_task_ids.add(task_id)
                         continue
 
@@ -4477,7 +4471,9 @@ def dispatch_ready_tasks(
                     ):
                         agent_deferred_task_ids.add(task_id)
                         continue
-                    dispatch_state["helper_dispatches_this_tick"] = helper_dispatches + 1
+                    dispatch_state["helper_dispatches_this_tick"] = (
+                        int(dispatch_state.get("helper_dispatches_this_tick", 0) or 0) + 1
+                    )
                     write_activity_log(
                         config,
                         {
