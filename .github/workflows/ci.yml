@@ -181,7 +181,14 @@ jobs:
   # tests/tooling infra tests/e2e/test_acceptance_coverage.py` step did.
   # tests/tooling/test_ci_orchestrator_parallel.py proves no file is repeated
   # or omitted and that a failed, cancelled or skipped shard fails the check.
+  #
+  # Allocation follows measured per-file time of the former single selection
+  # (local JUnit, same marker filter, 1262s in total): test_ai_status 169s,
+  # test_worker_failure_policy 138s, test_supervisor 105s, test_watch_events
+  # 102s and test_dispatch_policy 78s run alone; everything else (~670s) is
+  # `rest`, which also owns the repository-wide governance checks.
   orchestrator-shard:
+    name: orchestrator-shard (${{ matrix.shard }})
     needs: freeze-policy
     # Pinned to Ubuntu 24.04, the release whose AppArmor policy matches the
     # host contract: the reviewed .orchestrator/profiles/bwrap is the only
@@ -202,11 +209,17 @@ jobs:
             tests: .orchestrator/test_worker_failure_policy.py
           - shard: dispatch-policy
             tests: .orchestrator/test_dispatch_policy.py
+          - shard: watch-events
+            tests: .orchestrator/test_watch_events.py
+          - shard: ai-status
+            tests: scripts/test_ai_status.py
           - shard: rest
             tests: >-
               --ignore=.orchestrator/test_supervisor.py
               --ignore=.orchestrator/test_worker_failure_policy.py
               --ignore=.orchestrator/test_dispatch_policy.py
+              --ignore=.orchestrator/test_watch_events.py
+              --ignore=scripts/test_ai_status.py
               .orchestrator delivery_toolchain scripts tests/tooling infra tests/e2e/test_acceptance_coverage.py
     env:
       ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}

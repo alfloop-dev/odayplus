@@ -184,6 +184,8 @@ SYNTHETIC_SELECTION_TREE = (
     ".orchestrator/test_supervisor.py",
     ".orchestrator/test_worker_failure_policy.py",
     ".orchestrator/test_dispatch_policy.py",
+    ".orchestrator/test_watch_events.py",
+    "scripts/test_ai_status.py",
     "delivery_toolchain/test_toolchain_unit.py",
     "scripts/test_script_unit.py",
     "tests/tooling/test_tooling_unit.py",

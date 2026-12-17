@@ -265,10 +265,15 @@ def test_shards_select_every_former_file_exactly_once(
 def test_the_largest_files_run_alone(ci_workflow: dict[str, Any], synthetic_selection_tree: Path) -> None:
     """The measured-largest files are not queued behind the rest of the suite."""
     argvs = orchestrator_shard_argvs(ci_workflow["jobs"])
+    alone = {}
+    for shard, argv in argvs.items():
+        if shard == "rest":
+            continue
+        files = collected_files(synthetic_selection_tree, argv)
+        assert len(files) == 1, f"{shard} must run one file alone, selects {files}"
+        alone[files[0]] = shard
     for name in ("test_supervisor.py", "test_worker_failure_policy.py", "test_dispatch_policy.py"):
-        owning = [shard for shard, argv in argvs.items() if f".orchestrator/{name}" in argv]
-        assert len(owning) == 1, (name, owning)
-        assert collected_files(synthetic_selection_tree, argvs[owning[0]]) == [f".orchestrator/{name}"]
+        assert f".orchestrator/{name}" in alone, f"{name} must have a shard of its own"
 
 
 def _rest_entry(jobs: dict[str, Any]) -> dict[str, Any]:
