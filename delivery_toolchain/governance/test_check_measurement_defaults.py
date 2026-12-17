@@ -835,10 +835,14 @@ class TestTheGateIsWiredIntoCI:
         ), "the check is not invoked by any CI step"
 
     def test_ci_collects_this_test_file(self) -> None:
-        """`delivery_toolchain` has to be in the pytest step's paths, or the
+        """`delivery_toolchain` has to be in a pytest step's paths, or the
         negative cases above prove only that they pass on a laptop."""
-        workflow = self._workflow()
-        pytest_steps = [line for line in workflow.splitlines() if "uv run pytest" in line]
+        from tests.tooling.test_ci_orchestrator_parallel import (
+            load_ci_workflow,
+            orchestrator_shard_argvs,
+        )
+
+        argvs = orchestrator_shard_argvs(load_ci_workflow()["jobs"])
         assert any(
-            "delivery_toolchain" in line for line in pytest_steps
-        ), f"no pytest step collects delivery_toolchain: {pytest_steps}"
+            "delivery_toolchain" in argv for argv in argvs.values()
+        ), f"no orchestrator shard collects delivery_toolchain: {argvs}"

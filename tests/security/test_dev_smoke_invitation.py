@@ -535,11 +535,18 @@ def test_general_actual_acceptance_web_login_password_rotation_and_api_boundary(
 def test_simulated_seven_business_roles_pg_invitation_provenance_roundtrip(invitations: Any) -> None:
     """Real PG InvitationService -> IdentityUserRoleManagementService -> AuthBoundary -> provenance."""
     from shared.identity.invitation_provenance import (
+        SCOPE_AXES,
         invitation_provenance,
         verify_business_invitation_provenance,
     )
 
     s = invitations
+    pure_admin_roles = ["platform_admin"]
+    pure_admin_scope = {
+        "tenant_id": TENANT,
+        "clearance": "CONFIDENTIAL",
+        **{axis: [] for axis in SCOPE_AXES},
+    }
     simulated_store = "SIM-ST-0412"
     foreign_store = "SIM-ST-0999"
     simulated_roles: list[tuple[str, list[str], list[str]]] = [
@@ -557,7 +564,12 @@ def test_simulated_seven_business_roles_pg_invitation_provenance_roundtrip(invit
     pure_accepted = _accept(s, pure_issued, username="sim.pure.admin")
     pure_record = s.service.get_user(pure_accepted.account_id, tenant_id=TENANT)
     pure_trail = s.service.get_audit_trail(tenant_id=TENANT)
-    assert invitation_provenance(pure_record, pure_trail) is not None
+    assert invitation_provenance(
+        pure_record,
+        pure_trail,
+        expected_roles=pure_admin_roles,
+        expected_scope=pure_admin_scope,
+    ) is not None
     pure_biz = verify_business_invitation_provenance(
         pure_record,
         pure_trail,
@@ -599,7 +611,12 @@ def test_simulated_seven_business_roles_pg_invitation_provenance_roundtrip(invit
             "roles": sorted(r.value for r in principal_obj.roles),
         }
 
-        assert invitation_provenance(record, events) is None
+        assert invitation_provenance(
+            record,
+            events,
+            expected_roles=pure_admin_roles,
+            expected_scope=pure_admin_scope,
+        ) is None
         res = verify_business_invitation_provenance(
             record,
             events,

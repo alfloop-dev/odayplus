@@ -55,6 +55,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from shared.identity.invitation_provenance import (
+    SCOPE_AXES as _SCOPE_AXES,
+)
+from shared.identity.invitation_provenance import (
     canonical_uuid as _canonical_uuid,
 )
 from shared.identity.invitation_provenance import (
@@ -2329,7 +2332,22 @@ def _check_dev_admin_session(
                "matched bundle requires genuine invitation provenance", "audit")
         return
     if invited:
-        provenance = _invitation_provenance(own_record, events)
+        tenant_id = _as_dict(own_record.get("scope")).get("tenant_id")
+        expected_scope = (
+            {
+                "tenant_id": tenant_id,
+                "clearance": "CONFIDENTIAL",
+                **{axis: [] for axis in _SCOPE_AXES},
+            }
+            if isinstance(tenant_id, str)
+            else {}
+        )
+        provenance = _invitation_provenance(
+            own_record,
+            events,
+            expected_roles=["platform_admin"],
+            expected_scope=expected_scope,
+        )
         audited = not trail.failed and trail.status == 200 and provenance is not None
         _check(checks, audited, "admin:invitation_audited",
                f"status={trail.status} uniqueTenantBoundIssueAccept={audited}", "audit")
