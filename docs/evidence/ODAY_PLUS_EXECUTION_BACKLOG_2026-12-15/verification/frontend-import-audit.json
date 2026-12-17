@@ -1,0 +1,19 @@
+{
+  "base": "33a04ad810d378e46829439f298e2305e70a0de0",
+  "scannedTrackedJavaScriptTypeScript": 518,
+  "targets": [
+    "apps/web/features/operator/adapters.ts",
+    "apps/web/features/operator/network/intake/intakeFreshness.ts",
+    "apps/web/features/operator/policy.ts",
+    "apps/web/features/operator/state.ts",
+    "apps/web/src/components/ClientApprovalForm.tsx",
+    "apps/web/src/components/ClientCreateCaseButton.tsx",
+    "apps/web/src/components/ClientRetryButton.tsx",
+    "apps/web/src/components/DataSourceBadge.tsx",
+    "apps/web/src/components/OfflineIndicator.tsx",
+    "apps/web/src/components/__tests__/DataSourceBadge.test.tsx",
+    "apps/web/src/lib/feature-flags/FeatureFlagGuard.tsx"
+  ],
+  "inboundModuleReferences": [],
+  "nonliteralImportRequire": []
+}

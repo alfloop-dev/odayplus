@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-16",
+  "timezone": "Asia/Taipei",
+  "command": "python3 /workspace/scratch/f8a25c82770d/check_progress_documents.py",
+  "scope": "README/JSON synchronization, priorities, DAG, original acceptance preservation, subtasks, canonical Collector owned_paths, cited-path existence, relative links, diff check, docs-only change scope",
+  "cards": 36,
+  "readme_cards": 36,
+  "source_subtasks": 16,
+  "capability_subtasks": 5,
+  "relative_links_checked": 39,
+  "pinned_repo_paths_checked": 358,
+  "product_tests_rerun": false,
+  "browser_or_runtime_operations": false,
+  "new_code_changes": [],
+  "git_diff_check_exit": 0,
+  "files_sha256": {
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/README.md": "978a50cd447f23b9eee78cd4dcba5a50de834867483eb244dde4919c9b770f1d",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/progress-review-2026-12-16.md": "3cfa53cd7882d26ec5f9d04eccf45a1109b023c8a65fb9a4762b41ebd3a50265",
+    "docs/evidence/WEB_API_BINDING_MATRIX.md": "0edb043440cb6190f53ec52094ed5152d293b8c5e44df2f6be025d3c9609e8a5",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/work-items.json": "0995595ad4f80fa2ba6ba20fe3ac4e077b39cf79f19111c82673efd12772388f"
+  },
+  "problems": [],
+  "exit_code": 0
+}
