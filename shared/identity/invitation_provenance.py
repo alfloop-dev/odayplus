@@ -291,28 +291,30 @@ def _verify_invitation_lifecycle(
 
 
 def invitation_provenance(
-    record: Mapping[str, Any], events: Sequence[Mapping[str, Any]],
+    record: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    expected_roles: list[str],
+    expected_scope: dict[str, Any],
 ) -> dict[str, str] | None:
-    """Bind a pure admin to one real issue/accept pair, never a fake bootstrap.
+    """Bind an account to one real issue/accept pair matching explicit roles and scope.
 
-    Inputs come only from the authenticated identity administration readback.
-    No receipt/config switch can waive the existing role or release checks.
+    Inputs come only from authenticated identity/audit readbacks. Callers must
+    explicitly supply the sorted ``expected_roles`` list and complete
+    ``expected_scope`` dict; no default role or fixed scope is assumed.
     """
-    snapshot = identity_snapshot(record)
-    if snapshot is None:
+    normalized_roles = _unique_string_list(expected_roles)
+    if normalized_roles is None or expected_roles != normalized_roles:
         return None
-    tenant = snapshot["scope"]["tenant_id"]
-    fixed_scope = {
-        "tenant_id": tenant,
-        "clearance": "CONFIDENTIAL",
-        **{axis: [] for axis in SCOPE_AXES},
-    }
+    normalized_scope = _validated_operator_scope(expected_scope)
+    if normalized_scope is None:
+        return None
     provenance, _ = _verify_invitation_lifecycle(
         record,
         events,
-        expected_roles=["platform_admin"],
-        expected_scope=fixed_scope,
-        expected_preset_scope=fixed_scope,
+        expected_roles=normalized_roles,
+        expected_scope=normalized_scope,
+        expected_preset_scope=normalized_scope,
         expected_must_change=False,
     )
     return provenance
