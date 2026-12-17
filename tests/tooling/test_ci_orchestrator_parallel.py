@@ -1,0 +1,426 @@
+"""The delivery-tooling suite runs as parallel shards behind one required check.
+
+`.github/workflows/ci.yml` splits the former single `orchestrator` pytest step
+into the `orchestrator-shard` matrix and keeps a job named `orchestrator` that
+reports them. These tests read the workflow itself and hold that:
+
+1. every shard keeps the runner contract of the former job (Ubuntu 24.04 pin,
+   freeze-policy, the 15 minute ceiling, the sandbox setup) and the
+   `not requires_live_env` filter;
+2. replayed through pytest against the repository's real test file list, the
+   shards select exactly what the former single command selected, and no file
+   is selected by two shards;
+3. the `orchestrator` job always reports, and its own verification script
+   fails unless the shard matrix succeeded, so a failed, cancelled or skipped
+   shard keeps both the required check and automatic-dev-release from passing.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tomllib
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
+BRANCH_POLICY_PATH = ROOT / ".github" / "branch-protection" / "policy.json"
+
+ORCHESTRATOR_CHECK = "orchestrator"
+ORCHESTRATOR_SHARD_JOB = "orchestrator-shard"
+ORCHESTRATOR_TEST_STEP = "Test orchestrator and infrastructure code"
+SHARD_VERIFY_STEP = "Verify every orchestrator shard succeeded"
+GOVERNANCE_SHARD_CONDITION = "matrix.shard == 'rest'"
+SANDBOX_STEP = "Install sandbox dependency"
+# The former single step was
+#   uv run pytest -m "not requires_live_env" .orchestrator delivery_toolchain \
+#     scripts tests/tooling infra tests/e2e/test_acceptance_coverage.py
+# Its marker filter and selection roots are the contract the shards must equal.
+MARKER_FILTER = ["-m", "not requires_live_env"]
+ORCHESTRATOR_SELECTION = (
+    ".orchestrator",
+    "delivery_toolchain",
+    "scripts",
+    "tests/tooling",
+    "infra",
+    "tests/e2e/test_acceptance_coverage.py",
+)
+MAX_SHARD_TIMEOUT_MINUTES = 15
+MATRIX_REFERENCE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
+
+
+def load_ci_workflow() -> dict[str, Any]:
+    data = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert isinstance(data, dict), "ci.yml must parse to a mapping"
+    return data
+
+
+def matrix_entries(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """The runs a job's matrix expands to; a job without a matrix runs once."""
+    matrix = (job.get("strategy") or {}).get("matrix")
+    if matrix is None:
+        return [{}]
+    assert set(matrix) == {"include"}, (
+        f"shard matrices list their runs under `include` only; other axes multiply them: {sorted(matrix)}"
+    )
+    entries = matrix["include"]
+    assert isinstance(entries, list) and entries, "matrix include must list at least one run"
+    return entries
+
+
+def expand_matrix_run(script: str, entry: dict[str, Any]) -> str:
+    """Substitute each `${{ matrix.<key> }}` the way the runner does for one run."""
+
+    def value(match: re.Match[str]) -> str:
+        key = match.group(1)
+        assert key in entry, f"matrix run {entry} has no value for matrix.{key}"
+        return str(entry[key])
+
+    expanded = MATRIX_REFERENCE.sub(value, script)
+    assert "${{" not in expanded, f"unexpanded expression left in {expanded!r}"
+    return expanded
+
+
+def job_pytest_runs(jobs: dict[str, Any], job_id: str, step_name: str | None = None) -> dict[str, str]:
+    """Map each matrix run of a job to the one `uv run pytest` line it executes."""
+    job = jobs[job_id]
+    steps = [
+        step
+        for step in job.get("steps", [])
+        if "uv run pytest" in str(step.get("run", "")) and (step_name is None or step.get("name") == step_name)
+    ]
+    assert len(steps) == 1, f"{job_id}: expected exactly one pytest step, found {len(steps)}"
+    script = str(steps[0]["run"]).strip()
+    assert "\n" not in script, f"{job_id}: the pytest step must be one command line: {script!r}"
+    runs: dict[str, str] = {}
+    for index, entry in enumerate(matrix_entries(job)):
+        name = str(entry.get("shard", index))
+        assert name not in runs, f"{job_id}: shard name {name!r} is repeated"
+        runs[name] = expand_matrix_run(script, entry)
+    return runs
+
+
+def orchestrator_shard_argvs(jobs: dict[str, Any]) -> dict[str, list[str]]:
+    """Map each orchestrator shard to the pytest arguments its runner executes."""
+    argvs = {}
+    for shard, line in job_pytest_runs(jobs, ORCHESTRATOR_SHARD_JOB, ORCHESTRATOR_TEST_STEP).items():
+        tokens = shlex.split(line)
+        assert tokens[:3] == ["uv", "run", "pytest"], f"{shard}: not a `uv run pytest` line: {line!r}"
+        argvs[shard] = tokens[3:]
+    return argvs
+
+
+def _named_step(job: dict[str, Any], name: str) -> dict[str, Any]:
+    step, = [step for step in job.get("steps", []) if step.get("name") == name]
+    return step
+
+
+# --- shard runner contract -----------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def ci_workflow() -> dict[str, Any]:
+    return load_ci_workflow()
+
+
+def test_orchestrator_tests_run_in_at_least_three_bounded_shards(ci_workflow: dict[str, Any]) -> None:
+    job = ci_workflow["jobs"][ORCHESTRATOR_SHARD_JOB]
+    argvs = orchestrator_shard_argvs(ci_workflow["jobs"])
+    assert len(argvs) >= 3
+    timeout = job.get("timeout-minutes")
+    assert isinstance(timeout, int) and 0 < timeout <= MAX_SHARD_TIMEOUT_MINUTES
+    # Every shard reports its own result rather than being cancelled by a sibling.
+    assert job["strategy"].get("fail-fast") is False
+    assert job.get("if") is None, "a shard condition could skip tooling tests"
+    assert job.get("continue-on-error", False) is False
+
+
+def test_every_shard_keeps_the_former_runner_contract(ci_workflow: dict[str, Any]) -> None:
+    jobs = ci_workflow["jobs"]
+    job = jobs[ORCHESTRATOR_SHARD_JOB]
+    assert job.get("runs-on") == "ubuntu-24.04"
+    assert job.get("needs") == "freeze-policy"
+    assert job["env"]["ODP_FROZEN_REVIEW_PATH"] == "${{ needs.freeze-policy.outputs.path }}"
+    shards = set(orchestrator_shard_argvs(jobs))
+    # Steps without a condition run in every shard: the protected checkout, the
+    # Bubblewrap setup and the test step among them.
+    unconditional = {step.get("name") or step.get("uses") for step in job["steps"] if "if" not in step}
+    for required in (
+        "Require sparse-capable Git before checkout",
+        "actions/checkout@v4",
+        "Prove protected path stayed out of checkout",
+        "Install dependencies",
+        SANDBOX_STEP,
+        ORCHESTRATOR_TEST_STEP,
+    ):
+        assert required in unconditional, f"{required!r} must run in every shard"
+    for name in (SANDBOX_STEP, ORCHESTRATOR_TEST_STEP):
+        assert _named_step(job, name).get("continue-on-error", False) is False
+    # Repository-wide checks read the tree rather than a test file, so one
+    # existing shard owns them and no other condition is accepted.
+    conditions = {step.get("if") for step in job["steps"] if "if" in step}
+    assert conditions == {GOVERNANCE_SHARD_CONDITION}
+    assert GOVERNANCE_SHARD_CONDITION.split("'")[1] in shards
+    governed = [step.get("name") for step in job["steps"] if step.get("if") == GOVERNANCE_SHARD_CONDITION]
+    assert "Enforce product and development code boundaries" in governed
+    assert "Lint orchestrator and infrastructure code" in governed
+
+
+def test_every_shard_keeps_the_live_environment_filter(ci_workflow: dict[str, Any]) -> None:
+    for shard, argv in orchestrator_shard_argvs(ci_workflow["jobs"]).items():
+        assert argv[:2] == MARKER_FILTER, f"{shard}: {argv}"
+        rest = argv[2:]
+        for narrowing in ("-m", "-k", "--deselect", "--lf", "--last-failed", "-x", "--exitfirst"):
+            assert narrowing not in rest, f"{shard} narrows its selection with {narrowing}: {argv}"
+        assert not any(arg.startswith(("--deselect=", "-k=", "--maxfail")) for arg in rest), f"{shard}: {argv}"
+
+
+# --- selection: exact cover, no repeat ------------------------------------------
+
+
+def _synthetic_pytest_config() -> str:
+    """The repository's own file-matching rules, without plugins or addopts."""
+    options = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]
+    return (
+        "[pytest]\n"
+        f"python_files = {' '.join(options['python_files'])}\n"
+        f"norecursedirs = {' '.join(options['norecursedirs'])}\n"
+    )
+
+
+@pytest.fixture(scope="module")
+def synthetic_selection_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Every tracked candidate test file under the selection roots, each one trivial case.
+
+    The real file list keeps the selection faithful; replacing every body with a
+    single passing case keeps collection independent of what the files import.
+    """
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", *ORCHESTRATOR_SELECTION],
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout.split("\0")
+    tree = tmp_path_factory.mktemp("orchestrator-selection")
+    (tree / "pytest.ini").write_text(_synthetic_pytest_config(), encoding="utf-8")
+    created = 0
+    for relative in filter(None, tracked):
+        if not relative.endswith(".py") or not Path(relative).name.startswith("test_"):
+            continue
+        target = tree / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("def test_selected():\n    pass\n", encoding="utf-8")
+        created += 1
+    assert created, "no candidate test files found under the selection roots"
+    for root in ORCHESTRATOR_SELECTION:
+        assert (tree / root).exists(), f"selection root {root} has no tracked test file"
+    return tree
+
+
+def collected_files(tree: Path, pytest_args: list[str]) -> list[str]:
+    """Replay one argument vector through pytest and list the files it selects."""
+    env = {key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+         "--import-mode=importlib", *pytest_args],
+        cwd=tree, env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    files = [line.split("::", 1)[0] for line in result.stdout.splitlines() if "::" in line]
+    # One trivial case per file: a file selected twice in one run would show here.
+    assert len(files) == len(set(files)), f"a file was collected twice by {pytest_args}"
+    return sorted(files)
+
+
+def shard_selection_errors(jobs: dict[str, Any], tree: Path) -> list[str]:
+    """Every way the shards differ from the former single selection."""
+    expected = set(collected_files(tree, [*MARKER_FILTER, *ORCHESTRATOR_SELECTION]))
+    selected = {shard: collected_files(tree, argv) for shard, argv in orchestrator_shard_argvs(jobs).items()}
+    errors = []
+    owners: dict[str, list[str]] = {}
+    for shard, files in selected.items():
+        if not files:
+            errors.append(f"{shard}: selects no test file")
+        for path in files:
+            owners.setdefault(path, []).append(shard)
+    errors.extend(f"{path}: selected by {shards}" for path, shards in sorted(owners.items()) if len(shards) > 1)
+    errors.extend(f"{path}: selected by no shard" for path in sorted(expected - set(owners)))
+    errors.extend(f"{path}: outside the former selection" for path in sorted(set(owners) - expected))
+    return errors
+
+
+def test_shards_select_every_former_file_exactly_once(
+    ci_workflow: dict[str, Any], synthetic_selection_tree: Path,
+) -> None:
+    assert shard_selection_errors(ci_workflow["jobs"], synthetic_selection_tree) == []
+
+
+def test_the_largest_files_run_alone(ci_workflow: dict[str, Any], synthetic_selection_tree: Path) -> None:
+    """The measured-largest files are not queued behind the rest of the suite."""
+    argvs = orchestrator_shard_argvs(ci_workflow["jobs"])
+    for name in ("test_supervisor.py", "test_worker_failure_policy.py", "test_dispatch_policy.py"):
+        owning = [shard for shard, argv in argvs.items() if f".orchestrator/{name}" in argv]
+        assert len(owning) == 1, (name, owning)
+        assert collected_files(synthetic_selection_tree, argvs[owning[0]]) == [f".orchestrator/{name}"]
+
+
+def _rest_entry(jobs: dict[str, Any]) -> dict[str, Any]:
+    entry, = [e for e in jobs[ORCHESTRATOR_SHARD_JOB]["strategy"]["matrix"]["include"] if e["shard"] == "rest"]
+    return entry
+
+
+def _drop_first_ignore(jobs: dict[str, Any]) -> None:
+    entry = _rest_entry(jobs)
+    first = next(token for token in entry["tests"].split() if token.startswith("--ignore="))
+    entry["tests"] = entry["tests"].replace(first + " ", "", 1)
+
+
+def _drop_shard(jobs: dict[str, Any]) -> None:
+    include = jobs[ORCHESTRATOR_SHARD_JOB]["strategy"]["matrix"]["include"]
+    include.remove(next(e for e in include if e["shard"] != "rest"))
+
+
+def _drop_root(jobs: dict[str, Any]) -> None:
+    entry = _rest_entry(jobs)
+    entry["tests"] = entry["tests"].replace(" infra ", " ", 1)
+
+
+def _repeat_file(jobs: dict[str, Any]) -> None:
+    include = jobs[ORCHESTRATOR_SHARD_JOB]["strategy"]["matrix"]["include"]
+    include[0]["tests"] += " .orchestrator/test_common.py"
+
+
+def _widen(jobs: dict[str, Any]) -> None:
+    _rest_entry(jobs)["tests"] += " tests/unit"
+
+
+@pytest.mark.parametrize(("label", "mutate", "expected"), [
+    ("ignore dropped, a large file runs twice", _drop_first_ignore, "selected by ["),
+    ("shard removed, its file never runs", _drop_shard, "selected by no shard"),
+    ("root dropped, infra never runs", _drop_root, "infra/"),
+    ("file listed in a second shard", _repeat_file, ".orchestrator/test_common.py: selected by ["),
+    ("selection widened past the former roots", _widen, "outside the former selection"),
+])
+def test_shard_selection_rejects_repeat_or_omission(
+    ci_workflow: dict[str, Any], synthetic_selection_tree: Path, label: str, mutate: Any, expected: str,
+) -> None:
+    jobs = deepcopy(ci_workflow["jobs"])
+    if mutate is _widen:
+        (synthetic_selection_tree / "tests" / "unit").mkdir(parents=True, exist_ok=True)
+        (synthetic_selection_tree / "tests" / "unit" / "test_product_unit.py").write_text(
+            "def test_selected():\n    pass\n", encoding="utf-8")
+    try:
+        mutate(jobs)
+        errors = shard_selection_errors(jobs, synthetic_selection_tree)
+    finally:
+        (synthetic_selection_tree / "tests" / "unit" / "test_product_unit.py").unlink(missing_ok=True)
+    assert any(expected in error for error in errors), (label, errors)
+
+
+@pytest.mark.parametrize("damage", ["filter dropped", "filter widened", "narrowed with -k"])
+def test_shard_filter_check_rejects_a_changed_filter(ci_workflow: dict[str, Any], damage: str) -> None:
+    workflow = deepcopy(ci_workflow)
+    step = _named_step(workflow["jobs"][ORCHESTRATOR_SHARD_JOB], ORCHESTRATOR_TEST_STEP)
+    if damage == "filter dropped":
+        step["run"] = step["run"].replace('-m "not requires_live_env" ', "")
+    elif damage == "filter widened":
+        step["run"] = step["run"].replace("not requires_live_env", "requires_live_env or not requires_live_env")
+    else:
+        step["run"] += " -k supervisor"
+    with pytest.raises(AssertionError):
+        test_every_shard_keeps_the_live_environment_filter(workflow)
+
+
+# --- the required check reports the shards --------------------------------------
+
+
+def test_orchestrator_check_always_reports_the_shards(ci_workflow: dict[str, Any]) -> None:
+    jobs = ci_workflow["jobs"]
+    check = jobs[ORCHESTRATOR_CHECK]
+    # A skipped required job counts as passing, so this job may never be skipped.
+    assert check.get("if") == "always()"
+    assert check.get("needs") == ["freeze-policy", ORCHESTRATOR_SHARD_JOB]
+    assert check.get("continue-on-error", False) is False
+    assert "strategy" not in check, "the required check must be one job with one name"
+    timeout = check.get("timeout-minutes")
+    assert isinstance(timeout, int) and 0 < timeout <= MAX_SHARD_TIMEOUT_MINUTES
+    verify = _named_step(check, SHARD_VERIFY_STEP)
+    assert verify.get("env") == {"SHARD_RESULT": f"${{{{ needs.{ORCHESTRATOR_SHARD_JOB}.result }}}}"}
+    assert set(verify) == {"name", "env", "run"}, "the verification may not be skipped or softened"
+    assert check["steps"][-1] is verify, "nothing may run after the verdict"
+    # No step of the check job runs tests; the shards are the only test owner.
+    assert not any("pytest" in str(step.get("run", "")) for step in check["steps"])
+
+
+def _run_verify(script: str, result: str | None) -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items() if key != "SHARD_RESULT"}
+    if result is not None:
+        env["SHARD_RESULT"] = result
+    # GitHub runs a `run:` block with `bash -e {0}`.
+    return subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True, check=False)
+
+
+@pytest.mark.parametrize(("shard_result", "passes"), [
+    ("success", True),
+    ("failure", False),
+    ("cancelled", False),
+    ("skipped", False),
+    ("", False),
+    (None, False),
+    ("Success", False),
+])
+def test_orchestrator_check_fails_unless_every_shard_succeeded(
+    ci_workflow: dict[str, Any], shard_result: str | None, passes: bool,
+) -> None:
+    """Execute the check's own verdict script for every matrix result GitHub reports."""
+    script = _named_step(ci_workflow["jobs"][ORCHESTRATOR_CHECK], SHARD_VERIFY_STEP)["run"]
+    completed = _run_verify(script, shard_result)
+    assert (completed.returncode == 0) is passes, completed.stdout + completed.stderr
+    if not passes:
+        assert "::error::" in completed.stdout
+
+
+def test_required_check_and_release_gate_keep_their_names(ci_workflow: dict[str, Any]) -> None:
+    jobs = ci_workflow["jobs"]
+    release = jobs["automatic-dev-release"]
+    assert ORCHESTRATOR_CHECK in release["needs"]
+    assert ORCHESTRATOR_SHARD_JOB not in release["needs"]
+    conjuncts = [part.strip() for part in re.sub(r"^\$\{\{|\}\}$", "", release["if"].strip()).split("&&")]
+    # The release waits for a successful check; a failed check (any shard not
+    # success) or a skipped one does not satisfy this conjunct.
+    assert f"needs.{ORCHESTRATOR_CHECK}.result == 'success'" in conjuncts
+    policy = json.loads(BRANCH_POLICY_PATH.read_text(encoding="utf-8"))
+    assert ORCHESTRATOR_CHECK in policy["required_status_checks"]
+    assert not any(check.startswith(ORCHESTRATOR_SHARD_JOB) for check in policy["required_status_checks"])
+
+
+@pytest.mark.parametrize("damage", [
+    "condition dropped", "shards not awaited", "verdict softened", "verdict tolerates skip", "verdict skipped",
+])
+def test_orchestrator_check_rejects_each_weakening(ci_workflow: dict[str, Any], damage: str) -> None:
+    workflow = deepcopy(ci_workflow)
+    check = workflow["jobs"][ORCHESTRATOR_CHECK]
+    verify = _named_step(check, SHARD_VERIFY_STEP)
+    if damage == "condition dropped":
+        check.pop("if")
+    elif damage == "shards not awaited":
+        check["needs"] = ["freeze-policy"]
+    elif damage == "verdict softened":
+        verify["continue-on-error"] = True
+    elif damage == "verdict tolerates skip":
+        verify["run"] = verify["run"].replace('!= success ]', '!= success ] && [ "$SHARD_RESULT" != skipped ]')
+        assert _run_verify(verify["run"], "skipped").returncode == 0
+        with pytest.raises(AssertionError):
+            test_orchestrator_check_fails_unless_every_shard_succeeded(workflow, "skipped", False)
+        return
+    else:
+        verify["if"] = "false"
+    with pytest.raises(AssertionError):
+        test_orchestrator_check_always_reports_the_shards(workflow)
