@@ -2,7 +2,7 @@
 """Tooling tests for Ephemeral Staging Terraform CI Collection Gate.
 
 Guarantees:
-1. `.github/workflows/ci.yml` sets up pinned Terraform (1.9.8) and collects `infra` in the `orchestrator` job.
+1. `.github/workflows/ci.yml` sets up pinned Terraform (1.9.8) and collects `infra` in an `orchestrator-shard` run.
 2. `pyproject.toml` includes `infra` in `[tool.pytest.ini_options].testpaths`.
 3. Change scope classification recognizes `infra/terraform/` as development tooling, ensuring the `orchestrator` job runs the suite without being skipped.
 4. All 20 ephemeral staging contract and plan tests are collected and fail closed (no green skips) in CI when Terraform or init is unavailable.
@@ -38,6 +38,7 @@ from delivery_toolchain.governance.classify_change_review_scope import (
     classify_paths,
     load_manifest,
 )
+from tests.tooling.test_ci_orchestrator_parallel import ORCHESTRATOR_SHARD_JOB, job_pytest_runs
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -50,9 +51,9 @@ EXACT_SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 
 
 def pinned_terraform_version(jobs: dict) -> str:
-    """Return the terraform version the orchestrator job pins."""
+    """Return the terraform version the orchestrator shards pin."""
 
-    steps = jobs.get("orchestrator", {}).get("steps", [])
+    steps = jobs.get(ORCHESTRATOR_SHARD_JOB, {}).get("steps", [])
     pins = [
         str(step.get("with", {}).get("terraform_version", ""))
         for step in steps
@@ -85,17 +86,21 @@ def terraform_plan_job(jobs: dict) -> str:
     return owners[0]
 
 
-def job_pytest_command(jobs: dict, job_id: str = "orchestrator") -> str:
-    """Return the single `uv run pytest` line the named job executes."""
+def job_pytest_command(jobs: dict, job_id: str = ORCHESTRATOR_SHARD_JOB) -> str:
+    """Return the one `uv run pytest` line of the named job that reaches the suite.
 
-    runs = [
-        str(step.get("run", ""))
-        for step in jobs.get(job_id, {}).get("steps", [])
-        if isinstance(step, dict) and "uv run pytest" in str(step.get("run", ""))
-    ]
-    if len(runs) != 1:
-        raise AssertionError(f"expected exactly one pytest step in the {job_id} job, found {len(runs)}")
-    return runs[0]
+    A sharded job runs its pytest step once per matrix entry; each run is
+    expanded as the runner expands it, and exactly one of them must collect the
+    ephemeral staging suite.
+    """
+
+    runs = list(job_pytest_runs(jobs, job_id).values())
+    covering = [run for run in runs if parse_pytest_selection(run).covering_targets()]
+    if len(covering) != 1:
+        raise AssertionError(
+            f"expected exactly one {job_id} pytest run to reach {EPHEMERAL_TEST_RELPATH}, found {covering}"
+        )
+    return covering[0]
 
 
 def covers_ephemeral_staging_suite(target: str) -> bool:
@@ -196,8 +201,10 @@ class StagingIaCCIWorkflowCollectionTests(unittest.TestCase):
 
     def test_orchestrator_job_exists_and_runs_without_scope_skip(self) -> None:
         self.assertIn("orchestrator", self.jobs, "orchestrator job missing from ci.yml")
-        orchestrator = self.jobs["orchestrator"]
-        # The orchestrator job must run unconditionally on all PRs/pushes so development_tooling
+        # The required check reports the shards on every run, never skipped.
+        self.assertEqual(self.jobs["orchestrator"].get("if"), "always()")
+        orchestrator = self.jobs[ORCHESTRATOR_SHARD_JOB]
+        # The orchestrator shards must run unconditionally on all PRs/pushes so development_tooling
         # (including infra/terraform/) changes are never skipped.
         self.assertNotIn(
             "if",
@@ -206,7 +213,7 @@ class StagingIaCCIWorkflowCollectionTests(unittest.TestCase):
         )
 
     def test_orchestrator_job_has_pinned_terraform_setup_step(self) -> None:
-        orchestrator = self.jobs.get("orchestrator", {})
+        orchestrator = self.jobs.get(ORCHESTRATOR_SHARD_JOB, {})
         steps = orchestrator.get("steps", [])
 
         tf_steps = [
@@ -240,7 +247,7 @@ class StagingIaCCIWorkflowCollectionTests(unittest.TestCase):
         )
 
     def test_orchestrator_job_lints_infra_code(self) -> None:
-        orchestrator = self.jobs.get("orchestrator", {})
+        orchestrator = self.jobs.get(ORCHESTRATOR_SHARD_JOB, {})
         steps = orchestrator.get("steps", [])
 
         ruff_steps = [
