@@ -202,7 +202,7 @@ def _is_authoritative_log_line(
             and isinstance(stream_payload.get("result"), str)
         ):
             # The signed-in CLI reports the same terminal error for all quota windows.
-            return True, "quota exceeded: " + stream_payload["result"].strip()
+            stripped = "quota exceeded: " + stream_payload["result"].strip()
     if SEARCH_RESULT_JSON_FIELD_PATTERN.search(stripped):
         return False, ""
     if JSON_FIELD_LINE_PATTERN.search(stripped):

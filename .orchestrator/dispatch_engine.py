@@ -23,14 +23,9 @@ from dispatch_policy import (
     review_source_block_reason,
     role_provider_block_reason,
     task_priority_rank,
-    task_review_source_identity,
     worker_logical_dispatch_agent_id,
 )
 from status_transition import commit_canonical_task_transition, sync_status_snapshot_dict
-from worker_failure_policy import (
-    auto_dispatch_block_is_temporary_capacity,
-    owner_preference_ranks,
-)
 
 
 def _supervisor_module():
