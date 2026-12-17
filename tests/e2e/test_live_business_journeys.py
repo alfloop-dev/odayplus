@@ -4796,7 +4796,16 @@ def test_seven_simulated_business_roles_verified_while_pure_admin_predicate_stay
             username, roles, store_ids=stores, seed="unit-seven"
         )
         # Pure-admin predicate must remain strictly pure-admin-only.
-        assert inv_prov.invitation_provenance(record, events) is None
+        assert inv_prov.invitation_provenance(
+            record,
+            events,
+            expected_roles=["platform_admin"],
+            expected_scope={
+                "tenant_id": TENANT,
+                "clearance": "CONFIDENTIAL",
+                **{axis: [] for axis in inv_prov.SCOPE_AXES},
+            },
+        ) is None
 
         res = inv_prov.verify_business_invitation_provenance(
             record,
