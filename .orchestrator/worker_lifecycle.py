@@ -954,6 +954,11 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         "supersede_deferrals": 0,
     }
     workers = state.setdefault("workers", {})
+    # Poll-local only: a slot already yielded for a candidate must not make
+    # another agent yield for the same card before the dispatcher runs.
+    priority_yields: set[str] = set()
+    priority_yield_agent_slots: dict[str, int] = {}
+    priority_yield_helper_claims: dict[str, int] = {}
     for run_id in list(workers):
         # Retry/fallback launch can replace the nested worker map on save.
         workers = state.setdefault("workers", {})
@@ -1417,14 +1422,29 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             )
             changed = True
             continue
+        # The query may propose a candidate reservation, but it becomes real
+        # only after the existing safe-boundary check permits interruption.
+        # It judges provider readiness on this poll's own report, not on a
+        # file some other writer left. Do not put these transient keys in the
+        # persisted runtime state.
+        preemption_view = {
+            **state,
+            "_priority_yield_task_ids": set(priority_yields),
+            "_priority_yield_agent_slots": dict(priority_yield_agent_slots),
+            "_priority_yield_helper_claims": dict(priority_yield_helper_claims),
+            "_provider_report": provider_report,
+        }
         if (
             worker.get("queue_event_id")
             and worker.get("status") in active_statuses
             and not local_handoff_verified
-            and higher_priority_ready_task_exists(config, worker, task_map, state)
+            and higher_priority_ready_task_exists(config, worker, task_map, preemption_view)
         ):
             if not worker_can_be_preempted(config, worker, task_map, state, now=now):
                 continue
+            priority_yields.update(preemption_view["_priority_yield_task_ids"])
+            priority_yield_agent_slots.update(preemption_view["_priority_yield_agent_slots"])
+            priority_yield_helper_claims.update(preemption_view["_priority_yield_helper_claims"])
             preserve_worker_worktree_once("preempted_priority_escalation")
             if alive:
                 terminate_worker_pid(worker.get("pid"))

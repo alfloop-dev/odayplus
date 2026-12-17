@@ -1758,25 +1758,32 @@ def validate_source_doc_path(
     *,
     task: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
+    materialize: bool = True,
 ) -> tuple[bool, str, str | None]:
     raw_str = str(rel_path or "").strip().replace("\\", "/")
     if raw_str.startswith("/") or Path(raw_str).is_absolute():
         return False, raw_str, "raw absolute path rejected"
     if config is not None:
         try:
-            from source_document_router import (
-                SourceDocumentRoutingError,
-                resolve_source_document,
-            )
-            resolved = resolve_source_document(
-                config,
-                status_root,
-                raw_str,
-                task=task,
-            )
-            return True, resolved.context_path, None
-        except SourceDocumentRoutingError as exc:
-            return False, raw_str, str(exc)
+            import source_document_router as sdr
+
+            if materialize:
+                resolved = sdr.resolve_source_document(config, status_root, raw_str, task=task)
+                return True, resolved.context_path, None
+            repository_slug, _requested_ref, _repository_path, explicit = sdr._parse_reference(raw_str, task)
+            current_slug = sdr._git_remote_slug(status_root)
+            if not explicit and (not repository_slug or repository_slug == current_slug):
+                resolved = sdr.resolve_source_document(config, status_root, raw_str, task=task)
+                return True, resolved.context_path, None
+            with tempfile.TemporaryDirectory(prefix="source-doc-probe-") as tmpdir:
+                resolved = sdr.resolve_source_document(config, Path(tmpdir), raw_str, task=task)
+                return True, resolved.context_path, None
+        except Exception as exc:
+            from source_document_router import SourceDocumentRoutingError
+
+            if isinstance(exc, SourceDocumentRoutingError):
+                return False, raw_str, str(exc)
+            raise
     norm = normalize_source_doc_path(rel_path)
     if not norm:
         return False, norm, "empty path"
@@ -2189,7 +2196,9 @@ def required_execution_context_files(task_id: str | None, *, brief: Path | None 
     return unique_strings(files)
 
 
-def execution_context_files(config: dict[str, Any], task_id: str | None) -> list[str]:
+def execution_context_files(
+    config: dict[str, Any], task_id: str | None, *, materialize: bool = True
+) -> list[str]:
     files = ["AI_COLLABORATION_GUIDE.md"]
     try:
         status_root = config_path(config, "status_file", default=str(ROOT / "ai-status.json")).parents[0].resolve()
@@ -2213,13 +2222,24 @@ def execution_context_files(config: dict[str, Any], task_id: str | None) -> list
         source_docs = task.get("source_docs") or []
         for doc_entry in source_docs:
             valid, norm_path, err_reason = validate_source_doc_path(
-                doc_entry, status_root, task=task, config=config
+                doc_entry, status_root, task=task, config=config, materialize=materialize
             )
             if not valid:
                 if is_mutating_or_p0:
                     raise ValueError(f"Fail-closed on task {task_id}: {err_reason} for source_doc '{doc_entry}'")
             else:
                 files.append(norm_path)
+
+    if not materialize:
+        try:
+            validate_task_archive_ambiguity(config, task_id)
+        except Exception:
+            if is_mutating_or_p0:
+                raise
+            files.append("ai-status.json")
+            return unique_strings(files)
+        files.extend(required_execution_context_files(task_id if task is not None else None))
+        return unique_strings(files)
 
     try:
         brief = write_task_brief(config, task_id)
