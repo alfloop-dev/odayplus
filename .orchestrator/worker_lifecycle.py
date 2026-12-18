@@ -541,7 +541,8 @@ def process_queue(
             changed = True
             continue
         request_provider = getattr(request, "provider", event.get("provider"))
-        if pending_dispatch_failure(state, task_map.get(event.get("task_id")), event.get("target_agent"), config=config):
+        dispatch_target = event.get("target_agent") or event.get("agent_id") or getattr(request, "agent_id", None)
+        if pending_dispatch_failure(state, task_map.get(event.get("task_id")), dispatch_target, config=config):
             record.update(status="failed", processed_at=utc_now(), error="Awaiting Supervisor decision")
             changed = True
             continue
@@ -850,7 +851,7 @@ def process_queue(
             continue
 
         acknowledge_dispatched_retry(
-            state, task_map.get(event.get("task_id")), event.get("target_agent"), config=config,
+            state, task_map.get(event.get("task_id")), dispatch_target, config=config,
         )
         worker_run_id = outcome or event_id
         queue_started_at = datetime.now(UTC)

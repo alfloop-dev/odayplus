@@ -7231,6 +7231,31 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self.assertEqual(launches, [])
         self._assert_failure_recorded("evt-1")
 
+    def test_agent_id_only_event_preserves_its_authority_checks(self):
+        launches = self._launch_spy()
+        self._legacy_queue_retry()
+        event = dict(runtime_state.load_event_queue(self.config)[0])
+        event["agent_id"] = event.pop("target_agent")
+        record = self.state["queue"]["events"]["evt-1"]
+        self.assertTrue(supervisor.retire_legacy_queue_retry(self.config, self.state, event, record, self.task))
+        self._assert_failure_recorded("evt-1")
+        self.assertEqual(launches, [])
+
+    def test_legacy_timer_cannot_charge_a_new_owner_stage_or_helper(self):
+        self._launch_spy()
+        for fields in ({"owner": "Codex"}, {"status": "review"}, {"status": "review_approved"},
+                       {"status": "done"}, {"owner": "Claude", "helper_execution_lease": {"claimed_by": "Codex"}}):
+            with self.subTest(fields=fields):
+                self._legacy_queue_retry()
+                self._set_task(**{"owner": "Claude", "reviewer": "Codex", "status": "in_progress", **fields})
+                event = dict(runtime_state.load_event_queue(self.config)[0])
+                if "helper_execution_lease" in fields:
+                    event["reason"] = "helper_claim_dispatch"
+                record = self.state["queue"]["events"]["evt-1"]
+                self.assertTrue(supervisor.retire_legacy_queue_retry(self.config, self.state, event, record, self.task))
+                self.assertEqual(record["status"], "failed")
+                self.assertEqual(self.state["provider_guardrails"]["task_failure_streaks"], {})
+
     def test_pruning_a_legacy_timer_keeps_an_existing_receipt(self):
         launches = self._launch_spy()
         self._legacy_queue_retry()

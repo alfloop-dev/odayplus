@@ -5441,12 +5441,24 @@ def retire_legacy_queue_retry(config, state, event, record, task):
     record.pop("next_retry_at", None)
     target = event.get("target_agent") or event.get("agent_id")
     # Preserve a newer receipt, including one with authorization awaiting use.
-    if task and not pending_dispatch_failure(state, dict(task, supervisor_retry=None), target, config=config):
-        attempt = {
-            "task_id": event.get("task_id"), "queue_event_id": event_id, "agent_id": target,
-            "request_snapshot": {"reason": event.get("reason"), "metadata": {"task": task}},
-        }
-        record_task_failure_streak(state, attempt, reason, failure_kind="capacity_retryable", config=config)
+    if not task or not target or pending_dispatch_failure(
+        state, dict(task, supervisor_retry=None), target, config=config
+    ):
+        return True
+    # Recheck the original dispatch snapshot. Never borrow today's task as
+    # evidence that a stale attempt belonged to the current owner or reviewer.
+    attempt = {
+        "task_id": event.get("task_id"), "queue_event_id": event_id, "agent_id": target,
+        "provider": event.get("provider"), "reason": event.get("reason"),
+        "request_snapshot": event,
+    }
+    if event.get("reason") == REASON_HELPER_CLAIM:
+        original = ((event.get("metadata") or {}).get("task") or {}).get("helper_execution_lease")
+        if not original or original != task.get("helper_execution_lease"):
+            return True
+    if worker_failure_policy._execution_authority_refusal(config, attempt):
+        return True
+    record_task_failure_streak(state, attempt, reason, failure_kind="capacity_retryable", config=config)
     return True
 
 
