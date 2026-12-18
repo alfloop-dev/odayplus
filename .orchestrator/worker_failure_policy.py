@@ -2313,25 +2313,41 @@ def get_agent_reassignment_candidates(
     role: str = "owner",
     task: dict[str, Any] | None = None,
 ) -> list[str]:
-    mapping_key = "reviewer_fallbacks" if role == "reviewer" else "owner_fallbacks"
-    configured_mapping = worker_reassignment_settings(config).get(mapping_key, {})
-    explicit = normalized_mapping_values(configured_mapping, failing_agent)
+    settings = worker_reassignment_settings(config)
+    if role == "reviewer":
+        from dispatch_policy import _registered_actor_id
 
+        mapping = settings.get("reviewer_fallbacks", {})
+        if not isinstance(mapping, dict) or is_human_gate_agent(failing_agent):
+            return []
+        current = _registered_actor_id(config, failing_agent)
+        registered = {_registered_actor_id(config, name): name for name in known_agent_display_names(config)}
+        registered.pop("", None)
+        # A matching operator rule, including an empty list, is authoritative.
+        rules = [values for key, values in mapping.items()
+                 if str(key).strip().casefold() == str(failing_agent).strip().casefold()
+                 or (current and _registered_actor_id(config, key) == current)]
+        if len(rules) > 1 or (rules and not isinstance(rules[0], list)):
+            return []
+        choices = rules[0] if rules else sorted(registered.values())
+        eligible = []
+        for value in choices:
+            key = _registered_actor_id(config, value)
+            name = registered.get(key)
+            if (name and key != current and name not in eligible and not is_human_gate_agent(name)
+                    and agent_can_take_task(config, name, task, role="reviewer")):
+                eligible.append(name)
+        return eligible
+
+    explicit = normalized_mapping_values(settings.get("owner_fallbacks", {}), failing_agent)
     candidates: list[str] = []
     seen: set[str] = set()
-
     for item in explicit:
         name = str(item or "").strip()
         if name and name not in seen and not is_human_gate_agent(name):
             candidates.append(name)
             seen.add(name)
 
-    if role == "reviewer":
-        # Configured reviewers are preferences. Only registered identities can
-        # be proposed. The existing dispatch and source checks still authorize.
-        roster = known_agent_display_names(config)
-        return [name for name in dict.fromkeys([*candidates, *sorted(roster)])
-                if name in roster and name != failing_agent and not is_human_gate_agent(name)]
     if candidates:
         return candidates
 

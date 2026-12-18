@@ -34,11 +34,34 @@ from worktree_cleanliness import inspect_worktree
 
 
 class ReviewerRosterTests(unittest.TestCase):
-    def test_review_uses_registered_lanes_beyond_preferences(self):
-        config = {"agents": {n.lower(): {"display_name": n} for n in ("Claude", "Codex", "NewLane")},
-                  "worker_reassignment": {"reviewer_fallbacks": {"Claude": ["Codex", "Retired"]}}}
-        self.assertEqual(supervisor.get_agent_reassignment_candidates(config, "Claude", role="reviewer"),
-                         ["Codex", "NewLane"])
+    def setUp(self):
+        self.config = {"agents": {"writer": {"display_name": "Claude"},
+                                  "codex": {"display_name": "Codex"},
+                                  "newlane": {"display_name": "NewLane"},
+                                  "slot": {"display_name": "Slot", "dispatch_slot_for": "codex"}}}
+
+    def candidates(self, current="Claude", task=None):
+        return supervisor.get_agent_reassignment_candidates(
+            self.config, current, role="reviewer", task=task)
+
+    def test_discovery_canonicalizes_id_and_name_and_excludes_slots(self):
+        for name in ("Claude", "claude", " CLAUDE ", "writer", "Writer"):
+            self.assertEqual(self.candidates(name), ["Codex", "NewLane"])
+        self.assertEqual(self.candidates("Human/Ops"), [])
+
+    def test_operator_rule_is_binding_even_when_empty(self):
+        mapping = {"writer": ["codex", "Codex", "Retired", "Slot", "Claude"]}
+        self.config["worker_reassignment"] = {"reviewer_fallbacks": mapping}
+        self.assertEqual(self.candidates(" claude "), ["Codex"])
+        mapping["writer"] = []
+        self.assertEqual(self.candidates(), [])
+        mapping.clear()
+        self.assertEqual(self.candidates(), ["Codex", "NewLane"])
+
+    def test_disabled_lane_and_task_hold_do_not_dispatch(self):
+        self.config["agents"]["newlane"]["disabled"] = True
+        self.assertNotIn("NewLane", self.candidates())
+        self.assertEqual(self.candidates(task={"id":"T", "non_dispatchable":True}), [])
 
 
 class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
