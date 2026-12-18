@@ -2285,7 +2285,6 @@ def worker_reassignment_settings(config: dict[str, Any]) -> dict[str, Any]:
         "Grok": ["Codex", "Codex2", "Claude"],
     }
     settings.setdefault("owner_fallbacks", default_fallbacks)
-    settings.setdefault("reviewer_fallbacks", default_fallbacks)
     return settings
 
 
@@ -2314,13 +2313,35 @@ def get_agent_reassignment_candidates(
     role: str = "owner",
     task: dict[str, Any] | None = None,
 ) -> list[str]:
-    mapping_key = "reviewer_fallbacks" if role == "reviewer" else "owner_fallbacks"
-    configured_mapping = worker_reassignment_settings(config).get(mapping_key, {})
-    explicit = normalized_mapping_values(configured_mapping, failing_agent)
+    settings = worker_reassignment_settings(config)
+    if role == "reviewer":
+        from dispatch_policy import _registered_actor_id
 
+        mapping = settings.get("reviewer_fallbacks", {})
+        if not isinstance(mapping, dict) or is_human_gate_agent(failing_agent):
+            return []
+        current = _registered_actor_id(config, failing_agent)
+        registered = {_registered_actor_id(config, name): name for name in known_agent_display_names(config)}
+        registered.pop("", None)
+        # A matching operator rule, including an empty list, is authoritative.
+        rules = [values for key, values in mapping.items()
+                 if str(key).strip().casefold() == str(failing_agent).strip().casefold()
+                 or (current and _registered_actor_id(config, key) == current)]
+        if len(rules) > 1 or (rules and not isinstance(rules[0], list)):
+            return []
+        choices = rules[0] if rules else sorted(registered.values())
+        eligible = []
+        for value in choices:
+            key = _registered_actor_id(config, value)
+            name = registered.get(key)
+            if (name and key != current and name not in eligible and not is_human_gate_agent(name)
+                    and agent_can_take_task(config, name, task, role="reviewer")):
+                eligible.append(name)
+        return eligible
+
+    explicit = normalized_mapping_values(settings.get("owner_fallbacks", {}), failing_agent)
     candidates: list[str] = []
     seen: set[str] = set()
-
     for item in explicit:
         name = str(item or "").strip()
         if name and name not in seen and not is_human_gate_agent(name):
@@ -2353,15 +2374,6 @@ def get_agent_reassignment_candidates(
                             seen.add(ag_disp)
 
     known_names = sorted(list(known_agent_display_names(config)))
-    default_pool = [
-        "Antigravity", "Antigravity2", "Antigravity3", "Antigravity4", "Antigravity5", "Antigravity6", "Antigravity7",
-        "Codex", "Codex2", "Codex3", "Codex4", "Codex5", "Codex6", "Codex7", "Codex8", "Codex9", "CodexCoordinator",
-        "Claude", "Claude2", "Claude3", "Gemini", "Gemini2", "Copilot"
-    ]
-    for agent_item in default_pool:
-        if agent_item not in known_names:
-            known_names.append(agent_item)
-
     family_prefix = re.sub(r"\d+$", "", failing_norm, flags=re.IGNORECASE)
     same_family: list[str] = []
     other_family: list[str] = []
