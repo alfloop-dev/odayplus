@@ -644,7 +644,7 @@ def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reas
         return {"kind": "capacity_retryable", "transient": True, "label": "capacity/429"}
     if provider.startswith("gemini") and any(marker in normalized for marker in unknown_critical_markers):
         return {"kind": "unknown_critical", "transient": False, "label": "unknown critical error"}
-    if any(str(pattern).lower() in normalized for pattern in transient_patterns):
+    if any(str(pattern).lower() in normalized for pattern in transient_patterns or () if pattern):
         return {"kind": "transient", "transient": True, "label": "transient"}
     if any(marker in normalized for marker in unknown_critical_markers):
         return {"kind": "unknown_critical", "transient": False, "label": "unknown critical error"}
@@ -2034,9 +2034,28 @@ def expire_provider_dispatch_pauses(config: dict[str, Any], state: dict[str, Any
         )
     return bool(expired)
 
-def _responsible_actor(task, fallback):
-    role = "reviewer" if str(task.get("status") or "").strip().lower() == "review" else "owner"
-    return normalize_agent_id(task.get(role) or fallback)
+def _dispatch_owner(config, task):
+    schema = config.get("schema") or {}
+    settings = config.get("ready_dispatcher") or {}
+    statuses = settings.get("review_statuses", ["review"])
+    status = str(task.get(schema.get("status_field", "status")) or "").strip().casefold()
+    review = status in {str(value).strip().casefold() for value in statuses or ()}
+    role = schema.get("reviewer_field", "reviewer") if review else schema.get("assignee_field", "owner")
+    return normalize_agent_id(task.get(role) or "")
+
+
+def _failed_assignment(config, worker):
+    task = worker_dispatch_task_snapshot(worker)
+    schema = config.get("schema") or {}
+    task_id = str(worker.get("task_id") or task.get(schema.get("task_id_field", "id")) or "").strip()
+    actor = _dispatch_owner(config, task)
+    request = worker.get("request_snapshot")
+    if not actor and isinstance(request, dict) and request.get("reason") == "helper_claim_dispatch":
+        # An unbound helper cannot authorize a different helper to retry.
+        actor = "@unassigned"
+    if not actor:
+        actor = normalize_agent_id(str(worker.get("logical_agent_id") or worker.get("agent_id") or worker.get("provider") or ""))
+    return task_id, actor
 
 
 @_entrypoint
@@ -2046,22 +2065,21 @@ def record_task_failure_streak(
     reason: str,
     *,
     failure_kind: str | None = None,
+    config: dict[str, Any] | None = None,
 ) -> int:
-    task_id = str(worker.get("task_id") or "").strip()
-    provider_id = normalize_agent_id(
-        str(worker.get("logical_agent_id") or worker.get("agent_id") or worker.get("provider") or "")
-    )
+    task_id, provider_id = _failed_assignment(config or {}, worker)
     if not task_id or not provider_id:
         return 0
     bucket = _task_failure_streak_bucket(state)
-    request = worker.get("request_snapshot")
-    if isinstance(request, dict) and request.get("reason") == "helper_claim_dispatch":
-        provider_id = _responsible_actor(worker_dispatch_task_snapshot(worker), provider_id)
     key = _failure_streak_key(task_id, provider_id)
     record = bucket.setdefault(key, {})
     # A failed attempt is a receipt, not authority to start a successor.
-    record.update(task_id=task_id, provider=provider_id, last_failure_at=utc_now(), last_reason=reason,
-                  last_failure_kind=failure_kind, failure_id=worker.get("run_id") or worker.get("queue_event_id"))
+    record.update(task_id=task_id, provider=provider_id, last_failure_at=utc_now(), last_reason=reason)
+    failure_id = worker.get("run_id") or worker.get("queue_event_id")
+    if failure_id:
+        record["failure_id"] = failure_id
+    if failure_kind:
+        record["last_failure_kind"] = failure_kind
     if should_pause_dispatch_for_failure_kind(failure_kind) or is_transient_infra_reason(reason):
         record["last_environmental_failure_at"] = record["last_failure_at"]
     else:
@@ -2070,12 +2088,21 @@ def record_task_failure_streak(
 
 
 @_entrypoint
-def pending_dispatch_failure(state, task, agent_id):
-    if not task or not agent_id or not task.get("id"):
+def pending_dispatch_failure(state, task, agent_id, *, config=None):
+    if not task:
         return None
-    key = _failure_streak_key(task["id"], _responsible_actor(task, agent_id))
-    failure = _task_failure_streak_bucket(state).get(key, {}).get("failure_id")
-    return failure if failure != task.get("supervisor_retry") else None
+    config = config or {}
+    task_id = str(task.get((config.get("schema") or {}).get("task_id_field", "id")) or "").strip()
+    if not task_id:
+        return None
+    actor = _dispatch_owner(config, task)
+    keys = (actor,) if actor else ("@unassigned", normalize_agent_id(agent_id or ""))
+    bucket = _task_failure_streak_bucket(state)
+    for lane in keys:
+        failure = bucket.get(_failure_streak_key(task_id, lane), {}).get("failure_id")
+        if failure and failure != task.get("supervisor_retry"):
+            return failure
+    return None
 
 
 @_entrypoint
@@ -2085,12 +2112,15 @@ def clear_task_failure_streak(
     task_id: str | None = None,
     provider: str | None = None,
     worker: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> None:
     if worker is not None:
-        task_id = str(worker.get("task_id") or task_id or "")
-        provider = str(worker.get("logical_agent_id") or worker.get("agent_id") or worker.get("provider") or provider or "")
+        bound_id, bound_actor = _failed_assignment(config or {}, worker)
+        task_id = bound_id or task_id
+        provider_id = bound_actor or normalize_agent_id(provider or "")
+    else:
+        provider_id = normalize_agent_id(provider or "")
     task_id = str(task_id or "").strip()
-    provider_id = normalize_agent_id(provider or "")
     if not task_id or not provider_id:
         return
     _task_failure_streak_bucket(state).pop(_failure_streak_key(task_id, provider_id), None)
@@ -3783,7 +3813,7 @@ def _settle_fenced_sibling_worker(
     preservation_succeeded = bool(outcome) or getattr(outcome, "preserved", False)
 
     if preservation_succeeded or is_clean:
-        record_task_failure_streak(state, sibling, reason, failure_kind="quota_terminal")
+        record_task_failure_streak(state, sibling, reason, failure_kind="quota_terminal", config=config)
         sibling["status"] = "failed"
         sibling["last_event_at"] = utc_now()
         sibling["last_error"] = (

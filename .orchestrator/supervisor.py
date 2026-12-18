@@ -3625,7 +3625,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         if runner_succeeded and (worker_is_discussion_planning(worker) or worker_is_coordination_dispatch(worker)):
             worker["status"] = "completed"
             worker["last_event_at"] = worker.get("runner_finished_at") or utc_now()
-            clear_task_failure_streak(state, worker=worker)
+            clear_task_failure_streak(state, worker=worker, config=config)
             finalize_queue_event_record(config, state, worker, "completed")
             write_activity_log(
                 config,
@@ -3665,7 +3665,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
             worker["status"] = "completed"
             worker["last_event_at"] = worker.get("runner_finished_at") or utc_now()
             worker["progress_outcome"] = success_outcome
-            clear_task_failure_streak(state, worker=worker)
+            clear_task_failure_streak(state, worker=worker, config=config)
             finalize_queue_event_record(config, state, worker, "completed")
             write_activity_log(
                 config,
@@ -3699,6 +3699,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 worker,
                 reason,
                 failure_kind="no_progress",
+                config=config,
             )
         detected_reason = zero_exit_quota_reason or (
             None if runner_succeeded else detect_worker_failure(worker)
@@ -3720,6 +3721,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 worker,
                 detected_reason,
                 failure_kind=str(failure.get("kind") or ""),
+                config=config,
             )
             failure_kind = str(failure.get("kind") or "")
             if should_pause_dispatch_for_failure_kind(failure_kind):

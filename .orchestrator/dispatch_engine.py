@@ -3784,7 +3784,7 @@ def dispatch_ready_tasks(
                     task_id = str(task.get(task_id_field) or "")
                     if not task_id:
                         continue
-                    if pending_dispatch_failure(state, task, agent_id):
+                    if pending_dispatch_failure(state, task, agent_id, config=config):
                         continue
                     if task_id in active_task_ids or task_id in pending_task_ids:
                         continue

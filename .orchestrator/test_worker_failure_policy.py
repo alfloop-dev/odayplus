@@ -7392,3 +7392,29 @@ class DispatchFailureDecisionTests(unittest.TestCase):
         self.assertTrue(classify({}, {}, "econnreset")["transient"])
         config = {"providers": {"claude": {"retry": {"transient_error_patterns": ["Resend-After"]}}}}
         self.assertTrue(classify(config, {"provider": "claude"}, "RESEND-AFTER")["transient"])
+
+
+    def test_failure_receipt_uses_schema_and_survives_incomplete_telemetry(self):
+        config = {"schema": {"task_id_field": "key", "reviewer_field": "judge", "assignee_field": "dev"},
+                  "ready_dispatcher": {"review_statuses": ["checking"]}}
+        policy = worker_failure_policy
+        for actor, reason in (("Codex2", "review_ready_dispatch"), ("", "helper_claim_dispatch")):
+            with self.subTest(actor=actor):
+                task = dict(key="T", status="Checking", judge=actor, dev="Claude")
+                request = dict(reason=reason, metadata={"task": task})
+                state = {}
+                worker = dict(provider="codex", request_snapshot=request, run_id="R")
+                policy.record_task_failure_streak(state, worker, "failed", failure_kind="no_progress", config=config)
+                del worker["run_id"]
+                policy.record_task_failure_streak(state, worker, "detail", config=config)
+                self.assertEqual(policy.pending_dispatch_failure(state, task, "helper2", config=config), "R")
+                entry, = policy._task_failure_streak_bucket(state).values()
+                self.assertEqual(entry["last_failure_kind"], "no_progress")
+                policy.clear_task_failure_streak(state, worker=worker, config=config)
+                self.assertIsNone(policy.pending_dispatch_failure(state, task, "helper2", config=config))
+
+    def test_nullable_transient_patterns(self):
+        result = worker_failure_policy.classify_worker_failure(
+            {"worker_retry": {"transient_error_patterns": None}}, {}, "brief error",
+        )
+        self.assertFalse(result["transient"])

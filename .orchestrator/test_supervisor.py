@@ -5282,11 +5282,10 @@ class ProcessQueueDispatchGuardTests(unittest.TestCase):
             mock.patch.object(supervisor, "load_status", return_value={"tasks": [current_task]}),
             mock.patch.object(supervisor, "build_request", return_value=request),
             mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
-            mock.patch.object(supervisor, "start_worker_for_request", return_value=(False, "CLI auth unavailable", None)),
+            mock.patch.object(supervisor, "start_worker_for_request", return_value=(False, "CLI auth unavailable", None)) as launch,
             mock.patch.object(supervisor, "classify_worker_failure", return_value={"kind": "auth", "label": "authentication"}),
             mock.patch.object(supervisor, "summarize_failure_reason", return_value={"summary": "CLI auth unavailable", "kind": "auth"}),
             mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
-            mock.patch.object(supervisor, "record_task_failure_streak", return_value=1),
             mock.patch.object(supervisor, "mark_provider_dispatch_paused", return_value=True) as mark_provider_dispatch_paused,
         ):
             changed = supervisor.process_queue(self.config, state, self.provider_report)
@@ -5297,6 +5296,32 @@ class ProcessQueueDispatchGuardTests(unittest.TestCase):
         self.assertEqual(record["error"], "CLI auth unavailable")
         self.assertEqual(state["workers"], {})
         mark_provider_dispatch_paused.assert_called_once()
+
+        # A new event cannot bypass the failed attempt or borrow an older permit.
+        self.assertEqual(launch.call_count, 1)
+        with (
+            mock.patch.object(supervisor, "load_event_queue", return_value=[queue_payload]),
+            mock.patch.object(supervisor, "load_status", return_value={"tasks": [current_task]}),
+            mock.patch.object(supervisor, "build_request", return_value=request),
+            mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
+            mock.patch.object(supervisor, "start_worker_for_request", return_value=(False, "CLI auth unavailable", None)) as retry,
+            mock.patch.object(supervisor, "classify_worker_failure", return_value={"kind": "auth", "label": "authentication"}),
+            mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+            mock.patch.object(supervisor, "mark_provider_dispatch_paused", return_value=True),
+        ):
+            current_task["supervisor_retry"] = "older-run"
+            queue_payload["event_id"] = "different-event"
+            supervisor.process_queue(self.config, state, self.provider_report)
+            retry.assert_not_called()
+            self.assertEqual(state["queue"]["events"]["different-event"]["error"], "Awaiting Supervisor decision")
+            current_task["supervisor_retry"] = "evt-failed-auto"
+            queue_payload["event_id"] = "authorized-event"
+            supervisor.process_queue(self.config, state, self.provider_report)
+            retry.assert_called_once()
+            self.assertEqual(
+                supervisor.pending_dispatch_failure(state, current_task, "codex", config=self.config),
+                "authorized-event",
+            )
 
     def test_process_queue_skips_not_auto_ready_provider_without_starting_worker(self) -> None:
         current_task = {

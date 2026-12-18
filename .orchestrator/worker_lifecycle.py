@@ -535,7 +535,7 @@ def process_queue(
             changed = True
             continue
         request_provider = getattr(request, "provider", event.get("provider"))
-        if pending_dispatch_failure(state, task_map.get(event.get("task_id")), event.get("target_agent")):
+        if pending_dispatch_failure(state, task_map.get(event.get("task_id")), event.get("target_agent"), config=config):
             record.update(status="failed", processed_at=utc_now(), error="Awaiting Supervisor decision")
             changed = True
             continue
@@ -818,6 +818,7 @@ def process_queue(
                 failure_worker,
                 failure_reason,
                 failure_kind=str(failure.get("kind") or ""),
+                config=config,
             )
             failure_kind = str(failure.get("kind") or "")
             if should_pause_dispatch_for_failure_kind(failure_kind):
@@ -1796,6 +1797,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 worker,
                 failure_reason,
                 failure_kind=str(failure.get("kind") or ""),
+                config=config,
             )
             console_log(
                 f"worker failure: provider={worker.get('provider')} task={worker.get('task_id')} kind={failure.get('label')} transient={'yes' if failure.get('transient') else 'no'} reason={failure_reason}",
@@ -1877,7 +1879,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             ):
                 worker["status"] = "completed"
                 worker["last_event_at"] = utc_now()
-                clear_task_failure_streak(state, worker=worker)
+                clear_task_failure_streak(state, worker=worker, config=config)
                 write_activity_log(
                     config,
                     {
@@ -1902,7 +1904,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             ):
                 worker["status"] = "completed"
                 worker["last_event_at"] = utc_now()
-                clear_task_failure_streak(state, worker=worker)
+                clear_task_failure_streak(state, worker=worker, config=config)
                 write_activity_log(
                     config,
                     {
@@ -1991,6 +1993,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                         worker,
                         f"Handoff seal rejected: {handoff_seal.reason}: {handoff_seal.detail}",
                         failure_kind="handoff_seal_rejected",
+                        config=config,
                     )
                     worker["status"] = "failed"
                     worker["last_event_at"] = utc_now()
@@ -2053,6 +2056,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     worker,
                     failure_reason,
                     failure_kind="no_progress",
+                    config=config,
                 )
                 worker["status"] = "failed"
                 worker["last_event_at"] = utc_now()
