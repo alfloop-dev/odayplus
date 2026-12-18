@@ -52,14 +52,7 @@ from dispatch_policy import (
     task_review_source_identity,
 )
 
-#: The policy this fleet is being configured with, and the exact shape
-#: `config.example.json` ships: review is Codex-only, and owned/helper work is
-#: Antigravity/Claude-only for *every* task class, including ones nobody has
-#: named yet and tasks carrying no class at all. Scoping the owner rule to a
-#: list of classes was the earlier shape, and it left integration, verification,
-#: runtime_release, rollout and unclassified work as lanes Codex could still
-#: implement on -- the opposite of what the policy is for. Human gates keep
-#: their own fail-closed treatment; they are not automatic lanes to begin with.
+# Explicit restrictive fixture for testing opt-in operator rules.
 POLICY: dict[str, Any] = {
     "enabled": True,
     "rules": [
@@ -340,9 +333,9 @@ def test_example_config_policy_is_valid_and_expresses_the_intended_rule() -> Non
     example["ready_dispatcher"]["role_provider_policy"] = {**policy, "enabled": True}
 
     assert role_provider_policy_error(example) is None
-    assert allowed_role_provider_ids(example, role=ROLE_REVIEWER, task_class="implementation") == {
-        "codex"
-    }
+    # No model whitelist for reviews. Explicit operator rules are tested separately.
+    for task_class in ("implementation", "new_class", ""):
+        assert allowed_role_provider_ids(example, role=ROLE_REVIEWER, task_class=task_class) is None
     # Every automatic owner/helper lane, whatever the work is called. The list of
     # classes below is not exhaustive and cannot be: the point of a role-wide
     # rule is that a class nobody has invented yet is covered too, which is what

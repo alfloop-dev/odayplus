@@ -33,6 +33,14 @@ from adapters.base import DeliveryRequest
 from worktree_cleanliness import inspect_worktree
 
 
+class ReviewerRosterTests(unittest.TestCase):
+    def test_review_uses_registered_lanes_beyond_preferences(self):
+        config = {"agents": {n.lower(): {"display_name": n} for n in ("Claude", "Codex", "NewLane")},
+                  "worker_reassignment": {"reviewer_fallbacks": {"Claude": ["Codex", "Retired"]}}}
+        self.assertEqual(supervisor.get_agent_reassignment_candidates(config, "Claude", role="reviewer"),
+                         ["Codex", "NewLane"])
+
+
 class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
     """Tests verifying structured failure authority and quota detection rules."""
 
