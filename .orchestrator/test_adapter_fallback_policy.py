@@ -1810,6 +1810,10 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                         "dispatch_slot_for": logical, "provider": physical, "adapter": "claude_cli",
                     },
                 }
+                # Both aliases are registered under the same logical account.
+                config["account_pools"] = {"shared": {"enabled": True, "max_concurrent": 1}}
+                for entry in config["agents"].values():
+                    entry["account_pool"] = "shared"
                 events[0].update(
                     target_agent=logical, provider=logical,
                     message="do the task", context_files=[], metadata={"workspace_path": str(root)},
