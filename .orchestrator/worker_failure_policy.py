@@ -2884,17 +2884,18 @@ def owner_preference_ranks(
         # taken once per selection so every candidate is ranked against the same
         # instant, and so the shared pool is counted once rather than per name.
         return dict.fromkeys(names, 1)
-    return {
-        name: (
-            0
-            if agent_is_preferred_owner_provider(config, name)
-            and agent_has_free_dispatch_slot(
-                config, name, loads, state=state, pool_usage=pool_usage
-            )
-            else 1
-        )
-        for name in names
-    }
+    from dispatch_policy import _registered_actor_id
+
+    ranks = dict.fromkeys(names, 1)
+    for name in names:
+        # Candidate labels need not be provider ids. Use the same unambiguous
+        # account for preference and capacity, never guess from label spelling.
+        lane = _registered_actor_id(config, name)
+        if lane and agent_is_preferred_owner_provider(config, lane) and agent_has_free_dispatch_slot(
+            config, lane, loads, state=state, pool_usage=pool_usage,
+        ):
+            ranks[name] = 0
+    return ranks
 
 
 @_entrypoint

@@ -5985,7 +5985,7 @@ class ProcessQueueDispatchGuardTests(unittest.TestCase):
         self.assertFalse(changed)
         queue_delivery_event.assert_not_called()
 
-    def test_dispatcher_spreads_paused_review_to_registered_idle_reviewer(self) -> None:
+    def test_dispatcher_waits_for_supervisor_choice_before_replacing_paused_reviewer(self) -> None:
         config = {
             "schema": {
                 "tasks_path": "tasks",
@@ -6040,34 +6040,38 @@ class ProcessQueueDispatchGuardTests(unittest.TestCase):
                 }
             ]
         }
-        persisted_status = {
-            "tasks": [
-                {
-                    "id": "REVIEW-002",
-                    "status": "review",
-                    "owner": "Antigravity",
-                    "reviewer": "Antigravity2",
-                    "depends_on": [],
-                    "last_update": "2026-08-02T14:05:00Z",
-                    "review_submission": _bound_review_submission("Antigravity", submitted_by="Antigravity"),
-                }
-            ]
-        }
-
+        task, = initial_status["tasks"]
+        candidates = supervisor.get_agent_reassignment_candidates(
+            config, task["reviewer"], role="reviewer", task=task,
+        )
+        candidate = supervisor.first_viable_agent(
+            config, candidates, {task["owner"], task["reviewer"]},
+            task=task, role="reviewer", state=state, status=initial_status,
+        )
+        self.assertEqual(candidate, "Antigravity2")
         with (
-            mock.patch.object(supervisor, "load_status", side_effect=[initial_status, persisted_status]),
+            mock.patch.object(supervisor, "load_status", return_value=deepcopy(initial_status)) as load,
+            mock.patch.object(supervisor, "commit_canonical_task_transition", return_value=True) as commit,
             mock.patch.object(supervisor, "load_event_queue", return_value=[]),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
             mock.patch.object(supervisor, "queue_delivery_event", return_value=True) as queue_delivery_event,
             mock.patch("ai_status.resolve_task_sha", return_value="a" * 40),
             mock.patch("ai_status.task_pr_ci_status", return_value=("OPEN", "success")),
             mock.patch.object(supervisor, "write_activity_log"),
         ):
-            changed = supervisor.dispatch_ready_tasks(config, state)
-
-        self.assertTrue(changed)
-        self.assertEqual(persist.call_args.kwargs["new_owner"], "Antigravity")
-        self.assertEqual(persist.call_args.kwargs["new_reviewer"], "Antigravity2")
+            supervisor.dispatch_ready_tasks(config, state)
+            queue_delivery_event.assert_not_called()
+            commit.assert_not_called()
+            self.assertTrue(supervisor.persist_task_reassignment(
+                config, task_id=task["id"], new_owner=task["owner"], new_reviewer=candidate,
+                message="Supervisor selected an independent reviewer.",
+            ))
+            commit.assert_called_once()
+            saved = commit.call_args.args[1]
+            self.assertEqual(saved["tasks"][0]["owner"], task["owner"])
+            self.assertEqual(saved["tasks"][0]["review_submission"], task["review_submission"])
+            load.return_value = saved
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state))
+            queue_delivery_event.assert_called_once()
         queued_event = queue_delivery_event.call_args.args[1]
         self.assertEqual(queued_event["task_id"], "REVIEW-002")
         self.assertEqual(queued_event["target_agent"], "Antigravity2")
@@ -14198,6 +14202,14 @@ class WorkerPreemptionSafeBoundaryTests(unittest.TestCase):
                 "depends_on": [],
             },
         }
+        # A real helper is bound to both a live queue lease and a board claim.
+        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        worker.update(lease_acquired_at=now_iso, lease_expires_at=expires)
+        state["queue"]["events"]["evt-helper-1"].update(lease_owner=worker["run_id"], lease_expires_at=expires)
+        task_map["HELP-001"]["helper_execution_lease"] = dict(
+            claimed_by="Antigravity", generation=1, run_id=worker["run_id"], lease_expires_at=expires,
+        )
+        worker["request_snapshot"]["metadata"] = {"task": deepcopy(task_map["HELP-001"])}
         status = {"tasks": list(task_map.values())}
 
         with (
@@ -14220,6 +14232,7 @@ class WorkerPreemptionSafeBoundaryTests(unittest.TestCase):
             changed = supervisor.poll_workers(config, state)
 
         self.assertFalse(changed)
+        self.assertNotIn("supersede_deferred_since", worker)
         self.assertEqual(worker["status"], "running")
         terminate_worker_pid.assert_not_called()
 

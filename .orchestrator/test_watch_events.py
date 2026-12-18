@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
 from typing import Any

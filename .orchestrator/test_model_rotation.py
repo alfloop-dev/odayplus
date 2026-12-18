@@ -523,7 +523,7 @@ def test_full_chain_rotates_instead_of_pausing(tmp_path):
     assert not (state.get("provider_guardrails", {}).get("dispatch_pauses") or {})
     settings = cfg["providers"]["antigravity5"]["antigravity"]
     assert mr.resolve_active_model(cfg, "antigravity5", settings) == "claude-sonnet-4-6"
-    assert sv.antigravity_pool_fallback_available(cfg, "antigravity5") is True
+    assert mr.active_pool(cfg, "antigravity5") == "claude"
     entry = mr.status("antigravity5")["antigravity5"]
     until = datetime.fromisoformat(entry["gemini_until"].replace("Z", "+00:00"))
     # The 2h21m32s reset hint, rather than the old 15-minute probe, is durable.
@@ -1479,7 +1479,7 @@ class CooldownLifecycleTests(unittest.TestCase):
             mock.patch.object(sv, "write_activity_log") as activity,
             mock.patch.object(sv, "write_failure_evidence", return_value=None) as evidence,
             mock.patch.object(sv, "record_task_failure_streak", wraps=sv.record_task_failure_streak) as streak,
-            mock.patch.object(sv, "maybe_reassign_task_after_worker_failure", return_value=None) as reassign,
+            mock.patch.object(sv, "persist_task_reassignment") as reassign,
             mock.patch.object(sv, "mark_provider_dispatch_paused") as pause,
         ):
             if terminal_pin:
@@ -1488,7 +1488,7 @@ class CooldownLifecycleTests(unittest.TestCase):
                 self.assertEqual(state["queue"]["events"][event["event_id"]]["status"], "failed")
                 self.assertEqual(streak.call_args.kwargs["failure_kind"], "terminal")
                 self.assertEqual(streak.call_count, 1)
-                reassign.assert_called_once()
+                reassign.assert_not_called()
                 pause.assert_not_called()
                 self.assertIsNone(deliveries[0][0].metadata.get(mr.DISPATCH_WAIT_KEY))
                 deliveries[0][1].assert_not_called()

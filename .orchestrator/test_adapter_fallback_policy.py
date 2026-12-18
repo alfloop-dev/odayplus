@@ -1715,6 +1715,13 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
     def _status_checks(self, config_dir: Path) -> int:
         return sum(1 for call in self._cli_calls(config_dir) if call["argv"] == ["auth", "status"])
 
+    def _authorize_retry(self, config: dict, receipt: str) -> None:
+        path = Path(config["paths"]["status_file"])
+        status = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(status["tasks"][0]["id"], "Q-1")
+        status["tasks"][0]["supervisor_retry"] = receipt
+        path.write_text(json.dumps(status), encoding="utf-8")
+
     def _queue_case(self, status_root: Path, *, renewed: bool) -> tuple[dict, Path, list[dict], dict]:
         config, config_dir = self._copy_case(status_root, renewed=renewed)
         # The provider default: inbox fallback on (provider_runtime.inbox_fallback_enabled).
@@ -1755,6 +1762,7 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
             self.assertNotIn("sk-ant-oat01-old", json.dumps(activity) + json.dumps(state))
 
             # Once the record can be written, the next wake-up runs the CLI once.
+            self._authorize_retry(config, "wake-1")
             events.append(dict(events[0], event_id="wake-2"))
             self._queue_rounds(config, events, state, rounds=3)
 
@@ -1843,6 +1851,9 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
                 (other / "mode").write_text(other_mode, encoding="utf-8")
             (slot / "mode").write_text("renew", encoding="utf-8")
             self._queue_rounds(config, events, state, rounds=1, cached_report=True, pid_alive=None)
+            self.assertEqual(self._work_runs(slot), 0)
+            self._authorize_retry(config, worker["run_id"])
+            self._queue_rounds(config, events, state, rounds=1, cached_report=True, pid_alive=None)
             self._queue_rounds(config, events, state, rounds=2, cached_report=True, pid_alive=True)
             if shared:
                 self.assertEqual(self._work_runs(other), 0)
@@ -1887,6 +1898,7 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
 
             # Once the check answers, the next wake-up runs the CLI once.
             (config_dir / "mode").write_text("renew", encoding="utf-8")
+            self._authorize_retry(config, "wake-1")
             events.append(dict(events[0], event_id="wake-2"))
             self._queue_rounds(config, events, state, rounds=3, cached_report=True)
 

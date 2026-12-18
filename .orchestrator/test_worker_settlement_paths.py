@@ -294,10 +294,10 @@ class WorkerSettlementPathTests(unittest.TestCase):
         self.assertNotIn("progress_outcome", state["workers"]["run-1"])
 
     def test_boot_does_not_retry_a_transient_failure(self) -> None:
-        """Retry/backoff timestamps predate the restart, so boot settles instead."""
+        """Both paths settle the failure for a Supervisor decision."""
         worker = self._worker(log_path=self._log("t", "Error: 429 rate limit exceeded, try again later\n"))
         self.assertEqual(self._settle(supervisor.reconcile_runtime_on_boot, worker)[0], "failed")
-        self.assertEqual(self._settle(supervisor.poll_workers, worker)[0], "retry_backoff")
+        self.assertEqual(self._settle(supervisor.poll_workers, worker)[0], "failed")
 
     def test_boot_leaves_an_approval_parked_worker_alone(self) -> None:
         """`missing_process` covers only running/stalled; the poll correlates approvals."""
@@ -550,7 +550,9 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
         self._assert_pi_quota_paused(state, worker["run_id"])
         # A provider quota outage is environmental: it must not count toward the
         # task's own failure streak the way a no-progress exit does.
-        self.assertNotIn(streak_key, state["provider_guardrails"]["task_failure_streaks"])
+        receipt = state["provider_guardrails"]["task_failure_streaks"][streak_key]
+        self.assertEqual(receipt["failure_id"], worker["run_id"])
+        self.assertEqual(receipt.get("count", 0), 0)
 
     def test_poll_zero_exit_without_banner_stays_no_progress(self) -> None:
         task = self._task()
