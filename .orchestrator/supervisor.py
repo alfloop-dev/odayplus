@@ -307,6 +307,7 @@ _FAILURE_HELPER_FUNCTIONS = [
 "provider_guardrail_settings",
 "queue_lease_expiry",
 "record_account_pool_canary_success",
+"acknowledge_dispatched_retry",
 "pending_dispatch_failure",
 "record_task_failure_streak",
 "record_worker_runtime_measurement",

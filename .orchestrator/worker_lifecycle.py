@@ -843,6 +843,9 @@ def process_queue(
             changed = True
             continue
 
+        acknowledge_dispatched_retry(
+            state, task_map.get(event.get("task_id")), event.get("target_agent"), config=config,
+        )
         worker_run_id = outcome or event_id
         queue_started_at = datetime.now(UTC)
         record["status"] = "manual_pending" if delivery and delivery.get("manual_confirmation_required") and not delivery.get("auto_delivered") else "started"
@@ -1266,6 +1269,9 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 and worker.get("mode") == "file_inbox" and worker.get("run_id")
                 and not pending_by_run.get(worker["run_id"])
                 and task_map.get(worker.get("task_id"), {}).get("supervisor_retry") == worker["run_id"]):
+            if supersede_worker_without_execution_authority(config, state, worker):
+                changed = True
+                continue
             changed = requeue_stale_manual_pending_worker(
                 config, state, worker, reason="Supervisor requested a fresh dispatch."
             ) or changed

@@ -3601,7 +3601,7 @@ def dispatch_ready_tasks(
         status = load_status(config)
         tasks = [task for task in status.get(tasks_path, []) if task.get(task_id_field)]
         task_map = {task.get(task_id_field): task for task in tasks}
-    review_statuses = {str(value).lower() for value in settings.get("review_statuses", ["review"])}
+    review_statuses = normalized_status_set(settings.get("review_statuses"), ["review"])
     finalize_statuses = {str(value).lower() for value in settings.get("finalize_statuses", ["review_approved"])}
     dependency_done_statuses = {str(value).lower() for value in settings.get("dependency_done_statuses", ["done"])}
     active_statuses = active_worker_statuses(config)

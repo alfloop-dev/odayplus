@@ -7418,3 +7418,25 @@ class DispatchFailureDecisionTests(unittest.TestCase):
             {"worker_retry": {"transient_error_patterns": None}}, {}, "brief error",
         )
         self.assertFalse(result["transient"])
+
+    def test_review_receipt_does_not_consume_a_newer_failure_or_owner_receipt(self):
+        for statuses in (None, "review", ["review"]):
+            config = {"ready_dispatcher": {"review_statuses": statuses}}
+            task = dict(id="T", status="review", owner="Codex", reviewer="Claude")
+            state = {}
+            policy = worker_failure_policy
+            for agent in ("Codex", "Claude"):
+                worker = dict(task_id="T", agent_id=agent, run_id=agent+"-failed")
+                policy.record_task_failure_streak(state, worker, "failed", config=config)
+            self.assertEqual(policy.pending_dispatch_failure(state, task, "slot", config=config), "Claude-failed")
+            task["supervisor_retry"] = "Claude-failed"
+            worker["run_id"] = "new"
+            policy.record_task_failure_streak(state, worker, "new failure", config=config)
+            policy.acknowledge_dispatched_retry(state, task, "slot", config=config)
+            self.assertEqual(policy.pending_dispatch_failure(state, task, "slot", config=config), "new")
+            task["supervisor_retry"] = "new"
+            policy.acknowledge_dispatched_retry(state, task, "slot", config=config)
+            del task["supervisor_retry"]
+            self.assertIsNone(policy.pending_dispatch_failure(state, task, "slot", config=config))
+            task["status"] = "todo"
+            self.assertEqual(policy.pending_dispatch_failure(state, task, "slot", config=config), "Codex-failed")

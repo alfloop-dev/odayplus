@@ -26,6 +26,7 @@ from dispatch_policy import (
     ROLE_OWNER,
     ROLE_REVIEWER,
     dispatch_reason_role,
+    normalized_status_set,
     role_provider_block_reason,
 )
 from dispatch_policy import DEFAULT_FROZEN_CLOSEOUT_STATUSES, task_closeout_is_frozen, task_review_source_identity
@@ -2037,9 +2038,9 @@ def expire_provider_dispatch_pauses(config: dict[str, Any], state: dict[str, Any
 def _dispatch_owner(config, task):
     schema = config.get("schema") or {}
     settings = config.get("ready_dispatcher") or {}
-    statuses = settings.get("review_statuses", ["review"])
+    statuses = normalized_status_set(settings.get("review_statuses"), ["review"])
     status = str(task.get(schema.get("status_field", "status")) or "").strip().casefold()
-    review = status in {str(value).strip().casefold() for value in statuses or ()}
+    review = status in statuses
     role = schema.get("reviewer_field", "reviewer") if review else schema.get("assignee_field", "owner")
     return normalize_agent_id(task.get(role) or "")
 
@@ -2088,21 +2089,34 @@ def record_task_failure_streak(
 
 
 @_entrypoint
-def pending_dispatch_failure(state, task, agent_id, *, config=None):
+def _assignment_failures(state, task, agent_id, config):
     if not task:
-        return None
+        return
     config = config or {}
     task_id = str(task.get((config.get("schema") or {}).get("task_id_field", "id")) or "").strip()
     if not task_id:
-        return None
+        return
     actor = _dispatch_owner(config, task)
     keys = (actor,) if actor else ("@unassigned", normalize_agent_id(agent_id or ""))
     bucket = _task_failure_streak_bucket(state)
     for lane in keys:
-        failure = bucket.get(_failure_streak_key(task_id, lane), {}).get("failure_id")
-        if failure and failure != task.get("supervisor_retry"):
-            return failure
+        entry = bucket.get(_failure_streak_key(task_id, lane))
+        if entry and entry.get("failure_id"):
+            yield entry
+
+
+def pending_dispatch_failure(state, task, agent_id, *, config=None):
+    for entry in _assignment_failures(state, task, agent_id, config):
+        if entry["failure_id"] != task.get("supervisor_retry"):
+            return entry["failure_id"]
     return None
+
+
+def acknowledge_dispatched_retry(state, task, agent_id, *, config=None):
+    """Consume only the receipt this launch used. Keep counts until successful completion."""
+    for entry in _assignment_failures(state, task, agent_id, config):
+        if entry["failure_id"] == task.get("supervisor_retry"):
+            entry.pop("failure_id")
 
 
 @_entrypoint

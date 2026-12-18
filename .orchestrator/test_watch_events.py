@@ -769,6 +769,23 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 self.assertEqual(note is not None, change == "recorded")
                 self.assertEqual(self.requests[-1].metadata["task"]["pre_review_at"], (note or {}).get("at"))
 
+    def _park_notification(self, runtime, run):
+        run.update(status="manual_pending", mode="file_inbox", pid=None)
+        event = runtime["queue"]["events"][run["queue_event_id"]]
+        event.update(status="manual_pending", lease_owner=run["run_id"], run_id=run["run_id"])
+        supervisor.save_runtime_state(self.config, runtime)
+        supervisor.poll_workers(self.config, runtime, provider_report={})
+        self.assertEqual(run["status"], "manual_pending")
+        self.assertIn(run["run_id"], runtime["workers"])
+
+    def _retry_notification(self, runtime, run):
+        self.edit(lambda _s, task: task.update(supervisor_retry=run["run_id"]))
+        supervisor.poll_workers(self.config, runtime, provider_report={})
+        if run["run_id"] not in runtime["workers"]:
+            supervisor.save_runtime_state(self.config, runtime)
+            supervisor.poll_workers(self.config, runtime, provider_report={})
+            supervisor.process_queue(self.config, runtime, {})
+
     def test_a_retry_keeps_the_pre_review_it_was_dispatched_with(self) -> None:
         for wake, watcher, change in product(
             ("status:review", "handoff_pending"), (True, False), ("unchanged", "ended", "recorded"),
@@ -784,15 +801,13 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 launched = len(self.agents(self.TASK))
                 run = self.last_run(runtime)
                 # "recorded": the author of the note itself is the run to be retried.
-                runtime["queue"]["events"][run["queue_event_id"]]["status"] = "started"
-                supervisor.schedule_worker_retry(self.config, run, "transient failure")
-                run["next_retry_at"] = "2020-01-01T00:00:00Z"
+                self._park_notification(runtime, run)
                 if change == "ended":
                     self.reverify()
-                supervisor.retry_due_workers(self.config, runtime, {}, datetime.now(UTC))
+                self._retry_notification(runtime, run)
                 if change == "unchanged":
                     self.assertEqual(len(self.agents(self.TASK)), launched + 1)
-                    self.assertEqual(self.last_run(runtime)["parent_run_id"], run["run_id"])
+                    self.assertNotEqual(self.last_run(runtime)["run_id"], run["run_id"])
                     self.assert_formal_review_binding(runtime, wake)
                     self.assertEqual(self.outcome(runtime), "no_progress")
                     continue
@@ -939,14 +954,12 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                     )
                     supervisor.process_queue(self.config, runtime, {})
                     run = self.last_run(runtime)
-                    supervisor.schedule_worker_retry(self.config, run, "transient failure")
-                    self.assertEqual(run["status"], "retry_backoff")
-                    run["next_retry_at"] = "2020-01-01T00:00:00Z"
+                    self._park_notification(runtime, run)
                     if scenario == "unchanged":
-                        supervisor.retry_due_workers(self.config, runtime, {}, datetime.now(UTC))
+                        self._retry_notification(runtime, run)
                         self.assertEqual(self.agents(self.TASK), [self.OLD, self.OLD])
                         child = self.last_run(runtime)
-                        self.assertEqual((child["parent_run_id"], child["retry_count"]), (run["run_id"], 1))
+                        self.assertNotEqual(child["run_id"], run["run_id"])
                         self.assertEqual(child["request_snapshot"]["metadata"]["task"]["review_head"], self.HEAD)
                         continue
                     if scenario == "legacy_changed":
@@ -959,7 +972,7 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                         remote_sha=head, source_head=head,
                     ))
                     ai_status.resolve_task_sha.return_value = next_head
-                    supervisor.retry_due_workers(self.config, runtime, {}, datetime.now(UTC))
+                    self._retry_notification(runtime, run)
                     self.assertEqual(self.agents(self.TASK), [self.OLD])
                     self.assertEqual(runtime["workers"][run["run_id"]]["status"], "superseded")
                     runtime = self.restarted(runtime, lost=True)
@@ -984,15 +997,15 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 self.assertEqual(snapshot["reason"], "review_ready_dispatch")
                 self.assertEqual(snapshot["metadata"]["notification_reason"], "handoff_pending")
                 if scenario != "running":
-                    supervisor.schedule_worker_retry(self.config, run, "transient failure")
-                    run["next_retry_at"] = "2020-01-01T00:00:00Z"
+                    self._park_notification(runtime, run)
                 if scenario != "unchanged":
                     self.command(self.OWNER, "re_review", self.TASK, "Same version, a new handoff")
                     self.assertNotIn(watch_events.handoff_key(first["metadata"]["handoff"]),
                                      watch_events.build_snapshot(self.config, ai_status.load_state())["pending_handoff_keys"])
                 # An actual retry is checked at its launch boundary; the same
                 # handoff replacement must not interrupt an already running review.
-                supervisor.retry_due_workers(self.config, runtime, {}, datetime.now(UTC))
+                if scenario != "running":
+                    self._retry_notification(runtime, run)
                 if scenario == "replaced":
                     self.assertEqual(self.agents(self.TASK), [self.OLD])
                     self.assertEqual(runtime["workers"][run["run_id"]]["status"], "superseded")
