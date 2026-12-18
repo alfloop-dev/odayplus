@@ -34,12 +34,15 @@ from modules.netplan.domain.planning import (
     NetPlanScenarioStatus,
     OutcomeRecord,
     ScenarioSolveRecord,
-    _is_candidate_entity,
+    _is_candidate_option,
+    _strip_lease_from_options,
     _validate_evaluation_date,
     apply_lease_admissibility_to_options,
     build_outcome_record,
     build_scenario_options,
+    merge_scenario_options_parts,
     strip_lease_admissibility_from_options,
+    validate_periods_within_planning_horizon,
 )
 from modules.netplan.infrastructure.repositories import InMemoryNetPlanRepository
 from shared.governance.decision_policy import (
@@ -71,6 +74,11 @@ from solver.netplan import (
     load_lease_dataset,
     solve_network_plan,
     validate_network_plan_solve_result,
+)
+from solver.netplan.optimizer import (
+    _action_signature_for_actions,
+    _action_slot_key_pairs,
+    _is_multiperiod_domain,
 )
 
 
@@ -149,14 +157,30 @@ class _ApprovalSubject:
 
     candidate_id: str
     actions: tuple[ActionOption, ...]
+    is_multiperiod: bool
     modelled_constraint_classes: tuple[ConstraintClass, ...]
     unmodelled_constraint_classes: tuple[ConstraintClass, ...]
 
     @property
     def action_signature(self) -> tuple[tuple[str, str], ...]:
-        return tuple(
-            sorted((action.entity_id, action.action.value) for action in self.actions)
-        )
+        return _action_signature_for_actions(self.actions, is_multiperiod=self.is_multiperiod)
+
+
+def _has_simulated_lease_data(
+    scenario: NetPlanScenario,
+    solve: ScenarioSolveRecord,
+) -> bool:
+    lease_meta = (solve.execution_metadata or {}).get("lease_admissibility")
+    if isinstance(lease_meta, Mapping) and (
+        lease_meta.get("simulated_data_only") is True
+        or lease_meta.get("data_provenance") == "SIMULATED_ONLY"
+    ):
+        return True
+    return any(
+        option.lease_admissibility is not None and option.lease_admissibility.is_simulated
+        for options in scenario.options_by_entity.values()
+        for option in options
+    )
 
 
 def _serialized_scenario_mutation(method):
@@ -258,22 +282,32 @@ class NetPlanService:
         store_leases: Mapping[str, StoreLeaseContract] | None = None,
         candidate_leases: Mapping[str, CandidateSiteLeaseTerms] | None = None,
     ) -> tuple[dict[str, StoreLeaseContract], dict[str, CandidateSiteLeaseTerms]]:
-        resolved_stores = (
-            dict(store_leases)
-            if store_leases is not None
-            else {
-                contract.store_id: contract
-                for contract in self.repository.list_store_leases(tenant_id)
-            }
-        )
-        resolved_candidates = (
-            dict(candidate_leases)
-            if candidate_leases is not None
-            else {
-                terms.candidate_site_id: terms
-                for terms in self.repository.list_candidate_lease_terms(tenant_id)
-            }
-        )
+        if store_leases is not None:
+            resolved_stores = dict(store_leases)
+        else:
+            resolved_stores = {}
+            for contract in self.repository.list_store_leases(tenant_id):
+                normalized_key = contract.store_id.strip()
+                if not normalized_key:
+                    raise ValueError("store_leases contract store_id cannot be empty")
+                if normalized_key in resolved_stores:
+                    raise ValueError(
+                        f"store_leases contains duplicate key after normalization: {normalized_key!r}"
+                    )
+                resolved_stores[normalized_key] = contract
+        if candidate_leases is not None:
+            resolved_candidates = dict(candidate_leases)
+        else:
+            resolved_candidates = {}
+            for terms in self.repository.list_candidate_lease_terms(tenant_id):
+                normalized_key = terms.candidate_site_id.strip()
+                if not normalized_key:
+                    raise ValueError("candidate_leases terms candidate_site_id cannot be empty")
+                if normalized_key in resolved_candidates:
+                    raise ValueError(
+                        f"candidate_leases contains duplicate key after normalization: {normalized_key!r}"
+                    )
+                resolved_candidates[normalized_key] = terms
         return resolved_stores, resolved_candidates
 
     @_serialized_scenario_mutation
@@ -323,6 +357,8 @@ class NetPlanService:
             options_by_entity = build_scenario_options(
                 existing_stores=existing_stores,
                 candidate_sites=candidate_sites,
+                planning_horizon=planning_horizon,
+                evaluation_date=validated_evaluation_date,
             )
         scenario = NetPlanScenario.create(
             tenant_id=tenant_id,
@@ -404,32 +440,65 @@ class NetPlanService:
         )
 
         if entities_changed:
-            merged_options: dict[str, tuple[ActionOption, ...]] = {}
-            if existing_stores is not None:
-                merged_options.update(
-                    build_scenario_options(
+            if existing_stores is not None and candidate_sites is not None:
+                merged_options = build_scenario_options(
+                    existing_stores=existing_stores,
+                    candidate_sites=candidate_sites,
+                    planning_horizon=updated_horizon,
+                    evaluation_date=updated_evaluation_date,
+                )
+            else:
+                if existing_stores is not None:
+                    existing_part = build_scenario_options(
                         existing_stores=existing_stores,
                         candidate_sites=(),
+                        planning_horizon=updated_horizon,
+                        evaluation_date=updated_evaluation_date,
                     )
-                )
-            else:
-                for entity_id, opts in scenario.options_by_entity.items():
-                    if opts and not _is_candidate_entity(opts):
-                        merged_options[entity_id] = opts
+                else:
+                    existing_part = {
+                        entity_id: filtered_opts
+                        for entity_id, opts in scenario.options_by_entity.items()
+                        if (
+                            filtered_opts := tuple(
+                                opt
+                                for opt in _strip_lease_from_options(opts)
+                                if not _is_candidate_option(opt)
+                            )
+                        )
+                    }
 
-            if candidate_sites is not None:
-                merged_options.update(
-                    build_scenario_options(
+                if candidate_sites is not None:
+                    candidate_part = build_scenario_options(
                         existing_stores=(),
                         candidate_sites=candidate_sites,
+                        planning_horizon=updated_horizon,
+                        evaluation_date=updated_evaluation_date,
                     )
+                else:
+                    candidate_part = {
+                        entity_id: filtered_opts
+                        for entity_id, opts in scenario.options_by_entity.items()
+                        if (
+                            filtered_opts := tuple(
+                                opt
+                                for opt in _strip_lease_from_options(opts)
+                                if _is_candidate_option(opt)
+                            )
+                        )
+                    }
+
+                merged_options = merge_scenario_options_parts(
+                    existing_part,
+                    candidate_part,
                 )
-            else:
-                for entity_id, opts in scenario.options_by_entity.items():
-                    if opts and _is_candidate_entity(opts):
-                        merged_options[entity_id] = opts
         else:
             merged_options = dict(scenario.options_by_entity)
+        validate_periods_within_planning_horizon(
+            merged_options,
+            updated_horizon,
+            evaluation_date=updated_evaluation_date,
+        )
 
         if lease_active_after:
             has_unevaluated = any(
@@ -873,6 +942,10 @@ class NetPlanService:
                 raise NetPlanApprovalError(
                     "stale solve result cannot be approved: scenario parameters have changed since last solve"
                 )
+            if _has_simulated_lease_data(scenario, solve):
+                raise NetPlanApprovalError(
+                    "simulated lease data cannot be approved or executed as an authoritative network plan decision"
+                )
             subject = self._selected_approval_subject(scenario, solve)
             verification = self._verify_authoritative_solve(
                 scenario,
@@ -959,6 +1032,10 @@ class NetPlanService:
     ) -> ExecutionRecord:
         scenario = self._require_scenario(scenario_id)
         solve = self._require_solve(scenario_id)
+        if _has_simulated_lease_data(scenario, solve):
+            raise NetPlanApprovalError(
+                "simulated lease data cannot be approved or executed as an authoritative network plan decision"
+            )
         subject = self._selected_approval_subject(scenario, solve)
         approval = self._require_authentic_approval(scenario_id)
         assert approval.authority_receipt is not None
@@ -1175,6 +1252,7 @@ class NetPlanService:
             return _ApprovalSubject(
                 candidate_id=candidate_id,
                 actions=tuple(result.selected_actions),
+                is_multiperiod=_is_multiperiod_domain(scenario.options_by_entity),
                 modelled_constraint_classes=tuple(result.modelled_constraint_classes),
                 unmodelled_constraint_classes=tuple(result.unmodelled_constraint_classes),
             )
@@ -1201,6 +1279,7 @@ class NetPlanService:
         return _ApprovalSubject(
             candidate_id=candidate_id,
             actions=tuple(candidate.actions),
+            is_multiperiod=_is_multiperiod_domain(scenario.options_by_entity),
             modelled_constraint_classes=tuple(candidate.modelled_constraint_classes),
             unmodelled_constraint_classes=tuple(candidate.unmodelled_constraint_classes),
         )
@@ -1419,9 +1498,9 @@ class NetPlanService:
             solve,
             selected_candidate_id=selected_candidate_id,
         )
-        actions_by_entity = {
-            action.entity_id: action.action for action in subject.actions
-        }
+        actions_by_entity = dict(_action_slot_key_pairs(
+            subject.actions, is_multiperiod=subject.is_multiperiod
+        ))
         source_snapshot_ids = tuple(
             sorted(
                 {

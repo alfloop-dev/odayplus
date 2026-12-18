@@ -2040,3 +2040,63 @@ def test_netplan_api_runtime_error_does_not_leak_raw_message(monkeypatch) -> Non
     assert "secret_ortools_internal_pointer" not in response.text
     assert correlation_id in response.text
     assert "NetPlan execution failed" in response.json()["detail"]
+
+
+def test_multiperiod_problem_hash_and_result_validation() -> None:
+    from solver.netplan import validate_network_plan_solve_result
+
+    options = {
+        "store-001": (
+            ActionOption(
+                entity_id="store-001",
+                action=NetworkAction.KEEP,
+                expected_gross_margin=100_000.0,
+                budget_cost=0.0,
+                risk_score=0.1,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-1",),
+            ),
+            ActionOption(
+                entity_id="store-001",
+                action=NetworkAction.EXIT,
+                expected_gross_margin=0.0,
+                budget_cost=10_000.0,
+                risk_score=0.05,
+                capacity_delta=-1,
+                period_key="2026Q4",
+                source_snapshot_ids=("snap-1",),
+            ),
+            ActionOption(
+                entity_id="store-001",
+                action=NetworkAction.KEEP,
+                expected_gross_margin=200_000.0,
+                budget_cost=0.0,
+                risk_score=0.1,
+                period_key="2027Q1",
+                source_snapshot_ids=("snap-1",),
+            ),
+        ),
+    }
+    c1 = NetPlanConstraints(max_budget=50_000.0, enforce_multiperiod_sequencing=True)
+    c2 = NetPlanConstraints(
+        max_budget=50_000.0,
+        enforce_multiperiod_sequencing=True,
+        max_budget_by_period={"2026Q4": 50_000.0},
+    )
+    h1 = compute_solver_problem_hash(options, c1, 100_000.0, 1)
+    h2 = compute_solver_problem_hash(options, c2, 100_000.0, 1)
+    assert h1 != h2
+
+    solved = solve_network_plan(
+        options_by_entity=options,
+        constraints=c1,
+        alternative_limit=1,
+        isolate_process=False,
+    )
+    assert solved.solver_status == STATUS_OPTIMAL
+    assert validate_network_plan_solve_result(
+        options_by_entity=options,
+        constraints=c1,
+        solve_result=solved,
+        alternative_limit=1,
+    ) == ()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -17,6 +18,21 @@ BUSINESS_UAT_UNVERIFIED = "BUSINESS_UAT_UNVERIFIED"
 BUSINESS_UAT_VERIFIED = "BUSINESS_UAT_VERIFIED"
 GOVERNED_DISABLED = "GOVERNED_DISABLED"
 GOVERNED_ENABLED = "GOVERNED_ENABLED"
+RESERVED_PERIOD_KEY_DELIMITER = "@"
+
+
+def _validate_period_key_delimiter(
+    period_key: str,
+    *,
+    field_name: str = "period_key",
+) -> str:
+    """Reject the multi-period slot delimiter ``@`` inside period keys."""
+    if RESERVED_PERIOD_KEY_DELIMITER in period_key:
+        raise ValueError(
+            f"{field_name} cannot contain reserved delimiter "
+            f"{RESERVED_PERIOD_KEY_DELIMITER!r}: {period_key!r}"
+        )
+    return period_key
 
 
 class NetworkAction(StrEnum):
@@ -40,6 +56,33 @@ class LandlordConsentStatus(StrEnum):
     PENDING = "PENDING"
     REJECTED = "REJECTED"
     UNKNOWN = "UNKNOWN"
+
+
+def _parse_finite_float(
+    value: Any,
+    *,
+    field_name: str,
+    non_negative: bool = False,
+) -> float:
+    """Parse a finite float without raising OverflowError or coercing booleans."""
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{field_name} must be a finite number"
+            f"{' >= 0.0' if non_negative else ''}, got {type(value).__name__}"
+        )
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{field_name} must be a finite number"
+            f"{' >= 0.0' if non_negative else ''}, got {value!r}"
+        ) from exc
+    if not math.isfinite(numeric) or (non_negative and numeric < 0.0):
+        raise ValueError(
+            f"{field_name} must be a finite number"
+            f"{' >= 0.0' if non_negative else ''}, got {value!r}"
+        )
+    return numeric
 
 
 def _require_bool(value: Any, *, field_name: str) -> bool:
@@ -116,18 +159,21 @@ class LeaseAdmissibilityResult:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> LeaseAdmissibilityResult:
-        adjusted_raw = data.get("adjusted_budget_cost")
-        adjusted = None if adjusted_raw is None else float(adjusted_raw)
-        if adjusted is not None and adjusted < 0.0:
-            raise ValueError(f"adjusted_budget_cost must be >= 0.0, got {adjusted}")
-        delta_raw = data.get("lease_cost_delta")
-        delta = None if delta_raw is None else float(delta_raw)
-        if delta is not None and delta < 0.0:
-            raise ValueError(f"lease_cost_delta must be >= 0.0, got {delta}")
-        base_raw = data.get("base_budget_cost")
-        base = None if base_raw is None else float(base_raw)
-        if base is not None and base < 0.0:
-            raise ValueError(f"base_budget_cost must be >= 0.0, got {base}")
+        adjusted = _optional_float(
+            data.get("adjusted_budget_cost"),
+            field_name="adjusted_budget_cost",
+            non_negative=True,
+        )
+        delta = _optional_float(
+            data.get("lease_cost_delta"),
+            field_name="lease_cost_delta",
+            non_negative=True,
+        )
+        base = _optional_float(
+            data.get("base_budget_cost"),
+            field_name="base_budget_cost",
+            non_negative=True,
+        )
         overlap_raw = data.get("overlap_window_days")
         overlap = None if overlap_raw is None else int(overlap_raw)
         if overlap is not None and overlap < 0:
@@ -274,14 +320,28 @@ class ActionOption:
         return cls(
             entity_id=str(data["entity_id"]),
             action=NetworkAction(str(data["action"]).upper()),
-            expected_gross_margin=float(data.get("expected_gross_margin", data.get("expected_gm", 0.0))),
-            budget_cost=float(data.get("budget_cost", data.get("cost", 0.0))),
+            expected_gross_margin=_parse_finite_float(
+                data.get("expected_gross_margin", data.get("expected_gm", 0.0)),
+                field_name="expected_gross_margin",
+            ),
+            budget_cost=_parse_finite_float(
+                data.get("budget_cost", data.get("cost", 0.0)),
+                field_name="budget_cost",
+            ),
             risk_score=_bounded(data.get("risk_score", data.get("risk", 0.0))),
             capacity_delta=int(data.get("capacity_delta", 0)),
-            construction_days=_optional_float(data.get("construction_days")),
-            equipment_units=_optional_float(data.get("equipment_units")),
-            labour_headcount=_optional_float(data.get("labour_headcount")),
-            coverage_delta=_optional_float(data.get("coverage_delta")),
+            construction_days=_optional_float(
+                data.get("construction_days"), field_name="construction_days"
+            ),
+            equipment_units=_optional_float(
+                data.get("equipment_units"), field_name="equipment_units"
+            ),
+            labour_headcount=_optional_float(
+                data.get("labour_headcount"), field_name="labour_headcount"
+            ),
+            coverage_delta=_optional_float(
+                data.get("coverage_delta"), field_name="coverage_delta"
+            ),
             dilution_zone_id=str(data.get("dilution_zone_id", "")),
             period_key=str(data.get("period_key", "")),
             source_snapshot_ids=tuple(str(v) for v in data.get("source_snapshot_ids", ())),
@@ -346,33 +406,90 @@ class NetPlanConstraints:
     enforce_lease_admissibility: bool = False
     max_lease_overlap_days: int | None = None
 
+    # Multi-period sequencing & per-period resource caps (ODP-FR-NET-002).
+    # Empty/False defaults preserve the exact single-period contract and hash.
+    enforce_multiperiod_sequencing: bool = False
+    max_budget_by_period: Mapping[str, float] = field(default_factory=dict)
+    max_construction_days_by_period: Mapping[str, float] = field(default_factory=dict)
+    max_equipment_units_by_period: Mapping[str, float] = field(default_factory=dict)
+    max_labour_headcount_by_period: Mapping[str, float] = field(default_factory=dict)
+
     policy_version: str = NETPLAN_POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        _require_bool(
+            self.enforce_multiperiod_sequencing,
+            field_name="enforce_multiperiod_sequencing",
+        )
+        for field_name in (
+            "max_budget_by_period",
+            "max_construction_days_by_period",
+            "max_equipment_units_by_period",
+            "max_labour_headcount_by_period",
+        ):
+            normalized = _period_cap_mapping(
+                getattr(self, field_name), field_name=field_name
+            )
+            object.__setattr__(self, field_name, normalized)
 
     @property
     def lease_constraint_active(self) -> bool:
         return bool(self.enforce_lease_admissibility or self.max_lease_overlap_days is not None)
 
+    @property
+    def has_period_caps(self) -> bool:
+        return bool(
+            self.max_budget_by_period
+            or self.max_construction_days_by_period
+            or self.max_equipment_units_by_period
+            or self.max_labour_headcount_by_period
+        )
+
+    def _declared_cap_period_identities(self) -> set[tuple[str, Any]]:
+        from solver.netplan.lease import parse_planning_horizon
+
+        identities: set[tuple[str, Any]] = set()
+        for cap_map in (
+            self.max_budget_by_period,
+            self.max_construction_days_by_period,
+            self.max_equipment_units_by_period,
+            self.max_labour_headcount_by_period,
+        ):
+            for period_key in cap_map:
+                try:
+                    identities.add(("calendar", parse_planning_horizon(period_key)))
+                except ValueError:
+                    identities.add(("opaque", period_key))
+        return identities
+
+    @property
+    def sequencing_constraint_active(self) -> bool:
+        return bool(
+            self.enforce_multiperiod_sequencing
+            or len(self._declared_cap_period_identities()) >= 2
+        )
+
     def modelled_classes(self) -> tuple[ConstraintClass, ...]:
         """Which of the eight classes this constraint set actually binds.
 
         Capital is always bound: ``max_budget`` is required. The rest appear
-        only when a cap or enforcement flag was supplied for them. Sequencing
-        never appears -- the model has no time dimension yet, so a plan from
-        this solver has never been tested against sequencing.
+        only when a cap or enforcement flag was supplied for them.
         """
         present = [ConstraintClass.CAPITAL]
         if self.lease_constraint_active:
             present.append(ConstraintClass.LEASE)
-        if self.max_construction_days is not None:
+        if self.max_construction_days is not None or bool(self.max_construction_days_by_period):
             present.append(ConstraintClass.CONSTRUCTION)
-        if self.max_equipment_units is not None:
+        if self.max_equipment_units is not None or bool(self.max_equipment_units_by_period):
             present.append(ConstraintClass.EQUIPMENT)
-        if self.max_labour_headcount is not None:
+        if self.max_labour_headcount is not None or bool(self.max_labour_headcount_by_period):
             present.append(ConstraintClass.LABOUR)
         if self.min_coverage_delta is not None:
             present.append(ConstraintClass.COVERAGE)
         if self.max_open_per_dilution_zone is not None:
             present.append(ConstraintClass.DILUTION)
+        if self.sequencing_constraint_active:
+            present.append(ConstraintClass.SEQUENCING)
         return tuple(present)
 
     def unmodelled_classes(self) -> tuple[ConstraintClass, ...]:
@@ -383,22 +500,50 @@ class NetPlanConstraints:
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> NetPlanConstraints:
         return cls(
-            max_budget=float(data["max_budget"]),
-            min_expected_gross_margin=_optional_float(data.get("min_expected_gross_margin", data.get("min_expected_gm"))),
+            max_budget=_parse_finite_float(data["max_budget"], field_name="max_budget"),
+            min_expected_gross_margin=_optional_float(
+                data.get("min_expected_gross_margin", data.get("min_expected_gm")),
+                field_name="min_expected_gross_margin",
+            ),
             min_capacity_delta=_optional_int(data.get("min_capacity_delta")),
-            max_average_risk=_optional_float(data.get("max_average_risk", data.get("max_risk"))),
+            max_average_risk=_optional_float(
+                data.get("max_average_risk", data.get("max_risk")),
+                field_name="max_average_risk",
+            ),
             min_action_counts=_action_count_mapping(data.get("min_action_counts", {})),
             max_action_counts=_action_count_mapping(data.get("max_action_counts", {})),
-            max_construction_days=_optional_float(data.get("max_construction_days")),
-            max_equipment_units=_optional_float(data.get("max_equipment_units")),
-            max_labour_headcount=_optional_float(data.get("max_labour_headcount")),
-            min_coverage_delta=_optional_float(data.get("min_coverage_delta")),
+            max_construction_days=_optional_float(
+                data.get("max_construction_days"), field_name="max_construction_days"
+            ),
+            max_equipment_units=_optional_float(
+                data.get("max_equipment_units"), field_name="max_equipment_units"
+            ),
+            max_labour_headcount=_optional_float(
+                data.get("max_labour_headcount"), field_name="max_labour_headcount"
+            ),
+            min_coverage_delta=_optional_float(
+                data.get("min_coverage_delta"), field_name="min_coverage_delta"
+            ),
             max_open_per_dilution_zone=_optional_int(data.get("max_open_per_dilution_zone")),
             enforce_lease_admissibility=_require_bool(
                 data.get("enforce_lease_admissibility", False),
                 field_name="enforce_lease_admissibility",
             ),
             max_lease_overlap_days=_optional_int(data.get("max_lease_overlap_days")),
+            enforce_multiperiod_sequencing=_require_bool(
+                data.get("enforce_multiperiod_sequencing", False),
+                field_name="enforce_multiperiod_sequencing",
+            ),
+            max_budget_by_period=_optional_period_cap_input(data, "max_budget_by_period"),
+            max_construction_days_by_period=_optional_period_cap_input(
+                data, "max_construction_days_by_period"
+            ),
+            max_equipment_units_by_period=_optional_period_cap_input(
+                data, "max_equipment_units_by_period"
+            ),
+            max_labour_headcount_by_period=_optional_period_cap_input(
+                data, "max_labour_headcount_by_period"
+            ),
             policy_version=str(data.get("policy_version", NETPLAN_POLICY_VERSION)),
         )
 
@@ -422,6 +567,16 @@ class NetPlanConstraints:
         if self.enforce_lease_admissibility or self.max_lease_overlap_days is not None:
             payload["enforce_lease_admissibility"] = self.enforce_lease_admissibility
             payload["max_lease_overlap_days"] = self.max_lease_overlap_days
+        if self.enforce_multiperiod_sequencing:
+            payload["enforce_multiperiod_sequencing"] = True
+        if self.max_budget_by_period:
+            payload["max_budget_by_period"] = dict(self.max_budget_by_period)
+        if self.max_construction_days_by_period:
+            payload["max_construction_days_by_period"] = dict(self.max_construction_days_by_period)
+        if self.max_equipment_units_by_period:
+            payload["max_equipment_units_by_period"] = dict(self.max_equipment_units_by_period)
+        if self.max_labour_headcount_by_period:
+            payload["max_labour_headcount_by_period"] = dict(self.max_labour_headcount_by_period)
         return payload
 
 
@@ -807,12 +962,19 @@ class InfeasibilityDiagnosis:
 
 
 def _bounded(value: Any, *, minimum: float = 0.0, maximum: float = 1.0) -> float:
-    numeric = float(value)
+    numeric = _parse_finite_float(value, field_name="risk_score")
     return max(minimum, min(maximum, numeric))
 
 
-def _optional_float(value: Any) -> float | None:
-    return None if value is None else float(value)
+def _optional_float(
+    value: Any,
+    *,
+    field_name: str = "value",
+    non_negative: bool = False,
+) -> float | None:
+    if value is None:
+        return None
+    return _parse_finite_float(value, field_name=field_name, non_negative=non_negative)
 
 
 def _optional_int(value: Any) -> int | None:
@@ -821,6 +983,68 @@ def _optional_int(value: Any) -> int | None:
 
 def _action_count_mapping(data: Mapping[str, Any]) -> dict[NetworkAction, int]:
     return {NetworkAction(str(action).upper()): int(count) for action, count in data.items()}
+
+
+def _optional_period_cap_input(data: Mapping[str, Any], field_name: str) -> Any:
+    raw = data.get(field_name)
+    return {} if raw is None else raw
+
+
+def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
+    from solver.netplan.lease import parse_planning_horizon
+
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{field_name} must be a mapping of period_key to non-negative float")
+    normalized: dict[str, float] = {}
+    interval_keys: dict[tuple[Any, Any], str] = {}
+    opaque_keys: set[str] = set()
+    for raw_key, raw_value in sorted(data.items(), key=lambda item: str(item[0])):
+        if not isinstance(raw_key, str):
+            raise ValueError(
+                f"{field_name} keys must be non-empty period_key strings, got {type(raw_key).__name__}"
+            )
+        period_key = raw_key.strip()
+        if not period_key:
+            raise ValueError(f"{field_name} keys must be non-empty period_key strings")
+        _validate_period_key_delimiter(period_key, field_name=f"{field_name} key")
+        if period_key in normalized:
+            raise ValueError(
+                f"{field_name} contains conflicting period_key after normalization: {period_key!r}"
+            )
+        try:
+            interval = parse_planning_horizon(period_key)
+        except ValueError:
+            opaque_keys.add(period_key)
+        else:
+            prior_key = interval_keys.setdefault(interval, period_key)
+            if prior_key != period_key:
+                raise ValueError(
+                    f"{field_name} contains period_key aliases {prior_key!r} and {period_key!r} for the same interval"
+                )
+        if raw_value is None:
+            raise ValueError(
+                f"{field_name}[{period_key!r}] must be numeric, got {type(raw_value).__name__}"
+            )
+        normalized[period_key] = _parse_finite_float(
+            raw_value,
+            field_name=f"{field_name}[{period_key!r}]",
+            non_negative=True,
+        )
+    if interval_keys and opaque_keys:
+        raise ValueError(
+            f"{field_name} mixes calendar and opaque period_key values; declare period_key consistently"
+        )
+    ordered_intervals = sorted(interval_keys.items(), key=lambda item: item[0])
+    for ((prev_start, prev_end), prev_key), ((curr_start, curr_end), curr_key) in zip(
+        ordered_intervals, ordered_intervals[1:], strict=False
+    ):
+        if curr_start <= prev_end:
+            raise ValueError(
+                f"{field_name} contains overlapping period_key intervals {prev_key!r} "
+                f"({prev_start.isoformat()}..{prev_end.isoformat()}) and {curr_key!r} "
+                f"({curr_start.isoformat()}..{curr_end.isoformat()})"
+            )
+    return normalized
 
 
 def canonical_sha256(payload: Mapping[str, Any]) -> str:
