@@ -6667,7 +6667,6 @@ class _NativeFleet:
         for name, replacement in {
             "load_approval_state": mock.Mock(return_value={"pending": [], "history": []}),
             "load_provider_report": mock.Mock(side_effect=lambda *_args, **_kwargs: self.provider_report),
-            "retry_due_workers": mock.Mock(return_value=False),
             "pid_is_alive": mock.Mock(return_value=True),
             "detect_worker_failure": mock.Mock(return_value=None),
             # The finalize workers sit at a clean terminal checkpoint, so all

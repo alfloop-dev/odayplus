@@ -18694,9 +18694,10 @@ class SuccessfulWorkerPostconditionTests(unittest.TestCase):
         ):
             self.assertTrue(self._poll(state, task, current_head="a" * 40))
 
-        self.assertEqual(worker["status"], "completed")
+        self.assertEqual(worker["status"], "failed")
         self.assertEqual(worker["progress_outcome"], "handoff_seal_rejected")
-        self.assertEqual(state["queue"]["events"][worker["queue_event_id"]]["status"], "completed")
+        self.assertEqual(state["queue"]["events"][worker["queue_event_id"]]["status"], "failed")
+        self.assertIn("Handoff seal rejected", worker["last_error"])
         reject_handoff.assert_called_once()
         record_handoff.assert_called_once()
 

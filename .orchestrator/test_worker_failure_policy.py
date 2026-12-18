@@ -500,12 +500,12 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
                     mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
                     mock.patch.object(supervisor, "utc_now", return_value=now.isoformat()),
                     mock.patch.object(supervisor, "datetime", Clock),
-                    mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None) as reassign,
-                    mock.patch.object(supervisor, "maybe_trigger_retry_or_fallback") as retry,
                 ):
                     self.assertTrue(supervisor.poll_workers(config, state, provider_report={}))
-                    retry.assert_not_called()
-                    self.assertTrue(reassign.call_args.kwargs["force"])
+                    self.assertEqual(
+                        worker_failure_policy.pending_dispatch_failure(state, task, provider),
+                        worker["run_id"],
+                    )
                     self.assertEqual(worker["status"], "failed")
                     self.assertEqual(worker_failure_policy.record_task_failure_streak(
                         state, worker, banner, failure_kind="quota_terminal"), 0)
@@ -3401,8 +3401,7 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
         quota_reason = "ERROR: Free daily quota has been reached."
 
         with mock.patch.object(supervisor, "pid_is_alive", return_value=False), \
-             mock.patch.object(supervisor, "terminate_worker_pid", return_value=True), \
-             mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None):
+             mock.patch.object(supervisor, "terminate_worker_pid", return_value=True):
             fenced = worker_failure_policy.fence_account_pool_workers(
                 self.config, state, state["workers"]["run-trigger"], quota_reason
             )
@@ -7364,3 +7363,32 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self.assertEqual(classify(worker, ready, terminal_statuses={"done"}, local_handoff_verified=True), "no_progress")
         review = {"request_snapshot": {"reason": "review_ready_dispatch", "metadata": {"task": {"id": "T"}}}}
         self.assertEqual(classify(review, {**task, "status": "review"}, terminal_statuses={"done"}, local_handoff_verified=True), "no_progress")
+
+
+class DispatchFailureDecisionTests(unittest.TestCase):
+    def test_only_the_matching_failure_can_be_released(self):
+        for status, actor in (("review", "Claude"), ("in_progress", "Codex")):
+            with self.subTest(status=status):
+                task = dict(id="T", status=status, owner="Codex", reviewer="Claude")
+                request = dict(reason="helper_claim_dispatch", metadata={"task": dict(task)})
+                worker = dict(task_id="T", agent_id="helper", run_id="failed-1", request_snapshot=request)
+                state = {}
+                policy = worker_failure_policy
+                policy.record_task_failure_streak(state, worker, "test failure", failure_kind="unknown")
+                self.assertEqual(policy.pending_dispatch_failure(state, task, actor), "failed-1")
+                task["supervisor_retry"] = "older"
+                self.assertEqual(policy.pending_dispatch_failure(state, task, actor), "failed-1")
+                task["supervisor_retry"] = "failed-1"
+                self.assertIsNone(policy.pending_dispatch_failure(state, task, actor))
+                policy.record_task_failure_streak(state, dict(worker, run_id="failed-2"), "again")
+                self.assertEqual(policy.pending_dispatch_failure(state, task, actor), "failed-2")
+                records = policy._task_failure_streak_bucket(state)
+                self.assertEqual(list(records.values())[0]["last_reason"], "again")
+                replacement = dict(task, reviewer="New", owner="New")
+                self.assertIsNone(policy.pending_dispatch_failure(state, replacement, "New"))
+
+    def test_provider_transient_override_and_default(self):
+        classify = worker_failure_policy.classify_worker_failure
+        self.assertTrue(classify({}, {}, "econnreset")["transient"])
+        config = {"providers": {"claude": {"retry": {"transient_error_patterns": ["Resend-After"]}}}}
+        self.assertTrue(classify(config, {"provider": "claude"}, "RESEND-AFTER")["transient"])

@@ -201,8 +201,7 @@ def _is_authoritative_log_line(
             and stream_payload.get("api_error") == "usage_limit_reached"
             and isinstance(stream_payload.get("result"), str)
         ):
-            # The signed-in CLI reports the same terminal error for all quota windows.
-            stripped = "quota exceeded: " + stream_payload["result"].strip()
+            stripped = stream_payload["result"].strip()
     if SEARCH_RESULT_JSON_FIELD_PATTERN.search(stripped):
         return False, ""
     if JSON_FIELD_LINE_PATTERN.search(stripped):
@@ -538,7 +537,25 @@ def detect_zero_exit_provider_quota_banner(config: dict[str, Any], worker: dict[
 def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> dict[str, Any]:
     provider = str(worker.get("provider") or worker.get("agent_id") or "").strip().lower()
     normalized = str(reason or "").lower()
-    transient_patterns = (config.get("worker_retry") or {}).get("transient_error_patterns", ())
+    retry = dict(config.get("worker_retry") or {})
+    if provider:
+        retry.update(provider_config(config, provider).get("retry") or {})
+    transient_patterns = retry.get(
+        "transient_error_patterns",
+        [
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "rate limited",
+            "timed out",
+            "etimedout",
+            "econnreset",
+            "temporarily unavailable",
+            "try again later",
+            "server overloaded",
+            "deadline exceeded",
+        ],
+    )
 
     auth_markers = {
         "status: 401",
@@ -2017,6 +2034,11 @@ def expire_provider_dispatch_pauses(config: dict[str, Any], state: dict[str, Any
         )
     return bool(expired)
 
+def _responsible_actor(task, fallback):
+    role = "reviewer" if str(task.get("status") or "").strip().lower() == "review" else "owner"
+    return normalize_agent_id(task.get(role) or fallback)
+
+
 @_entrypoint
 def record_task_failure_streak(
     state: dict[str, Any],
@@ -2032,14 +2054,13 @@ def record_task_failure_streak(
     if not task_id or not provider_id:
         return 0
     bucket = _task_failure_streak_bucket(state)
+    request = worker.get("request_snapshot")
+    if isinstance(request, dict) and request.get("reason") == "helper_claim_dispatch":
+        provider_id = _responsible_actor(worker_dispatch_task_snapshot(worker), provider_id)
     key = _failure_streak_key(task_id, provider_id)
-    task = worker_dispatch_task_snapshot(worker)
-    if (worker.get("request_snapshot") or {}).get("reason") == "helper_claim_dispatch" and task.get("owner"):
-        provider_id = normalize_agent_id(task["owner"])
-        key = _failure_streak_key(task_id, provider_id)
     record = bucket.setdefault(key, {})
     # A failed attempt is a receipt, not authority to start a successor.
-    record.update(task_id=task_id, provider=provider_id, last_failure_at=utc_now(),
+    record.update(task_id=task_id, provider=provider_id, last_failure_at=utc_now(), last_reason=reason,
                   last_failure_kind=failure_kind, failure_id=worker.get("run_id") or worker.get("queue_event_id"))
     if should_pause_dispatch_for_failure_kind(failure_kind) or is_transient_infra_reason(reason):
         record["last_environmental_failure_at"] = record["last_failure_at"]
@@ -2052,8 +2073,7 @@ def record_task_failure_streak(
 def pending_dispatch_failure(state, task, agent_id):
     if not task or not agent_id or not task.get("id"):
         return None
-    actor = task.get("reviewer" if task.get("status") == "review" else "owner") or agent_id
-    key = _failure_streak_key(task["id"], normalize_agent_id(actor))
+    key = _failure_streak_key(task["id"], _responsible_actor(task, agent_id))
     failure = _task_failure_streak_bucket(state).get(key, {}).get("failure_id")
     return failure if failure != task.get("supervisor_retry") else None
 

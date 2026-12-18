@@ -644,7 +644,6 @@ class ReviewDispatchStateReloadTests(unittest.TestCase):
                 ("normalize_mainline_task_assignment", False),
             ):
                 enter(mock.patch.object(supervisor, name, return_value=value))
-            enter(mock.patch.object(dispatch_engine, return_value=False))
             enter(mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False))
             enter(mock.patch.object(supervisor, "write_activity_log"))
             enter(mock.patch.object(supervisor, "console_log"))

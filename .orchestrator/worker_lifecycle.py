@@ -1105,6 +1105,10 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             alive=alive,
             runner_reports_failure=runner_reports_failure,
         )
+        # The exit of a stopped helper belongs to the original lease.
+        # A still-running helper must retain a valid claim after renewal.
+        if alive and helper_disposition == "invalid":
+            assignment_matches = False
         if helper_claim_changed:
             poll_counts[
                 "helper_claim_renewals"
