@@ -8,7 +8,6 @@ import fcntl
 import hashlib
 import json
 import os
-import random
 import re
 import shutil
 import signal
@@ -255,7 +254,6 @@ _FAILURE_HELPER_FUNCTIONS = [
 "agent_dispatch_disabled",
 "agent_dispatch_paused",
 "agent_open_task_counts",
-"antigravity_pool_fallback_available",
 "auto_dispatch_block_is_temporary_capacity",
 "classify_worker_failure",
 "clear_provider_dispatch_pause",
@@ -266,7 +264,6 @@ _FAILURE_HELPER_FUNCTIONS = [
 "current_provider_dispatch_pause",
 "detect_worker_failure",
 "disabled_dispatch_agent_keys",
-"existing_file_inbox_fallback_run_id",
 "expire_provider_dispatch_pauses",
 "fence_account_pool_workers",
 "first_viable_agent",
@@ -293,18 +290,14 @@ _FAILURE_HELPER_FUNCTIONS = [
 "is_terminal_quota_failure_kind",
 "is_tool_command_output_failure_line",
 "is_transient_infra_reason",
-"is_transient_worker_failure",
 "known_agent_display_names",
-"manual_pending_inbox_can_auto_redeliver",
 "mark_account_pool_cooldown",
 "mark_provider_dispatch_paused",
-"maybe_reassign_task_after_worker_failure",
 "reassign_tasks_after_review_churn",
 "substantive_review_reopen_count",
 "is_control_plane_recovery_reason",
 "classify_reopen_reason",
 "configured_account_pool_auth_hash",
-"maybe_trigger_retry_or_fallback",
 "normalized_mapping_values",
 "parse_quota_retry_hint",
 "persist_task_reassignment",
@@ -314,16 +307,13 @@ _FAILURE_HELPER_FUNCTIONS = [
 "provider_guardrail_settings",
 "queue_lease_expiry",
 "record_account_pool_canary_success",
+"pending_dispatch_failure",
 "record_task_failure_streak",
 "record_worker_runtime_measurement",
 "refresh_worker_lease",
-"request_for_worker",
 "requeue_stale_manual_pending_worker",
 "resolve_task_progress_head",
 "resume_claude_worker",
-"retry_delay_seconds",
-"retry_due_workers",
-"schedule_queue_event_retry",
 "supersede_worker_without_execution_authority",
 "supersede_worker_without_queue_event",
 "worker_slot_left_logical_pool",
@@ -346,7 +336,6 @@ _FAILURE_HELPER_FUNCTIONS = [
 "worker_lease_is_expired",
 "worker_reassignment_settings",
 "review_churn_settings",
-"worker_retry_settings",
 "worker_runner_succeeded",
 "worker_log_scan_should_be_skipped",
 "worker_was_terminated",
@@ -2148,30 +2137,6 @@ def request_snapshot(request: DeliveryRequest) -> dict[str, Any]:
     }
 
 
-def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
-    return DeliveryRequest(
-        agent_id=snapshot["agent_id"],
-        provider=snapshot["provider"],
-        delivery_mode=snapshot["delivery_mode"],
-        message=snapshot["message"],
-        task_id=snapshot.get("task_id"),
-        reason=snapshot.get("reason"),
-        context_files=list(snapshot.get("context_files", []) or []),
-        target_files=list(snapshot.get("target_files", []) or []),
-        metadata=dict(snapshot.get("metadata", {}) or {}),
-    )
-
-
-
-
-
-
-
-
-
-
-
-
 def worker_workspace_task_id(request: DeliveryRequest) -> str | None:
     metadata_task_id = str(request.metadata.get("workspace_task_id") or "").strip()
     task_id = metadata_task_id or str(request.task_id or "").strip()
@@ -2372,11 +2337,6 @@ def start_worker_for_request(
     queue_event_id: str | None,
     attempt_count: int,
     event_id_for_log: str | None,
-    parent_run_id: str | None = None,
-    retry_count: int = 0,
-    delivery_mode_override: str | None = None,
-    activity_type: str = "worker_started",
-    activity_message: str | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     agent = agent_config_for(config, request.agent_id)
     auth_hash = (
@@ -2393,12 +2353,8 @@ def start_worker_for_request(
         if isinstance(entry, dict) and entry.get("state") == "recovering"
     }
     dispatched_at = datetime.now(UTC)
-    adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
+    adapter_name = agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
-    # A replacement skips preparation and copies its parent's request, whose baseline
-    # says where the parent began; only its own marks what this run goes on to add.
-    if parent_run_id and request.metadata.get("workspace_mode") == "isolated_worktree":
-        worker_workspace.record_workspace_launch_head(state, request)
     result = adapter.deliver(request)
     if not result.ok:
         dispatch_wait = result.metadata.get(model_rotation.DISPATCH_WAIT_KEY) if isinstance(result.metadata, dict) else None
@@ -2431,7 +2387,6 @@ def start_worker_for_request(
                 "delivery_mode": result.mode,
                 "message": failure_summary.get("summary") or "Worker delivery failed.",
                 "queue_event_id": event_id_for_log,
-                "parent_run_id": parent_run_id,
                 "raw_ref": raw_ref,
             },
         )
@@ -2508,9 +2463,7 @@ def start_worker_for_request(
         "notes": result.notes,
         "metadata": result_metadata,
         "request_snapshot": request_snapshot(request),
-        "parent_run_id": parent_run_id,
         # Replacement runs continue the same retry budget, even after a restart.
-        "retry_count": retry_count,
         "next_retry_at": None,
         "last_error": None,
     }
@@ -2568,23 +2521,11 @@ def start_worker_for_request(
         },
         emit_activity=False,
     )
-    # The replacement and its parent's handoff must be persisted together.
-    # Otherwise a restart (or stale caller reference after save) leaves the
-    # already-due parent eligible to spawn a duplicate replacement.
-    parent = state["workers"].get(parent_run_id)
-    if isinstance(parent, dict) and activity_type in {"worker_retried", "worker_fallback_started"}:
-        parent["status"] = "retried" if activity_type == "worker_retried" else "fallback"
-        successor_key = "superseded_by_run_id" if activity_type == "worker_retried" else "fallback_run_id"
-        parent[successor_key] = worker_run_id
-        parent["last_event_at"] = now
-        parent["next_retry_at"] = None
-    # Persist immediately after launch so a supervisor crash cannot orphan
-    # a live worker before the end-of-tick state save.
     save_runtime_state(config, state)
     write_activity_log(
         config,
         {
-            "type": activity_type,
+            "type": "worker_started",
             "task_id": request.task_id,
             "target_agent": display_name_for(config, agent["id"]),
             "provider": request.provider,
@@ -2598,10 +2539,9 @@ def start_worker_for_request(
                 if key in result_metadata
             },
             "delivery_mode": result.mode,
-            "message": activity_message or f"Worker started via {result.adapter}: {request.reason}",
+            "message": f"Worker started via {result.adapter}: {request.reason}",
             "queue_event_id": event_id_for_log,
             "worker_run_id": worker_run_id,
-            "parent_run_id": parent_run_id,
             "command": result.command,
             "log_path": result.log_path,
             "payload_path": result.payload_path,
@@ -3018,11 +2958,7 @@ def update_from_log(config: dict[str, Any], worker: dict[str, Any]) -> None:
             if payload.get("stop_reason") == "tool_deferred":
                 # The whole log is re-read on every poll, so an OLD deferral line
                 # is seen again on each pass.  Only a worker that is still in an
-                # active state may be moved into waiting_approval by it: a parent
-                # that has since been retried, handed off, or settled would
-                # otherwise be dragged back out of its own terminal disposition
-                # -- a `retry_backoff` record flipped this way stops matching
-                # `retry_due_workers` and its retry never fires again.
+                # active state can still request approval.
                 if str(worker.get("status") or "") in ACTIVE_WORKER_STATUSES:
                     worker["status"] = "waiting_approval"
                     worker["deferred_tool_use"] = payload.get("deferred_tool_use")
@@ -3343,22 +3279,6 @@ AGENT_OPEN_TASK_STATUSES = ("todo", "in_progress", "review", "review_approved", 
 
 
 
-
-
-
-
-
-
-
-
-def schedule_worker_retry(config: dict[str, Any], worker: dict[str, Any], reason: str) -> None:
-    delay = retry_delay_seconds(config, worker)
-    retry_at = datetime.fromtimestamp(datetime.now(UTC).timestamp() + delay, tz=UTC)
-    worker["status"] = "retry_backoff"
-    worker["retry_count"] = int(worker.get("retry_count", 0)) + 1
-    worker["next_retry_at"] = retry_at.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    worker["last_error"] = reason
-    worker["last_event_at"] = utc_now()
 
 
 
@@ -3774,37 +3694,12 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         )
         if runner_succeeded and not zero_exit_quota_reason:
             reason = NO_PROGRESS_WORKER_EXIT_REASON
-            failure_count = record_task_failure_streak(
+            record_task_failure_streak(
                 state,
                 worker,
                 reason,
                 failure_kind="no_progress",
             )
-            generic_threshold = max(1, int(provider_guardrail_settings(config).get("generic_exit_reassign_after", 2)))
-            reassigned_to = None
-            if task_status in redispatch_statuses and failure_count >= generic_threshold:
-                reassigned_to = maybe_reassign_task_after_worker_failure(
-                    config,
-                    state,
-                    worker,
-                    reason,
-                    terminal=True,
-                    force=True,
-                    failure_count=failure_count,
-                )
-            if reassigned_to:
-                worker["status"] = "reassigned"
-                worker["reassigned_to"] = reassigned_to
-                worker["last_event_at"] = worker.get("runner_finished_at") or utc_now()
-                worker["last_error"] = reason
-                finalize_queue_event_record(config, state, worker, "completed")
-                if expired_lease:
-                    counts["expired_lease_workers_failed"] += 1
-                else:
-                    counts["missing_process_workers_failed"] += 1
-                changed = True
-                continue
-
         detected_reason = zero_exit_quota_reason or (
             None if runner_succeeded else detect_worker_failure(worker)
         )
@@ -3820,7 +3715,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 reason=detected_reason,
                 failure_kind=str(failure.get("kind") or ""),
             )
-            failure_count = record_task_failure_streak(
+            record_task_failure_streak(
                 state,
                 worker,
                 detected_reason,
@@ -3842,33 +3737,6 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 )
             if is_terminal_quota_failure_kind(failure_kind):
                 fence_account_pool_workers(config, state, worker, detected_reason)
-            if is_terminal_quota_failure_kind(failure_kind):
-                reassigned_to = None
-                if not antigravity_pool_fallback_available(
-                    config, str(worker.get("provider") or worker.get("agent_id") or "")
-                ):
-                    reassigned_to = maybe_reassign_task_after_worker_failure(
-                        config,
-                        state,
-                        worker,
-                        failure_summary.get("summary") or detected_reason,
-                        terminal=True,
-                        force=True,
-                        failure_count=failure_count,
-                    )
-                if reassigned_to:
-                    worker["status"] = "reassigned"
-                    worker["reassigned_to"] = reassigned_to
-                    worker["last_event_at"] = utc_now()
-                    worker["last_error"] = failure_summary.get("summary") or detected_reason
-                    worker["last_error_raw_ref"] = raw_ref
-                    finalize_queue_event_record(config, state, worker, "completed")
-                    if expired_lease:
-                        counts["expired_lease_workers_failed"] += 1
-                    else:
-                        counts["missing_process_workers_failed"] += 1
-                    changed = True
-                    continue
             reason = failure_summary.get("summary") or detected_reason
             worker["last_error_raw_ref"] = raw_ref
         worker["status"] = "failed"
@@ -4045,10 +3913,7 @@ def task_actor_assignment_block_reason(
     if not agent_can_take_task(config, name, task, role=role):
         return f"actor {name} is disabled or not eligible for this task"
     pool_reason = account_pool_dispatch_block_reason(config, name, runtime_state=state)
-    # A quota cooldown re-probes on its own schedule: it is momentary capacity,
-    # and dispatch-time failover (`reassign_unavailable_reviewers`) already
-    # routes around it. Reporting it here moved every open task's reviewer to
-    # the other pool each time the pools took turns cooling down.
+    # A pool cooldown affects availability, not the assigned role.
     if pool_reason and not pool_reason.partition(":")[0].endswith(" is cooldown"):
         return pool_reason
     provider = str(agent.get("provider") or normalized)
@@ -5563,7 +5428,6 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
         return False
     task_map = task_index_from_status(config, load_status(config))
     active_statuses = active_worker_statuses(config)
-    redispatch_statuses = redispatch_candidate_statuses(config)
     queue_events = state.setdefault("queue", {}).setdefault("events", {})
     kept: list[dict[str, Any]] = []
     kept_ids: set[str] = set()
@@ -5618,13 +5482,6 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
             changed = True
             kept.append(event)
             kept_ids.add(event_id)
-            continue
-
-        current_task = task_map.get(str(event.get("task_id") or ""))
-        current_status = str(current_task.get("status") or "").lower() if current_task else ""
-
-        if record.get("status") == "failed" and not has_active_worker and current_status in redispatch_statuses:
-            changed = True
             continue
 
         if record.get("status") in {"completed", "failed"} and not has_active_worker:
@@ -5699,16 +5556,6 @@ def dispatch_priority_for_task(
 
 def agent_dispatch_loads(config: dict[str, Any], state: dict[str, Any], active_statuses: set[str]) -> dict[str, list[int]]:
     return dispatch_ops.agent_dispatch_loads(config, state, active_statuses)
-
-
-def reassign_unavailable_reviewers(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    status: dict[str, Any],
-    *,
-    provider_report: dict[str, Any] | None = None,
-) -> bool:
-    return dispatch_ops.reassign_unavailable_reviewers(config, state, status, provider_report=provider_report)
 
 
 def is_sidecar_review_of_current_parent(
@@ -6114,19 +5961,7 @@ def run_once(
     worker_base_cache: dict = {}
     try:
         stage_started = time.monotonic()
-        # Boot reconciliation, as the name says, settles what the PREVIOUS
-        # supervisor process left behind. Running it on every loop made it a
-        # second, permanent worker-settlement path that always ran BEFORE
-        # poll_workers -- and it deliberately has no retry/fallback branch, so it
-        # hard-failed every dead `running`/`stalled` worker before poll_workers
-        # could offer one. That silently disabled the whole `worker_retry` config
-        # (max_attempts, backoff_schedule_seconds, fallback_mode) for the most
-        # common failure there is.
-        #
-        # The two paths are intentionally NOT identical -- see
-        # test_boot_reconciliation_correlates_flushed_receipt_before_missing_process_failure
-        # versus its poll-path sibling, which pin different outcomes on purpose --
-        # so this is a scheduling fix, not a de-duplication.
+        # Settle previous process state once. Normal ticks belong to poll_workers.
         global _BOOT_RECONCILED
         if not _BOOT_RECONCILED:
             changed = reconcile_runtime_on_boot(config, state) or changed

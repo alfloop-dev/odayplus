@@ -89,16 +89,6 @@
     "git_network_timeout_seconds": 30
   },
   "worker_retry": {
-    "enabled": true,
-    "max_attempts": 5,
-    "backoff_schedule_seconds": [
-      5,
-      15,
-      30,
-      60,
-      120
-    ],
-    "jitter_seconds": 3,
     "transient_error_patterns": [
       "429",
       "resource_exhausted",
@@ -117,13 +107,10 @@
       "quota exhausted",
       "exhausted your capacity",
       "no capacity available for model"
-    ],
-    "fallback_mode": "file_inbox"
+    ]
   },
   "worker_reassignment": {
     "enabled": true,
-    "after_attempts": 2,
-    "reassign_on_terminal_failure": true,
     "eligible_statuses": [
       "todo",
       "in_progress",
