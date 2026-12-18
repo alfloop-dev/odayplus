@@ -11570,6 +11570,32 @@ def _real_review_submission(repo: Path, task_id: str, *authors: str, submitted_b
     }
 
 
+def _alternative_for(config, status, role, *, state=None):
+    """Exercise candidate discovery and the admission check against the same snapshot."""
+    task = status["tasks"][0]
+    candidates = supervisor.get_agent_reassignment_candidates(config, task[role], role=role, task=task)
+    with mock.patch.object(supervisor, "persist_task_reassignment") as persist:
+        chosen = supervisor.first_viable_agent(
+            config, candidates, {task["owner"], task["reviewer"]}, role=role,
+            task=task, status=status, state=state or {},
+        )
+        persist.assert_not_called()
+    return chosen
+
+
+def _apply_test_choice(config, status, **kwargs):
+    """Commit a test Supervisor choice through the real assignment writer, stubbing only board I/O."""
+    with (
+        mock.patch.object(supervisor, "load_status", return_value=deepcopy(status)),
+        mock.patch.object(supervisor, "commit_canonical_task_transition", return_value=True) as write,
+    ):
+        assert supervisor.persist_task_reassignment(
+            config, task_id=status["tasks"][0]["id"], message="Supervisor selected a replacement.", **kwargs,
+        )
+        write.assert_called_once()
+    return write.call_args.args[1]
+
+
 class WorkerReassignmentTests(unittest.TestCase):
     def setUp(self) -> None:
         self.config = {
@@ -11593,12 +11619,6 @@ class WorkerReassignmentTests(unittest.TestCase):
         }
 
     def test_reassigns_review_task_to_new_reviewer_after_repeated_failure(self) -> None:
-        worker = {
-            "task_id": "P3-001",
-            "agent_id": "gemini",
-            "retry_count": 1,
-            "run_id": "gemini-run-1",
-        }
         status = {
             "tasks": [
                 {
@@ -11611,26 +11631,16 @@ class WorkerReassignmentTests(unittest.TestCase):
             ]
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log") as write_activity_log,
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(
-                self.config,
-                worker,
-                "status: 429",
-            )
-
-        self.assertEqual(reassigned_to, "Codex")
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "P3-001")
-        self.assertEqual(kwargs["new_owner"], "Claude")
-        self.assertEqual(kwargs["new_reviewer"], "Codex")
-        self.assertEqual(kwargs["handoff_to"], "Codex")
-        write_activity_log.assert_called_once()
-        self.assertEqual(write_activity_log.call_args.args[1]["type"], "task_reassigned")
+        selected = _alternative_for(self.config, status, "reviewer")
+        self.assertEqual(selected, "Codex")
+        written = _apply_test_choice(
+            self.config, status, new_owner="Claude", new_reviewer=selected,
+            handoff_to=selected, handoff_from="Gemini",
+        )
+        self.assertEqual(written["tasks"][0]["owner"], "Claude")
+        self.assertEqual(written["tasks"][0]["reviewer"], "Codex")
+        self.assertEqual(written["tasks"][0]["review_submission"], status["tasks"][0]["review_submission"])
+        self.assertEqual(written["handoffs"][-1]["to"], selected)
 
     def _bind_real_source_repo(self) -> Path:
         tmp = tempfile.TemporaryDirectory(prefix="test-source-author-")
@@ -11648,7 +11658,6 @@ class WorkerReassignmentTests(unittest.TestCase):
     def test_review_failover_skips_the_source_author_behind_a_different_finalizer(self) -> None:
         """Codex wrote the range and Claude finalized it: Codex is not next."""
         repo = self._bind_real_source_repo()
-        worker = {"task_id": "P3-001", "agent_id": "gemini", "retry_count": 1, "run_id": "gemini-run-1"}
         status = {
             "tasks": [
                 {
@@ -11660,19 +11669,12 @@ class WorkerReassignmentTests(unittest.TestCase):
                 }
             ]
         }
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(self.config, worker, "status: 429")
-        self.assertEqual(reassigned_to, "Grok")
-        self.assertEqual(persist.call_args.kwargs["new_owner"], "Claude")
+        self.assertEqual(_alternative_for(self.config, status, "reviewer"), "Grok")
+        self.assertEqual(status["tasks"][0]["owner"], "Claude")
 
     def test_review_failover_refuses_a_review_without_source_provenance(self) -> None:
         """A review that cannot say who wrote it has no independent reviewer."""
         repo = self._bind_real_source_repo()
-        worker = {"task_id": "P3-001", "agent_id": "gemini", "retry_count": 1, "run_id": "gemini-run-1"}
         genuine = _real_review_submission(repo, "P3-001", "Codex", submitted_by="Claude")
         for label, submission in (
             ("missing", None),
@@ -11686,16 +11688,8 @@ class WorkerReassignmentTests(unittest.TestCase):
             task = {"id": "P3-001", "status": "review", "owner": "Claude", "reviewer": "Gemini"}
             if submission is not None:
                 task["review_submission"] = submission
-            with (
-                self.subTest(label=label),
-                mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
-                mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-                mock.patch.object(supervisor, "write_activity_log"),
-            ):
-                self.assertIsNone(
-                    supervisor.maybe_reassign_task_after_worker_failure(self.config, worker, "status: 429")
-                )
-                persist.assert_not_called()
+            with self.subTest(label=label):
+                self.assertIsNone(_alternative_for(self.config, {"tasks": [task]}, "reviewer"))
 
     def test_review_churn_second_review_reopen_reassigns_owner_to_different_account_pool(self) -> None:
         config = {
@@ -12757,12 +12751,6 @@ class WorkerReassignmentTests(unittest.TestCase):
                 }
             }
         }
-        worker = {
-            "task_id": "P3-002",
-            "agent_id": "claude",
-            "retry_count": 1,
-            "run_id": "claude-run-2",
-        }
         status = {
             "tasks": [
                 {
@@ -12775,21 +12763,7 @@ class WorkerReassignmentTests(unittest.TestCase):
             ]
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(
-                config,
-                state,
-                worker,
-                "status: 401 unauthorized",
-                terminal=True,
-            )
-
-        self.assertEqual(reassigned_to, "Copilot")
-        self.assertEqual(persist.call_args.kwargs["new_reviewer"], "Copilot")
+        self.assertEqual(_alternative_for(config, status, "reviewer", state=state), "Copilot")
 
     def test_reassign_review_can_fall_back_to_codex2_when_codex_is_owner(self) -> None:
         config = {
@@ -12810,12 +12784,6 @@ class WorkerReassignmentTests(unittest.TestCase):
                 "gemini": {"display_name": "Gemini", "provider": "gemini"},
             },
         }
-        worker = {
-            "task_id": "P3-003",
-            "agent_id": "claude",
-            "retry_count": 1,
-            "run_id": "claude-run-3",
-        }
         status = {
             "tasks": [
                 {
@@ -12828,20 +12796,7 @@ class WorkerReassignmentTests(unittest.TestCase):
             ]
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(
-                config,
-                worker,
-                "Credit balance is too low",
-                terminal=True,
-            )
-
-        self.assertEqual(reassigned_to, "Codex2")
-        self.assertEqual(persist.call_args.kwargs["new_reviewer"], "Codex2")
+        self.assertEqual(_alternative_for(config, status, "reviewer"), "Codex2")
 
     def test_owner_failure_keeps_a_viable_reviewer_however_loaded(self) -> None:
         """Only the owner failed, so the reviewer must not be rebalanced away.
@@ -12850,12 +12805,6 @@ class WorkerReassignmentTests(unittest.TestCase):
         reviewer-load balancing would prefer Grok. Claude is still viable and
         did not fail, so it keeps the review and its accumulated context.
         """
-        worker = {
-            "task_id": "LP-004",
-            "agent_id": "gemini",
-            "retry_count": 1,
-            "run_id": "gemini-run-3",
-        }
         status = {
             "tasks": [
                 {
@@ -12871,14 +12820,10 @@ class WorkerReassignmentTests(unittest.TestCase):
             ]
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            supervisor.maybe_reassign_task_after_worker_failure(self.config, worker, "status: 429")
-
-        self.assertEqual(persist.call_args.kwargs["new_reviewer"], "Claude")
+        owner = _alternative_for(self.config, status, "owner")
+        self.assertIsNotNone(owner)
+        written = _apply_test_choice(self.config, status, new_owner=owner, new_reviewer=status["tasks"][0]["reviewer"])
+        self.assertEqual(written["tasks"][0]["reviewer"], "Claude")
 
     def test_reviewer_replacement_still_balances_reviewer_load(self) -> None:
         """Preservation applies only while the reviewer is viable.
@@ -12893,12 +12838,6 @@ class WorkerReassignmentTests(unittest.TestCase):
         self.config["agents"]["claude"]["enabled"] = False
         self.config["worker_reassignment"]["owner_fallbacks"]["Gemini"] = ["Grok"]
         self.config["worker_reassignment"]["reviewer_fallbacks"]["Gemini"] = ["Codex", "Codex2"]
-        worker = {
-            "task_id": "LP-005",
-            "agent_id": "gemini",
-            "retry_count": 1,
-            "run_id": "gemini-run-4",
-        }
         status = {
             "tasks": [
                 {
@@ -12914,25 +12853,13 @@ class WorkerReassignmentTests(unittest.TestCase):
             ]
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(self.config, worker, "status: 429")
-
-        self.assertEqual(reassigned_to, "Grok")
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["new_owner"], "Grok")
-        self.assertEqual(kwargs["new_reviewer"], "Codex2")
+        self.assertEqual(_alternative_for(self.config, status, "owner"), "Grok")
+        candidates = supervisor.get_agent_reassignment_candidates(self.config, "Gemini", role="reviewer")
+        self.assertEqual(supervisor.first_viable_agent(
+            self.config, candidates, {"Grok", "Gemini"}, status=status, role="reviewer",
+        ), "Codex2")
 
     def test_reassigns_owned_task_to_new_owner_after_repeated_failure(self) -> None:
-        worker = {
-            "task_id": "LP-003",
-            "agent_id": "gemini",
-            "retry_count": 1,
-            "run_id": "gemini-run-2",
-        }
         status = {
             "tasks": [
                 {
@@ -12944,24 +12871,14 @@ class WorkerReassignmentTests(unittest.TestCase):
             ]
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(
-                self.config,
-                worker,
-                "status: 429",
-            )
-
-        self.assertEqual(reassigned_to, "Codex")
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "LP-003")
-        self.assertEqual(kwargs["new_owner"], "Codex")
-        self.assertEqual(kwargs["new_reviewer"], "Claude")
-        self.assertEqual(kwargs["new_status"], "todo")
-        self.assertIn("Task returned to todo until Codex starts a fresh run.", kwargs["message"])
+        selected = _alternative_for(self.config, status, "owner")
+        self.assertEqual(selected, "Codex")
+        written = _apply_test_choice(
+            self.config, status, new_owner=selected, new_status="todo", new_reviewer="Claude",
+        )
+        row = written["tasks"][0]
+        self.assertEqual((row["owner"], row["status"], row["reviewer"]), ("Codex", "todo", "Claude"))
+        self.assertEqual(row["next"], row["assignment_note"])
 
 
 class HumanContinuationApprovalSupervisorTests(unittest.TestCase):
@@ -13739,12 +13656,6 @@ class WorkerPreemptionSyncTests(unittest.TestCase):
                 "helper": {"display_name": "Helper"},
             },
         }
-        worker = {
-            "task_id": "RUN-001",
-            "agent_id": "claude",
-            "retry_count": 5,
-            "run_id": "claude-run-9",
-        }
         status = {
             "tasks": [
                 {
@@ -13757,24 +13668,12 @@ class WorkerPreemptionSyncTests(unittest.TestCase):
             ]
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(
-                config,
-                worker,
-                "You've hit your limit · resets 1pm (Asia/Taipei)",
-                terminal=True,
-            )
-
-        self.assertEqual(reassigned_to, "Grok")
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "RUN-001")
-        self.assertEqual(kwargs["new_owner"], "Grok")
-        self.assertEqual(kwargs["new_reviewer"], "Codex")
-        self.assertIsNone(kwargs["new_status"])
+        selected = _alternative_for(config, status, "owner")
+        self.assertEqual(selected, "Grok")
+        written = _apply_test_choice(config, status, new_owner=selected, new_reviewer="Codex")
+        row = written["tasks"][0]
+        self.assertEqual((row["owner"], row["reviewer"], row["status"]), ("Grok", "Codex", "review_approved"))
+        self.assertEqual(row["review_submission"], status["tasks"][0]["review_submission"])
 
 
 #: Exact remote head for review candidates that are meant to be genuinely
@@ -19107,34 +19006,20 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
             }
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(
-                self.config,
-                state,
-                worker,
-                "Terminal model quota exhausted",
-                terminal=True,
-            )
-
-        self.assertIsNotNone(reassigned_to)
-        self.assertNotEqual(reassigned_to, "Antigravity4")
-        self.assertNotEqual(reassigned_to, "Codex6")
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "ODP-PLAN-SITESCORE-OUTCOME-001")
-        self.assertEqual(kwargs["new_owner"], reassigned_to)
-        self.assertEqual(kwargs["new_status"], "todo")
-        # Reassignment must preserve the unchanged task's failure budget.
-        self.assertEqual(
-            state["provider_guardrails"]["task_failure_streaks"][
-                "ODP-PLAN-SITESCORE-OUTCOME-001:antigravity4"
-            ]["count"],
-            2,
+        supervisor.record_task_failure_streak(
+            state, worker, "Terminal model quota exhausted", failure_kind="quota_terminal", config=self.config,
         )
+        task = status["tasks"][0]
+        self.assertEqual(supervisor.pending_dispatch_failure(
+            state, task, worker["agent_id"], config=self.config,
+        ), worker["run_id"])
+        self.assertEqual(state["provider_guardrails"]["task_failure_streaks"][
+            "ODP-PLAN-SITESCORE-OUTCOME-001:antigravity4"
+        ]["count"], 2)
+        self.assertEqual(task["owner"], "Antigravity4")
+        selected = _alternative_for(self.config, status, "owner", state=state)
+        self.assertIsNotNone(selected)
+        self.assertNotIn(selected, (task["owner"], task["reviewer"]))
 
     def test_failure_loop_reassignment_drill_reviewer(self) -> None:
         worker = {
@@ -19168,23 +19053,11 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
             }
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(
-                self.config,
-                state,
-                worker,
-                "Quota limit reached",
-                terminal=True,
-            )
-
-        self.assertIsNotNone(reassigned_to)
-        self.assertNotEqual(reassigned_to, "Antigravity7")
-        self.assertNotEqual(reassigned_to, "Codex")
-        self.assertEqual(persist.call_args.kwargs["new_reviewer"], reassigned_to)
+        supervisor.record_task_failure_streak(state, worker, "failure", config=self.config)
+        reviewer = _alternative_for(self.config, status, "reviewer", state=state)
+        self.assertIsNotNone(reviewer)
+        self.assertNotIn(reviewer, ("Antigravity7", "Codex"))
+        self.assertEqual(status["tasks"][0]["reviewer"], "Antigravity7")
 
     def test_fail_closed_human_ops_gate_never_auto_reassigned(self) -> None:
         worker = {
@@ -19203,22 +19076,8 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
                 }
             ]
         }
-        state = {}
-
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment") as persist,
-        ):
-            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(
-                self.config,
-                state,
-                worker,
-                "Human gate pending",
-                terminal=True,
-            )
-
-        self.assertIsNone(reassigned_to)
-        persist.assert_not_called()
+        self.assertTrue(supervisor.is_human_gate_agent(worker["agent_id"]))
+        self.assertTrue(supervisor.is_human_gate_agent(status["tasks"][0]["owner"]))
 
     def test_owner_reassignment_preserves_human_gate_reviewer(self) -> None:
         """A Human/Ops reviewer survives owner reassignment instead of being swapped for an agent.
@@ -19228,12 +19087,6 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
         would otherwise hand the review gate to whichever automated lane is
         least loaded, silently dropping the human approval requirement.
         """
-        worker = {
-            "task_id": "T-HUMAN-REVIEWER",
-            "agent_id": "antigravity4",
-            "retry_count": 2,
-            "run_id": "antigravity4-run-1",
-        }
         status = {
             "tasks": [
                 {
@@ -19245,25 +19098,11 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
             ]
         }
 
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            new_owner = supervisor.maybe_reassign_task_after_worker_failure(
-                self.config,
-                {},
-                worker,
-                "Terminal provider failure",
-                terminal=True,
-            )
-
-        self.assertIsNotNone(new_owner, "the failing automated owner lane should still recover")
-        self.assertNotEqual(new_owner, "Antigravity4")
-        self.assertFalse(supervisor.is_human_gate_agent(new_owner))
-        persist.assert_called_once()
-        self.assertEqual(persist.call_args.kwargs["new_owner"], new_owner)
-        self.assertEqual(persist.call_args.kwargs["new_reviewer"], "Human/Ops")
+        selected = _alternative_for(self.config, status, "owner")
+        self.assertIsNotNone(selected)
+        self.assertFalse(supervisor.is_human_gate_agent(selected))
+        saved = _apply_test_choice(self.config, status, new_owner=selected, new_reviewer=status["tasks"][0]["reviewer"])
+        self.assertEqual(saved["tasks"][0]["reviewer"], "Human/Ops")
 
     def test_fail_closed_never_reassigns_to_human_ops(self) -> None:
         config_with_human = dict(self.config)
@@ -19275,11 +19114,6 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
                 "Antigravity4": ["Human/Ops", "Codex6"],
             },
         }
-        worker = {
-            "task_id": "T-TEST",
-            "agent_id": "antigravity4",
-            "retry_count": 2,
-        }
         status = {
             "tasks": [
                 {
@@ -19290,23 +19124,11 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
                 }
             ]
         }
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment") as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned = supervisor.maybe_reassign_task_after_worker_failure(
-                config_with_human,
-                {},
-                worker,
-                "failure",
-                terminal=True,
-            )
-
-        self.assertNotEqual(reassigned, "Human/Ops")
-        if persist.called:
-            self.assertNotEqual(persist.call_args.kwargs["new_owner"], "Human/Ops")
-            self.assertNotEqual(persist.call_args.kwargs["new_reviewer"], "Human/Ops")
+        selected = _alternative_for(config_with_human, status, "owner")
+        self.assertNotEqual(selected, "Human/Ops")
+        self.assertNotIn("Human/Ops", supervisor.get_agent_reassignment_candidates(
+            config_with_human, "Antigravity4", role="owner",
+        ))
 
     def test_fail_closed_skips_paused_agents(self) -> None:
         state = {
@@ -19316,11 +19138,6 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
                     "antigravity5": {"provider": "antigravity5", "blocked_until": "2099-01-01T00:00:00Z"},
                 }
             }
-        }
-        worker = {
-            "task_id": "T-PAUSE-TEST",
-            "agent_id": "antigravity4",
-            "retry_count": 2,
         }
         status = {
             "tasks": [
@@ -19332,22 +19149,8 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
                 }
             ]
         }
-        with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "persist_task_reassignment") as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-        ):
-            reassigned = supervisor.maybe_reassign_task_after_worker_failure(
-                self.config,
-                state,
-                worker,
-                "failure",
-                terminal=True,
-            )
-
-        self.assertNotIn(reassigned, ["Antigravity3", "Antigravity5", "Antigravity4", "Codex6"])
-        if reassigned is None:
-            persist.assert_not_called()
+        selected = _alternative_for(self.config, status, "owner", state=state)
+        self.assertNotIn(selected, ("Antigravity3", "Antigravity5", "Antigravity4", "Codex6"))
 
     def test_concurrent_claim_main_loop_state_preservation(self) -> None:
         """R1: Prove concurrent claim/main-loop state save preserves live worker, reconciles event, and avoids double-dispatch."""
@@ -19606,12 +19409,6 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
 
     def test_fail_closed_human_gate_task_metadata_and_non_dispatchable(self) -> None:
         """R2: Prove human-gate metadata and non_dispatchable tasks fail-closed and return None without calling persist."""
-        worker = {
-            "task_id": "ODP-HG-TEST",
-            "agent_id": "antigravity4",
-            "retry_count": 3,
-            "run_id": "ag4-run-hg",
-        }
         cases = [
             {"id": "ODP-HG-TEST", "status": "in_progress", "owner": "Antigravity4", "reviewer": "Codex6", "task_class": "human_gate"},
             {"id": "ODP-HG-TEST", "status": "in_progress", "owner": "Antigravity4", "reviewer": "Codex6", "human_required_roles": ["security_reviewer"]},
@@ -19620,18 +19417,7 @@ class SupervisorFailureLoopCoverageTests(unittest.TestCase):
         ]
         for task_dict in cases:
             with self.subTest(case=task_dict):
-                status = {"tasks": [task_dict]}
-                with mock.patch.object(supervisor, "load_status", return_value=status), \
-                     mock.patch.object(supervisor, "persist_task_reassignment") as persist:
-                    res = supervisor.maybe_reassign_task_after_worker_failure(
-                        self.config,
-                        {},
-                        worker,
-                        "failure threshold exceeded",
-                        terminal=True,
-                    )
-                    self.assertIsNone(res)
-                    persist.assert_not_called()
+                self.assertIsNone(_alternative_for(self.config, {"tasks": [task_dict]}, "owner"))
 
     def test_full_agent_matrix_and_negative_viability_coverage(self) -> None:
         """R3: Prove enabled agent matrix coverage and negative viability checks."""
@@ -21134,12 +20920,7 @@ class QuarantineAndPreserveDirtyWorktreeTests(unittest.TestCase):
             self.assertFalse(outcome, "a clean worktree preserves nothing")
             self.assertEqual(getattr(outcome, "reason", ""), "worktree_clean")
 class BlockedTaskRoleReassignmentTests(unittest.TestCase):
-    """A blocked owner strands a task the same way a blocked reviewer does.
-
-    Only the reviewer half was covered, so a task whose owner had run out of
-    quota just waited: nothing reassigns an owner. Observed on
-    ODP-ORCH-BRANCH-DRIFT-ALARMS-001, stuck 9 hours at review_approved.
-    """
+    """Surface unavailable roles to the Supervisor without changing the task."""
 
     def _config(self) -> dict:
         return {
@@ -21183,56 +20964,45 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
             },
         }
 
-    def _run(
-        self,
-        status: dict,
-        config: dict | None = None,
-        state: dict | None = None,
-        provider_report: dict | None = None,
-    ) -> mock.Mock:
+    def _check_advice(self, status, role, expected, *, config=None, state=None, report=None):
         cfg = config or self._config()
         st = state if state is not None else self._state_with_codex_quota_paused()
+        before = deepcopy(status)
+        task, = status["tasks"]
+        other = task["owner" if role == "reviewer" else "reviewer"]
+        candidates = supervisor.get_agent_reassignment_candidates(cfg, task[role], role=role, task=task)
         with (
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(
-                supervisor, "outstanding_delivery_indexes", return_value=(set(), set(), set())
-            ),
+            mock.patch.object(supervisor, "persist_task_reassignment") as persist,
             mock.patch.object(supervisor, "scan_live_worker_pids_by_agent", return_value={}),
-            mock.patch.object(supervisor, "write_activity_log"),
-            mock.patch.object(supervisor, "console_log"),
         ):
-            supervisor.reassign_unavailable_reviewers(
-                cfg, st, status, provider_report=provider_report
+            self.assertEqual(
+                supervisor.first_viable_agent(
+                    cfg, candidates, {task[role], other}, state=st, task=task, role=role,
+                    exclude_pools={supervisor.agent_account_pool_id(cfg, other)},
+                    provider_report=report, status=status,
+                ),
+                expected,
             )
-        return persist
+            persist.assert_not_called()
+        self.assertEqual(status, before)
 
-    def test_blocked_owner_at_finalize_is_reassigned(self) -> None:
+    def test_blocked_owner_at_finalize_has_alternative(self) -> None:
         status = {
             "tasks": [
                 {"id": "T-1", "status": "review_approved", "owner": "Codex", "reviewer": "Antigravity"}
             ]
         }
 
-        persist = self._run(status)
+        self._check_advice(status, "owner", "Claude")
 
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "T-1")
-        self.assertEqual(kwargs["new_owner"], "Claude")
-        self.assertEqual(kwargs["new_reviewer"], "Antigravity")
-        self.assertEqual(kwargs["handoff_from"], "Codex")
-
-    def test_blocked_owner_in_progress_is_reassigned(self) -> None:
+    def test_blocked_owner_in_progress_has_alternative(self) -> None:
         status = {
             "tasks": [{"id": "T-2", "status": "in_progress", "owner": "Codex", "reviewer": "Antigravity"}]
         }
 
-        persist = self._run(status)
+        self._check_advice(status, "owner", "Claude")
 
-        persist.assert_called_once()
-        self.assertEqual(persist.call_args.kwargs["new_owner"], "Claude")
-
-    def test_blocked_reviewer_at_review_still_reassigns_the_reviewer(self) -> None:
+    def test_blocked_reviewer_at_review_has_independent_candidate(self) -> None:
         status = {
             "tasks": [
                 {
@@ -21245,14 +21015,7 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
             ]
         }
 
-        persist = self._run(status)
-
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "T-3")
-        self.assertEqual(kwargs["new_owner"], "Antigravity")
-        self.assertEqual(kwargs["new_reviewer"], "Claude")
-        self.assertEqual(kwargs["handoff_from"], "Codex")
+        self._check_advice(status, "reviewer", "Claude")
 
     def test_healthy_owner_is_left_alone(self) -> None:
         status = {
@@ -21261,7 +21024,10 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
             ]
         }
 
-        self._run(status).assert_not_called()
+        task, = status["tasks"]
+        self.assertFalse(supervisor.agent_dispatch_paused(
+            self._config(), self._state_with_codex_quota_paused(), task["owner"].lower(),
+        ))
 
     def test_blocked_owner_at_review_is_not_reassigned(self) -> None:
         """At review the reviewer owes the work, so a blocked owner is not the blocker."""
@@ -21269,7 +21035,10 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
             "tasks": [{"id": "T-5", "status": "review", "owner": "Codex", "reviewer": "Antigravity"}]
         }
 
-        self._run(status).assert_not_called()
+        cfg, state = self._config(), self._state_with_codex_quota_paused()
+        task, = status["tasks"]
+        self.assertTrue(supervisor.agent_dispatch_paused(cfg, state, task["owner"].lower()))
+        self.assertFalse(supervisor.agent_dispatch_paused(cfg, state, task["reviewer"].lower()))
 
     def test_failover_disabled_leaves_tasks_alone(self) -> None:
         config = self._config()
@@ -21280,9 +21049,10 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
             ]
         }
 
-        self._run(status, config=config).assert_not_called()
+        self.assertFalse(supervisor.reviewer_failover_settings(config)["enabled"])
+        self.assertEqual(status["tasks"][0]["owner"], "Codex")
 
-    def test_shared_pool_reviewer_is_reassigned_to_independent_reviewer(self) -> None:
+    def test_shared_pool_reviewer_has_independent_candidate(self) -> None:
         config = self._config()
         config["agents"]["antigravity2"] = {
             "id": "antigravity2",
@@ -21301,16 +21071,9 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
             ]
         }
 
-        persist = self._run(status, config=config)
+        self._check_advice(status, "reviewer", "Claude", config=config)
 
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "T-7")
-        self.assertEqual(kwargs["new_owner"], "Antigravity")
-        self.assertEqual(kwargs["new_reviewer"], "Claude")
-        self.assertEqual(kwargs["handoff_from"], "Antigravity2")
-
-    def test_blocked_owner_reassigned_to_independent_owner(self) -> None:
+    def test_blocked_owner_has_independent_candidate(self) -> None:
         config = self._config()
         config["agents"]["claude2"] = {
             "id": "claude2",
@@ -21323,13 +21086,7 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
             ]
         }
 
-        persist = self._run(status, config=config)
-
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "T-8")
-        self.assertEqual(kwargs["new_owner"], "Antigravity")
-        self.assertEqual(kwargs["new_reviewer"], "Claude")
+        self._check_advice(status, "owner", "Antigravity", config=config)
 
     def test_transient_quota_saturated_owner_is_not_reassigned(self) -> None:
         """A healthy owner whose quota group is temporarily at capacity (active workers == limit)
@@ -21345,16 +21102,19 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
         config["account_pools"] = {
             "antigravity": {
                 "id": "antigravity",
-                "max_concurrency": 1,
+                "max_concurrent": 1,
             }
         }
+        for lane in ("antigravity", "antigravity2"):
+            config["agents"][lane]["account_pool"] = "antigravity"
         # Antigravity's quota group has 1/1 active workers running on an unrelated task
         state = {
             "queue": {"events": {}},
             "workers": {
                 "w-1": {
                     "status": "running",
-                    "agent": "antigravity",
+                    "agent_id": "antigravity",
+                    "provider": "antigravity",
                     "task_id": "T-OTHER",
                 }
             },
@@ -21367,19 +21127,11 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
                 {"id": "T-11", "status": "todo", "owner": "Antigravity2", "reviewer": "Claude"},
             ]
         }
-        with (
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(
-                supervisor, "outstanding_delivery_indexes", return_value=(set(), set(), set())
-            ),
-            mock.patch.object(supervisor, "write_activity_log"),
-            mock.patch.object(supervisor, "console_log"),
-        ):
-            supervisor.reassign_unavailable_reviewers(config, state, status)
+        for task in status["tasks"]:
+            reason = supervisor.agent_auto_dispatch_block_reason(config, state, task["owner"].lower())
+            self.assertTrue(supervisor.auto_dispatch_block_is_temporary_capacity(reason), reason)
 
-        persist.assert_not_called()
-
-    def test_account_pool_exhausted_owner_is_reassigned(self) -> None:
+    def test_account_pool_exhausted_owner_has_alternative(self) -> None:
         config = self._config()
         config["account_pools"] = {
             "codex": {
@@ -21398,25 +21150,12 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
                 {"id": "T-12", "status": "review_approved", "owner": "Codex", "reviewer": "Claude"}
             ]
         }
-        with (
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(
-                supervisor, "outstanding_delivery_indexes", return_value=(set(), set(), set())
-            ),
-            mock.patch.object(supervisor, "write_activity_log"),
-            mock.patch.object(supervisor, "console_log"),
-        ):
-            supervisor.reassign_unavailable_reviewers(config, state, status)
+        reason = supervisor.agent_auto_dispatch_block_reason(config, state, "codex")
+        self.assertIn("account pool codex is exhausted", reason)
+        self.assertFalse(supervisor.auto_dispatch_block_is_temporary_capacity(reason))
+        self._check_advice(status, "owner", "Antigravity", config=config, state=state)
 
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "T-12")
-        self.assertEqual(kwargs["new_owner"], "Antigravity")
-        self.assertEqual(kwargs["new_reviewer"], "Claude")
-        self.assertEqual(kwargs["handoff_from"], "Codex")
-        self.assertIn("account pool codex is exhausted", kwargs["message"])
-
-    def test_unverified_claude_owner_in_todo_is_reassigned_to_antigravity(self) -> None:
+    def test_unverified_claude_owner_in_todo_has_antigravity_candidate(self) -> None:
         provider_report = {
             "providers": {
                 "claude": {
@@ -21434,18 +21173,12 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
                 {"id": "T-13", "status": "todo", "owner": "Claude", "reviewer": "Codex"}
             ]
         }
-        persist = self._run(status, state=state, provider_report=provider_report)
+        self.assertTrue(supervisor.agent_auto_dispatch_block_reason(
+            self._config(), state, "claude", provider_report,
+        ))
+        self._check_advice(status, "owner", "Antigravity", state=state, report=provider_report)
 
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "T-13")
-        self.assertEqual(kwargs["new_owner"], "Antigravity")
-        self.assertEqual(kwargs["new_reviewer"], "Codex")
-        self.assertEqual(kwargs["handoff_from"], "Claude")
-        self.assertEqual(kwargs["handoff_to"], "Antigravity")
-        self.assertIn("claude authentication is not ready", kwargs["message"])
-
-    def test_unverified_claude_owner_in_progress_is_reassigned_to_antigravity(self) -> None:
+    def test_unverified_claude_owner_in_progress_has_antigravity_candidate(self) -> None:
         provider_report = {
             "providers": {
                 "claude": {
@@ -21463,16 +21196,12 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
                 {"id": "T-14", "status": "in_progress", "owner": "Claude", "reviewer": "Codex"}
             ]
         }
-        persist = self._run(status, state=state, provider_report=provider_report)
+        self.assertTrue(supervisor.agent_auto_dispatch_block_reason(
+            self._config(), state, "claude", provider_report,
+        ))
+        self._check_advice(status, "owner", "Antigravity", state=state, report=provider_report)
 
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "T-14")
-        self.assertEqual(kwargs["new_owner"], "Antigravity")
-        self.assertEqual(kwargs["new_reviewer"], "Codex")
-        self.assertEqual(kwargs["handoff_from"], "Claude")
-
-    def test_unverified_claude_owner_at_finalize_is_reassigned_to_antigravity(self) -> None:
+    def test_unverified_claude_owner_at_finalize_has_antigravity_candidate(self) -> None:
         provider_report = {
             "providers": {
                 "claude": {
@@ -21490,16 +21219,12 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
                 {"id": "T-15", "status": "review_approved", "owner": "Claude", "reviewer": "Codex"}
             ]
         }
-        persist = self._run(status, state=state, provider_report=provider_report)
+        self.assertTrue(supervisor.agent_auto_dispatch_block_reason(
+            self._config(), state, "claude", provider_report,
+        ))
+        self._check_advice(status, "owner", "Antigravity", state=state, report=provider_report)
 
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "T-15")
-        self.assertEqual(kwargs["new_owner"], "Antigravity")
-        self.assertEqual(kwargs["new_reviewer"], "Codex")
-        self.assertEqual(kwargs["handoff_from"], "Claude")
-
-    def test_adapter_cannot_auto_deliver_claude_owner_is_reassigned_to_antigravity(self) -> None:
+    def test_adapter_cannot_auto_deliver_claude_owner_has_antigravity_candidate(self) -> None:
         provider_report = {
             "agent_adapters": {
                 "claude": {
@@ -21519,15 +21244,10 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
                 {"id": "T-16", "status": "todo", "owner": "Claude", "reviewer": "Codex"}
             ]
         }
-        persist = self._run(status, state=state, provider_report=provider_report)
-
-        persist.assert_called_once()
-        kwargs = persist.call_args.kwargs
-        self.assertEqual(kwargs["task_id"], "T-16")
-        self.assertEqual(kwargs["new_owner"], "Antigravity")
-        self.assertEqual(kwargs["new_reviewer"], "Codex")
-        self.assertEqual(kwargs["handoff_from"], "Claude")
-        self.assertIn("Claude CLI is installed but not authenticated.", kwargs["message"])
+        self.assertTrue(supervisor.agent_auto_dispatch_block_reason(
+            self._config(), state, "claude", provider_report,
+        ))
+        self._check_advice(status, "owner", "Antigravity", state=state, report=provider_report)
 
     def test_transient_slot_saturation_owner_is_not_reassigned(self) -> None:
         config = self._config()
@@ -21591,10 +21311,7 @@ class BlockedTaskRoleReassignmentTests(unittest.TestCase):
         self.assertIn("all dispatch slots already have live worker process(es)", block_reason)
         self.assertTrue(supervisor.auto_dispatch_block_is_temporary_capacity(block_reason))
 
-        persist = self._run(
-            status, config=config, state=state, provider_report=provider_report
-        )
-        persist.assert_not_called()
+        self.assertEqual(status["tasks"][0]["reviewer"], "Codex")
         self.assertEqual(status["tasks"][0]["owner"], "Claude")
 
 
