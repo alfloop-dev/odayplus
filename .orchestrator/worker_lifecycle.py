@@ -463,7 +463,7 @@ def process_queue(
             continue
         if record.get("status") in {"started", "completed", "failed"}:
             continue
-        if record.get("status") == "retry_backoff":
+        if model_rotation.has_dispatch_cooldown_wait(record):
             next_retry_at = _parse_iso_utc(str(record.get("next_retry_at") or ""))
             if next_retry_at is not None and next_retry_at > datetime.now(UTC):
                 continue
@@ -514,6 +514,12 @@ def process_queue(
                 },
             )
             changed = True
+            continue
+        if retire_legacy_queue_retry(config, state, event, record, task_map.get(event.get("task_id"))):
+            changed = True
+            continue
+        if record.get("status") == "retry_backoff" and not model_rotation.has_dispatch_cooldown_wait(record):
+            # A retained terminal holder must be reconciled, not relaunched.
             continue
         try:
             request = build_request(config, event)

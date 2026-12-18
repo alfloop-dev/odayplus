@@ -7212,6 +7212,46 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
                 supervisor.reconcile_queue_records(self.config, self.state)
                 self.assertEqual(self.state["queue"]["events"]["evt-1"], before)
 
+    def _legacy_queue_retry(self):
+        self._dispatch()
+        self.state["workers"].clear()
+        self.state["queue"]["events"]["evt-1"] = {
+            "status": "retry_backoff", "next_retry_at": "2000-01-01T00:00:00Z", "attempt_count": 1,
+        }
+
+    def test_legacy_queue_timer_cannot_start_a_session_or_replay_after_restart(self):
+        launches = self._launch_spy()
+        self._legacy_queue_retry()
+        supervisor.process_queue(self.config, self.state, self.REPORT)
+        self.assertEqual(launches, [])
+        self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "failed")
+        self._assert_failure_recorded("evt-1")
+        self._persist()
+        self.state = self._tick()
+        self.assertEqual(launches, [])
+        self._assert_failure_recorded("evt-1")
+
+    def test_pruning_a_legacy_timer_keeps_an_existing_receipt(self):
+        launches = self._launch_spy()
+        self._legacy_queue_retry()
+        worker_failure_policy.record_task_failure_streak(
+            self.state, {"task_id": self.TASK_ID, "agent_id": "claude", "run_id": "new-run"},
+            "launch failed", config=self.config)
+        self._set_task(supervisor_retry="new-run")
+        self.assertTrue(supervisor.prune_event_queue(self.config, self.state))
+        self.assertNotIn("evt-1", self.state["queue"]["events"])
+        self._assert_failure_recorded("new-run")
+        self.assertEqual(launches, [])
+
+    def test_prune_does_not_turn_a_failed_launch_into_ready_work(self):
+        launches = self._launch_spy()
+        self._legacy_queue_retry()
+        self.assertTrue(supervisor.prune_event_queue(self.config, self.state))
+        self.assertNotIn("evt-1", self.state["queue"]["events"])
+        self._assert_failure_recorded("evt-1")
+        supervisor.process_queue(self.config, self.state, self.REPORT)
+        self.assertEqual(launches, [])
+
     def test_prelaunch_failure_is_bound_to_the_queued_attempt(self) -> None:
         persist = self._enable_reassignment()
         self._dispatch()

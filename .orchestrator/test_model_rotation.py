@@ -1615,7 +1615,9 @@ class CooldownLifecycleTests(unittest.TestCase):
             mock.patch.object(sv, "replace_event_queue"),
         ):
             self.assertTrue(sv.prune_event_queue(self.config, state))
-        self.assertEqual(record["status"], "queued")
+        self.assertEqual(record["status"], "failed")
+        self.assertNotIn("next_retry_at", record)
+        self.assertNotIn("wait-event", state["queue"]["events"])
 
     def _run_retry_poll(self, task_fields, *, move_at=None):
         task, _, _ = self._queue_context(task_fields)

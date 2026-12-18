@@ -5425,6 +5425,31 @@ def finalize_queue_event_record(config: dict[str, Any], state: dict[str, Any], w
         record["error"] = error
 
 
+def retire_legacy_queue_retry(config, state, event, record, task):
+    """Convert an old failed launch into a Supervisor receipt, never a fresh dispatch.
+
+    Only a verified pre-launch model wait has no failed delivery. Existing run
+    holders are handled by poll_workers, including pending approvals.
+    """
+    if record.get("status") != "retry_backoff" or model_rotation.has_dispatch_cooldown_wait(record):
+        return False
+    event_id = event["event_id"]
+    if queue_event_holders(state, event_id):
+        return False
+    reason = "Legacy launch failed; awaiting Supervisor decision"
+    record.update(status="failed", processed_at=utc_now(), error=reason)
+    record.pop("next_retry_at", None)
+    target = event.get("target_agent") or event.get("agent_id")
+    # Preserve a newer receipt, including one with authorization awaiting use.
+    if task and not pending_dispatch_failure(state, dict(task, supervisor_retry=None), target, config=config):
+        attempt = {
+            "task_id": event.get("task_id"), "queue_event_id": event_id, "agent_id": target,
+            "request_snapshot": {"reason": event.get("reason"), "metadata": {"task": task}},
+        }
+        record_task_failure_streak(state, attempt, reason, failure_kind="capacity_retryable", config=config)
+    return True
+
+
 def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
     events = load_event_queue(config)
     if not events:
@@ -5476,11 +5501,10 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
             changed = True
             continue
 
-        if (
-            not holders
-            and record.get("status") in {"started", "manual_pending", "retry_backoff", "stalled"}
-            and not model_rotation.has_dispatch_cooldown_wait(record)
-        ):
+        if retire_legacy_queue_retry(config, state, event, record, task_map.get(event.get("task_id"))):
+            changed = True
+            continue
+        if not holders and record.get("status") in {"started", "manual_pending", "stalled"}:
             _reset_queue_record_for_redispatch(record, reason="queue record had no worker holding it")
             changed = True
             kept.append(event)
