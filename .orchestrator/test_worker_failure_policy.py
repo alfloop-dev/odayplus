@@ -500,12 +500,12 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
                     mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
                     mock.patch.object(supervisor, "utc_now", return_value=now.isoformat()),
                     mock.patch.object(supervisor, "datetime", Clock),
-                    mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None) as reassign,
-                    mock.patch.object(supervisor, "maybe_trigger_retry_or_fallback") as retry,
                 ):
                     self.assertTrue(supervisor.poll_workers(config, state, provider_report={}))
-                    retry.assert_not_called()
-                    self.assertTrue(reassign.call_args.kwargs["force"])
+                    self.assertEqual(
+                        worker_failure_policy.pending_dispatch_failure(state, task, provider),
+                        worker["run_id"],
+                    )
                     self.assertEqual(worker["status"], "failed")
                     self.assertEqual(worker_failure_policy.record_task_failure_streak(
                         state, worker, banner, failure_kind="quota_terminal"), 0)
@@ -1721,7 +1721,7 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
         state = {"workers": {"run-merge": worker}, "queue": {"events": {"evt-merge": {"status": "started"}}}}
         return worker, state
 
-    def test_interrupted_merge_fence_preserves_and_dispatches_successor(self):
+    def test_interrupted_merge_fence_preserves_and_allows_owner_continuation(self):
         worker, state = self._interrupted_merge_fixture()
         original_head = _git_run(self.worktree, "rev-parse", "HEAD")
         original_merge = _git_run(self.worktree, "rev-parse", "MERGE_HEAD")
@@ -1732,9 +1732,9 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
             settled = worker_failure_policy._settle_fenced_sibling_worker(
                 self.config, state, worker, "antigravity_main", "Individual quota reached")
         self.assertTrue(settled)
-        self.assertEqual(worker["status"], "reassigned")
+        self.assertEqual(worker["status"], "failed")
         self.assertIsNone(worker.get("pending_fence"))
-        self.assertEqual(worker["reassigned_to"], "Codex")
+        self.assertNotIn("reassigned_to", worker)
         self.assertEqual(_git_run(self.worktree, "rev-parse", "HEAD"), original_head)
         self.assertEqual(_git_run(self.worktree, "rev-parse", "MERGE_HEAD"), original_merge)
         self.assertEqual(_git_run(self.worktree, "ls-files", "--stage"), original_index)
@@ -1742,9 +1742,8 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
         self.assertEqual((backup / "git-state/MERGE_HEAD").read_text().strip(), original_merge)
         self.assertTrue((backup / "git-state/index").is_file())
         self.assertEqual((backup / "files/README.md").read_text(), "unfinished owner change\n")
-        request = DeliveryRequest(agent_id="codex", provider="codex", delivery_mode="codex", message="resume",
-                                  task_id="TASK-SIBLING-001", reason="owned_ready_dispatch")
-        ok, error = worker_workspace.prepare_worker_workspace(self.config, state, request, queue_event_id="evt-resume", target_agent="Codex")
+        request = self._owner_request()
+        ok, error = worker_workspace.prepare_worker_workspace(self.config, state, request, queue_event_id="evt-resume", target_agent="Antigravity2")
         self.assertTrue(ok, error)
         self.assertEqual(request.metadata["worktree_continuation"], "sealed_owner_merge")
         self.assertIn("INTERRUPTED MERGE RECOVERY", request.message)
@@ -2604,8 +2603,8 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
         self.assertTrue(ok, error)
         self.assertEqual(request.metadata.get("worktree_continuation"), "sealed_owner_merge")
 
-    def test_sibling_quota_fence_preserves_dirty_worktree_and_authorizes_successor_lease_continuation(self) -> None:
-        """E2E: Sibling worker dirty changes (staged, unstaged, untracked) are backed up, sealed, and handed off to authorized successor via prepare_worker_workspace."""
+    def test_sibling_quota_fence_preserves_dirty_worktree_and_allows_owner_continuation(self) -> None:
+        """E2E: Sibling worker dirty changes (staged, unstaged, untracked) are backed up, sealed, and resumed by the same owner via prepare_worker_workspace."""
         # Create uncommitted staged, unstaged, and untracked work in the sibling's isolated worktree
         staged_file = self.worktree / "staged_impl.py"
         staged_file.write_text("print('staged work')\n", encoding="utf-8")
@@ -2703,62 +2702,50 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
         checksums_file = task_backup_dir / "backup_checksums.sha256"
         self.assertTrue(checksums_file.exists())
 
-        # Sibling was reassigned to Codex outside antigravity_main pool
         sibling = state["workers"]["run-sibling"]
-        self.assertEqual(sibling["status"], "reassigned")
-        self.assertEqual(sibling["reassigned_to"], "Codex")
+        self.assertEqual(sibling["status"], "failed")
+        self.assertNotIn("reassigned_to", sibling)
 
         # Independent worker in claude_main pool was NOT touched
         independent = state["workers"]["run-independent"]
         self.assertEqual(independent["status"], "running")
 
-        # Task in canonical status was reassigned to Codex
         updated_task = worker_failure_policy.canonical_task_record(self.config, "TASK-SIBLING-001")
         self.assertIsNotNone(updated_task)
-        self.assertEqual(updated_task.get("owner"), "Codex")
+        self.assertEqual(updated_task.get("owner"), "Antigravity2")
 
-        # Handoff block recorded with exact provenance and transferred to authorized successor
         handoff_block = state["worker_worktrees"]["handoff_blocks"].get("TASK-SIBLING-001")
         self.assertIsNotNone(handoff_block)
-        self.assertEqual(handoff_block.get("owner"), "Codex")
-        self.assertEqual(handoff_block.get("authorized_successor"), "Codex")
-        self.assertEqual(handoff_block.get("original_owner"), "Antigravity2")
-        self.assertEqual(handoff_block.get("transferred_from"), "Antigravity2")
-        self.assertEqual(handoff_block.get("transferred_to"), "Codex")
+        self.assertEqual(handoff_block.get("owner"), "Antigravity2")
+        self.assertFalse(handoff_block.get("authorized_successor"))
+        self.assertFalse(handoff_block.get("original_owner"))
+        self.assertFalse(handoff_block.get("transferred_from"))
+        self.assertFalse(handoff_block.get("transferred_to"))
         self.assertEqual(handoff_block.get("dirt_fingerprint"), inspection.fingerprint)
         self.assertEqual(handoff_block.get("head_sha"), self.head_sha)
         self.assertEqual(handoff_block.get("workspace_branch"), "task/TASK-SIBLING-001")
         self.assertEqual(handoff_block.get("workspace_path"), str(self.worktree.resolve()))
 
-        # Authorized successor (Codex) enters actual prepare_worker_workspace lease entry
-        successor_request = DeliveryRequest(
-            agent_id="codex",
-            provider="codex",
-            delivery_mode="codex",
-            message="resume work on existing worktree",
-            task_id="TASK-SIBLING-001",
-            reason="owned_ready_dispatch",
-        )
+        owner_request = self._owner_request()
         lease_ok, lease_err = worker_workspace.prepare_worker_workspace(
             self.config,
             state,
-            successor_request,
+            owner_request,
             queue_event_id="evt-sibling-1",
-            target_agent="Codex",
+            target_agent="Antigravity2",
         )
         self.assertTrue(lease_ok, f"prepare_worker_workspace must succeed: {lease_err}")
-        self.assertEqual(successor_request.metadata.get("worktree_continuation"), "sealed_owner_dirt")
-        self.assertEqual(successor_request.metadata.get("workspace_mode"), "isolated_worktree")
-        self.assertEqual(successor_request.metadata.get("workspace_path"), str(self.worktree.resolve()))
+        self.assertEqual(owner_request.metadata.get("worktree_continuation"), "sealed_owner_dirt")
+        self.assertEqual(owner_request.metadata.get("workspace_mode"), "isolated_worktree")
+        self.assertEqual(owner_request.metadata.get("workspace_path"), str(self.worktree.resolve()))
 
-        # Successor completes work, commits, and leaves clean repo
         _git_run(self.worktree, "add", "-A")
         _git_run(self.worktree, "commit", "--quiet", "-m", "TASK-SIBLING-001: complete task implementation")
         clean_inspection = inspect_worktree(self.worktree)
         self.assertEqual(clean_inspection.kind, "clean")
 
     def test_sibling_quota_fence_alive_terminating_dead_ordering(self) -> None:
-        """Ordering: Alive -> terminating (pending fence) -> dead ordering verifies deferred reassignment and settlement."""
+        """Ordering: Alive -> terminating (pending fence) -> dead ordering verifies deferred settlement."""
         dirty_file = self.worktree / "in_progress.py"
         dirty_file.write_text("print('pending dirty')\n", encoding="utf-8")
 
@@ -2841,38 +2828,28 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
             changed = supervisor.poll_workers(self.config, state)
 
         self.assertTrue(changed)
-        self.assertEqual(sibling["status"], "reassigned")
-        self.assertEqual(sibling["reassigned_to"], "Codex")
+        self.assertEqual(sibling["status"], "failed")
+        self.assertNotIn("reassigned_to", sibling)
         self.assertIsNone(sibling.get("pending_fence"))
 
-        # Task in canonical status now reassigned to Codex
         task_after_death = worker_failure_policy.canonical_task_record(self.config, "TASK-SIBLING-001")
-        self.assertEqual(task_after_death.get("owner"), "Codex")
+        self.assertEqual(task_after_death.get("owner"), "Antigravity2")
 
-        # Handoff block created and transferred to Codex
         handoff_block = state["worker_worktrees"]["handoff_blocks"].get("TASK-SIBLING-001")
         self.assertIsNotNone(handoff_block)
-        self.assertEqual(handoff_block.get("owner"), "Codex")
-        self.assertEqual(handoff_block.get("authorized_successor"), "Codex")
+        self.assertEqual(handoff_block.get("owner"), "Antigravity2")
+        self.assertFalse(handoff_block.get("authorized_successor"))
 
         # Queue event finalized
-        self.assertEqual(state["queue"]["events"]["evt-sibling-1"]["status"], "completed")
+        self.assertEqual(state["queue"]["events"]["evt-sibling-1"]["status"], "failed")
 
-        # Successor Codex can now lease via prepare_worker_workspace
-        successor_request = DeliveryRequest(
-            agent_id="codex",
-            provider="codex",
-            delivery_mode="codex",
-            message="resume work",
-            task_id="TASK-SIBLING-001",
-            reason="owned_ready_dispatch",
-        )
+        owner_request = self._owner_request()
         lease_ok, lease_err = worker_workspace.prepare_worker_workspace(
             self.config,
             state,
-            successor_request,
+            owner_request,
             queue_event_id="evt-sibling-1",
-            target_agent="Codex",
+            target_agent="Antigravity2",
         )
         self.assertTrue(lease_ok, f"prepare_worker_workspace must succeed: {lease_err}")
 
@@ -3039,26 +3016,25 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
             changed = supervisor.poll_workers(self.config, state)
 
         self.assertTrue(changed)
-        self.assertEqual(sibling["status"], "reassigned")
-        self.assertEqual(sibling["reassigned_to"], "Codex")
+        self.assertEqual(sibling["status"], "failed")
+        self.assertNotIn("reassigned_to", sibling)
         self.assertIsNone(sibling.get("pending_fence"))
 
-        # Handoff block now exists and is transferred to Codex
         handoff_block = state["worker_worktrees"]["handoff_blocks"].get("TASK-SIBLING-001")
         self.assertIsNotNone(handoff_block)
-        self.assertEqual(handoff_block.get("owner"), "Codex")
-        self.assertEqual(handoff_block.get("authorized_successor"), "Codex")
+        self.assertEqual(handoff_block.get("owner"), "Antigravity2")
+        self.assertFalse(handoff_block.get("authorized_successor"))
 
-        # Successor Codex can now lease successfully
+        owner_request = self._owner_request()
         lease_ok, lease_err = worker_workspace.prepare_worker_workspace(
             self.config,
             state,
-            successor_request,
-            queue_event_id="evt-codex-2",
-            target_agent="Codex",
+            owner_request,
+            queue_event_id="evt-owner-2",
+            target_agent="Antigravity2",
         )
-        self.assertTrue(lease_ok, f"Successor lease must succeed after repair: {lease_err}")
-        self.assertEqual(successor_request.metadata.get("worktree_continuation"), "sealed_owner_dirt")
+        self.assertTrue(lease_ok, f"Owner lease must succeed after repair: {lease_err}")
+        self.assertEqual(owner_request.metadata.get("worktree_continuation"), "sealed_owner_dirt")
 
     def test_authorized_successor_refuses_foreign_agent_or_unauthorized_owner(self) -> None:
         """Negative: Foreign agent cannot claim an authorized successor dirty worktree lease."""
@@ -3401,8 +3377,7 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
         quota_reason = "ERROR: Free daily quota has been reached."
 
         with mock.patch.object(supervisor, "pid_is_alive", return_value=False), \
-             mock.patch.object(supervisor, "terminate_worker_pid", return_value=True), \
-             mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None):
+             mock.patch.object(supervisor, "terminate_worker_pid", return_value=True):
             fenced = worker_failure_policy.fence_account_pool_workers(
                 self.config, state, state["workers"]["run-trigger"], quota_reason
             )
@@ -3451,8 +3426,7 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
         )
         self.assertTrue(lease_ok, f"Original owner prepare_worker_workspace must succeed: {lease_err}")
 
-    def test_sibling_quota_fence_clean_worktree_reassigns_without_handoff_seal(self) -> None:
-        """Clean worktree: Sibling worker with clean worktree reassigns normally without creating a handoff seal."""
+    def test_clean_fence_permits_explicit_assignment_without_handoff_seal(self) -> None:
         clean_inspection = inspect_worktree(self.worktree)
         self.assertEqual(clean_inspection.kind, "clean")
 
@@ -3501,8 +3475,15 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
 
         self.assertEqual(fenced, 1)
         sibling = state["workers"]["run-sibling"]
-        self.assertEqual(sibling["status"], "reassigned")
-        self.assertEqual(sibling["reassigned_to"], "Codex")
+        self.assertEqual(sibling["status"], "failed")
+        self.assertNotIn("reassigned_to", sibling)
+        task = worker_failure_policy.canonical_task_record(self.config, sibling["task_id"])
+        self.assertEqual(task["owner"], "Antigravity2")
+        with mock.patch("status_transition.sync_status_pipeline", return_value=True):
+            self.assertTrue(worker_failure_policy.persist_task_reassignment(
+                self.config, task_id=sibling["task_id"], new_owner="Codex",
+                new_reviewer=task["reviewer"], message="Supervisor selected a new owner",
+            ))
 
         # No handoff block created because worktree was clean
         self.assertNotIn("TASK-SIBLING-001", state.get("worker_worktrees", {}).get("handoff_blocks", {}))
@@ -3565,18 +3546,14 @@ class QuotaSiblingFencingDirtyHandoffTests(unittest.TestCase):
             "run_id": None,
             "retry_count": 0,
         }
-        with mock.patch.object(supervisor, "sync_status_pipeline", return_value=True), \
-             mock.patch("status_transition.sync_status_pipeline", return_value=True):
-            successor = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                self.config,
-                state,
-                failure_worker,
-                "ERROR: Free daily quota has been reached.",
-                terminal=True,
-                force=True,
-            )
-
-        self.assertEqual(successor, "Codex")
+        self.assertEqual(worker_failure_policy.record_task_failure_streak(
+            state, failure_worker, "Daily quota reached", failure_kind="quota_terminal", config=self.config,
+        ), 0)
+        self.assertEqual(worker_failure_policy.pending_dispatch_failure(
+            state, {"id": failure_worker["task_id"], "owner": "Antigravity2"}, "antigravity2",
+        ), "evt-failed-dispatch")
+        self.assertEqual(worker_failure_policy.canonical_task_record(
+            self.config, failure_worker["task_id"])["owner"], "Antigravity2")
         after_block = state["worker_worktrees"]["handoff_blocks"]["TASK-SIBLING-001"]
         # Crucial check: Handoff block owner MUST NOT be rewritten to Codex
         self.assertEqual(after_block["owner"], "Claude")
@@ -3719,29 +3696,21 @@ while True:
                 # Now writer is dead, poll_workers should settle the sibling
                 changed2 = supervisor.poll_workers(self.config, state)
                 self.assertTrue(changed2)
-                self.assertEqual(sibling["status"], "reassigned")
-                self.assertEqual(sibling["reassigned_to"], "Codex")
+                self.assertEqual(sibling["status"], "failed")
+                self.assertNotIn("reassigned_to", sibling)
                 self.assertIsNone(sibling.get("pending_fence"))
                 self.assertIn("TASK-SIBLING-001", state.get("worker_worktrees", {}).get("handoff_blocks", {}))
 
-                # Successor Codex can now lease workspace
-                successor_request = DeliveryRequest(
-                    agent_id="codex",
-                    provider="codex",
-                    delivery_mode="codex",
-                    message="resume after writer stopped",
-                    task_id="TASK-SIBLING-001",
-                    reason="owned_ready_dispatch",
-                )
+                owner_request = self._owner_request()
                 lease_ok, lease_err = worker_workspace.prepare_worker_workspace(
                     self.config,
                     state,
-                    successor_request,
-                    queue_event_id="evt-codex-lease",
-                    target_agent="Codex",
+                    owner_request,
+                    queue_event_id="evt-owner-lease",
+                    target_agent="Antigravity2",
                 )
-                self.assertTrue(lease_ok, f"Successor lease must succeed: {lease_err}")
-                self.assertEqual(successor_request.metadata.get("worktree_continuation"), "sealed_owner_dirt")
+                self.assertTrue(lease_ok, f"Owner lease must succeed: {lease_err}")
+                self.assertEqual(owner_request.metadata.get("worktree_continuation"), "sealed_owner_dirt")
 
                 content = readme.read_text(encoding="utf-8")
                 self.assertIn("uncommitted original owner work", content)
@@ -3815,25 +3784,18 @@ while True:
             # First poll after repair
             changed = supervisor.poll_workers(self.config, state, provider_report={})
             self.assertTrue(changed)
-            self.assertEqual(sibling["status"], "reassigned")
+            self.assertEqual(sibling["status"], "failed")
             self.assertIsNone(sibling.get("pending_fence"))
             self.assertIsNotNone(state["worker_worktrees"]["handoff_blocks"].get(sibling["task_id"]))
 
-            owner_request = DeliveryRequest(
-                agent_id="codex",
-                provider="codex",
-                delivery_mode="codex",
-                message="resume preserved task",
-                task_id=sibling["task_id"],
-                reason="owned_ready_dispatch",
-            )
+            owner_request = self._owner_request()
             lease_ok, lease_error = worker_workspace.prepare_worker_workspace(
-                self.config, state, owner_request, queue_event_id="evt-boot-probe-owner", target_agent="Codex"
+                self.config, state, owner_request, queue_event_id="evt-boot-probe-owner", target_agent="Antigravity2"
             )
             self.assertTrue(lease_ok, f"Lease failed: {lease_error}")
             self.assertEqual(owner_request.metadata.get("worktree_continuation"), "sealed_owner_dirt")
 
-    def test_cleared_fence_survives_save_load_merge_and_successor_continues(self) -> None:
+    def test_cleared_fence_survives_save_load_merge_and_owner_continues(self) -> None:
         """Regression: pending_fence cleared by settlement must not be resurrected
         by the production save/load merge.  After save→reload, the successor must
         still obtain a valid sealed_owner_dirt lease without the fence being
@@ -3889,7 +3851,7 @@ while True:
                 self.config, state, trigger, "ERROR: Free daily quota has been reached."
             )
         self.assertEqual(fenced, 1)
-        self.assertEqual(sibling["status"], "reassigned")
+        self.assertEqual(sibling["status"], "failed")
         # pending_fence must be cleared (None sentinel, not absent)
         self.assertIsNone(sibling.get("pending_fence"))
         self.assertIn("pending_fence", sibling, "pending_fence must be present as None sentinel, not popped")
@@ -3910,7 +3872,7 @@ while True:
 
         # Full save/load cycle: verify the merged state file content directly.
         # (After reload, the terminal worker is correctly pruned by
-        # prune_worker_records since its queue event is completed. We verify
+        # prune_worker_records since its queue event is terminal. We verify
         # the merge produced the correct disk content before pruning.)
         state_path = Path(self.config["paths"]["state_file"])
         # Write queue events to JSONL for save_runtime_state.
@@ -3940,35 +3902,15 @@ while True:
             f"After save, pending_fence was resurrected in state file: {saved_sibling.get('pending_fence')}"
         )
 
-        # Successor lease must succeed using the settled in-memory state.
-        successor_request = DeliveryRequest(
-            agent_id="codex",
-            provider="codex",
-            delivery_mode="codex",
-            message="resume after fence cleared and reloaded",
-            task_id=sibling["task_id"],
-            reason="owned_ready_dispatch",
-        )
+        owner_request = self._owner_request()
         lease_ok, lease_err = worker_workspace.prepare_worker_workspace(
-            self.config, state, successor_request,
-            queue_event_id="evt-fence-regression-successor", target_agent="Codex"
+            self.config, state, owner_request,
+            queue_event_id="evt-fence-regression-successor", target_agent="Antigravity2"
         )
-        self.assertTrue(lease_ok, f"Successor lease failed after fence clearance: {lease_err}")
-        self.assertEqual(successor_request.metadata.get("worktree_continuation"), "sealed_owner_dirt")
+        self.assertTrue(lease_ok, f"Owner lease failed after fence clearance: {lease_err}")
+        self.assertEqual(owner_request.metadata.get("worktree_continuation"), "sealed_owner_dirt")
 
-    def test_seal_transfer_refuses_while_writers_alive(self) -> None:
-        """Regression: `maybe_reassign_...` must not move the seal with live writers.
-
-        This covers the seal-transfer guard inside `maybe_reassign_task_after_worker_failure`
-        for any caller that reaches it with writers still running. It deliberately
-        does NOT describe the quota-trigger path: on that path the canonical owner
-        must not move at all, which
-        `test_quota_trigger_fences_itself_while_its_own_writers_are_alive` asserts
-        against the real `poll_workers` branch. Reading the assertion below as the
-        quota-path invariant is what let the defect survive six review rounds --
-        reassignment happening here is this helper's behaviour, not a statement
-        that quota handling may reassign.
-        """
+    def test_live_writer_defers_settlement_and_keeps_seal(self) -> None:
         dirty = self.worktree / "trigger_writer_probe.py"
         dirty.write_text("print('original writer still running')\n", encoding="utf-8")
         _git_run(self.worktree, "add", "trigger_writer_probe.py")
@@ -4011,43 +3953,15 @@ while True:
             },
         }
 
-        # Simulate writers that refuse to die: writer_writers_are_alive always True.
-        with mock.patch.object(
-            worker_failure_policy, "worker_writers_are_alive", return_value=True
-        ), mock.patch.object(
-            worker_failure_policy, "terminate_worker_writers", return_value=False
-        ), mock.patch.object(
-            supervisor, "sync_status_pipeline", return_value=True
-        ), mock.patch(
-            "status_transition.sync_status_pipeline", return_value=True
-        ):
-            reassigned_to = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                self.config,
-                state,
-                trigger,
-                "ERROR: quota exhausted",
-                terminal=True,
-                force=True,
-            )
-
-        self.assertIsNotNone(
-            reassigned_to,
-            "This helper still selects a successor; deferring the canonical change "
-            "is the caller's job on the quota path, not this function's",
-        )
-        handoff_block = state["worker_worktrees"]["handoff_blocks"].get("TASK-SIBLING-001")
-        self.assertIsNotNone(handoff_block)
-        # Seal must NOT be transferred to the new owner when writers are alive.
-        self.assertNotEqual(
-            handoff_block.get("authorized_successor"), reassigned_to,
-            "Seal must not be transferred while original writers are alive"
-        )
-        self.assertTrue(
-            handoff_block.get("handoff_deferred_writer_alive"),
-            "Handoff block must record that transfer was deferred due to alive writers"
-        )
-        # Original owner must still hold the seal.
-        self.assertEqual(handoff_block.get("owner"), "Antigravity")
+        with mock.patch.object(worker_failure_policy, "worker_writers_are_alive", return_value=True):
+            self.assertFalse(worker_failure_policy._settle_fenced_sibling_worker(
+                self.config, state, trigger, "antigravity_main", "Quota exhausted"))
+        self.assertTrue(trigger["pending_fence"])
+        seal = state["worker_worktrees"]["handoff_blocks"][trigger["task_id"]]
+        self.assertFalse(seal.get("authorized_successor"))
+        self.assertEqual(seal["owner"], "Antigravity")
+        self.assertEqual(worker_failure_policy.canonical_task_record(
+            self.config, trigger["task_id"])["owner"], "Antigravity")
 
     def test_quota_trigger_fences_itself_while_its_own_writers_are_alive(self) -> None:
         """Regression: the quota-triggering run must fence itself, not hand off.
@@ -4132,8 +4046,7 @@ while True:
             "No seal may be granted to a successor while the original writers run",
         )
 
-    def test_seal_transfer_succeeds_when_writers_verified_stopped(self) -> None:
-        """Regression: seal transfer proceeds normally when all writers are confirmed dead."""
+    def test_stopped_writers_allow_resealing_without_implicit_transfer(self) -> None:
         dirty = self.worktree / "writer_stopped_probe.py"
         dirty.write_text("print('writer will be stopped')\n", encoding="utf-8")
         _git_run(self.worktree, "add", "writer_stopped_probe.py")
@@ -4176,30 +4089,16 @@ while True:
             },
         }
 
-        with mock.patch.object(
-            worker_failure_policy, "worker_writers_are_alive", return_value=False
-        ), mock.patch.object(
-            supervisor, "sync_status_pipeline", return_value=True
-        ), mock.patch(
-            "status_transition.sync_status_pipeline", return_value=True
-        ):
-            reassigned_to = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                self.config,
-                state,
-                trigger,
-                "ERROR: quota exhausted",
-                terminal=True,
-                force=True,
-            )
-
-        self.assertIsNotNone(reassigned_to)
-        handoff_block = state["worker_worktrees"]["handoff_blocks"].get("TASK-SIBLING-001")
-        self.assertIsNotNone(handoff_block)
-        # Seal MUST be transferred when writers are confirmed dead.
-        self.assertEqual(handoff_block.get("authorized_successor"), reassigned_to)
-        self.assertEqual(handoff_block.get("owner"), reassigned_to)
-        self.assertTrue(handoff_block.get("writers_verified_stopped"))
-        self.assertIsNone(handoff_block.get("handoff_deferred_writer_alive"))
+        with mock.patch.object(worker_failure_policy, "worker_writers_are_alive", return_value=False):
+            self.assertTrue(worker_failure_policy._settle_fenced_sibling_worker(
+                self.config, state, trigger, "antigravity_main", "Quota exhausted"))
+        self.assertEqual(trigger["status"], "failed")
+        self.assertIsNone(trigger["pending_fence"])
+        seal = state["worker_worktrees"]["handoff_blocks"][trigger["task_id"]]
+        self.assertEqual(seal["owner"], "Antigravity")
+        self.assertFalse(seal.get("authorized_successor"))
+        self.assertEqual(seal["dirt_fingerprint"], inspect_worktree(self.worktree).fingerprint)
+        self.assertEqual(seal["source_run_id"], trigger["run_id"])
 
     def test_handoff_authorization_persists_atomically_with_actor_change(self) -> None:
         """Regression: handoff authorization must be committed atomically with
@@ -4248,23 +4147,17 @@ while True:
             },
         }
 
-        with mock.patch.object(
-            worker_failure_policy, "worker_writers_are_alive", return_value=False
-        ), mock.patch.object(
-            supervisor, "sync_status_pipeline", return_value=True
-        ), mock.patch(
-            "status_transition.sync_status_pipeline", return_value=True
-        ):
-            reassigned_to = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                self.config,
-                state,
-                trigger,
-                "ERROR: quota exhausted",
-                terminal=True,
-                force=True,
-            )
-
-        self.assertIsNotNone(reassigned_to)
+        reassigned_to = "Codex"
+        task = worker_failure_policy.canonical_task_record(self.config, trigger["task_id"])
+        authorization = dict(state["worker_worktrees"]["handoff_blocks"][trigger["task_id"]],
+                             transferred_from=task["owner"], authorized_successor=reassigned_to,
+                             dirt_fingerprint=inspect_worktree(self.worktree).fingerprint)
+        with mock.patch("status_transition.sync_status_pipeline", return_value=True):
+            self.assertTrue(worker_failure_policy.persist_task_reassignment(
+                self.config, task_id=trigger["task_id"], new_owner=reassigned_to,
+                new_reviewer=task["reviewer"], message="Supervisor authorized handoff",
+                task_updates={"handoff_authorization": authorization},
+            ))
 
         # Read the canonical task record after the reassignment was persisted.
         canonical = worker_failure_policy.canonical_task_record(self.config, "TASK-SIBLING-001")
@@ -4819,11 +4712,7 @@ class AgyBackgroundExitRecoveryTests(unittest.TestCase):
         finally:
             tmpdir.cleanup()
 
-    def test_two_due_retries_persist_handoffs_before_another_tick(self) -> None:
-        from datetime import UTC, datetime
-
-        from adapters.base import DeliveryResult
-
+    def test_legacy_due_retries_cannot_start_children_across_restart(self) -> None:
         self.config['paths'].update(state_file=str(Path(self.tmpdir.name) / 'state.json'),
                                     event_queue=str(Path(self.tmpdir.name) / 'queue.jsonl'),
                                     approval_queue=str(Path(self.tmpdir.name) / 'approvals.json'))
@@ -4845,6 +4734,10 @@ class AgyBackgroundExitRecoveryTests(unittest.TestCase):
                 'status': 'retry_backoff', 'retry_count': 1, 'attempt_count': 1,
                 'next_retry_at': '2000-01-01T00:00:00Z',
             }
+            state.setdefault("queue", {}).setdefault("events", {})[event_id] = {
+                "status": "retry_backoff", "run_id": f"parent-{index}", "lease_owner": f"parent-{index}",
+                "task_id": request.task_id, "attempt_count": 1,
+            }
         with (
             mock.patch.object(supervisor, 'build_adapter') as adapter,
             mock.patch.object(supervisor, 'provider_auth_identity_hash', return_value='fixture'),
@@ -4853,26 +4746,19 @@ class AgyBackgroundExitRecoveryTests(unittest.TestCase):
             mock.patch.object(supervisor, 'record_worker_runtime_measurement'),
             mock.patch.object(supervisor, 'load_status', return_value=board),
         ):
-            adapter.return_value.deliver.side_effect = [
-                DeliveryResult(ok=True, adapter='antigravity', mode='antigravity', target='fixture',
-                               auto_delivered=True, manual_confirmation_required=False,
-                               run_id=f'child-{index}') for index in range(2)]
-            self.assertTrue(supervisor.retry_due_workers(self.config, state, {}, datetime.now(UTC)))
-            # Read the file written during child launch, before any outer tick save.
-            persisted = json.loads(Path(self.config['paths']['state_file']).read_text())
-            for index in range(2):
-                parent = persisted['workers'][f'parent-{index}']
-                self.assertEqual(parent['status'], 'retried')
-                self.assertEqual(parent['superseded_by_run_id'], f'child-{index}')
-                self.assertIsNone(parent['next_retry_at'])
-                self.assertEqual(persisted['workers'][f'child-{index}']['retry_count'], 1)
-            state = runtime_state.load_runtime_state(self.config)
-            for _ in range(3):
-                self.assertFalse(supervisor.retry_due_workers(self.config, state, {}, datetime.now(UTC)))
-            self.assertEqual(adapter.return_value.deliver.call_count, 2)
+            self.status_file.write_text(json.dumps(board), encoding="utf-8")
+            with mock.patch.object(supervisor, 'load_approval_state', return_value={'pending': [], 'history': []}):
+                for _ in range(3):
+                    supervisor.poll_workers(self.config, state, {})
+                    runtime_state.save_runtime_state(self.config, state)
+                    state = runtime_state.load_runtime_state(self.config)
+                    adapter.assert_not_called()
+                    for index, task in enumerate(board["tasks"]):
+                        self.assertEqual(worker_failure_policy.pending_dispatch_failure(
+                            state, task, "antigravity", config=self.config,
+                        ), f"parent-{index}")
 
-    def test_real_retry_replacements_exhaust_across_aliases_and_restart(self) -> None:
-        from datetime import UTC, datetime, timedelta
+    def test_real_launch_receipts_survive_alias_changes_and_restart(self) -> None:
         from types import SimpleNamespace
 
         from adapters.base import DeliveryResult
@@ -4894,7 +4780,6 @@ class AgyBackgroundExitRecoveryTests(unittest.TestCase):
         private_detail = 'provider-output-fixture-only'
         reason = f'agy background lifecycle interrupted: command_exit_unknown {private_detail}'
         deliveries = []
-        backoff_summaries = []
 
         def deliver(request, mode):
             deliveries.append(request.agent_id)
@@ -4902,11 +4787,6 @@ class AgyBackgroundExitRecoveryTests(unittest.TestCase):
                                   target='fixture', auto_delivered=mode != 'file_inbox',
                                   manual_confirmation_required=mode == 'file_inbox',
                                   run_id=f'run-{len(deliveries)}')
-
-        def persist(_config, **kwargs):
-            task.update(owner=kwargs['new_owner'], reviewer=kwargs['new_reviewer'],
-                        status=kwargs.get('new_status') or task['status'])
-            return True
 
         with (
             mock.patch.object(supervisor, 'build_adapter', side_effect=lambda mode, **kw:
@@ -4916,91 +4796,47 @@ class AgyBackgroundExitRecoveryTests(unittest.TestCase):
             mock.patch.object(supervisor, 'write_activity_log') as activity,
             mock.patch.object(supervisor, 'record_worker_runtime_measurement'),
             mock.patch.object(supervisor, 'load_status', return_value={'tasks': [task]}),
-            mock.patch.object(supervisor, 'persist_task_reassignment', side_effect=persist),
-            mock.patch.object(supervisor, 'get_agent_reassignment_candidates',
-                              return_value=['Antigravity', 'Antigravity2', 'Antigravity3']),
         ):
             for alias in aliases:
-                self.assertEqual(task['owner'].lower(), alias)
+                task["owner"] = alias.capitalize()
+                task.pop("supervisor_retry", None)
+                self.assertIsNone(worker_failure_policy.pending_dispatch_failure(
+                    state, task, alias, config=self.config))
                 task['status'] = 'in_progress'
                 request = DeliveryRequest(agent_id=alias, provider='antigravity',
                                           delivery_mode='antigravity', message='fixture',
-                                          task_id=task['id'], reason='owned_in_progress_dispatch')
+                                          task_id=task["id"], reason="owned_in_progress_dispatch",
+                                          metadata={"task": dict(task)})
                 ok, run_id, _ = supervisor.start_worker_for_request(
                     self.config, state, {}, request, queue_event_id=f'event-{alias}',
                     attempt_count=1, event_id_for_log=None)
                 self.assertTrue(ok)
-                for generation in range(3):
-                    worker = state['workers'][run_id]
-                    self.assertEqual(worker['retry_count'], generation)
-                    worker_failure_policy.record_task_failure_streak(
-                        state, worker, reason, failure_kind='interrupted')
-                    outcome = supervisor.maybe_trigger_retry_or_fallback(
-                        self.config, state, {}, worker, reason)
-                    worker = state['workers'][run_id]
-                    if generation < 2:
-                        self.assertEqual(outcome, (True, True))
-                        self.assertEqual(worker['status'], 'retry_backoff')
-                        backoff_summaries.append(worker['last_error'])
-                        # A supervisor restart must not give the next run a fresh budget.
-                        state = json.loads(json.dumps(state))
-                        self.assertTrue(supervisor.retry_due_workers(
-                            self.config, state, {}, datetime.now(UTC) + timedelta(days=1)))
-                        parent = state['workers'][run_id]
-                        self.assertEqual(parent['status'], 'retried')
-                        run_id = parent['superseded_by_run_id']
-                    elif alias != aliases[-1]:
-                        self.assertEqual(outcome, (True, True))
-                        self.assertEqual(worker['status'], 'reassigned')
-                    else:
-                        self.assertEqual(outcome, (True, True))
-                        self.assertEqual(worker['status'], 'fallback')
-                        fallback_id = worker['fallback_run_id']
-                        self.assertEqual(state['workers'][fallback_id]['retry_count'], 2)
-                        self.assertEqual(state['workers'][fallback_id]['status'], 'manual_pending')
-                self.assertEqual(len(deliveries), 3 * (aliases.index(alias) + 1) + (alias == aliases[-1]))
-            self.assertFalse(supervisor.retry_due_workers(
-                self.config, state, {}, datetime.now(UTC) + timedelta(days=1)))
-            retry_events = [
-                call.args[1] for call in activity.call_args_list
-                if call.args[1].get('type') == 'worker_retry_scheduled'
-            ]
-            fallback_events = [
-                call.args[1] for call in activity.call_args_list
-                if call.args[1].get('type') == 'worker_fallback_started'
-            ]
-            self.assertEqual(len(retry_events), 6)
-            self.assertEqual(len(fallback_events), 1)
-            self.assertNotIn(private_detail, json.dumps([
-                *backoff_summaries,
-                *(event['message'] for event in retry_events + fallback_events),
-            ]))
-            self.assertEqual({event['failure_kind'] for event in retry_events}, {'interrupted'})
-            report = {'agent_adapters': {alias: {'can_auto_deliver': True,
-                                                'delivery_mode': 'antigravity'} for alias in aliases}}
-            fresh_inbox = {**state['workers'][fallback_id], 'retry_count': 0}
-            self.assertTrue(supervisor.manual_pending_inbox_can_auto_redeliver(
-                self.config, state, report, fresh_inbox))
-            persisted = json.loads(Path(self.config['paths']['state_file']).read_text())
-            self.assertEqual(persisted['workers'][run_id]['status'], 'fallback')
-            self.assertEqual(persisted['workers'][run_id]['fallback_run_id'], fallback_id)
-            # Exercise deployed poll -> inbox recovery -> queue repeatedly with
-            # actual save/reload (which replaces nested state dictionaries).
-            with mock.patch.object(supervisor, 'load_approval_state', return_value={'pending': [], 'history': []}):
-                for _ in range(3):
-                    supervisor.poll_workers(self.config, state, report)
-                    supervisor.process_queue(self.config, state, report)
-                    runtime_state.save_runtime_state(self.config, state)
-                    state = runtime_state.load_runtime_state(self.config)
-                    self.assertEqual(state['workers'][fallback_id]['status'], 'manual_pending')
-                    self.assertEqual(state['workers'][run_id]['status'], 'fallback')
-                    self.assertEqual(len(deliveries), 10)
-        self.assertEqual(deliveries, [alias for alias in aliases for _ in range(3)] + [aliases[-1]])
-        streaks = state['provider_guardrails']['task_failure_streaks']
-        self.assertEqual([streaks[f"{task['id']}:{alias}"]['count'] for alias in aliases], [3, 3, 3])
+                worker = state["workers"][run_id]
+                worker_failure_policy.record_task_failure_streak(
+                    state, worker, reason, failure_kind="interrupted", config=self.config)
+                worker["status"] = "failed"
+                supervisor.finalize_queue_event_record(self.config, state, worker, "failed")
+                runtime_state.save_runtime_state(self.config, state)
+                state = runtime_state.load_runtime_state(self.config)
+                for proof in (None, "unrelated", run_id):
+                    task["supervisor_retry"] = proof
+                    pending = worker_failure_policy.pending_dispatch_failure(
+                        state, task, alias, config=self.config)
+                    self.assertEqual(pending, None if proof == run_id else run_id)
+                self.assertNotIn(private_detail, str(activity.call_args_list))
+            self.assertEqual(deliveries, aliases)
+            for n, alias in enumerate(aliases, start=1):
+                task.update(owner=alias.capitalize(), supervisor_retry=None)
+                self.assertEqual(worker_failure_policy.pending_dispatch_failure(
+                    state, task, alias, config=self.config), f"run-{n}")
+                task["supervisor_retry"] = f"run-{n}"
+                worker_failure_policy.acknowledge_dispatched_retry(state, task, alias, config=self.config)
+                receipt = state["provider_guardrails"]["task_failure_streaks"][f"{task['id']}:{alias}"]
+                self.assertNotIn("failure_id", receipt)
+                self.assertEqual(receipt["count"], 1)
+                self.assertEqual(receipt["last_failure_kind"], "interrupted")
 
-    def test_cross_alias_repeated_failure_exhaustion(self) -> None:
-        """Verify cross-alias failures accumulate durable task streaks and cleanly exhaust fallback candidates."""
+    def test_cross_alias_failures_survive_explicit_reassignment(self) -> None:
         state: dict[str, Any] = {"provider_guardrails": {"task_failure_streaks": {}, "dispatch_pauses": {}}}
         task_id = "TASK-ALIAS-001"
         task = {
@@ -5022,28 +4858,25 @@ class AgyBackgroundExitRecoveryTests(unittest.TestCase):
             mock.patch.object(supervisor, "sync_status_pipeline", return_value=True),
             mock.patch("status_transition.sync_status_pipeline", return_value=True),
         ):
-            # Reassignment triggers from Antigravity -> Antigravity2
-            reassigned_owner = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                self.config, state, w1, "terminating 1 background task(s) on exit", terminal=True
-            )
-            self.assertEqual(reassigned_owner, "Antigravity2")
+            self.assertTrue(worker_failure_policy.persist_task_reassignment(
+                self.config, task_id=task_id, new_owner="Antigravity2", new_reviewer="Codex2",
+                message="Supervisor selected another alias"))
             # Streak for antigravity is preserved (not cleared)
             self.assertIn(f"{task_id}:antigravity", state["provider_guardrails"]["task_failure_streaks"])
 
             # 2. Antigravity2 fails on same unprogressed task
-            task["owner"] = "Antigravity2"
-            self.status_file.write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+            task = worker_failure_policy.canonical_task_record(self.config, task_id)
+            self.assertEqual(task["owner"], "Antigravity2")
+            self.assertIsNone(worker_failure_policy.pending_dispatch_failure(state, task, "antigravity2"))
             w2 = {"task_id": task_id, "provider": "antigravity", "logical_agent_id": "antigravity2", "run_id": "run-2"}
             worker_failure_policy.record_task_failure_streak(state, w2, "terminating 1 background task(s) on exit", failure_kind="interrupted")
             worker_failure_policy.record_task_failure_streak(state, w2, "terminating 1 background task(s) on exit", failure_kind="interrupted")
             self.assertEqual(state["provider_guardrails"]["task_failure_streaks"][f"{task_id}:antigravity2"]["count"], 2)
 
-            # Reassignment from Antigravity2: Antigravity is excluded because it already failed
-            reassigned_owner_2 = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                self.config, state, w2, "terminating 1 background task(s) on exit", terminal=True
-            )
-            self.assertNotIn(reassigned_owner_2, {"Antigravity", "Antigravity2"})
-            self.assertEqual(reassigned_owner_2, "Antigravity3")
+            self.assertEqual(worker_failure_policy.pending_dispatch_failure(state, task, "antigravity2"), "run-2")
+            task["supervisor_retry"] = "run-1"
+            self.assertEqual(worker_failure_policy.pending_dispatch_failure(state, task, "antigravity2"), "run-2")
+            self.assertEqual(worker_failure_policy.canonical_task_record(self.config, task_id)["owner"], "Antigravity2")
 
     def _synthetic_worktree(self) -> Path:
         """A real, empty Git checkout under this test's tmpdir.
@@ -5173,8 +5006,7 @@ class AgyBackgroundExitRecoveryTests(unittest.TestCase):
             self.assertFalse(allowed)
             self.assertEqual(detail, "protected_metadata_refused")
 
-    def test_repeated_unsealed_handoff_rejection_exhaustion(self) -> None:
-        """Verify repeated unsealed handoffs increment rejection_count and halt when exceeding bounds."""
+    def test_repeated_handoffs_count_rejections_and_require_the_same_seal(self) -> None:
         state: dict[str, Any] = {"worker_worktrees": {"handoff_blocks": {}}}
         fake_path = self._synthetic_worktree()
         worker = {
@@ -5227,14 +5059,20 @@ class AgyBackgroundExitRecoveryTests(unittest.TestCase):
             )
             self.assertTrue(allowed)
 
-            # 3rd rejection -> exceeds max_unsealed_handoff_attempts (default 2)
+            # Counts inform the Supervisor. Lease eligibility still requires the exact seal.
             worker_workspace.record_unsealed_worker_handoff(self.config, state, worker, task, seal)
             self.assertEqual(state["worker_worktrees"]["handoff_blocks"]["TASK-DIRTY-BOUND-001"]["rejection_count"], 3)
             allowed, detail = worker_workspace.sealed_owner_continuation_allowed(
                 self.config, state, req, task, target_agent="Antigravity7", worktree_path=fake_path, branch="task/TASK-DIRTY-BOUND-001"
             )
+            self.assertTrue(allowed, detail)
+            mock_insp.fingerprint = "changed-after-third-rejection"
+            allowed, detail = worker_workspace.sealed_owner_continuation_allowed(
+                self.config, state, req, task, target_agent="Antigravity7",
+                worktree_path=fake_path, branch="task/TASK-DIRTY-BOUND-001",
+            )
             self.assertFalse(allowed)
-            self.assertIn("unsealed_handoff_limit_exceeded", detail)
+            self.assertEqual(detail, "dirt_changed")
 
 
 if __name__ == "__main__":
@@ -5944,25 +5782,55 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         supervisor.reconcile_queue_records(self.config, self.state)
         self.assertEqual(self.state["queue"]["events"]["evt-1"], before)
 
-    def test_bound_due_retry_launches_one_child_on_the_same_event(self) -> None:
+    def _authorized_inbox_retry(self):
+        # Reconstruct an inbox delivery with no process or runner result.
+        worker = self.state["workers"]["run-1"]
+        worker.update(status="manual_pending", mode="file_inbox", pid=None)
+        worker.pop("runner_status_path", None)
+        worker.pop("next_retry_at", None)
+        record = self.state["queue"]["events"]["evt-1"]
+        record.update(status="manual_pending", run_id="run-1", lease_owner="run-1")
+        self._poll()
+        self.assertEqual(worker["status"], "manual_pending")
+        self._set_task(supervisor_retry="run-1")
+        self._poll()
+        self.assertNotIn("run-1", self.state["workers"])
+        supervisor.process_queue(self.config, self.state, self.REPORT)
+
+    def test_supervisor_requeues_only_one_attempt_on_the_same_event(self) -> None:
         launches = self._launch_spy()
-        self._dispatch(runner=self.FAILED_RUNNER)
-        self._park_for_retry()
-        before = dict(self.state["queue"]["events"]["evt-1"])
+        self._dispatch()
+        self._authorized_inbox_retry()
+        self.assertEqual(len(launches), 1, self.state["queue"])
+        child = self.state["workers"]["launched-1"]
+        self.assertEqual(child["queue_event_id"], "evt-1")
+        self.assertEqual(self.state["queue"]["events"]["evt-1"]["lease_owner"], "launched-1")
         self._poll()
         self.assertEqual(len(launches), 1)
-        parent = self.state["workers"]["run-1"]
-        self.assertEqual((parent["status"], parent["superseded_by_run_id"]), ("retried", "launched-1"))
-        child = self.state["workers"]["launched-1"]
-        self.assertEqual((child["parent_run_id"], child["queue_event_id"]), ("run-1", "evt-1"))
-        self.assertEqual(self.state["queue"]["events"]["evt-1"]["run_id"], before["run_id"])
 
     # --- a retry child: the event stays bound to its parent, the baseline is its own
 
+    def _historical_child(self, parent_id="run-1"):
+        """Prepare a real launch, then restore the link fields present in old journals.
+
+        The current dispatcher must still settle these live children correctly.
+        No native timer is allowed to generate another attempt.
+        """
+        parent = self.state["workers"][parent_id]
+        request = DeliveryRequest(**json.loads(json.dumps(parent["request_snapshot"])))
+        worker_workspace.record_workspace_launch_head(self.state, request)
+        ok, run_id, _ = supervisor.start_worker_for_request(
+            self.config, self.state, {}, request, queue_event_id=parent["queue_event_id"],
+            attempt_count=parent["attempt_count"] + 1, event_id_for_log=parent["queue_event_id"],
+        )
+        self.assertTrue(ok, run_id)
+        self.state["workers"][parent_id].update(status="retried", superseded_by_run_id=run_id)
+        self.state["workers"][run_id].update(parent_run_id=parent_id, retry_count=parent["retry_count"])
+        return run_id
+
     def _finished_retry_child(self) -> dict[str, Any]:
-        """The child a real due retry launches, then its structured zero exit."""
-        self._poll()
-        run_id = self.state["workers"]["run-1"]["superseded_by_run_id"]
+        """Complete a child already in progress during an upgrade."""
+        run_id = self._historical_child()
         marker = self.root / "child-runner-status.json"
         marker.write_text(json.dumps({"status": "completed", "exit_code": 0, "signal": None}), encoding="utf-8")
         self.worker = self.state["workers"][run_id]
@@ -6026,12 +5894,11 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
     def test_each_retry_generation_starts_from_its_own_checkout_head(self) -> None:
         launches = self._launch_spy()
         self._dispatch(runner=self.FAILED_RUNNER)
-        self.config["worker_retry"] = {"enabled": True, "max_attempts": 5, "jitter_seconds": 0}
         self._park_for_retry()
-        self._poll()
+        self._historical_child()
         first = self._commit("generation-1.txt")
         self._park_for_retry("launched-1")
-        self._poll()
+        self._historical_child("launched-1")
         self.assertEqual(len(launches), 2)
         snapshots = {
             run_id: self.state["workers"][run_id]["request_snapshot"]["metadata"]["workspace_launch_head"]
@@ -6139,10 +6006,11 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         with self.subTest("fallback"):
             link = self._source_through_symlink()
             self._dispatch_failed()
-            self.config["worker_retry"].update(max_attempts=0, fallback_mode="file_inbox")
+            self.worker.update(mode="file_inbox", status="manual_pending", pid=None)
             self._repoint(link, self._side_checkout())
-            outcome = supervisor.maybe_trigger_retry_or_fallback(self.config, self.state, {}, self.worker, "429 rate limit")
-            self.assertEqual(outcome, (True, True))
+            self.assertTrue(supervisor.supersede_worker_without_execution_authority(
+                self.config, self.state, self.worker,
+            ))
             self.assertEqual(launches, [])
             self._assert_refused_for_its_checkout(self.worker)
         with self.subTest("resume"):
@@ -6174,9 +6042,9 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         alias = self.root / "another-name"
         alias.symlink_to(self.repo, target_is_directory=True)
         self._repoint(link, alias)
-        self._poll()
-        self.assertEqual(len(launches), 1, self.state["workers"]["run-1"].get("last_error"))
-        self.assertEqual(self.state["workers"]["launched-1"]["parent_run_id"], "run-1")
+        self._authorized_inbox_retry()
+        self.assertEqual(len(launches), 1, self.state["queue"])
+        self.assertEqual(self.state["workers"]["launched-1"]["queue_event_id"], "evt-1")
 
     def test_launch_guard_refuses_what_it_cannot_tie_to_the_current_source(self) -> None:
         self._dispatch()
@@ -6302,7 +6170,7 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         resume = self._poll_approved_resume({}, status="suspended_approval")
         resume.assert_called_once()
 
-    def test_due_retry_with_unchanged_authority_keeps_its_lineage_and_budget(self) -> None:
+    def test_authorized_inbox_retry_keeps_its_event_and_attempt_budget(self) -> None:
         launches = self._launch_spy()
         self._dispatch(runner=self.FAILED_RUNNER)
         self._park_for_retry()
@@ -6310,10 +6178,10 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         snapshot = self.worker["request_snapshot"]["metadata"]["task"]
         snapshot.update(owner="claude", reviewer="codex")
         self._set_board_for_retry({"depends_on": []})
-        self._poll()
+        self._authorized_inbox_retry()
         self.assertEqual(len(launches), 1)
         child = self.state["workers"]["launched-1"]
-        self.assertEqual((child["parent_run_id"], child["retry_count"]), ("run-1", 1))
+        self.assertEqual((child["queue_event_id"], child["attempt_count"]), ("evt-1", 2))
 
     def test_due_retry_after_the_lineage_pushed_its_own_work_still_launches(self) -> None:
         launches = self._launch_spy()
@@ -6322,9 +6190,9 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         _git_run(self.worktree, "push", "--quiet", "origin", self.BRANCH)
         supervisor.runtime_ai_status._TASK_SHA_CACHE.clear()
         self._park_for_retry()
-        self._poll()
-        self.assertEqual(len(launches), 1, self.state["workers"]["run-1"].get("last_error"))
-        self.assertEqual(self.state["workers"]["launched-1"]["retry_count"], 1)
+        self._authorized_inbox_retry()
+        self.assertEqual(len(launches), 1, self.state["queue"])
+        self.assertEqual(self.state["workers"]["launched-1"]["attempt_count"], 2)
 
     def test_due_retry_waits_for_an_approval_opened_on_its_own_run(self) -> None:
         launches = self._launch_spy()
@@ -6333,8 +6201,9 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         (self.root / "approval_queue.json").write_text(
             json.dumps({"pending": [{"approval_id": "a-1", "worker_run_id": "run-1"}], "history": []}), encoding="utf-8"
         )
-        self.assertFalse(supervisor.retry_due_workers(self.config, self.state, {}, datetime.now(UTC)))
+        self._poll()
         self.assertEqual((launches, worker["status"]), ([], "retry_backoff"))
+        (self.root / "approval_queue.json").write_text(json.dumps({"pending": [], "history": []}), encoding="utf-8")
         self._poll()
         self.assertEqual(launches, [])
         self.assertEqual(self.state["workers"]["run-1"]["status"], "failed")
@@ -6363,16 +6232,21 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
             with self.subTest(name):
                 self._dispatch_helper_retry()
                 self._set_task(helper_execution_lease=lease)
-                supervisor.retry_due_workers(self.config, self.state, {}, datetime.now(UTC))
+                self.assertTrue(supervisor.supersede_worker_without_execution_authority(
+                    self.config, self.state, self.worker,
+                ))
                 self.assertEqual(launches, [])
                 self.assertEqual(self.state["workers"]["run-1"]["status"], "superseded")
                 self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "completed")
 
-    def test_due_helper_retry_with_its_claim_unchanged_launches(self) -> None:
+    def test_due_helper_retry_with_its_claim_unchanged_still_needs_supervisor(self) -> None:
         launches = self._launch_spy()
         self._dispatch_helper_retry()
-        supervisor.retry_due_workers(self.config, self.state, {}, datetime.now(UTC))
-        self.assertEqual(len(launches), 1, self.state["workers"]["run-1"].get("last_error"))
+        self.assertIsNone(worker_failure_policy._execution_authority_refusal(self.config, self.worker))
+        self._poll()
+        self.assertEqual(launches, [])
+        self.assertEqual(self.worker["status"], "superseded")
+        self.assertNotIn("helper_execution_lease", supervisor.load_status(self.config)["tasks"][0])
 
     def test_retry_refused_by_the_persisted_tick_does_not_launch_or_return(self) -> None:
         launches = self._launch_spy()
@@ -6647,12 +6521,12 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
             with self.subTest(f"fallback, {name}"):
                 self._queue_capacity_sidecar()
                 self._dispatch_failed()
-                self.config["worker_retry"].update(max_attempts=0, fallback_mode="file_inbox")
+                self.worker.update(mode="file_inbox", status="manual_pending", pid=None)
                 change()
                 self._write_board()
                 board = self.status_file.read_bytes()
-                outcome = supervisor.maybe_trigger_retry_or_fallback(self.config, self.state, {}, self.worker, "429 rate limit")
-                self.assertEqual(outcome, (True, True))
+                superseded = supervisor.supersede_worker_without_execution_authority(self.config, self.state, self.worker)
+                self.assertTrue(superseded)
                 self.assertEqual(launches, [])
                 self.assertEqual(self.worker["status"], "superseded")
                 self.assertEqual(self.status_file.read_bytes(), board)
@@ -6669,20 +6543,18 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self._queue_capacity_sidecar("side_repo")
         self._dispatch(runner=self.FAILED_RUNNER)
         self._park_for_retry()
-        self._poll()
+        self._authorized_inbox_retry()
         self.assertEqual(len(launches), 1)
-        self.assertEqual(self.state["workers"]["launched-1"]["parent_run_id"], "run-1")
+        self.assertEqual(self.state["workers"]["launched-1"]["queue_event_id"], "evt-1")
         self.assertEqual(launches[0][1].metadata["repository_id"], "side_repo")
 
         launches.clear()
         self._queue_capacity_sidecar("side_repo")
-        self._dispatch_failed()
-        self.config["worker_retry"].update(max_attempts=0, fallback_mode="file_inbox")
-        self.assertEqual(
-            supervisor.maybe_trigger_retry_or_fallback(self.config, self.state, {}, self.worker, "429 rate limit"),
-            (True, True),
-        )
-        self.assertEqual([mode for mode, _ in launches], ["file_inbox"])
+        self._dispatch(status="manual_pending")
+        self.worker.update(mode="file_inbox", pid=None)
+        self.assertFalse(supervisor.supersede_worker_without_execution_authority(self.config, self.state, self.worker))
+        self.assertEqual(launches, [])
+        self.assertEqual(self.worker["status"], "manual_pending")
 
         self._queue_capacity_sidecar("side_repo")
         self._dispatch(runner=self.FAILED_RUNNER)
@@ -6714,22 +6586,22 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self._park_for_retry()
         self.other_tasks[0].update(blocked_reason="upstream API defect", waiting_for="Codex")
         self._write_board()
-        self._poll()
+        self._authorized_inbox_retry()
         self.assertEqual(len(launches), 1)
-        self.assertEqual(self.state["workers"]["launched-1"]["parent_run_id"], "run-1")
+        self.assertEqual(self.state["workers"]["launched-1"]["queue_event_id"], "evt-1")
 
-    def test_sidecar_file_inbox_fallback_needs_its_parent_authority_too(self) -> None:
+    def test_sidecar_file_inbox_retry_needs_its_parent_authority_too(self) -> None:
         launches = self._launch_spy()
         for name, fields, expected in self.PARENT_REFUSALS:
             with self.subTest(name):
                 self._queue_capacity_sidecar()
                 self._dispatch_failed()
-                self.config["worker_retry"].update(max_attempts=0, fallback_mode="file_inbox")
+                self.worker.update(mode="file_inbox", status="manual_pending", pid=None)
                 self.other_tasks[0].update(fields)
                 self._write_board()
                 board = self.status_file.read_bytes()
-                outcome = supervisor.maybe_trigger_retry_or_fallback(self.config, self.state, {}, self.worker, "429 rate limit")
-                self.assertEqual(outcome, (True, True))
+                superseded = supervisor.supersede_worker_without_execution_authority(self.config, self.state, self.worker)
+                self.assertTrue(superseded)
                 self.assertEqual(launches, [])
                 self.assertEqual(self.worker["status"], "superseded")
                 self.assertIn(expected, self.worker["last_error"])
@@ -6737,10 +6609,11 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
                 self.assertEqual(self.status_file.read_bytes(), board)
 
         self._queue_capacity_sidecar()
-        self._dispatch_failed()
-        self.config["worker_retry"].update(max_attempts=0, fallback_mode="file_inbox")
-        self.assertEqual(supervisor.maybe_trigger_retry_or_fallback(self.config, self.state, {}, self.worker, "429 rate limit"), (True, True))
-        self.assertEqual([mode for mode, _ in launches], ["file_inbox"])
+        self._dispatch(status="manual_pending")
+        self.worker.update(mode="file_inbox", pid=None)
+        self.assertFalse(supervisor.supersede_worker_without_execution_authority(self.config, self.state, self.worker))
+        self.assertEqual(launches, [])
+        self.assertEqual(self.worker["status"], "manual_pending")
 
     def test_sidecar_approved_resume_needs_its_parent_authority_too(self) -> None:
         for name, fields, _ in self.PARENT_REFUSALS:
@@ -7065,10 +6938,11 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self.assertEqual(len(launches), 1)
         self.assertEqual((record["status"], record["run_id"], record["lease_owner"]), ("started", "launched-1", "launched-1"))
 
-    def test_tick_retries_a_bound_event_and_the_child_settles_it(self) -> None:
+    def test_tick_settles_a_bound_child_from_a_previous_release(self) -> None:
         launches = self._launch_spy()
         self._dispatch(runner=self.FAILED_RUNNER)
         self._park_for_retry()
+        self._historical_child()
         self._persist()
         state = self._tick(boot=True)
         self.assertEqual(len(launches), 1)
@@ -7091,6 +6965,7 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self._dispatch(runner=self.FAILED_RUNNER)
         anchor = self._commit("parent-anchor.txt")
         self._park_for_retry()
+        self._historical_child()
         self._persist()
         state = self._tick(boot=True)
         self.assertEqual(len(launches), 1)
@@ -7191,11 +7066,10 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
     def test_retry_lineage_keeps_the_event_across_generations(self) -> None:
         launches = self._launch_spy()
         self._dispatch(runner=self.FAILED_RUNNER)
-        self.config["worker_retry"] = {"enabled": True, "max_attempts": 5, "jitter_seconds": 0}
         run_id = "run-1"
         for generation in range(1, 4):
             self._park_for_retry(run_id)
-            self._poll()
+            self._historical_child(run_id)
             self.assertEqual(len(launches), generation, self.state["workers"][run_id].get("last_error"))
             self.assertEqual(self.state["workers"][run_id]["status"], "retried")
             run_id = f"launched-{generation}"
@@ -7212,11 +7086,10 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
     def test_reset_after_generations_releases_the_whole_lineage(self) -> None:
         launches = self._launch_spy()
         self._dispatch(runner=self.FAILED_RUNNER)
-        self.config["worker_retry"] = {"enabled": True, "max_attempts": 5, "jitter_seconds": 0}
         self._park_for_retry()
-        self._poll()
+        self._historical_child()
         self._park_for_retry("launched-1")
-        self._poll()
+        self._historical_child("launched-1")
         self._park_for_retry("launched-2")
         record = self._requeue()
         before = dict(record)
@@ -7236,12 +7109,28 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self.state["workers"]["other"].update(queue_event_id="evt-1", parent_run_id="run-1")
         self.assertTrue(runtime_state.queue_event_moved_from_worker(self.state, self.worker))
 
-    def test_transient_failure_schedules_a_retry_only_while_bound(self) -> None:
+    def _assert_failure_recorded(self, expected):
+        task = {"id": self.TASK_ID, "owner": "Claude", "status": "in_progress"}
+        self.assertEqual(worker_failure_policy.pending_dispatch_failure(
+            self.state, task, "claude", config=self.config,
+        ), expected)
+
+    def _assert_moved_failure(self, launches, before, board):
+        self._assert_failure_recorded(None)
+        self.assertEqual(launches, [])
+        self.assertEqual(self.state["workers"]["run-1"]["status"], "failed")
+        self.assertEqual(self.status_file.read_bytes(), board)
+        self.assertEqual(self.state["queue"]["events"]["evt-1"], before)
+        supervisor.reconcile_queue_records(self.config, self.state)
+        self.assertEqual(self.state["queue"]["events"]["evt-1"], before)
+
+    def test_transient_failure_requires_a_supervisor_decision_only_while_bound(self) -> None:
         launches = self._launch_spy()
         self._dispatch_failed()
         self._poll()
         worker = self.state["workers"]["run-1"]
-        self.assertEqual((worker["status"], worker["retry_count"]), ("retry_backoff", 1))
+        self.assertEqual((worker["status"], worker["retry_count"]), ("failed", 0))
+        self._assert_failure_recorded("run-1")
         self.assertEqual(launches, [])
         for name, move in self.MOVED_EVENTS:
             with self.subTest(name):
@@ -7252,16 +7141,16 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
                 board = self.status_file.read_bytes()
                 self._poll()
                 self.assertEqual(self.state["workers"]["run-1"]["retry_count"], 0)
-                self._assert_stale_run_ended_without_side_effects(launches, before, board)
+                self._assert_moved_failure(launches, before, board)
 
-    def test_exhausted_retry_falls_back_only_while_bound(self) -> None:
+    def test_legacy_fallback_setting_cannot_launch_an_inbox(self) -> None:
         launches = self._launch_spy()
         self._dispatch_failed()
         self.config["worker_retry"].update(max_attempts=0, fallback_mode="file_inbox")
         self._poll()
-        self.assertEqual([mode for mode, _ in launches], ["file_inbox"])
-        self.assertEqual(self.state["workers"]["run-1"]["status"], "fallback")
-        launches.clear()
+        self.assertEqual(launches, [])
+        self.assertEqual(self.state["workers"]["run-1"]["status"], "failed")
+        self._assert_failure_recorded("run-1")
         for name, move in self.MOVED_EVENTS:
             with self.subTest(name):
                 self._dispatch_failed()
@@ -7271,32 +7160,32 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
                 before = dict(record)
                 board = self.status_file.read_bytes()
                 self._poll()
-                self._assert_stale_run_ended_without_side_effects(launches, before, board)
+                self._assert_moved_failure(launches, before, board)
 
-    def test_exhausted_retry_falls_back_only_with_fresh_authority(self) -> None:
+    def test_parked_inbox_requires_fresh_authority(self) -> None:
         """Past poll's own settlement, which read the board at the start of the tick."""
         launches = self._launch_spy()
         for name, fields in (("owner moved", {"owner": "Codex"}), ("blocked", {"status": "blocked"})):
             with self.subTest(name):
                 self._dispatch_failed()
-                self.config["worker_retry"].update(max_attempts=0, fallback_mode="file_inbox")
+                self.worker.update(mode="file_inbox", status="manual_pending", pid=None)
                 self._set_task(**fields)
-                outcome = supervisor.maybe_trigger_retry_or_fallback(self.config, self.state, {}, self.worker, "429 rate limit")
-                self.assertEqual(outcome, (True, True))
+                superseded = supervisor.supersede_worker_without_execution_authority(self.config, self.state, self.worker)
+                self.assertTrue(superseded)
                 self.assertEqual(launches, [])
                 self.assertEqual(self.worker["status"], "superseded")
                 self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "completed")
                 self._set_task(owner="Claude", status="in_progress")
 
-    def test_exhausted_retry_reassigns_only_while_bound(self) -> None:
+    def test_exhaustion_requires_a_decision_before_reassignment(self) -> None:
         self._launch_spy()
         persist = self._enable_reassignment()
         self._dispatch_failed()
         self.config["worker_retry"].update(max_attempts=0)
         self._poll()
-        self.assertEqual(self.state["workers"]["run-1"]["status"], "reassigned")
-        persist.assert_called_once()
-        persist.reset_mock()
+        self.assertEqual(self.state["workers"]["run-1"]["status"], "failed")
+        self._assert_failure_recorded("run-1")
+        persist.assert_not_called()
         for name, move in self.MOVED_EVENTS:
             with self.subTest(name):
                 self._dispatch_failed()
@@ -7323,18 +7212,82 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
                 supervisor.reconcile_queue_records(self.config, self.state)
                 self.assertEqual(self.state["queue"]["events"]["evt-1"], before)
 
-    def test_prelaunch_failure_of_the_queued_attempt_can_still_reassign(self) -> None:
+    def _legacy_queue_retry(self):
+        self._dispatch()
+        self.state["workers"].clear()
+        self.state["queue"]["events"]["evt-1"] = {
+            "status": "retry_backoff", "next_retry_at": "2000-01-01T00:00:00Z", "attempt_count": 1,
+        }
+
+    def test_legacy_queue_timer_cannot_start_a_session_or_replay_after_restart(self):
+        launches = self._launch_spy()
+        self._legacy_queue_retry()
+        supervisor.process_queue(self.config, self.state, self.REPORT)
+        self.assertEqual(launches, [])
+        self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "failed")
+        self._assert_failure_recorded("evt-1")
+        self._persist()
+        self.state = self._tick()
+        self.assertEqual(launches, [])
+        self._assert_failure_recorded("evt-1")
+
+    def test_agent_id_only_event_preserves_its_authority_checks(self):
+        launches = self._launch_spy()
+        self._legacy_queue_retry()
+        event = dict(runtime_state.load_event_queue(self.config)[0])
+        event["agent_id"] = event.pop("target_agent")
+        record = self.state["queue"]["events"]["evt-1"]
+        self.assertTrue(supervisor.retire_legacy_queue_retry(self.config, self.state, event, record, self.task))
+        self._assert_failure_recorded("evt-1")
+        self.assertEqual(launches, [])
+
+    def test_legacy_timer_cannot_charge_a_new_owner_stage_or_helper(self):
+        self._launch_spy()
+        for fields in ({"owner": "Codex"}, {"status": "review"}, {"status": "review_approved"},
+                       {"status": "done"}, {"owner": "Claude", "helper_execution_lease": {"claimed_by": "Codex"}}):
+            with self.subTest(fields=fields):
+                self._legacy_queue_retry()
+                self._set_task(**{"owner": "Claude", "reviewer": "Codex", "status": "in_progress", **fields})
+                event = dict(runtime_state.load_event_queue(self.config)[0])
+                if "helper_execution_lease" in fields:
+                    event["reason"] = "helper_claim_dispatch"
+                record = self.state["queue"]["events"]["evt-1"]
+                self.assertTrue(supervisor.retire_legacy_queue_retry(self.config, self.state, event, record, self.task))
+                self.assertEqual(record["status"], "failed")
+                self.assertEqual(self.state["provider_guardrails"]["task_failure_streaks"], {})
+
+    def test_pruning_a_legacy_timer_keeps_an_existing_receipt(self):
+        launches = self._launch_spy()
+        self._legacy_queue_retry()
+        worker_failure_policy.record_task_failure_streak(
+            self.state, {"task_id": self.TASK_ID, "agent_id": "claude", "run_id": "new-run"},
+            "launch failed", config=self.config)
+        self._set_task(supervisor_retry="new-run")
+        self.assertTrue(supervisor.prune_event_queue(self.config, self.state))
+        self.assertNotIn("evt-1", self.state["queue"]["events"])
+        self._assert_failure_recorded("new-run")
+        self.assertEqual(launches, [])
+
+    def test_prune_does_not_turn_a_failed_launch_into_ready_work(self):
+        launches = self._launch_spy()
+        self._legacy_queue_retry()
+        self.assertTrue(supervisor.prune_event_queue(self.config, self.state))
+        self.assertNotIn("evt-1", self.state["queue"]["events"])
+        self._assert_failure_recorded("evt-1")
+        supervisor.process_queue(self.config, self.state, self.REPORT)
+        self.assertEqual(launches, [])
+
+    def test_prelaunch_failure_is_bound_to_the_queued_attempt(self) -> None:
         persist = self._enable_reassignment()
         self._dispatch()
         self._requeue()
         attempt = {"provider": "claude", "agent_id": "claude", "task_id": self.TASK_ID, "queue_event_id": "evt-1", "run_id": None}
-        self.assertEqual(
-            worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                self.config, self.state, attempt, "launch failed", terminal=True, force=True
-            ),
-            "Gemini",
-        )
-        persist.assert_called_once()
+        self.assertEqual(worker_failure_policy.record_task_failure_streak(
+            self.state, attempt, "launch failed", config=self.config,
+        ), 1)
+        self._assert_failure_recorded("evt-1")
+        persist.assert_not_called()
+        self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "queued")
 
     def test_canonical_blocker_history_and_roles_survive_a_credited_exit(self) -> None:
         self._blocked_after_real_commit()
@@ -7364,3 +7317,80 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self.assertEqual(classify(worker, ready, terminal_statuses={"done"}, local_handoff_verified=True), "no_progress")
         review = {"request_snapshot": {"reason": "review_ready_dispatch", "metadata": {"task": {"id": "T"}}}}
         self.assertEqual(classify(review, {**task, "status": "review"}, terminal_statuses={"done"}, local_handoff_verified=True), "no_progress")
+
+
+class DispatchFailureDecisionTests(unittest.TestCase):
+    def test_only_the_matching_failure_can_be_released(self):
+        for status, actor in (("review", "Claude"), ("in_progress", "Codex")):
+            with self.subTest(status=status):
+                task = dict(id="T", status=status, owner="Codex", reviewer="Claude")
+                request = dict(reason="helper_claim_dispatch", metadata={"task": dict(task)})
+                worker = dict(task_id="T", agent_id="helper", run_id="failed-1", request_snapshot=request)
+                state = {}
+                policy = worker_failure_policy
+                policy.record_task_failure_streak(state, worker, "test failure", failure_kind="unknown")
+                self.assertEqual(policy.pending_dispatch_failure(state, task, actor), "failed-1")
+                task["supervisor_retry"] = "older"
+                self.assertEqual(policy.pending_dispatch_failure(state, task, actor), "failed-1")
+                task["supervisor_retry"] = "failed-1"
+                self.assertIsNone(policy.pending_dispatch_failure(state, task, actor))
+                policy.record_task_failure_streak(state, dict(worker, run_id="failed-2"), "again")
+                self.assertEqual(policy.pending_dispatch_failure(state, task, actor), "failed-2")
+                records = policy._task_failure_streak_bucket(state)
+                self.assertEqual(list(records.values())[0]["last_reason"], "again")
+                replacement = dict(task, reviewer="New", owner="New")
+                self.assertIsNone(policy.pending_dispatch_failure(state, replacement, "New"))
+
+    def test_provider_transient_override_and_default(self):
+        classify = worker_failure_policy.classify_worker_failure
+        self.assertTrue(classify({}, {}, "econnreset")["transient"])
+        config = {"providers": {"claude": {"retry": {"transient_error_patterns": ["Resend-After"]}}}}
+        self.assertTrue(classify(config, {"provider": "claude"}, "RESEND-AFTER")["transient"])
+
+
+    def test_failure_receipt_uses_schema_and_survives_incomplete_telemetry(self):
+        config = {"schema": {"task_id_field": "key", "reviewer_field": "judge", "assignee_field": "dev"},
+                  "ready_dispatcher": {"review_statuses": ["checking"]}}
+        policy = worker_failure_policy
+        for actor, reason in (("Codex2", "review_ready_dispatch"), ("", "helper_claim_dispatch")):
+            with self.subTest(actor=actor):
+                task = dict(key="T", status="Checking", judge=actor, dev="Claude")
+                request = dict(reason=reason, metadata={"task": task})
+                state = {}
+                worker = dict(provider="codex", request_snapshot=request, run_id="R")
+                policy.record_task_failure_streak(state, worker, "failed", failure_kind="no_progress", config=config)
+                del worker["run_id"]
+                policy.record_task_failure_streak(state, worker, "detail", config=config)
+                self.assertEqual(policy.pending_dispatch_failure(state, task, "helper2", config=config), "R")
+                entry, = policy._task_failure_streak_bucket(state).values()
+                self.assertEqual(entry["last_failure_kind"], "no_progress")
+                policy.clear_task_failure_streak(state, worker=worker, config=config)
+                self.assertIsNone(policy.pending_dispatch_failure(state, task, "helper2", config=config))
+
+    def test_nullable_transient_patterns(self):
+        result = worker_failure_policy.classify_worker_failure(
+            {"worker_retry": {"transient_error_patterns": None}}, {}, "brief error",
+        )
+        self.assertFalse(result["transient"])
+
+    def test_review_receipt_does_not_consume_a_newer_failure_or_owner_receipt(self):
+        for statuses in (None, "review", ["review"]):
+            config = {"ready_dispatcher": {"review_statuses": statuses}}
+            task = dict(id="T", status="review", owner="Codex", reviewer="Claude")
+            state = {}
+            policy = worker_failure_policy
+            for agent in ("Codex", "Claude"):
+                worker = dict(task_id="T", agent_id=agent, run_id=agent+"-failed")
+                policy.record_task_failure_streak(state, worker, "failed", config=config)
+            self.assertEqual(policy.pending_dispatch_failure(state, task, "slot", config=config), "Claude-failed")
+            task["supervisor_retry"] = "Claude-failed"
+            worker["run_id"] = "new"
+            policy.record_task_failure_streak(state, worker, "new failure", config=config)
+            policy.acknowledge_dispatched_retry(state, task, "slot", config=config)
+            self.assertEqual(policy.pending_dispatch_failure(state, task, "slot", config=config), "new")
+            task["supervisor_retry"] = "new"
+            policy.acknowledge_dispatched_retry(state, task, "slot", config=config)
+            del task["supervisor_retry"]
+            self.assertIsNone(policy.pending_dispatch_failure(state, task, "slot", config=config))
+            task["status"] = "todo"
+            self.assertEqual(policy.pending_dispatch_failure(state, task, "slot", config=config), "Codex-failed")

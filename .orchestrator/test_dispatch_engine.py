@@ -47,17 +47,7 @@ class RunningAssignmentPredicateTests(unittest.TestCase):
 
 
 class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
-    """The paused-owner failover picks the first candidate that passes, so its
-    ordering *is* its owner preference.
-
-    That ordering came from `agent_dispatch_preference_rank`, which reads the
-    provider *name*: anything not spelled antigravity/claude/codex sorts last,
-    however it is actually delivered. This path therefore had a second, weaker,
-    unconfigurable opinion about which lane should implement -- and it could
-    hand a task to a lane with no free slot, because reserving is checked per
-    dispatch slot while candidates are logical agents. Both now go through the
-    same policy the reassignment selector uses.
-    """
+    """Check native candidate ranking and independence without an automatic reassignment."""
 
     PREFERENCE = {
         "enabled": True,
@@ -182,16 +172,15 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
         task.update(overrides)
         return {"tasks": [task]}
 
-    def _run(self, config: dict[str, Any], state: dict[str, Any], status: dict[str, Any]) -> dict[str, Any] | None:
-        with (
-            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
-            mock.patch.object(supervisor, "write_activity_log"),
-            mock.patch.object(supervisor, "console_log"),
-        ):
-            dispatch_engine.reassign_unavailable_reviewers(
-                config, copy.deepcopy(state), copy.deepcopy(status)
-            )
-        return persist.call_args.kwargs if persist.call_args else None
+    def _candidate(self, config: dict[str, Any], state: dict[str, Any], status: dict[str, Any]) -> str | None:
+        """Exercise the advisory ranking with a Supervisor-supplied list, without mutating the board."""
+        task, = status["tasks"]
+        role = "reviewer" if task["status"] == "review" else "owner"
+        ordered = [supervisor.display_name_for(config, lane) for lane in supervisor.dispatch_loop_agent_ids(config)]
+        return supervisor.first_viable_agent(
+            config, ordered, {task["reviewer"], task["owner"]}, state=state,
+            role=role, task=task, status=status,
+        )
 
     def test_candidate_order_without_the_preference_puts_codex_first(self) -> None:
         """Baseline: the dispatch loop ranks the agy lane last by provider name."""
@@ -199,17 +188,17 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
             supervisor.dispatch_loop_agent_ids(self._config()),
             ["claude", "codex", "codex2", "agy_b"],
         )
-        reassignment = self._run(
+        candidate = self._candidate(
             self._config(preference=None), self._paused_codex_state(), self._owned_task()
         )
-        self.assertEqual((reassignment or {}).get("new_owner"), "Codex2")
+        self.assertEqual(candidate, "Codex2")
 
-    def test_paused_owner_fails_over_to_the_preferred_provider(self) -> None:
-        reassignment = self._run(self._config(), self._paused_codex_state(), self._owned_task())
-        self.assertIsNotNone(reassignment)
-        self.assertEqual(reassignment["new_owner"], "AgyB")
-        self.assertEqual(reassignment["new_reviewer"], "Claude")
-        self.assertEqual(reassignment["handoff_from"], "Codex")
+    def test_paused_owner_candidate_prefers_configured_provider(self) -> None:
+        status = self._owned_task()
+        candidate = self._candidate(self._config(), self._paused_codex_state(), status)
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate, "AgyB")
+        self.assertEqual(status["tasks"][0]["reviewer"], "Claude")
 
     def test_saturated_preferred_lane_falls_back_to_the_existing_order(self) -> None:
         """Its one slot is running, so preferring it would only queue the task."""
@@ -222,8 +211,8 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
             "task_id": "T-OTHER",
             "request_snapshot": {"reason": "owned_ready_dispatch"},
         }
-        reassignment = self._run(self._config(), state, self._owned_task())
-        self.assertEqual((reassignment or {}).get("new_owner"), "Codex2")
+        candidate = self._candidate(self._config(), state, self._owned_task())
+        self.assertEqual(candidate, "Codex2")
 
     def test_pending_delivery_on_the_shared_pool_also_saturates_the_lane(self) -> None:
         """A queued-but-undelivered event holds the pool's only slot too.
@@ -247,8 +236,9 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        reassignment = self._run(self._config(), self._paused_codex_state(), self._owned_task())
-        self.assertEqual((reassignment or {}).get("new_owner"), "Codex2")
+        status = self._owned_task()
+        candidate = self._candidate(self._config(), self._paused_codex_state(), status)
+        self.assertEqual(candidate, "Codex2")
 
     def test_frozen_closeout_states_keep_the_existing_candidate_order(self) -> None:
         """The preferred lane is free and the class is eligible; it still loses.
@@ -266,23 +256,23 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
         ):
             with self.subTest(label=label):
                 status = self._owned_task(id=f"T-{label}", **overrides)
-                with_preference = self._run(self._config(), self._paused_codex_state(), status)
-                without_preference = self._run(
+                with_preference = self._candidate(self._config(), self._paused_codex_state(), status)
+                without_preference = self._candidate(
                     self._config(preference=None), self._paused_codex_state(), status
                 )
                 self.assertEqual(
-                    (with_preference or {}).get("new_owner"),
-                    (without_preference or {}).get("new_owner"),
+                    with_preference,
+                    without_preference,
                 )
-                self.assertEqual((with_preference or {}).get("new_owner"), "Codex2")
+                self.assertEqual(with_preference, "Codex2")
 
     def test_deployment_task_classes_keep_the_existing_order(self) -> None:
-        reassignment = self._run(
+        candidate = self._candidate(
             self._config(),
             self._paused_codex_state(),
             self._owned_task(id="T-3", task_class="runtime_release"),
         )
-        self.assertEqual((reassignment or {}).get("new_owner"), "Codex2")
+        self.assertEqual(candidate, "Codex2")
 
     def _git(self, *args: str) -> str:
         return subprocess.run(
@@ -365,26 +355,28 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
             self._submitted_review("Claude"),
         ):
             with self.subTest(status=status["tasks"][0]["status"]):
-                self.assertIsNone(self._run(config, state, status))
+                before = copy.deepcopy(status)
+                self._candidate(config, state, status)
+                self.assertEqual(status, before)
 
-    def test_busy_reviewer_still_fails_over_for_nonindependent_work(self) -> None:
+    def test_busy_reviewer_candidate_excludes_the_author(self) -> None:
         for label, authors, overrides in (
             ("source_author", ("Claude", "Codex"), {}),
             ("submitter", ("Claude",), {"submitted_by": "Codex"}),
             ("owner_pool", ("Codex",), {"owner": "Codex"}),
         ):
             with self.subTest(label=label):
-                reassignment = self._run(
+                candidate = self._candidate(
                     self._config(), self._busy_codex_state(),
                     self._submitted_review(*authors, **overrides),
                 )
-                self.assertEqual((reassignment or {}).get("new_reviewer"), "Codex2")
+                self.assertEqual(candidate, "Codex2")
 
     def _review_tick(
         self, config: dict[str, Any], state: dict[str, Any], status: dict[str, Any],
         *, ci: str = "success",
     ) -> list[dict[str, Any]]:
-        """Run the real failover and dispatcher; fake only board I/O and remote reads."""
+        """Run the real dispatcher; fake only board I/O and remote reads."""
         queued: list[dict[str, Any]] = []
         head = status["tasks"][0]["review_submission"]["remote_sha"]
         with contextlib.ExitStack() as stack:
@@ -440,23 +432,21 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
         )
         self.assertEqual(status["tasks"][0]["reviewer"], "Codex")
 
-    def test_reviewer_failover_order_is_unchanged(self) -> None:
+    def test_reviewer_candidate_order_is_unchanged(self) -> None:
         """The reviewer branch is not an implementation-owner decision."""
-        reassignment = self._run(self._config(), self._paused_codex_state(), self._submitted_review("Claude"))
-        self.assertIsNotNone(reassignment)
-        self.assertEqual(reassignment["new_reviewer"], "Codex2")
-        self.assertEqual(reassignment["new_owner"], "Claude")
+        candidate = self._candidate(self._config(), self._paused_codex_state(), self._submitted_review("Claude"))
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate, "Codex2")
 
-    def test_reviewer_failover_excludes_every_source_pool(self) -> None:
+    def test_reviewer_candidate_excludes_every_source_pool(self) -> None:
         """Codex2 is next in order, but it wrote part of the range."""
-        reassignment = self._run(
+        candidate = self._candidate(
             self._config(), self._paused_codex_state(), self._submitted_review("Claude", "Codex2")
         )
-        self.assertIsNotNone(reassignment)
-        self.assertEqual(reassignment["new_reviewer"], "AgyB")
-        self.assertEqual(reassignment["new_owner"], "Claude")
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate, "AgyB")
 
-    def test_reviewer_failover_refuses_missing_or_unknown_source(self) -> None:
+    def test_reviewer_candidate_refuses_missing_or_unknown_source(self) -> None:
         """Without validated source evidence no replacement is independent."""
         missing = self._submitted_review("Claude")
         missing["tasks"][0].pop("review_submission")
@@ -476,7 +466,7 @@ class PausedOwnerFailoverPreferenceTests(unittest.TestCase):
         ):
             with self.subTest(label=label):
                 for state in (self._paused_codex_state(), self._busy_codex_state()):
-                    self.assertIsNone(self._run(self._config(), state, status))
+                    self.assertIsNone(self._candidate(self._config(), state, status))
 
 
 class ReviewDispatchStateReloadTests(unittest.TestCase):
@@ -644,7 +634,6 @@ class ReviewDispatchStateReloadTests(unittest.TestCase):
                 ("normalize_mainline_task_assignment", False),
             ):
                 enter(mock.patch.object(supervisor, name, return_value=value))
-            enter(mock.patch.object(dispatch_engine, "reassign_unavailable_reviewers", return_value=False))
             enter(mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False))
             enter(mock.patch.object(supervisor, "write_activity_log"))
             enter(mock.patch.object(supervisor, "console_log"))

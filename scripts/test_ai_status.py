@@ -5621,7 +5621,7 @@ class AssignOptionalPinCorrectionTests(unittest.TestCase):
             ):
                 stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
             for name in (
-                "reassign_unavailable_reviewers", "reconcile_task_reality",
+                "reconcile_task_reality",
                 "advance_approved_prs_to_merge", "recover_conflicted_review_prs",
                 "recover_failed_ci_review_prs",
             ):
@@ -9821,11 +9821,19 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         status = ai_status.load_state()
         before, former = self.pending(status), self.task(status)["reviewer"]
         if producer == "failover":
-            def paused(_config: Any, _state: Any, agent_id: str, *_args: Any) -> str | None:
-                return None if sv.display_name_for(config, agent_id) == to else "account pool is cooldown"
-
-            with mock.patch.object(sv, "agent_auto_dispatch_block_reason", side_effect=paused):
-                self.assertTrue(sv.reassign_unavailable_reviewers(config, {"workers": {}}, status))
+            # Historical transfers outlive the retired automatic scheduler.
+            # Replay its persisted handoff and event through the native writers.
+            task = self.task(status)
+            note = f"Automatically reassigned reviewer to {to} while reviewer {former} is dispatch-paused: account pool is cooldown"
+            self.assertTrue(sv.persist_task_reassignment(
+                config, task_id=task["id"], new_owner=task["owner"], new_reviewer=to,
+                message=note, handoff_to=to, handoff_from=former,
+            ))
+            sv.write_activity_log(config, {
+                "type": "task_reviewer_reassigned", "task_id": task["id"], "message": note,
+                "role": "reviewer", "owner": task["owner"], "counterpart": task["owner"],
+                "from_reviewer": former, "to_reviewer": to,
+            })
         else:
             with (
                 mock.patch.object(

@@ -27,14 +27,9 @@ from dispatch_policy import (
     review_source_block_reason,
     role_provider_block_reason,
     task_priority_rank,
-    task_review_source_identity,
     worker_logical_dispatch_agent_id,
 )
 from status_transition import commit_canonical_task_transition, sync_status_snapshot_dict
-from worker_failure_policy import (
-    auto_dispatch_block_is_temporary_capacity,
-    owner_preference_ranks,
-)
 
 
 def _supervisor_module():
@@ -54,7 +49,6 @@ def _sync_supervisor_scope() -> None:
         'agent_dispatch_loads', 
         'configured_worker_slot_total', 
         'default_max_dispatches_per_tick', 
-        'reassign_unavailable_reviewers', 
         'is_sidecar_review_of_current_parent', 
         'worker_logical_dispatch_agent_id', 
         'higher_priority_ready_task_exists', 
@@ -2324,190 +2318,6 @@ def agent_dispatch_loads(
 
 @_entrypoint
 
-def reassign_unavailable_reviewers(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    status: dict[str, Any],
-    *,
-    provider_report: dict[str, Any] | None = None,
-) -> bool:
-    settings = ready_dispatch_settings(config)
-    if not reviewer_failover_settings(config).get("enabled", True):
-        return False
-
-    schema = config.get("schema", {})
-    tasks_path = schema.get("tasks_path", "tasks")
-    task_id_field = schema.get("task_id_field", "id")
-    owner_field = schema.get("assignee_field", "owner")
-    reviewer_field = schema.get("reviewer_field", "reviewer")
-    review_statuses = {str(value).lower() for value in settings.get("review_statuses", ["review"])}
-    finalize_statuses = {
-        str(value).lower() for value in settings.get("finalize_statuses", ["review_approved"])
-    }
-    owned_statuses = {
-        str(value).lower() for value in settings.get("owned_statuses", ["in_progress", "todo"])
-    }
-    active_statuses = active_worker_statuses(config)
-    active_agents, active_task_agents = active_worker_indexes(state, active_statuses, config)
-    pending_agents, pending_task_agents, _pending_event_keys = outstanding_delivery_indexes(config, state)
-    reserved_agents = set(active_agents) | set(pending_agents)
-    reserved_tasks = {task_id for task_id, _agent_id in active_task_agents | pending_task_agents}
-    candidate_agent_ids = dispatch_loop_agent_ids(config)
-    changed = False
-
-    for task in status.get(tasks_path, []) or []:
-        task_id = str(task.get(task_id_field) or "")
-        if not task_id or task_id in reserved_tasks:
-            continue
-        task_status = str(task.get("status") or "").lower()
-        if task_status in review_statuses:
-            claimed_role = "reviewer"
-            claimed_field = reviewer_field
-            counterpart = str(task.get(owner_field) or "").strip()
-        elif task_status in finalize_statuses or task_status in owned_statuses:
-            claimed_role = "owner"
-            claimed_field = owner_field
-            counterpart = str(task.get(reviewer_field) or "").strip()
-        else:
-            continue
-
-        source = task_review_source_identity(config, task)
-
-        claimed_agent = str(task.get(claimed_field) or "").strip()
-        if not claimed_agent or is_human_gate_agent(claimed_agent):
-            continue
-        auto_block_reason = agent_auto_dispatch_block_reason(
-            config,
-            state,
-            normalize_agent_id(claimed_agent),
-            provider_report,
-        )
-        # Occupancy delays dispatch for either role; it is not a durable
-        # assignment fault. Reviewer independence is still checked separately.
-        claimed_block_reason = (
-            auto_block_reason
-            if not auto_dispatch_block_is_temporary_capacity(auto_block_reason)
-            else None
-        )
-        if claimed_role == "owner":
-            reviewer_same_pool = False
-            source_block_reason = None
-        else:
-            source_block_reason = review_source_block_reason(config, task, claimed_agent)
-            reviewer_same_pool = bool(
-                counterpart
-                and not is_human_gate_agent(counterpart)
-                and not review_is_independent(config, counterpart, claimed_agent)
-            ) or bool(source_block_reason)
-        if not claimed_block_reason and not reviewer_same_pool:
-            continue
-        # No reviewer can be shown independent of work whose authors are
-        # unknown, so there is nothing to fail over to.
-        if claimed_role == "reviewer" and source.error:
-            continue
-
-        replacement = ""
-        replacement_id = ""
-        # The owner branch picks the first candidate that survives the filters
-        # below, so its ordering *is* its preference. Rank it through the same
-        # policy the reassignment selector uses instead of growing a second one;
-        # the sort is stable, so within a rank the configured dispatch order is
-        # untouched, and the reviewer branch keeps its existing ordering.
-        candidate_sequence = candidate_agent_ids
-        if claimed_role == "owner":
-            owner_ranks = owner_preference_ranks(
-                config, candidate_agent_ids, state=state, task=task, role="owner"
-            )
-            candidate_sequence = sorted(
-                candidate_agent_ids, key=lambda agent_id: owner_ranks.get(agent_id, 1)
-            )
-        for candidate_id in candidate_sequence:
-            candidate = display_name_for(config, candidate_id)
-            candidate_config = (config.get("agents", {}) or {}).get(candidate_id)
-            owner_for_independence = candidate if claimed_role == "owner" else counterpart
-            reviewer_for_independence = counterpart if claimed_role == "owner" else candidate
-            if (
-                not candidate
-                or candidate in {claimed_agent, counterpart}
-                or candidate_id in reserved_agents
-                or not isinstance(candidate_config, dict)
-                or agent_is_dispatch_slot(candidate_config)
-                or is_human_gate_agent(candidate)
-                or not agent_can_take_task(config, candidate, task, role=claimed_role)
-                or (
-                    bool(counterpart and not is_human_gate_agent(counterpart))
-                    and not review_is_independent(config, owner_for_independence, reviewer_for_independence)
-                )
-                or (
-                    claimed_role == "reviewer"
-                    and bool(review_source_block_reason(config, task, candidate))
-                )
-                or agent_auto_dispatch_block_reason(config, state, candidate_id, provider_report)
-            ):
-                continue
-            replacement = candidate
-            replacement_id = candidate_id
-            break
-        if not replacement:
-            continue
-
-        if reviewer_same_pool:
-            if counterpart and not review_is_independent(config, counterpart, claimed_agent):
-                message = (
-                    f"Reassigned review to {replacement}: {claimed_agent} shares account pool "
-                    f"with owner {counterpart}, so independent review requires a different pool."
-                )
-            else:
-                message = (
-                    f"Reassigned review to {replacement}: {source_block_reason}, "
-                    "so independent review requires a different pool."
-                )
-        else:
-            message = (
-                f"Automatically reassigned {claimed_role} to {replacement} while {claimed_role} {claimed_agent} "
-                f"is dispatch-paused: {claimed_block_reason}"
-            )
-        new_owner = replacement if claimed_role == "owner" else counterpart
-        new_reviewer = counterpart if claimed_role == "owner" else replacement
-        if not persist_task_reassignment(
-            config,
-            task_id=task_id,
-            new_owner=new_owner,
-            new_reviewer=new_reviewer,
-            message=message,
-            handoff_to=replacement,
-            handoff_from=claimed_agent,
-        ):
-            continue
-        task[claimed_field] = replacement
-        task["next"] = message
-        reserved_agents.add(replacement_id)
-        reserved_tasks.add(task_id)
-        changed = True
-        write_activity_log(
-            config,
-            {
-                "type": f"task_{claimed_role}_reassigned",
-                "task_id": task_id,
-                "message": message,
-                "owner": new_owner,
-                "from_reviewer": claimed_agent if claimed_role == "reviewer" else None,
-                "to_reviewer": replacement if claimed_role == "reviewer" else None,
-                "role": claimed_role,
-                "counterpart": counterpart,
-                f"from_{claimed_role}": claimed_agent,
-                f"to_{claimed_role}": replacement,
-            },
-        )
-        console_log(
-            f"{claimed_role} failover: task={task_id} from={claimed_agent} to={replacement}",
-            quiet=SUPERVISOR_LOG_QUIET,
-        )
-
-    return changed
-
-@_entrypoint
-
 def is_sidecar_review_of_current_parent(
     candidate_task: dict[str, Any],
     current_task: dict[str, Any] | None,
@@ -3791,7 +3601,7 @@ def dispatch_ready_tasks(
         status = load_status(config)
         tasks = [task for task in status.get(tasks_path, []) if task.get(task_id_field)]
         task_map = {task.get(task_id_field): task for task in tasks}
-    review_statuses = {str(value).lower() for value in settings.get("review_statuses", ["review"])}
+    review_statuses = normalized_status_set(settings.get("review_statuses"), ["review"])
     finalize_statuses = {str(value).lower() for value in settings.get("finalize_statuses", ["review_approved"])}
     dependency_done_statuses = {str(value).lower() for value in settings.get("dependency_done_statuses", ["done"])}
     active_statuses = active_worker_statuses(config)
@@ -3847,17 +3657,6 @@ def dispatch_ready_tasks(
             ) or normalized
 
     if normalized:
-        changed = True
-        status = load_status(config)
-        tasks = [task for task in status.get(tasks_path, []) if task.get(task_id_field)]
-        task_map = {task.get(task_id_field): task for task in tasks}
-
-    if reassign_unavailable_reviewers(
-        config,
-        state,
-        status,
-        provider_report=provider_report,
-    ):
         changed = True
         status = load_status(config)
         tasks = [task for task in status.get(tasks_path, []) if task.get(task_id_field)]
@@ -3984,6 +3783,8 @@ def dispatch_ready_tasks(
                 for index, task in enumerate(tasks):
                     task_id = str(task.get(task_id_field) or "")
                     if not task_id:
+                        continue
+                    if pending_dispatch_failure(state, task, agent_id, config=config):
                         continue
                     if task_id in active_task_ids or task_id in pending_task_ids:
                         continue

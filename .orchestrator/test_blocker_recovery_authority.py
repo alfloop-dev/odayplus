@@ -70,7 +70,7 @@ def dispatch_boundary(config):
             "reassign_tasks_after_review_churn", "normalize_task_assignment_integrity",
         ):
             stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
-        for name in ("reassign_unavailable_reviewers", "advance_approved_prs_to_merge", "recover_conflicted_review_prs", "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
+        for name in ("advance_approved_prs_to_merge", "recover_conflicted_review_prs", "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
             stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
         stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
         stack.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))
