@@ -10,12 +10,13 @@ import re
 import signal
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from adapters.base import DeliveryRequest
 from common import (
     claude_login_launchable,
     claude_model_selection_args,
+    config_path,
     load_json,
     parse_iso_timestamp,
     protected_execution_paths,
@@ -50,7 +51,7 @@ def _sync_supervisor_scope() -> None:
     # Keep module-local definitions authoritative and avoid replacing them on sync.
     excluded = {
         "__name__", "__doc__", "__package__", "__loader__", "__spec__", "__file__", "__cached__", "__builtins__",
-        "Any", "_supervisor_module", "_sync_supervisor_scope", "_entrypoint", "_sync_scope_guard", "status_transition",
+        "Any", "NamedTuple", "_supervisor_module", "_sync_supervisor_scope", "_entrypoint", "_sync_scope_guard", "status_transition",
         "claude_model_selection_args", "configured_provider_binary", "provider_config_entry", "spawn_background_process",
         "protected_execution_paths", "ProtectedExecutionUnavailable",
         # The role/provider policy is a leaf that both this module and the
@@ -2290,19 +2291,11 @@ def worker_reassignment_settings(config: dict[str, Any]) -> dict[str, Any]:
 
 @_entrypoint
 def review_churn_settings(config: dict[str, Any]) -> dict[str, Any]:
-    """Shared cross-provider policy for repeated reviewer rejections."""
+    """Shared policy for reviewer reopens and notes that await a decision."""
     raw = worker_reassignment_settings(config).get("review_churn")
     settings = dict(raw) if isinstance(raw, dict) else {}
     settings.setdefault("enabled", True)
-    settings.setdefault("reassign_after_reopens", 2)
     settings.setdefault("eligible_statuses", ["todo", "in_progress"])
-    settings.setdefault("require_different_account_pool", True)
-    # Rotating owners answers "this agent could not pass review". It cannot
-    # answer "no agent can pass review from here", and the rotation had no
-    # terminating case: one live task reached 8 reopens and 20 dispatches,
-    # cycling owners against a gate that needed an authorized human action.
-    # Past this count the task stops consuming the fleet and waits for a human.
-    settings.setdefault("escalate_to_human_after_reopens", 6)
     return settings
 
 @_entrypoint
@@ -2486,6 +2479,7 @@ def agent_can_take_task(
     task: dict[str, Any] | None,
     *,
     role: str | None = None,
+    status: dict[str, Any] | None = None,
 ) -> bool:
     name = str(agent_name or "").strip()
     if not name:
@@ -2512,7 +2506,56 @@ def agent_can_take_task(
     # This is the shared eligibility predicate for owned dispatch, helper
     # claims, and quota failover. A non-dispatchable or human-gate task must
     # never become executable merely because an automated lane is idle.
-    if task_is_human_gate(task) or bool(task.get("non_dispatchable")):
+    if (
+        task_is_human_gate(task)
+        or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+        or bool(task.get("non_dispatchable"))
+    ):
+        return False
+    task_status = str(task.get("status") or "").strip().lower()
+    if task_status in {"todo", "in_progress", "blocked"}:
+        if task.get("human_continuation_approval") is not None:
+            return False
+        waiting_for = str(task.get("waiting_for") or "").strip()
+        if waiting_for:
+            waiting_is_human = is_human_gate_agent(waiting_for)
+            waiting_is_non_worker = (
+                waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+                or waiting_for.casefold() not in known_names
+            )
+            # On blocked cards, an ordinary OpsBus question (bare waiting_for=Human/Ops
+            # with no open board blocker, pending handoff, continuation permit,
+            # structural human gate, or unconsumed review-churn escalation) must remain
+            # reachable by owner_notification_block_reason (github_retry / PR #1666).
+            # Non-human non-worker waiters (e.g. Orchestrator or external actors) and
+            # any active board obligation still fail closed here.
+            if task_status != "blocked":
+                if waiting_is_human or waiting_is_non_worker:
+                    return False
+            elif waiting_is_non_worker and not waiting_is_human:
+                return False
+        if any(
+            _task_active_board_obligations(
+                config,
+                task,
+                status=status,
+                allow_worker_dependency_blocker=(task_status == "blocked"),
+            )
+        ):
+            return False
+    # A note or reopen nobody has ruled on stops every lane alike, including
+    # while its handover is deferred by a concurrent board write.
+    if _undecided_task_event(config, task, status=status) is not None:
+        return False
+    # An owner rejected in this review epoch does not get the card back on its
+    # own, as a helper or as a failover target. Naming it as owner again is a
+    # decision, and that assignment is honoured.
+    if (
+        role != ROLE_REVIEWER
+        and review_churn_settings(config).get("enabled", True)
+        and (role == ROLE_HELPER or normalized != normalize_agent_id(str(task.get("owner") or "")))
+        and normalized in {normalize_agent_id(item) for item in _review_churn_failed_owners(task)}
+    ):
         return False
     # Role/provider eligibility is asked here, once, for every lane that can
     # take work: initial assignment, repair, failover, churn rotation and
@@ -2676,7 +2719,11 @@ def owner_preference_applies_to_task(
         return False
     if not isinstance(task, dict):
         return False
-    if task_is_human_gate(task) or bool(task.get("non_dispatchable")):
+    if (
+        task_is_human_gate(task)
+        or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+        or bool(task.get("non_dispatchable"))
+    ):
         return False
     if task_closeout_owner_is_frozen(config, task):
         return False
@@ -2949,7 +2996,13 @@ def first_viable_agent(
                 continue
             if agent_account_pool_id(config, name) in excluded_pool_ids:
                 continue
-            if task is not None and not agent_can_take_task(config, name, task, role=role):
+            if task is not None and not agent_can_take_task(
+                config,
+                name,
+                task,
+                role=role,
+                status=status,
+            ):
                 continue
             # The pool exclusions above are the caller's; whether this name may
             # review the submitted work at all is the common source rule's, the
@@ -2985,45 +3038,6 @@ def first_viable_agent(
             viable.index(name),
         ),
     )
-
-@_entrypoint
-def has_configured_reassignment_candidates(
-    config: dict[str, Any],
-    preferred: list[str],
-    exclude: set[str],
-    *,
-    task: dict[str, Any] | None = None,
-    exclude_pools: set[str] | None = None,
-    role: str = "owner",
-) -> bool:
-    """Whether any *role-eligible* alternative is configured for this search.
-
-    Callers use this to tell "the lane is momentarily busy, wait" apart from
-    "there is nobody who could ever take this, block". That distinction is what
-    keeps a role restricted to one provider waiting for that provider instead of
-    escalating to a human the moment it is saturated -- so this has to apply the
-    same role filter `first_viable_agent` applies, or a policy-excluded lane
-    would be counted as an alternative that will never actually be selected.
-    """
-    known = known_agent_display_names(config)
-    seen: set[str] = set()
-    excluded_pool_ids = {normalize_agent_id(pool) for pool in (exclude_pools or set()) if normalize_agent_id(pool)}
-    for candidate in preferred:
-        name = str(candidate or "").strip()
-        if not name or name in seen or name in exclude:
-            continue
-        seen.add(name)
-        if is_human_gate_agent(name):
-            continue
-        if name in known:
-            if agent_account_pool_id(config, name) in excluded_pool_ids:
-                continue
-            if not agent_can_take_task(config, name, task, role=role):
-                continue
-            if task is not None and role == "reviewer" and review_source_block_reason(config, task, name):
-                continue
-            return True
-    return False
 
 @_entrypoint
 def agent_auto_dispatch_block_reason(
@@ -3184,6 +3198,7 @@ def persist_task_reassignment(
     handoff_from: str | None = None,
     resolve_open_blockers: bool = False,
     task_updates: dict[str, Any] | None = None,
+    event_reference: dict[str, Any] | None = None,
     status_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     if status_snapshot is not None:
@@ -3201,8 +3216,35 @@ def persist_task_reassignment(
     if task is None:
         return False
 
+    # A durable internal/human blocker names a decision maker, not a worker
+    # slot. Assignment normalization must not redirect that wait to the owner
+    # just because the recipient is deliberately not dispatchable. The native
+    # decision transaction, not scheduler metadata repair, owns its resolution.
+    if (
+        task.get("status") == "blocked"
+        and new_waiting_for
+        and new_waiting_for != task.get("waiting_for")
+        and task.get("waiting_for") in runtime_ai_status.NON_WORKER_ACTORS
+        and any(
+            blocker.get("task_id") == task_id
+            and blocker.get("status") == "open"
+            and blocker.get("waiting_for") == task.get("waiting_for")
+            for blocker in status.get("blockers", []) or []
+            if isinstance(blocker, dict)
+        )
+    ):
+        return False
+
     old_owner = str(task.get("owner") or "")
     old_reviewer = str(task.get("reviewer") or "")
+    handed_over = task.get("review_churn_decision_event")
+    if isinstance(handed_over, dict) and (handed_over.get("owner"), handed_over.get("reviewer")) == (
+        old_owner,
+        old_reviewer,
+    ):
+        # Scheduler repair is not a decision. Move the recorded pair with it, so
+        # that only a native assignment can differ from what was handed over.
+        task["review_churn_decision_event"] = {**handed_over, "owner": new_owner, "reviewer": new_reviewer}
     task["owner"] = new_owner
     task["reviewer"] = new_reviewer
     if new_status:
@@ -3238,9 +3280,26 @@ def persist_task_reassignment(
             handoff["status"] = "done"
             handoff["resolved_at"] = timestamp
 
+    if new_status == "blocked" and new_waiting_for:
+        # Use the native blocker shape in the same version-checked transaction
+        # as the task and handoff. A task-only blocked label is not sufficient
+        # for the existing decision manager to identify the outstanding wait.
+        status.setdefault("blockers", []).append(
+            {
+                **(event_reference or {}),
+                "task_id": task_id,
+                "owner": old_owner,
+                "waiting_for": new_waiting_for,
+                "message": message,
+                "status": "open",
+                "created_at": timestamp,
+            }
+        )
+
     if handoff_to:
         status.setdefault("handoffs", []).append(
             {
+                **(event_reference or {}),
                 "task_id": task_id,
                 "from": handoff_from or old_owner or old_reviewer or new_owner,
                 "to": handoff_to,
@@ -3250,7 +3309,398 @@ def persist_task_reassignment(
             }
         )
 
-    return commit_canonical_task_transition(config, status)
+    committed = commit_canonical_task_transition(config, status)
+    if committed and status_snapshot is not None:
+        status_transition.sync_status_snapshot_dict(config, status_snapshot, deepcopy(status))
+    return committed
+
+
+_RECENT_BOARD_SNAPSHOTS: dict[
+    str,
+    tuple[tuple[int, int, int] | None, dict[str, Any]],
+] = {}
+
+
+def _status_file_stamp(
+    config: dict[str, Any],
+) -> tuple[str, tuple[int, int, int] | None] | None:
+    paths = config.get("paths")
+    if not isinstance(paths, dict) or not paths.get("status_file"):
+        return None
+    try:
+        path = config_path(config, "status_file")
+    except (KeyError, TypeError, ValueError):
+        return None
+    try:
+        st = path.stat()
+        return str(path), (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return str(path), None
+
+
+def _remember_board_snapshot(
+    config: dict[str, Any],
+    board: dict[str, Any] | None,
+) -> None:
+    if not isinstance(board, dict):
+        return
+    stamped = _status_file_stamp(config)
+    if stamped is None:
+        return
+    key, stamp = stamped
+    _RECENT_BOARD_SNAPSHOTS[key] = (stamp, board)
+    if len(_RECENT_BOARD_SNAPSHOTS) > 32:
+        _RECENT_BOARD_SNAPSHOTS.pop(next(iter(_RECENT_BOARD_SNAPSHOTS)))
+
+
+def _board_snapshot_for_task_gates(
+    config: dict[str, Any],
+    *,
+    task: dict[str, Any] | None = None,
+    status: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if isinstance(status, dict):
+        _remember_board_snapshot(config, status)
+        return status
+    stamped = _status_file_stamp(config)
+    if stamped is None:
+        return None
+    key, stamp = stamped
+    if isinstance(task, dict):
+        cached = _RECENT_BOARD_SNAPSHOTS.get(key)
+        if cached is not None and cached[0] == stamp:
+            tasks_path = str((config.get("schema") or {}).get("tasks_path") or "tasks")
+            if any(item is task for item in (cached[1].get(tasks_path) or ())):
+                return cached[1]
+    loaded = load_status(config)
+    if isinstance(loaded, dict):
+        _RECENT_BOARD_SNAPSHOTS[key] = (stamp, loaded)
+        if len(_RECENT_BOARD_SNAPSHOTS) > 32:
+            _RECENT_BOARD_SNAPSHOTS.pop(next(iter(_RECENT_BOARD_SNAPSHOTS)))
+        return loaded
+    return {}
+
+
+def _blocker_is_active_obligation(
+    config: dict[str, Any],
+    blocker: dict[str, Any],
+    *,
+    known_worker_names: set[str] | None = None,
+    allow_worker_dependency_blocker: bool = False,
+) -> bool:
+    if str(blocker.get("status") or "").strip().lower() == "resolved":
+        return False
+    if runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker):
+        return True
+    kind = str(blocker.get("kind") or "").strip().casefold()
+    if kind and not (allow_worker_dependency_blocker and kind == "dependency"):
+        return True
+    waiting_for = str(blocker.get("waiting_for") or "").strip()
+    if not waiting_for:
+        return True
+    if is_human_gate_agent(waiting_for) or waiting_for in runtime_ai_status.NON_WORKER_ACTORS:
+        return True
+    workers = (
+        known_worker_names
+        if known_worker_names is not None
+        else {item.casefold() for item in known_agent_display_names(config)}
+    )
+    return waiting_for.casefold() not in workers
+
+
+def _task_active_board_obligations(
+    config: dict[str, Any],
+    task: dict[str, Any] | None,
+    *,
+    status: dict[str, Any] | None = None,
+    allow_worker_dependency_blocker: bool = False,
+) -> tuple[bool, bool]:
+    if not isinstance(task, dict):
+        return False, False
+    schema = config.get("schema", {}) or {}
+    task_id_field = str(schema.get("task_id_field") or "id")
+    task_id = str(task.get(task_id_field) or task.get("id") or "").strip()
+    if not task_id:
+        return False, False
+    board = _board_snapshot_for_task_gates(config, task=task, status=status)
+    if not isinstance(board, dict):
+        return False, False
+    known_worker_names = {item.casefold() for item in known_agent_display_names(config)}
+    has_open_blocker = any(
+        str(blocker.get("task_id") or "").strip() == task_id
+        and _blocker_is_active_obligation(
+            config,
+            blocker,
+            known_worker_names=known_worker_names,
+            allow_worker_dependency_blocker=allow_worker_dependency_blocker,
+        )
+        for blocker in (board.get("blockers") or [])
+        if isinstance(blocker, dict)
+    )
+    has_pending_non_worker_handoff = any(
+        str(handoff.get("task_id") or "").strip() == task_id
+        and str(handoff.get("status") or "").strip().lower() != "done"
+        and (
+            is_human_gate_agent(str(handoff.get("to") or ""))
+            or str(handoff.get("to") or "").strip() in runtime_ai_status.NON_WORKER_ACTORS
+        )
+        for handoff in (board.get("handoffs") or [])
+        if isinstance(handoff, dict)
+    )
+    return has_open_blocker, has_pending_non_worker_handoff
+
+
+class _TaskEvent(NamedTuple):
+    """One native note/reopen, identified the way ``task_command_event`` wrote it.
+
+    ``version`` is 0 for a record that predates (or does not carry) the event
+    contract. That is unknown history, never an adjudication.
+    """
+
+    kind: str
+    event_id: str
+    version: int
+    at: str
+    agent: str
+    message: str
+
+
+def _dict_entries(value: Any) -> list[dict[str, Any]]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _later_than(candidate: Any, reference: Any) -> bool:
+    """Strictly later; an unreadable or same-second pair proves no order."""
+    left = parse_iso_timestamp(str(candidate or "").strip())
+    right = parse_iso_timestamp(str(reference or "").strip())
+    try:
+        return left is not None and right is not None and left > right
+    except TypeError:
+        return False
+
+
+def _task_event(task_id: str, kind: str, entry: dict[str, Any]) -> _TaskEvent:
+    version = entry.get("event_version")
+    event_id = str(entry.get("event_id") or "").strip()
+    native = (
+        entry.get("event_schema_version") == 1
+        and type(version) is int
+        and version > 0
+        and bool(event_id)
+        and str(entry.get("task_id") or task_id).strip() == task_id
+    )
+    return _TaskEvent(
+        kind=kind,
+        event_id=event_id if native else "",
+        version=version if native else 0,
+        at=str(entry.get("ts") or entry.get("at") or entry.get("created_at") or "").strip(),
+        agent=str(entry.get("agent") or entry.get("by") or entry.get("from") or "").strip(),
+        message=str(entry.get("message") or "").strip(),
+    )
+
+
+def _is_substantive_reopen(entry: dict[str, Any]) -> bool:
+    return bool(substantive_review_reopen_count({"review_reopen_history": [entry]}))
+
+
+def _legacy_reopen_event(task: dict[str, Any], task_id: str) -> _TaskEvent | None:
+    """The reopen round no versioned event identifies, if one is still unaccounted for.
+
+    Only a recorded checkpoint for that round (a rotation or a consumed
+    continuation, or Orchestrator's own decision record) accounts for it.
+    """
+    history = _dict_entries(task.get("review_reopen_history"))
+    reopen_count = substantive_review_reopen_count(task)
+    checkpoint = _nonnegative_int(task.get("review_churn_reassigned_at_count"))
+    handled_count = checkpoint if checkpoint <= reopen_count else 0
+    decision_times = [task.get("review_churn_last_reassigned_at")]
+    decision = task.get("review_churn_supervisor_decision")
+    if isinstance(decision, dict) and decision.get("actor") == "Orchestrator":
+        decision_times.append(decision.get("at"))
+        decided_count = _nonnegative_int(decision.get("count"))
+        if decided_count <= reopen_count:
+            handled_count = max(handled_count, decided_count)
+
+    identified_count = max(
+        (
+            _nonnegative_int(entry.get("count"))
+            for entry in history
+            if _task_event(task_id, "reopen", entry).version and _is_substantive_reopen(entry)
+        ),
+        default=0,
+    )
+    if reopen_count > max(handled_count, identified_count):
+        finding = next((entry for entry in reversed(history) if _is_substantive_reopen(entry)), {})
+        event = _task_event(task_id, "reopen", finding)
+        return event._replace(
+            event_id="",
+            version=0,
+            at=event.at or str(task.get("last_review_reopen_at") or "").strip(),
+            message=event.message or str(task.get("next") or "").strip(),
+        )
+    if not history:
+        return None
+    # A recovery reopen does not advance the count, so the count cannot show
+    # that it was seen.
+    latest = _task_event(task_id, "recovery reopen", history[-1])
+    if latest.version or _is_substantive_reopen(history[-1]):
+        return None
+    if not latest.at:
+        return None if _nonnegative_int(history[-1].get("count")) <= handled_count else latest
+    return None if any(_later_than(at, latest.at) for at in decision_times) else latest
+
+
+def _undecided_task_event(
+    config: dict[str, Any],
+    task: dict[str, Any] | None,
+    *,
+    status: dict[str, Any] | None = None,
+) -> _TaskEvent | None:
+    """Return the newest note/reopen that no actual decision has answered yet.
+
+    What a note or a finding means is for the Supervisor: neither its wording
+    nor its reopen reason grants or withholds execution here. The answers are
+
+    * a later Orchestrator note -- the versioned event its native decision
+      transaction writes;
+    * an owner/reviewer assignment made after this policy handed the event over;
+    * a Human/Ops continuation issued after the event and consumed, which
+      therefore covers that wait and nothing recorded later.
+
+    Progress, start, an owner's own reopen, log rotation and the handoff itself
+    answer nothing. Whether the wait they leave behind is still open is the
+    board's question (``_task_active_board_obligations``), not this one's.
+    """
+    settings = review_churn_settings(config)
+    if not settings.get("enabled", True) or not isinstance(task, dict):
+        return None
+    eligible_statuses = {str(value).strip().lower() for value in settings.get("eligible_statuses", [])}
+    task_status = str(task.get("status") or "").strip().lower()
+    awaiting_decision = task_status == "blocked" and task.get("waiting_for") in runtime_ai_status.NON_WORKER_ACTORS
+    if task_status not in eligible_statuses and not awaiting_decision:
+        return None
+    schema = config.get("schema", {}) or {}
+    task_id = str(task.get(str(schema.get("task_id_field") or "id")) or task.get("id") or "").strip()
+    if not task_id:
+        return None
+
+    notes = [_task_event(task_id, "note", entry) for entry in _dict_entries(task.get("note_history"))]
+    answers = [event for event in notes if event.agent == "Orchestrator" and event.version]
+    events = [event for event in notes if event.agent != "Orchestrator"]
+    if not (
+        substantive_review_reopen_count(task)
+        or task.get("review_reopen_history")
+        or task.get("human_continuation_approval_history")
+        or task.get("review_churn_decision_event")
+    ):
+        # Nobody has rejected or paused this card, so a worker lane's own notes
+        # are its work log. The reviewer's or a non-worker's are still addressed
+        # to whoever runs the card next.
+        workers = {name.casefold() for name in known_agent_display_names(config)}
+        workers.discard(str(task.get("reviewer") or "").strip().casefold())
+        events = [event for event in events if event.agent.casefold() not in workers]
+    events += [
+        event
+        for entry in _dict_entries(task.get("review_reopen_history"))
+        if (event := _task_event(task_id, "reopen", entry)).version
+    ]
+    # The reviewer's routing handoff repeats the reopen reference. It matters
+    # only when the task's own history no longer carries that event.
+    board = _board_snapshot_for_task_gates(config, task=task, status=status) or {}
+    known_ids = {event.event_id for event in events if event.event_id}
+    events += [
+        event
+        for entry in _dict_entries(board.get("handoffs"))
+        if str(entry.get("task_id") or "").strip() == task_id
+        and str(entry.get("to") or "").strip() != "Orchestrator"
+        and (event := _task_event(task_id, "reopen", entry)).version
+        and event.event_id not in known_ids
+    ]
+    legacy = _legacy_reopen_event(task, task_id)
+    if legacy is not None:
+        events.append(legacy)
+    if not events:
+        return None
+
+    decided_version = max((answer.version for answer in answers), default=0)
+    handed_over = task.get("review_churn_decision_event")
+    if not isinstance(handed_over, dict) or str(handed_over.get("task_id") or "").strip() != task_id:
+        handed_over = {}
+    reassigned = bool(handed_over) and any(
+        normalize_agent_id(str(handed_over.get(role) or "")) != normalize_agent_id(str(task.get(role) or ""))
+        for role in ("owner", "reviewer")
+    )
+    if reassigned:
+        decided_version = max(decided_version, _nonnegative_int(handed_over.get("event_version")))
+    continuations = [
+        approval.get("issued_at")
+        for approval in _dict_entries(task.get("human_continuation_approval_history"))
+        if str(approval.get("status") or "").strip().lower() == "consumed"
+        and str(approval.get("task_id") or "").strip() == task_id
+        and approval.get("issued_by") == "Human/Ops"
+    ]
+
+    def decided(event: _TaskEvent) -> bool:
+        if any(_later_than(issued_at, event.at) for issued_at in continuations):
+            return True
+        if event.version:
+            return event.version <= decided_version
+        # Unversioned history cannot be ordered by version. It is answered by a
+        # decision that is provably later, or by one made after the handover
+        # that presented this very round.
+        if any(_later_than(answer.at, event.at) for answer in answers):
+            return True
+        presented = (
+            bool(handed_over)
+            and not _later_than(event.at, handed_over.get("at"))
+            and _nonnegative_int(handed_over.get("review_reopen_count")) >= substantive_review_reopen_count(task)
+        )
+        return presented and (
+            reassigned
+            or any(answer.version > _nonnegative_int(handed_over.get("task_event_version")) for answer in answers)
+        )
+
+    undecided = [event for event in events if not decided(event)]
+    return max(undecided, key=lambda event: event.version) if undecided else None
+
+
+def _review_churn_epoch_is_reset(task: dict[str, Any]) -> bool:
+    reopen_count = substantive_review_reopen_count(task)
+    return reopen_count == 0 or _nonnegative_int(task.get("review_churn_reassigned_at_count")) > reopen_count
+
+
+def _review_churn_failed_owners(task: dict[str, Any]) -> list[str]:
+    """Owners whose work was rejected in the current review epoch, oldest first.
+
+    Each substantive reopen names the owner it rejected, so that evidence holds
+    even when Orchestrator reassigned the card before this policy saw the round.
+    """
+    reopen_count = substantive_review_reopen_count(task)
+    if reopen_count <= 0:
+        return []
+    names: list[str] = []
+    if not _review_churn_epoch_is_reset(task):
+        recorded = task.get("review_churn_epoch_failed_owners")
+        names += [str(item or "").strip() for item in recorded] if isinstance(recorded, list) else []
+        names.append(str(task.get("review_churn_previous_owner") or "").strip())
+    # Counts fall walking back through one epoch; a repeat or a rise is the
+    # previous epoch, whose owners have a clean start.
+    epoch: list[str] = []
+    previous_count = reopen_count + 1
+    for entry in reversed(_dict_entries(task.get("review_reopen_history"))):
+        if not _is_substantive_reopen(entry) or not entry.get("count"):
+            continue
+        count = _nonnegative_int(entry.get("count"))
+        if count >= previous_count:
+            break
+        previous_count = count
+        epoch.append(str(entry.get("owner") or "").strip())
+    names += reversed(epoch)
+    unique: dict[str, str] = {}
+    for name in names:
+        if name:
+            unique.setdefault(normalize_agent_id(name), name)
+    return list(unique.values())
 
 
 @_entrypoint
@@ -3262,350 +3712,193 @@ def reassign_tasks_after_review_churn(
     provider_report: dict[str, Any] | None = None,
     skip_task_ids: set[str] | None = None,
 ) -> bool:
-    """Move repeatedly rejected work to another healthy provider/account pool.
+    """Hand each undecided reviewer reopen or task note to Orchestrator, once.
 
-    The first reviewer reopen is consumed by Antigravity's model policy and
-    upgrades the next attempt to Pro. On the second reopen this shared policy
-    changes ownership, regardless of which LLM owned the task. It deliberately
-    uses the existing reassignment candidates and viability checks rather than
-    introducing a second scheduler.
-
-    To prevent churn bounce (來回彈跳), all owners who have failed during the
-    current review churn epoch are remembered and excluded from reassignment
-    until a successful merge or an explicit reset clears the epoch history.
-    If no healthy alternative owner is available, the task fails closed to
-    'blocked' with an auditable reason.
+    This layer does not choose the next owner. Rotating on a reopen count
+    started work whose newest finding or note nobody had ruled on, and could
+    replace an owner Orchestrator had just named. It now blocks the original
+    card for the deployed decision layer and records what that decision needs:
+    the event, the evidence and the owners already rejected in this epoch.
+    Branch, submission, review independence and any existing external or human
+    wait stay as they are. The open wait keeps the handover one-shot.
     """
+    del provider_report  # No lane is selected here, so capacity is irrelevant.
+    _remember_board_snapshot(config, status)
     settings = review_churn_settings(config)
     if not settings.get("enabled", True):
         return False
-    try:
-        threshold = max(2, int(settings.get("reassign_after_reopens", 2) or 2))
-    except (TypeError, ValueError):
-        threshold = 2
-    try:
-        escalate_threshold = max(0, int(settings.get("escalate_to_human_after_reopens", 6) or 0))
-    except (TypeError, ValueError):
-        escalate_threshold = 6
-    # 0 disables escalation; anything lower than the rotation threshold would
-    # escalate before a single rotation was ever tried, which defeats the point
-    # of having a rotation at all.
-    if escalate_threshold and escalate_threshold < threshold:
-        escalate_threshold = threshold
-    eligible_statuses = {str(value).strip().lower() for value in settings.get("eligible_statuses", [])}
+    eligible_statuses = {
+        str(value).strip().lower()
+        for value in settings.get("eligible_statuses", [])
+        if str(value).strip()
+    }
+    eligible_statuses.discard("blocked")
     skipped = {str(value) for value in (skip_task_ids or set())}
-    changed = False
+    schema = config.get("schema", {}) or {}
+    tasks_path = schema.get("tasks_path", "tasks")
+    task_id_field = schema.get("task_id_field", "id")
+    known_workers = {name.casefold() for name in known_agent_display_names(config)}
 
-    for snapshot in list(status.get("tasks", []) or []):
-        if not isinstance(snapshot, dict):
-            continue
-        task_id = str(snapshot.get("id") or "").strip()
+    def board_task(task_id: str) -> dict[str, Any] | None:
+        return next(
+            (
+                item
+                for item in (status.get(tasks_path, []) or [])
+                if isinstance(item, dict) and str(item.get(task_id_field) or "").strip() == task_id
+            ),
+            None,
+        )
+
+    def card_evidence(task_id: str) -> Any:
+        return deepcopy(
+            (
+                board_task(task_id),
+                [item for item in _dict_entries(status.get("blockers")) if item.get("task_id") == task_id],
+            )
+        )
+
+    def unchanged_on_newer_board(task_id: str, before: Any) -> bool:
+        """After a rejected write, adopt the newer board; retry only an unchanged card."""
+        previous_revision = status.get(STATUS_WRITE_REVISION_FIELD)
+        latest = load_status(config) if previous_revision else None
+        if not isinstance(latest, dict) or latest.get(STATUS_WRITE_REVISION_FIELD) in {None, "", previous_revision}:
+            return False
+        status_transition.sync_status_snapshot_dict(config, status, latest)
+        return card_evidence(task_id) == before
+
+    changed = False
+    task_ids = dict.fromkeys(
+        str(item.get(task_id_field) or "").strip() for item in _dict_entries(status.get(tasks_path))
+    )
+    for task_id in task_ids:
         if not task_id or task_id in skipped:
             continue
-        if str(snapshot.get("status") or "").strip().lower() not in eligible_statuses:
-            continue
-        if task_is_human_gate(snapshot) or bool(snapshot.get("non_dispatchable")):
-            continue
-        try:
-            reopen_count = substantive_review_reopen_count(snapshot)
-            raw_last_reassigned = max(0, int(snapshot.get("review_churn_reassigned_at_count", 0) or 0))
-            # If reopen_count was reset below the previous reassignment count, start a new epoch with last_reassigned_count=0
-            last_reassigned_count = raw_last_reassigned if raw_last_reassigned <= reopen_count else 0
-        except (TypeError, ValueError):
-            continue
-        owner = str(snapshot.get("owner") or "").strip()
-        reviewer = str(snapshot.get("reviewer") or "").strip()
-        if not owner or is_human_gate_agent(owner):
-            continue
-
-        # Collect failed owners in the current review churn epoch to avoid bouncing.
-        # An explicit reset (e.g. reopen_count < raw_last_reassigned or reopen_count == 0) resets epoch history.
-        is_reset = raw_last_reassigned > reopen_count or reopen_count == 0
-        if is_reset and (
-            raw_last_reassigned > 0
-            or bool(snapshot.get("review_churn_previous_owner"))
-            or bool(snapshot.get("review_churn_last_reassigned_at"))
-            or bool(snapshot.get("review_churn_epoch_failed_owners"))
-        ):
-            if reopen_count < threshold:
+        for _attempt in range(2):
+            task = board_task(task_id)
+            if task is None:
+                break
+            owner = str(task.get("owner") or "").strip()
+            reviewer = str(task.get("reviewer") or "").strip()
+            waiting_for = str(task.get("waiting_for") or "").strip()
+            # This policy is not authority to release or redirect an existing
+            # wait or permit; eligibility already refuses to dispatch over one.
+            if (
+                str(task.get("status") or "").strip().lower() not in eligible_statuses
+                or not owner
+                or is_human_gate_agent(owner)
+                or task_is_human_gate(task)
+                or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+                or (waiting_for and waiting_for != "Orchestrator" and waiting_for.casefold() not in known_workers)
+                or task.get("human_continuation_approval") is not None
+                or any(_task_active_board_obligations(config, task, status=status))
+            ):
+                break
+            event = _undecided_task_event(config, task, status=status)
+            reset_updates = (
+                {
+                    "review_churn_reassigned_at_count": 0,
+                    "review_churn_previous_owner": None,
+                    "review_churn_last_reassigned_at": None,
+                    "review_churn_epoch_failed_owners": [],
+                }
+                if _review_churn_epoch_is_reset(task)
+                and any(
+                    task.get(field)
+                    for field in (
+                        "review_churn_reassigned_at_count",
+                        "review_churn_previous_owner",
+                        "review_churn_last_reassigned_at",
+                        "review_churn_epoch_failed_owners",
+                    )
+                )
+                else {}
+            )
+            if event is None and not reset_updates:
+                break
+            before = card_evidence(task_id)
+            if event is None:
                 if persist_task_reassignment(
                     config,
                     task_id=task_id,
                     new_owner=owner,
                     new_reviewer=reviewer,
-                    message=str(snapshot.get("assignment_note") or snapshot.get("next") or ""),
-                    task_updates={
-                        "review_churn_reassigned_at_count": 0,
-                        "review_churn_previous_owner": None,
-                        "review_churn_last_reassigned_at": None,
-                        "review_churn_epoch_failed_owners": [],
-                    },
+                    message=str(task.get("assignment_note") or task.get("next") or ""),
+                    task_updates=reset_updates,
+                    status_snapshot=status,
                 ):
                     clear_task_failure_streaks_for_task(state, task_id)
                     changed = True
-                continue
+                    break
+                if unchanged_on_newer_board(task_id, before):
+                    continue
+                break
 
-        if reopen_count < threshold or reopen_count - last_reassigned_count < threshold:
-            continue
-
-        raw_epoch_failed = snapshot.get("review_churn_epoch_failed_owners") if not is_reset else []
-        epoch_failed_owners: list[str] = []
-        if isinstance(raw_epoch_failed, list):
-            for item in raw_epoch_failed:
-                name = str(item or "").strip()
-                if name and name not in epoch_failed_owners:
-                    epoch_failed_owners.append(name)
-
-        prev_owner = str(snapshot.get("review_churn_previous_owner") or "").strip()
-        if prev_owner and not is_reset and prev_owner not in epoch_failed_owners:
-            epoch_failed_owners.append(prev_owner)
-
-        if owner and owner not in epoch_failed_owners:
-            epoch_failed_owners.append(owner)
-
-        # Terminating case for the rotation itself.
-        #
-        # The fail-closed branch below already stops when no viable owner is
-        # LEFT; it answers "we ran out of agents". It cannot answer "rotating
-        # agents is not what is wrong here", and with a large enough roster it
-        # never fires. DPF-EMGI-LIVE-ROLLOUT-001 reached 8 reopens and 20
-        # dispatches cycling owners against a gate that needed an authorized
-        # human action -- every rotation found a willing agent and every one of
-        # them hit the same external refusal.
-        #
-        # `eligible_statuses` excludes `blocked`, so this fires once rather
-        # than every tick.
-        if escalate_threshold and reopen_count >= escalate_threshold:
-            escalation = (
-                f"Escalated to Human/Ops after {reopen_count} reviewer reopens: owner rotation "
-                f"is not clearing this review"
-                + (
-                    f" (tried in current review epoch: {', '.join(epoch_failed_owners)})"
-                    if epoch_failed_owners
-                    else ""
-                )
-                + ". A human decision or an authorized action is needed before further dispatch."
+            reopen_count = substantive_review_reopen_count(task)
+            failed_owners = _review_churn_failed_owners(task)
+            if event.kind == "reopen" and not event.version and reopen_count and owner not in failed_owners:
+                # A count with no identified event cannot say whom it rejected;
+                # the recorded owner is the only candidate. Keep it out of
+                # automatic helper claims until Orchestrator names an owner.
+                failed_owners.append(owner)
+            reference = {
+                "event_schema_version": 1,
+                "event_id": event.event_id,
+                "event_version": event.version,
+            }
+            message = (
+                f"Supervisor decision required on {event.kind} "
+                f"{f'event v{event.version}' if event.version else 'history without an event version'} "
+                f"by {event.agent or 'an unrecorded actor'} ({reopen_count} reviewer reopens). "
+                f"Owners already rejected in this review epoch: {', '.join(failed_owners) or '(none)'}. "
+                f"Evidence: {event.message or 'consult the retained reviewer handoff and submitted PR'}. "
+                "Awaiting Orchestrator decision on the original task; no automatic dispatch is authorized until decided."
             )
             if persist_task_reassignment(
                 config,
                 task_id=task_id,
                 new_owner=owner,
                 new_reviewer=reviewer,
-                message=escalation,
+                message=message,
                 new_status="blocked",
-                new_waiting_for="Human/Ops",
+                new_waiting_for="Orchestrator",
+                handoff_to="Orchestrator",
+                handoff_from=owner,
                 task_updates={
-                    "review_churn_escalated_at_count": reopen_count,
-                    "review_churn_escalated_at": utc_now(),
-                    "review_churn_epoch_failed_owners": list(epoch_failed_owners),
+                    **reset_updates,
+                    "review_churn_epoch_failed_owners": failed_owners,
+                    "review_churn_decision_event": {
+                        **reference,
+                        "task_id": task_id,
+                        "kind": event.kind,
+                        "at": utc_now(),
+                        "owner": owner,
+                        "reviewer": reviewer,
+                        "review_reopen_count": reopen_count,
+                        "task_event_version": _nonnegative_int(task.get("task_event_version")),
+                    },
                 },
+                event_reference=reference if event.version else None,
+                status_snapshot=status,
             ):
                 write_activity_log(
                     config,
                     {
-                        "type": "review_churn_escalated_to_human",
+                        "type": "review_churn_supervisor_decision_wait",
                         "task_id": task_id,
-                        "message": escalation,
+                        "message": message,
+                        "source": event.kind,
+                        **reference,
                         "review_reopen_count": reopen_count,
                         "owner": owner,
                         "reviewer": reviewer,
-                        "failed_owners": list(epoch_failed_owners),
+                        "epoch_failed_owners": failed_owners,
                     },
                 )
                 clear_task_failure_streaks_for_task(state, task_id)
                 changed = True
-            continue
-
-        owner_pool = agent_account_pool_id(config, owner)
-        excluded_pools = {owner_pool} if settings.get("require_different_account_pool", True) and owner_pool else set()
-        owner_candidates = get_agent_reassignment_candidates(config, owner, role="owner", task=snapshot)
-        new_owner = first_viable_agent(
-            config,
-            owner_candidates,
-            exclude=set(epoch_failed_owners) | {owner, reviewer},
-            state=state,
-            task=snapshot,
-            provider_report=provider_report,
-            status=status,
-            role="owner",
-            exclude_pools=excluded_pools,
-        )
-        if not new_owner or is_human_gate_agent(new_owner):
-            if has_configured_reassignment_candidates(
-                config,
-                owner_candidates,
-                exclude=set(epoch_failed_owners) | {owner, reviewer},
-                task=snapshot,
-                exclude_pools=excluded_pools,
-                role=ROLE_OWNER,
-            ):
-                continue
-            # Fail closed: no viable alternative owner available in this review churn epoch
-            blocked_message = (
-                f"Review churn fail-closed: no viable alternative owner available after {reopen_count} reviewer reopens "
-                f"(failed in current review epoch: {', '.join(epoch_failed_owners)}). "
-                "Task marked blocked for human intervention."
-            )
-            if persist_task_reassignment(
-                config,
-                task_id=task_id,
-                new_owner=owner,
-                new_reviewer=reviewer,
-                message=blocked_message,
-                new_status="blocked",
-                new_waiting_for="Human/Ops",
-                task_updates={
-                    "review_churn_reassigned_at_count": reopen_count,
-                    "review_churn_previous_owner": owner,
-                    "review_churn_last_reassigned_at": utc_now(),
-                    "review_churn_epoch_failed_owners": list(epoch_failed_owners),
-                },
-            ):
-                write_activity_log(
-                    config,
-                    {
-                        "type": "review_churn_blocked",
-                        "task_id": task_id,
-                        "message": blocked_message,
-                        "review_reopen_count": reopen_count,
-                        "owner": owner,
-                        "reviewer": reviewer,
-                        "failed_owners": list(epoch_failed_owners),
-                    },
-                )
-                clear_task_failure_streaks_for_task(state, task_id)
-                changed = True
-            continue
-
-        # The reviewer has to stay independent of every source author of the
-        # submitted range, its genuine submitter and the current owner, not
-        # only of the owner being rotated in. When that set cannot be
-        # established the rotation waits: no reviewer can be shown independent.
-        source = task_review_source_identity(config, snapshot)
-        if source.error:
-            continue
-        author_pool_exclusions = set(source.pools)
-        reviewer_candidates: list[str] = []
-        if is_human_gate_agent(reviewer):
-            new_reviewer = reviewer
-        else:
-            new_reviewer = (
-                first_viable_agent(
-                    config,
-                    [reviewer],
-                    exclude={new_owner} | set(source.agents),
-                    state=state,
-                    task=snapshot,
-                    provider_report=provider_report,
-                    status=status,
-                    balance_load=False,
-                    role="reviewer",
-                    exclude_pools={agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
-                )
-                if reviewer
-                else None
-            )
-            if not new_reviewer:
-                reviewer_candidates = get_agent_reassignment_candidates(
-                    config, reviewer or owner, role="reviewer", task=snapshot
-                )
-                new_reviewer = first_viable_agent(
-                    config,
-                    reviewer_candidates,
-                    exclude={new_owner} | set(source.agents),
-                    state=state,
-                    task=snapshot,
-                    provider_report=provider_report,
-                    status=status,
-                    role="reviewer",
-                    exclude_pools={agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
-                )
-        if not new_reviewer:
-            reviewer_pool_exclusions = {agent_account_pool_id(config, new_owner)} | author_pool_exclusions
-            all_reviewer_candidates = ([reviewer] if reviewer else []) + reviewer_candidates
-            if has_configured_reassignment_candidates(
-                config,
-                all_reviewer_candidates,
-                exclude={new_owner} | set(source.agents),
-                task=snapshot,
-                exclude_pools=reviewer_pool_exclusions,
-                role=ROLE_REVIEWER,
-            ):
-                continue
-            # Fail closed: no viable reviewer available for new owner
-            blocked_message = (
-                f"Review churn fail-closed: no viable reviewer available for new owner {new_owner} after "
-                f"{reopen_count} reviewer reopens. Task marked blocked for human intervention."
-            )
-            if persist_task_reassignment(
-                config,
-                task_id=task_id,
-                new_owner=owner,
-                new_reviewer=reviewer,
-                message=blocked_message,
-                new_status="blocked",
-                new_waiting_for="Human/Ops",
-                task_updates={
-                    "review_churn_reassigned_at_count": reopen_count,
-                    "review_churn_previous_owner": owner,
-                    "review_churn_last_reassigned_at": utc_now(),
-                    "review_churn_epoch_failed_owners": list(epoch_failed_owners),
-                },
-            ):
-                write_activity_log(
-                    config,
-                    {
-                        "type": "review_churn_blocked",
-                        "task_id": task_id,
-                        "message": blocked_message,
-                        "review_reopen_count": reopen_count,
-                        "owner": owner,
-                        "reviewer": reviewer,
-                        "failed_owners": list(epoch_failed_owners),
-                    },
-                )
-                clear_task_failure_streaks_for_task(state, task_id)
-                changed = True
-            continue
-
-        message = (
-            f"Auto-reassigned ownership from {owner} to {new_owner} after "
-            f"{reopen_count} reviewer reopens. Task returned to todo for a fresh implementation run."
-        )
-        if not persist_task_reassignment(
-            config,
-            task_id=task_id,
-            new_owner=new_owner,
-            new_reviewer=new_reviewer,
-            message=message,
-            new_status="todo",
-            handoff_to=new_owner,
-            handoff_from=owner,
-            task_updates={
-                "review_churn_reassigned_at_count": reopen_count,
-                "review_churn_previous_owner": owner,
-                "review_churn_last_reassigned_at": utc_now(),
-                "review_churn_epoch_failed_owners": list(epoch_failed_owners),
-            },
-        ):
-            continue
-        write_activity_log(
-            config,
-            {
-                "type": "review_churn_reassigned",
-                "task_id": task_id,
-                "message": message,
-                "review_reopen_count": reopen_count,
-                "from_owner": owner,
-                "to_owner": new_owner,
-                "from_owner_pool": owner_pool,
-                "to_owner_pool": agent_account_pool_id(config, new_owner),
-                "reviewer": new_reviewer,
-                "epoch_failed_owners": list(epoch_failed_owners),
-            },
-        )
-        clear_task_failure_streaks_for_task(state, task_id)
-        changed = True
+                break
+            if not unchanged_on_newer_board(task_id, before):
+                break
 
     return changed
 
@@ -4475,7 +4768,8 @@ def _execution_authority_refusal(config: dict[str, Any], worker: dict[str, Any])
     lineage may have pushed itself, and a retry must keep its budget through that.
     Every role in the key is still compared, against the snapshot being relaunched.
     """
-    task_map = task_index_from_status(config, load_status(config))
+    board = load_status(config)
+    task_map = task_index_from_status(config, board)
     if worker_is_discussion_planning(worker) or worker_is_coordination_dispatch(worker):
         return None
     if worker_slot_left_logical_pool(config, worker):
@@ -4499,7 +4793,7 @@ def _execution_authority_refusal(config: dict[str, Any], worker: dict[str, Any])
         ):
             return f"task {field} changed since this run was dispatched"
     target = display_name_for(config, worker_logical_dispatch_agent_id(config, worker))
-    if not agent_can_take_task(config, target, task, role=dispatch_reason_role(reason)):
+    if not agent_can_take_task(config, target, task, role=dispatch_reason_role(reason), status=board):
         return f"{target} may no longer take this task"
     return stale_dispatch_skip_message(
         config,
