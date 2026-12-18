@@ -139,7 +139,6 @@ class WorkerSettlementPathTests(unittest.TestCase):
             # uses -- an earlier version of this file asserted an outcome that only
             # held under one of them. These tests are about which STATUSES each path
             # reaches and whether it retries, so hold reassignment policy still.
-            mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
         ]
         if pid_alive is not None:
             patches.append(mock.patch.object(supervisor, "pid_is_alive", return_value=pid_alive))
@@ -466,7 +465,6 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
             mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}),
             mock.patch.object(supervisor, "load_status", return_value={"tasks": [task]}),
             mock.patch.object(supervisor, "load_provider_report", return_value={}),
-            mock.patch.object(supervisor, "retry_due_workers", return_value=False),
             mock.patch.object(supervisor, "pid_is_alive", return_value=False),
             mock.patch.object(supervisor, "resolve_task_progress_head", return_value=current_head),
             mock.patch.object(supervisor, "detect_worker_failure", side_effect=AssertionError("zero-exit worker must use postcondition path")),
@@ -505,7 +503,6 @@ class ZeroExitProviderQuotaSettlementTests(unittest.TestCase):
         with (
             mock.patch.object(supervisor, "worker_writers_are_alive", return_value=False),
             mock.patch.object(supervisor, "write_failure_evidence", return_value="evidence/pi.json"),
-            mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
         ):
             return run()
 

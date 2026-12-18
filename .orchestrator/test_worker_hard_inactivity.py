@@ -129,7 +129,6 @@ class HardInactivityTerminationTests(unittest.TestCase):
             mock.patch.object(supervisor, "higher_priority_ready_task_exists", return_value=False),
             mock.patch.object(supervisor, "write_activity_log"),
             mock.patch.object(supervisor, "console_log"),
-            mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
         ]
         for patch in patches:
             patch.start()

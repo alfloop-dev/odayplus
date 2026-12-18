@@ -5379,7 +5379,6 @@ def test_diagnostic_cas_lifecycle_sync_does_not_enqueue_reassigned_reviewer(tmp_
             stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
         for name in (
             "advance_approved_prs_to_merge",
-            "reassign_unavailable_reviewers",
             "recover_conflicted_review_prs",
             "recover_failed_ci_review_prs",
             "task_reality_reconcile_is_due",
@@ -5446,7 +5445,6 @@ def test_diagnostic_cas_helper_claims_persist_leases_for_all_queued_helpers(tmp_
             "reassign_tasks_after_review_churn",
             "normalize_task_assignment_integrity",
             "normalize_mainline_task_assignment",
-            "reassign_unavailable_reviewers",
         ]:
             patches.enter_context(mock.patch.object(supervisor, name, return_value=False))
         patches.enter_context(mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False))
@@ -5535,7 +5533,6 @@ def test_diagnostic_cas_retry_exhaustion_does_not_enqueue_stale_reviewer(tmp_pat
                 "reassign_tasks_after_review_churn",
                 "normalize_task_assignment_integrity",
                 "normalize_mainline_task_assignment",
-                "reassign_unavailable_reviewers",
                 "advance_approved_prs_to_merge",
                 "recover_conflicted_review_prs",
                 "recover_failed_ci_review_prs",
@@ -5616,7 +5613,7 @@ def test_diagnostic_cas_helper_candidate_revalidated_after_real_sync(tmp_path: P
         for name in [
             "repair_open_task_metadata", "repair_unsubmitted_review_tasks",
             "reassign_tasks_after_review_churn", "normalize_task_assignment_integrity",
-            "normalize_mainline_task_assignment", "reassign_unavailable_reviewers",
+            "normalize_mainline_task_assignment",
         ]:
             patches.enter_context(mock.patch.object(supervisor, name, return_value=False))
         patches.enter_context(mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False))
@@ -5721,7 +5718,6 @@ def test_diagnostic_cas_advisory_resync_failure_never_queues_superseded_reviewer
             "reassign_tasks_after_review_churn",
             "normalize_task_assignment_integrity",
             "normalize_mainline_task_assignment",
-            "reassign_unavailable_reviewers",
         ):
             patches.enter_context(mock.patch.object(supervisor, name, return_value=False))
         for name in ("recover_conflicted_review_prs", "recover_failed_ci_review_prs"):
@@ -5798,7 +5794,7 @@ def test_diagnostic_cas_current_helper_revalidated_after_own_sync(tmp_path: Path
         for name in [
             "repair_open_task_metadata", "repair_unsubmitted_review_tasks",
             "reassign_tasks_after_review_churn", "normalize_task_assignment_integrity",
-            "normalize_mainline_task_assignment", "reassign_unavailable_reviewers",
+            "normalize_mainline_task_assignment",
         ]:
             patches.enter_context(mock.patch.object(supervisor, name, return_value=False))
         patches.enter_context(mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False))
@@ -5885,7 +5881,7 @@ def test_diagnostic_cas_cross_agent_after_advisory_snapshot_refresh(tmp_path: Pa
     with ExitStack() as patches:
         for name in [
             "repair_open_task_metadata", "repair_unsubmitted_review_tasks", "reassign_tasks_after_review_churn",
-            "normalize_task_assignment_integrity", "normalize_mainline_task_assignment", "reassign_unavailable_reviewers",
+            "normalize_task_assignment_integrity", "normalize_mainline_task_assignment",
         ]:
             patches.enter_context(mock.patch.object(supervisor, name, return_value=False))
         for name in ["recover_conflicted_review_prs", "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"]:
@@ -5946,7 +5942,7 @@ def test_exhausted_helper_budget_does_not_starve_exact_head_green_review(tmp_pat
     with ExitStack() as patches:
         for name in [
             "repair_open_task_metadata", "repair_unsubmitted_review_tasks", "reassign_tasks_after_review_churn",
-            "normalize_task_assignment_integrity", "normalize_mainline_task_assignment", "reassign_unavailable_reviewers",
+            "normalize_task_assignment_integrity", "normalize_mainline_task_assignment",
         ]:
             patches.enter_context(mock.patch.object(supervisor, name, return_value=False))
         for name in ["advance_approved_prs_to_merge", "recover_conflicted_review_prs", "recover_failed_ci_review_prs"]:
@@ -6042,7 +6038,6 @@ def test_diagnostic_cas_advance_advisory_failure_preserves_canonical_freshness(t
             "reassign_tasks_after_review_churn",
             "normalize_task_assignment_integrity",
             "normalize_mainline_task_assignment",
-            "reassign_unavailable_reviewers",
         ]:
             stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
         for name in ["recover_conflicted_review_prs", "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"]:

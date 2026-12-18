@@ -1680,7 +1680,6 @@ class ClaudeNativeLoginDeliveryTests(unittest.TestCase):
             mock.patch.object(supervisor, "stale_dispatch_skip_message", return_value=None),
             mock.patch.object(supervisor, "queue_event_is_orphaned", return_value=False),
             mock.patch.object(supervisor, "sync_dispatched_task_status"),
-            mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
             (
                 contextlib.nullcontext()
                 if pid_alive is None
