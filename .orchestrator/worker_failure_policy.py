@@ -2068,6 +2068,10 @@ def record_task_failure_streak(
     failure_kind: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> int:
+    # A late exit may still indicate a provider outage. It must not create
+    # a new authorization requirement on a queue event this run already lost.
+    if worker.get("run_id") and queue_event_moved_from_worker(state, worker):
+        return 0
     task_id, provider_id = _failed_assignment(config or {}, worker)
     if not task_id or not provider_id:
         return 0
@@ -3796,11 +3800,9 @@ def _settle_fenced_sibling_worker(
 ) -> bool:
     """Settle a dead sibling worker after account pool fencing.
 
-    Preserves worktree uncommitted changes before any owner reassignment.
-    If preservation succeeds or worktree was clean, reassigns the task
-    and transfers handoff seal provenance to the authorized successor.
-    If preservation fails on dirty work, preserves retryable/blocker recovery
-    for the original owner and does not transfer responsibility.
+    Preserve uncommitted work before emitting a terminal failure receipt.
+    Failed preservation keeps the fence pending. Neither outcome changes
+    the canonical assignment or grants a successor access to dirty work.
     """
     if worker_writers_are_alive(sibling):
         sibling["pending_fence"] = {

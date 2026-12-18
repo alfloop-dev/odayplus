@@ -1260,11 +1260,19 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         # classified, since a real quota failure must still fence its pool.
         if (
             not alive
-            and worker.get("status") in {"fallback", "manual_pending", "waiting_approval", "suspended_approval"}
+            and worker.get("status") in {"fallback", "manual_pending", "waiting_approval", "suspended_approval", "retry_backoff"}
             and supersede_worker_without_queue_event(config, state, worker)
         ):
             changed = True
             continue
+        # Older runtimes parked worker retries on disk. Never replay those
+        # requests automatically or charge a moved task for a former worker.
+        if not alive and worker.get("status") == "retry_backoff":
+            if pending_by_run.get(worker.get("run_id")):
+                continue
+            if supersede_worker_without_execution_authority(config, state, worker):
+                changed = True
+                continue
         if (worker.get("status") == "manual_pending" and not alive and not runner_reports_failure
                 and worker.get("mode") == "file_inbox" and worker.get("run_id")
                 and not pending_by_run.get(worker["run_id"])
