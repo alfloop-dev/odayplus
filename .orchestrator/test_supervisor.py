@@ -18659,7 +18659,7 @@ class SuccessfulWorkerPostconditionTests(unittest.TestCase):
         self.assertEqual(state["queue"]["events"][worker["queue_event_id"]]["status"], "completed")
         self.assertNotIn(streak_key, state["provider_guardrails"]["task_failure_streaks"])
 
-    def test_poll_reassigns_after_repeated_zero_exit_without_progress(self) -> None:
+    def test_poll_records_repeated_zero_exit_without_automatic_reassignment(self) -> None:
         task = self._task()
         worker = self._worker(task)
         streak_key = f"{task['id']}:antigravity4"
@@ -18668,12 +18668,15 @@ class SuccessfulWorkerPostconditionTests(unittest.TestCase):
             "workers": {worker["run_id"]: worker},
             "provider_guardrails": {"task_failure_streaks": {streak_key: {"count": 1}}},
         }
-        with mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value="Antigravity5") as reassign:
+        with mock.patch.object(supervisor, "persist_task_reassignment") as reassign:
             self.assertTrue(self._poll(state, task, current_head="a" * 40))
-        self.assertEqual(worker["status"], "reassigned")
-        self.assertEqual(worker["reassigned_to"], "Antigravity5")
+        self.assertEqual(worker["status"], "failed")
+        self.assertNotIn("reassigned_to", worker)
         self.assertEqual(state["provider_guardrails"]["task_failure_streaks"][streak_key]["count"], 2)
-        reassign.assert_called_once()
+        reassign.assert_not_called()
+        self.assertEqual(supervisor.pending_dispatch_failure(
+            state, task, "antigravity4", config=self.config,
+        ), worker["run_id"])
 
     def test_poll_signal_termination_skips_log_without_marking_success(self) -> None:
         task = self._task()
@@ -18788,7 +18791,7 @@ class SuccessfulWorkerPostconditionTests(unittest.TestCase):
                 }
                 with mock.patch.object(
                     supervisor,
-                    "maybe_reassign_task_after_worker_failure",
+                    "record_task_failure_streak",
                     side_effect=AssertionError("historical run must not be re-counted"),
                 ):
                     self.assertFalse(self._poll(state, task, current_head="b" * 40))
@@ -19004,7 +19007,7 @@ class SuccessfulWorkerPostconditionTests(unittest.TestCase):
                 self._assert_pool_still_recovering(state, "antigravity_main")
                 self._assert_pool_still_recovering(state, "codex_lupin")
 
-    def test_boot_reconciliation_applies_same_no_progress_threshold(self) -> None:
+    def test_boot_reconciliation_records_no_progress_for_supervisor(self) -> None:
         task = self._task()
         worker = self._worker(task)
         streak_key = f"{task['id']}:antigravity4"
@@ -19019,14 +19022,16 @@ class SuccessfulWorkerPostconditionTests(unittest.TestCase):
             mock.patch.object(supervisor, "pid_is_alive", return_value=False),
             mock.patch.object(supervisor, "resolve_task_progress_head", return_value="a" * 40),
             mock.patch.object(supervisor, "write_activity_log"),
-            mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value="Antigravity5") as reassign,
+            mock.patch.object(supervisor, "persist_task_reassignment") as reassign,
         ):
             changed = supervisor.reconcile_runtime_on_boot(self.config, state)
         self.assertTrue(changed)
-        self.assertEqual(worker["status"], "reassigned")
-        self.assertEqual(worker["reassigned_to"], "Antigravity5")
-        self.assertEqual(state["provider_guardrails"]["task_failure_streaks"][streak_key]["count"], 2)
-        reassign.assert_called_once()
+        self.assertEqual(worker["status"], "failed")
+        self.assertNotIn("reassigned_to", worker)
+        receipt = state["provider_guardrails"]["task_failure_streaks"][streak_key]
+        self.assertEqual(receipt["count"], 2)
+        self.assertEqual(receipt["failure_id"], worker["run_id"])
+        reassign.assert_not_called()
 
 
 class SupervisorFailureLoopCoverageTests(unittest.TestCase):
