@@ -1,93 +1,54 @@
-# Web → API Binding Matrix (ODP-PV-010)
+# Web → API 接線矩陣（2026-12-16 複查）
 
-Status: active · Phase: PV Product-Grade E2E Validation · Owner: Claude ·
-Reviewer: Claude2
+狀態：目前程式接線盤點；不是新的 E2E／部署驗收收據。
+檢查基準：`alfloop-dev/odayplus dev 72da41adccb63f44180f220e9f519ad96d844784`。
+範圍：原 ODP-PV-010 表中的 9 個 feature，核對現用頁面／workspace、前端 client、後端 router 與資料缺件處理。
 
-This matrix records how each web workspace (`apps/web/features/*`) sources its
-data: from the live FastAPI backend (`apps/api/oday_api`) or from a bundled
-fixture (`data.ts`) kept as **documented non-product fallback**. It is the
-evidence artifact for acceptance criterion *"Remaining demo data is documented
-as non-product fallback."*
+## 本版如何使用
 
-## Binding architecture
+本版取代早期「只有 AVM／Audit 接 API，其餘 fallback，PriceOps／LearningHub 沒有後端」的矩陣。那些描述已與目前程式不符，不應據此重建 API 或派發重複工作。早期內容保留在 [Git 歷史版本](https://github.com/alfloop-dev/odayplus/blob/053298ba016ec3f4a84f00023357e1ea3d468b01/docs/evidence/WEB_API_BINDING_MATRIX.md)，其當時測試結果不自動沿用為這次提交的驗收結果。
 
-- **`packages/openapi-client`** — hand-maintained typed client. Reads
-  `ODP_API_BASE_URL` / `NEXT_PUBLIC_ODP_API_BASE_URL`; returns `null` when
-  unconfigured so the product still renders. All reads use `cache: "no-store"`
-  so a backend state change always reaches the UI.
-- **`apps/web/src/lib/api/binding.ts`** — `loadApiBinding()` runs in server
-  components and never throws. It classifies the result into one of four
-  states and chooses the data source accordingly:
+「已有 API 呼叫鏈」只表示本次能從程式追到前端、router 與既有 owner，不表示目標環境有資料、模型已發布、整個業務旅程已驗收或已部署。營業資料先用 **SIMULATED** 是既定需求；它與畫面內嵌的 demo／fixture fallback、執行環境及驗收範圍須分別記錄。
 
-  | State | Meaning | Rendered source |
-  | --- | --- | --- |
-  | `ready` | API returned ≥1 row | **api** (live rows) |
-  | `empty` | API reachable, store cold | fixture (documented fallback) |
-  | `error` | API unreachable / non-2xx | fixture (documented fallback) |
-  | `unconfigured` | no API base URL set | fixture (documented fallback) |
+## 現用接線與缺件處理
 
-- **`apps/web/src/components/DataSourceBadge.tsx`** — renders the state with a
-  test-addressable `data-source` (`api` | `fixture`) and `data-state`
-  attribute, so the binding is observable in the UI and in E2E.
+下表 API 路徑皆以 `/api/v1` 為前綴；個別 workspace 可再經既有 Operator projection／BFF 取得同一 domain 的資料。
 
-This covers the *loading / error / empty / stale / permission* contract:
-`error`/`empty`/`unconfigured` are explicit states; permission masking and the
-stale (`STALE`) data badge remain expressed by the existing per-feature
-fixtures, which the bound regions sit alongside rather than replace.
+| Feature | 現用入口與前端 owner | 目前可追到的 API | 資料缺件時的實際行為 | 仍須補的驗證／交付 |
+| --- | --- | --- | --- | --- |
+| **AVM／DealRoom** | `/w/dealroom/cases`、`/w/dealroom/cases/:caseId` → `AVMDealRoomWorkspace` → `avmDealRoomClient`。舊 `/avm` 會 redirect `/operator`。 | `/operator/avm/context`、`/operator/avm/cases`、案件 normalize／value／finance-approval／dataroom／exports；底層既有 `/avm/*` domain API。 | 核對目前 session/context、案件及回應版本；拒絕 fixture 標記；查無指定案件顯示不存在／無權／來源未取得，沒有改開第一案或補示範表。匯出另核對 ID／長度／hash。 | 同一部署版本的建立→估值→核決→資料室→匯出讀回證據；完整財務假設／原始附件與正式報告格式仍依 W17／W29。本次未重跑此旅程。 |
+| **Audit／Governance** | `/operator?ws=govern&tab=audit` → `GovernanceWorkspace` → `governanceLoader`。舊 `/audit`、`/admin/*` redirect Govern。 | `/operator/governance/snapshot`、`/decisions`、`/evidence-package`；獨立稽核 API 另有 `/audit/events` 與 `/audit/evidence/*`。 | production 下 null／seed／empty／不完整 snapshot 走 unavailable gate；不拿 fixture 補成已發生決策。核決後重新讀取，匯出及附件仍依既有權限。 | 跨模組每筆寫入→稽核→查詢／匯出的一致性與具名驗收；不再新增第二個 audit store。 |
+| **Intervention** | `/operator?ws=today&tab=interventions` → `InterventionWorkspace`／`LifecycleCommandForms`。原 `/w/operations/interventions/*` 導回同一入口。 | `/interventions`、`/{id}`、`/{id}/command-context` 及 approve／execute／outcomes／evaluate／close／stop／rollback 等原生命週期 API。 | 讀取前後核對 authenticated actor／tenant／store scope；未知欄位顯示尚無紀錄。拒絕、換帳號、版本變動或不確定命令保留原識別與待核對狀態，不以 fixture 宣稱執行完成。 | 同一批模擬資料的完整處置／成熟效果／讀回收據；現有 API 及前端不是只剩 shell。工程驗證與真人驗收分開。 |
+| **AdLift** | 舊 `/adlift` redirect `/operator?ws=growth`；`GrowthWorkspace`／`growthViewModel` 顯示共用行動與效果欄位。 | 現用 Growth 讀 `/operator/growth/freshness`、`segments`、`recommendations`、`actions`；後端另有 `/adlift/incrementality-jobs`、`/reports`、`/reports/{campaign_id}`。 | Growth 有明確 whole-workspace 與 section failure 分類；production 不以 embedded fixture 補未取得資料。未成熟觀測／不足因果證據不可顯示為已證實成效。 | **本次未追到現用 Operator 畫面直接讀 AdLift reports／incrementality jobs 的呼叫鏈。** 必須補 job／campaign／report 到 Growth 行動的明確映射與操作驗收；有後端 API 不等於此整合完成。 |
+| **Expansion／SiteScore／HeatZone** | `/operator?ws=network` → `NetworkFindAreasWorkspace`；Find Area／Radar／Candidate／SiteScore／Compare／Review 沿同一 workspace。 | 現用 `/operator/network-listings`、`network-scoring`、`network-reviews` 及 canonical Intake／review commands；原 `/heatzones`、`/listings/candidates`、`/sitescore/reports` read APIs 仍存在。 | 按分頁權限與目前帳號／導覽 generation 讀取；production 缺來源、seed、格式錯誤、權限拒絕時清除該讀取的資料或顯示對應 unavailable／empty，不把 fixture 當目前候選。 | 外部資料 W04–W09／W32、地址採用保存 W11、照片／歷程 W12、SiteScore v3／財務接回 W13、Market Intelligence 上下文 W33 等仍須完成。 |
+| **Operations／ForecastOps** | `/operator?ws=store` → `DesignStoreOpsWorkspace` → `StoreOpsForecastSection`／`storeOpsForecastClient`。 | `/operator/store-ops/issues`、`/issues/{id}/evidence`；既有 `/forecastops/forecasts`、alerts、quality 等 domain API。 | production 讀原 issue/evidence；預測、保存告警、保存建議與品質證據缺件各回 unavailable。圖表示範分支有 `fixturePresentation` 限制，不等於正式資料缺件會補圖。 | 四個營運維度 W28、根因 W15、轉折語意 W31、完整報告 W29；已交付 Forecast 資料／工程證據另按原 PR 收據，不由本表重複判定。 |
+| **NetPlan** | Network 的「低效重配／Rebalance」→ `RebalancePanel` → `NetPlanScenarioBuilder`／`netplanBuilderClient`。 | `/operator/network-rebalance`、`/stores/{store_id}/netplan/builder` 與 save／solve／decide／execute／outcome／close；底層已有 `/netplan/scenarios/*`。 | builder 必須為完整 canonical 回應；缺 session、source、版本或 audit 識別會拒絕／保留輸入並要求重讀，不能以 placeholder 當正式約束來源。 | 多期 CP-SAT W18、財務假設 W17、正式情境與執行／結果收據。舊表「scenario API 尚未建模」已失效。 |
+| **PriceOps** | `/operator?ws=growth` → `GrowthWorkspace` → `PriceOpsWorkbench`／`priceOpsApi`；舊 `/pricing` redirect 此入口。 | Growth projection＋`/priceops/plans/{id}/comparison`、`/simulate-scenario`、`/decision-writeback`；後端已有 plans、optimizer-jobs、submit、approve、activate、observation、evaluate、rollback。 | production 任一身份拒絕／503，或 freshness／segment 必要讀取失敗會關閉工作區；一般 recommendation／action 失敗限縮該區塊。已驗證的空建議可保留，不填假建議。 | 同版模型／資料來源、方案→執行→成熟觀測→成效→rollback 完整收據與既有 W19；不能再列 NO-BACKEND。 |
+| **LearningHub／Model release** | `/operator?ws=govern&tab=learningHub` → `ModelReleaseController` → `learningHubLoader`。 | `/learninghub/models`、`/models/{name}`、`/evidence`、versions approval、`/releases`、monitor／monitoring、dataset snapshots／validation runs。 | production 缺模型／release array 顯示 error，模型列表空則 empty；清除舊選取。拒絕 fixture 標記，不沿用本地 fallback model 作正式候選。 | 實際訓練、回測、registry、artifact、發布與rollback之同版鏈 W20；治理操作工程與真正模型可用性分開，不再列 NO-BACKEND。 |
 
-## Feature matrix
+## 共用架構的界線
 
-| Web feature | Route(s) | Backend endpoint | Binding | Cold-start behavior | E2E |
-| --- | --- | --- | --- | --- | --- |
-| avm | `/avm`, `/w/dealroom/cases` | `GET`/`POST /avm/cases` | **BOUND** (cases list) | `empty` → fixture table | `e2e-api-bound-ui` proves create→render |
-| audit | `/audit`, `/admin/audit` | `GET /audit/events` | **BOUND** (admin) | `empty` → fixture table | `e2e-api-bound-ui` proves event→render |
-| intervention | `/interventions` | `GET /interventions` (+ workflow) | FIXTURE-FALLBACK | store cold; seed needs multi-step workflow | shell render only |
-| adlift | `/adlift` | `GET /adlift/reports` | FIXTURE-FALLBACK | store cold; seed needs incrementality job | shell render only |
-| expansion | `/expansion`, `/w/expansion/*` | `GET /listings/candidates`, `GET /sitescore/reports`, `GET /heatzones` | FIXTURE-FALLBACK | store cold; listing/geo pipeline + score job required | shell render only |
-| operations | `/operations`, `/w/operations/*` | `GET /forecastops/forecasts`, `/alerts` | FIXTURE-FALLBACK | store cold; forecast job required | shell render only |
-| netplan | `/netplan`, `/w/network/*` | `GET /heatzones/map` | FIXTURE-FALLBACK | heatzone store cold; scenario API not yet modeled | shell render only |
-| priceops | `/pricing` | _none_ | NO-BACKEND | pricing endpoints not in API surface | shell render only |
-| learninghub | `/learning`, `/w/ai/*` | _none_ | NO-BACKEND | model registry/release endpoints not in API surface | shell render only |
+- **資料可用性**主要由 `operatorDataMode`、各 workspace 的讀取驗證與 `OperatorDataUnavailableGate`／專用錯誤區處理。`operatorFixturesAllowed()` 取決於 runtime mode；本地／測試的 fixture 不能據此推定 production 也會 fallback。
+- `loadApiBinding()` 只被 Network find-areas loader 使用；其 `empty/error/unconfigured` 一律回 `source: "unavailable"`、空 rows。它不是所有工作區的統一資料載入器。現用 Network 互動頁另由自己的 Operator API read owner 讀取。
+- API schema／router、前端呼叫、持久資料、model binding、部署與 E2E 是不同層次。此表只確認靜態接線及缺件分支；各項同版測試、部署及業務驗收收據仍需引用原任務。
+- SSR `getServerApiClient` 與 BFF `proxyApiRequest` 的服務身分接線仍不同，列 W25 待整合；不能把兩者當可直接刪除的重複入口。
+- `DataSourceBadge` 不是這些現用工作區的可用性判定 owner。PR #1963 包含移除孤立元件的清理，但截至本基準仍未合併，不能寫成主幹已刪除。
 
-### Legend
+## 核對的程式依據
 
-- **BOUND** — a server component fetches live rows; when present they render
-  with `data-source="api"`. Proven end-to-end.
-- **FIXTURE-FALLBACK** — endpoint exists but its in-memory store starts cold
-  and is seeded only through multi-step domain workflows. The workspace renders
-  the bundled fixture as documented non-product fallback. Promoting these to
-  BOUND is follow-up work: either seed the store on API startup or drive the
-  workflow before read.
-- **NO-BACKEND** — no backend endpoint exists yet; fixture is the only source.
-  These are honest product gaps to be filled by future API tasks (pricing,
-  learning hub / model registry).
+| 範圍 | 前端依據 | API／共用依據 |
+| --- | --- | --- |
+| 路由與資料可用性 | [redirects](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/next.config.mjs)、[OperatorConsole](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/OperatorConsole.tsx) | [operatorDataMode](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/operatorDataMode.ts)、[liveData](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/api/liveData.ts)、[loadApiBinding](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/api/binding.ts) |
+| AVM | [client](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/avm/avmDealRoomClient.ts)、[workspace](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/avm/AVMDealRoomWorkspace.tsx) | [Operator AVM router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/operator_modules/avm_dealroom.py)、[AVM domain router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/avm.py) |
+| Audit | [Governance workspace](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/GovernanceWorkspace.tsx)、[loader](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/governanceLoader.ts) | [Governance router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/operator_modules/governance.py)、[Audit router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/audit.py) |
+| Intervention | [workspace](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/interventions/InterventionWorkspace.tsx)、[lifecycle forms](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/interventions/LifecycleCommandForms.tsx) | [router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/interventions.py) |
+| Growth／AdLift／PriceOps | [Growth loader](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/growthViewModel.ts)、[PriceOps client](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/priceOpsApi.ts) | [Growth router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/operator_modules/growth.py)、[PriceOps router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/priceops.py)、[AdLift router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/adlift.py) |
+| Network／NetPlan | [Network workspace](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/NetworkFindAreasWorkspace.tsx)、[builder client](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/netplanBuilderClient.ts) | [builder router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/operator_modules/netplan_builder.py)、[NetPlan router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/netplan.py) |
+| Operations | [StoreOps workspace](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/DesignAlignedWorkspaces.tsx)、[forecast client](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/storeOpsForecastClient.ts) | [StoreOps router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/operator_modules/store_ops.py)、[Forecast router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/forecastops.py) |
+| LearningHub | [release controller](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/ModelReleaseController.tsx)、[loader](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/learningHubLoader.ts) | [router](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/learninghub.py)、[API composition](https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/oday_api/main.py) |
 
-## Why the two bound surfaces
+## 本次驗證範圍與未執行項
 
-- **AVM cases** is the cleanest create→list path: `POST /avm/cases` is a single
-  request with a well-defined payload, and `GET /avm/cases` returns it. The
-  E2E creates a uniquely-named case via the API and asserts that exact
-  `store_id` / `case_id` appears in `/w/dealroom/cases` — proving a backend
-  state change reaches the UI without touching `data.ts`.
-- **Audit events** auto-populate from *every* backend write (`avm.case_created.v1`,
-  `job.enqueue`, …). The admin audit workspace reads `GET /audit/events`,
-  giving a second, write-driven proof of live backend state in the UI.
+本次讀取上述指定 SHA 的檔案，核對 imports／呼叫、router registration、redirect、fixture 使用條件及 error／empty 分支。未啟動 API 或瀏覽器、未執行 `e2e-api-bound-ui`、未重跑 unit／integration tests、未寫入環境或部署。
 
-## Rich-view gap (intentional)
-
-The fixture view types (e.g. `ValuationCase`, `AuditDecision`) are far richer
-than the cold-start API shape — they encode the *completed* decision lifecycle
-(three-lens valuation, finance approval, dataroom, 7-node timeline). A freshly
-created backend row only carries its creation fields. The bound regions
-therefore render the fields the API actually serves and keep the rich fixture
-as the documented fallback, rather than fabricating lifecycle data the backend
-has not produced. Closing this gap means running the full domain workflow (or
-adding read models) so the API serves the lifecycle fields the rich views need.
-
-## Reproduce
-
-```bash
-npm install
-npm run test:e2e -- e2e-api-bound-ui.spec.ts   # boots API + web, proves binding
-ODP_API_BASE_URL=http://127.0.0.1:8099 npm run build --workspace=@oday-plus/web
-```
+原矩陣記載的早期 create→render 與「BOUND=Proven end-to-end」標籤已移除，避免把歷史收據當作目前版本的完整驗收。後續應由各原 owner 使用同一候選 SHA，提供實際 request／record／audit／artifact 與重新讀回證據，再更新相應工作卡。

@@ -390,11 +390,21 @@ def test_full_runtime_mounts_admin_issue_and_pg_capability_acceptance(pg_runtime
     # Exercise the actual release predicate against production PG-backed
     # account/audit projections, not just hand-authored gate fixtures.
     from delivery_toolchain.e2e.check_live_e2e_gate import _invitation_provenance
+    from shared.identity.invitation_provenance import SCOPE_AXES
     users = client.get("/api/v1/operator/users", headers=headers)
     trail = client.get("/api/v1/operator/users/audit-trail", headers=headers)
     assert users.status_code == trail.status_code == 200
     own = next(u for u in users.json()["users"] if u["subject_id"] == receipt["account_id"])
-    provenance = _invitation_provenance(own, trail.json()["events"])
+    provenance = _invitation_provenance(
+        own,
+        trail.json()["events"],
+        expected_roles=["platform_admin"],
+        expected_scope={
+            "tenant_id": TENANT,
+            "clearance": "CONFIDENTIAL",
+            **{axis: [] for axis in SCOPE_AXES},
+        },
+    )
     assert provenance == {
         "invitation_id": receipt["invitation_id"], "issue_event_id": issued.json()["audit_event_id"],
         "accept_event_id": receipt["audit_event_id"], "issuer_account_id": s.admin,

@@ -2969,3 +2969,30 @@ def test_to_response_preserves_idempotency_replayed_without_leaking_cookies() ->
 
     absent = email.message.Message()
     assert gate._to_response(201, absent, b"{}").headers == {}
+
+
+def test_evaluate_full_acceptance_keeps_simulated_seven_role_receipt_blocked() -> None:
+    from tests.e2e import test_live_business_journeys as journey_fixtures
+
+    scope, env, readback = journey_fixtures.simulated_six_journey_inputs()
+    receipt, web, api = journey_fixtures.run(
+        scope=scope,
+        environ=env,
+        evidence_class="SIMULATED",
+        identity_provenance=readback,
+    )
+    assert web.calls == api.calls == []
+    gate_cfg = config(
+        expected_sha=journey_fixtures.SHA,
+        expected_manifest_digest=journey_fixtures.DIGEST,
+        release_profile="full",
+    )
+    full = gate.evaluate_full_acceptance(
+        gate_cfg,
+        runtime_ok=True,
+        receipt=receipt,
+    )
+    assert full["status"] == "BLOCKED"
+    assert full["evidence_class"] == "SIMULATED"
+    assert full["journeys"] == {j: "BLOCKED" for j in journey_fixtures.bj.JOURNEY_IDS}
+    assert "business_journeys:evidence_class" in {b["check"] for b in full["blockers"]}

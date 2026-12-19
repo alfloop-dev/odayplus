@@ -12,7 +12,6 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
-from adapters.base import DeliveryRequest
 from common import (
     claude_login_launchable,
     claude_model_selection_args,
@@ -28,6 +27,7 @@ from dispatch_policy import (
     ROLE_OWNER,
     ROLE_REVIEWER,
     dispatch_reason_role,
+    normalized_status_set,
     role_provider_block_reason,
 )
 from dispatch_policy import DEFAULT_FROZEN_CLOSEOUT_STATUSES, task_closeout_is_frozen, task_review_source_identity
@@ -539,8 +539,25 @@ def detect_zero_exit_provider_quota_banner(config: dict[str, Any], worker: dict[
 def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> dict[str, Any]:
     provider = str(worker.get("provider") or worker.get("agent_id") or "").strip().lower()
     normalized = str(reason or "").lower()
-    retry = worker_retry_settings(config, worker.get("provider"))
-    transient_patterns = [str(pattern).lower() for pattern in retry.get("transient_error_patterns", [])]
+    retry = dict(config.get("worker_retry") or {})
+    if provider:
+        retry.update(provider_config(config, provider).get("retry") or {})
+    transient_patterns = retry.get(
+        "transient_error_patterns",
+        [
+            "429",
+            "resource_exhausted",
+            "rate limit",
+            "rate limited",
+            "timed out",
+            "etimedout",
+            "econnreset",
+            "temporarily unavailable",
+            "try again later",
+            "server overloaded",
+            "deadline exceeded",
+        ],
+    )
 
     auth_markers = {
         "status: 401",
@@ -629,7 +646,7 @@ def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reas
         return {"kind": "capacity_retryable", "transient": True, "label": "capacity/429"}
     if provider.startswith("gemini") and any(marker in normalized for marker in unknown_critical_markers):
         return {"kind": "unknown_critical", "transient": False, "label": "unknown critical error"}
-    if any(pattern in normalized for pattern in transient_patterns):
+    if any(str(pattern).lower() in normalized for pattern in transient_patterns or () if pattern):
         return {"kind": "transient", "transient": True, "label": "transient"}
     if any(marker in normalized for marker in unknown_critical_markers):
         return {"kind": "unknown_critical", "transient": False, "label": "unknown critical error"}
@@ -903,7 +920,6 @@ def provider_guardrail_settings(config: dict[str, Any]) -> dict[str, Any]:
     settings.setdefault("provider_config_pause_seconds", int(settings.get("auth_pause_seconds", 900)))
     settings.setdefault("provider_unavailable_pause_seconds", int(settings.get("auth_pause_seconds", 900)))
     settings.setdefault("quota_terminal_pause_seconds", int(settings.get("capacity_pause_seconds", 900)))
-    settings.setdefault("generic_exit_reassign_after", int(worker_reassignment_settings(config).get("after_attempts", 2)))
     return settings
 
 @_entrypoint
@@ -1707,15 +1723,6 @@ def mark_provider_dispatch_paused(
     return changed
 
 @_entrypoint
-def antigravity_pool_fallback_available(
-    config: dict[str, Any],
-    provider: str | None,
-) -> bool:
-    """Keep the logical owner while another Antigravity model pool can run."""
-    provider_id = normalize_agent_id(provider or "")
-    return model_rotation.fallback_pool_available(config, provider_id)
-
-@_entrypoint
 def clear_provider_dispatch_pause(config: dict[str, Any], state: dict[str, Any], provider: str | None) -> bool:
     provider_id = normalize_agent_id(provider or "")
     if not provider_id:
@@ -2029,6 +2036,30 @@ def expire_provider_dispatch_pauses(config: dict[str, Any], state: dict[str, Any
         )
     return bool(expired)
 
+def _dispatch_owner(config, task):
+    schema = config.get("schema") or {}
+    settings = config.get("ready_dispatcher") or {}
+    statuses = normalized_status_set(settings.get("review_statuses"), ["review"])
+    status = str(task.get(schema.get("status_field", "status")) or "").strip().casefold()
+    review = status in statuses
+    role = schema.get("reviewer_field", "reviewer") if review else schema.get("assignee_field", "owner")
+    return normalize_agent_id(task.get(role) or "")
+
+
+def _failed_assignment(config, worker):
+    task = worker_dispatch_task_snapshot(worker)
+    schema = config.get("schema") or {}
+    task_id = str(worker.get("task_id") or task.get(schema.get("task_id_field", "id")) or "").strip()
+    actor = _dispatch_owner(config, task)
+    request = worker.get("request_snapshot")
+    if not actor and isinstance(request, dict) and request.get("reason") == "helper_claim_dispatch":
+        # An unbound helper cannot authorize a different helper to retry.
+        actor = "@unassigned"
+    if not actor:
+        actor = normalize_agent_id(str(worker.get("logical_agent_id") or worker.get("agent_id") or worker.get("provider") or ""))
+    return task_id, actor
+
+
 @_entrypoint
 def record_task_failure_streak(
     state: dict[str, Any],
@@ -2036,50 +2067,62 @@ def record_task_failure_streak(
     reason: str,
     *,
     failure_kind: str | None = None,
+    config: dict[str, Any] | None = None,
 ) -> int:
-    task_id = str(worker.get("task_id") or "").strip()
-    provider_id = normalize_agent_id(
-        str(worker.get("logical_agent_id") or worker.get("agent_id") or worker.get("provider") or "")
-    )
+    # A late exit may still indicate a provider outage. It must not create
+    # a new authorization requirement on a queue event this run already lost.
+    if worker.get("run_id") and queue_event_moved_from_worker(state, worker):
+        return 0
+    task_id, provider_id = _failed_assignment(config or {}, worker)
     if not task_id or not provider_id:
         return 0
     bucket = _task_failure_streak_bucket(state)
     key = _failure_streak_key(task_id, provider_id)
-    # Environmental failures (quota/capacity/auth/provider-config) are provider-level
-    # outages, not evidence the agent can't do THIS task. Counting them toward the
-    # per-task failure-loop streak would permanently lock a task out of dispatch
-    # after a transient quota/capacity crash (the whole provider is already paused
-    # separately). Transient infra timeouts (reason text) are the same class: the
-    # transport failed, not the task. Record telemetry but do NOT increment the streak.
+    record = bucket.setdefault(key, {})
+    # A failed attempt is a receipt, not authority to start a successor.
+    record.update(task_id=task_id, provider=provider_id, last_failure_at=utc_now(), last_reason=reason)
+    failure_id = worker.get("run_id") or worker.get("queue_event_id")
+    if failure_id:
+        record["failure_id"] = failure_id
+    if failure_kind:
+        record["last_failure_kind"] = failure_kind
     if should_pause_dispatch_for_failure_kind(failure_kind) or is_transient_infra_reason(reason):
-        existing = dict(bucket.get(key) or {})
-        existing.update(
-            {
-                "task_id": task_id,
-                "provider": provider_id,
-                "last_reason": reason,
-                "last_failure_at": utc_now(),
-                "last_failure_kind": failure_kind or str(existing.get("last_failure_kind") or ""),
-                "last_environmental_failure_at": utc_now(),
-            }
-        )
-        if existing.get("count"):
-            bucket[key] = existing
-        return int(existing.get("count", 0))
-    record = dict(bucket.get(key) or {})
-    count = int(record.get("count", 0)) + 1
-    record.update(
-        {
-            "task_id": task_id,
-            "provider": provider_id,
-            "count": count,
-            "last_reason": reason,
-            "last_failure_at": utc_now(),
-            "last_failure_kind": failure_kind or str(record.get("last_failure_kind") or ""),
-        }
-    )
-    bucket[key] = record
-    return count
+        record["last_environmental_failure_at"] = record["last_failure_at"]
+    else:
+        record["count"] = int(record.get("count", 0)) + 1
+    return int(record.get("count", 0))
+
+
+@_entrypoint
+def _assignment_failures(state, task, agent_id, config):
+    if not task:
+        return
+    config = config or {}
+    task_id = str(task.get((config.get("schema") or {}).get("task_id_field", "id")) or "").strip()
+    if not task_id:
+        return
+    actor = _dispatch_owner(config, task)
+    keys = (actor,) if actor else ("@unassigned", normalize_agent_id(agent_id or ""))
+    bucket = _task_failure_streak_bucket(state)
+    for lane in keys:
+        entry = bucket.get(_failure_streak_key(task_id, lane))
+        if entry and entry.get("failure_id"):
+            yield entry
+
+
+def pending_dispatch_failure(state, task, agent_id, *, config=None):
+    for entry in _assignment_failures(state, task, agent_id, config):
+        if entry["failure_id"] != task.get("supervisor_retry"):
+            return entry["failure_id"]
+    return None
+
+
+def acknowledge_dispatched_retry(state, task, agent_id, *, config=None):
+    """Consume only the receipt this launch used. Keep counts until successful completion."""
+    for entry in _assignment_failures(state, task, agent_id, config):
+        if entry["failure_id"] == task.get("supervisor_retry"):
+            entry.pop("failure_id")
+
 
 @_entrypoint
 def clear_task_failure_streak(
@@ -2088,12 +2131,15 @@ def clear_task_failure_streak(
     task_id: str | None = None,
     provider: str | None = None,
     worker: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> None:
     if worker is not None:
-        task_id = str(worker.get("task_id") or task_id or "")
-        provider = str(worker.get("logical_agent_id") or worker.get("agent_id") or worker.get("provider") or provider or "")
+        bound_id, bound_actor = _failed_assignment(config or {}, worker)
+        task_id = bound_id or task_id
+        provider_id = bound_actor or normalize_agent_id(provider or "")
+    else:
+        provider_id = normalize_agent_id(provider or "")
     task_id = str(task_id or "").strip()
-    provider_id = normalize_agent_id(provider or "")
     if not task_id or not provider_id:
         return
     _task_failure_streak_bucket(state).pop(_failure_streak_key(task_id, provider_id), None)
@@ -2218,39 +2264,9 @@ def successful_worker_exit_outcome(
     return "incremental_progress" if local_handoff_verified else "no_progress"
 
 @_entrypoint
-def worker_retry_settings(config: dict[str, Any], provider: str | None) -> dict[str, Any]:
-    retry = dict(config.get("worker_retry", {}) or {})
-    if provider:
-        retry.update(provider_config(config, provider).get("retry", {}) or {})
-    retry.setdefault("enabled", True)
-    retry.setdefault("max_attempts", 5)
-    retry.setdefault("backoff_schedule_seconds", [5, 15, 30, 60, 120])
-    retry.setdefault("jitter_seconds", 3)
-    retry.setdefault(
-        "transient_error_patterns",
-        [
-            "429",
-            "resource_exhausted",
-            "rate limit",
-            "rate limited",
-            "timed out",
-            "etimedout",
-            "econnreset",
-            "temporarily unavailable",
-            "try again later",
-            "server overloaded",
-            "deadline exceeded",
-        ],
-    )
-    retry.setdefault("fallback_mode", "file_inbox")
-    return retry
-
-@_entrypoint
 def worker_reassignment_settings(config: dict[str, Any]) -> dict[str, Any]:
     settings = dict(config.get("worker_reassignment", {}) or {})
     settings.setdefault("enabled", True)
-    settings.setdefault("after_attempts", 2)
-    settings.setdefault("reassign_on_terminal_failure", True)
     default_eligible_statuses: list[str] = []
     ready_settings = ready_dispatch_settings(config)
     for key in ("owned_statuses", "review_statuses", "finalize_statuses"):
@@ -2259,34 +2275,6 @@ def worker_reassignment_settings(config: dict[str, Any]) -> dict[str, Any]:
             if normalized and normalized not in default_eligible_statuses:
                 default_eligible_statuses.append(normalized)
     settings.setdefault("eligible_statuses", default_eligible_statuses or ["todo", "in_progress", "review", "review_approved"])
-    default_fallbacks = {
-        "Claude": ["Claude2", "Claude3", "Codex", "Codex2", "Codex6", "Antigravity", "Antigravity2", "Antigravity3"],
-        "Claude2": ["Claude", "Claude3", "Codex", "Codex2", "Codex6", "Antigravity", "Antigravity2", "Antigravity3"],
-        "Claude3": ["Claude2", "Claude", "Codex", "Codex2", "Codex6", "Antigravity", "Antigravity2", "Antigravity3"],
-        "Antigravity": ["Antigravity2", "Antigravity3", "Antigravity4", "Antigravity5", "Antigravity6", "Antigravity7", "Codex2", "Codex", "Codex6", "Claude2", "Claude"],
-        "Antigravity2": ["Antigravity", "Antigravity3", "Antigravity4", "Antigravity5", "Antigravity6", "Antigravity7", "Codex2", "Codex", "Codex6", "Claude2", "Claude"],
-        "Antigravity3": ["Antigravity4", "Antigravity5", "Antigravity6", "Antigravity7", "Antigravity2", "Antigravity", "Codex6", "Codex2", "Codex", "Claude2", "Claude"],
-        "Antigravity4": ["Antigravity3", "Antigravity5", "Antigravity6", "Antigravity7", "Antigravity2", "Antigravity", "Codex6", "Codex2", "Codex", "Claude2", "Claude"],
-        "Antigravity5": ["Antigravity6", "Antigravity7", "Antigravity4", "Antigravity3", "Antigravity2", "Antigravity", "Codex6", "Codex2", "Codex", "Claude2", "Claude"],
-        "Antigravity6": ["Antigravity5", "Antigravity7", "Antigravity4", "Antigravity3", "Antigravity2", "Antigravity", "Codex6", "Codex2", "Codex", "Claude2", "Claude"],
-        "Antigravity7": ["Antigravity6", "Antigravity5", "Antigravity4", "Antigravity3", "Antigravity2", "Antigravity", "Codex6", "Codex2", "Codex", "Claude2", "Claude"],
-        "Codex": ["Codex2", "Codex6", "Codex3", "Codex4", "Codex5", "Codex7", "Codex8", "Codex9", "Claude", "Claude2", "Antigravity", "Antigravity2"],
-        "Codex2": ["Codex", "Codex6", "Codex3", "Codex4", "Codex5", "Codex7", "Codex8", "Codex9", "Claude", "Claude2", "Antigravity", "Antigravity2"],
-        "Codex3": ["Codex2", "Codex6", "Codex", "Codex4", "Codex5", "Codex7", "Codex8", "Codex9", "Claude", "Claude2", "Antigravity"],
-        "Codex4": ["Codex2", "Codex6", "Codex", "Codex3", "Codex5", "Codex7", "Codex8", "Codex9", "Claude", "Claude2", "Antigravity"],
-        "Codex5": ["Codex6", "Codex2", "Codex", "Codex8", "Codex9", "Claude", "Claude2", "Antigravity3", "Antigravity4"],
-        "Codex6": ["Codex2", "Codex", "Codex8", "Codex9", "Claude2", "Claude", "Antigravity3", "Antigravity7"],
-        "Codex7": ["Codex6", "Codex2", "Codex", "Codex8", "Codex9", "Claude", "Claude2", "Antigravity"],
-        "Codex8": ["Codex9", "Codex6", "Codex2", "Codex", "Claude2", "Claude", "Antigravity3", "Antigravity7"],
-        "Codex9": ["Codex8", "Codex6", "Codex2", "Codex", "Claude2", "Claude", "Antigravity3", "Antigravity7"],
-        "CodexCoordinator": ["Codex6", "Codex2", "Codex", "Codex8", "Codex9", "Claude2", "Claude", "Antigravity7"],
-        "Gemini": ["Gemini2", "Codex", "Codex2", "Claude", "Claude2", "Antigravity", "Antigravity2"],
-        "Gemini2": ["Gemini", "Codex", "Codex2", "Claude", "Claude2", "Antigravity", "Antigravity2"],
-        "Copilot": ["Codex", "Codex2", "Claude", "Claude2", "Antigravity", "Antigravity2"],
-        "Grok": ["Codex", "Codex2", "Claude"],
-    }
-    settings.setdefault("owner_fallbacks", default_fallbacks)
-    settings.setdefault("reviewer_fallbacks", default_fallbacks)
     return settings
 
 
@@ -2307,13 +2295,35 @@ def get_agent_reassignment_candidates(
     role: str = "owner",
     task: dict[str, Any] | None = None,
 ) -> list[str]:
-    mapping_key = "reviewer_fallbacks" if role == "reviewer" else "owner_fallbacks"
-    configured_mapping = worker_reassignment_settings(config).get(mapping_key, {})
-    explicit = normalized_mapping_values(configured_mapping, failing_agent)
+    settings = worker_reassignment_settings(config)
+    if role == "reviewer":
+        from dispatch_policy import _registered_actor_id
 
+        mapping = settings.get("reviewer_fallbacks", {})
+        if not isinstance(mapping, dict) or is_human_gate_agent(failing_agent):
+            return []
+        current = _registered_actor_id(config, failing_agent)
+        registered = {_registered_actor_id(config, name): name for name in known_agent_display_names(config)}
+        registered.pop("", None)
+        # A matching operator rule, including an empty list, is authoritative.
+        rules = [values for key, values in mapping.items()
+                 if str(key).strip().casefold() == str(failing_agent).strip().casefold()
+                 or (current and _registered_actor_id(config, key) == current)]
+        if len(rules) > 1 or (rules and not isinstance(rules[0], list)):
+            return []
+        choices = rules[0] if rules else sorted(registered.values())
+        eligible = []
+        for value in choices:
+            key = _registered_actor_id(config, value)
+            name = registered.get(key)
+            if (name and key != current and name not in eligible and not is_human_gate_agent(name)
+                    and agent_can_take_task(config, name, task, role="reviewer")):
+                eligible.append(name)
+        return eligible
+
+    explicit = normalized_mapping_values(settings.get("owner_fallbacks", {}), failing_agent)
     candidates: list[str] = []
     seen: set[str] = set()
-
     for item in explicit:
         name = str(item or "").strip()
         if name and name not in seen and not is_human_gate_agent(name):
@@ -2346,15 +2356,6 @@ def get_agent_reassignment_candidates(
                             seen.add(ag_disp)
 
     known_names = sorted(list(known_agent_display_names(config)))
-    default_pool = [
-        "Antigravity", "Antigravity2", "Antigravity3", "Antigravity4", "Antigravity5", "Antigravity6", "Antigravity7",
-        "Codex", "Codex2", "Codex3", "Codex4", "Codex5", "Codex6", "Codex7", "Codex8", "Codex9", "CodexCoordinator",
-        "Claude", "Claude2", "Claude3", "Gemini", "Gemini2", "Copilot"
-    ]
-    for agent_item in default_pool:
-        if agent_item not in known_names:
-            known_names.append(agent_item)
-
     family_prefix = re.sub(r"\d+$", "", failing_norm, flags=re.IGNORECASE)
     same_family: list[str] = []
     other_family: list[str] = []
@@ -2919,10 +2920,7 @@ def owner_preference_ranks(
 ) -> dict[str, int]:
     """Rank 0 for a preferred-provider owner with a free slot, 1 for everyone else.
 
-    Both owner selection paths -- `first_viable_agent` and the paused-owner
-    failover in `dispatch_engine.reassign_unavailable_reviewers` -- rank through
-    this one function, so they cannot drift into two different preferences. The
-    rank is only ever a leading sort key: everything after it stays whatever the
+    The rank is only ever a leading sort key: everything after it stays whatever the
     caller already did, and a rank of 1 for every candidate reproduces the
     previous ordering exactly.
     """
@@ -2937,17 +2935,18 @@ def owner_preference_ranks(
         # taken once per selection so every candidate is ranked against the same
         # instant, and so the shared pool is counted once rather than per name.
         return dict.fromkeys(names, 1)
-    return {
-        name: (
-            0
-            if agent_is_preferred_owner_provider(config, name)
-            and agent_has_free_dispatch_slot(
-                config, name, loads, state=state, pool_usage=pool_usage
-            )
-            else 1
-        )
-        for name in names
-    }
+    from dispatch_policy import _registered_actor_id
+
+    ranks = dict.fromkeys(names, 1)
+    for name in names:
+        # Candidate labels need not be provider ids. Use the same unambiguous
+        # account for preference and capacity, never guess from label spelling.
+        lane = _registered_actor_id(config, name)
+        if lane and agent_is_preferred_owner_provider(config, lane) and agent_has_free_dispatch_slot(
+            config, lane, loads, state=state, pool_usage=pool_usage,
+        ):
+            ranks[name] = 0
+    return ranks
 
 
 @_entrypoint
@@ -3891,276 +3890,6 @@ def reassign_tasks_after_review_churn(
     return changed
 
 @_entrypoint
-def maybe_reassign_task_after_worker_failure(
-    config: dict[str, Any],
-    state_or_worker: dict[str, Any],
-    worker_or_reason: dict[str, Any] | str | None = None,
-    reason: str | None = None,
-    *,
-    terminal: bool = False,
-    force: bool = False,
-    failure_count: int | None = None,
-    respect_threshold: bool = False,
-) -> str | None:
-    if isinstance(worker_or_reason, dict):
-        state = state_or_worker
-        worker = worker_or_reason
-    else:
-        state = {}
-        worker = state_or_worker
-        reason = str(worker_or_reason or reason or "")
-    settings = worker_reassignment_settings(config)
-    if not settings.get("enabled", True):
-        return None
-    # A run that lost its event no longer answers for the task. process_queue's
-    # pre-launch failure record has no lifecycle status: its event is still queued
-    # because it is the attempt being made, not because the attempt moved away.
-    if worker.get("status") and queue_event_moved_from_worker(state, worker):
-        return None
-
-    attempt_number = failure_count if failure_count is not None else int(worker.get("retry_count", 0)) + 1
-    if not force and (not terminal or respect_threshold) and attempt_number < int(settings.get("after_attempts", 2)):
-        return None
-    if terminal and not settings.get("reassign_on_terminal_failure", True):
-        return None
-
-    task_id = str(worker.get("task_id") or "")
-    if not task_id:
-        return None
-    status = load_status(config)
-    task = next((item for item in status.get("tasks", []) if item.get("id") == task_id), None)
-    if task is None:
-        return None
-    if task_is_human_gate(task) or bool(task.get("non_dispatchable")):
-        return None
-
-    dispatch_settings = ready_dispatch_settings(config)
-    review_statuses = {str(value).lower() for value in dispatch_settings.get("review_statuses", ["review"])}
-    finalize_statuses = {str(value).lower() for value in dispatch_settings.get("finalize_statuses", ["review_approved"])}
-    owned_statuses = {str(value).lower() for value in dispatch_settings.get("owned_statuses", ["in_progress", "todo"])}
-
-    task_status = str(task.get("status") or "").lower()
-    if task_status not in {str(value).lower() for value in settings.get("eligible_statuses", [])}:
-        return None
-
-    failing_agent = display_name_for(
-        config,
-        worker_logical_dispatch_agent_id(config, worker) or str(worker.get("provider") or ""),
-    )
-    if is_human_gate_agent(failing_agent):
-        return None
-
-    failure = classify_worker_failure(config, worker, reason)
-    failure_label = failure.get("label", "provider failure")
-    failure_summary = summarize_failure_reason(reason, failing_agent).get("summary") or failure_label
-    owner = str(task.get("owner") or "")
-    reviewer = str(task.get("reviewer") or "")
-    failed_pool = agent_account_pool_id(config, failing_agent)
-    quota_exclusions = {failed_pool} if is_terminal_quota_failure_kind(str(failure.get("kind") or "")) and failed_pool else set()
-    source = task_review_source_identity(config, task)
-    author_pool_exclusions = set(source.pools)
-
-    if task_status in review_statuses and reviewer == failing_agent:
-        if is_human_gate_agent(reviewer) or source.error:
-            return None
-        candidates = get_agent_reassignment_candidates(config, failing_agent, role="reviewer", task=task)
-        failed_reviewers = {
-            normalize_agent_id(str(entry.get("provider") or key.split(":", 1)[1]))
-            for key, entry in (_task_failure_streak_bucket(state) or {}).items()
-            if key.startswith(f"{task_id}:") and int(entry.get("count", 0)) > 0
-        }
-        new_reviewer = first_viable_agent(
-            config,
-            candidates,
-            exclude={owner, reviewer} | failed_reviewers | set(source.agents),
-            state=state,
-            task=task,
-            role="reviewer",
-            exclude_pools=quota_exclusions | {agent_account_pool_id(config, owner)} | author_pool_exclusions,
-        )
-        if not new_reviewer or is_human_gate_agent(new_reviewer):
-            return None
-        message = (
-            f"Auto-reassigned review from {reviewer} to {new_reviewer} after repeated {failing_agent} {failure_label}: {failure_summary}"
-        )
-        if not persist_task_reassignment(
-            config,
-            task_id=task_id,
-            new_owner=owner,
-            new_reviewer=new_reviewer,
-            message=message,
-            handoff_to=new_reviewer,
-            handoff_from=reviewer,
-        ):
-            return None
-        write_activity_log(
-            config,
-            {
-                "type": "task_reassigned",
-                "task_id": task_id,
-                "message": message,
-                "from_reviewer": reviewer,
-                "to_reviewer": new_reviewer,
-                "worker_run_id": worker.get("run_id"),
-            },
-        )
-        console_log(
-            f"reassigned review: task={task_id} from={reviewer} to={new_reviewer} kind={failure_label}",
-            quiet=SUPERVISOR_LOG_QUIET,
-        )
-        return new_reviewer
-
-    if task_status in owned_statuses | finalize_statuses and owner == failing_agent:
-        if is_human_gate_agent(owner):
-            return None
-        candidates = get_agent_reassignment_candidates(config, failing_agent, role="owner", task=task)
-        failed_owners = {
-            normalize_agent_id(str(entry.get("provider") or key.split(":", 1)[1]))
-            for key, entry in (_task_failure_streak_bucket(state) or {}).items()
-            if key.startswith(f"{task_id}:") and int(entry.get("count", 0)) > 0
-        }
-        new_owner = first_viable_agent(
-            config,
-            candidates,
-            exclude={owner, reviewer} | failed_owners,
-            state=state,
-            task=task,
-            role="owner",
-            exclude_pools=quota_exclusions,
-        )
-        if not new_owner or is_human_gate_agent(new_owner):
-            return None
-        # A Human/Ops reviewer is a gate, not a lane. The owner side can still
-        # recover onto another agent, but the human review assignment has to
-        # survive that move: `first_viable_agent` skips human-gate names, so
-        # running the normal replacement search here would report the human
-        # reviewer as unviable and silently swap the gate for an automated
-        # agent. Carry the reviewer through untouched instead.
-        if is_human_gate_agent(reviewer):
-            new_reviewer = reviewer
-        elif source.error:
-            # The reviewer that would carry the new owner's task cannot be shown
-            # independent of the submitted work, so ownership does not move.
-            return None
-        else:
-            # Only the owner failed. A reviewer that is still viable keeps the task:
-            # load balancing is for picking a replacement, not a reason to churn a
-            # healthy review assignment and lose the reviewer's accumulated context.
-            new_reviewer = (
-                first_viable_agent(
-                    config,
-                    [reviewer],
-                    exclude={new_owner} | set(source.agents),
-                    state=state,
-                    task=task,
-                    balance_load=False,
-                    exclude_pools={agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
-                    role="reviewer",
-                )
-                if reviewer
-                else None
-            )
-            if not new_reviewer:
-                reviewer_candidates = get_agent_reassignment_candidates(config, failing_agent, role="reviewer", task=task)
-                reviewer_candidates.extend(get_agent_reassignment_candidates(config, failing_agent, role="owner", task=task))
-                new_reviewer = first_viable_agent(
-                    config,
-                    reviewer_candidates,
-                    exclude={new_owner} | set(source.agents),
-                    state=state,
-                    task=task,
-                    role="reviewer",
-                    exclude_pools=quota_exclusions | {agent_account_pool_id(config, new_owner)} | author_pool_exclusions,
-                )
-            if not new_reviewer or is_human_gate_agent(new_reviewer):
-                return None
-        requeue_for_fresh_dispatch = task_status in owned_statuses and task_status not in finalize_statuses
-        message = (
-            f"Auto-reassigned ownership from {owner} to {new_owner} after repeated {failing_agent} {failure_label}: {failure_summary}"
-        )
-        if requeue_for_fresh_dispatch:
-            message = f"{message}. Task returned to todo until {new_owner} starts a fresh run."
-        if not persist_task_reassignment(
-            config,
-            task_id=task_id,
-            new_owner=new_owner,
-            new_reviewer=new_reviewer,
-            message=message,
-            new_status="todo" if requeue_for_fresh_dispatch else None,
-            handoff_to=new_owner,
-            handoff_from=owner,
-            # Carry handoff authorization in the same atomic canonical write
-            # so a crash between actor-change and seal-update cannot leave the
-            # successor owning the task with no durable authorization.
-            task_updates={"handoff_authorization": {
-                "authorized_successor": new_owner,
-                "transferred_from": owner,
-                "transfer_reason": reason,
-                "source_run_id": str(worker.get("run_id") or ""),
-            }} if str(worker.get("workspace_path") or "") else None,
-        ):
-            return None
-        # Verify all source writers are stopped before transferring the seal.
-        # The quota-triggering worker bypasses the sibling fence guard; without
-        # this check the original child can survive handoff and mutate the
-        # dirty fingerprint after the successor is granted a sealed_owner_dirt
-        # lease.
-        if worker_writers_are_alive(worker):
-            terminate_worker_writers(worker)
-        writers_stopped = not worker_writers_are_alive(worker)
-        handoff_block = ((state.get("worker_worktrees") or {}).get("handoff_blocks") or {}).get(task_id)
-        worker_run_id = str(worker.get("run_id") or "")
-        worker_workspace_path = str(worker.get("workspace_path") or "")
-        worker_workspace_branch = str(worker.get("workspace_branch") or "")
-        if (
-            writers_stopped
-            and isinstance(handoff_block, dict)
-            and worker_run_id
-            and worker_workspace_path
-            and normalize_agent_id(str(handoff_block.get("owner") or "")) == normalize_agent_id(owner)
-            and str(handoff_block.get("source_run_id") or "") == worker_run_id
-            and str(handoff_block.get("workspace_path") or "") == worker_workspace_path
-            and (not worker_workspace_branch or str(handoff_block.get("workspace_branch") or "") == worker_workspace_branch)
-        ):
-            handoff_block["original_owner"] = handoff_block.get("original_owner") or handoff_block.get("owner") or owner
-            handoff_block["owner"] = new_owner
-            handoff_block["authorized_successor"] = new_owner
-            handoff_block["transferred_from"] = owner
-            handoff_block["transferred_to"] = new_owner
-            handoff_block["transfer_reason"] = reason
-            handoff_block["transferred_at"] = utc_now()
-            handoff_block["transfer_source_run_id"] = worker_run_id
-            handoff_block["writers_verified_stopped"] = True
-        elif isinstance(handoff_block, dict) and not writers_stopped:
-            # Writers are still alive — record the situation but do NOT
-            # transfer the seal.  The deferred pending_fence mechanism will
-            # settle the worker once its writers die.
-            handoff_block["handoff_deferred_writer_alive"] = True
-            handoff_block["handoff_deferred_at"] = utc_now()
-        write_activity_log(
-            config,
-            {
-                "type": "task_reassigned",
-                "task_id": task_id,
-                "message": message,
-                "from_owner": owner,
-                "to_owner": new_owner,
-                "from_reviewer": reviewer,
-                "to_reviewer": new_reviewer,
-                "worker_run_id": worker.get("run_id"),
-                "writers_verified_stopped": writers_stopped,
-            },
-        )
-        console_log(
-            f"reassigned owner: task={task_id} from={owner} to={new_owner} kind={failure_label}",
-            quiet=SUPERVISOR_LOG_QUIET,
-        )
-        return new_owner
-
-    return None
-
-
-@_entrypoint
 def worker_writer_pids(worker: dict[str, Any] | None) -> set[int]:
     """Return all active process IDs associated with writing to worker workspace.
 
@@ -4364,11 +4093,9 @@ def _settle_fenced_sibling_worker(
 ) -> bool:
     """Settle a dead sibling worker after account pool fencing.
 
-    Preserves worktree uncommitted changes before any owner reassignment.
-    If preservation succeeds or worktree was clean, reassigns the task
-    and transfers handoff seal provenance to the authorized successor.
-    If preservation fails on dirty work, preserves retryable/blocker recovery
-    for the original owner and does not transfer responsibility.
+    Preserve uncommitted work before emitting a terminal failure receipt.
+    Failed preservation keeps the fence pending. Neither outcome changes
+    the canonical assignment or grants a successor access to dirty work.
     """
     if worker_writers_are_alive(sibling):
         sibling["pending_fence"] = {
@@ -4396,16 +4123,8 @@ def _settle_fenced_sibling_worker(
     preservation_succeeded = bool(outcome) or getattr(outcome, "preserved", False)
 
     if preservation_succeeded or is_clean:
-        reassigned_to = maybe_reassign_task_after_worker_failure(
-            config,
-            state,
-            sibling,
-            reason,
-            terminal=True,
-            force=True,
-        )
-        sibling["status"] = "reassigned" if reassigned_to else "failed"
-        sibling["reassigned_to"] = reassigned_to
+        record_task_failure_streak(state, sibling, reason, failure_kind="quota_terminal", config=config)
+        sibling["status"] = "failed"
         sibling["last_event_at"] = utc_now()
         sibling["last_error"] = (
             f"Account pool {pool_id} fenced after a sibling quota failure. "
@@ -4420,7 +4139,7 @@ def _settle_fenced_sibling_worker(
             config,
             state,
             sibling,
-            "completed" if reassigned_to else "failed",
+            "failed",
             sibling["last_error"],
         )
         write_activity_log(
@@ -4430,7 +4149,6 @@ def _settle_fenced_sibling_worker(
                 "account_pool": pool_id,
                 "task_id": sibling.get("task_id"),
                 "worker_run_id": sibling.get("run_id"),
-                "reassigned_to": reassigned_to,
                 "message": sibling["last_error"],
             },
         )
@@ -4517,91 +4235,6 @@ def fence_account_pool_workers(
     return fenced
 
 @_entrypoint
-def is_transient_worker_failure(config: dict[str, Any], worker: dict[str, Any], reason: str | None) -> bool:
-    if not reason:
-        return False
-    if not worker_retry_settings(config, worker.get("provider")).get("enabled", True):
-        return False
-    return bool(classify_worker_failure(config, worker, reason).get("transient"))
-
-@_entrypoint
-def retry_delay_seconds(config: dict[str, Any], worker: dict[str, Any]) -> float:
-    retry = worker_retry_settings(config, worker.get("provider"))
-    retry_count = int(worker.get("retry_count", 0))
-    schedule = list(retry.get("backoff_schedule_seconds", []) or [5, 15, 30, 60, 120])
-    index = min(retry_count, len(schedule) - 1)
-    base_delay = float(schedule[index])
-    jitter = float(retry.get("jitter_seconds", 0) or 0)
-    return base_delay + (random.uniform(0, jitter) if jitter > 0 else 0)
-
-@_entrypoint
-def schedule_queue_event_retry(config: dict[str, Any], record: dict[str, Any], *, provider: str | None, reason: str) -> None:
-    delay = retry_delay_seconds(
-        config,
-        {
-            "provider": provider,
-            "retry_count": int(record.get("retry_count", 0)),
-        },
-    )
-    retry_at = datetime.fromtimestamp(datetime.now(UTC).timestamp() + delay, tz=UTC)
-    record["status"] = "retry_backoff"
-    record["retry_count"] = int(record.get("retry_count", 0)) + 1
-    record["next_retry_at"] = retry_at.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    record["error"] = reason
-    record["processed_at"] = utc_now()
-
-@_entrypoint
-def request_for_worker(config: dict[str, Any], worker: dict[str, Any]) -> DeliveryRequest | None:
-    snapshot = worker.get("request_snapshot")
-    if isinstance(snapshot, dict) and snapshot.get("message"):
-        return request_from_snapshot(snapshot)
-    queue_event_id = worker.get("queue_event_id")
-    if not queue_event_id:
-        return None
-    for event in load_event_queue(config):
-        if event.get("event_id") == queue_event_id:
-            return build_request(config, event)
-    return None
-
-@_entrypoint
-def manual_pending_inbox_can_auto_redeliver(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    provider_report: dict[str, Any],
-    worker: dict[str, Any],
-) -> bool:
-    if worker.get("status") != "manual_pending":
-        return False
-    if worker.get("mode") != "file_inbox":
-        return False
-    # Exhausted fallback is a manual escalation, not provider-unavailable
-    # inbox delivery. Automatic requeue would delete its consumed budget.
-    retry = worker_retry_settings(config, worker.get("provider"))
-    if int(worker.get("retry_count", 0)) >= int(retry.get("max_attempts", 5)):
-        return False
-    if pid_is_alive(worker.get("pid")):
-        return False
-    request = request_for_worker(config, worker)
-    if request is None:
-        return False
-    if current_provider_dispatch_pause(state, request.provider, config):
-        return False
-    agent_capability = (provider_report or {}).get("agent_adapters", {}).get(str(request.agent_id) or "", {}) or {}
-    if not agent_capability.get("can_auto_deliver"):
-        return False
-    if agent_capability.get("delivery_mode") == "file_inbox":
-        return False
-    # A cached ready report can predate a logout. Confirm this slot through
-    # the existing read-only adapter probe before discarding its pending inbox
-    # delivery and resetting the queue event. A probe never records login
-    # copies or starts work; those remain the launcher's responsibility.
-    agent = agent_config_for(config, request.agent_id)
-    if agent.get("adapter") == "claude_cli":
-        adapter = build_adapter(agent["adapter"], config=config, provider_capabilities=provider_report)
-        return adapter.capability(request.agent_id, provider_id=request.provider).can_auto_deliver
-    return True
-
-@_entrypoint
 def requeue_stale_manual_pending_worker(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -4633,25 +4266,6 @@ def requeue_stale_manual_pending_worker(
         quiet=SUPERVISOR_LOG_QUIET,
     )
     return True
-
-@_entrypoint
-def existing_file_inbox_fallback_run_id(state: dict[str, Any], queue_event_id: str | None, exclude_run_id: str | None = None) -> str | None:
-    if not queue_event_id:
-        return None
-    fallback_statuses = {"manual_pending", "waiting_approval", "running", "retry_backoff", "fallback", "completed"}
-    for candidate in state.get("workers", {}).values():
-        if candidate.get("run_id") == exclude_run_id:
-            continue
-        if candidate.get("queue_event_id") != queue_event_id:
-            continue
-        if candidate.get("mode") != "file_inbox":
-            continue
-        if candidate.get("status") not in fallback_statuses:
-            continue
-        run_id = candidate.get("run_id")
-        if run_id:
-            return str(run_id)
-    return None
 
 @_entrypoint
 def supersede_worker_without_queue_event(config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any]) -> bool:
@@ -4802,188 +4416,6 @@ def supersede_worker_without_execution_authority(
     finalize_queue_event_record(config, state, worker, "completed", worker["last_error"])
     return True
 
-
-@_entrypoint
-def maybe_trigger_retry_or_fallback(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    provider_report: dict[str, Any],
-    worker: dict[str, Any],
-    reason: str,
-) -> tuple[bool, bool]:
-    if supersede_worker_without_queue_event(config, state, worker):
-        return True, True
-    retry = worker_retry_settings(config, worker.get("provider"))
-    failure = classify_worker_failure(config, worker, reason)
-    failure_label = failure["label"]
-    max_attempts = int(retry.get("max_attempts", 5))
-    retry_count = int(worker.get("retry_count", 0))
-    request = request_for_worker(config, worker)
-    if request is None:
-        return False, False
-    if retry_count < max_attempts:
-        # The dashboard exposes last_error. The original diagnostic belongs to
-        # the existing restricted failure evidence, not to this status field.
-        schedule_worker_retry(config, worker, f"Worker failure ({failure_label})")
-        write_activity_log(
-            config,
-            {
-                "type": "worker_retry_scheduled",
-                "provider": worker.get("provider"),
-                "task_id": worker.get("task_id"),
-                "failure_kind": failure["kind"],
-                "message": (
-                    f"Transient worker failure detected ({failure_label}); "
-                    f"retry {worker.get('retry_count')} scheduled at {worker.get('next_retry_at')}"
-                ),
-                "worker_run_id": worker["run_id"],
-                "next_retry_at": worker.get("next_retry_at"),
-            },
-        )
-        console_log(
-            f"retry scheduled: provider={worker.get('provider')} task={worker.get('task_id')} kind={failure.get('label')} next={worker.get('next_retry_at')}",
-            quiet=SUPERVISOR_LOG_QUIET,
-        )
-        return True, True
-
-    reassigned_to = maybe_reassign_task_after_worker_failure(
-        config,
-        state,
-        worker,
-        reason,
-        terminal=True,
-    )
-    if reassigned_to:
-        worker["status"] = "reassigned"
-        worker["reassigned_to"] = reassigned_to
-        worker["last_error"] = reason
-        worker["last_event_at"] = utc_now()
-        finalize_queue_event_record(config, state, worker, "completed")
-        return True, True
-
-    if retry.get("fallback_mode") == "file_inbox":
-        existing_fallback = existing_file_inbox_fallback_run_id(
-            state,
-            worker.get("queue_event_id"),
-            exclude_run_id=worker.get("run_id"),
-        )
-        if existing_fallback:
-            worker["status"] = "fallback"
-            worker["fallback_run_id"] = existing_fallback
-            worker["last_event_at"] = utc_now()
-            return True, True
-        if not worker.get("fallback_run_id"):
-            if supersede_worker_without_execution_authority(config, state, worker):
-                return True, True
-            ok, outcome, _ = start_worker_for_request(
-                config,
-                state,
-                provider_report,
-                request,
-                queue_event_id=worker.get("queue_event_id"),
-                attempt_count=int(worker.get("attempt_count", 0)) + 1,
-                event_id_for_log=worker.get("queue_event_id"),
-                parent_run_id=worker["run_id"],
-                retry_count=int(worker.get("retry_count", 0)),
-                delivery_mode_override="file_inbox",
-                activity_type="worker_fallback_started",
-                activity_message=f"Worker fell back to file inbox after transient failures ({failure_label})",
-            )
-            if ok:
-                worker = state["workers"][worker["run_id"]]
-                worker["status"] = "fallback"
-                worker["fallback_run_id"] = outcome
-                worker["last_event_at"] = utc_now()
-                return True, True
-    return False, False
-
-@_entrypoint
-def retry_due_workers(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    provider_report: dict[str, Any],
-    now: datetime,
-) -> bool:
-    changed = False
-    for run_id in list(state.get("workers", {})):
-        # Launch persistence replaces nested state records; never retain the
-        # previous iteration's worker objects across that boundary.
-        worker = state.get("workers", {}).get(run_id)
-        if not isinstance(worker, dict):
-            continue
-        if worker.get("pending_fence"):
-            continue
-        if worker.get("status") != "retry_backoff":
-            continue
-        # Ahead of the due check: a run waiting out its backoff would otherwise
-        # hold the reset event back from dispatch until its retry falls due.
-        if supersede_worker_without_queue_event(config, state, worker):
-            changed = True
-            continue
-        next_retry_at = _parse_iso_utc(worker.get("next_retry_at"))
-        if next_retry_at is None or next_retry_at > now:
-            continue
-        # poll_workers settles an approval opened on this run only after this call.
-        if any(item.get("worker_run_id") == run_id for item in load_approval_state(config).get("pending", [])):
-            continue
-        request = request_for_worker(config, worker)
-        if request is None:
-            worker["status"] = "failed"
-            worker["last_event_at"] = utc_now()
-            write_activity_log(
-                config,
-                {
-                    "type": "worker_failed",
-                    "provider": worker.get("provider"),
-                    "task_id": worker.get("task_id"),
-                    "message": "Retry was due, but the original request could not be reconstructed.",
-                    "worker_run_id": worker["run_id"],
-                },
-            )
-            changed = True
-            continue
-        # poll_workers reconciles responsibility only after this call, and only
-        # for what its own assignment predicate covers.
-        if supersede_worker_without_execution_authority(config, state, worker):
-            changed = True
-            continue
-        ok, outcome, delivery = start_worker_for_request(
-            config,
-            state,
-            provider_report,
-            request,
-            queue_event_id=worker.get("queue_event_id"),
-            attempt_count=int(worker.get("attempt_count", 0)) + 1,
-            event_id_for_log=worker.get("queue_event_id"),
-            parent_run_id=worker["run_id"],
-            retry_count=int(worker.get("retry_count", 0)),
-            activity_type="worker_retried",
-            activity_message=f"Worker retry launched after backoff from {worker['run_id']}",
-        )
-        worker = state["workers"][run_id]
-        metadata = delivery.get("metadata") if isinstance(delivery, dict) else None
-        dispatch_wait = metadata.get(model_rotation.DISPATCH_WAIT_KEY) if isinstance(metadata, dict) else None
-        if not ok and isinstance(dispatch_wait, dict) and dispatch_wait.get("kind") == "model_cooldown":
-            # No replacement launched: retain the parent and its retry budget,
-            # waiting for the already-recorded pool reset rather than failing.
-            worker["next_retry_at"] = dispatch_wait["retry_at"]
-            worker[model_rotation.DISPATCH_WAIT_KEY] = dict(dispatch_wait)
-            worker["last_wait_reason"] = outcome
-            worker["last_event_at"] = utc_now()
-            changed = True
-            continue
-        if ok:
-            worker.pop(model_rotation.DISPATCH_WAIT_KEY, None)
-            worker.pop("last_wait_reason", None)
-            worker["status"] = "retried"
-            worker["superseded_by_run_id"] = outcome
-            worker["last_event_at"] = utc_now()
-        else:
-            worker["status"] = "failed"
-            worker["last_event_at"] = utc_now()
-            worker["last_error"] = outcome
-        changed = True
-    return changed
 
 @_entrypoint
 def worker_supports_approval_resume(config: dict[str, Any], worker: dict[str, Any]) -> bool:

@@ -1,0 +1,258 @@
+{
+  "observed_on": "2026-12-15",
+  "timezone": "Asia/Taipei",
+  "repository": "alfloop-dev/odayplus",
+  "base_sha": "33a04ad810d378e46829439f298e2305e70a0de0",
+  "pull_requests": [
+    {
+      "number": 1959,
+      "title": "[ReviewBus] ODP-ACTION-OUTCOME-261213 串接 PriceOps、AdLift 的干預結果與效果成熟期",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1959",
+      "state": "open",
+      "merged_at": null,
+      "head_sha": "5e249f6beabcc7ca2412b9754605efbefc1e9c6b",
+      "base_branch": "dev",
+      "updated_at": "2026-12-15T00:38:30Z"
+    },
+    {
+      "number": 1956,
+      "title": "[ReviewBus] ODP-AI-MODEL-VALIDATION-001-DEV-3 補齊 LearningHub 分期回測收據保存與發布判定的一致性",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1956",
+      "state": "open",
+      "merged_at": null,
+      "head_sha": "091f51091cd6c6194ee0a599b5834da01fb92380",
+      "base_branch": "dev",
+      "updated_at": "2026-12-15T00:18:43Z"
+    },
+    {
+      "number": 1958,
+      "title": "[ReviewBus] ODP-SIM-SITESCORE-SEED-001 驗證 SiteScore 360 店回填、來源與模型版本讀回",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1958",
+      "state": "open",
+      "merged_at": null,
+      "head_sha": "a2171593a6ccf23ace09c367811266287336f57c",
+      "base_branch": "dev",
+      "updated_at": "2026-12-15T00:16:04Z"
+    },
+    {
+      "number": 1955,
+      "title": "[ReviewBus] ODP-SIM-FORECAST-COMPLETE-001-DEV-2 驗證並修正 Forecast 訓練 view 對尚未成熟歷史特徵的資格判定",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1955",
+      "state": "closed",
+      "merged_at": "2026-12-14T16:28:20Z",
+      "head_sha": "521c5f68a99d087a6318357a28c0fcd78faf6b8a",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T16:28:21Z"
+    },
+    {
+      "number": 1954,
+      "title": "[ReviewBus] ODP-ACTION-OUTCOME-261213-DEV-2 修正干預效果判級未核對實際對照店數的缺口",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1954",
+      "state": "closed",
+      "merged_at": "2026-12-14T16:28:20Z",
+      "head_sha": "3151a477bc271cb350b3484aef30152d71112d16",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T16:28:21Z"
+    },
+    {
+      "number": 1960,
+      "title": "[ReviewBus] ODP-SIM-FORECAST-COMPLETE-001 補齊 Forecast 24 週、觀測狀態與分群資料品質",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1960",
+      "state": "open",
+      "merged_at": null,
+      "head_sha": "0ec8011a26c763dda0cf5221e13f72cd8f7857bf",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T15:29:23Z"
+    },
+    {
+      "number": 1957,
+      "title": "[ReviewBus] ODP-SUPERVISOR-REVIEW-RECOVERY-261214-DEV 沿既有 ai_status 命令保存可跨進度更新與日誌輪替核對的任務事件版本",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1957",
+      "state": "closed",
+      "merged_at": "2026-12-14T15:18:28Z",
+      "head_sha": "4d46a9858574e7d5f4773d19188119ca73b9a9a3",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T15:18:29Z"
+    },
+    {
+      "number": 1930,
+      "title": "[ReviewBus] ODP-BUSINESS-SIM-E2E-001 六旅程模擬重跑與逐筆持久化及稽核證據",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1930",
+      "state": "open",
+      "merged_at": null,
+      "head_sha": "8e2a5cd18160856b4b6067a0bf6a0a93c92b0a0e",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T15:08:18Z"
+    },
+    {
+      "number": 1953,
+      "title": "[ReviewBus] ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV 補回 Package 10 遠端視覺收據的逐張截圖與候選版本完整性驗證",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1953",
+      "state": "closed",
+      "merged_at": "2026-12-14T14:19:13Z",
+      "head_sha": "5e170edf24fc394e1d7cd75665ccd5042d7e6ba9",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T14:19:14Z"
+    },
+    {
+      "number": 1932,
+      "title": "[ReviewBus] ODP-SIM-DATA-UNIFIED-001 統一模擬資料版本、事件與門市來源對照",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1932",
+      "state": "closed",
+      "merged_at": "2026-12-14T14:19:13Z",
+      "head_sha": "517a7190b9da3bac51fe3ad3b4c4ab54a326330c",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T14:19:14Z"
+    },
+    {
+      "number": 1937,
+      "title": "[ReviewBus] ODP-SITE-HEAT-CALIBRATION-261213-DEV 修正 SiteScore 開店結果期間與店齡衝突時誤計 M6、M12 成熟母體",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1937",
+      "state": "open",
+      "merged_at": null,
+      "head_sha": "88b0f1c16362b090c5769020a5ca3eb9bff47299",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T14:15:29Z"
+    },
+    {
+      "number": 1931,
+      "title": "[ReviewBus] ODP-NETPLAN-MULTIPERIOD-001 以正式 CP-SAT 路徑驗證 NetPlan 跨期決策與資源限制",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1931",
+      "state": "open",
+      "merged_at": null,
+      "head_sha": "832c4fc05a7d34467c00cbfdfa41068761c40003",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T14:03:17Z"
+    },
+    {
+      "number": 1950,
+      "title": "[ReviewBus] ODP-SUPERVISOR-REVIEW-RECOVERY-261214 讓開發 Supervisor 接回反覆退修，移除單靠次數轉人工的規則",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1950",
+      "state": "open",
+      "merged_at": null,
+      "head_sha": "ecbb0c1861ee0acd08bd560ce293bc5ffcb9331d",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T13:49:58Z"
+    },
+    {
+      "number": 1929,
+      "title": "[ReviewBus] ODP-EMGI-CONSUMER-READBACK-261213 接收已發布資料的來源版本、授權與新鮮度驗證",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1929",
+      "state": "open",
+      "merged_at": null,
+      "head_sha": "9a7649193c07e04569b69725609266c5a3acc8a0",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T13:45:43Z"
+    },
+    {
+      "number": 1938,
+      "title": "[ReviewBus] ODP-ACTION-OUTCOME-261213-DEV 修復干預觀測掃描遺漏未成熟評估案件的成熟重試",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1938",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:58:35Z",
+      "head_sha": "1522bf46d4de597064982f2aa5669162920f937b",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T12:58:35Z"
+    },
+    {
+      "number": 1947,
+      "title": "[ReviewBus] ODP-EMGI-CONSUMER-READBACK-261213-DEV 補齊 EMGI 第六輪 DataGap、Coverage 與 Listing history 契約退修及回歸",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1947",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:41:31Z",
+      "head_sha": "a9acef5de4d84e432cfe38637a20c640d2688804",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T12:41:32Z"
+    },
+    {
+      "number": 1941,
+      "title": "[ReviewBus] ODP-SIM-FORECAST-COMPLETE-001-DEV 修正 Forecast 每日空來源被字串化及四週期標籤完整性驗證",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1941",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:41:31Z",
+      "head_sha": "ecbed3db821a0eb44cca871e802c308bfe4d415e",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T12:41:32Z"
+    },
+    {
+      "number": 1940,
+      "title": "[ReviewBus] ODP-AI-MODEL-VALIDATION-001-DEV-2 補齊 Forecast temporal holdout 同群基線比較與誤差證據",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1940",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:41:31Z",
+      "head_sha": "ee092f08a4116dd17762f11e1e4ef0c3aed21b1a",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T12:41:32Z"
+    },
+    {
+      "number": 1943,
+      "title": "[ReviewBus] ODP-SIM-DATA-UNIFIED-001-DEV 固定 MongoSource 原生序列化身分與預測時間的回歸契約",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1943",
+      "state": "closed",
+      "merged_at": "2026-12-14T12:36:42Z",
+      "head_sha": "700677ff10cfd9b7d3cdf359e2aa1516e43974f3",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T12:36:42Z"
+    },
+    {
+      "number": 1934,
+      "title": "[ReviewBus] ODP-SUPERVISOR-ROUTING-261213 核對及交接 Supervisor 原生等待重查和 worker 恢復修正",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1934",
+      "state": "closed",
+      "merged_at": "2026-12-14T11:58:36Z",
+      "head_sha": "b1ecfb1bbb48e98ef317e6afd8eff53ba08b9e1f",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T11:58:37Z"
+    },
+    {
+      "number": 1939,
+      "title": "[ReviewBus] ODP-ECONOMICS-AVM-BASIS-261213 對齊 Site Economics 與 AVM 的折舊、現金流期間及假設版本",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1939",
+      "state": "closed",
+      "merged_at": "2026-12-14T06:47:47Z",
+      "head_sha": "2befc173d817ccdb0183c7614fc54c268f3bd065",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T06:48:02Z"
+    },
+    {
+      "number": 1935,
+      "title": "[ReviewBus] ODP-AI-MODEL-VALIDATION-001-DEV 補齊 LearningHub 回測退化門檻缺基線及零分母的收據判定",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1935",
+      "state": "closed",
+      "merged_at": "2026-12-14T03:09:32Z",
+      "head_sha": "6c201fd6ae1bb83d6ce0b56e66bbf747b40c37af",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T03:09:47Z"
+    },
+    {
+      "number": 1936,
+      "title": "[ReviewBus] ODP-AGY-DURATION-RECEIPT-261214 修正 Agy 原生耗時標頭令已結束指令誤報中斷",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1936",
+      "state": "closed",
+      "merged_at": "2026-12-14T02:06:04Z",
+      "head_sha": "9fac9535ceb0db7080f94bcd635adbc56905c2f9",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T02:06:04Z"
+    },
+    {
+      "number": 1928,
+      "title": "ODP-SUPERVISOR-ROUTING-261213: recheck pending dispatch and configured identities",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1928",
+      "state": "closed",
+      "merged_at": null,
+      "head_sha": "b1ecfb1bbb48e98ef317e6afd8eff53ba08b9e1f",
+      "base_branch": "dev",
+      "updated_at": "2026-12-14T00:22:03Z"
+    },
+    {
+      "number": 1927,
+      "title": "[ReviewBus] ODP-PROJECT-STATUS-AUDIT-20261213 接回 #1927 全面盤點報告並完成原 PR 獨立審查及合併",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1927",
+      "state": "closed",
+      "merged_at": "2026-12-13T16:19:54Z",
+      "head_sha": "ccb9bb625b845a953b6ade1cc86581185bbdcda9",
+      "base_branch": "dev",
+      "updated_at": "2026-12-13T16:19:54Z"
+    }
+  ]
+}

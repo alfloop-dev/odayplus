@@ -25,7 +25,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from uuid import NAMESPACE_DNS, UUID, uuid5
+from uuid import NAMESPACE_DNS, UUID, uuid4, uuid5
 
 import pytest
 
@@ -1672,6 +1672,7 @@ def run(
     command: list[str] | None = None,
     api: Any = _DEFAULT,
     ui: Any = _DEFAULT,
+    identity_provenance: Any = None,
 ) -> tuple[dict[str, Any], BusinessWeb, Any]:
     web = web or BusinessWeb()
     api = RuntimeApi() if api is _DEFAULT else api
@@ -1702,6 +1703,7 @@ def run(
         job_deadline_seconds=60.0,
         poll_interval_seconds=5.0,
         ui_driver=OfflineUi() if ui is _DEFAULT else ui,
+        identity_provenance=identity_provenance,
     )
     return receipt, web, api
 
@@ -4591,3 +4593,583 @@ def test_original_deploy_caller_requires_full_verdict_before_commit(
         **observed, "receipt_case": receipt_case, "offline_regression_only": True,
         "runtime_ok": report["ok"], "full_status": full_status, "events": events,
     }, sort_keys=True))
+
+
+# ---------------------------------------------------------------------------
+# SIMULATED business-role invitation, acceptance, principal & store-scope tests
+# ---------------------------------------------------------------------------
+
+from shared.identity import invitation_provenance as inv_prov  # noqa: E402
+
+SIM_ISSUER_ID = "00000000-0000-4000-8000-000000000001"
+SIM_INVITE_TS = "2026-10-08T05:00:00+00:00"
+SIM_ACCEPT_TS = "2026-10-08T05:15:00+00:00"
+SIM_EXPIRES_TS = "2026-10-08T06:00:00+00:00"
+
+SIMULATED_SEVEN_ACTORS: dict[str, tuple[list[str], list[str]]] = {
+    "sim-ops-mgr": (["operations_manager"], []),
+    "sim-pricing-mgr": (["marketing_manager", "pricing_manager"], []),
+    "sim-expansion-user": (["expansion_user"], []),
+    "sim-site-reviewer": (["site_reviewer"], []),
+    "sim-exec-approver": (["executive"], []),
+    "sim-franchisee-s1": (["franchisee"], ["ST-0412"]),
+    "sim-viewer-denied": (["operator_viewer"], []),
+}
+
+
+def _sim_scope_axes(
+    tenant_id: str = TENANT,
+    *,
+    store_ids: list[str] | None = None,
+    clearance: str = "CONFIDENTIAL",
+) -> dict[str, Any]:
+    return {
+        "tenant_id": tenant_id,
+        "brand_ids": [],
+        "region_ids": [],
+        "store_ids": sorted(store_ids or []),
+        "assigned_area_ids": [],
+        "heat_zone_ids": [],
+        "modules": [],
+        "clearance": clearance,
+    }
+
+
+def _make_simulated_actor_bundle(
+    username: str,
+    roles: list[str],
+    *,
+    store_ids: list[str] | None = None,
+    tenant_id: str = TENANT,
+    issuer_id: str = SIM_ISSUER_ID,
+    seed: str = "",
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    acct = account_id(f"sim:{seed}:{username}")
+    inv_id = str(uuid5(NAMESPACE_DNS, f"sim-inv:{seed}:{username}"))
+    issue_event_id = str(uuid5(NAMESPACE_DNS, f"sim-issue:{seed}:{username}"))
+    accept_event_id = str(uuid5(NAMESPACE_DNS, f"sim-accept:{seed}:{username}"))
+    sorted_roles = sorted(roles)
+    op_scope = _sim_scope_axes(tenant_id, store_ids=store_ids)
+    preset_scope = {
+        "kind": "operator-account-v1",
+        "username": username,
+        "display_name": f"SIMULATED {username}",
+        "scope": op_scope,
+        "must_change": True,
+    }
+    record = {
+        "subject_id": acct,
+        "username": username,
+        "email": f"{username}@simulated.invalid",
+        "name": f"SIMULATED {username}",
+        "roles": list(sorted_roles),
+        "scope": op_scope,
+        "status": "active",
+        "updated_by": issuer_id,
+    }
+    events = [
+        {
+            "event_id": issue_event_id,
+            "event_type": "identity.account.invite",
+            "action": "IDENTITY_ACCOUNT_INVITE",
+            "outcome": "success",
+            "actor": issuer_id,
+            "resource": f"identity.invitation:{inv_id}",
+            "correlation_id": f"identity-invitation-{inv_id}",
+            "timestamp": SIM_INVITE_TS,
+            "metadata": {
+                "tenant_id": tenant_id,
+                "invitation_id": inv_id,
+                "preset_roles": list(sorted_roles),
+                "preset_scope": preset_scope,
+                "expires_at": SIM_EXPIRES_TS,
+                "reason": "SIMULATED offline regression onboarding",
+            },
+        },
+        {
+            "event_id": accept_event_id,
+            "event_type": "identity.account.accept",
+            "action": "IDENTITY_ACCOUNT_ACCEPT",
+            "outcome": "success",
+            "actor": acct,
+            "resource": f"identity.invitation:{inv_id}",
+            "correlation_id": f"identity-invitation-{inv_id}",
+            "timestamp": SIM_ACCEPT_TS,
+            "metadata": {
+                "tenant_id": tenant_id,
+                "invitation_id": inv_id,
+                "account_id": acct,
+                "subject_id": acct,
+                "roles": list(sorted_roles),
+                "scope": op_scope,
+                "status": "active",
+                "must_change": True,
+            },
+        },
+    ]
+    principal = {
+        "account_id": acct,
+        "tenant_id": tenant_id,
+        "roles": list(sorted_roles),
+    }
+    return record, events, principal
+
+
+def simulated_six_journey_inputs() -> tuple[dict[str, Any], dict[str, str], bj.IdentityProvenanceReadback]:
+    """Explicitly SIMULATED-marked 6-journey scope, credentials, and authenticated readbacks.
+
+    Includes the 7 approved historical actors from ``SIMULATED_ASSUMPTIONS.md`` plus
+    2 supplemental test-only fixtures (``sim-marketing-mgr``, ``sim-exec-planner``)
+    because ``growth`` requires distinct ``primary``/``marketer`` accounts and
+    ``expansion`` requires distinct ``primary``/``approver`` accounts. The historical
+    ``sim-viewer-denied`` (``operator_viewer``) is also provisioned in ``readback``
+    but is outside every journey's ``spec.actor_roles["denied"]``, so the spec-compliant
+    matrix below assigns spec-matching denied actors from ``SIMULATED_SEVEN_ACTORS``;
+    ``sim-viewer-denied`` gap behavior is verified in its own negative regression test.
+    """
+    extra_actors: dict[str, tuple[list[str], list[str]]] = {
+        **SIMULATED_SEVEN_ACTORS,
+        "sim-marketing-mgr": (["marketing_manager"], []),
+        "sim-exec-planner": (["executive"], ["RB-801"]),
+    }
+    users: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    principals: dict[str, dict[str, Any]] = {}
+    acct_ids: dict[str, str] = {}
+    for uname, (roles, stores) in extra_actors.items():
+        rec, evs, prin = _make_simulated_actor_bundle(
+            uname, roles, store_ids=stores, seed="six-journey"
+        )
+        users.append(rec)
+        events.extend(evs)
+        principals[rec["subject_id"]] = prin
+        acct_ids[uname] = rec["subject_id"]
+
+    journey_actor_map: dict[str, dict[str, str]] = {
+        "operations": {"primary": "sim-ops-mgr", "denied": "sim-pricing-mgr"},
+        "growth": {
+            "primary": "sim-pricing-mgr",
+            "marketer": "sim-marketing-mgr",
+            "denied": "sim-ops-mgr",
+        },
+        "expansion": {
+            "primary": "sim-exec-planner",
+            "approver": "sim-exec-approver",
+            "denied": "sim-pricing-mgr",
+        },
+        "governance": {"primary": "sim-ops-mgr", "denied": "sim-expansion-user"},
+        "franchise": {"primary": "sim-franchisee-s1", "denied": "sim-ops-mgr"},
+        "intake": {"primary": "sim-site-reviewer", "denied": "sim-pricing-mgr"},
+    }
+    scope = scope_document()
+    scope["evidence_class"] = bj.EVIDENCE_SIMULATED
+    env: dict[str, str] = {}
+    for jid, slots in journey_actor_map.items():
+        scope["journeys"][jid]["actors"] = dict(slots)
+        scope["journeys"][jid]["account_ids"] = {
+            slot: acct_ids[uname] for slot, uname in slots.items()
+        }
+        spec = bj.JOURNEYS_BY_ID[jid]
+        for slot, uname in slots.items():
+            prefix = spec.env_prefix(slot)
+            env[f"{prefix}_USERNAME"] = uname
+            env[f"{prefix}_PASSWORD"] = password_for(uname)
+    scope["journeys"]["expansion"]["writes"]["decide"]["body"]["actor_id"] = acct_ids[
+        "sim-exec-approver"
+    ]
+
+    readback = bj.IdentityProvenanceReadback(
+        release_sha=SHA,
+        manifest_digest=DIGEST,
+        evidence_class=bj.EVIDENCE_SIMULATED,
+        tenant_id=TENANT,
+        users=users,
+        audit_events=events,
+        principals=principals,
+    )
+    return scope, env, readback
+
+
+def test_seven_simulated_business_roles_verified_while_pure_admin_predicate_stays_admin_only() -> None:
+    for username, (roles, stores) in SIMULATED_SEVEN_ACTORS.items():
+        record, events, principal = _make_simulated_actor_bundle(
+            username, roles, store_ids=stores, seed="unit-seven"
+        )
+        # Pure-admin predicate must remain strictly pure-admin-only.
+        assert inv_prov.invitation_provenance(
+            record,
+            events,
+            expected_roles=["platform_admin"],
+            expected_scope={
+                "tenant_id": TENANT,
+                "clearance": "CONFIDENTIAL",
+                **{axis: [] for axis in inv_prov.SCOPE_AXES},
+            },
+        ) is None
+
+        res = inv_prov.verify_business_invitation_provenance(
+            record,
+            events,
+            principal=principal,
+            expected_tenant_id=TENANT,
+            foreign_tenant_id=FOREIGN_TENANT,
+            expected_account_id=record["subject_id"],
+            expected_username=username,
+            required_any_roles=roles,
+            required_store_ids=stores,
+            forbidden_store_ids=("ST-0999",),
+            require_explicit_store_scope=("franchisee" in roles),
+        )
+        assert res.ok is True, (username, res.failures)
+        assert res.failures == ()
+        assert res.provenance is not None
+        assert res.provenance["mode"] == "operator-invitation"
+        assert res.provenance["account_id"] == record["subject_id"]
+        assert res.provenance["username"] == username
+        assert res.provenance["tenant_id"] == TENANT
+        assert res.provenance["roles"] == sorted(roles)
+        assert res.provenance["store_ids"] == sorted(stores)
+        assert res.provenance["store_scoped"] is bool(stores)
+        assert res.provenance["invitation_id"] == events[0]["metadata"]["invitation_id"]
+        assert res.provenance["issue_event_id"] == events[0]["event_id"]
+        assert res.provenance["accept_event_id"] == events[1]["event_id"]
+        assert res.provenance["issuer_account_id"] == SIM_ISSUER_ID
+
+
+def test_simulated_six_journeys_verify_spec_actors_with_supplemental_slot_fixtures_and_stay_blocked() -> None:
+    """Verify 6-journey runner wiring with 6 approved actors + 2 supplemental test-only slot fixtures.
+
+    Note: The 7 approved historical actors alone cannot fill distinct ``growth.marketer``
+    and ``expansion.primary`` slots or ``operator_viewer``-as-``denied`` under current
+    ``JOURNEYS_BY_ID`` specs (missing acceptance evidence for ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001).
+    """
+    scope, env, readback = simulated_six_journey_inputs()
+    ui = OfflineUi()
+    receipt, web, api = run(
+        scope=scope,
+        environ=env,
+        evidence_class=bj.EVIDENCE_SIMULATED,
+        ui=ui,
+        identity_provenance=readback,
+    )
+
+    assert web.calls == api.calls == ui.calls == []
+    assert receipt["evidence_class"] == bj.EVIDENCE_SIMULATED
+    assert receipt["summary"]["status"] == bj.STATUS_BLOCKED
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+    assert receipt["command"]["exit_code"] == 1
+    assert failing_checks(receipt)
+
+    for jid in bj.JOURNEY_IDS:
+        row = receipt["journeys"][jid]
+        spec = bj.JOURNEYS_BY_ID[jid]
+        assert row["status"] == bj.STATUS_BLOCKED
+        assert row["preflight_passed"] is False
+        assert row["requests"]["business_writes"] == 0
+        assert row["requests"]["worker_or_provider_triggers"] == 0
+        assert row["requests"]["auth_requests"] == 0
+        assert row["requests"]["reads"] == 0
+        assert blockers(receipt, jid) == {
+            "preflight:simulated_isolation": "release",
+            "preflight:simulated_tenant": "scope-authorization",
+        }
+        checks = {c["name"]: c for c in row["checks"]}
+        assert checks["preflight:business_invitation"]["ok"] is True
+        assert checks["preflight:business_store_scope"]["ok"] is True
+        inv_map = row["actor"]["invitation_provenance"]
+        assert set(inv_map) == set(spec.actors)
+        for slot in spec.actors:
+            assert checks[f"actor:{slot}_invitation_provenance"]["ok"] is True
+            assert checks[f"actor:{slot}_store_scope"]["ok"] is True
+            assert bj._slot_business_roles_authorized(
+                spec, slot, row["actor"]["verified_business_roles"][slot]
+            ) is True
+            entry = inv_map[slot]
+            assert entry["status"] == "VERIFIED"
+            assert entry["evidence_class"] == bj.EVIDENCE_SIMULATED
+            assert entry["tenant_id"] == TENANT
+            assert entry["account_id"] == scope["journeys"][jid]["account_ids"][slot]
+            assert entry["invitation_id"]
+            assert entry["issue_event_id"]
+            assert entry["accept_event_id"]
+            assert entry["issuer_account_id"] == SIM_ISSUER_ID
+        assert not any(
+            "authoritative business roles missing" in problem
+            for problem in bj.journey_receipt_problems(spec, row)
+        )
+    assert receipt["journeys"]["franchise"]["actor"]["invitation_provenance"]["primary"]["store_ids"] == ["ST-0412"]
+    assert receipt["journeys"]["franchise"]["actor"]["invitation_provenance"]["primary"]["store_scoped"] is True
+
+
+def test_simulated_runner_rejects_operator_viewer_denied_slot_outside_journey_spec() -> None:
+    scope, env, readback = simulated_six_journey_inputs()
+    viewer_user = next(u for u in readback.users if u["username"] == "sim-viewer-denied")
+    viewer_id = viewer_user["subject_id"]
+    affected_journeys = ("operations", "growth", "expansion", "intake")
+    for jid in affected_journeys:
+        scope["journeys"][jid]["actors"]["denied"] = "sim-viewer-denied"
+        scope["journeys"][jid]["account_ids"]["denied"] = viewer_id
+        prefix = bj.JOURNEYS_BY_ID[jid].env_prefix("denied")
+        env[f"{prefix}_USERNAME"] = "sim-viewer-denied"
+        env[f"{prefix}_PASSWORD"] = password_for("sim-viewer-denied")
+
+    receipt, web, api = run(
+        scope=scope,
+        environ=env,
+        evidence_class=bj.EVIDENCE_SIMULATED,
+        identity_provenance=readback,
+    )
+    assert web.calls == api.calls == []
+    for jid in affected_journeys:
+        row = receipt["journeys"][jid]
+        spec = bj.JOURNEYS_BY_ID[jid]
+        checks = {c["name"]: c for c in row["checks"]}
+        assert checks["actor:denied_invitation_provenance"]["ok"] is False
+        assert checks["preflight:business_invitation"]["ok"] is False
+        assert "denied" not in row["actor"]["verified_business_roles"]
+        denied_entry = row["actor"]["invitation_provenance"]["denied"]
+        assert denied_entry["status"] == "FAILED"
+        assert "expected_role_missing" in denied_entry["failures"]
+        assert "denied_role_not_in_journey_spec" in denied_entry["failures"]
+        assert "denied_role_not_in_journey_spec" in denied_entry["missing_evidence"]
+        assert denied_entry["responsible_owner"] == bj.SIMULATED_ACCEPTANCE_OWNER
+        assert "authoritative business roles missing for denied" in bj.journey_receipt_problems(spec, row)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_failure"),
+    [
+        ("missing_invite", "invite_event_missing"),
+        ("missing_accept", "accept_event_missing"),
+        ("missing_principal", "principal_readback_missing"),
+        ("duplicate_invite", "duplicate_invite_event"),
+        ("duplicate_accept", "duplicate_accept_event"),
+        ("revoked", "invitation_revoked"),
+        ("fake_bootstrap", "bootstrap_event_forbidden"),
+        ("post_invite_roles_updated", "post_invite_mutation_present"),
+        ("issuer_is_self", "issuer_mismatch"),
+        ("updated_by_mismatch", "issuer_mismatch"),
+        ("must_change_false", "preset_scope_invalid"),
+        ("pure_admin_preset_shape", "preset_scope_invalid"),
+        ("naive_timestamp", "invitation_timestamps_invalid"),
+        ("expired_accept", "invitation_timestamps_invalid"),
+        ("includes_platform_admin", "platform_admin_forbidden"),
+        ("disallowed_role", "disallowed_business_role"),
+        ("principal_role_drift", "principal_roles_mismatch"),
+        ("cross_tenant_record", "cross_tenant_record"),
+        ("cross_tenant_principal", "cross_tenant_principal"),
+        ("franchisee_missing_store", "store_scope_missing"),
+        ("franchisee_wrong_store", "store_scope_mismatch"),
+        ("franchisee_cross_store", "cross_store_scope"),
+    ],
+)
+def test_business_invitation_provenance_fails_closed_on_each_defect(
+    mutation: str, expected_failure: str
+) -> None:
+    is_franchise = mutation.startswith("franchisee_")
+    username = "sim-franchisee-s1" if is_franchise else "sim-ops-mgr"
+    roles = ["franchisee"] if is_franchise else ["operations_manager"]
+    stores = ["ST-0412"] if is_franchise else []
+    record, events, principal = _make_simulated_actor_bundle(
+        username, roles, store_ids=stores, seed=f"neg-{mutation}"
+    )
+
+    if mutation == "missing_invite":
+        events.pop(0)
+    elif mutation == "missing_accept":
+        events.pop(1)
+    elif mutation == "missing_principal":
+        principal = None  # type: ignore[assignment]
+    elif mutation == "duplicate_invite":
+        dup = deepcopy(events[0])
+        dup["event_id"] = str(uuid4())
+        events.append(dup)
+    elif mutation == "duplicate_accept":
+        dup = deepcopy(events[1])
+        dup["event_id"] = str(uuid4())
+        events.append(dup)
+    elif mutation == "revoked":
+        events.append(
+            {
+                "event_id": str(uuid4()),
+                "event_type": "identity.account.invitation_revoked",
+                "metadata": {"invitation_id": events[0]["metadata"]["invitation_id"]},
+            }
+        )
+    elif mutation == "fake_bootstrap":
+        events.append(
+            {
+                "event_id": str(uuid4()),
+                "event_type": "identity.account.bootstrap",
+                "actor": record["subject_id"],
+                "metadata": {"account_id": record["subject_id"]},
+            }
+        )
+    elif mutation == "post_invite_roles_updated":
+        events.append(
+            {
+                "event_id": str(uuid4()),
+                "event_type": "identity.account.roles_updated",
+                "actor": SIM_ISSUER_ID,
+                "metadata": {"account_id": record["subject_id"], "subject_id": record["subject_id"]},
+            }
+        )
+    elif mutation == "issuer_is_self":
+        events[0]["actor"] = record["subject_id"]
+    elif mutation == "updated_by_mismatch":
+        record["updated_by"] = str(uuid4())
+    elif mutation == "must_change_false":
+        events[0]["metadata"]["preset_scope"]["must_change"] = False
+        events[1]["metadata"]["must_change"] = False
+    elif mutation == "pure_admin_preset_shape":
+        events[0]["metadata"]["preset_scope"] = deepcopy(record["scope"])
+    elif mutation == "naive_timestamp":
+        events[0]["timestamp"] = "2026-10-08T05:00:00"
+    elif mutation == "expired_accept":
+        events[1]["timestamp"] = SIM_EXPIRES_TS
+    elif mutation == "includes_platform_admin":
+        record["roles"].append("platform_admin")
+        principal["roles"].append("platform_admin")
+    elif mutation == "disallowed_role":
+        record["roles"] = ["auditor"]
+        principal["roles"] = ["auditor"]
+    elif mutation == "principal_role_drift":
+        principal["roles"] = ["executive"]
+    elif mutation == "cross_tenant_record":
+        record["scope"]["tenant_id"] = FOREIGN_TENANT
+    elif mutation == "cross_tenant_principal":
+        principal["tenant_id"] = FOREIGN_TENANT
+    elif mutation == "franchisee_missing_store":
+        for target in (
+            record["scope"],
+            events[0]["metadata"]["preset_scope"]["scope"],
+            events[1]["metadata"]["scope"],
+        ):
+            target["store_ids"] = []
+    elif mutation == "franchisee_wrong_store":
+        for target in (
+            record["scope"],
+            events[0]["metadata"]["preset_scope"]["scope"],
+            events[1]["metadata"]["scope"],
+        ):
+            target["store_ids"] = ["ST-0500"]
+    elif mutation == "franchisee_cross_store":
+        for target in (
+            record["scope"],
+            events[0]["metadata"]["preset_scope"]["scope"],
+            events[1]["metadata"]["scope"],
+        ):
+            target["store_ids"] = ["ST-0412", "ST-0999"]
+
+    result = inv_prov.verify_business_invitation_provenance(
+        record,
+        events,
+        principal=principal,
+        expected_tenant_id=TENANT,
+        foreign_tenant_id=FOREIGN_TENANT,
+        expected_account_id=record["subject_id"],
+        expected_username=username,
+        required_any_roles=roles,
+        required_store_ids=stores,
+        forbidden_store_ids=("ST-0999",),
+        require_explicit_store_scope=is_franchise,
+    )
+    assert result.ok is False
+    assert result.provenance is None
+    assert expected_failure in result.failures
+
+
+def test_simulated_runner_rejects_duplicate_account_records_and_shared_invitations() -> None:
+    # 1. Duplicate account records for one subject in identity readback.
+    scope, env, readback = simulated_six_journey_inputs()
+    dup_users = list(readback.users) + [deepcopy(readback.users[0])]
+    dup_readback = bj.IdentityProvenanceReadback(
+        release_sha=readback.release_sha,
+        manifest_digest=readback.manifest_digest,
+        evidence_class=readback.evidence_class,
+        tenant_id=readback.tenant_id,
+        users=dup_users,
+        audit_events=readback.audit_events,
+        principals=readback.principals,
+    )
+    receipt, web, api = run(
+        scope=scope, environ=env, evidence_class=bj.EVIDENCE_SIMULATED, identity_provenance=dup_readback
+    )
+    assert web.calls == api.calls == []
+    ops_blockers = blockers(receipt, "operations")
+    assert ops_blockers["actor:primary_invitation_provenance"] == "business-role"
+    assert ops_blockers["actor:primary_store_scope"] == "scope-authorization"
+    assert ops_blockers["preflight:business_invitation"] == "business-role"
+    assert ops_blockers["preflight:business_store_scope"] == "scope-authorization"
+    assert "duplicate_identity_record" in receipt["journeys"]["operations"]["actor"]["invitation_provenance"]["primary"]["failures"]
+
+    # 2. Two different accounts pointing to the same invitation/event across journeys.
+    scope2, env2, readback2 = simulated_six_journey_inputs()
+    ops_accept = next(
+        e
+        for e in readback2.audit_events
+        if e["event_type"] == "identity.account.accept"
+        and e["actor"] == scope2["journeys"]["operations"]["account_ids"]["primary"]
+    )
+    shared_events = deepcopy(list(readback2.audit_events))
+    # Point intake primary's accept+invite to the same invitation_id? That violates
+    # related_accepts == 1. Even if only operations + another journey share an
+    # accept/issue_event_id after tampering, cross-account uniqueness catches it.
+    intake_acct = scope2["journeys"]["intake"]["account_ids"]["primary"]
+    for ev in shared_events:
+        if ev.get("metadata", {}).get("account_id") == intake_acct:
+            ev["event_id"] = ops_accept["event_id"]
+    shared_readback = bj.IdentityProvenanceReadback(
+        release_sha=readback2.release_sha,
+        manifest_digest=readback2.manifest_digest,
+        evidence_class=readback2.evidence_class,
+        tenant_id=readback2.tenant_id,
+        users=readback2.users,
+        audit_events=shared_events,
+        principals=readback2.principals,
+    )
+    receipt2, _, _ = run(
+        scope=scope2, environ=env2, evidence_class=bj.EVIDENCE_SIMULATED, identity_provenance=shared_readback
+    )
+    intake_inv = receipt2["journeys"]["intake"]["actor"]["invitation_provenance"]["primary"]
+    assert intake_inv["status"] == "FAILED"
+    assert "duplicate_invitation_across_accounts" in intake_inv["failures"]
+    assert "preflight:business_invitation" in blockers(receipt2, "intake")
+
+
+@pytest.mark.parametrize(
+    ("bad_field", "bad_value"),
+    [
+        ("release_sha", "0" * 40),
+        ("manifest_digest", "sha256:" + "0" * 64),
+        ("evidence_class", bj.EVIDENCE_LIVE),
+        ("tenant_id", FOREIGN_TENANT),
+    ],
+)
+def test_simulated_runner_refuses_mismatched_version_or_tenant_readback(
+    bad_field: str, bad_value: str
+) -> None:
+    scope, env, readback = simulated_six_journey_inputs()
+    kwargs = {
+        "release_sha": readback.release_sha,
+        "manifest_digest": readback.manifest_digest,
+        "evidence_class": readback.evidence_class,
+        "tenant_id": readback.tenant_id,
+        "users": readback.users,
+        "audit_events": readback.audit_events,
+        "principals": readback.principals,
+    }
+    kwargs[bad_field] = bad_value
+    bad_readback = bj.IdentityProvenanceReadback(**kwargs)  # type: ignore[arg-type]
+
+    receipt, web, api = run(
+        scope=scope, environ=env, evidence_class=bj.EVIDENCE_SIMULATED, identity_provenance=bad_readback
+    )
+    assert web.calls == api.calls == []
+    for jid in bj.JOURNEY_IDS:
+        row = receipt["journeys"][jid]
+        assert "preflight:business_invitation" in blockers(receipt, jid)
+        assert "preflight:business_store_scope" in blockers(receipt, jid)
+        for slot, entry in row["actor"]["invitation_provenance"].items():
+            assert entry["status"] == "UNVERIFIED", (jid, slot)
+            assert entry["responsible_owner"] == bj.SIMULATED_ACCEPTANCE_OWNER

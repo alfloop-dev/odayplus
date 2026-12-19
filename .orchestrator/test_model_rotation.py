@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
@@ -523,7 +522,7 @@ def test_full_chain_rotates_instead_of_pausing(tmp_path):
     assert not (state.get("provider_guardrails", {}).get("dispatch_pauses") or {})
     settings = cfg["providers"]["antigravity5"]["antigravity"]
     assert mr.resolve_active_model(cfg, "antigravity5", settings) == "claude-sonnet-4-6"
-    assert sv.antigravity_pool_fallback_available(cfg, "antigravity5") is True
+    assert mr.active_pool(cfg, "antigravity5") == "claude"
     entry = mr.status("antigravity5")["antigravity5"]
     until = datetime.fromisoformat(entry["gemini_until"].replace("Z", "+00:00"))
     # The 2h21m32s reset hint, rather than the old 15-minute probe, is durable.
@@ -1467,11 +1466,18 @@ class CooldownLifecycleTests(unittest.TestCase):
         return task, request, event
 
     def _run_queue(self, task_fields, *, both_cooling=False, terminal_pin=False, move_owner=False,
-                   undecided=False):
+                   undecided=False, retry_parent=None, move_at=None):
         task, request, event = self._queue_context(task_fields)
         state = {"queue": {"events": {}}, "workers": {}}
         clock = [datetime.now(UTC).replace(microsecond=0)]
         event["created_at"] = clock[0].isoformat()
+        if retry_parent:
+            state["workers"][retry_parent["run_id"]] = retry_parent
+            sv.record_task_failure_streak(state, retry_parent, "transient failure", config=self.config)
+            self.assertEqual(sv.pending_dispatch_failure(
+                state, task, "antigravity5", config=self.config,
+            ), retry_parent["run_id"])
+            task["supervisor_retry"] = retry_parent["run_id"]
 
         class Clock(datetime):
             @classmethod
@@ -1505,7 +1511,7 @@ class CooldownLifecycleTests(unittest.TestCase):
             mock.patch.object(sv, "write_activity_log") as activity,
             mock.patch.object(sv, "write_failure_evidence", return_value=None) as evidence,
             mock.patch.object(sv, "record_task_failure_streak", wraps=sv.record_task_failure_streak) as streak,
-            mock.patch.object(sv, "maybe_reassign_task_after_worker_failure", return_value=None) as reassign,
+            mock.patch.object(sv, "persist_task_reassignment") as reassign,
             mock.patch.object(sv, "mark_provider_dispatch_paused") as pause,
         ):
             if undecided:
@@ -1528,7 +1534,7 @@ class CooldownLifecycleTests(unittest.TestCase):
                 self.assertEqual(state["queue"]["events"][event["event_id"]]["status"], "failed")
                 self.assertEqual(streak.call_args.kwargs["failure_kind"], "terminal")
                 self.assertEqual(streak.call_count, 1)
-                reassign.assert_called_once()
+                reassign.assert_not_called()
                 pause.assert_not_called()
                 self.assertIsNone(deliveries[0][0].metadata.get(mr.DISPATCH_WAIT_KEY))
                 deliveries[0][1].assert_not_called()
@@ -1548,7 +1554,7 @@ class CooldownLifecycleTests(unittest.TestCase):
             self.assertEqual(record["next_retry_at"], expected_until)
             self.assertEqual(record["attempt_count"], 0)
             self.assertFalse(record.get("retry_count"))
-            self.assertEqual(state["workers"], {})
+            self.assertEqual(list(state["workers"]), [retry_parent["run_id"]] if retry_parent else [])
             self.assertEqual(task["owner"], "Antigravity5")
             self.assertEqual(mr._STATE_PATH.read_bytes(), before)
             deliveries[0][1].assert_not_called()
@@ -1574,8 +1580,13 @@ class CooldownLifecycleTests(unittest.TestCase):
             sync.assert_not_called()
             self.assertEqual(activity.call_args.args[1]["type"], "dispatch_capacity_wait")
 
-            clock[0] += timedelta(seconds=1)
-            if move_owner:
+            if move_at != 899:
+                clock[0] += timedelta(seconds=1)
+            if retry_parent:
+                self.assertEqual(retry_parent["status"], "failed")
+                self.assertEqual(retry_parent["attempt_count"], 2)
+                self.assertNotIn(mr.DISPATCH_WAIT_KEY, retry_parent)
+            if move_owner or move_at is not None:
                 task["owner"] = "OtherOwner"
                 self.assertTrue(sv.prune_event_queue(self.config, state))
                 self.assertEqual(record["status"], "completed")
@@ -1594,6 +1605,11 @@ class CooldownLifecycleTests(unittest.TestCase):
             self.assertNotIn("next_retry_at", record)
             worker = state["workers"][record["run_id"]]
             self.assertEqual(worker["provider"], "antigravity5")
+            if retry_parent:
+                self.assertNotEqual(worker["run_id"], retry_parent["run_id"])
+                self.assertEqual(state["workers"][retry_parent["run_id"]]["status"], "failed")
+                self.assertIsNone(sv.pending_dispatch_failure(state, dict(task, supervisor_retry=None),
+                                                            "antigravity5", config=self.config))
             self.assertEqual(worker["logical_agent_id"], "antigravity5")
             self.assertEqual(worker[mr.WORKER_MODEL_KEY], wait["model"])
             self.assertEqual(worker[mr.WORKER_POOL_KEY], "claude")
@@ -1640,18 +1656,13 @@ class CooldownLifecycleTests(unittest.TestCase):
             mock.patch.object(sv, "replace_event_queue"),
         ):
             self.assertTrue(sv.prune_event_queue(self.config, state))
-        self.assertEqual(record["status"], "queued")
+        self.assertEqual(record["status"], "failed")
+        self.assertNotIn("next_retry_at", record)
+        self.assertNotIn("wait-event", state["queue"]["events"])
 
     def _run_retry_poll(self, task_fields, *, move_at=None):
-        task, request, event = self._queue_context(task_fields)
+        task, _, _ = self._queue_context(task_fields)
         now = datetime.now(UTC).replace(microsecond=0)
-        clock = [now]
-
-        class Clock(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return clock[0]
-
         failure = "Error: temporarily unavailable"
         log = self.path / "parent.log"
         log.write_text(failure + "\n")
@@ -1660,97 +1671,17 @@ class CooldownLifecycleTests(unittest.TestCase):
                                       "finished_at": now.isoformat()}))
         parent = {
             "run_id": "parent", "provider": "antigravity5", "agent_id": "antigravity5",
-            "task_id": task["id"], "queue_event_id": "wait-event", "status": "retry_backoff",
-            "next_retry_at": now.isoformat(), "attempt_count": 2, "retry_count": 1,
+            "task_id": task["id"], "queue_event_id": "old-event", "status": "failed",
+            "attempt_count": 2, "retry_count": 1,
             "last_error": failure, "log_path": str(log), "runner_status_path": str(marker),
         }
         # Prove the real old log would be detected if poll_workers replayed it.
         self.assertEqual(sv.detect_worker_failure(parent), failure)
-        state = {"workers": {"parent": parent}, "queue": {"events": {"wait-event": {"status": "started"}}}}
-        adapter = mock.Mock()
-
-        def deliver(_request):
-            result, spawn = _deliver(self.config, self.path, task=task, reason=request.reason)
-            if not result.ok:
-                spawn.assert_not_called()
-            return result
-
-        adapter.deliver.side_effect = deliver
-        with ExitStack() as stack:
-            for patch in (
-                mock.patch.object(mr, "_now", side_effect=lambda value=None: value or clock[0]),
-                mock.patch.object(sv, "datetime", Clock),
-                mock.patch.object(sv, "load_status", return_value={"tasks": [task]}),
-                mock.patch.object(sv, "load_approval_state", return_value={"pending": [], "history": []}),
-                mock.patch.object(sv, "load_event_queue", return_value=[event]),
-                mock.patch.object(sv, "build_request", return_value=request),
-                mock.patch.object(sv, "build_adapter", return_value=adapter),
-                mock.patch.object(sv, "pid_is_alive", side_effect=lambda pid: pid == 4321),
-                mock.patch.object(sv, "provider_auth_identity_hash", return_value=None),
-                mock.patch.object(sv, "save_runtime_state"),
-                mock.patch.object(sv, "record_worker_runtime_measurement"),
-                mock.patch.object(sv, "preserve_dead_worker_worktree"),
-                mock.patch.object(sv, "observe_worker_worktree_activity", return_value=False),
-                mock.patch.object(sv, "write_activity_log"),
-            ):
-                stack.enter_context(patch)
-            evidence = stack.enter_context(mock.patch.object(sv, "write_failure_evidence"))
-            streak = stack.enter_context(mock.patch.object(sv, "record_task_failure_streak"))
-            reassign = stack.enter_context(mock.patch.object(sv, "maybe_reassign_task_after_worker_failure"))
-            pause = stack.enter_context(mock.patch.object(sv, "mark_provider_dispatch_paused"))
-            retry = stack.enter_context(mock.patch.object(sv, "schedule_worker_retry", wraps=sv.schedule_worker_retry))
-            detect = stack.enter_context(mock.patch.object(sv, "detect_worker_failure", wraps=sv.detect_worker_failure))
-            mr.record_exhaustion(self.config, "antigravity5", 900, pool="claude")
-            before = mr._STATE_PATH.read_bytes()
-            self.assertTrue(sv.poll_workers(self.config, state, {}))
-            deadline = (now + timedelta(seconds=900)).isoformat().replace("+00:00", "Z")
-            for offset in (0, 1, 60, 899):
-                clock[0] = now + timedelta(seconds=offset)
-                sv.poll_workers(self.config, state, {})
-                self.assertEqual(parent["status"], "retry_backoff")
-                self.assertEqual(parent["retry_count"], 1)
-                self.assertEqual(parent["attempt_count"], 2)
-                self.assertEqual(parent["last_error"], failure)
-                self.assertEqual(parent["runner_status"], "failed")
-                self.assertEqual(parent["exit_code"], 1)
-                self.assertEqual(parent["next_retry_at"], deadline)
-                self.assertEqual(parent[mr.DISPATCH_WAIT_KEY]["model"], mr.DEFAULT_HIGH_RISK_MODEL)
-                self.assertEqual(task["owner"], "Antigravity5")
-                self.assertEqual(list(state["workers"]), ["parent"])
-                self.assertEqual(adapter.deliver.call_count, 1)
-                self.assertEqual(mr._STATE_PATH.read_bytes(), before)
-                detect.assert_not_called()
-                retry.assert_not_called()
-                streak.assert_not_called()
-                reassign.assert_not_called()
-                pause.assert_not_called()
-                evidence.assert_not_called()
-            clock[0] = now + timedelta(seconds=move_at if move_at is not None else 900)
-            if move_at is not None:
-                task["owner"] = "OtherOwner"
-                self.assertTrue(sv.poll_workers(self.config, state, {}))
-                self.assertEqual(parent["status"], "superseded")
-                self.assertEqual(adapter.deliver.call_count, 1)
-                self.assertEqual(list(state["workers"]), ["parent"])
-            else:
-                self.assertTrue(sv.poll_workers(self.config, state, {}))
-                self.assertEqual(parent["status"], "retried")
-                self.assertNotIn(mr.DISPATCH_WAIT_KEY, parent)
-                self.assertNotIn("last_wait_reason", parent)
-                replacement = state["workers"][parent["superseded_by_run_id"]]
-                self.assertEqual(replacement["provider"], "antigravity5")
-                self.assertEqual(replacement["parent_run_id"], "parent")
-                self.assertEqual(replacement["retry_count"], 1)
-                self.assertEqual(replacement["attempt_count"], 3)
-                self.assertEqual(replacement[mr.WORKER_MODEL_KEY], mr.DEFAULT_HIGH_RISK_MODEL)
-                self.assertEqual(replacement[mr.WORKER_POOL_KEY], "claude")
-                self.assertEqual(task["owner"], "Antigravity5")
-            self.assertEqual(mr._STATE_PATH.read_bytes(), before)
-            retry.assert_not_called()
-            evidence.assert_not_called()
-            streak.assert_not_called()
-            reassign.assert_not_called()
-            pause.assert_not_called()
+        # The parent is terminal. A Supervisor-authorized attempt now waits on
+        # the queue's cooldown, never on an implicit worker retry timer.
+        self._run_queue(task_fields, retry_parent=parent, move_at=move_at)
+        self.assertEqual(parent["last_error"], failure)
+        self.assertEqual(parent["retry_count"], 1)
 
     def test_poll_workers_waits_without_replaying_failed_parent_then_resumes(self):
         for fields in ({"priority": "P0"}, DECIDED_REOPEN_FIELDS):

@@ -1184,9 +1184,6 @@
     "worker_reassignment": {
       "type": "object",
       "properties": {
-        "after_attempts": {
-          "type": "integer"
-        },
         "eligible_statuses": {
           "type": "array",
           "items": {
@@ -1207,9 +1204,6 @@
               "type": "string"
             }
           }
-        },
-        "reassign_on_terminal_failure": {
-          "type": "boolean"
         },
         "review_churn": {
           "type": "object",
@@ -1244,24 +1238,6 @@
     "worker_retry": {
       "type": "object",
       "properties": {
-        "backoff_schedule_seconds": {
-          "type": "array",
-          "items": {
-            "type": "integer"
-          }
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "fallback_mode": {
-          "type": "string"
-        },
-        "jitter_seconds": {
-          "type": "integer"
-        },
-        "max_attempts": {
-          "type": "integer"
-        },
         "transient_error_patterns": {
           "type": "array",
           "items": {

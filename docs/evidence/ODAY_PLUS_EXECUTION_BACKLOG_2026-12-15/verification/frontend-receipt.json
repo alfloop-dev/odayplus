@@ -1,0 +1,51 @@
+{
+  "base": "33a04ad810d378e46829439f298e2305e70a0de0",
+  "commands": [
+    {
+      "name": "typecheck",
+      "command": [
+        "npm",
+        "run",
+        "typecheck",
+        "--workspace=@oday-plus/web"
+      ],
+      "started_at_utc": "2026-12-15T01:04:31.182299+00:00",
+      "finished_at_utc": "2026-12-15T01:04:37.236058+00:00",
+      "exit_code": 0,
+      "log_path": "/workspace/scratch/f8a25c82770d/frontend-validation/typecheck.log"
+    },
+    {
+      "name": "targeted-ui",
+      "command": [
+        "npm",
+        "run",
+        "test",
+        "--workspace=@oday-plus/web",
+        "--",
+        "src/app/__tests__/productionRoutes.test.ts",
+        "features/operator/__tests__/AVMDealRoomWorkspace.test.tsx",
+        "features/operator/__tests__/OperatorConsole.test.tsx",
+        "features/shell/__tests__/resource.test.ts",
+        "features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx"
+      ],
+      "started_at_utc": "2026-12-15T01:04:37.236114+00:00",
+      "finished_at_utc": "2026-12-15T01:04:46.073012+00:00",
+      "exit_code": 0,
+      "log_path": "/workspace/scratch/f8a25c82770d/frontend-validation/targeted-ui.log"
+    },
+    {
+      "name": "diff-check",
+      "command": [
+        "git",
+        "diff",
+        "--check",
+        "--",
+        "apps/web"
+      ],
+      "started_at_utc": "2026-12-15T01:04:46.073145+00:00",
+      "finished_at_utc": "2026-12-15T01:04:46.080712+00:00",
+      "exit_code": 0,
+      "log_path": "/workspace/scratch/f8a25c82770d/frontend-validation/diff-check.log"
+    }
+  ]
+}
