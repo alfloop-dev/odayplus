@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page } from "@playwright/test";
 import { test, loginNativeSession, nativeBrowserInput, submitNativeURL } from "./_intakeScorePg";
@@ -13,6 +14,11 @@ import type { OperatorHeatZone } from "../../apps/web/features/operator/types";
  * ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-2 reconnects here for the parent
  * ODP-P10-REMOTE-VISUAL-APPROVAL-001 remote re-check; these synthetic local
  * browser results are not remote operations evidence or human visual approval.
+ *
+ * ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-3 also reconnects here for the parent
+ * card with offline synthetic verification of /operator?ws=network&tab=radar vs
+ * /operator?ws=network&tab=listings at 390/1024/1440px and inbox stage
+ * filter/clear/reset URL retention; never remote evidence or visual approval.
  */
 const WORKSPACES = ["today", "store", "growth", "network", "govern"] as const;
 const WIDTHS = [390, 1024, 1240, 1241, 1279, 1280, 1440, 1920] as const;
@@ -579,7 +585,7 @@ test.describe("Operator shared header layout", () => {
     expect(clipped).toEqual([]);
   });
 
-  test("Listing inbox filters stay on one compact row", async ({ page }) => {
+  test("Listing inbox filters stay on one compact row", async ({ page }, testInfo) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.addInitScript(() => window.sessionStorage.setItem("oday.operator.role", "expansion-manager"));
     await page.goto("/operator?ws=network&tab=radar");
@@ -607,6 +613,335 @@ test.describe("Operator shared header layout", () => {
       expect(box.width).toBeLessThanOrEqual(230);
       expect(Math.abs(box.y - selects[0].y)).toBeLessThan(2);
     }
+
+    // ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-3: offline synthetic comparison
+    // of /operator?ws=network&tab=radar and /operator?ws=network&tab=listings
+    // across 390/1024/1440px plus inbox stage filter/clear/reset URL checks.
+    const offlineIntakes = [
+      {
+        id: "IN-OFFLINE-REVIEW-1",
+        sourceId: "src-591",
+        canonicalUrl: "https://www.591.com.tw/rent-offline-review-1.html",
+        originalUrl: "https://www.591.com.tw/rent-offline-review-1.html",
+        stage: "NEEDS_REVIEW",
+        policy: "ASSISTED_ENTRY_ONLY",
+        policyLabel: "網址單頁送件",
+        policyReason: "離線覆核測試列",
+        submitter: "離線測試送件人A",
+        submittedBy: "offline-submitter-a",
+        owner: "離線測試負責人",
+        ownerSubjectId: "offline-owner-1",
+        heatZoneId: "HZ-01",
+        intakeMethod: "URL",
+        assignmentStatus: "ASSIGNED",
+        slaState: "ON_TRACK",
+        submittedAt: "2026-12-20T01:00:00.000Z",
+        lastObservedAt: "2026-12-20T02:00:00.000Z",
+        updatedAt: "2026-12-20T03:00:00.000Z",
+        dueAt: "2026-12-21T03:00:00.000Z",
+        masked: false,
+        restricted: false,
+        rawSnapshot: null,
+        snapshotId: null,
+        capturedAt: null,
+        parserVersion: "parser-v1",
+        correlationId: "corr-offline-review-1",
+        parsedFields: {},
+        matchResult: {
+          outcome: "POSSIBLE_MATCH",
+          outcomeLabel: "疑似重複",
+          targetListingId: "L-201",
+          confidence: 0.85,
+          agreeingSignals: [],
+          contradictingSignals: [],
+          summary: "離線覆核測試列",
+        },
+        auditEvents: [],
+        version: 1,
+      },
+      {
+        id: "IN-OFFLINE-READY-2",
+        sourceId: "src-sinyi",
+        canonicalUrl: "https://www.sinyi.com.tw/buy/offline-ready-2",
+        originalUrl: "https://www.sinyi.com.tw/buy/offline-ready-2",
+        stage: "READY",
+        policy: "APPROVED_RETRIEVAL",
+        policyLabel: "核准推送來源",
+        policyReason: "離線就緒測試列",
+        submitter: "離線測試送件人B",
+        submittedBy: "offline-submitter-b",
+        owner: "離線測試負責人",
+        ownerSubjectId: "offline-owner-1",
+        heatZoneId: "HZ-01",
+        intakeMethod: "URL",
+        assignmentStatus: "ASSIGNED",
+        slaState: "ON_TRACK",
+        submittedAt: "2026-12-20T01:10:00.000Z",
+        lastObservedAt: "2026-12-20T02:10:00.000Z",
+        updatedAt: "2026-12-20T03:10:00.000Z",
+        dueAt: "2026-12-21T03:10:00.000Z",
+        masked: false,
+        restricted: false,
+        rawSnapshot: null,
+        snapshotId: null,
+        capturedAt: null,
+        parserVersion: "parser-v1",
+        correlationId: "corr-offline-ready-2",
+        parsedFields: {},
+        matchResult: {
+          outcome: "NEW",
+          outcomeLabel: "新物件",
+          targetListingId: null,
+          confidence: 0.98,
+          agreeingSignals: [],
+          contradictingSignals: [],
+          summary: "離線就緒測試列",
+        },
+        auditEvents: [],
+        version: 1,
+      },
+      {
+        id: "IN-OFFLINE-QUARANTINED-3",
+        sourceId: "src-rakuya",
+        canonicalUrl: "https://www.rakuya.com.tw/item/offline-quarantined-3",
+        originalUrl: "https://www.rakuya.com.tw/item/offline-quarantined-3",
+        stage: "QUARANTINED",
+        policy: "SOURCE_BLOCKED",
+        policyLabel: "網址單頁送件",
+        policyReason: "離線隔離測試列",
+        submitter: "離線測試送件人C",
+        submittedBy: "offline-submitter-c",
+        owner: "離線測試負責人",
+        ownerSubjectId: "offline-owner-1",
+        heatZoneId: "HZ-01",
+        intakeMethod: "URL",
+        assignmentStatus: "ASSIGNED",
+        slaState: "ON_TRACK",
+        submittedAt: "2026-12-20T01:20:00.000Z",
+        lastObservedAt: "2026-12-20T02:20:00.000Z",
+        updatedAt: "2026-12-20T03:20:00.000Z",
+        dueAt: "2026-12-21T03:20:00.000Z",
+        masked: false,
+        restricted: false,
+        rawSnapshot: null,
+        snapshotId: null,
+        capturedAt: null,
+        parserVersion: "parser-v1",
+        correlationId: "corr-offline-quarantined-3",
+        parsedFields: {},
+        matchResult: {
+          outcome: "QUARANTINED",
+          outcomeLabel: "隔離",
+          targetListingId: null,
+          confidence: 0,
+          agreeingSignals: [],
+          contradictingSignals: [],
+          summary: "離線隔離測試列",
+        },
+        auditEvents: [],
+        version: 1,
+      },
+    ];
+    const allRowTestIds = offlineIntakes.map((row) => `intake-inbox-row-${row.id}`);
+    const observedQueries: Array<{ intakeStage: string | null; selectedHeatZoneId: string | null }> = [];
+    await page.route(/\/api\/v1\/operator\/network-listings\/intake(\?.*)?$/, async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.continue();
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      const intakeStage = params.get("intakeStage");
+      const savedView = params.get("savedView");
+      const intakeMethod = params.get("intakeMethod");
+      const matchOutcome = params.get("matchOutcome");
+      const searchText = params.get("search")?.trim().toLowerCase() ?? "";
+      observedQueries.push({
+        intakeStage,
+        selectedHeatZoneId: params.get("selectedHeatZoneId"),
+      });
+      const items = offlineIntakes.filter((item) => {
+        if (intakeStage && item.stage !== intakeStage) return false;
+        if (intakeMethod && item.intakeMethod !== intakeMethod) return false;
+        if (matchOutcome && item.matchResult.outcome !== matchOutcome) return false;
+        if (savedView === "needsReview" && item.stage !== "NEEDS_REVIEW") return false;
+        if (savedView === "blocked" && item.stage !== "QUARANTINED") return false;
+        if (savedView === "ready" && item.stage !== "READY") return false;
+        if (searchText && !`${item.id} ${item.sourceId} ${item.canonicalUrl} ${item.submitter}`.toLowerCase().includes(searchText)) return false;
+        return true;
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          items,
+          total: items.length,
+          page: 1,
+          pageSize: 10,
+          counts: {
+            needsReview: offlineIntakes.filter((item) => item.stage === "NEEDS_REVIEW").length,
+            awaitingEntry: 0,
+            processing: 0,
+            blocked: offlineIntakes.filter((item) => item.stage === "QUARANTINED").length,
+            ready: offlineIntakes.filter((item) => item.stage === "READY").length,
+          },
+          evidenceState: "complete",
+        }),
+      });
+    });
+
+    type AliasSnapshot = {
+      selectedTabTestId: string | null;
+      panelScreenLabel: string | null;
+      inboxRowIds: string[];
+      radarListingIds: string[];
+      docScrollWidth: number;
+      workspaceText: string;
+      screenshotSha256: string;
+      urls: {
+        initial: string;
+        filteredNeedsReview: string;
+        clearedStage: string;
+        filteredReady: string;
+        resetButton: string;
+      };
+    };
+    const report: Record<string, {
+      radar: Omit<AliasSnapshot, "workspaceText">;
+      listings: Omit<AliasSnapshot, "workspaceText">;
+      workspaceTextIdentical: boolean;
+      screenshotsByteIdentical: boolean;
+    }> = {};
+
+    for (const width of [390, 1024, 1440] as const) {
+      await page.setViewportSize({ width, height: 900 });
+      const snapshots: Partial<Record<"radar" | "listings", AliasSnapshot>> = {};
+      for (const routeTab of ["radar", "listings"] as const) {
+        const intakeResponse = page.waitForResponse((response) =>
+          response.request().method() === "GET"
+          && new URL(response.url()).pathname === "/api/v1/operator/network-listings/intake");
+        const networkResponse = page.waitForResponse((response) =>
+          response.request().method() === "GET"
+          && new URL(response.url()).pathname === "/api/v1/operator/network-listings");
+        await page.goto(`/operator?ws=network&tab=${routeTab}`);
+        await Promise.all([intakeResponse, networkResponse]);
+        const tab = page.getByTestId("network-tab-1");
+        const panel = page.getByTestId("network-panel-listings");
+        const inbox = page.getByTestId("intake-inbox-view");
+        await expect(tab).toBeVisible({ timeout: 30_000 });
+        await expect(tab).toHaveAttribute("aria-selected", "true");
+        await expect(tab).toHaveAttribute("aria-current", "page");
+        await expect(tab).toContainText("物件雷達");
+        await expect(tab).toContainText("Listing Radar");
+        await expect(panel).toHaveAttribute("data-screen-label", "Network 物件雷達");
+        await expect(inbox).toHaveAttribute("data-screen-label", "Listing Inbox 收件匣");
+        for (const testId of allRowTestIds) {
+          await expect(page.getByTestId(testId)).toBeVisible({ timeout: 30_000 });
+        }
+        await page.evaluate(() => document.fonts.ready);
+
+        const initialUrl = new URL(page.url());
+        expect(initialUrl.searchParams.get("ws")).toBe("network");
+        expect(initialUrl.searchParams.get("tab")).toBe(routeTab);
+        const inboxRowIds = await page
+          .locator('[data-testid="intake-table"] [data-testid^="intake-inbox-row-"]')
+          .evaluateAll((elements) => elements.map((el) => el.getAttribute("data-testid") ?? ""));
+        expect(inboxRowIds).toEqual(allRowTestIds);
+        const radarListingIds = await page
+          .locator('[data-testid^="listing-row-"]')
+          .evaluateAll((elements) => elements.map((el) => el.getAttribute("data-listing-id") ?? ""));
+        expect(radarListingIds.length).toBeGreaterThan(0);
+        const docScrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+        expect(docScrollWidth, `${routeTab} overflow at ${width}px`).toBeLessThanOrEqual(width);
+        const workspaceText = await page.getByTestId("network-find-areas-workspace").innerText();
+        const screenshot = await page.screenshot();
+        const screenshotSha256 = createHash("sha256").update(screenshot).digest("hex");
+
+        const stageSelect = page.getByTestId("intake-filter-stage");
+        await stageSelect.selectOption("NEEDS_REVIEW");
+        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-REVIEW-1")).toBeVisible();
+        await expect(page.getByTestId("intake-row-stage-IN-OFFLINE-REVIEW-1")).toHaveText("待人工覆核");
+        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-READY-2")).toHaveCount(0);
+        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-QUARANTINED-3")).toHaveCount(0);
+        const filteredNeedsReviewUrl = new URL(page.url());
+        expect(filteredNeedsReviewUrl.searchParams.get("ws")).toBe("network");
+        expect(filteredNeedsReviewUrl.searchParams.get("tab")).toBe(routeTab);
+        expect(filteredNeedsReviewUrl.searchParams.get("intakeStage")).toBe("NEEDS_REVIEW");
+        await expect(tab).toHaveAttribute("aria-selected", "true");
+
+        await stageSelect.selectOption("");
+        for (const testId of allRowTestIds) {
+          await expect(page.getByTestId(testId)).toBeVisible();
+        }
+        const clearedStageUrl = new URL(page.url());
+        expect(clearedStageUrl.searchParams.get("ws")).toBe("network");
+        expect(clearedStageUrl.searchParams.get("tab")).toBe(routeTab);
+        expect(clearedStageUrl.searchParams.has("intakeStage")).toBe(false);
+
+        await stageSelect.selectOption("READY");
+        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-READY-2")).toBeVisible();
+        await expect(page.getByTestId("intake-row-stage-IN-OFFLINE-READY-2")).toHaveText("可決策");
+        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-REVIEW-1")).toHaveCount(0);
+        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-QUARANTINED-3")).toHaveCount(0);
+        const filteredReadyUrl = new URL(page.url());
+        expect(filteredReadyUrl.searchParams.get("ws")).toBe("network");
+        expect(filteredReadyUrl.searchParams.get("tab")).toBe(routeTab);
+        expect(filteredReadyUrl.searchParams.get("intakeStage")).toBe("READY");
+
+        await page.getByTestId("intake-filter-reset").click();
+        await expect(stageSelect).toHaveValue("");
+        for (const testId of allRowTestIds) {
+          await expect(page.getByTestId(testId)).toBeVisible();
+        }
+        const resetButtonUrl = new URL(page.url());
+        expect(resetButtonUrl.searchParams.get("ws")).toBe("network");
+        expect(resetButtonUrl.searchParams.get("tab")).toBe(routeTab);
+        expect(resetButtonUrl.searchParams.has("intakeStage")).toBe(false);
+        expect(resetButtonUrl.searchParams.get("heatZoneId")).toBe("");
+
+        snapshots[routeTab] = {
+          selectedTabTestId: "network-tab-1",
+          panelScreenLabel: await panel.getAttribute("data-screen-label"),
+          inboxRowIds,
+          radarListingIds,
+          docScrollWidth,
+          workspaceText,
+          screenshotSha256,
+          urls: {
+            initial: initialUrl.pathname + initialUrl.search,
+            filteredNeedsReview: filteredNeedsReviewUrl.pathname + filteredNeedsReviewUrl.search,
+            clearedStage: clearedStageUrl.pathname + clearedStageUrl.search,
+            filteredReady: filteredReadyUrl.pathname + filteredReadyUrl.search,
+            resetButton: resetButtonUrl.pathname + resetButtonUrl.search,
+          },
+        };
+      }
+
+      const radar = snapshots.radar!;
+      const listings = snapshots.listings!;
+      expect(listings.selectedTabTestId).toBe(radar.selectedTabTestId);
+      expect(listings.panelScreenLabel).toBe(radar.panelScreenLabel);
+      expect(listings.inboxRowIds).toEqual(radar.inboxRowIds);
+      expect(listings.radarListingIds).toEqual(radar.radarListingIds);
+      expect(listings.workspaceText).toBe(radar.workspaceText);
+      const { workspaceText: _radarText, ...radarReport } = radar;
+      const { workspaceText: _listingsText, ...listingsReport } = listings;
+      report[String(width)] = {
+        radar: radarReport,
+        listings: listingsReport,
+        workspaceTextIdentical: _listingsText === _radarText,
+        screenshotsByteIdentical: listings.screenshotSha256 === radar.screenshotSha256,
+      };
+    }
+
+    await testInfo.attach("radar-vs-listings-alias-3widths.json", {
+      body: JSON.stringify({
+        scope: "offline-synthetic-only",
+        notRemoteVisualApproval: true,
+        observedQueries,
+        byWidth: report,
+      }, null, 2),
+      contentType: "application/json",
+    });
   });
 
   test("header does not change when workspace content is replaced by a data gate", async ({ page }) => {

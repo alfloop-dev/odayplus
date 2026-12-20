@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildNetworkTabHref,
+  NETWORK_TAB_IDS,
   parseNetworkTabIndex,
   serializeNetworkTab,
 } from "../networkUrlState";
@@ -46,6 +47,41 @@ describe("Network URL state", () => {
     ).toBe(
       "/operator?ws=network&tab=review&tenant=tw#intake/IN-3011",
     );
+  });
+
+  it("maps the listings alias to the same Radar tab and canonicalizes serialization to radar", () => {
+    expect(NETWORK_TAB_IDS[1]).toBe("radar");
+    expect(NETWORK_TAB_IDS).not.toContain("listings");
+    expect(parseNetworkTabIndex("ws=network&tab=radar")).toBe(1);
+    expect(parseNetworkTabIndex("ws=network&tab=listings")).toBe(1);
+    expect(parseNetworkTabIndex(new URLSearchParams("ws=network&tab=LISTINGS"))).toBe(1);
+    expect(parseNetworkTabIndex("ws=network&tab= listings ")).toBe(1);
+
+    const existing = new URLSearchParams(
+      "ws=network&tab=listings&tenant=tw&intakeStage=NEEDS_REVIEW&flag=a&flag=b",
+    );
+    const serialized = serializeNetworkTab(1, existing);
+
+    expect(serialized.get("ws")).toBe("network");
+    expect(serialized.get("tab")).toBe("radar");
+    expect(serialized.get("tenant")).toBe("tw");
+    expect(serialized.get("intakeStage")).toBe("NEEDS_REVIEW");
+    expect(serialized.getAll("flag")).toEqual(["a", "b"]);
+    expect(
+      buildNetworkTabHref(
+        "/operator",
+        1,
+        new URLSearchParams("ws=network&tab=listings&tenant=tw"),
+        "#intake/IN-3011",
+      ),
+    ).toBe("/operator?ws=network&tab=radar&tenant=tw#intake/IN-3011");
+    expect(
+      buildNetworkTabHref(
+        "/operator",
+        1,
+        new URLSearchParams("ws=network&tab=radar&tenant=tw"),
+      ),
+    ).toBe("/operator?ws=network&tab=radar&tenant=tw");
   });
 });
 
