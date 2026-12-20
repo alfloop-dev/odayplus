@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -4009,22 +4010,35 @@ while True:
             "worker_worktrees": {"handoff_blocks": {}},
         }
 
-        with mock.patch.object(
-            supervisor, "detect_worker_failure", return_value="ERROR: You've hit your usage limit."
-        ), mock.patch.object(
-            supervisor, "worker_writers_are_alive", return_value=True
-        ), mock.patch.object(
-            supervisor, "terminate_worker_writers", return_value=False
-        ), mock.patch.object(
-            worker_failure_policy, "worker_writers_are_alive", return_value=True
-        ), mock.patch.object(
-            worker_failure_policy, "terminate_worker_writers", return_value=False
-        ), mock.patch.object(
-            supervisor, "sync_status_pipeline", return_value=True
-        ), mock.patch(
-            "status_transition.sync_status_pipeline", return_value=True
-        ):
+        # poll_workers and the helpers it calls copy supervisor bindings into
+        # these modules via _sync_supervisor_scope. Patching only the source
+        # leaves copied mocks alive after the context exits (including the real
+        # failure detector used by the stream-session tests).
+        modules = (
+            supervisor, worker_failure_policy, supervisor.worker_lifecycle,
+            worker_workspace, supervisor.dispatch_engine,
+        )
+        overrides = {
+            "detect_worker_failure": mock.Mock(return_value="ERROR: You've hit your usage limit."),
+            "worker_writers_are_alive": mock.Mock(return_value=True),
+            "terminate_worker_writers": mock.Mock(return_value=False),
+            "sync_status_pipeline": mock.Mock(return_value=True),
+        }
+        original_bindings = {
+            module: {name: getattr(module, name, mock.sentinel.absent) for name in overrides}
+            for module in modules
+        }
+        with ExitStack() as stack:
+            for module in modules:
+                stack.enter_context(mock.patch.multiple(module, create=True, **overrides))
+            stack.enter_context(mock.patch("status_transition.sync_status_pipeline", return_value=True))
             supervisor.poll_workers(self.config, state, provider_report={})
+
+        for module, bindings in original_bindings.items():
+            for name, original in bindings.items():
+                with self.subTest(module=module.__name__, binding=name):
+                    self.assertIs(getattr(module, name, mock.sentinel.absent), original)
+        self.assertNotIsInstance(worker_failure_policy.detect_worker_failure, mock.Mock)
 
         self.assertIsNotNone(
             trigger.get("pending_fence"),
