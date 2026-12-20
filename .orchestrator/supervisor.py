@@ -4487,20 +4487,6 @@ def consume_human_continuation_approvals(
         except (TypeError, ValueError):
             reopen_count = 0
             reassigned_count = 0
-        # The existing review-churn policy uses this checkpoint to avoid
-        # re-escalating the same reopen epoch on every ready-dispatch tick.
-        task["review_churn_reassigned_at_count"] = max(reassigned_count, reopen_count)
-        task["review_churn_continuation_consumed_at"] = now
-        task["review_churn_continuation_consumed_by"] = consumed.get("issued_by")
-        task["status"] = "todo"
-        task.pop("waiting_for", None)
-        task.pop("helper_execution_lease", None)
-        task["last_update"] = now
-        task["next"] = (
-            "Human/Ops continuation approval consumed for review-churn recovery; "
-            "owner returned to the normal dispatch path."
-        )
-
         # Resolve only open Human/Ops blockers explicitly bound to this
         # approval's covered_blocker_refs / event version; never batch-close
         # blockers by matching "review churn" prose or kind alone.
@@ -4510,6 +4496,50 @@ def consume_human_continuation_approvals(
             consumed,
             now=now,
         )
+        remaining_open_blockers = [
+            blocker
+            for blocker in (status.get("blockers") or [])
+            if isinstance(blocker, dict)
+            and str(blocker.get("task_id") or "").strip() == task_id
+            and str(blocker.get("status") or "").strip().lower() != "resolved"
+        ]
+        remaining_non_worker_handoffs = [
+            handoff
+            for handoff in (status.get("handoffs") or [])
+            if isinstance(handoff, dict)
+            and str(handoff.get("task_id") or "").strip() == task_id
+            and str(handoff.get("status") or "").strip().lower() != "done"
+            and runtime_ai_status.canonical_agent_name(handoff.get("to"))
+            in runtime_ai_status.NON_WORKER_ACTORS
+        ]
+        has_static_gate = bool(
+            runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+        )
+
+        # The existing review-churn policy uses this checkpoint to avoid
+        # re-escalating the same reopen epoch on every ready-dispatch tick.
+        task["review_churn_reassigned_at_count"] = max(reassigned_count, reopen_count)
+        task["review_churn_continuation_consumed_at"] = now
+        task["review_churn_continuation_consumed_by"] = consumed.get("issued_by")
+        task.pop("helper_execution_lease", None)
+        task["last_update"] = now
+        if remaining_open_blockers or remaining_non_worker_handoffs or has_static_gate:
+            task["status"] = "blocked"
+            if remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
+                task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
+            elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
+                task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
+            else:
+                task["waiting_for"] = str(task.get("waiting_for") or "Human/Ops").strip() or "Human/Ops"
+            if remaining_open_blockers and str(remaining_open_blockers[-1].get("message") or "").strip():
+                task["next"] = str(remaining_open_blockers[-1]["message"]).strip()
+        else:
+            task["status"] = "todo"
+            task.pop("waiting_for", None)
+            task["next"] = (
+                "Human/Ops continuation approval consumed for review-churn recovery; "
+                "owner returned to the normal dispatch path."
+            )
 
         audit_events.append(("consumed", consumed))
         changed = True

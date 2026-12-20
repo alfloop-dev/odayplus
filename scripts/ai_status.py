@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 COMMAND_TIMEOUT_SECONDS = 8.0
 from zoneinfo import ZoneInfo
@@ -928,6 +928,32 @@ def continuation_approval_validation_error(
             return f"task {version_error}"
         if raw_approval_version != task_event_version:
             return "approval task_event_version does not match the task"
+    if "covered_blocker_refs" in approval:
+        raw_covered = approval.get("covered_blocker_refs")
+        if not isinstance(raw_covered, list):
+            return "approval covered_blocker_refs is malformed"
+        if len(raw_covered) > 1:
+            return "approval covers multiple blockers; bind a single provable blocker identity or escalate to Supervisor"
+        if len(raw_covered) == 1:
+            entry = raw_covered[0]
+            if not isinstance(entry, dict):
+                return "approval covered_blocker_refs entry is malformed"
+            has_valid_v1 = (
+                entry.get("event_schema_version") == 1
+                and bool(str(entry.get("event_id") or "").strip())
+                and type(entry.get("event_version")) is int
+                and entry["event_version"] > 0
+            )
+            has_valid_legacy = (
+                isinstance(entry.get("legacy_blocker_fingerprint"), str)
+                and bool(entry["legacy_blocker_fingerprint"].strip())
+            )
+            if not (has_valid_v1 or has_valid_legacy):
+                return "approval covered_blocker_refs entry is malformed"
+            if has_valid_v1 and "task_event_version" in approval:
+                raw_approval_version = approval.get("task_event_version")
+                if type(raw_approval_version) is int and entry["event_version"] > raw_approval_version:
+                    return "approval covered_blocker_refs event_version exceeds task_event_version"
     if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
         return "approval issuer is not Human/Ops"
     if not str(approval.get("approval_id") or "").strip():
@@ -1012,6 +1038,316 @@ def _record_matches_task_event_ref(record: Any, ref: tuple[str, str, int] | None
     return False
 
 
+def _legacy_task_event_id(task_id: str, kind: str, payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        {"task_id": task_id, "kind": kind, **payload},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"legacy:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+
+
+def _event_ref_to_dict(ref: tuple[str, str, int]) -> dict[str, Any]:
+    if ref[2] > 0:
+        return {
+            "event_schema_version": 1,
+            "task_id": ref[0],
+            "event_id": ref[1],
+            "event_version": ref[2],
+        }
+    return {
+        "task_id": ref[0],
+        "legacy_event_id": ref[1],
+    }
+
+
+class OrchestratorDecisionCoverage(NamedTuple):
+    bound_v1_refs: frozenset[tuple[str, int]]
+    bound_legacy_ids: frozenset[str]
+    unbound_decided_version: int
+    unbound_answers: tuple[tuple[int, str], ...]
+
+
+def task_orchestrator_decision_coverage(
+    task: dict[str, Any],
+    task_id: str,
+) -> OrchestratorDecisionCoverage:
+    bound_v1_refs: set[tuple[str, int]] = set()
+    bound_legacy_ids: set[str] = set()
+    unbound_answers: list[tuple[int, str]] = []
+    unbound_decided_version = 0
+
+    for entry in task.get("note_history") or []:
+        if not isinstance(entry, dict):
+            continue
+        if canonical_agent_name(entry.get("agent")) != "Orchestrator":
+            continue
+        ver = entry.get("event_version")
+        event_id = str(entry.get("event_id") or "").strip()
+        if not (
+            entry.get("event_schema_version") == 1
+            and type(ver) is int
+            and ver > 0
+            and event_id
+            and str(entry.get("task_id") or task_id).strip() == task_id
+        ):
+            continue
+        if "decided_event" in entry:
+            ref = _normalized_task_event_ref(task_id, entry.get("decided_event"))
+            if ref is not None and ref[2] > 0 and ref[2] < ver:
+                bound_v1_refs.add((ref[1], ref[2]))
+            elif ref is not None and ref[2] == 0 and ref[1].startswith("legacy:"):
+                bound_legacy_ids.add(ref[1])
+            # Malformed or future decided_event fails closed.
+        else:
+            ts = str(entry.get("ts") or entry.get("at") or "").strip()
+            unbound_answers.append((ver, ts))
+            if ver > unbound_decided_version:
+                unbound_decided_version = ver
+
+    return OrchestratorDecisionCoverage(
+        bound_v1_refs=frozenset(bound_v1_refs),
+        bound_legacy_ids=frozenset(bound_legacy_ids),
+        unbound_decided_version=unbound_decided_version,
+        unbound_answers=tuple(unbound_answers),
+    )
+
+
+def orchestrator_decision_covers_event(
+    coverage: OrchestratorDecisionCoverage,
+    *,
+    task_id: str,
+    event_id: str = "",
+    event_version: int = 0,
+    legacy_event_id: str = "",
+    event_at: str = "",
+    decision_event: dict[str, Any] | None = None,
+    reassigned: bool = False,
+    reopen_count: int = 0,
+) -> bool:
+    de_ref = _normalized_task_event_ref(task_id, decision_event) if isinstance(decision_event, dict) else None
+    if event_version > 0 and event_id:
+        if (event_id, event_version) in coverage.bound_v1_refs:
+            return True
+        if event_version <= coverage.unbound_decided_version:
+            return True
+        if reassigned and de_ref == (task_id, event_id, event_version):
+            return True
+        return False
+    if legacy_event_id and legacy_event_id in coverage.bound_legacy_ids:
+        return True
+    if any(_timestamp_strictly_later(ans_ts, event_at) for _ans_ver, ans_ts in coverage.unbound_answers):
+        return True
+    if isinstance(decision_event, dict) and str(decision_event.get("task_id") or "").strip() == task_id:
+        handed_legacy_id = str(decision_event.get("legacy_event_id") or "").strip()
+        legacy_matches = not (legacy_event_id and handed_legacy_id) or handed_legacy_id == legacy_event_id
+        presented = (
+            legacy_matches
+            and not _timestamp_strictly_later(event_at, decision_event.get("at"))
+            and _continuation_nonnegative_int(decision_event.get("review_reopen_count")) >= reopen_count
+        )
+        if presented:
+            if reassigned:
+                return True
+            if (
+                decision_event.get("settled_by_event_id")
+                and handed_legacy_id
+                and handed_legacy_id in coverage.bound_legacy_ids
+            ):
+                return True
+            de_task_ver = _continuation_nonnegative_int(decision_event.get("task_event_version"))
+            if any(ans_ver > de_task_ver for ans_ver, _ts in coverage.unbound_answers):
+                return True
+    return False
+
+
+def _task_known_event_refs(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    task_id: str,
+) -> set[tuple[str, str, int]]:
+    refs: set[tuple[str, str, int]] = set()
+    de = task.get("review_churn_decision_event")
+    if isinstance(de, dict):
+        ref = _normalized_task_event_ref(task_id, de)
+        if ref is not None:
+            refs.add(ref)
+    for idx, entry in enumerate(task.get("note_history") or []):
+        if not isinstance(entry, dict):
+            continue
+        if canonical_agent_name(entry.get("agent")) == "Orchestrator":
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is not None:
+            refs.add(ref)
+        else:
+            legacy_id = _legacy_task_event_id(
+                task_id,
+                "note",
+                {
+                    "history_index": idx,
+                    "at": str(entry.get("ts") or entry.get("at") or entry.get("created_at") or "").strip(),
+                    "agent": str(entry.get("agent") or entry.get("by") or entry.get("from") or "").strip(),
+                    "message": str(entry.get("message") or "").strip(),
+                },
+            )
+            refs.add((task_id, legacy_id, 0))
+    for entry in task.get("review_reopen_history") or []:
+        if not isinstance(entry, dict):
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is not None:
+            refs.add(ref)
+    for collection_key in ("handoffs", "blockers"):
+        for entry in state.get(collection_key) or []:
+            if not isinstance(entry, dict) or str(entry.get("task_id") or "").strip() != task_id:
+                continue
+            ref = _normalized_task_event_ref(task_id, entry)
+            if ref is not None:
+                refs.add(ref)
+    return refs
+
+
+def _task_undecided_events(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    task_id: str,
+) -> tuple[list[tuple[str, str, int]], bool]:
+    coverage = task_orchestrator_decision_coverage(task, task_id)
+    continuations = _consumed_continuation_boundaries_for_task(task, task_id) if task_id else []
+    decision_event = task.get("review_churn_decision_event")
+    if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
+        decision_event = {}
+    reassigned = bool(decision_event) and any(
+        canonical_agent_name(decision_event.get(role)) != canonical_agent_name(task.get(role))
+        for role in ("owner", "reviewer")
+    )
+    try:
+        reopen_count = sum(
+            1
+            for entry in (task.get("review_reopen_history") or [])
+            if isinstance(entry, dict)
+            and (
+                entry.get("is_churn") is True
+                or str(entry.get("reason") or "").strip().lower() == "review_finding"
+            )
+        )
+        reopen_count = max(reopen_count, _continuation_nonnegative_int(task.get("review_reopen_count")))
+    except (TypeError, ValueError):
+        reopen_count = 0
+
+    undecided_v1: dict[tuple[str, str, int], None] = {}
+    has_undecided_legacy = False
+
+    def _is_answered_by_continuation(ts: str, ver: int, is_native: bool) -> bool:
+        for issued_at, covered_ver in continuations:
+            if covered_ver is not None and is_native:
+                if ver <= covered_ver and not _timestamp_strictly_later(ts, issued_at):
+                    return True
+            elif _timestamp_strictly_later(issued_at, ts):
+                return True
+        return False
+
+    known_v1_ids: set[str] = set()
+    for idx, entry in enumerate(task.get("note_history") or []):
+        if not isinstance(entry, dict):
+            continue
+        if canonical_agent_name(entry.get("agent")) == "Orchestrator":
+            continue
+        ts = str(entry.get("ts") or entry.get("at") or entry.get("created_at") or "").strip()
+        ver = entry.get("event_version")
+        event_id = str(entry.get("event_id") or "").strip()
+        is_native = (
+            entry.get("event_schema_version") == 1
+            and type(ver) is int
+            and ver > 0
+            and bool(event_id)
+            and str(entry.get("task_id") or task_id).strip() == task_id
+        )
+        if is_native:
+            known_v1_ids.add(event_id)
+        if _is_answered_by_continuation(ts, ver if is_native else 0, is_native):
+            continue
+        legacy_id = ""
+        if not is_native:
+            legacy_id = _legacy_task_event_id(
+                task_id,
+                "note",
+                {
+                    "history_index": idx,
+                    "at": ts,
+                    "agent": str(entry.get("agent") or entry.get("by") or entry.get("from") or "").strip(),
+                    "message": str(entry.get("message") or "").strip(),
+                },
+            )
+        if orchestrator_decision_covers_event(
+            coverage,
+            task_id=task_id,
+            event_id=event_id if is_native else "",
+            event_version=ver if is_native else 0,
+            legacy_event_id=legacy_id,
+            event_at=ts,
+            decision_event=decision_event,
+            reassigned=reassigned,
+            reopen_count=reopen_count,
+        ):
+            continue
+        if is_native:
+            undecided_v1[(task_id, event_id, ver)] = None
+        else:
+            has_undecided_legacy = True
+
+    for entry in task.get("review_reopen_history") or []:
+        if not isinstance(entry, dict):
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is None or ref[2] <= 0:
+            continue
+        known_v1_ids.add(ref[1])
+        ts = str(entry.get("ts") or entry.get("at") or entry.get("created_at") or "").strip()
+        if _is_answered_by_continuation(ts, ref[2], True):
+            continue
+        if orchestrator_decision_covers_event(
+            coverage,
+            task_id=task_id,
+            event_id=ref[1],
+            event_version=ref[2],
+            event_at=ts,
+            decision_event=decision_event,
+            reassigned=reassigned,
+            reopen_count=reopen_count,
+        ):
+            continue
+        undecided_v1[ref] = None
+
+    for entry in state.get("handoffs") or []:
+        if not isinstance(entry, dict) or str(entry.get("task_id") or "").strip() != task_id:
+            continue
+        if canonical_agent_name(entry.get("to")) == "Orchestrator":
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is None or ref[2] <= 0 or ref[1] in known_v1_ids:
+            continue
+        ts = str(entry.get("ts") or entry.get("at") or entry.get("created_at") or "").strip()
+        if _is_answered_by_continuation(ts, ref[2], True):
+            continue
+        if orchestrator_decision_covers_event(
+            coverage,
+            task_id=task_id,
+            event_id=ref[1],
+            event_version=ref[2],
+            event_at=ts,
+            decision_event=decision_event,
+            reassigned=reassigned,
+            reopen_count=reopen_count,
+        ):
+            continue
+        undecided_v1[ref] = None
+
+    return list(undecided_v1.keys()), has_undecided_legacy
+
+
 def _blocker_identity_ref(task_id: str, blocker: dict[str, Any]) -> dict[str, Any]:
     if (
         blocker.get("event_schema_version") == 1
@@ -1041,6 +1377,19 @@ def _blocker_identity_ref(task_id: str, blocker: dict[str, Any]) -> dict[str, An
     return {"legacy_blocker_fingerprint": fingerprint}
 
 
+def _is_continuation_eligible_blocker(task_id: str, blocker: Any) -> bool:
+    if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+        return False
+    if str(blocker.get("status") or "").strip().lower() == "resolved":
+        return False
+    if str(blocker.get("waiting_for") or "").strip().casefold() not in {"human/ops", "human", "ops"}:
+        return False
+    if task_unresolved_human_or_independent_gate_reason(blocker):
+        return False
+    kind = str(blocker.get("kind") or "").strip().casefold()
+    return not kind or kind == "review_churn"
+
+
 def resolve_continuation_covered_blockers(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -1050,8 +1399,9 @@ def resolve_continuation_covered_blockers(
 ) -> int:
     """Resolve only open Human/Ops blockers explicitly bound to ``approval``.
 
-    Never batch-closes blockers by matching prose such as ``"review churn"``.
-    Legacy approvals without ``covered_blocker_refs`` may resolve only explicit
+    Never batch-closes blockers by matching prose such as ``"review churn"`` or
+    by bundling multiple open blockers into a single permit. Legacy approvals
+    without ``covered_blocker_refs`` may resolve only explicit
     ``kind == "review_churn"`` blockers whose event version (when present) is
     not newer than the approval's ``task_event_version``.
     """
@@ -1062,6 +1412,8 @@ def resolve_continuation_covered_blockers(
     resolution_ref = f"human_continuation_approval:{approval_id}"
     raw_covered = approval.get("covered_blocker_refs")
     has_covered_refs = isinstance(raw_covered, list)
+    if has_covered_refs and len(raw_covered) > 1:
+        return 0
     covered_v1: set[tuple[str, int]] = set()
     covered_legacy: set[str] = set()
     if has_covered_refs:
@@ -1083,17 +1435,9 @@ def resolve_continuation_covered_blockers(
 
     resolved_count = 0
     for blocker in state.get("blockers", []) or []:
-        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
-            continue
-        if str(blocker.get("status") or "").strip().lower() == "resolved":
-            continue
-        if str(blocker.get("waiting_for") or "").strip().casefold() not in {"human/ops", "human", "ops"}:
-            continue
-        if task_unresolved_human_or_independent_gate_reason(blocker):
+        if not _is_continuation_eligible_blocker(task_id, blocker):
             continue
         kind = str(blocker.get("kind") or "").strip().casefold()
-        if kind and kind != "review_churn":
-            continue
 
         matched = False
         if has_covered_refs:
@@ -1218,27 +1562,18 @@ def task_review_gate_obligation_hold_reason(
                 return f"pending handoff to {target}"
 
     note_history = [entry for entry in (task.get("note_history") or []) if isinstance(entry, dict)]
-    answers: list[tuple[int, str]] = []
-    for entry in note_history:
-        if canonical_agent_name(entry.get("agent")) != "Orchestrator":
-            continue
-        ver = entry.get("event_version")
-        event_id = str(entry.get("event_id") or "").strip()
-        if (
-            entry.get("event_schema_version") == 1
-            and type(ver) is int
-            and ver > 0
-            and event_id
-            and str(entry.get("task_id") or task_id).strip() == task_id
-        ):
-            answers.append((ver, str(entry.get("ts") or entry.get("at") or "").strip()))
-    decided_version = max((ver for ver, _ts in answers), default=0)
+    coverage = task_orchestrator_decision_coverage(task, task_id)
     continuations = _consumed_continuation_boundaries_for_task(task, task_id) if task_id else []
     decision_event = task.get("review_churn_decision_event")
     if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
         decision_event = {}
+    reassigned = bool(decision_event) and any(
+        canonical_agent_name(decision_event.get(role)) != canonical_agent_name(task.get(role))
+        for role in ("owner", "reviewer")
+    )
+    reopen_count = _continuation_nonnegative_int(task.get("review_reopen_count"))
 
-    for entry in note_history:
+    for idx, entry in enumerate(note_history):
         agent = str(entry.get("agent") or "").strip()
         if canonical_agent_name(agent) == "Orchestrator":
             continue
@@ -1263,28 +1598,52 @@ def task_review_gate_obligation_hold_reason(
                 break
         if answered:
             continue
-        if is_native:
-            if ver <= decided_version:
-                continue
-            return f"undecided note event v{ver} by {agent or 'actor'}"
-        if any(_timestamp_strictly_later(ans_ts, ts) for _ans_ver, ans_ts in answers):
-            continue
-        if (
-            decision_event.get("settled_by_event_id")
-            and not _timestamp_strictly_later(ts, decision_event.get("at"))
-            and decided_version > _continuation_nonnegative_int(decision_event.get("task_event_version"))
+        legacy_id = ""
+        if not is_native:
+            legacy_id = _legacy_task_event_id(
+                task_id,
+                "note",
+                {
+                    "history_index": idx,
+                    "at": ts,
+                    "agent": str(entry.get("agent") or entry.get("by") or entry.get("from") or "").strip(),
+                    "message": str(entry.get("message") or "").strip(),
+                },
+            )
+        if orchestrator_decision_covers_event(
+            coverage,
+            task_id=task_id,
+            event_id=event_id if is_native else "",
+            event_version=ver if is_native else 0,
+            legacy_event_id=legacy_id,
+            event_at=ts,
+            decision_event=decision_event,
+            reassigned=reassigned,
+            reopen_count=reopen_count,
         ):
             continue
+        if is_native:
+            return f"undecided note event v{ver} by {agent or 'actor'}"
         return f"undecided note by {agent or 'actor'}"
 
     if decision_event and not decision_event.get("settled_by_event_id"):
-        de_ver = decision_event.get("event_version")
-        if type(de_ver) is int and de_ver > 0:
-            if de_ver > decided_version:
+        de_ref = _normalized_task_event_ref(task_id, decision_event)
+        if de_ref is not None:
+            if not orchestrator_decision_covers_event(
+                coverage,
+                task_id=task_id,
+                event_id=de_ref[1] if de_ref[2] > 0 else "",
+                event_version=de_ref[2],
+                legacy_event_id=de_ref[1] if de_ref[2] == 0 else "",
+                event_at=str(decision_event.get("at") or "").strip(),
+                decision_event=decision_event,
+                reassigned=reassigned,
+                reopen_count=reopen_count,
+            ):
                 return "pending Supervisor decision event"
         else:
             de_task_ver = _continuation_nonnegative_int(decision_event.get("task_event_version"))
-            if de_task_ver >= decided_version:
+            if not any(ans_ver > de_task_ver for ans_ver, _ts in coverage.unbound_answers):
                 return "pending Supervisor decision event"
     return None
 
@@ -9147,24 +9506,93 @@ def _continuation_approval_nonce_in_use(state: dict[str, Any], nonce: str) -> bo
     return False
 
 
+def _parse_continuation_target_flags(
+    args: list[str],
+) -> tuple[list[str], tuple[str, int] | None, str | None]:
+    positional: list[str] = []
+    target_event_id: str | None = None
+    target_event_version_raw: str | None = None
+    target_fingerprint: str | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("--event-id="):
+            if target_event_id is not None:
+                raise SystemExit("Duplicate --event-id flag")
+            target_event_id = arg.split("=", 1)[1].strip()
+        elif arg == "--event-id" and i + 1 < len(args):
+            if target_event_id is not None:
+                raise SystemExit("Duplicate --event-id flag")
+            target_event_id = args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--event-version="):
+            if target_event_version_raw is not None:
+                raise SystemExit("Duplicate --event-version flag")
+            target_event_version_raw = arg.split("=", 1)[1].strip()
+        elif arg == "--event-version" and i + 1 < len(args):
+            if target_event_version_raw is not None:
+                raise SystemExit("Duplicate --event-version flag")
+            target_event_version_raw = args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--blocker-fingerprint="):
+            if target_fingerprint is not None:
+                raise SystemExit("Duplicate --blocker-fingerprint flag")
+            target_fingerprint = arg.split("=", 1)[1].strip()
+        elif arg == "--blocker-fingerprint" and i + 1 < len(args):
+            if target_fingerprint is not None:
+                raise SystemExit("Duplicate --blocker-fingerprint flag")
+            target_fingerprint = args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--"):
+            raise SystemExit(
+                "Usage: approve_continuation <task-id> <reason> <expires-at> [nonce] "
+                "[--event-id=<id> --event-version=<int> | --blocker-fingerprint=<hex>]"
+            )
+        else:
+            positional.append(arg)
+        i += 1
+
+    has_v1 = target_event_id is not None or target_event_version_raw is not None
+    has_fp = target_fingerprint is not None
+    if has_v1 and has_fp:
+        raise SystemExit("Cannot combine --event-id/--event-version with --blocker-fingerprint")
+    target_v1: tuple[str, int] | None = None
+    if has_v1:
+        if not target_event_id or target_event_version_raw is None:
+            raise SystemExit("Both --event-id and --event-version are required when targeting a v1 blocker")
+        try:
+            target_version = int(target_event_version_raw)
+        except ValueError as exc:
+            raise SystemExit("--event-version must be a positive integer") from exc
+        if target_version <= 0:
+            raise SystemExit("--event-version must be a positive integer")
+        target_v1 = (target_event_id, target_version)
+    elif has_fp and not target_fingerprint:
+        raise SystemExit("--blocker-fingerprint must be non-empty")
+    return positional, target_v1, target_fingerprint
+
+
 def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None:
     """Issue the only approval that can release a review-churn task.
 
     Usage: approve_continuation <task-id> <reason> <expires-at> [nonce]
+           [--event-id=<id> --event-version=<int> | --blocker-fingerprint=<hex>]
 
     The caller must be the declared Human/Ops actor.  A nonce is generated when
     omitted, but it is always persisted and consumed exactly once by the
     Supervisor; it is never a capability inferred from task prose or status.
     """
-    if len(args) < 3 or len(args) > 4:
+    positional, target_v1, target_fingerprint = _parse_continuation_target_flags(args)
+    if len(positional) < 3 or len(positional) > 4:
         raise SystemExit(
-            "Usage: approve_continuation <task-id> <reason> <expires-at> [nonce]"
+            "Usage: approve_continuation <task-id> <reason> <expires-at> [nonce] "
+            "[--event-id=<id> --event-version=<int> | --blocker-fingerprint=<hex>]"
         )
     actor = current_actor_validated()
     if actor != "Human/Ops":
         raise SystemExit("Only Human/Ops can issue a continuation approval")
 
-    task_id, reason, expires_value = args[:3]
+    task_id, reason, expires_value = positional[:3]
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
@@ -9191,6 +9619,57 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
             "Continuation approval expires-at must be a future timezone-aware timestamp"
         )
 
+    eligible_open = [
+        blocker
+        for blocker in (state.get("blockers") or [])
+        if _is_continuation_eligible_blocker(task_id, blocker)
+    ]
+    if target_v1 is not None:
+        target_event_id, target_version = target_v1
+        if target_version > task_event_version:
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: target blocker event_version v{target_version} exceeds task_event_version v{task_event_version}. No approval was recorded."
+            )
+        matches = [
+            blocker
+            for blocker in eligible_open
+            if blocker.get("event_schema_version") == 1
+            and str(blocker.get("event_id") or "").strip() == target_event_id
+            and blocker.get("event_version") == target_version
+        ]
+        if len(matches) != 1:
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: target blocker {target_event_id}:v{target_version} must match exactly one open eligible Human/Ops blocker. No approval was recorded."
+            )
+        covered_blocker_refs = [_blocker_identity_ref(task_id, matches[0])]
+    elif target_fingerprint is not None:
+        matches = [
+            blocker
+            for blocker in eligible_open
+            if _blocker_identity_ref(task_id, blocker).get("legacy_blocker_fingerprint") == target_fingerprint
+        ]
+        if len(matches) != 1:
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: target blocker fingerprint must match exactly one open eligible Human/Ops blocker. No approval was recorded."
+            )
+        covered_blocker_refs = [_blocker_identity_ref(task_id, matches[0])]
+    elif len(eligible_open) == 0:
+        covered_blocker_refs = []
+    elif len(eligible_open) == 1:
+        sole_ref = _blocker_identity_ref(task_id, eligible_open[0])
+        if (
+            sole_ref.get("event_schema_version") == 1
+            and sole_ref["event_version"] > task_event_version
+        ):
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: open blocker event_version v{sole_ref['event_version']} exceeds task_event_version v{task_event_version}. No approval was recorded."
+            )
+        covered_blocker_refs = [sole_ref]
+    else:
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: {len(eligible_open)} open Human/Ops blockers exist; specify --event-id and --event-version (or --blocker-fingerprint) to bind a single blocker, or escalate to Supervisor"
+        )
+
     existing = task.get("human_continuation_approval")
     retire_existing_kind: str | None = None
     if isinstance(existing, dict):
@@ -9206,7 +9685,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
                 f"Task {task_id} already has an active continuation approval; consume or expire it before issuing another"
             )
 
-    nonce = str(args[3]).strip() if len(args) == 4 else ""
+    nonce = str(positional[3]).strip() if len(positional) == 4 else ""
     if nonce and not _continuation_approval_nonce_is_valid(nonce):
         raise SystemExit("Continuation approval nonce is missing or malformed")
     if not nonce:
@@ -9285,13 +9764,6 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
                 "superseded_by_task_event_version": task_event_version,
             }
         )
-    covered_blocker_refs = [
-        _blocker_identity_ref(task_id, blocker)
-        for blocker in (state.get("blockers") or [])
-        if isinstance(blocker, dict)
-        and str(blocker.get("task_id") or "").strip() == task_id
-        and str(blocker.get("status") or "").strip().lower() != "resolved"
-    ]
     approval = {
         "approval_id": uuid.uuid4().hex,
         "approval_type": "human_ops_continuation",
@@ -9350,13 +9822,15 @@ def _settle_orchestrator_decision_wait(
     event: dict[str, Any],
     timestamp: str,
     actor: str,
+    bound_ref: tuple[str, str, int] | None = None,
 ) -> bool:
     """Settle only the exact Orchestrator decision event addressed by a native note.
 
     Preserves unrelated blockers, pending non-Orchestrator handoffs (including
     normal reviewer / owner finalize handoffs), review_submission, approved_head,
     owner, reviewer, branch, and artifacts. Never changes review/review_approved
-    status; transitions blocked -> in_progress only when zero obligations remain.
+    status; transitions blocked -> in_progress only when zero obligations and
+    zero other undecided events remain.
     """
     if actor != "Orchestrator":
         return False
@@ -9366,6 +9840,8 @@ def _settle_orchestrator_decision_wait(
         return False
     decision_ref = _normalized_task_event_ref(task_id, decision_event)
     if decision_ref is None:
+        return False
+    if bound_ref is not None and bound_ref != decision_ref:
         return False
 
     was_waiting_orch = canonical_agent_name(task.get("waiting_for")) == "Orchestrator"
@@ -9434,9 +9910,13 @@ def _settle_orchestrator_decision_wait(
     )
     has_static_gate = bool(task_unresolved_human_or_independent_gate_reason(task))
     has_continuation = task.get("human_continuation_approval") is not None
+    undecided_v1, has_undecided_legacy = _task_undecided_events(state, task, task_id)
+    has_other_undecided = bool(undecided_v1) or has_undecided_legacy
 
     if was_waiting_orch and not remaining_orch_blocker and not remaining_orch_handoff:
-        if remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
+        if has_other_undecided:
+            task["waiting_for"] = "Orchestrator"
+        elif remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
             task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
         elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
             task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
@@ -9449,10 +9929,93 @@ def _settle_orchestrator_decision_wait(
             and not remaining_non_worker_handoffs
             and not has_static_gate
             and not has_continuation
+            and not has_other_undecided
             and not task.get("waiting_for")
         ):
             task["status"] = "in_progress"
     return True
+
+
+def _parse_note_decision_binding_flags(
+    task_id: str,
+    task: dict[str, Any],
+    state: dict[str, Any],
+    flag_args: list[str],
+    actor: str,
+) -> tuple[str, str, int] | None:
+    if not flag_args:
+        return None
+    if actor != "Orchestrator":
+        raise SystemExit("Only Orchestrator can bind a note decision to an event")
+
+    event_id: str | None = None
+    event_version_raw: str | None = None
+    legacy_event_id: str | None = None
+    i = 0
+    while i < len(flag_args):
+        arg = flag_args[i]
+        if arg.startswith("--event-id="):
+            if event_id is not None:
+                raise SystemExit("Duplicate --event-id flag")
+            event_id = arg.split("=", 1)[1].strip()
+        elif arg == "--event-id" and i + 1 < len(flag_args):
+            if event_id is not None:
+                raise SystemExit("Duplicate --event-id flag")
+            event_id = flag_args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--event-version="):
+            if event_version_raw is not None:
+                raise SystemExit("Duplicate --event-version flag")
+            event_version_raw = arg.split("=", 1)[1].strip()
+        elif arg == "--event-version" and i + 1 < len(flag_args):
+            if event_version_raw is not None:
+                raise SystemExit("Duplicate --event-version flag")
+            event_version_raw = flag_args[i + 1].strip()
+            i += 1
+        elif arg.startswith("--legacy-event-id="):
+            if legacy_event_id is not None:
+                raise SystemExit("Duplicate --legacy-event-id flag")
+            legacy_event_id = arg.split("=", 1)[1].strip()
+        elif arg == "--legacy-event-id" and i + 1 < len(flag_args):
+            if legacy_event_id is not None:
+                raise SystemExit("Duplicate --legacy-event-id flag")
+            legacy_event_id = flag_args[i + 1].strip()
+            i += 1
+        else:
+            raise SystemExit(
+                "Usage: note <task-id> <message> [--event-id=<id> --event-version=<int> | --legacy-event-id=<legacy:...> | --blocker-provenance=<JSON>]"
+            )
+        i += 1
+
+    has_v1 = event_id is not None or event_version_raw is not None
+    has_legacy = legacy_event_id is not None
+    if has_v1 and has_legacy:
+        raise SystemExit("Cannot combine --event-id/--event-version with --legacy-event-id")
+
+    if has_v1:
+        if not event_id or event_version_raw is None:
+            raise SystemExit("Both --event-id and --event-version are required when binding a v1 event")
+        try:
+            event_version = int(event_version_raw)
+        except ValueError as exc:
+            raise SystemExit("--event-version must be a positive integer") from exc
+        if event_version <= 0:
+            raise SystemExit("--event-version must be a positive integer")
+        current_ver = task.get("task_event_version", 0)
+        if type(current_ver) is not int or current_ver < 0 or event_version > current_ver:
+            raise SystemExit(
+                f"Event version v{event_version} exceeds task_event_version for {task_id}"
+            )
+        explicit_ref = (task_id, event_id, event_version)
+    else:
+        assert legacy_event_id is not None
+        if not legacy_event_id.startswith("legacy:") or len(legacy_event_id) <= len("legacy:"):
+            raise SystemExit("--legacy-event-id must start with 'legacy:' and include a non-empty identifier")
+        explicit_ref = (task_id, legacy_event_id, 0)
+
+    if explicit_ref not in _task_known_event_refs(state, task, task_id):
+        raise SystemExit(f"Unknown event reference for {task_id}; refusing to record unbound decision")
+    return explicit_ref
 
 
 def command_note(state: dict[str, Any], args: list[str]) -> None:
@@ -9464,8 +10027,9 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
     timestamp = iso_now()
-    if len(args) > 2:
-        if len(args) != 3 or not args[2].startswith("--blocker-provenance="):
+    extra_args = args[2:]
+    if extra_args and any(arg.startswith("--blocker-provenance=") for arg in extra_args):
+        if len(extra_args) != 1 or not extra_args[0].startswith("--blocker-provenance="):
             raise SystemExit("Usage: note <task-id> <message> [--blocker-provenance=<JSON>]")
         if actor != "Human/Ops":
             raise SystemExit("Only Human/Ops can adjudicate blocker provenance")
@@ -9477,7 +10041,7 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
         if not message.strip():
             raise SystemExit("Blocker provenance requires an audit message")
         try:
-            payload = json.loads(args[2].split("=", 1)[1])
+            payload = json.loads(extra_args[0].split("=", 1)[1])
         except (ValueError, TypeError) as exc:
             raise SystemExit(f"Invalid blocker provenance JSON: {exc}") from exc
         if not isinstance(payload, dict) or set(payload) != {"context_sha256", "expires_at", "fields"}:
@@ -9496,15 +10060,44 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
         append_log(task_command_event(task, timestamp=timestamp, actor=actor,
                     kind="blocker_provenance_recorded", message=message, provenance=record))
         return
+
+    explicit_ref = _parse_note_decision_binding_flags(task_id, task, state, extra_args, actor)
+    bound_ref: tuple[str, str, int] | None = None
+    if actor == "Orchestrator":
+        if explicit_ref is not None:
+            bound_ref = explicit_ref
+        else:
+            decision_event = task.get("review_churn_decision_event")
+            de_ref = (
+                _normalized_task_event_ref(task_id, decision_event)
+                if isinstance(decision_event, dict) and not decision_event.get("settled_by_event_id")
+                else None
+            )
+            if de_ref is not None:
+                bound_ref = de_ref
+            else:
+                undecided_v1, _has_undecided_legacy = _task_undecided_events(state, task, task_id)
+                if len(undecided_v1) == 1:
+                    bound_ref = undecided_v1[0]
+                elif len(undecided_v1) > 1:
+                    raise SystemExit(
+                        f"Multiple undecided events exist on {task_id}; specify --event-id and --event-version to bind the reviewed event"
+                    )
+
     history = task.setdefault("note_history", [])
     if not isinstance(history, list):
         raise SystemExit("Invalid note_history; refusing to overwrite event evidence")
-    event = task_command_event(task, timestamp=timestamp, actor=actor, kind="note", message=message)
+    event_details: dict[str, Any] = {}
+    if bound_ref is not None:
+        event_details["decided_event"] = _event_ref_to_dict(bound_ref)
+    event = task_command_event(
+        task, timestamp=timestamp, actor=actor, kind="note", message=message, **event_details
+    )
     history.append(deepcopy(event))
     task["last_update"] = timestamp
     task["next"] = message
     _settle_orchestrator_decision_wait(
-        state, task, event=event, timestamp=timestamp, actor=actor
+        state, task, event=event, timestamp=timestamp, actor=actor, bound_ref=bound_ref
     )
     append_log(event)
 

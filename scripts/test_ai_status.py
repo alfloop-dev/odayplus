@@ -14851,6 +14851,215 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         )
         self.assertEqual(second_blocker["status"], "open")
 
+    def test_command_note_binds_orchestrator_decision_and_shared_coverage(self) -> None:
+        fixed_ts = "2026-12-20T05:00:00Z"
+        task = self._task(
+            id="ODP-DECISION-001",
+            status="in_progress",
+            owner="Claude",
+            reviewer="Codex",
+            task_event_version=0,
+        )
+        state = self._state(task)
+        with (
+            mock.patch.object(ai_status, "iso_now", return_value=fixed_ts),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            # Two undecided v1 events without an active handover.
+            with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False):
+                ai_status.command_note(state, ["ODP-DECISION-001", "Wait A"])
+                event_a = dict(task["note_history"][-1])
+                ai_status.command_note(state, ["ODP-DECISION-001", "Wait B"])
+                event_b = dict(task["note_history"][-1])
+
+            # Non-Orchestrator cannot use decision-binding flags.
+            with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False):
+                with self.assertRaisesRegex(SystemExit, "Only Orchestrator"):
+                    ai_status.command_note(
+                        state,
+                        [
+                            "ODP-DECISION-001",
+                            "Unauthorized binding",
+                            f"--event-id={event_a['event_id']}",
+                            f"--event-version={event_a['event_version']}",
+                        ],
+                    )
+
+            # Unknown event ref fails closed.
+            with mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}, clear=False):
+                with self.assertRaisesRegex(SystemExit, "Unknown event reference"):
+                    ai_status.command_note(
+                        state,
+                        [
+                            "ODP-DECISION-001",
+                            "Bogus event",
+                            "--event-id=deadbeefdeadbeefdeadbeefdeadbeef",
+                            "--event-version=1",
+                        ],
+                    )
+                # Ambiguous decision with >=2 unhanded-over undecided events fails closed.
+                with self.assertRaisesRegex(SystemExit, "Multiple undecided events"):
+                    ai_status.command_note(state, ["ODP-DECISION-001", "Ambiguous decision"])
+
+                # Hand over A via review_churn_decision_event; implicit note binds ONLY A.
+                task["review_churn_decision_event"] = {
+                    "event_schema_version": 1,
+                    "task_id": "ODP-DECISION-001",
+                    "event_id": event_a["event_id"],
+                    "event_version": event_a["event_version"],
+                    "kind": "note",
+                    "at": fixed_ts,
+                    "owner": "Claude",
+                    "reviewer": "Codex",
+                    "review_reopen_count": 0,
+                    "task_event_version": 2,
+                }
+                task["status"] = "blocked"
+                task["waiting_for"] = "Orchestrator"
+                ai_status.command_note(state, ["ODP-DECISION-001", "Decision for A"])
+
+        orch_note = task["note_history"][-1]
+        self.assertEqual(orch_note["decided_event"]["event_id"], event_a["event_id"])
+        self.assertEqual(orch_note["decided_event"]["event_version"], event_a["event_version"])
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["waiting_for"], "Orchestrator")
+
+        coverage = ai_status.task_orchestrator_decision_coverage(task, "ODP-DECISION-001")
+        self.assertTrue(
+            ai_status.orchestrator_decision_covers_event(
+                coverage,
+                task_id="ODP-DECISION-001",
+                event_id=event_a["event_id"],
+                event_version=event_a["event_version"],
+            )
+        )
+        self.assertFalse(
+            ai_status.orchestrator_decision_covers_event(
+                coverage,
+                task_id="ODP-DECISION-001",
+                event_id=event_b["event_id"],
+                event_version=event_b["event_version"],
+            )
+        )
+        hold_reason = ai_status.task_review_gate_obligation_hold_reason(task, state=state)
+        self.assertIsNotNone(hold_reason)
+
+    def test_command_note_legacy_event_id_binding(self) -> None:
+        fixed_ts = "2026-12-20T05:10:00Z"
+        legacy_id = ai_status._legacy_task_event_id(
+            "ODP-LEGACY-001",
+            "note",
+            {"history_index": 0, "at": fixed_ts, "agent": "Codex", "message": "Legacy wait"},
+        )
+        task = self._task(
+            id="ODP-LEGACY-001",
+            status="blocked",
+            owner="Claude",
+            reviewer="Codex",
+            waiting_for="Orchestrator",
+            task_event_version=1,
+            note_history=[{"ts": fixed_ts, "agent": "Codex", "type": "note", "task_id": "ODP-LEGACY-001", "message": "Legacy wait"}],
+            review_churn_decision_event={
+                "task_id": "ODP-LEGACY-001",
+                "legacy_event_id": legacy_id,
+                "event_version": 0,
+                "kind": "note",
+                "at": fixed_ts,
+                "owner": "Claude",
+                "reviewer": "Codex",
+                "review_reopen_count": 0,
+                "task_event_version": 1,
+            },
+        )
+        state = self._state(task)
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value=fixed_ts),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_note(
+                state,
+                ["ODP-LEGACY-001", "Legacy decision", f"--legacy-event-id={legacy_id}"],
+            )
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+        self.assertEqual(task["note_history"][-1]["decided_event"], {"task_id": "ODP-LEGACY-001", "legacy_event_id": legacy_id})
+
+    def test_approve_continuation_rejects_ambiguous_multi_blocker_and_binds_legacy_fingerprint(self) -> None:
+        fixed_ts = "2026-12-20T05:20:00Z"
+        wait_text = "Escalated to Human/Ops after review churn; wait for manual decision."
+        task = self._task(
+            id="ODP-CONT-MULTI-001",
+            owner="Claude",
+            task_event_version=2,
+            review_churn_escalated_at=fixed_ts,
+            review_churn_escalated_at_count=4,
+            next=wait_text,
+        )
+        legacy_b1 = {
+            "task_id": "ODP-CONT-MULTI-001",
+            "owner": "Claude",
+            "waiting_for": "Human/Ops",
+            "message": "等待客戶書面同意",
+            "status": "open",
+            "created_at": fixed_ts,
+        }
+        legacy_b2 = {
+            "task_id": "ODP-CONT-MULTI-001",
+            "owner": "Claude",
+            "waiting_for": "Human/Ops",
+            "message": wait_text,
+            "status": "open",
+            "created_at": fixed_ts,
+        }
+        fp_b1 = ai_status._blocker_identity_ref("ODP-CONT-MULTI-001", legacy_b1)["legacy_blocker_fingerprint"]
+        fp_b2 = ai_status._blocker_identity_ref("ODP-CONT-MULTI-001", legacy_b2)["legacy_blocker_fingerprint"]
+        state = self._state(task)
+        state["blockers"] = [legacy_b1, legacy_b2]
+
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value=fixed_ts),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            with self.assertRaisesRegex(SystemExit, "2 open Human/Ops blockers"):
+                ai_status.command_approve_continuation(
+                    state,
+                    ["ODP-CONT-MULTI-001", "Ambiguous permit", "2099-01-01T00:00:00Z", "nonce-fp-ambig"],
+                )
+            ai_status.command_approve_continuation(
+                state,
+                [
+                    "ODP-CONT-MULTI-001",
+                    "Target B2 only",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-fp-b2",
+                    f"--blocker-fingerprint={fp_b2}",
+                ],
+            )
+
+        approval = task["human_continuation_approval"]
+        self.assertEqual(approval["covered_blocker_refs"], [{"legacy_blocker_fingerprint": fp_b2}])
+        self.assertIsNone(ai_status.continuation_approval_validation_error(task, approval))
+
+        # Tampered multi-ref list is rejected by both validation and resolution.
+        multi_approval = dict(
+            approval,
+            covered_blocker_refs=[
+                {"legacy_blocker_fingerprint": fp_b1},
+                {"legacy_blocker_fingerprint": fp_b2},
+            ],
+        )
+        self.assertIn("multiple blockers", ai_status.continuation_approval_validation_error(task, multi_approval) or "")
+        self.assertEqual(ai_status.resolve_continuation_covered_blockers(state, task, multi_approval, now=fixed_ts), 0)
+        self.assertEqual([b["status"] for b in state["blockers"]], ["open", "open"])
+
+        # Valid single-ref permit resolves ONLY B2.
+        self.assertEqual(ai_status.resolve_continuation_covered_blockers(state, task, approval, now=fixed_ts), 1)
+        self.assertEqual([b["status"] for b in state["blockers"]], ["open", "resolved"])
+
     def test_staging_foundation_fixture_code_identifiers_do_not_trigger_hard_gate(self) -> None:
         """A1 fixture: ODP-STAGING-FOUNDATION-IAC-REMEDIATION-001 at 2026-09-17T23:27:08Z.
 

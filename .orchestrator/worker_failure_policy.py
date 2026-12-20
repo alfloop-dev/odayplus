@@ -3584,13 +3584,7 @@ class _TaskEvent(NamedTuple):
 
 
 def _legacy_event_id(task_id: str, kind: str, payload: dict[str, Any]) -> str:
-    canonical = json.dumps(
-        {"task_id": task_id, "kind": kind, **payload},
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    return f"legacy:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+    return runtime_ai_status._legacy_task_event_id(task_id, kind, payload)
 
 
 def _nonnegative_int(value: Any) -> int:
@@ -3711,7 +3705,13 @@ def _is_substantive_reopen(entry: dict[str, Any]) -> bool:
     return bool(substantive_review_reopen_count({"review_reopen_history": [entry]}))
 
 
-def _legacy_reopen_event(task: dict[str, Any], task_id: str) -> _TaskEvent | None:
+def _legacy_reopen_event(
+    task: dict[str, Any],
+    task_id: str,
+    *,
+    coverage: runtime_ai_status.OrchestratorDecisionCoverage | None = None,
+    reassigned: bool = False,
+) -> _TaskEvent | None:
     """The reopen round no versioned event identifies, if one is still unaccounted for.
 
     Only a recorded checkpoint for that round (a rotation or a consumed
@@ -3737,6 +3737,30 @@ def _legacy_reopen_event(task: dict[str, Any], task_id: str) -> _TaskEvent | Non
         ),
         default=0,
     )
+    decision_event = task.get("review_churn_decision_event")
+    if (
+        isinstance(decision_event, dict)
+        and str(decision_event.get("task_id") or "").strip() == task_id
+        and str(decision_event.get("kind") or "").strip() == "reopen"
+    ):
+        de_ref = runtime_ai_status._normalized_task_event_ref(task_id, decision_event)
+        if (
+            de_ref is not None
+            and de_ref[2] > 0
+            and coverage is not None
+            and runtime_ai_status.orchestrator_decision_covers_event(
+                coverage,
+                task_id=task_id,
+                event_id=de_ref[1],
+                event_version=de_ref[2],
+                decision_event=decision_event,
+                reassigned=reassigned,
+                reopen_count=reopen_count,
+            )
+        ):
+            de_count = _nonnegative_int(decision_event.get("review_reopen_count"))
+            if de_count <= reopen_count:
+                identified_count = max(identified_count, de_count)
     if reopen_count > max(handled_count, identified_count):
         indexed_findings = [
             (idx, entry)
@@ -3868,7 +3892,7 @@ def _undecided_task_event(
                 )
             )
         notes.append(note_event)
-    answers = [event for event in notes if event.agent == "Orchestrator" and event.version]
+    coverage = runtime_ai_status.task_orchestrator_decision_coverage(task, task_id)
     events = [event for event in notes if event.agent != "Orchestrator"]
     events += [
         event
@@ -3898,13 +3922,6 @@ def _undecided_task_event(
         and (event := _task_event(task_id, "reopen", entry)).version
         and event.event_id not in known_ids
     ]
-    legacy = _legacy_reopen_event(task, task_id) if task_status not in review_or_finalize else None
-    if legacy is not None:
-        events.append(legacy)
-    if not events:
-        return None
-
-    decided_version = max((answer.version for answer in answers), default=0)
     handed_over = task.get("review_churn_decision_event")
     if not isinstance(handed_over, dict) or str(handed_over.get("task_id") or "").strip() != task_id:
         handed_over = {}
@@ -3912,8 +3929,16 @@ def _undecided_task_event(
         normalize_agent_id(str(handed_over.get(role) or "")) != normalize_agent_id(str(task.get(role) or ""))
         for role in ("owner", "reviewer")
     )
-    if reassigned:
-        decided_version = max(decided_version, _nonnegative_int(handed_over.get("event_version")))
+    reopen_count = substantive_review_reopen_count(task)
+    legacy = (
+        _legacy_reopen_event(task, task_id, coverage=coverage, reassigned=reassigned)
+        if task_status not in review_or_finalize
+        else None
+    )
+    if legacy is not None:
+        events.append(legacy)
+    if not events:
+        return None
     continuations = [
         boundary
         for approval in _dict_entries(task.get("human_continuation_approval_history"))
@@ -3927,24 +3952,16 @@ def _undecided_task_event(
                     return True
             elif _later_than(issued_at, event.at):
                 return True
-        if event.version:
-            return event.version <= decided_version
-        # Unversioned history cannot be ordered by version. It is answered by a
-        # decision that is provably later, or by one made after the handover
-        # that presented this very round.
-        if any(_later_than(answer.at, event.at) for answer in answers):
-            return True
-        handed_legacy_id = str(handed_over.get("legacy_event_id") or "").strip()
-        legacy_matches = not (event.legacy_id and handed_legacy_id) or handed_legacy_id == event.legacy_id
-        presented = (
-            bool(handed_over)
-            and legacy_matches
-            and not _later_than(event.at, handed_over.get("at"))
-            and _nonnegative_int(handed_over.get("review_reopen_count")) >= substantive_review_reopen_count(task)
-        )
-        return presented and (
-            reassigned
-            or any(answer.version > _nonnegative_int(handed_over.get("task_event_version")) for answer in answers)
+        return runtime_ai_status.orchestrator_decision_covers_event(
+            coverage,
+            task_id=task_id,
+            event_id=event.event_id,
+            event_version=event.version,
+            legacy_event_id=event.legacy_id,
+            event_at=event.at,
+            decision_event=handed_over,
+            reassigned=reassigned,
+            reopen_count=reopen_count,
         )
 
     undecided = [event for event in events if not decided(event)]
@@ -4071,10 +4088,11 @@ def reassign_tasks_after_review_churn(
             waiting_for = str(task.get("waiting_for") or "").strip()
             task_status = str(task.get("status") or "").strip().lower()
             is_review_state = task_status in review_or_finalize
+            blocked_waiting_orch = task_status == "blocked" and waiting_for == "Orchestrator"
             # This policy is not authority to release or redirect an existing
             # wait or permit; eligibility already refuses to dispatch over one.
             if (
-                task_status not in handover_statuses
+                (task_status not in handover_statuses and not blocked_waiting_orch)
                 or not owner
                 or is_human_gate_agent(owner)
                 or task_is_human_gate(task)
@@ -4193,7 +4211,7 @@ def reassign_tasks_after_review_churn(
                 )
             )
             if (
-                is_review_state
+                (is_review_state or blocked_waiting_orch)
                 and same_event_handed_over
                 and has_pending_same_handoff
                 and has_open_same_blocker
