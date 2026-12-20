@@ -2845,3 +2845,472 @@ def test_canonical_governance_readback_surfaces_unavailable_when_delivered_worm_
             assert decided.json()["status"] == "approved"
     finally:
         bundle3.engine.close()
+
+
+def test_canonical_governance_export_normalizes_offset_window_for_replay_and_restart(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from shared.audit.persistence import verify_retained_evidence
+
+    db_path = tmp_path / "gov-offset-window.sqlite3"
+    worm_dir = tmp_path / "gov-offset-window-worm"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    tz_plus8 = timezone(timedelta(hours=8))
+    dt_start = datetime.fromisoformat(period_start).astimezone(UTC)
+    dt_end = datetime.fromisoformat(period_end).astimezone(UTC)
+    start_utc = dt_start.isoformat()
+    end_utc = dt_end.isoformat()
+    start_plus8 = dt_start.astimezone(tz_plus8).isoformat()
+    end_plus8 = dt_end.astimezone(tz_plus8).isoformat()
+    start_z = start_utc.replace("+00:00", "Z")
+    end_z = end_utc.replace("+00:00", "Z")
+    assert start_plus8.endswith("+08:00") and end_plus8.endswith("+08:00")
+    assert start_z.endswith("Z") and end_z.endswith("Z")
+
+    headers = _canonical_export_headers(tenant, idempotency_key="gov-export-offset-idem-1")
+    plus8_payload = _canonical_export_payload(decision, start_plus8, end_plus8)
+    z_payload = _canonical_export_payload(decision, start_z, end_z)
+
+    app1, bundle1, _sink1 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app1) as client:
+            created = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=plus8_payload,
+            )
+            assert created.status_code == 200, created.text
+            body = created.json()
+            assert body.get("idempotentReplay") is None
+            pkg = body["package"]
+            export_meta = body["export"]
+            assert export_meta["replayed"] is False
+            assert pkg["scope"]["dateFrom"] == start_utc
+            assert pkg["scope"]["dateTo"] == end_utc
+            assert pkg["range"] == f"{start_utc} – {end_utc}"
+
+            stored = bundle1.evidence_store.get(pkg["id"])
+            assert stored is not None
+            assert stored.period_start.isoformat() == start_utc
+            assert stored.period_end.isoformat() == end_utc
+            assert stored.bundle["selected_scope"]["period_start"] == start_utc
+            assert stored.bundle["selected_scope"]["period_end"] == end_utc
+            verify_retained_evidence(stored)
+
+            replay = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=z_payload,
+            )
+            assert replay.status_code == 200, replay.text
+            replay_body = replay.json()
+            assert replay_body["idempotentReplay"] is True
+            assert replay_body["export"]["replayed"] is True
+            for key in (
+                "id",
+                "artifactSha256",
+                "bundleChecksum",
+                "recordHash",
+                "auditEventId",
+            ):
+                assert replay_body["package"][key] == pkg[key]
+            assert len(bundle1.evidence_store.list_all()) == 1
+            export_events = bundle1.engine.query(
+                "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+                ("audit.evidence_export.v1",),
+            )
+            assert len(export_events) == 1
+
+            # Negative cross-offset order check: start > end once normalized to UTC.
+            bad_order = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=_canonical_export_headers(
+                    tenant, idempotency_key="gov-export-offset-bad-order-1"
+                ),
+                json=_canonical_export_payload(
+                    decision,
+                    (dt_end + timedelta(seconds=1)).astimezone(tz_plus8).isoformat(),
+                    end_z,
+                ),
+            )
+            assert bad_order.status_code == 422, bad_order.text
+            assert len(bundle1.evidence_store.list_all()) == 1
+            assert len(
+                bundle1.engine.query(
+                    "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+                    ("audit.evidence_export.v1",),
+                )
+            ) == 1
+    finally:
+        bundle1.engine.close()
+
+    app2, bundle2, _sink2 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app2) as client:
+            snap = client.get(f"{BASE}/governance/snapshot", headers=headers)
+            assert snap.status_code == 200, snap.text
+            snap_data = snap.json()
+            assert len(snap_data["evidencePackages"]) == 1
+            hist = snap_data["evidencePackages"][0]
+            for key in (
+                "id",
+                "artifactSha256",
+                "bundleChecksum",
+                "recordHash",
+                "sourceDigest",
+                "auditEventId",
+                "correlationId",
+            ):
+                assert hist[key] == pkg[key]
+            assert hist["range"] == f"{start_utc} – {end_utc}"
+
+            audit_match = [
+                row
+                for row in snap_data["auditRows"]
+                if row.get("id") == pkg["auditEventId"]
+            ]
+            assert len(audit_match) == 1
+            audit_row = audit_match[0]
+            assert audit_row["category"] == "export"
+            assert audit_row["exportId"] == pkg["id"]
+            assert audit_row["decisionId"] == decision.decision_id
+            assert audit_row["correlationId"] == pkg["correlationId"]
+            assert audit_row["bundleChecksum"] == pkg["bundleChecksum"]
+            assert audit_row["artifactSha256"] == pkg["artifactSha256"]
+            assert audit_row["eventHash"]
+
+            history_resp = client.get(
+                f"{BASE}/governance/evidence-packages", headers=headers
+            )
+            assert history_resp.status_code == 200, history_resp.text
+            assert history_resp.json()["count"] == 1
+            assert history_resp.json()["items"][0] == hist
+
+            replay_after = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=z_payload,
+            )
+            assert replay_after.status_code == 200, replay_after.text
+            assert replay_after.json()["idempotentReplay"] is True
+            assert replay_after.json()["package"]["id"] == pkg["id"]
+            assert len(bundle2.evidence_store.list_all()) == 1
+    finally:
+        bundle2.engine.close()
+
+
+@pytest.mark.requires_live_env
+def test_canonical_governance_export_postgresql_offset_window_replay_and_restart(
+    intake_blank_db,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from datetime import UTC, timedelta, timezone
+
+    from apps.api.oday_api.main import create_app
+    from apps.api.oday_api.security import dependencies
+    from modules.listing.domain.models import CandidateSiteDraft, ListingDedupKey
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from modules.opsboard.audit.application.evidence_general_factory import (
+        GeneralSiteScoreExportFactory,
+    )
+    from shared.audit.persistence import verify_retained_evidence
+    from shared.domain.models import AddressLocation, CandidateSite, Listing
+    from shared.infrastructure.persistence.assisted_listing_intake import (
+        apply_upgrade_to_database,
+    )
+    from shared.infrastructure.persistence.factory import build_persistence
+    from shared.infrastructure.persistence.operator_network_listings import (
+        DurableAssistedIntakeRepository,
+    )
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+    from shared.infrastructure.persistence.repositories import DurableApprovalRepository
+    from shared.workflow.sitescore import DecisionAction
+    from tests.integration.test_assisted_listing_postgresql_runtime import (
+        _database_url,
+        _install_canonical_runtime,
+    )
+    from tests.unit.test_network_canonical_review_projection import report
+
+    database_url = _database_url(intake_blank_db)
+    apply_upgrade_to_database(database_url)
+    _install_canonical_runtime(database_url)
+    with intake_blank_db.connect(autocommit=True) as conn:
+        conn.execute(
+            """
+            ALTER TABLE core.stores
+                ADD COLUMN IF NOT EXISTS tenant_id UUID,
+                ADD COLUMN IF NOT EXISTS brand_id UUID,
+                ADD COLUMN IF NOT EXISTS source_store_id VARCHAR(255),
+                ADD COLUMN IF NOT EXISTS store_name VARCHAR(255),
+                ADD COLUMN IF NOT EXISTS store_status VARCHAR(50),
+                ADD COLUMN IF NOT EXISTS ownership_type VARCHAR(50),
+                ADD COLUMN IF NOT EXISTS store_format_code VARCHAR(100),
+                ADD COLUMN IF NOT EXISTS opened_on DATE,
+                ADD COLUMN IF NOT EXISTS closed_on DATE,
+                ADD COLUMN IF NOT EXISTS address_id UUID,
+                ADD COLUMN IF NOT EXISTS region_code VARCHAR(100),
+                ADD COLUMN IF NOT EXISTS service_start_time TIME,
+                ADD COLUMN IF NOT EXISTS service_end_time TIME,
+                ADD COLUMN IF NOT EXISTS effective_from TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS effective_to TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS is_current BOOLEAN
+            """
+        )
+
+    pg_tenant = TENANT
+    worm_dir = tmp_path / "gov-pg-offset-worm"
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    monkeypatch.setenv("ODP_PERSISTENCE", "postgresql")
+    monkeypatch.setenv("ODAY_DATABASE_URL", database_url)
+    monkeypatch.setenv("ODP_AUDIT_WORM_SINK_URI", f"file://{worm_dir}")
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    for env_key in list(os.environ):
+        if env_key.startswith("ODP_AUTH_"):
+            monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setattr(dependencies, "_bound_persistence", dependencies._bound_persistence)
+    monkeypatch.setattr(dependencies, "_bound_audit_log", dependencies._bound_audit_log)
+    monkeypatch.setattr(dependencies, "_default_boundary", dependencies._default_boundary)
+
+    seed_bundle = build_persistence(mode="postgresql")
+    try:
+        assert isinstance(seed_bundle.engine, PostgresEngine)
+        assert seed_bundle.is_production is True
+        factory = GeneralSiteScoreExportFactory(
+            seed_bundle,
+            audit_log=seed_bundle.audit_log,
+            evidence_store=seed_bundle.evidence_store,
+            queue=seed_bundle.job_queue,
+        )
+        source_owner = factory(pg_tenant).admission.source_owner
+        workflow = source_owner.review_owner._decision_workflow
+        store = TenantScopedDocumentStore(SqliteDocumentStore(seed_bundle.engine), pg_tenant)
+        approvals = DurableApprovalRepository(store)
+        workflow._approval_store = approvals
+        listings_repo = DurableListingRepository(store)
+        intake_repo = DurableAssistedIntakeRepository(store)
+        listing = Listing(
+            listing_id="pg-listing",
+            address_id="pg-address",
+            tenant_id=pg_tenant,
+        )
+        address = AddressLocation(
+            address_id="pg-address",
+            raw_address="pg recorded address",
+            tenant_id=pg_tenant,
+        )
+        listings_repo.save_listing(
+            listing,
+            address,
+            ListingDedupKey("pg-source", "pg-property", "pg address", 0, 0),
+        )
+        candidate = CandidateSite(
+            candidate_site_id=report().candidate_site_id,
+            listing_id=listing.listing_id,
+            address_id=address.address_id,
+            site_status="scored",
+        )
+        listings_repo.save_candidate(
+            CandidateSiteDraft(
+                listing=listing,
+                address=address,
+                candidate_site=candidate,
+            )
+        )
+        candidate_service = NetworkListingService(
+            listing_repository=listings_repo,
+            intake_repository=intake_repo,
+            seed_fixtures=False,
+            tenant_id=pg_tenant,
+        )
+        candidate_service._review_decision_repository = source_owner.decisions
+        source_owner.review_owner._candidate_workflow_service = candidate_service
+
+        frozen = source_owner.reports.save_report(report())
+        opened = workflow.open_decision(
+            frozen,
+            created_by="pg-source-maker",
+            tenant_id=pg_tenant,
+            correlation_id="pg-create-cid",
+            verified_creator=True,
+        )
+        workflow.submit_for_review(
+            opened.decision_id,
+            submitted_by="pg-source-maker",
+            correlation_id="pg-submit-cid",
+            submission_summary="Recorded engineering submission",
+            verified_submitter=True,
+        )
+        outcome = workflow.decide(
+            opened.decision_id,
+            action=DecisionAction.REJECT,
+            actor="pg-authorized-reviewer",
+            reason="Recorded engineering decision, not human UAT",
+            correlation_id="pg-decide-cid",
+            network_action="REJECT",
+            actor_role_id="siteReviewer",
+        )
+        decision = outcome.decision
+        events = seed_bundle.audit_log.list_resource_events(
+            tenant_id=pg_tenant,
+            resource=f"sitescore/decision/{decision.decision_id}",
+            event_type="sitescore.decision.v1",
+        )
+        dt_start = min(e.occurred_at for e in events).astimezone(UTC)
+        dt_end = max(e.occurred_at for e in events).astimezone(UTC)
+    finally:
+        seed_bundle.engine.close()
+
+    tz_plus8 = timezone(timedelta(hours=8))
+    start_utc = dt_start.isoformat()
+    end_utc = dt_end.isoformat()
+    start_plus8 = dt_start.astimezone(tz_plus8).isoformat()
+    end_plus8 = dt_end.astimezone(tz_plus8).isoformat()
+    start_z = start_utc.replace("+00:00", "Z")
+    end_z = end_utc.replace("+00:00", "Z")
+    assert start_plus8.endswith("+08:00") and end_plus8.endswith("+08:00")
+    assert start_z.endswith("Z") and end_z.endswith("Z")
+
+    headers = _canonical_export_headers(
+        pg_tenant, idempotency_key="gov-pg-offset-idem-1"
+    )
+    plus8_payload = _canonical_export_payload(decision, start_plus8, end_plus8)
+    z_payload = _canonical_export_payload(decision, start_z, end_z)
+
+    bundle1 = build_persistence(mode="postgresql")
+    try:
+        app1 = create_app(
+            persistence=bundle1,
+            external_provider_validation=lambda: None,
+        )
+        with TestClient(app1) as client:
+            created = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=plus8_payload,
+            )
+            assert created.status_code == 200, created.text
+            body = created.json()
+            assert body.get("idempotentReplay") is None
+            pkg = body["package"]
+            assert body["export"]["replayed"] is False
+            assert pkg["scope"]["dateFrom"] == start_utc
+            assert pkg["scope"]["dateTo"] == end_utc
+            assert pkg["range"] == f"{start_utc} – {end_utc}"
+
+            raw_row = bundle1.engine.query_one(
+                "SELECT period_start, period_end FROM durable_evidence_bundles "
+                "WHERE export_id = ?",
+                (pkg["id"],),
+            )
+            assert raw_row is not None
+            assert raw_row["period_start"] == start_utc
+            assert raw_row["period_end"] == end_utc
+
+            stored = bundle1.evidence_store.get(pkg["id"])
+            assert stored is not None
+            assert stored.period_start.isoformat() == start_utc
+            assert stored.period_end.isoformat() == end_utc
+            verify_retained_evidence(stored)
+
+            replay = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=z_payload,
+            )
+            assert replay.status_code == 200, replay.text
+            replay_body = replay.json()
+            assert replay_body["idempotentReplay"] is True
+            assert replay_body["export"]["replayed"] is True
+            for key in (
+                "id",
+                "artifactSha256",
+                "bundleChecksum",
+                "recordHash",
+                "auditEventId",
+            ):
+                assert replay_body["package"][key] == pkg[key]
+            assert len(
+                bundle1.engine.query(
+                    "SELECT export_id FROM durable_evidence_bundles"
+                )
+            ) == 1
+            assert len(
+                bundle1.engine.query(
+                    "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+                    ("audit.evidence_export.v1",),
+                )
+            ) == 1
+    finally:
+        bundle1.engine.close()
+
+    bundle2 = build_persistence(mode="postgresql")
+    try:
+        app2 = create_app(
+            persistence=bundle2,
+            external_provider_validation=lambda: None,
+        )
+        with TestClient(app2) as client:
+            snap = client.get(f"{BASE}/governance/snapshot", headers=headers)
+            assert snap.status_code == 200, snap.text
+            snap_data = snap.json()
+            assert len(snap_data["evidencePackages"]) == 1
+            hist = snap_data["evidencePackages"][0]
+            for key in (
+                "id",
+                "artifactSha256",
+                "bundleChecksum",
+                "recordHash",
+                "sourceDigest",
+                "auditEventId",
+                "correlationId",
+            ):
+                assert hist[key] == pkg[key]
+            assert hist["range"] == f"{start_utc} – {end_utc}"
+
+            audit_match = [
+                row
+                for row in snap_data["auditRows"]
+                if row.get("id") == pkg["auditEventId"]
+            ]
+            assert len(audit_match) == 1
+            audit_row = audit_match[0]
+            assert audit_row["category"] == "export"
+            assert audit_row["exportId"] == pkg["id"]
+            assert audit_row["decisionId"] == decision.decision_id
+            assert audit_row["correlationId"] == pkg["correlationId"]
+            assert audit_row["bundleChecksum"] == pkg["bundleChecksum"]
+            assert audit_row["artifactSha256"] == pkg["artifactSha256"]
+            assert audit_row["eventHash"]
+
+            history_resp = client.get(
+                f"{BASE}/governance/evidence-packages", headers=headers
+            )
+            assert history_resp.status_code == 200, history_resp.text
+            assert history_resp.json()["count"] == 1
+            assert history_resp.json()["items"][0] == hist
+
+            replay_after = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=z_payload,
+            )
+            assert replay_after.status_code == 200, replay_after.text
+            assert replay_after.json()["idempotentReplay"] is True
+            assert replay_after.json()["package"]["id"] == pkg["id"]
+            assert len(bundle2.evidence_store.list_all()) == 1
+
+            reloaded = bundle2.evidence_store.get(pkg["id"])
+            assert reloaded is not None
+            assert reloaded.period_start.isoformat() == start_utc
+            assert reloaded.period_end.isoformat() == end_utc
+            verify_retained_evidence(reloaded)
+    finally:
+        bundle2.engine.close()
