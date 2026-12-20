@@ -417,3 +417,48 @@ def _assert_preview_only_appends_actual_authorization(delivery, actor, before, b
         assert event.correlation_id == "owned-general-http-cid"
         assert isinstance(event.metadata["reason"], str) and event.metadata["reason"]
     delivery.audit_log.verify_chain().raise_for_tamper()
+
+
+def test_canonical_evidence_ledger_http_scope_and_authz(case, tmp_path, monkeypatch):
+    client, parts, body, mapping = client_parts(case, tmp_path, monkeypatch)
+    _service, delivery, actor, _selection, _sink = parts
+    empty_ledger = client.get("/audit/evidence/ledger")
+    assert empty_ledger.status_code == 200
+    assert empty_ledger.json()["tenant_id"] == actor.tenant_id
+    assert empty_ledger.json()["tenant_retained_count"] == 0
+    assert len(empty_ledger.json()["tenant_retained_digest"]) == 64
+    assert empty_ledger.json()["correlation_match_count"] is None
+    assert empty_ledger.json()["correlation_export_ids"] == []
+
+    created = client.post(
+        "/audit/evidence/export",
+        json=body,
+        headers={"x-correlation-id": "corr-ledger-created"},
+    )
+    assert created.status_code == 201
+    export_id = created.json()["export_id"]
+
+    matched = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-ledger-created"}
+    )
+    assert matched.status_code == 200
+    assert matched.json()["tenant_retained_count"] == 1
+    assert matched.json()["correlation_match_count"] == 1
+    assert matched.json()["correlation_export_ids"] == [export_id]
+    assert matched.json()["tenant_retained_digest"] != empty_ledger.json()["tenant_retained_digest"]
+
+    blank = client.get("/audit/evidence/ledger", params={"correlation_id": "   "})
+    assert blank.status_code == 422
+
+    for denied_roles in (
+        [Role.OPERATIONS_MANAGER.value],
+        [Role.EXECUTIVE.value],
+        [Role.SITE_REVIEWER.value],
+    ):
+        mapping[actor.subject_id]["roles"] = denied_roles
+        denied = client.get("/audit/evidence/ledger")
+        assert denied.status_code == 403, denied_roles
+
+    no_owner_client, _, _, _ = client_parts(case, tmp_path / "no-owner", monkeypatch, owner=False)
+    unconfigured = no_owner_client.get("/audit/evidence/ledger")
+    assert unconfigured.status_code == 503

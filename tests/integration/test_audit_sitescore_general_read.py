@@ -126,3 +126,96 @@ def test_missing_actual_external_object_cannot_be_hidden_by_SQL_delivered_receip
     with pytest.raises(SiteScoreEvidenceUnavailable, match="retained_external_receipt_unavailable"):
         reader.content(actor, record.export_id, correlation_id="owned-missing-object-cid")
     assert all_rows(service.engine) == before
+
+
+def test_tenant_retained_ledger_detects_invisible_exports_and_isolates_tenants(case, tmp_path):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from shared.audit.integrity import sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    service, delivery, actor, _request, _sink = parts
+    now = datetime.now(UTC)
+
+    # Inject a retained export owned by a different subject (invisible to history()).
+    invisible_checksum = sha256_hex({"kind": "invisible"})
+    invisible = RetainedEvidence(
+        export_id=f"evd-invisible-{uuid4().hex[:8]}",
+        program_id=record.program_id,
+        purpose="invisible same-tenant export",
+        requested_by="governance.lead",
+        audit_event_id="",
+        bundle_checksum=invisible_checksum,
+        data_classification="confidential",
+        sensitive=False,
+        export_scope="decision_log",
+        retention_class="confidential_5y",
+        retain_until=now + timedelta(days=365),
+        generated_at=now,
+        period_start=now - timedelta(days=1),
+        period_end=now,
+        correlation_id="corr-invisible-same-tenant",
+        bundle={
+            "identity_boundary": {"tenant_id": actor.tenant_id, "subject_id": "governance.lead"},
+            "bundle_checksum": invisible_checksum,
+        },
+    )
+    delivery.evidence_store.save(invisible)
+
+    # Inject a retained export belonging strictly to a foreign tenant.
+    foreign_checksum = sha256_hex({"kind": "foreign"})
+    foreign = RetainedEvidence(
+        export_id=f"evd-foreign-{uuid4().hex[:8]}",
+        program_id="foreign-decision-not-in-home",
+        purpose="foreign tenant export",
+        requested_by="foreign.auditor",
+        audit_event_id="",
+        bundle_checksum=foreign_checksum,
+        data_classification="confidential",
+        sensitive=False,
+        export_scope="decision_log",
+        retention_class="confidential_5y",
+        retain_until=now + timedelta(days=365),
+        generated_at=now,
+        period_start=now - timedelta(days=1),
+        period_end=now,
+        correlation_id="corr-foreign-only",
+        bundle={
+            "identity_boundary": {"tenant_id": "other-owned-tenant", "subject_id": "foreign.auditor"},
+            "bundle_checksum": foreign_checksum,
+        },
+    )
+    delivery.evidence_store.save(foreign)
+
+    # history() still only returns the caller's own valid canonical export.
+    history_ids = [row["export_id"] for row in reader.history(actor)]
+    assert history_ids == [record.export_id]
+
+    before = all_rows(service.engine)
+    ledger = reader.tenant_retained_ledger(actor, correlation_id="corr-invisible-same-tenant")
+    assert ledger["tenant_id"] == actor.tenant_id
+    assert ledger["correlation_id"] == "corr-invisible-same-tenant"
+    assert ledger["tenant_retained_count"] == 2
+    assert ledger["correlation_match_count"] == 1
+    assert ledger["correlation_export_ids"] == [invisible.export_id]
+    assert "bundle" not in ledger and "document" not in ledger and "governance_log" not in ledger
+
+    foreign_match = reader.tenant_retained_ledger(actor, correlation_id="corr-foreign-only")
+    assert foreign_match["tenant_retained_count"] == 2
+    assert foreign_match["correlation_match_count"] == 0
+    assert foreign_match["correlation_export_ids"] == []
+    assert all_rows(service.engine) == before
+
+    with pytest.raises(ValueError, match="correlation_id"):
+        reader.tenant_retained_ledger(actor, correlation_id="   ")
+
+    for bad_actor in (
+        replace(actor, roles=frozenset({Role.OPERATIONS_MANAGER})),
+        replace(actor, roles=frozenset({Role.SITE_REVIEWER})),
+        replace(actor, authenticated=False),
+    ):
+        with pytest.raises(SiteScoreEvidenceDenied):
+            reader.tenant_retained_ledger(bad_actor)
+    assert all_rows(service.engine) == before

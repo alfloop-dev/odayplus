@@ -138,6 +138,131 @@ class GeneralSiteScoreRetainedReader:
                 rows.append(self._summary(record, intent))
         return rows
 
+    def _belongs_to_tenant(self, record, *, tenant_id: str, subject_id: str) -> bool:
+        """Determine whether a persisted retained export belongs to ``tenant_id``."""
+        bundle = record.bundle if isinstance(record.bundle, dict) else {}
+        boundary = bundle.get("identity_boundary")
+        boundary_tenant = (
+            boundary.get("tenant_id").strip()
+            if isinstance(boundary, dict)
+            and isinstance(boundary.get("tenant_id"), str)
+            and boundary.get("tenant_id").strip()
+            else None
+        )
+        if boundary_tenant == tenant_id:
+            return True
+
+        legacy_tenant: str | None = None
+        governance = bundle.get("export_governance")
+        raw_legacy_boundary = (
+            governance.get("identity_boundary") if isinstance(governance, dict) else None
+        )
+        if isinstance(raw_legacy_boundary, str) and raw_legacy_boundary.startswith("http-principal:"):
+            try:
+                parsed = json.loads(raw_legacy_boundary.split("http-principal:", 1)[1])
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                raw_tid = parsed.get("tenant_id")
+                if isinstance(raw_tid, str) and raw_tid.strip():
+                    legacy_tenant = raw_tid.strip()
+        if legacy_tenant == tenant_id:
+            return True
+
+        if isinstance(record.audit_event_id, str) and record.audit_event_id.strip():
+            try:
+                if (
+                    self.service.delivery.audit_log.get_event(
+                        record.audit_event_id, tenant_id=tenant_id
+                    )
+                    is not None
+                ):
+                    return True
+            except Exception:
+                pass
+
+        try:
+            if (
+                self.service.delivery.store.get(
+                    "audit.retained_evidence_delivery", record.export_id
+                )
+                is not None
+            ):
+                return True
+        except Exception:
+            pass
+
+        try:
+            decision = self.service.admission.source_owner.decisions.get_decision(
+                record.program_id
+            )
+            if isinstance(decision, SiteScoreDecision) and decision.tenant_id == tenant_id:
+                return True
+        except Exception:
+            pass
+
+        if boundary_tenant is None and legacy_tenant is None and record.requested_by == subject_id:
+            return True
+        return False
+
+    def tenant_retained_ledger(
+        self, principal: Principal, *, correlation_id: str | None = None
+    ) -> dict:
+        """Return safe tenant-scoped retained export counts, digest, and correlation matches."""
+        self.service._binding(principal)
+        tenant_id = principal.tenant_id.strip() if isinstance(principal.tenant_id, str) else ""
+        if (
+            not principal.authenticated
+            or not tenant_id
+            or not rbac_allows(principal, "audit", Action.VIEW)
+            or not rbac_allows(principal, "audit", Action.EXPORT)
+        ):
+            raise SiteScoreEvidenceDenied("CANONICAL_EVIDENCE_SCOPE_DENIED")
+        normalized_corr: str | None = None
+        if correlation_id is not None:
+            if not isinstance(correlation_id, str) or not correlation_id.strip():
+                raise ValueError("Actual correlation_id required")
+            normalized_corr = correlation_id.strip()
+        with self.service.engine.transaction():
+            records = self.service.delivery.evidence_store.list_all()
+            tenant_records = [
+                record
+                for record in records
+                if self._belongs_to_tenant(
+                    record, tenant_id=tenant_id, subject_id=principal.subject_id
+                )
+            ]
+        digest = sha256_hex(
+            [
+                {
+                    "export_id": record.export_id,
+                    "program_id": record.program_id,
+                    "requested_by": record.requested_by,
+                    "correlation_id": record.correlation_id,
+                    "audit_event_id": record.audit_event_id,
+                    "record_hash": record.record_hash,
+                }
+                for record in tenant_records
+            ]
+        )
+        corr_records = (
+            [record for record in tenant_records if record.correlation_id == normalized_corr]
+            if normalized_corr is not None
+            else []
+        )
+        return {
+            "tenant_id": tenant_id,
+            "correlation_id": normalized_corr,
+            "tenant_retained_count": len(tenant_records),
+            "tenant_retained_digest": digest,
+            "correlation_match_count": len(corr_records) if normalized_corr is not None else None,
+            "correlation_export_ids": (
+                [record.export_id for record in corr_records]
+                if normalized_corr is not None
+                else []
+            ),
+        }
+
     def content(self, principal: Principal, export_id: str, *, correlation_id: str) -> bytes:
         return self.artifact(principal, export_id, correlation_id=correlation_id, format="json").content
 

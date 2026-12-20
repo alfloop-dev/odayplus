@@ -280,6 +280,20 @@ else:
             payload["identity_boundary_subject"] = principal.subject_id
             return payload
 
+        @router.get("/evidence/ledger")
+        def canonical_evidence_ledger(
+            correlation_id: str | None = None,
+            principal=export_guard,
+        ) -> dict[str, Any]:
+            try:
+                return GeneralSiteScoreRetainedReader(
+                    canonical_service(principal)
+                ).tenant_retained_ledger(principal, correlation_id=correlation_id)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise canonical_error(exc) from exc
+
         @router.get("/evidence/exports")
         def list_retained_evidence(
             program_id: str | None = None, principal=view_guard

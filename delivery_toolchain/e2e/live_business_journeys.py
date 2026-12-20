@@ -488,7 +488,14 @@ STORE_OPS_REPLY_REVIEW_SUBMISSION_FIELDS: frozenset[str] = frozenset(
     {"channel", "decision", "draftReply", "reviewerNote", "publishAfterApproval"}
 )
 #: Actor slots a journey may use. ``denied`` is always required.
-ACTOR_SLOTS = ("primary", "approver", "marketer", "exporter", "denied")
+ACTOR_SLOTS = ("primary", "approver", "marketer", "exporter", "foreign_exporter", "denied")
+
+
+def _slot_expected_tenant(
+    tenant_id: str | None, foreign_tenant_id: str | None, slot: str
+) -> str | None:
+    """Return the authorized tenant UUID for ``slot``."""
+    return foreign_tenant_id if slot == "foreign_exporter" else tenant_id
 
 #: Keys a receipt must never carry, at any depth.
 FORBIDDEN_RECEIPT_KEYS = frozenset(
@@ -1362,10 +1369,11 @@ JOURNEYS: tuple[JourneySpec, ...] = (
         actor_roles={
             "primary": frozenset({"operations_manager", "executive"}),
             "exporter": frozenset({"auditor", "compliance_officer"}),
+            "foreign_exporter": frozenset({"auditor", "compliance_officer"}),
             "denied": frozenset({"expansion_user", "marketing_manager"}),
         },
         operator_role="ops-lead",
-        actor_operator_roles={"exporter": ""},
+        actor_operator_roles={"exporter": "", "foreign_exporter": ""},
         required_records=("approval_id", "evidence_decision_id"),
         required_foreign=("approval_id", "evidence_decision_id"),
         writes_allowed={
@@ -1404,6 +1412,34 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 "GET",
                 f"{V1}/audit/evidence/sources",
                 actor="exporter",
+                authorization=("export", "audit"),
+            ),
+            Step(
+                "read_evidence_ledger",
+                "GET",
+                f"{V1}/audit/evidence/ledger",
+                actor="exporter",
+                authorization=("export", "audit"),
+            ),
+            Step(
+                "read_foreign_evidence_exports",
+                "GET",
+                f"{V1}/audit/evidence/exports",
+                actor="foreign_exporter",
+                authorization=("view", "audit"),
+            ),
+            Step(
+                "read_foreign_evidence_sources",
+                "GET",
+                f"{V1}/audit/evidence/sources",
+                actor="foreign_exporter",
+                authorization=("export", "audit"),
+            ),
+            Step(
+                "read_foreign_evidence_ledger",
+                "GET",
+                f"{V1}/audit/evidence/ledger",
+                actor="foreign_exporter",
                 authorization=("export", "audit"),
             ),
         ),
@@ -5364,7 +5400,7 @@ def _slot_business_role_requirements(
         exporter_roles = spec.actor_roles.get("exporter", frozenset())
         if slot == "primary":
             return required, exporter_roles
-        if slot == "exporter":
+        if slot in {"exporter", "foreign_exporter"}:
             return required, primary_roles
         if slot == "denied":
             return required, primary_roles | exporter_roles
@@ -5632,12 +5668,18 @@ class JourneyRunner:
             required_stores, forbidden_stores, explicit_store = self._slot_store_requirements(slot)
             required_roles, forbidden_roles = _slot_business_role_requirements(self.spec, slot)
 
+            expected_slot_tenant = _slot_expected_tenant(
+                self.scope.tenant_id, self.scope.foreign_tenant_id, slot
+            )
+            foreign_slot_tenant = (
+                self.scope.tenant_id if slot == "foreign_exporter" else self.scope.foreign_tenant_id
+            )
             check = _verify_business_invitation_provenance(
                 record,
                 readback_input.audit_events,
                 principal=principal,
-                expected_tenant_id=self.scope.tenant_id,
-                foreign_tenant_id=self.scope.foreign_tenant_id,
+                expected_tenant_id=expected_slot_tenant,
+                foreign_tenant_id=foreign_slot_tenant,
                 expected_account_id=expected_account_id,
                 expected_username=expected_username,
                 required_any_roles=required_roles,
@@ -5938,11 +5980,14 @@ class JourneyRunner:
             if isinstance(roles, list) and all(isinstance(role, str) for role in roles)
             else set()
         )
+        expected_tenant = _slot_expected_tenant(
+            self.scope.tenant_id, self.scope.foreign_tenant_id, actor
+        )
         if not self.result.check(
             not principal.failed
             and principal.status == 200
             and principal.payload.get("account_id") == expected_account_id
-            and _canonical_uuid(principal.payload.get("tenant_id")) == self.scope.tenant_id
+            and _canonical_uuid(principal.payload.get("tenant_id")) == expected_tenant
             and _slot_business_roles_authorized(self.spec, actor, role_values),
             f"actor:{actor}_authoritative_roles",
             f"status={principal.status} actualRoles={sorted(role_values)} account/tenant bound to scope",
@@ -6392,22 +6437,60 @@ class JourneyRunner:
             sources_resp, sources_corr = extra_responses.get(
                 "read_evidence_sources", (None, "")
             )
+            ledger_resp, ledger_corr = extra_responses.get(
+                "read_evidence_ledger", (None, "")
+            )
+            foreign_exports_resp, foreign_exports_corr = extra_responses.get(
+                "read_foreign_evidence_exports", (None, "")
+            )
+            foreign_sources_resp, foreign_sources_corr = extra_responses.get(
+                "read_foreign_evidence_sources", (None, "")
+            )
+            foreign_ledger_resp, foreign_ledger_corr = extra_responses.get(
+                "read_foreign_evidence_ledger", (None, "")
+            )
             exports_payload = (
                 exports_resp.payload if exports_resp is not None and not exports_resp.failed else {}
             )
             sources_payload = (
                 sources_resp.payload if sources_resp is not None and not sources_resp.failed else {}
             )
+            ledger_payload = (
+                ledger_resp.payload if ledger_resp is not None and not ledger_resp.failed else {}
+            )
+            foreign_exports_payload = (
+                foreign_exports_resp.payload
+                if foreign_exports_resp is not None and not foreign_exports_resp.failed
+                else {}
+            )
+            foreign_sources_payload = (
+                foreign_sources_resp.payload
+                if foreign_sources_resp is not None and not foreign_sources_resp.failed
+                else {}
+            )
+            foreign_ledger_payload = (
+                foreign_ledger_resp.payload
+                if foreign_ledger_resp is not None and not foreign_ledger_resp.failed
+                else {}
+            )
             exports_rows = exports_payload.get("exports")
             sources_rows = sources_payload.get("sources")
+            foreign_exports_rows = foreign_exports_payload.get("exports")
+            foreign_sources_rows = foreign_sources_payload.get("sources")
             expected_export = governance_export_outcome(
                 _as_dict(_as_dict(self.scope.writes.get("export_evidence_package")).get("body")),
                 decision_id=self.scope.records.get("evidence_decision_id"),
             )
             target_decision_id = self.scope.records.get("evidence_decision_id")
-            tenant_bad = _payload_tenant_mismatch(
-                exports_payload, self.scope.tenant_id
-            ) or _payload_tenant_mismatch(sources_payload, self.scope.tenant_id)
+            foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
+            tenant_bad = (
+                _payload_tenant_mismatch(exports_payload, self.scope.tenant_id)
+                or _payload_tenant_mismatch(sources_payload, self.scope.tenant_id)
+                or _payload_tenant_mismatch(ledger_payload, self.scope.tenant_id)
+                or _payload_tenant_mismatch(foreign_exports_payload, self.scope.foreign_tenant_id)
+                or _payload_tenant_mismatch(foreign_sources_payload, self.scope.foreign_tenant_id)
+                or _payload_tenant_mismatch(foreign_ledger_payload, self.scope.foreign_tenant_id)
+            )
             history_errors: list[str] = []
             if unreadable:
                 history_errors.append(
@@ -6417,16 +6500,30 @@ class JourneyRunner:
                 history_errors.append("canonical evidence response carries a foreign tenant")
             if not _object_rows(exports_rows):
                 history_errors.append("evidence exports must be an array of objects")
+            if not _object_rows(foreign_exports_rows):
+                history_errors.append("foreign evidence exports must be an array of objects")
             if sources_payload.get("supported_modules") != ["SiteScore"]:
                 history_errors.append("evidence sources supported_modules must be ['SiteScore']")
             if sources_payload.get("supported_sections") != ["decision_log", "audit"]:
                 history_errors.append(
                     "evidence sources supported_sections must be ['decision_log', 'audit']"
                 )
+            if foreign_sources_payload.get("supported_modules") != ["SiteScore"]:
+                history_errors.append(
+                    "foreign evidence sources supported_modules must be ['SiteScore']"
+                )
+            if foreign_sources_payload.get("supported_sections") != ["decision_log", "audit"]:
+                history_errors.append(
+                    "foreign evidence sources supported_sections must be ['decision_log', 'audit']"
+                )
             matched_sources: list[dict[str, Any]] = []
             if not _object_rows(sources_rows):
                 history_errors.append("evidence sources must be an array of objects")
             else:
+                if foreign_decision_id and any(
+                    row.get("decision_id") == foreign_decision_id for row in sources_rows
+                ):
+                    history_errors.append("foreign decision visible in home evidence sources")
                 matched_sources = [
                     row for row in sources_rows if row.get("decision_id") == target_decision_id
                 ]
@@ -6460,6 +6557,54 @@ class JourneyRunner:
                         history_errors.append(
                             "source period must lie within requested [from_time, to_time]"
                         )
+            matched_foreign_sources: list[dict[str, Any]] = []
+            if not _object_rows(foreign_sources_rows):
+                history_errors.append("foreign evidence sources must be an array of objects")
+            else:
+                if target_decision_id and any(
+                    row.get("decision_id") == target_decision_id for row in foreign_sources_rows
+                ):
+                    history_errors.append("home decision visible in foreign evidence sources")
+                matched_foreign_sources = [
+                    row
+                    for row in foreign_sources_rows
+                    if row.get("decision_id") == foreign_decision_id
+                ]
+                if len(matched_foreign_sources) != 1:
+                    history_errors.append(
+                        f"expected exactly 1 foreign canonical source for decision_id={foreign_decision_id!r}, got {len(matched_foreign_sources)}"
+                    )
+                else:
+                    fsrc = matched_foreign_sources[0]
+                    if not _nonempty_str(fsrc.get("candidate_id")):
+                        history_errors.append("foreign source candidate_id missing")
+                    if type(fsrc.get("decision_version")) is not int or fsrc["decision_version"] < 1:
+                        history_errors.append("foreign source decision_version invalid")
+                    if not isinstance(fsrc.get("source_digest"), str) or not HEX64_PATTERN.fullmatch(
+                        fsrc["source_digest"]
+                    ):
+                        history_errors.append("foreign source source_digest must be 64 lowercase hex")
+            home_ledger_count = ledger_payload.get("tenant_retained_count")
+            home_ledger_digest = ledger_payload.get("tenant_retained_digest")
+            if (
+                _canonical_uuid(ledger_payload.get("tenant_id")) != self.scope.tenant_id
+                or type(home_ledger_count) is not int
+                or home_ledger_count < 0
+                or not isinstance(home_ledger_digest, str)
+                or not HEX64_PATTERN.fullmatch(home_ledger_digest)
+            ):
+                history_errors.append("home retained evidence ledger invalid")
+            foreign_ledger_count = foreign_ledger_payload.get("tenant_retained_count")
+            foreign_ledger_digest = foreign_ledger_payload.get("tenant_retained_digest")
+            if (
+                _canonical_uuid(foreign_ledger_payload.get("tenant_id"))
+                != self.scope.foreign_tenant_id
+                or type(foreign_ledger_count) is not int
+                or foreign_ledger_count < 0
+                or not isinstance(foreign_ledger_digest, str)
+                or not HEX64_PATTERN.fullmatch(foreign_ledger_digest)
+            ):
+                history_errors.append("foreign retained evidence ledger invalid")
             if not self.result.check(
                 not history_errors,
                 "read:governance_history",
@@ -6468,6 +6613,7 @@ class JourneyRunner:
             ):
                 return None
             src_row = matched_sources[0]
+            fsrc_row = matched_foreign_sources[0]
             self.result.captured["exporter_read"] = {
                 "correlation_id": exports_corr,
                 "count": len(exports_rows),
@@ -6477,6 +6623,22 @@ class JourneyRunner:
                 "decision_version": src_row["decision_version"],
                 "candidate_id": src_row["candidate_id"],
                 "source_digest": src_row["source_digest"],
+                "ledger_correlation_id": ledger_corr,
+                "tenant_retained_count": home_ledger_count,
+                "tenant_retained_digest": home_ledger_digest,
+            }
+            self.result.captured["foreign_exporter_read"] = {
+                "correlation_id": foreign_exports_corr,
+                "count": len(foreign_exports_rows),
+                "exports": copy.deepcopy(foreign_exports_rows),
+                "sources_correlation_id": foreign_sources_corr,
+                "decision_id": fsrc_row["decision_id"],
+                "decision_version": fsrc_row["decision_version"],
+                "candidate_id": fsrc_row["candidate_id"],
+                "source_digest": fsrc_row["source_digest"],
+                "ledger_correlation_id": foreign_ledger_corr,
+                "tenant_retained_count": foreign_ledger_count,
+                "tenant_retained_digest": foreign_ledger_digest,
             }
         if self.spec.journey_id == "expansion" and not self.result.check(
             netplan_disclosure_ready(payload, self.scope.records, self.scope.tenant_id),
@@ -6687,11 +6849,14 @@ class JourneyRunner:
             ):
                 return False
             assert evidence is not None
+            expected_slot_tenant = _slot_expected_tenant(
+                self.scope.tenant_id, self.scope.foreign_tenant_id, slot
+            )
             if not self.result.check(
-                evidence["tenant_id"] == self.scope.tenant_id
+                evidence["tenant_id"] == expected_slot_tenant
                 and evidence["account_ref"] == self.scope.account_ids.get(slot),
                 f"grant:{slot}_tenant_binding",
-                f"servedTenant={evidence['tenant_id']!r} authorizedTenant={self.scope.tenant_id}",
+                f"servedTenant={evidence['tenant_id']!r} authorizedTenant={expected_slot_tenant}",
                 "scope-authorization",
             ):
                 return False
@@ -6835,24 +7000,61 @@ class JourneyRunner:
         evidence = self.authorization_event(
             "exporter", correlation_id, expected_authorization(read_step)
         )
+        export_corr = self.result.correlation_ids.get("export_evidence_package", "")
+        before_home = _as_dict(self.result.captured.get("exporter_read"))
+        before_foreign = _as_dict(self.result.captured.get("foreign_exporter_read"))
+        home_ledger, home_ledger_reasons = self._verify_retained_ledger_state(
+            export_corr,
+            observer_slot="exporter",
+            expected_tenant_id=self.scope.tenant_id,
+            expected_match_count=1,
+            expected_export_ids=[export_id],
+            expected_retained_count=int(before_home.get("tenant_retained_count", -1)) + 1,
+            forbid_digest=before_home.get("tenant_retained_digest"),
+            label="export-readback-home-ledger",
+        )
+        foreign_ledger, foreign_ledger_reasons = self._verify_retained_ledger_state(
+            export_corr,
+            observer_slot="foreign_exporter",
+            expected_tenant_id=self.scope.foreign_tenant_id,
+            expected_match_count=0,
+            expected_export_ids=[],
+            expected_retained_count=before_foreign.get("tenant_retained_count"),
+            expected_digest=before_foreign.get("tenant_retained_digest"),
+            label="export-readback-foreign-ledger",
+        )
+        foreign_audit, foreign_audit_reasons = self._verify_foreign_tenant_no_export_audit(
+            export_corr,
+            label="export-readback-foreign-audit",
+        )
         self.result.captured["exporter_readback"] = {
             "correlation_id": correlation_id,
             "count": len(exports),
             "export_id": export_id,
             "exports": copy.deepcopy(exports),
             "served_decision": evidence,
+            "home_ledger": home_ledger,
+            "foreign_ledger": foreign_ledger,
+            "foreign_audit": foreign_audit,
         }
         wrong_tenant = evidence is not None and evidence["tenant_id"] != self.scope.tenant_id
+        ledger_reasons = [
+            *home_ledger_reasons,
+            *foreign_ledger_reasons,
+            *foreign_audit_reasons,
+        ]
         return self.result.check(
             evidence is not None
             and not wrong_tenant
             and evidence["account_ref"] == self.scope.account_ids.get("exporter")
+            and not ledger_reasons
             and self.evidence_is_distinct(),
             "readback:exporter_served_decision",
             f"the allow decision for {correlation_id} must name the exporter, the tenant and "
             f"this read ({' '.join(expected_authorization(read_step))}), "
-            "and be neither an earlier read's decision nor a write's",
-            "tenant-isolation" if wrong_tenant else "durable-readback",
+            "and be neither an earlier read's decision nor a write's"
+            + (f" reasons={'; '.join(ledger_reasons)}" if ledger_reasons else ""),
+            "tenant-isolation" if (wrong_tenant or foreign_ledger_reasons or foreign_audit_reasons) else "durable-readback",
         )
 
     def ui_ready(self) -> bool:
@@ -6941,33 +7143,168 @@ class JourneyRunner:
             return None, reasons
         return matched, reasons
 
-    def _verify_canonical_sources_unchanged(self, label: str) -> tuple[bool, str | None, list[str]]:
+    def _verify_retained_ledger_state(
+        self,
+        correlation_id: str,
+        *,
+        observer_slot: str,
+        expected_tenant_id: str,
+        expected_match_count: int,
+        expected_export_ids: list[str],
+        expected_retained_count: Any,
+        expected_digest: str | None = None,
+        forbid_digest: str | None = None,
+        label: str,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Verify tenant-scoped retained export ledger state; never treat non-200 as zero."""
+        path = f"{V1}/audit/evidence/ledger?{urllib.parse.urlencode({'correlation_id': correlation_id})}"
+        resp, _ = self.send(
+            Step("read_evidence_ledger", "GET", path, actor=observer_slot),
+            actor=observer_slot,
+            label=label,
+        )
+        payload = resp.payload if not resp.failed else {}
+        proof: dict[str, Any] = {
+            "status": resp.status,
+            "tenant_id": _canonical_uuid(payload.get("tenant_id")),
+            "correlation_id": payload.get("correlation_id"),
+            "correlation_match_count": payload.get("correlation_match_count"),
+            "correlation_export_ids": (
+                list(payload["correlation_export_ids"])
+                if isinstance(payload.get("correlation_export_ids"), list)
+                else None
+            ),
+            "tenant_retained_count": payload.get("tenant_retained_count"),
+            "tenant_retained_digest": payload.get("tenant_retained_digest"),
+        }
+        reasons: list[str] = []
+        if resp.failed or resp.status != 200:
+            return proof, [f"{label}:ledger_unreadable(status={resp.status})"]
+        if proof["tenant_id"] != expected_tenant_id:
+            reasons.append(f"{label}:ledger_tenant_mismatch")
+        if proof["correlation_id"] != correlation_id:
+            reasons.append(f"{label}:ledger_correlation_mismatch")
+        if (
+            type(proof["correlation_match_count"]) is not int
+            or proof["correlation_match_count"] != expected_match_count
+        ):
+            reasons.append(
+                f"{label}:ledger_correlation_match_count={proof['correlation_match_count']!r}"
+            )
+        if proof["correlation_export_ids"] != expected_export_ids:
+            reasons.append(
+                f"{label}:ledger_correlation_export_ids={proof['correlation_export_ids']!r}"
+            )
+        if (
+            type(expected_retained_count) is not int
+            or type(proof["tenant_retained_count"]) is not int
+            or proof["tenant_retained_count"] != expected_retained_count
+        ):
+            reasons.append(
+                f"{label}:ledger_retained_count={proof['tenant_retained_count']!r}(expected={expected_retained_count!r})"
+            )
+        digest = proof["tenant_retained_digest"]
+        if not isinstance(digest, str) or not HEX64_PATTERN.fullmatch(digest):
+            reasons.append(f"{label}:ledger_digest_invalid")
+        else:
+            if expected_digest is not None and digest != expected_digest:
+                reasons.append(f"{label}:ledger_digest_changed")
+            if forbid_digest is not None and digest == forbid_digest:
+                reasons.append(f"{label}:ledger_digest_unchanged")
+        return proof, reasons
+
+    def _verify_foreign_tenant_no_export_audit(
+        self,
+        correlation_id: str,
+        *,
+        label: str,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Verify foreign-tenant audit trail has zero export or allow events for ``correlation_id``."""
+        ev_resp, events = self.audit_events("foreign_exporter", correlation_id)
+        proof: dict[str, Any] = {
+            "status": ev_resp.status,
+            "tenant_id": self.scope.foreign_tenant_id,
+            "correlation_id": correlation_id,
+            "export_audit_event_count": None,
+            "foreign_allow_event_count": None,
+        }
+        if ev_resp.failed or ev_resp.status != 200:
+            return proof, [f"{label}:foreign_audit_events_unreadable(status={ev_resp.status})"]
+        reasons: list[str] = []
+        if any(
+            _canonical_uuid(_as_dict(ev.get("metadata")).get("tenant_id"))
+            != self.scope.foreign_tenant_id
+            for ev in events
+        ):
+            reasons.append(f"{label}:foreign_audit_tenant_mismatch")
+        export_events = [
+            ev for ev in events if ev.get("event_type") == "audit.evidence_export.v1"
+        ]
+        allow_events = [
+            ev
+            for ev in events
+            if ev.get("event_type") == SECURITY_EVENT_TYPE
+            and _event_outcome(ev) == "allow"
+            and decision_authorizes(ev.get("action"), ev.get("resource"), ("export", "audit"))
+        ]
+        proof["export_audit_event_count"] = len(export_events)
+        proof["foreign_allow_event_count"] = len(allow_events)
+        if export_events:
+            reasons.append(
+                f"{label}:unexpected_foreign_export_audit_events(count={len(export_events)})"
+            )
+        if allow_events:
+            reasons.append(
+                f"{label}:unexpected_foreign_export_allow_events(count={len(allow_events)})"
+            )
+        return proof, reasons
+
+    def _verify_canonical_sources_unchanged(
+        self,
+        label: str,
+        *,
+        observer_slot: str = "exporter",
+        step_name: str = "read_evidence_sources",
+        expected_tenant_id: str | None = None,
+        expected_decision_id: str | None = None,
+        forbidden_decision_id: str | None = None,
+        expected_capture_key: str = "exporter_read",
+    ) -> tuple[bool, str | None, list[str]]:
         """Confirm durable canonical sources stay tenant-scoped and unchanged after refusal."""
         sources_step = next(
-            (step for step in self.spec.extra_reads if step.name == "read_evidence_sources"),
+            (step for step in self.spec.extra_reads if step.name == step_name),
             None,
         )
         if sources_step is None:
             return False, None, [f"{label}:missing_sources_step"]
-        resp, _ = self.send(sources_step, actor="exporter", label=label)
+        resp, _ = self.send(sources_step, actor=observer_slot, label=label)
         if resp.failed or resp.status != 200:
             return False, None, [f"{label}:sources_unreadable(status={resp.status})"]
         payload = resp.payload
-        if _payload_tenant_mismatch(payload, self.scope.tenant_id):
+        target_tenant = expected_tenant_id or self.scope.tenant_id
+        if _payload_tenant_mismatch(payload, target_tenant):
             return False, None, [f"{label}:sources_foreign_tenant"]
         sources = payload.get("sources")
         if not _object_rows(sources):
             return False, None, [f"{label}:sources_not_object_rows"]
-        foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
-        if foreign_decision_id and any(
-            row.get("decision_id") == foreign_decision_id for row in sources
+        hidden_decision_id = (
+            forbidden_decision_id
+            if forbidden_decision_id is not None
+            else self.scope.foreign.get("evidence_decision_id")
+        )
+        if hidden_decision_id and any(
+            row.get("decision_id") == hidden_decision_id for row in sources
         ):
             return False, None, [f"{label}:foreign_decision_visible_in_sources"]
-        expected_read = _as_dict(self.result.captured.get("exporter_read"))
-        decision_id = self.scope.records.get("evidence_decision_id")
+        expected_read = _as_dict(self.result.captured.get(expected_capture_key))
+        decision_id = (
+            expected_decision_id
+            if expected_decision_id is not None
+            else self.scope.records.get("evidence_decision_id")
+        )
         matched = [row for row in sources if row.get("decision_id") == decision_id]
         if len(matched) != 1:
-            return False, None, [f"{label}:home_decision_source_count={len(matched)}"]
+            return False, None, [f"{label}:decision_source_count={len(matched)}"]
         src = matched[0]
         if (
             src.get("decision_version") != expected_read.get("decision_version")
@@ -6975,7 +7312,7 @@ class JourneyRunner:
             or not isinstance(src.get("source_digest"), str)
             or not HEX64_PATTERN.fullmatch(src["source_digest"])
         ):
-            return False, None, [f"{label}:home_decision_source_changed"]
+            return False, None, [f"{label}:decision_source_changed"]
         return True, src["source_digest"], []
 
     def probe_decision_role_export_denied(self, before: Mapping[str, Any]) -> bool:
@@ -7060,12 +7397,31 @@ class JourneyRunner:
         )
         reasons.extend(canonical_audit_reasons)
         reasons.extend(legacy_audit_reasons)
-        snap, _ = self.send(self.spec.readback, actor="primary", label="decision-export-denied-snapshot")
-        primary_exports_resp, _ = self.send(
-            grant_step(self.spec, "exporter"),
-            actor="primary",
-            label="decision-export-denied-primary-exports",
+        before_home = _as_dict(self.result.captured.get("exporter_read"))
+        before_exports = before_home.get("exports")
+        canonical_ledger, canonical_ledger_reasons = self._verify_retained_ledger_state(
+            canonical_corr,
+            observer_slot="exporter",
+            expected_tenant_id=self.scope.tenant_id,
+            expected_match_count=0,
+            expected_export_ids=[],
+            expected_retained_count=before_home.get("tenant_retained_count"),
+            expected_digest=before_home.get("tenant_retained_digest"),
+            label="canonical-ledger",
         )
+        legacy_ledger, legacy_ledger_reasons = self._verify_retained_ledger_state(
+            legacy_corr,
+            observer_slot="exporter",
+            expected_tenant_id=self.scope.tenant_id,
+            expected_match_count=0,
+            expected_export_ids=[],
+            expected_retained_count=before_home.get("tenant_retained_count"),
+            expected_digest=before_home.get("tenant_retained_digest"),
+            label="legacy-ledger",
+        )
+        reasons.extend(canonical_ledger_reasons)
+        reasons.extend(legacy_ledger_reasons)
+        snap, _ = self.send(self.spec.readback, actor="primary", label="decision-export-denied-snapshot")
         exports_resp, _ = self.send(
             grant_step(self.spec, "exporter"),
             actor="exporter",
@@ -7075,29 +7431,11 @@ class JourneyRunner:
             "decision-export-denied-sources"
         )
         reasons.extend(source_reasons)
-        before_exports = _as_dict(self.result.captured.get("exporter_read")).get("exports")
-        exports_rows = exports_resp.payload.get("exports") if not exports_resp.failed else None
-        primary_exports_rows = (
-            primary_exports_resp.payload.get("exports")
-            if not primary_exports_resp.failed and primary_exports_resp.status == 200
+        exports_rows = (
+            exports_resp.payload.get("exports")
+            if not exports_resp.failed and exports_resp.status == 200
             else None
         )
-        primary_exports_clean = (
-            not primary_exports_resp.failed
-            and (
-                (
-                    primary_exports_resp.status == 200
-                    and _object_rows(primary_exports_rows)
-                    and len(primary_exports_rows) == 0
-                )
-                or primary_exports_resp.status in DENIED_STATUSES
-            )
-        )
-        if not primary_exports_clean:
-            reasons.append(
-                f"refused_actor_exports_not_clean(status={primary_exports_resp.status},"
-                f"count={len(primary_exports_rows) if isinstance(primary_exports_rows, list) else 'invalid'})"
-            )
         snap_unchanged = (
             not snap.failed
             and snap.status == 200
@@ -7111,28 +7449,32 @@ class JourneyRunner:
         exporter_exports_unchanged = (
             not exports_resp.failed
             and exports_resp.status == 200
+            and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
             and _object_rows(exports_rows)
             and exports_rows == before_exports
         )
         if not exporter_exports_unchanged:
-            reasons.append("exporter_exports_changed")
+            reasons.append(f"exporter_exports_changed(status={exports_resp.status})")
         self.result.captured["decision_role_export_denied"] = {
             "canonical": (
-                {**canonical_audit, "status": canonical_resp.status}
+                {**canonical_audit, "status": canonical_resp.status, "ledger": canonical_ledger}
                 if canonical_audit is not None
-                else {"correlation_id": canonical_corr, "status": canonical_resp.status}
+                else {
+                    "correlation_id": canonical_corr,
+                    "status": canonical_resp.status,
+                    "ledger": canonical_ledger,
+                }
             ),
             "legacy": (
-                {**legacy_audit, "status": legacy_resp.status}
+                {**legacy_audit, "status": legacy_resp.status, "ledger": legacy_ledger}
                 if legacy_audit is not None
-                else {"correlation_id": legacy_corr, "status": legacy_resp.status}
+                else {
+                    "correlation_id": legacy_corr,
+                    "status": legacy_resp.status,
+                    "ledger": legacy_ledger,
+                }
             ),
-            "refused_actor_exports_status": primary_exports_resp.status,
-            "refused_actor_exports_count": (
-                len(primary_exports_rows)
-                if primary_exports_resp.status == 200 and _object_rows(primary_exports_rows)
-                else (0 if primary_exports_resp.status in DENIED_STATUSES else None)
-            ),
+            "exporter_exports_status": exports_resp.status,
             "exporter_exports_count": (
                 len(exports_rows) if _object_rows(exports_rows) else None
             ),
@@ -7150,8 +7492,9 @@ class JourneyRunner:
             and legacy_audit is not None
             and not canonical_audit_reasons
             and not legacy_audit_reasons
+            and not canonical_ledger_reasons
+            and not legacy_ledger_reasons
             and snap_unchanged
-            and primary_exports_clean
             and exporter_exports_unchanged
             and sources_ok
             and distinct_ok
@@ -7162,7 +7505,7 @@ class JourneyRunner:
             "negative:decision_role_export_denied",
             (
                 f"canonical={canonical_resp.status} legacy={legacy_resp.status} "
-                f"(expected 401/403) stateAndExportsUnchanged={snap_unchanged and primary_exports_clean and exporter_exports_unchanged}"
+                f"(expected 401/403) stateAndExportsUnchanged={snap_unchanged and exporter_exports_unchanged}"
                 + (f" reasons={'; '.join(reasons)}" if reasons else "")
             ),
             "authorization",
@@ -7176,6 +7519,7 @@ class JourneyRunner:
         )
         if export_step is None:
             return True
+        home_decision_id = self.scope.records.get("evidence_decision_id")
         foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
         probe_step = Step(
             name=export_step.name,
@@ -7205,17 +7549,73 @@ class JourneyRunner:
             label="cross-tenant",
         )
         reasons.extend(cross_audit_reasons)
+        before_home = _as_dict(self.result.captured.get("exporter_read"))
+        before_foreign = _as_dict(self.result.captured.get("foreign_exporter_read"))
+        home_ledger, home_ledger_reasons = self._verify_retained_ledger_state(
+            cross_corr,
+            observer_slot="exporter",
+            expected_tenant_id=self.scope.tenant_id,
+            expected_match_count=0,
+            expected_export_ids=[],
+            expected_retained_count=before_home.get("tenant_retained_count"),
+            expected_digest=before_home.get("tenant_retained_digest"),
+            label="cross-tenant-home-ledger",
+        )
+        foreign_audit, foreign_audit_reasons = self._verify_foreign_tenant_no_export_audit(
+            cross_corr,
+            label="cross-tenant-foreign-audit",
+        )
+        foreign_ledger, foreign_ledger_reasons = self._verify_retained_ledger_state(
+            cross_corr,
+            observer_slot="foreign_exporter",
+            expected_tenant_id=self.scope.foreign_tenant_id,
+            expected_match_count=0,
+            expected_export_ids=[],
+            expected_retained_count=before_foreign.get("tenant_retained_count"),
+            expected_digest=before_foreign.get("tenant_retained_digest"),
+            label="cross-tenant-foreign-ledger",
+        )
+        reasons.extend(home_ledger_reasons)
+        reasons.extend(foreign_audit_reasons)
+        reasons.extend(foreign_ledger_reasons)
         exports_resp, _ = self.send(
             grant_step(self.spec, "exporter"),
             actor="exporter",
             label="cross-tenant-export-readback",
         )
+        foreign_exports_resp, _ = self.send(
+            grant_step(self.spec, "foreign_exporter"),
+            actor="foreign_exporter",
+            label="cross-tenant-foreign-export-readback",
+        )
         sources_ok, source_digest, source_reasons = self._verify_canonical_sources_unchanged(
             "cross-tenant-export-sources"
         )
+        foreign_sources_ok, foreign_source_digest, foreign_source_reasons = (
+            self._verify_canonical_sources_unchanged(
+                "cross-tenant-foreign-export-sources",
+                observer_slot="foreign_exporter",
+                step_name="read_foreign_evidence_sources",
+                expected_tenant_id=self.scope.foreign_tenant_id,
+                expected_decision_id=foreign_decision_id,
+                forbidden_decision_id=home_decision_id,
+                expected_capture_key="foreign_exporter_read",
+            )
+        )
         reasons.extend(source_reasons)
-        before_exports = _as_dict(self.result.captured.get("exporter_read")).get("exports")
-        exports_rows = exports_resp.payload.get("exports") if not exports_resp.failed else None
+        reasons.extend(foreign_source_reasons)
+        before_exports = before_home.get("exports")
+        before_foreign_exports = before_foreign.get("exports")
+        exports_rows = (
+            exports_resp.payload.get("exports")
+            if not exports_resp.failed and exports_resp.status == 200
+            else None
+        )
+        foreign_exports_rows = (
+            foreign_exports_resp.payload.get("exports")
+            if not foreign_exports_resp.failed and foreign_exports_resp.status == 200
+            else None
+        )
         foreign_row_present = _object_rows(exports_rows) and any(
             row.get("decision_id") == foreign_decision_id for row in exports_rows
         )
@@ -7224,29 +7624,45 @@ class JourneyRunner:
         unchanged = (
             not exports_resp.failed
             and exports_resp.status == 200
+            and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
             and _object_rows(exports_rows)
             and exports_rows == before_exports
             and not foreign_row_present
         )
         if not unchanged:
-            reasons.append("exporter_exports_changed")
-        self.result.captured["cross_tenant_export_denied"] = (
-            {
-                **cross_audit,
-                "decision_id": foreign_decision_id,
-                "status": response.status,
-                "exporter_exports_count": len(exports_rows) if _object_rows(exports_rows) else None,
-                "source_digest": source_digest,
-            }
-            if cross_audit is not None
-            else {
-                "correlation_id": cross_corr,
-                "decision_id": foreign_decision_id,
-                "status": response.status,
-                "exporter_exports_count": len(exports_rows) if _object_rows(exports_rows) else None,
-                "source_digest": source_digest,
-            }
+            reasons.append(f"exporter_exports_changed(status={exports_resp.status})")
+        foreign_unchanged = (
+            not foreign_exports_resp.failed
+            and foreign_exports_resp.status == 200
+            and not _payload_tenant_mismatch(
+                foreign_exports_resp.payload, self.scope.foreign_tenant_id
+            )
+            and _object_rows(foreign_exports_rows)
+            and foreign_exports_rows == before_foreign_exports
         )
+        if not foreign_unchanged:
+            reasons.append(f"foreign_exports_changed(status={foreign_exports_resp.status})")
+        base_proof = (
+            {**cross_audit}
+            if cross_audit is not None
+            else {"correlation_id": cross_corr}
+        )
+        self.result.captured["cross_tenant_export_denied"] = {
+            **base_proof,
+            "decision_id": foreign_decision_id,
+            "status": response.status,
+            "exporter_exports_status": exports_resp.status,
+            "exporter_exports_count": len(exports_rows) if _object_rows(exports_rows) else None,
+            "source_digest": source_digest,
+            "home_ledger": home_ledger,
+            "foreign_audit": foreign_audit,
+            "foreign_ledger": foreign_ledger,
+            "foreign_exports_status": foreign_exports_resp.status,
+            "foreign_exports_count": (
+                len(foreign_exports_rows) if _object_rows(foreign_exports_rows) else None
+            ),
+            "foreign_source_digest": foreign_source_digest,
+        }
         distinct_ok = self.evidence_is_distinct()
         if not distinct_ok:
             reasons.append("refusal_audit_identities_not_distinct")
@@ -7255,15 +7671,20 @@ class JourneyRunner:
             and not leaked
             and cross_audit is not None
             and not cross_audit_reasons
+            and not home_ledger_reasons
+            and not foreign_audit_reasons
+            and not foreign_ledger_reasons
             and unchanged
+            and foreign_unchanged
             and sources_ok
+            and foreign_sources_ok
             and distinct_ok
         )
         self.result.negative_probes["cross_tenant_export_denied"] = ok
         return self.result.check(
             ok,
             "negative:cross_tenant_export_denied",
-            f"status={response.status} (expected 403/404/422) exportsUnchanged={unchanged}"
+            f"status={response.status} (expected 403/404/422) exportsUnchanged={unchanged and foreign_unchanged}"
             + (f" reasons={'; '.join(reasons)}" if reasons else ""),
             "tenant-isolation",
         )
@@ -10216,7 +10637,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
     scope = _as_dict(entry.get("scope"))
     (
         scope_tenant,
-        _scope_foreign_tenant,
+        scope_foreign_tenant,
         scope_actors,
         scope_account_ids,
         records,
@@ -10621,7 +11042,21 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         if not export_bound or not export_audit_bound:
             problems.append("canonical governance audit evidence export/exporter/audit binding missing")
         exporter_grant = _as_dict(_as_dict(actor.get("verified_grants")).get("exporter"))
+        foreign_exporter_grant = _as_dict(
+            _as_dict(actor.get("verified_grants")).get("foreign_exporter")
+        )
+        foreign_exporter_read = _as_dict(captures.get("foreign_exporter_read"))
+        before_foreign_exports = foreign_exporter_read.get("exports")
+        before_home_count = exporter_read.get("tenant_retained_count")
+        before_home_digest = exporter_read.get("tenant_retained_digest")
+        before_foreign_count = foreign_exporter_read.get("tenant_retained_count")
+        before_foreign_digest = foreign_exporter_read.get("tenant_retained_digest")
+        foreign_decision_id = _as_dict(scope.get("foreign_records")).get("evidence_decision_id")
         exporter_rb_decision = _as_dict(exporter_readback.get("served_decision"))
+        export_corr = correlation_ids.get("export_evidence_package")
+        rb_home_ledger = _as_dict(exporter_readback.get("home_ledger"))
+        rb_foreign_ledger = _as_dict(exporter_readback.get("foreign_ledger"))
+        rb_foreign_audit = _as_dict(exporter_readback.get("foreign_audit"))
         exporter_views_ok = (
             _object_rows(before_exports)
             and _object_rows(after_exports)
@@ -10634,6 +11069,26 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and exporter_read.get("decision_version") == expected_export.get("expected_decision_version")
             and isinstance(exporter_read.get("source_digest"), str)
             and bool(HEX64_PATTERN.fullmatch(exporter_read["source_digest"]))
+            and _nonempty_str(exporter_read.get("ledger_correlation_id"))
+            and type(before_home_count) is int
+            and before_home_count >= 0
+            and isinstance(before_home_digest, str)
+            and bool(HEX64_PATTERN.fullmatch(before_home_digest))
+            and _object_rows(before_foreign_exports)
+            and type(foreign_exporter_read.get("count")) is int
+            and foreign_exporter_read.get("count") == len(before_foreign_exports)
+            and _nonempty_str(foreign_exporter_read.get("correlation_id"))
+            and foreign_exporter_read.get("correlation_id")
+            == foreign_exporter_grant.get("correlation_id")
+            and _nonempty_str(foreign_exporter_read.get("sources_correlation_id"))
+            and foreign_exporter_read.get("decision_id") == foreign_decision_id
+            and isinstance(foreign_exporter_read.get("source_digest"), str)
+            and bool(HEX64_PATTERN.fullmatch(foreign_exporter_read["source_digest"]))
+            and _nonempty_str(foreign_exporter_read.get("ledger_correlation_id"))
+            and type(before_foreign_count) is int
+            and before_foreign_count >= 0
+            and isinstance(before_foreign_digest, str)
+            and bool(HEX64_PATTERN.fullmatch(before_foreign_digest))
             and type(exporter_readback.get("count")) is int
             and exporter_readback.get("count") == len(after_exports)
             and len(after_exports) == len(before_exports) + 1
@@ -10660,6 +11115,36 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 exporter_rb_decision.get("resource"),
                 expected_authorization(grant_step(spec, "exporter")),
             )
+            and rb_home_ledger.get("status") == 200
+            and scope_tenant is not None
+            and rb_home_ledger.get("tenant_id") == scope_tenant
+            and _nonempty_str(export_corr)
+            and rb_home_ledger.get("correlation_id") == export_corr
+            and type(rb_home_ledger.get("correlation_match_count")) is int
+            and rb_home_ledger.get("correlation_match_count") == 1
+            and rb_home_ledger.get("correlation_export_ids") == [export_id]
+            and type(rb_home_ledger.get("tenant_retained_count")) is int
+            and rb_home_ledger.get("tenant_retained_count") == before_home_count + 1
+            and isinstance(rb_home_ledger.get("tenant_retained_digest"), str)
+            and bool(HEX64_PATTERN.fullmatch(rb_home_ledger["tenant_retained_digest"]))
+            and rb_home_ledger["tenant_retained_digest"] != before_home_digest
+            and rb_foreign_ledger.get("status") == 200
+            and scope_foreign_tenant is not None
+            and rb_foreign_ledger.get("tenant_id") == scope_foreign_tenant
+            and rb_foreign_ledger.get("correlation_id") == export_corr
+            and type(rb_foreign_ledger.get("correlation_match_count")) is int
+            and rb_foreign_ledger.get("correlation_match_count") == 0
+            and rb_foreign_ledger.get("correlation_export_ids") == []
+            and type(rb_foreign_ledger.get("tenant_retained_count")) is int
+            and rb_foreign_ledger.get("tenant_retained_count") == before_foreign_count
+            and rb_foreign_ledger.get("tenant_retained_digest") == before_foreign_digest
+            and rb_foreign_audit.get("status") == 200
+            and rb_foreign_audit.get("tenant_id") == scope_foreign_tenant
+            and rb_foreign_audit.get("correlation_id") == export_corr
+            and type(rb_foreign_audit.get("export_audit_event_count")) is int
+            and rb_foreign_audit.get("export_audit_event_count") == 0
+            and type(rb_foreign_audit.get("foreign_allow_event_count")) is int
+            and rb_foreign_audit.get("foreign_allow_event_count") == 0
         )
         if not exporter_views_ok:
             problems.append("exporter's own canonical evidence exports readback missing or different")
@@ -11250,12 +11735,13 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         problems.append("denied actor unexpectedly holds a served grant")
     for slot in spec.granted_actors:
         grant = _as_dict(grants.get(slot))
+        expected_slot_tenant = _slot_expected_tenant(scope_tenant, scope_foreign_tenant, slot)
         if (
             not _nonempty_str(grant.get("event_id"))
             or not _nonempty_str(grant.get("correlation_id"))
             or grant.get("outcome") != "allow"
-            or scope_tenant is None
-            or grant.get("tenant_id") != scope_tenant
+            or expected_slot_tenant is None
+            or grant.get("tenant_id") != expected_slot_tenant
             or _canonical_uuid(grant.get("account_ref")) is None
             or _canonical_uuid(grant.get("account_ref")) != scope_account_ids.get(slot)
             or not decision_authorizes(
@@ -11303,28 +11789,38 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         if probes.get("cross_tenant_export_denied") is not True:
             problems.append("negative probe cross_tenant_export_denied not proven")
         exporter_read = _as_dict(captures.get("exporter_read"))
+        foreign_exporter_read = _as_dict(captures.get("foreign_exporter_read"))
         before_exports = exporter_read.get("exports")
+        before_foreign_exports = foreign_exporter_read.get("exports")
         expected_source_digest = exporter_read.get("source_digest")
+        expected_foreign_source_digest = foreign_exporter_read.get("source_digest")
+        before_home_retained_count = exporter_read.get("tenant_retained_count")
+        before_home_retained_digest = exporter_read.get("tenant_retained_digest")
+        before_foreign_retained_count = foreign_exporter_read.get("tenant_retained_count")
+        before_foreign_retained_digest = foreign_exporter_read.get("tenant_retained_digest")
         foreign_decision_id = _as_dict(scope.get("foreign_records")).get("evidence_decision_id")
         write_corr_set = {value for value in write_correlations if _nonempty_str(value)}
         refusal_decision = _as_dict(captures.get("decision_role_export_denied"))
         decision_refusal_ok = (
             isinstance(refusal_decision.get("canonical"), dict)
             and isinstance(refusal_decision.get("legacy"), dict)
-            and refusal_decision.get("refused_actor_exports_status") in ({200} | DENIED_STATUSES)
-            and type(refusal_decision.get("refused_actor_exports_count")) is int
-            and refusal_decision.get("refused_actor_exports_count") == 0
+            and refusal_decision.get("exporter_exports_status") == 200
             and _object_rows(before_exports)
             and type(refusal_decision.get("exporter_exports_count")) is int
             and refusal_decision.get("exporter_exports_count") == len(before_exports)
             and _nonempty_str(expected_source_digest)
             and refusal_decision.get("source_digest") == expected_source_digest
+            and type(before_home_retained_count) is int
+            and before_home_retained_count >= 0
+            and isinstance(before_home_retained_digest, str)
+            and bool(HEX64_PATTERN.fullmatch(before_home_retained_digest))
         )
         for kind, corr_key in (
             ("canonical", "decision_role_export_denied_canonical"),
             ("legacy", "decision_role_export_denied_legacy"),
         ):
             proof = _as_dict(refusal_decision.get(kind))
+            proof_ledger = _as_dict(proof.get("ledger"))
             corr_val = correlation_ids.get(corr_key)
             decision_refusal_ok = decision_refusal_ok and (
                 _nonempty_str(corr_val)
@@ -11344,11 +11840,23 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and proof.get("tenant_id") == scope_tenant
                 and type(proof.get("export_audit_event_count")) is int
                 and proof.get("export_audit_event_count") == 0
+                and proof_ledger.get("status") == 200
+                and proof_ledger.get("tenant_id") == scope_tenant
+                and proof_ledger.get("correlation_id") == corr_val
+                and type(proof_ledger.get("correlation_match_count")) is int
+                and proof_ledger.get("correlation_match_count") == 0
+                and proof_ledger.get("correlation_export_ids") == []
+                and type(proof_ledger.get("tenant_retained_count")) is int
+                and proof_ledger.get("tenant_retained_count") == before_home_retained_count
+                and proof_ledger.get("tenant_retained_digest") == before_home_retained_digest
             )
         if not decision_refusal_ok:
             problems.append("decision role export refusal audit/source proof missing or invalid")
         cross_proof = _as_dict(captures.get("cross_tenant_export_denied"))
         cross_corr_val = correlation_ids.get("cross_tenant_export_denied")
+        cross_home_ledger = _as_dict(cross_proof.get("home_ledger"))
+        cross_foreign_audit = _as_dict(cross_proof.get("foreign_audit"))
+        cross_foreign_ledger = _as_dict(cross_proof.get("foreign_ledger"))
         cross_refusal_ok = (
             _nonempty_str(cross_corr_val)
             and cross_corr_val not in write_corr_set
@@ -11369,11 +11877,46 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and cross_proof.get("tenant_id") == scope_tenant
             and type(cross_proof.get("export_audit_event_count")) is int
             and cross_proof.get("export_audit_event_count") == 0
+            and cross_proof.get("exporter_exports_status") == 200
             and _object_rows(before_exports)
             and type(cross_proof.get("exporter_exports_count")) is int
             and cross_proof.get("exporter_exports_count") == len(before_exports)
             and _nonempty_str(expected_source_digest)
             and cross_proof.get("source_digest") == expected_source_digest
+            and cross_home_ledger.get("status") == 200
+            and cross_home_ledger.get("tenant_id") == scope_tenant
+            and cross_home_ledger.get("correlation_id") == cross_corr_val
+            and type(cross_home_ledger.get("correlation_match_count")) is int
+            and cross_home_ledger.get("correlation_match_count") == 0
+            and cross_home_ledger.get("correlation_export_ids") == []
+            and type(before_home_retained_count) is int
+            and type(cross_home_ledger.get("tenant_retained_count")) is int
+            and cross_home_ledger.get("tenant_retained_count") == before_home_retained_count
+            and cross_home_ledger.get("tenant_retained_digest") == before_home_retained_digest
+            and cross_foreign_audit.get("status") == 200
+            and scope_foreign_tenant is not None
+            and cross_foreign_audit.get("tenant_id") == scope_foreign_tenant
+            and cross_foreign_audit.get("correlation_id") == cross_corr_val
+            and type(cross_foreign_audit.get("export_audit_event_count")) is int
+            and cross_foreign_audit.get("export_audit_event_count") == 0
+            and type(cross_foreign_audit.get("foreign_allow_event_count")) is int
+            and cross_foreign_audit.get("foreign_allow_event_count") == 0
+            and cross_foreign_ledger.get("status") == 200
+            and cross_foreign_ledger.get("tenant_id") == scope_foreign_tenant
+            and cross_foreign_ledger.get("correlation_id") == cross_corr_val
+            and type(cross_foreign_ledger.get("correlation_match_count")) is int
+            and cross_foreign_ledger.get("correlation_match_count") == 0
+            and cross_foreign_ledger.get("correlation_export_ids") == []
+            and type(before_foreign_retained_count) is int
+            and type(cross_foreign_ledger.get("tenant_retained_count")) is int
+            and cross_foreign_ledger.get("tenant_retained_count") == before_foreign_retained_count
+            and cross_foreign_ledger.get("tenant_retained_digest") == before_foreign_retained_digest
+            and cross_proof.get("foreign_exports_status") == 200
+            and _object_rows(before_foreign_exports)
+            and type(cross_proof.get("foreign_exports_count")) is int
+            and cross_proof.get("foreign_exports_count") == len(before_foreign_exports)
+            and _nonempty_str(expected_foreign_source_digest)
+            and cross_proof.get("foreign_source_digest") == expected_foreign_source_digest
         )
         if not cross_refusal_ok:
             problems.append("cross-tenant export refusal audit/source proof missing or invalid")

@@ -6223,7 +6223,7 @@ def test_runner_authorizations_are_what_the_product_records() -> None:
         if "approver" in spec.granted_actors:
             assert spec.readback.path == spec.read.path
             assert spec.readback.authorization == spec.read.authorization
-    assert len(seen) == 6 + 4 + 10  # reads, extra reads, writes
+    assert len(seen) == 6 + 8 + 10  # reads, extra reads, writes
 
 
 def test_policy_probe_authorization_is_what_the_product_records() -> None:
@@ -8843,14 +8843,20 @@ def test_simulated_seven_role_invitation_verification_cannot_claim_full_acceptan
                 "preflight:simulated_tenant": "scope-authorization",
                 "actor:exporter_invitation_provenance": "business-role",
                 "actor:exporter_store_scope": "scope-authorization",
+                "actor:foreign_exporter_invitation_provenance": "business-role",
+                "actor:foreign_exporter_store_scope": "scope-authorization",
                 "preflight:business_invitation": "business-role",
                 "preflight:business_store_scope": "scope-authorization",
             }
             for slot in ("primary", "denied"):
                 assert row["actor"]["invitation_provenance"][slot]["status"] == "VERIFIED"
                 assert row["actor"]["invitation_provenance"][slot]["evidence_class"] == "SIMULATED"
-            assert row["actor"]["invitation_provenance"]["exporter"]["status"] == "FAILED"
-            assert "disallowed_business_role" in row["actor"]["invitation_provenance"]["exporter"]["failures"]
+            for slot in ("exporter", "foreign_exporter"):
+                assert row["actor"]["invitation_provenance"][slot]["status"] == "FAILED"
+                assert (
+                    "disallowed_business_role"
+                    in row["actor"]["invitation_provenance"][slot]["failures"]
+                )
             continue
         assert fixtures.blockers(receipt, jid) == {
             "preflight:simulated_isolation": "release",
@@ -8933,11 +8939,22 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "decision_refusal_outcome_allow",
         "decision_refusal_export_audit_nonzero",
         "decision_refusal_authz_event_reused",
-        "decision_refusal_refused_actor_exports_nonzero",
+        "decision_refusal_ledger_match_nonzero",
+        "decision_refusal_ledger_digest_changed",
+        "decision_refusal_ledger_status_403",
+        "decision_refusal_exporter_exports_status_403",
         "cross_refusal_proof_missing",
         "cross_refusal_decision_id_altered",
         "cross_refusal_export_audit_nonzero",
         "cross_refusal_correlation_reused",
+        "cross_refusal_home_ledger_match_nonzero",
+        "cross_refusal_foreign_ledger_match_nonzero",
+        "cross_refusal_foreign_ledger_digest_changed",
+        "cross_refusal_foreign_audit_export_nonzero",
+        "cross_refusal_foreign_audit_status_403",
+        "cross_refusal_foreign_exports_status_403",
+        "exporter_readback_home_ledger_count_mismatch",
+        "exporter_readback_foreign_ledger_digest_changed",
     ],
 )
 def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
@@ -8981,8 +8998,14 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
     elif fault == "decision_refusal_authz_event_reused":
         reused = gov["actor"]["verified_grants"]["exporter"]["event_id"]
         gov["captured"]["decision_role_export_denied"]["canonical"]["authorization_event_id"] = reused
-    elif fault == "decision_refusal_refused_actor_exports_nonzero":
-        gov["captured"]["decision_role_export_denied"]["refused_actor_exports_count"] = 1
+    elif fault == "decision_refusal_ledger_match_nonzero":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["correlation_match_count"] = 1
+    elif fault == "decision_refusal_ledger_digest_changed":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["ledger"]["tenant_retained_digest"] = "0" * 64
+    elif fault == "decision_refusal_ledger_status_403":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["status"] = 403
+    elif fault == "decision_refusal_exporter_exports_status_403":
+        gov["captured"]["decision_role_export_denied"]["exporter_exports_status"] = 403
     elif fault == "cross_refusal_proof_missing":
         gov["captured"].pop("cross_tenant_export_denied")
     elif fault == "cross_refusal_decision_id_altered":
@@ -8993,6 +9016,22 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         reused_corr = gov["correlation_ids"]["export_evidence_package"]
         gov["correlation_ids"]["cross_tenant_export_denied"] = reused_corr
         gov["captured"]["cross_tenant_export_denied"]["correlation_id"] = reused_corr
+    elif fault == "cross_refusal_home_ledger_match_nonzero":
+        gov["captured"]["cross_tenant_export_denied"]["home_ledger"]["correlation_match_count"] = 1
+    elif fault == "cross_refusal_foreign_ledger_match_nonzero":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_ledger"]["correlation_match_count"] = 1
+    elif fault == "cross_refusal_foreign_ledger_digest_changed":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_ledger"]["tenant_retained_digest"] = "0" * 64
+    elif fault == "cross_refusal_foreign_audit_export_nonzero":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_audit"]["export_audit_event_count"] = 1
+    elif fault == "cross_refusal_foreign_audit_status_403":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_audit"]["status"] = 403
+    elif fault == "cross_refusal_foreign_exports_status_403":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_exports_status"] = 403
+    elif fault == "exporter_readback_home_ledger_count_mismatch":
+        gov["captured"]["exporter_readback"]["home_ledger"]["tenant_retained_count"] = 99
+    elif fault == "exporter_readback_foreign_ledger_digest_changed":
+        gov["captured"]["exporter_readback"]["foreign_ledger"]["tenant_retained_digest"] = "0" * 64
     else:
         gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "pdf"
     _resealed_refusal(receipt, "governance")
