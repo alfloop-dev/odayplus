@@ -60,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --depth=1 origin dev
-          git checkout FETCH_HEAD -- apps modules shared packages pipelines services models product_ops solver pyproject.toml uv.lock
+          git checkout FETCH_HEAD -- apps modules shared packages pipelines services models product_ops solver infra/vendor pyproject.toml uv.lock
           git checkout HEAD -- product_ops/data_platform/synthetic_source.py product_ops/data_platform/seed_sample_mongo.py
           product_sha=$(git rev-parse FETCH_HEAD)
           echo "ODP_RELEASE_COMMIT_SHA=$product_sha" >> "$GITHUB_ENV"
