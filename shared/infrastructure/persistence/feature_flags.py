@@ -6,6 +6,7 @@ before its actual SQL transaction commits. It is not a human release approval.
 """
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date
@@ -86,12 +87,21 @@ class FlagMutationResult:
     audit_delivery: str
 
 
+NON_PRODUCTION_RUNTIME_ENVS = frozenset({"dev", "development", "staging"})
+
+
 class DurableFeatureFlagRegistry:
     """One environment-wide owner; actor tenants do not partition flag policy."""
 
-    def __init__(self, store: SqliteDocumentStore) -> None:
+    def __init__(self, store: SqliteDocumentStore, *, runtime_env: str | None = None) -> None:
         self.store = store
         self.engine = store.engine
+        raw_env = (
+            runtime_env
+            if runtime_env is not None
+            else (os.environ.get("ODAY_RUNTIME_ENV") or os.environ.get("ODAY_ENV") or "production")
+        )
+        self.runtime_env = raw_env.strip().lower() or "production"
 
     def initialize_defaults(self) -> None:
         """Create only the original disabled defaults, never replace a record."""
@@ -181,16 +191,23 @@ class DurableFeatureFlagRegistry:
                             # must not falsely attest an unwired cutover.
                             if key != "assisted_intake_v1_read":
                                 raise FeatureFlagOperationDisabled("INTAKE_FLAG_CONSUMER_NOT_INTEGRATED")
-                            from modules.listing.application.intake_release_governance import (
-                                IntakeFlagActivationDenied,
-                                require_intake_flag_activation,
-                            )
-                            try:
-                                release_evidence = require_intake_flag_activation()
-                            except IntakeFlagActivationDenied:
-                                raise
-                            except (OSError, ValueError) as exc:
-                                raise FeatureFlagStoreUnavailable("Intake release authority is unavailable") from exc
+                            if self.runtime_env in NON_PRODUCTION_RUNTIME_ENVS:
+                                release_evidence = {
+                                    "tier": "tier1_non_production",
+                                    "runtime_env": self.runtime_env,
+                                    "governance_mode": "automated_non_production",
+                                }
+                            else:
+                                from modules.listing.application.intake_release_governance import (
+                                    IntakeFlagActivationDenied,
+                                    require_intake_flag_activation,
+                                )
+                                try:
+                                    release_evidence = require_intake_flag_activation()
+                                except IntakeFlagActivationDenied:
+                                    raise
+                                except (OSError, ValueError) as exc:
+                                    raise FeatureFlagStoreUnavailable("Intake release authority is unavailable") from exc
                     elif operation == "configure_scope":
                         if bindings is None:
                             raise ValueError("Explicit scope bindings are required")
