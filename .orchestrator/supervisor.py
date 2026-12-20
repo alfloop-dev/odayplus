@@ -4507,14 +4507,19 @@ def consume_human_continuation_approvals(
 
         task_id = str(task.get("id") or "").strip()
         consumed = dict(approval)
-        consumed.update(
-            {
-                "status": "consumed",
-                "consumed_at": now,
-                "consumed_by": "Orchestrator",
-                "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
-            }
-        )
+        consumed_updates: dict[str, Any] = {
+            "status": "consumed",
+            "consumed_at": now,
+            "consumed_by": "Orchestrator",
+            "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
+        }
+        if (
+            "task_event_version" in approval
+            and type(approval.get("task_event_version")) is int
+            and approval["task_event_version"] >= 0
+        ):
+            consumed_updates["consumed_task_event_version"] = approval["task_event_version"]
+        consumed.update(consumed_updates)
         history = task.get("human_continuation_approval_history")
         history = list(history) if isinstance(history, list) else []
         history.append(consumed)
@@ -4588,8 +4593,22 @@ def consume_human_continuation_approvals(
                 "nonce": approval.get("nonce"),
                 **(
                     {
+                        "task_event_version": approval["task_event_version"],
+                    }
+                    if "task_event_version" in approval
+                    else {}
+                ),
+                **(
+                    {
                         "consumed_at": approval.get("consumed_at"),
                         "consumed_by": approval.get("consumed_by"),
+                        **(
+                            {
+                                "consumed_task_event_version": approval["consumed_task_event_version"],
+                            }
+                            if "consumed_task_event_version" in approval
+                            else {}
+                        ),
                     }
                     if event_type == "consumed"
                     else {"expired_at": approval.get("expired_at")}

@@ -3240,6 +3240,7 @@ def persist_task_reassignment(
     handoff_to: str | None = None,
     handoff_from: str | None = None,
     resolve_open_blockers: bool = False,
+    record_blocker: bool = False,
     task_updates: dict[str, Any] | None = None,
     event_reference: dict[str, Any] | None = None,
     status_snapshot: dict[str, Any] | None = None,
@@ -3264,8 +3265,7 @@ def persist_task_reassignment(
     # just because the recipient is deliberately not dispatchable. The native
     # decision transaction, not scheduler metadata repair, owns its resolution.
     if (
-        task.get("status") == "blocked"
-        and new_waiting_for
+        new_waiting_for
         and new_waiting_for != task.get("waiting_for")
         and task.get("waiting_for") in runtime_ai_status.NON_WORKER_ACTORS
         and any(
@@ -3325,7 +3325,7 @@ def persist_task_reassignment(
 
     normalized_ref = _normalized_event_ref(task_id, event_reference)
 
-    if new_status == "blocked" and new_waiting_for:
+    if new_waiting_for and (new_status == "blocked" or record_blocker):
         # Use the native blocker shape in the same version-checked transaction
         # as the task and handoff. A task-only blocked label is not sufficient
         # for the existing decision manager to identify the outstanding wait.
@@ -3567,12 +3567,6 @@ class _TaskEvent(NamedTuple):
     legacy_id: str = ""
 
 
-_CONSUMED_CONTINUATION_NEXT = (
-    "Human/Ops continuation approval consumed for review-churn recovery; "
-    "owner returned to the normal dispatch path."
-)
-
-
 def _legacy_event_id(task_id: str, kind: str, payload: dict[str, Any]) -> str:
     canonical = json.dumps(
         {"task_id": task_id, "kind": kind, **payload},
@@ -3597,144 +3591,75 @@ def _later_than(candidate: Any, reference: Any) -> bool:
         return False
 
 
-def _same_second(left: Any, right: Any) -> bool:
-    """True when both timestamps parse cleanly and fall in the same instant."""
-    parsed_left = parse_iso_timestamp(str(left or "").strip())
-    parsed_right = parse_iso_timestamp(str(right or "").strip())
-    try:
-        return parsed_left is not None and parsed_right is not None and parsed_left == parsed_right
-    except TypeError:
-        return False
+def _review_or_finalize_statuses(config: dict[str, Any]) -> set[str]:
+    ready_settings = ready_dispatch_settings(config)
+    statuses = {
+        str(value).strip().lower()
+        for value in (
+            *(ready_settings.get("review_statuses") or ()),
+            *(ready_settings.get("finalize_statuses") or ()),
+            "review",
+            "review_approved",
+        )
+        if str(value).strip()
+    }
+    statuses.discard("blocked")
+    return statuses
 
 
-def _consumed_continuation_covered_version(
+def _consumed_continuation_boundary(
     task: dict[str, Any],
     task_id: str,
     approval: dict[str, Any],
-    notes: list[_TaskEvent],
-) -> int:
-    """Return the highest v1 event version proven covered by ``approval`` in its own second.
+) -> tuple[str, int | None] | None:
+    """Return ``(issued_at, covered_version)`` for a verifiable consumed continuation.
 
-    ``ai_status.iso_now()`` keeps whole seconds only, so a note written right
-    before ``approve_continuation`` shares ``issued_at`` with the approval, and a
-    note written right after consumption can also share that second. Only a
-    matching ``blocker_authority_digest`` proves which version existed when
-    Human/Ops signed.
+    Approvals signed with ``task_event_version`` prove the exact monotonic
+    per-task event boundary at issuance (and consumption). Legacy records that
+    lack ``task_event_version`` yield ``covered_version=None`` so callers fall
+    back to strictly-earlier timestamp proof only.
     """
-    digest = str(approval.get("blocker_authority_digest") or "").strip()
+    if str(approval.get("status") or "").strip().lower() != "consumed":
+        return None
+    if str(approval.get("task_id") or "").strip() != task_id:
+        return None
+    if "task_scope" in approval and str(approval.get("task_scope") or "").strip() != task_id:
+        return None
+    if "scope" in approval:
+        scope = approval.get("scope")
+        scoped_task_id = scope.get("task_id") if isinstance(scope, dict) else scope
+        if str(scoped_task_id or "").strip() != task_id:
+            return None
+    if approval.get("issued_by") != "Human/Ops":
+        return None
     issued_at = str(approval.get("issued_at") or "").strip()
-    if not digest or parse_iso_timestamp(issued_at) is None:
-        return 0
+    if parse_iso_timestamp(issued_at) is None:
+        return None
     consumed_at = approval.get("consumed_at")
-    if consumed_at and _later_than(issued_at, consumed_at):
-        return 0
-
-    task_status = str(task.get("status") or "").strip().lower()
-    task_next = str(task.get("next") or "")
-    last_event_raw = task.get("last_task_event")
-    last_event_v1 = (
-        _task_event(task_id, str(last_event_raw.get("type") or ""), last_event_raw)
-        if isinstance(last_event_raw, dict)
-        else None
-    )
-    post_consume_version = 0
-    if (
-        last_event_v1 is not None
-        and last_event_v1.version > 0
-        and last_event_v1.kind == "note"
-        and task_status == "todo"
-        and task_next == str(last_event_raw.get("message") or "")
-        and task_next != _CONSUMED_CONTINUATION_NEXT
-    ):
-        post_consume_version = last_event_v1.version
-
-    candidates_by_version: dict[int, str] = {}
-    for note in notes:
-        if note.version > 0 and note.version != post_consume_version and _same_second(note.at, issued_at):
-            candidates_by_version.setdefault(note.version, note.message)
-    for entry in _dict_entries(task.get("review_reopen_history")):
-        ev = _task_event(task_id, "reopen", entry)
-        if ev.version > 0 and ev.version != post_consume_version and _same_second(ev.at, issued_at):
-            candidates_by_version.setdefault(ev.version, ev.message)
-    if (
-        last_event_v1 is not None
-        and last_event_v1.version > 0
-        and last_event_v1.kind == "progress"
-        and task_next == _CONSUMED_CONTINUATION_NEXT
-        and _same_second(last_event_v1.at, issued_at)
-    ):
-        candidates_by_version.setdefault(last_event_v1.version, str(last_event_raw.get("message") or ""))
-
-    if not candidates_by_version:
-        return 0
-
-    def _unique_values(items: list[Any]) -> list[Any]:
-        seen: list[Any] = []
-        for item in items:
-            if not any(existing == item and type(existing) is type(item) for existing in seen):
-                seen.append(item)
-        return seen
-
-    reopen_counts = _unique_values(
-        [
-            task.get("review_reopen_count"),
-            approval.get("review_reopen_count"),
-            *([None] if "review_reopen_count" in approval and _nonnegative_int(approval.get("review_reopen_count")) == 0 else []),
-        ]
-    )
-    escalated_counts = _unique_values(
-        [
-            task.get("review_churn_escalated_at_count"),
-            approval.get("review_churn_escalated_at_count"),
-            *(
-                [None]
-                if "review_churn_escalated_at_count" in approval
-                and _nonnegative_int(approval.get("review_churn_escalated_at_count")) == 0
-                else []
-            ),
-        ]
-    )
-    submissions: list[Any] = [task.get("review_submission")]
-    if task.get("review_submission") is not None:
-        submissions.append(None)
-    raw_history = task.get("review_reopen_history")
-
-    for cand_version, cand_message in sorted(candidates_by_version.items()):
-        histories: list[Any] = [raw_history]
-        if isinstance(raw_history, list):
-            filtered = [
-                item
-                for item in raw_history
-                if not isinstance(item, dict)
-                or (
-                    not _later_than(item.get("at") or item.get("ts"), issued_at)
-                    and not (
-                        (ev := _task_event(task_id, "reopen", item)).version > 0
-                        and ev.version > cand_version
-                    )
-                )
-            ]
-            if filtered != raw_history:
-                histories.insert(0, filtered)
-        for waiting_for in ("Human/Ops", "Human", "Ops", "human/ops", "human", "ops"):
-            for reopen_count in reopen_counts:
-                for escalated_count in escalated_counts:
-                    for submission in submissions:
-                        for history in histories:
-                            snapshot = dict(task)
-                            snapshot["status"] = "blocked"
-                            snapshot["waiting_for"] = waiting_for
-                            snapshot["next"] = cand_message
-                            snapshot["review_reopen_count"] = reopen_count
-                            snapshot["review_churn_escalated_at_count"] = escalated_count
-                            snapshot["review_submission"] = submission
-                            snapshot["review_reopen_history"] = history
-                            try:
-                                if runtime_ai_status.blocker_authority_digest(snapshot) == digest:
-                                    return cand_version
-                            except Exception:
-                                continue
-    return 0
+    if consumed_at:
+        if parse_iso_timestamp(str(consumed_at).strip()) is None or _later_than(issued_at, consumed_at):
+            return None
+    expires_at = approval.get("expires_at")
+    if expires_at:
+        if parse_iso_timestamp(str(expires_at).strip()) is None or not _later_than(expires_at, issued_at):
+            return None
+        if consumed_at and not _later_than(expires_at, consumed_at):
+            return None
+    if "nonce" in approval and not runtime_ai_status._continuation_approval_nonce_is_valid(approval.get("nonce")):
+        return None
+    if "task_event_version" in approval:
+        issued_ver = approval.get("task_event_version")
+        if type(issued_ver) is not int or issued_ver < 0:
+            return None
+        if "consumed_task_event_version" in approval:
+            consumed_ver = approval.get("consumed_task_event_version")
+            if type(consumed_ver) is not int or consumed_ver < 0 or consumed_ver != issued_ver:
+                return None
+        current_ver = task.get("task_event_version")
+        if type(current_ver) is int and current_ver >= 0 and issued_ver > current_ver:
+            return None
+        return issued_at, issued_ver
+    return issued_at, None
 
 
 def _task_event(task_id: str, kind: str, entry: dict[str, Any]) -> _TaskEvent:
@@ -3887,18 +3812,12 @@ def _undecided_task_event(
     task_status = str(task.get("status") or "").strip().lower()
     if task_status in {"done", "archived", "cancelled"}:
         return None
-    ready_settings = ready_dispatch_settings(config)
+    review_or_finalize = _review_or_finalize_statuses(config)
     eligible_statuses = {
         str(value).strip().lower()
-        for value in (
-            *(settings.get("eligible_statuses") or ()),
-            *(ready_settings.get("review_statuses") or ()),
-            *(ready_settings.get("finalize_statuses") or ()),
-            "review",
-            "review_approved",
-        )
+        for value in (settings.get("eligible_statuses") or ())
         if str(value).strip()
-    }
+    } | review_or_finalize
     awaiting_decision = task_status == "blocked" and task.get("waiting_for") in runtime_ai_status.NON_WORKER_ACTORS
     if task_status not in eligible_statuses and not awaiting_decision:
         return None
@@ -3954,7 +3873,7 @@ def _undecided_task_event(
         and (event := _task_event(task_id, "reopen", entry)).version
         and event.event_id not in known_ids
     ]
-    legacy = _legacy_reopen_event(task, task_id)
+    legacy = _legacy_reopen_event(task, task_id) if task_status not in review_or_finalize else None
     if legacy is not None:
         events.append(legacy)
     if not events:
@@ -3971,27 +3890,18 @@ def _undecided_task_event(
     if reassigned:
         decided_version = max(decided_version, _nonnegative_int(handed_over.get("event_version")))
     continuations = [
-        (
-            approval.get("issued_at"),
-            _consumed_continuation_covered_version(task, task_id, approval, notes),
-        )
+        boundary
         for approval in _dict_entries(task.get("human_continuation_approval_history"))
-        if str(approval.get("status") or "").strip().lower() == "consumed"
-        and str(approval.get("task_id") or "").strip() == task_id
-        and approval.get("issued_by") == "Human/Ops"
+        if (boundary := _consumed_continuation_boundary(task, task_id, approval)) is not None
     ]
 
     def decided(event: _TaskEvent) -> bool:
-        if any(
-            _later_than(issued_at, event.at)
-            or (
-                event.version > 0
-                and event.version <= covered_version
-                and _same_second(event.at, issued_at)
-            )
-            for issued_at, covered_version in continuations
-        ):
-            return True
+        for issued_at, covered_version in continuations:
+            if covered_version is not None and event.version > 0:
+                if event.version <= covered_version and not _later_than(event.at, issued_at):
+                    return True
+            elif _later_than(issued_at, event.at):
+                return True
         if event.version:
             return event.version <= decided_version
         # Unversioned history cannot be ordered by version. It is answered by a
@@ -4085,6 +3995,8 @@ def reassign_tasks_after_review_churn(
         if str(value).strip()
     }
     eligible_statuses.discard("blocked")
+    review_or_finalize = _review_or_finalize_statuses(config)
+    handover_statuses = eligible_statuses | review_or_finalize
     skipped = {str(value) for value in (skip_task_ids or set())}
     schema = config.get("schema", {}) or {}
     tasks_path = schema.get("tasks_path", "tasks")
@@ -4132,10 +4044,12 @@ def reassign_tasks_after_review_churn(
             owner = str(task.get("owner") or "").strip()
             reviewer = str(task.get("reviewer") or "").strip()
             waiting_for = str(task.get("waiting_for") or "").strip()
+            task_status = str(task.get("status") or "").strip().lower()
+            is_review_state = task_status in review_or_finalize
             # This policy is not authority to release or redirect an existing
             # wait or permit; eligibility already refuses to dispatch over one.
             if (
-                str(task.get("status") or "").strip().lower() not in eligible_statuses
+                task_status not in handover_statuses
                 or not owner
                 or is_human_gate_agent(owner)
                 or task_is_human_gate(task)
@@ -4172,7 +4086,8 @@ def reassign_tasks_after_review_churn(
                     "review_churn_last_reassigned_at": None,
                     "review_churn_epoch_failed_owners": [],
                 }
-                if _review_churn_epoch_is_reset(task)
+                if not is_review_state
+                and _review_churn_epoch_is_reset(task)
                 and any(
                     task.get(field)
                     for field in (
@@ -4226,6 +4141,19 @@ def reassign_tasks_after_review_churn(
                 "Awaiting Orchestrator decision on the original task; no automatic dispatch is authorized until decided."
             )
             existing_decision_event = task.get("review_churn_decision_event")
+            has_pending_same_handoff = event_ref_key is not None and any(
+                _record_matches_event_ref(handoff, event_ref_key)
+                and str(handoff.get("to") or "").strip() == "Orchestrator"
+                and str(handoff.get("status") or "").strip().lower() != "done"
+                for handoff in _dict_entries(status.get("handoffs"))
+            )
+            has_open_same_blocker = event_ref_key is not None and any(
+                _record_matches_event_ref(blocker, event_ref_key)
+                and str(blocker.get("waiting_for") or "").strip() == "Orchestrator"
+                and str(blocker.get("status") or "").strip().lower() != "resolved"
+                and not str(blocker.get("kind") or "").strip()
+                for blocker in _dict_entries(status.get("blockers"))
+            )
             same_event_handed_over = event_ref_key is not None and (
                 _record_matches_event_ref(existing_decision_event, event_ref_key)
                 or any(
@@ -4239,6 +4167,15 @@ def reassign_tasks_after_review_churn(
                     for blocker in _dict_entries(status.get("blockers"))
                 )
             )
+            if (
+                is_review_state
+                and same_event_handed_over
+                and has_pending_same_handoff
+                and has_open_same_blocker
+                and _record_matches_event_ref(existing_decision_event, event_ref_key)
+                and waiting_for == "Orchestrator"
+            ):
+                break
             decision_event = (
                 dict(existing_decision_event)
                 if same_event_handed_over and _record_matches_event_ref(existing_decision_event, event_ref_key)
@@ -4253,21 +4190,27 @@ def reassign_tasks_after_review_churn(
                     "task_event_version": _nonnegative_int(task.get("task_event_version")),
                 }
             )
+            handoff_task_updates = (
+                {"review_churn_decision_event": decision_event}
+                if is_review_state
+                else {
+                    **reset_updates,
+                    "review_churn_epoch_failed_owners": failed_owners,
+                    "review_churn_decision_event": decision_event,
+                }
+            )
             if persist_task_reassignment(
                 config,
                 task_id=task_id,
                 new_owner=owner,
                 new_reviewer=reviewer,
                 message=message,
-                new_status="blocked",
+                new_status=None if is_review_state else "blocked",
                 new_waiting_for="Orchestrator",
                 handoff_to="Orchestrator",
                 handoff_from=owner,
-                task_updates={
-                    **reset_updates,
-                    "review_churn_epoch_failed_owners": failed_owners,
-                    "review_churn_decision_event": decision_event,
-                },
+                record_blocker=is_review_state,
+                task_updates=handoff_task_updates,
                 event_reference=event_ref_payload,
                 status_snapshot=status,
             ):

@@ -533,6 +533,15 @@ def _continuation_nonnegative_int(value: Any) -> int:
         return 0
 
 
+def _continuation_task_event_version(task: dict[str, Any]) -> tuple[int, str | None]:
+    raw = task.get("task_event_version", 0)
+    if raw is None:
+        return 0, None
+    if type(raw) is not int or raw < 0:
+        return 0, "task_event_version is malformed"
+    return raw, None
+
+
 BLOCKER_PROSE_FIELDS = (
     "next", "waiting_for", "blocker", "blocked_by", "failure_reason",
     "last_failure_reason", "push_status",
@@ -795,6 +804,15 @@ def continuation_approval_validation_error(
         "review_churn_escalated_at"
     ):
         return "approval review-churn escalation epoch does not match the task"
+    if "task_event_version" in approval:
+        raw_approval_version = approval.get("task_event_version")
+        if type(raw_approval_version) is not int or raw_approval_version < 0:
+            return "approval task_event_version is malformed"
+        task_event_version, version_error = _continuation_task_event_version(task)
+        if version_error:
+            return f"task {version_error}"
+        if raw_approval_version != task_event_version:
+            return "approval task_event_version does not match the task"
     if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
         return "approval issuer is not Human/Ops"
     if not str(approval.get("approval_id") or "").strip():
@@ -8685,6 +8703,11 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         raise SystemExit(
             f"Cannot issue continuation approval for {task_id}: {gate_error}. No approval was recorded."
         )
+    task_event_version, version_error = _continuation_task_event_version(task)
+    if version_error:
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: {version_error}. No approval was recorded."
+        )
 
     reason = str(reason or "").strip()
     if not reason or len(reason) > CONTINUATION_APPROVAL_MAX_REASON_LENGTH:
@@ -8741,6 +8764,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         "review_churn_escalated_at_count": _continuation_nonnegative_int(
             task.get("review_churn_escalated_at_count")
         ),
+        "task_event_version": task_event_version,
         "consumed_at": None,
         "consumed_by": None,
         "consumption_reason": None,
@@ -8758,6 +8782,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
             "type": "human_continuation_approval_issued",
             "blocker_authority_digest": approval["blocker_authority_digest"],
             "blocker_provenance_id": approval["blocker_provenance_id"],
+            "task_event_version": task_event_version,
             "task_id": task_id,
             "approval_id": approval["approval_id"],
             "task_scope": task_id,

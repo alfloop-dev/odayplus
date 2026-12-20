@@ -14330,6 +14330,83 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "already been used"):
             self._issue(task)
 
+    def test_approval_binds_task_event_version_and_accepts_legacy_without_it(self) -> None:
+        task = self._task(task_event_version=7)
+        state = self._state(task)
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+            mock.patch.object(ai_status, "append_log") as append_log,
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            ai_status.command_approve_continuation(
+                state,
+                [
+                    "ODP-CONTINUATION-001",
+                    "Reviewed event v7 and authorize one continuation.",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-event-version-7",
+                ],
+            )
+
+        approval = state["tasks"][0]["human_continuation_approval"]
+        self.assertEqual(approval["task_event_version"], 7)
+        self.assertEqual(append_log.call_args.args[0]["task_event_version"], 7)
+        self.assertIsNone(ai_status.continuation_approval_validation_error(task, approval))
+
+        # Advancing task_event_version (even with identical next text) invalidates the approval.
+        advanced = dict(task, task_event_version=8)
+        self.assertIn(
+            "task_event_version",
+            ai_status.continuation_approval_validation_error(advanced, approval) or "",
+        )
+        for bad_version in (-1, True, "7", None):
+            with self.subTest(bad_version=bad_version):
+                self.assertIn(
+                    "malformed",
+                    ai_status.continuation_approval_validation_error(
+                        task, dict(approval, task_event_version=bad_version)
+                    )
+                    or "",
+                )
+        for bad_task_version in (-1, True, "7"):
+            with self.subTest(bad_task_version=bad_task_version):
+                self.assertIn(
+                    "malformed",
+                    ai_status.continuation_approval_validation_error(
+                        dict(task, task_event_version=bad_task_version), approval
+                    )
+                    or "",
+                )
+        # Issuance also refuses a malformed task_event_version before mutating state.
+        malformed_state = self._state(self._task(task_event_version=True))
+        with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False):
+            with self.assertRaisesRegex(SystemExit, "malformed"):
+                ai_status.command_approve_continuation(
+                    malformed_state,
+                    ["ODP-CONTINUATION-001", "reason", "2099-01-01T00:00:00Z", "nonce-bad-ver"],
+                )
+        self.assertNotIn("human_continuation_approval", malformed_state["tasks"][0])
+
+        # Legacy approvals without task_event_version remain valid if all other gates hold.
+        legacy_approval = dict(approval)
+        legacy_approval.pop("task_event_version")
+        self.assertIsNone(ai_status.continuation_approval_validation_error(task, legacy_approval))
+        self.assertIsNotNone(
+            ai_status.continuation_approval_validation_error(
+                task, dict(legacy_approval, issued_by="Codex2")
+            )
+        )
+        self.assertIsNotNone(
+            ai_status.continuation_approval_validation_error(
+                task, dict(legacy_approval, expires_at="2020-01-01T00:00:00Z")
+            )
+        )
+        self.assertIsNotNone(
+            ai_status.continuation_approval_validation_error(
+                task, dict(legacy_approval, nonce="bad nonce")
+            )
+        )
+
     def test_staging_foundation_fixture_code_identifiers_do_not_trigger_hard_gate(self) -> None:
         """A1 fixture: ODP-STAGING-FOUNDATION-IAC-REMEDIATION-001 at 2026-09-17T23:27:08Z.
 
