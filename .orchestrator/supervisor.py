@@ -401,6 +401,8 @@ def write_status_snapshot_if_current(config: dict[str, Any], status: dict[str, A
 
 
 def sync_status_pipeline(config: dict[str, Any], *, review_gate_task_id: str | None = None) -> bool:
+    if review_gate_task_id is None:
+        return status_transition.sync_status_pipeline(config)
     return status_transition.sync_status_pipeline(config, review_gate_task_id=review_gate_task_id)
 
 

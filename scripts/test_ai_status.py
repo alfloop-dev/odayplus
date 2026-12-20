@@ -11148,14 +11148,30 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
         # An independent reviewer does, through the same command.
         self.assertEqual(self.subject_handoffs(self.assign("Claude", self.CURRENT)), [self.settled(sent)])
 
-    def test_handoffs_of_other_origins_are_not_taken_for_the_submitted_one(self) -> None:
-        # Asked again by `re_review`: no submission was recorded with it.
+    def test_review_redelivery_needs_original_candidate_proof_when_assignment_changes(self) -> None:
+        # The native re_review event is distinct from the original verified
+        # submission. Together they prove the review being reassigned, not an
+        # independent obligation whose words happen to sound like a review.
         self.submitted()
         self.run_as("Claude", "re_review", self.TASK_ID, "Look again")
-        again = self.pending()
+        (again,) = self.pending()
         self.older_assign("Claude", self.CURRENT)
-        self.assertEqual(self.pending(self.assign("Claude", self.CURRENT)), again)
-        self.assertIn("holds 0 review submissions", ai_status.load_logs()[-1]["unproven_handoffs"][0]["reason"])
+        state = self.assign("Claude", self.CURRENT)
+        self.assertEqual(self.pending(state), [])
+        self.assertIn(self.settled(again), self.subject_handoffs(state))
+        self.assertNotIn("unproven_handoffs", ai_status.load_logs()[-1])
+
+        # A delivery event alone does not prove its PR/branch/head. Keep the
+        # exact handoff if its verified source is missing, despite current seats.
+        self.fresh()
+        self.submitted()
+        self.run_as("Claude", "re_review", self.TASK_ID, "Look again")
+        again_pending = self.pending()
+        entries = [e for e in ai_status.load_logs() if e.get("type") != "review_submission"]
+        ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in entries))
+        self.older_assign("Claude", self.CURRENT)
+        self.assertEqual(self.pending(self.assign("Claude", self.CURRENT)), again_pending)
+        self.assertTrue(ai_status.load_logs()[-1]["unproven_handoffs"])
 
         # The current pair's own handoffs are neither touched nor reported.
         for sender, to in ((self.CURRENT, "Claude"), ("Claude", self.CURRENT)):
