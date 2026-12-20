@@ -12691,6 +12691,90 @@ class StatusCheckEmissionTests(unittest.TestCase):
                 self.assertEqual(post_clear.call_args.args[0]["sha"], sha)
                 self.assertEqual(after["tasks"][0]["review_gate_state"], "success")
 
+    def test_review_gate_state_not_persisted_outside_review_approved(self) -> None:
+        sha = "b" * 40
+        review_task = {
+            "id": "ODP-GATE-SCOPE-1",
+            "status": "review",
+            "owner": "Antigravity",
+            "reviewer": "Codex",
+        }
+        with (
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+            mock.patch.object(ai_status, "task_repository_slug_safe", return_value="owner/repo"),
+            mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(True, "")) as post,
+        ):
+            ai_status.emit_task_review_status_check(review_task, "review")
+        self.assertEqual(post.call_args.args[0]["state"], "pending")
+        self.assertNotIn("review_gate_state", review_task)
+
+        review_task["status_check_outbox"] = [
+            {
+                "repo_slug": "owner/repo",
+                "sha": sha,
+                "state": "pending",
+                "context": "task-review-gate",
+                "description": "Pending review by Codex",
+                "attempt_count": 1,
+            }
+        ]
+        state = {"tasks": [review_task], "blockers": [], "handoffs": []}
+        with (
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+            mock.patch.object(ai_status, "task_repository_slug_safe", return_value="owner/repo"),
+            mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(True, "")),
+        ):
+            delivered, retained = ai_status.reconcile_status_check_outbox(state, refresh_review_gates=True)
+        self.assertEqual((delivered, retained), (1, 0))
+        self.assertNotIn("review_gate_state", review_task)
+
+        for prev_gate_state, next_status in (
+            ("pending", "review"),
+            ("success", "in_progress"),
+            ("pending", "in_progress"),
+        ):
+            with self.subTest(prev_gate_state=prev_gate_state, next_status=next_status):
+                task = {
+                    "id": "ODP-GATE-SCOPE-2",
+                    "status": next_status,
+                    "owner": "Antigravity",
+                    "reviewer": "Codex",
+                    "approved_head": sha,
+                    "review_gate_sha": sha,
+                    "review_gate_state": prev_gate_state,
+                    "review_gate_target": {
+                        "repo_slug": "owner/repo",
+                        "sha": sha,
+                        "context": "task-review-gate",
+                    },
+                }
+                with (
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="owner/repo"),
+                    mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(True, "")),
+                ):
+                    ai_status.emit_task_review_status_check(task, next_status)
+                self.assertNotIn("review_gate_state", task)
+
+                task["review_gate_state"] = prev_gate_state
+                task["status_check_outbox"] = [
+                    {
+                        "repo_slug": "owner/repo",
+                        "sha": sha,
+                        "state": "pending" if next_status == "review" else "failure",
+                        "context": "task-review-gate",
+                        "description": "Gate updated",
+                        "attempt_count": 1,
+                    }
+                ]
+                with (
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="owner/repo"),
+                    mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(True, "")),
+                ):
+                    ai_status.reconcile_status_check_outbox({"tasks": [task]}, refresh_review_gates=True)
+                self.assertNotIn("review_gate_state", task)
+
     def test_remote_lookup_errors_cannot_be_reused_as_absence(self) -> None:
         task_id = "ODP-ERROR-CACHE-001"
         old_sha, recovered_sha = "a" * 40, "b" * 40

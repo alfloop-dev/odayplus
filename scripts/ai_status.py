@@ -13425,7 +13425,10 @@ def retain_review_gate_targets(task: dict[str, Any], replacement: dict[str, Any]
 def remember_confirmed_review_gate(task: dict[str, Any], payload: dict[str, Any]) -> None:
     retain_review_gate_targets(task, payload)
     task["review_gate_sha"] = str(payload["sha"])
-    task["review_gate_state"] = str(payload["state"])
+    if str(task.get("status") or "").strip().lower() == "review_approved":
+        task["review_gate_state"] = str(payload["state"])
+    else:
+        task.pop("review_gate_state", None)
     task["review_gate_target"] = dict(zip(
         ("repo_slug", "sha", "context"), status_check_target(payload), strict=True,
     ))
@@ -13513,8 +13516,10 @@ def reconcile_status_check_outbox(
                         if payload["context"] == "task-review-gate":
                             if payload["state"] == "success":
                                 remember_confirmed_review_gate(task, payload)
-                            else:
+                            elif str(task.get("status") or "").strip().lower() == "review_approved":
                                 task["review_gate_state"] = str(payload["state"])
+                            else:
+                                task.pop("review_gate_state", None)
                             # The canonical state may have changed since this exact
                             # payload was queued. Sync must refresh even the same SHA.
                             task["review_gate_refresh_pending"] = True

@@ -14860,9 +14860,9 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(self._tick(config, state), [])
             self._assert_waiting_once(path)
 
-            # Orchestrator updates assignment/note while card remains blocked: still undispatchable.
+            # Orchestrator reassignment and non-Orchestrator notes before a decision keep the card blocked and undispatchable.
             self._native("Orchestrator", "assign", "EVENT-1", "Antigravity", "Pi")
-            self._native("Orchestrator", "note", "EVENT-1", "Investigate and prepare fix while blocked")
+            self._native("Antigravity", "note", "EVENT-1", "Investigate and prepare fix while blocked")
             blocked_board = json.loads(path.read_text())
             blocked_task = blocked_board["tasks"][0]
             self.assertEqual((blocked_task["status"], blocked_task["waiting_for"]), ("blocked", "Orchestrator"))
