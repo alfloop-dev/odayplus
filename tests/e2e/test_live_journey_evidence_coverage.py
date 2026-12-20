@@ -8984,6 +8984,29 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "before_and_after_op_packages_foreign_tenantId",
         "foreign_exports_home_tenant_id",
         "foreign_op_packages_home_tenantId",
+        "exporter_read_coverage_missing",
+        "exporter_read_coverage_complete_false",
+        "exporter_read_coverage_confidential",
+        "exporter_read_coverage_restricted",
+        "exporter_read_coverage_candidate_restricted",
+        "exporter_read_coverage_axes_nonempty",
+        "exporter_read_coverage_missing_subkey",
+        "foreign_exporter_read_coverage_missing",
+        "foreign_exporter_read_coverage_complete_false",
+        "decision_refusal_canonical_coverage_missing",
+        "decision_refusal_canonical_covers_classifications_false",
+        "decision_refusal_canonical_covers_candidates_false",
+        "decision_refusal_canonical_confidential_complete_true",
+        "decision_refusal_legacy_coverage_missing",
+        "decision_refusal_legacy_coverage_complete_false",
+        "cross_refusal_home_coverage_missing",
+        "cross_refusal_home_coverage_complete_false",
+        "cross_refusal_foreign_coverage_missing",
+        "cross_refusal_foreign_coverage_complete_false",
+        "exporter_readback_home_coverage_missing",
+        "exporter_readback_home_coverage_complete_false",
+        "exporter_readback_foreign_coverage_missing",
+        "exporter_readback_foreign_coverage_complete_false",
     ],
 )
 def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
@@ -9161,6 +9184,64 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages_count"] = len(
             gov["captured"]["foreign_exporter_read"]["operator_packages"]
         )
+    elif fault == "exporter_read_coverage_missing":
+        gov["captured"]["exporter_read"].pop("observer_coverage")
+    elif fault == "exporter_read_coverage_complete_false":
+        gov["captured"]["exporter_read"]["observer_coverage"]["complete"] = False
+    elif fault == "exporter_read_coverage_confidential":
+        gov["captured"]["exporter_read"]["observer_coverage"]["effective_classification"] = "CONFIDENTIAL"
+    elif fault == "exporter_read_coverage_restricted":
+        gov["captured"]["exporter_read"]["observer_coverage"]["effective_classification"] = "RESTRICTED"
+    elif fault == "exporter_read_coverage_candidate_restricted":
+        gov["captured"]["exporter_read"]["observer_coverage"]["candidate_scope"] = "restricted"
+    elif fault == "exporter_read_coverage_axes_nonempty":
+        gov["captured"]["exporter_read"]["observer_coverage"]["restricted_candidate_axes"] = ["store_ids"]
+    elif fault == "exporter_read_coverage_missing_subkey":
+        gov["captured"]["exporter_read"]["observer_coverage"].pop("covers_all_candidates")
+    elif fault == "foreign_exporter_read_coverage_missing":
+        gov["captured"]["foreign_exporter_read"].pop("observer_coverage")
+    elif fault == "foreign_exporter_read_coverage_complete_false":
+        gov["captured"]["foreign_exporter_read"]["observer_coverage"]["complete"] = False
+    elif fault == "decision_refusal_canonical_coverage_missing":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"].pop("observer_coverage")
+    elif fault == "decision_refusal_canonical_covers_classifications_false":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["observer_coverage"][
+            "covers_all_classifications"
+        ] = False
+    elif fault == "decision_refusal_canonical_covers_candidates_false":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["observer_coverage"][
+            "covers_all_candidates"
+        ] = False
+    elif fault == "decision_refusal_canonical_confidential_complete_true":
+        cov = gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["observer_coverage"]
+        cov["effective_classification"] = "CONFIDENTIAL"
+        cov["complete"] = True
+    elif fault == "decision_refusal_legacy_coverage_missing":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["ledger"].pop("observer_coverage")
+    elif fault == "decision_refusal_legacy_coverage_complete_false":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["ledger"]["observer_coverage"][
+            "complete"
+        ] = False
+    elif fault == "cross_refusal_home_coverage_missing":
+        gov["captured"]["cross_tenant_export_denied"]["home_ledger"].pop("observer_coverage")
+    elif fault == "cross_refusal_home_coverage_complete_false":
+        gov["captured"]["cross_tenant_export_denied"]["home_ledger"]["observer_coverage"][
+            "complete"
+        ] = False
+    elif fault == "cross_refusal_foreign_coverage_missing":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_ledger"].pop("observer_coverage")
+    elif fault == "cross_refusal_foreign_coverage_complete_false":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_ledger"]["observer_coverage"][
+            "complete"
+        ] = False
+    elif fault == "exporter_readback_home_coverage_missing":
+        gov["captured"]["exporter_readback"]["home_ledger"].pop("observer_coverage")
+    elif fault == "exporter_readback_home_coverage_complete_false":
+        gov["captured"]["exporter_readback"]["home_ledger"]["observer_coverage"]["complete"] = False
+    elif fault == "exporter_readback_foreign_coverage_missing":
+        gov["captured"]["exporter_readback"]["foreign_ledger"].pop("observer_coverage")
+    elif fault == "exporter_readback_foreign_coverage_complete_false":
+        gov["captured"]["exporter_readback"]["foreign_ledger"]["observer_coverage"]["complete"] = False
     else:
         gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "pdf"
     _resealed_refusal(receipt, "governance")

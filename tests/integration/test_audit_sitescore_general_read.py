@@ -200,6 +200,15 @@ def test_tenant_retained_ledger_detects_invisible_exports_and_isolates_tenants(c
     assert ledger["tenant_retained_count"] == 2
     assert ledger["correlation_match_count"] == 1
     assert ledger["correlation_export_ids"] == []
+    assert ledger["observer_coverage"] == {
+        "effective_classification": "CONFIDENTIAL",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": False,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": False,
+    }
     assert "bundle" not in ledger and "document" not in ledger and "governance_log" not in ledger
 
     own_ledger = reader.tenant_retained_ledger(actor, correlation_id=record.correlation_id)
@@ -246,6 +255,15 @@ def test_tenant_retained_ledger_detects_invisible_exports_and_isolates_tenants(c
     assert restricted_view["correlation_match_count"] == 0
     assert restricted_view["correlation_export_ids"] == []
     assert restricted_view["tenant_retained_digest"] == ledger["tenant_retained_digest"]
+    assert restricted_view["observer_coverage"] == {
+        "effective_classification": "CONFIDENTIAL",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": False,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": False,
+    }
 
     # Candidate-scoped principal sees zero exports for an out-of-scope candidate.
     other_candidate_actor = replace(
@@ -258,6 +276,15 @@ def test_tenant_retained_ledger_detects_invisible_exports_and_isolates_tenants(c
     assert scoped_empty["correlation_match_count"] == 0
     assert scoped_empty["correlation_export_ids"] == []
     assert scoped_empty["tenant_retained_digest"] == sha256_hex([])
+    assert scoped_empty["observer_coverage"] == {
+        "effective_classification": "CONFIDENTIAL",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": False,
+        "candidate_scope": "restricted",
+        "restricted_candidate_axes": ["store_ids"],
+        "covers_all_candidates": False,
+        "complete": False,
+    }
 
     with pytest.raises(ValueError, match="correlation_id"):
         reader.tenant_retained_ledger(actor, correlation_id="   ")
@@ -656,3 +683,158 @@ def test_tenant_retained_ledger_read_exceptions_fail_closed_never_zero(
 
     with pytest.raises(SiteScoreEvidenceUnavailable):
         reader.tenant_retained_ledger(actor)
+
+
+def test_ledger_observer_coverage_is_zero_oracle_and_full_clearance_observes_restricted(
+    case, tmp_path
+):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from modules.opsboard.audit.application.evidence_general_read import (
+        ledger_observer_coverage_complete,
+        ledger_observer_coverage_problems,
+    )
+    from shared.audit.integrity import sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    _service, delivery, actor, _request, _sink = parts
+    now = datetime.now(UTC)
+
+    # Zero-oracle check across CONFIDENTIAL and every single candidate restriction axis.
+    observers = [actor]
+    for axis in ("assigned_area_ids", "brand_ids", "heat_zone_ids", "region_ids", "store_ids"):
+        observers.append(
+            replace(
+                actor,
+                scope=replace(
+                    actor.scope,
+                    clearance=DataClassification.HIGHLY_RESTRICTED,
+                    **{axis: frozenset({"not-this-axis-value"})},
+                ),
+            )
+        )
+    before_views = [
+        reader.tenant_retained_ledger(obs, correlation_id="corr-zero-oracle-hidden")
+        for obs in observers
+    ]
+    for view in before_views:
+        assert view["observer_coverage"]["complete"] is False
+        assert ledger_observer_coverage_complete(view["observer_coverage"]) is False
+
+    # Inject a restricted/sensitive same-tenant export with an unresolvable candidate_id
+    # in its bundle document so we also check fail-closed unverifiable candidate behavior.
+    hidden_checksum = sha256_hex({"kind": "zero-oracle-hidden"})
+    delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=f"evd-hidden-{uuid4().hex[:8]}",
+            program_id=record.program_id,
+            purpose="hidden restricted same-tenant export",
+            requested_by="governance.lead",
+            audit_event_id="",
+            bundle_checksum=hidden_checksum,
+            data_classification="restricted",
+            sensitive=True,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-zero-oracle-hidden",
+            bundle={
+                "identity_boundary": {"tenant_id": actor.tenant_id, "subject_id": "governance.lead"},
+                "bundle_checksum": hidden_checksum,
+            },
+        )
+    )
+    after_views = [
+        reader.tenant_retained_ledger(obs, correlation_id="corr-zero-oracle-hidden")
+        for obs in observers
+    ]
+    assert after_views == before_views
+
+    # Fully authorized HIGHLY_RESTRICTED tenant-wide observer reports complete=True and observes it.
+    full_actor = replace(
+        actor, scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    full_view = reader.tenant_retained_ledger(full_actor, correlation_id="corr-zero-oracle-hidden")
+    assert full_view["observer_coverage"] == {
+        "effective_classification": "HIGHLY_RESTRICTED",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": True,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": True,
+    }
+    assert ledger_observer_coverage_complete(full_view["observer_coverage"]) is True
+    assert full_view["tenant_retained_count"] == 2
+    assert full_view["correlation_match_count"] == 1
+    assert full_view["correlation_export_ids"] == []
+
+    # Restricted export with an unresolvable candidate_id: CONFIDENTIAL observer gets zero-oracle
+    # identical response; HIGHLY_RESTRICTED tenant-wide observer fails closed.
+    unverifiable_checksum = sha256_hex({"kind": "unverifiable-candidate"})
+    before_conf_unverifiable = reader.tenant_retained_ledger(
+        actor, correlation_id="corr-unverifiable-cand"
+    )
+    delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=f"evd-unverifiable-{uuid4().hex[:8]}",
+            program_id="missing-decision-for-unverifiable-cand",
+            purpose="restricted export with unresolvable candidate",
+            requested_by="governance.lead",
+            audit_event_id="",
+            bundle_checksum=unverifiable_checksum,
+            data_classification="restricted",
+            sensitive=True,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-unverifiable-cand",
+            bundle={
+                "identity_boundary": {"tenant_id": actor.tenant_id, "subject_id": "governance.lead"},
+                "document": {
+                    "sections": {
+                        "decision_log": [{"candidate_id": "nonexistent-candidate-id"}]
+                    }
+                },
+                "bundle_checksum": unverifiable_checksum,
+            },
+        )
+    )
+    after_conf_unverifiable = reader.tenant_retained_ledger(
+        actor, correlation_id="corr-unverifiable-cand"
+    )
+    assert after_conf_unverifiable == before_conf_unverifiable
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
+    ):
+        reader.tenant_retained_ledger(full_actor, correlation_id="corr-unverifiable-cand")
+
+    # Helper contract rejects missing keys, extra keys, non-bools, lower clearance, and restricted axes.
+    valid = full_view["observer_coverage"]
+    assert ledger_observer_coverage_problems(valid) == []
+    for bad in (
+        None,
+        {},
+        {k: v for k, v in valid.items() if k != "covers_all_candidates"},
+        {**valid, "extra": True},
+        {**valid, "effective_classification": "RESTRICTED"},
+        {**valid, "effective_classification": "CONFIDENTIAL"},
+        {**valid, "required_classification": "CONFIDENTIAL"},
+        {**valid, "covers_all_classifications": 1},
+        {**valid, "covers_all_classifications": False},
+        {**valid, "candidate_scope": "restricted"},
+        {**valid, "restricted_candidate_axes": ["store_ids"]},
+        {**valid, "covers_all_candidates": False},
+        {**valid, "covers_all_candidates": 1},
+        {**valid, "complete": False},
+        {**valid, "complete": 1},
+    ):
+        assert ledger_observer_coverage_complete(bad) is False, bad

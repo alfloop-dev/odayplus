@@ -429,6 +429,15 @@ def test_canonical_evidence_ledger_http_scope_and_authz(case, tmp_path, monkeypa
     assert len(empty_ledger.json()["tenant_retained_digest"]) == 64
     assert empty_ledger.json()["correlation_match_count"] is None
     assert empty_ledger.json()["correlation_export_ids"] == []
+    assert empty_ledger.json()["observer_coverage"] == {
+        "effective_classification": "CONFIDENTIAL",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": False,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": False,
+    }
 
     created = client.post(
         "/audit/evidence/export",
@@ -485,6 +494,15 @@ def test_canonical_evidence_ledger_http_scope_and_authz(case, tmp_path, monkeypa
     assert scoped_empty.json()["tenant_retained_count"] == 0
     assert scoped_empty.json()["correlation_match_count"] == 0
     assert scoped_empty.json()["correlation_export_ids"] == []
+    assert scoped_empty.json()["observer_coverage"] == {
+        "effective_classification": "CONFIDENTIAL",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": False,
+        "candidate_scope": "restricted",
+        "restricted_candidate_axes": ["store_ids"],
+        "covers_all_candidates": False,
+        "complete": False,
+    }
 
     # Restore full authorized scope and verify another subject's export on the same
     # candidate is counted without disclosing its export_id.
@@ -531,6 +549,69 @@ def test_canonical_evidence_ledger_http_scope_and_authz(case, tmp_path, monkeypa
     assert other_subject_resp.json()["correlation_match_count"] == 1
     assert other_subject_resp.json()["correlation_export_ids"] == []
     assert other_id not in other_subject_resp.text
+
+    # Zero-oracle HTTP invariance for CONFIDENTIAL observer before and after a restricted export,
+    # while HIGHLY_RESTRICTED tenant-wide observer reports complete=True and observes it.
+    before_conf = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-restricted-hidden"}
+    )
+    assert before_conf.status_code == 200
+    assert before_conf.json()["observer_coverage"]["complete"] is False
+    restricted_id = f"evd-http-restricted-{uuid4().hex[:8]}"
+    restricted_checksum = sha256_hex({"export_id": restricted_id})
+    delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=restricted_id,
+            program_id=home_record.program_id,
+            purpose="restricted same-tenant export",
+            requested_by="other.authorized.exporter",
+            audit_event_id="",
+            bundle_checksum=restricted_checksum,
+            data_classification="restricted",
+            sensitive=True,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-http-restricted-hidden",
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": actor.tenant_id,
+                    "subject_id": "other.authorized.exporter",
+                },
+                "bundle_checksum": restricted_checksum,
+            },
+        )
+    )
+    after_conf = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-restricted-hidden"}
+    )
+    assert after_conf.status_code == 200
+    assert after_conf.json() == before_conf.json()
+
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+    }
+    full_resp = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-restricted-hidden"}
+    )
+    assert full_resp.status_code == 200
+    assert full_resp.json()["observer_coverage"] == {
+        "effective_classification": "HIGHLY_RESTRICTED",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": True,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": True,
+    }
+    assert full_resp.json()["tenant_retained_count"] == 3
+    assert full_resp.json()["correlation_match_count"] == 1
+    assert full_resp.json()["correlation_export_ids"] == []
+    assert restricted_id not in full_resp.text
 
     no_owner_client, _, _, _ = client_parts(case, tmp_path / "no-owner", monkeypatch, owner=False)
     unconfigured = no_owner_client.get("/audit/evidence/ledger")

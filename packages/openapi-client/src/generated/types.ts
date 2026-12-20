@@ -449,6 +449,17 @@ export type CanonicalEvidenceExportPayload = {
   to_time: string;
 };
 
+/** CanonicalEvidenceLedgerResponse */
+export type CanonicalEvidenceLedgerResponse = {
+  correlation_export_ids: string[];
+  correlation_id: string | null;
+  correlation_match_count: number | null;
+  observer_coverage: LedgerObserverCoverage;
+  tenant_id: string;
+  tenant_retained_count: number;
+  tenant_retained_digest: string;
+};
+
 /** CanonicalForecastMonitoringPayload */
 export type CanonicalForecastMonitoringPayload = {
   current_ids: string[];
@@ -1764,6 +1775,17 @@ export type JobRetryPayload = {
 
 /** JobStatus */
 export type JobStatus = "QUEUED" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED" | "PARTIAL";
+
+/** LedgerObserverCoverage */
+export type LedgerObserverCoverage = {
+  candidate_scope: "tenant_wide" | "restricted";
+  complete: boolean;
+  covers_all_candidates: boolean;
+  covers_all_classifications: boolean;
+  effective_classification: "PUBLIC" | "INTERNAL" | "CONFIDENTIAL" | "RESTRICTED" | "HIGHLY_RESTRICTED";
+  required_classification: "HIGHLY_RESTRICTED";
+  restricted_candidate_axes: ("assigned_area_ids" | "brand_ids" | "heat_zone_ids" | "region_ids" | "store_ids")[];
+};
 
 /** LifecycleCommandContext */
 export type LifecycleCommandContext = {

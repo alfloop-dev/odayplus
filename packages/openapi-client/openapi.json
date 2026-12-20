@@ -2336,6 +2336,70 @@
         "title": "CanonicalEvidenceExportPayload",
         "type": "object"
       },
+      "CanonicalEvidenceLedgerResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "correlation_export_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Correlation Export Ids",
+            "type": "array"
+          },
+          "correlation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Correlation Id"
+          },
+          "correlation_match_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Correlation Match Count"
+          },
+          "observer_coverage": {
+            "$ref": "#/components/schemas/LedgerObserverCoverage"
+          },
+          "tenant_id": {
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "tenant_retained_count": {
+            "minimum": 0.0,
+            "title": "Tenant Retained Count",
+            "type": "integer"
+          },
+          "tenant_retained_digest": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Tenant Retained Digest",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "correlation_id",
+          "tenant_retained_count",
+          "tenant_retained_digest",
+          "correlation_match_count",
+          "correlation_export_ids",
+          "observer_coverage"
+        ],
+        "title": "CanonicalEvidenceLedgerResponse",
+        "type": "object"
+      },
       "CanonicalForecastMonitoringPayload": {
         "additionalProperties": false,
         "properties": {
@@ -9386,6 +9450,72 @@
         ],
         "title": "JobStatus",
         "type": "string"
+      },
+      "LedgerObserverCoverage": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_scope": {
+            "enum": [
+              "tenant_wide",
+              "restricted"
+            ],
+            "title": "Candidate Scope",
+            "type": "string"
+          },
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "covers_all_candidates": {
+            "title": "Covers All Candidates",
+            "type": "boolean"
+          },
+          "covers_all_classifications": {
+            "title": "Covers All Classifications",
+            "type": "boolean"
+          },
+          "effective_classification": {
+            "enum": [
+              "PUBLIC",
+              "INTERNAL",
+              "CONFIDENTIAL",
+              "RESTRICTED",
+              "HIGHLY_RESTRICTED"
+            ],
+            "title": "Effective Classification",
+            "type": "string"
+          },
+          "required_classification": {
+            "const": "HIGHLY_RESTRICTED",
+            "title": "Required Classification",
+            "type": "string"
+          },
+          "restricted_candidate_axes": {
+            "items": {
+              "enum": [
+                "assigned_area_ids",
+                "brand_ids",
+                "heat_zone_ids",
+                "region_ids",
+                "store_ids"
+              ],
+              "type": "string"
+            },
+            "title": "Restricted Candidate Axes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "effective_classification",
+          "required_classification",
+          "covers_all_classifications",
+          "candidate_scope",
+          "restricted_candidate_axes",
+          "covers_all_candidates",
+          "complete"
+        ],
+        "title": "LedgerObserverCoverage",
+        "type": "object"
       },
       "LifecycleCommandContext": {
         "additionalProperties": false,
@@ -21317,9 +21447,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Canonical Evidence Ledger Api V1 Audit Evidence Ledger Get",
-                  "type": "object"
+                  "$ref": "#/components/schemas/CanonicalEvidenceLedgerResponse"
                 }
               }
             },

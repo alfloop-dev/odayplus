@@ -106,6 +106,7 @@ from uuid import UUID, uuid4
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from shared.auth.identity import DataClassification  # noqa: E402
 from shared.identity.invitation_provenance import (  # noqa: E402
     verify_business_invitation_provenance as _verify_business_invitation_provenance,
 )
@@ -1360,8 +1361,9 @@ JOURNEYS: tuple[JourneySpec, ...] = (
     #   and foreign-tenant decision (foreign.evidence_decision_id).
     # - Independent exporter actor (distinct from primary/denied, non-admin)
     #   holding auditor or compliance_officer with NO decision roles, plus
-    #   operator_console:VIEW, sitescore:VIEW, CONFIDENTIAL clearance, and
-    #   candidate ABAC scope on the canonical SiteScore evidence owner.
+    #   operator_console:VIEW, sitescore:VIEW, HIGHLY_RESTRICTED clearance, and
+    #   tenant-wide candidate ABAC scope on the canonical SiteScore evidence owner
+    #   (required so GET /audit/evidence/ledger proves complete observer coverage).
     JourneySpec(
         journey_id="governance",
         title="Business approval decision and canonical audit evidence export (not user administration)",
@@ -3009,6 +3011,56 @@ CANONICAL_EVIDENCE_EXPORT_FIELDS: frozenset[str] = frozenset(
         "expected_document_sha256",
     }
 )
+REQUIRED_FULL_LEDGER_CLASSIFICATION = DataClassification.HIGHLY_RESTRICTED
+LEDGER_OBSERVER_COVERAGE_KEYS: frozenset[str] = frozenset(
+    {
+        "effective_classification",
+        "required_classification",
+        "covers_all_classifications",
+        "candidate_scope",
+        "restricted_candidate_axes",
+        "covers_all_candidates",
+        "complete",
+    }
+)
+
+
+def _ledger_observer_coverage_problems(coverage: Any, *, label: str = "ledger") -> list[str]:
+    """Mirror ``evidence_general_read.ledger_observer_coverage_problems`` without heavy imports."""
+    if not isinstance(coverage, Mapping):
+        return [f"{label}:observer_coverage_missing"]
+    if set(coverage.keys()) != LEDGER_OBSERVER_COVERAGE_KEYS:
+        return [f"{label}:observer_coverage_keys_invalid"]
+    problems: list[str] = []
+    effective = coverage.get("effective_classification")
+    if (
+        not isinstance(effective, str)
+        or effective not in DataClassification.__members__
+        or DataClassification[effective] < REQUIRED_FULL_LEDGER_CLASSIFICATION
+    ):
+        problems.append(f"{label}:observer_classification_insufficient")
+    if coverage.get("required_classification") != REQUIRED_FULL_LEDGER_CLASSIFICATION.name:
+        problems.append(f"{label}:observer_required_classification_invalid")
+    covers_class = coverage.get("covers_all_classifications")
+    if type(covers_class) is not bool or covers_class is not True:
+        problems.append(f"{label}:observer_classification_coverage_incomplete")
+    if coverage.get("candidate_scope") != "tenant_wide":
+        problems.append(f"{label}:observer_candidate_scope_restricted")
+    restricted_axes = coverage.get("restricted_candidate_axes")
+    if not isinstance(restricted_axes, list) or restricted_axes != []:
+        problems.append(f"{label}:observer_candidate_axes_restricted")
+    covers_candidates = coverage.get("covers_all_candidates")
+    if type(covers_candidates) is not bool or covers_candidates is not True:
+        problems.append(f"{label}:observer_candidate_coverage_incomplete")
+    complete = coverage.get("complete")
+    if type(complete) is not bool or complete is not True:
+        problems.append(f"{label}:observer_coverage_incomplete")
+    return problems
+
+
+def _ledger_observer_coverage_complete(coverage: Any) -> bool:
+    """Return True iff ``coverage`` strictly proves full ledger visibility."""
+    return not _ledger_observer_coverage_problems(coverage)
 OPERATOR_EVIDENCE_EXPORT_FIELDS: frozenset[str] = frozenset(
     {
         "dateFrom",
@@ -6843,6 +6895,10 @@ class JourneyRunner:
                         history_errors.append("foreign source source_digest must be 64 lowercase hex")
             home_ledger_count = ledger_payload.get("tenant_retained_count")
             home_ledger_digest = ledger_payload.get("tenant_retained_digest")
+            home_ledger_coverage = ledger_payload.get("observer_coverage")
+            home_coverage_problems = _ledger_observer_coverage_problems(
+                home_ledger_coverage, label="home-ledger"
+            )
             if (
                 _canonical_uuid(ledger_payload.get("tenant_id")) != self.scope.tenant_id
                 or type(home_ledger_count) is not int
@@ -6851,8 +6907,14 @@ class JourneyRunner:
                 or not HEX64_PATTERN.fullmatch(home_ledger_digest)
             ):
                 history_errors.append("home retained evidence ledger invalid")
+            if home_coverage_problems:
+                history_errors.extend(home_coverage_problems)
             foreign_ledger_count = foreign_ledger_payload.get("tenant_retained_count")
             foreign_ledger_digest = foreign_ledger_payload.get("tenant_retained_digest")
+            foreign_ledger_coverage = foreign_ledger_payload.get("observer_coverage")
+            foreign_coverage_problems = _ledger_observer_coverage_problems(
+                foreign_ledger_coverage, label="foreign-ledger"
+            )
             if (
                 _canonical_uuid(foreign_ledger_payload.get("tenant_id"))
                 != self.scope.foreign_tenant_id
@@ -6862,11 +6924,22 @@ class JourneyRunner:
                 or not HEX64_PATTERN.fullmatch(foreign_ledger_digest)
             ):
                 history_errors.append("foreign retained evidence ledger invalid")
+            if foreign_coverage_problems:
+                history_errors.extend(foreign_coverage_problems)
+            history_dep = (
+                "tenant-isolation"
+                if tenant_bad
+                else (
+                    "scope-authorization"
+                    if (home_coverage_problems or foreign_coverage_problems)
+                    else "business-data"
+                )
+            )
             if not self.result.check(
                 not history_errors,
                 "read:governance_history",
                 "complete" if not history_errors else "; ".join(history_errors),
-                "tenant-isolation" if tenant_bad else "business-data",
+                history_dep,
             ):
                 return None
             src_row = matched_sources[0]
@@ -6883,6 +6956,7 @@ class JourneyRunner:
                 "ledger_correlation_id": ledger_corr,
                 "tenant_retained_count": home_ledger_count,
                 "tenant_retained_digest": home_ledger_digest,
+                "observer_coverage": copy.deepcopy(home_ledger_coverage),
                 "operator_packages_correlation_id": op_packages_corr,
                 "operator_packages": copy.deepcopy(op_packages_rows),
                 "operator_packages_count": len(op_packages_rows),
@@ -6899,6 +6973,7 @@ class JourneyRunner:
                 "ledger_correlation_id": foreign_ledger_corr,
                 "tenant_retained_count": foreign_ledger_count,
                 "tenant_retained_digest": foreign_ledger_digest,
+                "observer_coverage": copy.deepcopy(foreign_ledger_coverage),
                 "operator_packages_correlation_id": foreign_op_packages_corr,
                 "operator_packages": copy.deepcopy(foreign_op_packages_rows),
                 "operator_packages_count": len(foreign_op_packages_rows),
@@ -7541,10 +7616,12 @@ class JourneyRunner:
             ),
             "tenant_retained_count": payload.get("tenant_retained_count"),
             "tenant_retained_digest": payload.get("tenant_retained_digest"),
+            "observer_coverage": copy.deepcopy(payload.get("observer_coverage")),
         }
         reasons: list[str] = []
         if resp.failed or resp.status != 200:
             return proof, [f"{label}:ledger_unreadable(status={resp.status})"]
+        reasons.extend(_ledger_observer_coverage_problems(proof["observer_coverage"], label=label))
         if proof["tenant_id"] != expected_tenant_id:
             reasons.append(f"{label}:ledger_tenant_mismatch")
         if proof["correlation_id"] != correlation_id:
@@ -11632,6 +11709,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and before_home_count >= 0
             and isinstance(before_home_digest, str)
             and bool(HEX64_PATTERN.fullmatch(before_home_digest))
+            and _ledger_observer_coverage_complete(exporter_read.get("observer_coverage"))
             and _object_rows(before_foreign_exports)
             and type(foreign_exporter_read.get("count")) is int
             and foreign_exporter_read.get("count") == len(before_foreign_exports)
@@ -11647,6 +11725,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and before_foreign_count >= 0
             and isinstance(before_foreign_digest, str)
             and bool(HEX64_PATTERN.fullmatch(before_foreign_digest))
+            and _ledger_observer_coverage_complete(foreign_exporter_read.get("observer_coverage"))
             and type(exporter_readback.get("count")) is int
             and exporter_readback.get("count") == len(after_exports)
             and len(after_exports) == len(before_exports) + 1
@@ -11686,6 +11765,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and isinstance(rb_home_ledger.get("tenant_retained_digest"), str)
             and bool(HEX64_PATTERN.fullmatch(rb_home_ledger["tenant_retained_digest"]))
             and rb_home_ledger["tenant_retained_digest"] != before_home_digest
+            and _ledger_observer_coverage_complete(rb_home_ledger.get("observer_coverage"))
             and rb_foreign_ledger.get("status") == 200
             and scope_foreign_tenant is not None
             and rb_foreign_ledger.get("tenant_id") == scope_foreign_tenant
@@ -11696,6 +11776,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and type(rb_foreign_ledger.get("tenant_retained_count")) is int
             and rb_foreign_ledger.get("tenant_retained_count") == before_foreign_count
             and rb_foreign_ledger.get("tenant_retained_digest") == before_foreign_digest
+            and _ledger_observer_coverage_complete(rb_foreign_ledger.get("observer_coverage"))
             and rb_foreign_audit.get("status") == 200
             and rb_foreign_audit.get("tenant_id") == scope_foreign_tenant
             and rb_foreign_audit.get("correlation_id") == export_corr
@@ -12444,6 +12525,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and type(proof_ledger.get("tenant_retained_count")) is int
                 and proof_ledger.get("tenant_retained_count") == before_home_retained_count
                 and proof_ledger.get("tenant_retained_digest") == before_home_retained_digest
+                and _ledger_observer_coverage_complete(proof_ledger.get("observer_coverage"))
                 and proof_foreign_audit.get("status") == 200
                 and scope_foreign_tenant is not None
                 and proof_foreign_audit.get("tenant_id") == scope_foreign_tenant
@@ -12500,6 +12582,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and type(cross_home_ledger.get("tenant_retained_count")) is int
             and cross_home_ledger.get("tenant_retained_count") == before_home_retained_count
             and cross_home_ledger.get("tenant_retained_digest") == before_home_retained_digest
+            and _ledger_observer_coverage_complete(cross_home_ledger.get("observer_coverage"))
             and cross_foreign_audit.get("status") == 200
             and scope_foreign_tenant is not None
             and cross_foreign_audit.get("tenant_id") == scope_foreign_tenant
@@ -12518,6 +12601,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and type(cross_foreign_ledger.get("tenant_retained_count")) is int
             and cross_foreign_ledger.get("tenant_retained_count") == before_foreign_retained_count
             and cross_foreign_ledger.get("tenant_retained_digest") == before_foreign_retained_digest
+            and _ledger_observer_coverage_complete(cross_foreign_ledger.get("observer_coverage"))
             and cross_proof.get("foreign_exports_status") == 200
             and _object_rows(before_foreign_exports)
             and type(cross_proof.get("foreign_exports_count")) is int

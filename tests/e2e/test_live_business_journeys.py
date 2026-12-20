@@ -1653,6 +1653,15 @@ class BusinessWeb:
                         if normalized_corr is not None
                         else []
                     ),
+                    "observer_coverage": {
+                        "effective_classification": "HIGHLY_RESTRICTED",
+                        "required_classification": "HIGHLY_RESTRICTED",
+                        "covers_all_classifications": True,
+                        "candidate_scope": "tenant_wide",
+                        "restricted_candidate_axes": [],
+                        "covers_all_candidates": True,
+                        "complete": True,
+                    },
                 },
             )
 
@@ -4733,9 +4742,12 @@ def _build_offline_canonical_governance_app(
         account_id(name): {"roles": sorted(roles), "scope": {"tenant_id": TENANT}}
         for name, roles in ACCOUNTS.items()
     }
+    for exp_name in ("governance.auditor", "governance.compliance"):
+        if account_id(exp_name) in principal_mappings:
+            principal_mappings[account_id(exp_name)]["scope"]["clearance"] = "HIGHLY_RESTRICTED"
     principal_mappings[account_id("foreign.auditor")] = {
         "roles": ["auditor", "site_reviewer"],
-        "scope": {"tenant_id": FOREIGN_TENANT},
+        "scope": {"tenant_id": FOREIGN_TENANT, "clearance": "HIGHLY_RESTRICTED"},
     }
     boundary = AuthenticationBoundary(
         AuthBoundaryConfig(
@@ -5776,6 +5788,297 @@ def test_canonical_offline_unreadable_history_ledger_or_foreign_evidence_fails(
                 assert fa["foreign_allow_event_count"] is None
     finally:
         env_parts["engine"].close()
+
+
+@pytest.mark.parametrize("observer_slot", ["exporter", "foreign_exporter"])
+@pytest.mark.parametrize(
+    "scope_override",
+    [
+        {"clearance": "CONFIDENTIAL"},
+        {"clearance": "RESTRICTED"},
+        {"store_ids": ["not-this-candidate"]},
+        {"brand_ids": ["not-this-brand"]},
+        {"region_ids": ["not-this-region"]},
+        {"assigned_area_ids": ["not-this-area"]},
+        {"heat_zone_ids": ["not-this-zone"]},
+    ],
+)
+def test_canonical_offline_baseline_insufficient_observer_coverage_blocks_before_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    observer_slot: str,
+    scope_override: dict[str, Any],
+) -> None:
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        boundary = env_parts["boundary"]
+        target_actor = "governance.auditor" if observer_slot == "exporter" else "foreign.auditor"
+        target_tenant = TENANT if observer_slot == "exporter" else FOREIGN_TENANT
+        boundary._config.principal_mappings[account_id(target_actor)]["scope"] = {
+            "tenant_id": target_tenant,
+            "clearance": "HIGHLY_RESTRICTED",
+            **scope_override,
+        }
+        web, scope, env = _make_canonical_real_web(env_parts)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "BLOCKED", (observer_slot, scope_override, entry["first_failure"])
+        assert blockers(receipt, "governance") == {
+            "read:governance_history": "scope-authorization"
+        }
+        assert entry["requests"]["business_writes"] == 0
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    "probe,observer_side",
+    [
+        ("canonical_403", "home"),
+        ("legacy_403", "home"),
+        ("cross_404", "home"),
+        ("cross_404", "foreign"),
+    ],
+)
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "confidential_hidden_restricted",
+        "candidate_restricted_hidden",
+        "missing_observer_coverage",
+        "full_observer_detects_restricted",
+    ],
+)
+def test_canonical_offline_restricted_or_candidate_hidden_export_on_refusal_never_false_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: str,
+    observer_side: str,
+    mode: str,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.audit.integrity import sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        boundary = env_parts["boundary"]
+        decision_obj = (
+            env_parts["decision"] if observer_side == "home" else env_parts["foreign_decision"]
+        )
+        target_tenant = TENANT if observer_side == "home" else FOREIGN_TENANT
+        observer_actor = "governance.auditor" if observer_side == "home" else "foreign.auditor"
+        observer_auth = f"Bearer {token_for(observer_actor)}"
+        injected = False
+        downgraded = False
+        refusal_corr = ""
+        export_id = f"evd-cov-{probe}-{observer_side}-{mode}"
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected, downgraded, refusal_corr
+            bare = urllib.parse.urlsplit(path).path
+            is_target_refusal = (
+                (
+                    probe == "canonical_403"
+                    and method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "legacy_403"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "cross_404"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 404
+                    and body.get("decisionId") == env_parts["foreign_decision"].decision_id
+                )
+            )
+            if is_target_refusal and not injected:
+                injected = True
+                refusal_corr = headers["x-correlation-id"]
+                if mode != "missing_observer_coverage":
+                    now = datetime.now(UTC)
+                    is_restricted = mode in {
+                        "confidential_hidden_restricted",
+                        "full_observer_detects_restricted",
+                    }
+                    checksum = sha256_hex({"export_id": export_id, "corr": refusal_corr})
+                    evidence_store.save(
+                        RetainedEvidence(
+                            export_id=export_id,
+                            program_id=decision_obj.decision_id,
+                            purpose="injected hidden same-tenant retained export",
+                            requested_by="other.privileged.subject",
+                            audit_event_id="",
+                            bundle_checksum=checksum,
+                            data_classification="restricted" if is_restricted else "confidential",
+                            sensitive=is_restricted,
+                            export_scope="decision_log",
+                            retention_class="confidential_5y",
+                            retain_until=now + timedelta(days=365),
+                            generated_at=now,
+                            period_start=now - timedelta(days=1),
+                            period_end=now,
+                            correlation_id=refusal_corr,
+                            bundle={
+                                "identity_boundary": {
+                                    "tenant_id": target_tenant,
+                                    "subject_id": "other.privileged.subject",
+                                },
+                                "bundle_checksum": checksum,
+                            },
+                        )
+                    )
+                    # Requester history and successful export audit remain zero.
+                    hist = client.get(
+                        "/api/v1/audit/evidence/exports",
+                        headers={"authorization": observer_auth},
+                    )
+                    assert hist.status_code == 200 and hist.json()["exports"] == []
+                    aud = client.get(
+                        "/api/v1/audit/events",
+                        params={"correlation_id": refusal_corr},
+                        headers={"authorization": observer_auth},
+                    )
+                    assert aud.status_code == 200
+                    assert not any(
+                        ev["event_type"] == "audit.evidence_export.v1"
+                        for ev in aud.json()["events"]
+                    )
+                if mode == "full_observer_detects_restricted":
+                    ledger = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": refusal_corr},
+                        headers={"authorization": observer_auth},
+                    )
+                    assert ledger.status_code == 200
+                    assert ledger.json()["observer_coverage"]["complete"] is True
+                    assert ledger.json()["correlation_match_count"] == 1
+                    assert ledger.json()["correlation_export_ids"] == []
+                return None
+
+            if (
+                injected
+                and not downgraded
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/ledger"
+                and headers.get("authorization") == observer_auth
+                and urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get(
+                    "correlation_id", [""]
+                )[0]
+                == refusal_corr
+            ):
+                downgraded = True
+                if mode == "missing_observer_coverage":
+                    stripped = dict(real.json())
+                    stripped.pop("observer_coverage", None)
+                    return Resp(200, stripped)
+                if mode == "confidential_hidden_restricted":
+                    mapping = boundary._config.principal_mappings[account_id(observer_actor)]
+                    prev_scope = dict(mapping["scope"])
+                    mapping["scope"] = {"tenant_id": target_tenant, "clearance": "CONFIDENTIAL"}
+                    try:
+                        resp = client.get(path, headers={"authorization": observer_auth})
+                    finally:
+                        mapping["scope"] = prev_scope
+                    assert resp.status_code == 200
+                    assert resp.json()["correlation_match_count"] == 0
+                    assert resp.json()["observer_coverage"]["complete"] is False
+                    return Resp(resp.status_code, resp.json())
+                if mode == "candidate_restricted_hidden":
+                    mapping = boundary._config.principal_mappings[account_id(observer_actor)]
+                    prev_scope = dict(mapping["scope"])
+                    mapping["scope"] = {
+                        "tenant_id": target_tenant,
+                        "clearance": "HIGHLY_RESTRICTED",
+                        "store_ids": ["not-this-candidate"],
+                    }
+                    try:
+                        resp = client.get(path, headers={"authorization": observer_auth})
+                    finally:
+                        mapping["scope"] = prev_scope
+                    assert resp.status_code == 200
+                    assert resp.json()["correlation_match_count"] == 0
+                    assert resp.json()["observer_coverage"]["complete"] is False
+                    assert resp.json()["observer_coverage"]["candidate_scope"] == "restricted"
+                    assert resp.json()["observer_coverage"]["restricted_candidate_axes"] == [
+                        "store_ids"
+                    ]
+                    return Resp(resp.status_code, resp.json())
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        if mode != "full_observer_detects_restricted":
+            assert downgraded is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (probe, observer_side, mode, entry["first_failure"])
+        if probe == "cross_404":
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+            assert entry["negative_probes"]["cross_tenant_export_denied"] is False
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+            assert entry["negative_probes"]["decision_role_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+    finally:
+        env_parts["engine"].close()
+
+
+def test_ledger_observer_coverage_helper_parity() -> None:
+    from modules.opsboard.audit.application import evidence_general_read as egr
+
+    assert bj.REQUIRED_FULL_LEDGER_CLASSIFICATION == egr.REQUIRED_FULL_LEDGER_CLASSIFICATION
+    assert bj.LEDGER_OBSERVER_COVERAGE_KEYS == egr.LEDGER_OBSERVER_COVERAGE_KEYS
+    valid = {
+        "effective_classification": "HIGHLY_RESTRICTED",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": True,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": True,
+    }
+    cases = [
+        valid,
+        None,
+        {},
+        {k: v for k, v in valid.items() if k != "covers_all_candidates"},
+        {**valid, "extra": True},
+        {**valid, "effective_classification": "CONFIDENTIAL"},
+        {**valid, "effective_classification": "RESTRICTED"},
+        {**valid, "required_classification": "CONFIDENTIAL"},
+        {**valid, "covers_all_classifications": False},
+        {**valid, "covers_all_classifications": 1},
+        {**valid, "candidate_scope": "restricted"},
+        {**valid, "restricted_candidate_axes": ["store_ids"]},
+        {**valid, "covers_all_candidates": False},
+        {**valid, "covers_all_candidates": 1},
+        {**valid, "complete": False},
+        {**valid, "complete": 1},
+    ]
+    for sample in cases:
+        assert bj._ledger_observer_coverage_complete(sample) is egr.ledger_observer_coverage_complete(
+            sample
+        ), sample
+        assert bj._ledger_observer_coverage_problems(sample) == egr.ledger_observer_coverage_problems(
+            sample
+        ), sample
 
 
 @pytest.mark.parametrize("case_mode", ["ledger_read_exception_503", "foreign_boundary_with_home_intent"])
