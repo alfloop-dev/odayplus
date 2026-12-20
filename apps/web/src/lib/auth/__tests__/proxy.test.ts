@@ -947,6 +947,46 @@ describe("formal GET /api/v1/platform/release-identity route through authenticat
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("never backfills empty-string API manifest_digest from Web env (actual API contract)", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: WEB_SHA,
+      ODP_RELEASE_PROFILE: "dev-admin",
+      ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+    });
+    const cookie = await productionSessionCookie();
+    const payload = apiReleaseIdentityPayload({
+      release_sha: API_SHA,
+      release_profile: "dev-admin",
+      release_profile_valid: true,
+      manifest_digest: "",
+    });
+    const fetchMock = stubExternalTransport(
+      async () =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const response = await getVersionedApiRoute(
+      releaseIdentityRequest(cookie),
+      releaseIdentityContext(),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body.release_sha).toBe(API_SHA);
+    expect(body.release_profile).toBe("dev-admin");
+    expect(body.release_profile_valid).toBe(true);
+    expect(body.manifest_digest).toBe("");
+    expect(body.web_release_sha).toBe(WEB_SHA);
+    expect(body.web_release_profile).toBe("dev-admin");
+    expect(body.web_manifest_digest).toBe(WEB_DIGEST);
+    expect(body.manifest_digest).not.toBe(body.web_manifest_digest);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("preserves HTTP 504 WEB_API_UPSTREAM_TIMEOUT and emits no identity on upstream timeout", async () => {
     stubReleaseIdentityEnv({
       ODAY_RELEASE_SHA: WEB_SHA,
@@ -1013,9 +1053,109 @@ describe("formal GET /api/v1/platform/release-identity route through authenticat
       expect(response.status).toBe(504);
       expect(response.headers.get("cache-control")).toBe("no-store");
       const body = (await response.json()) as Record<string, unknown>;
+      expect(Object.keys(body)).toEqual(["error"]);
       expect(body).toMatchObject({
         error: {
           code: "WEB_API_UPSTREAM_TIMEOUT",
+          retryable: true,
+        },
+      });
+      for (const field of IDENTITY_FIELDS) {
+        expect(field in body).toBe(false);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("preserves HTTP 504 WEB_API_UPSTREAM_TIMEOUT and error-only no-store body when response body times out after 200 headers", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: WEB_SHA,
+      ODP_RELEASE_PROFILE: "dev-admin",
+      ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+    });
+    const cookie = await productionSessionCookie();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const timeoutSpy = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation((ms: number) => {
+        const controller = new AbortController();
+        setTimeout(() => {
+          controller.abort(
+            new DOMException(
+              "The operation was aborted due to timeout",
+              "TimeoutError",
+            ),
+          );
+        }, ms);
+        return controller.signal;
+      });
+    try {
+      let upstreamSignal: AbortSignal | undefined;
+      let markUpstreamHeadersSent!: () => void;
+      const upstreamHeadersSent = new Promise<void>((resolve) => {
+        markUpstreamHeadersSent = resolve;
+      });
+      const fetchMock = stubExternalTransport(async (_url, init) => {
+        upstreamSignal = init?.signal ?? undefined;
+        expect(upstreamSignal).toBeInstanceOf(AbortSignal);
+        const signal = upstreamSignal!;
+        let onAbort: (() => void) | undefined;
+        const bodyStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            onAbort = () => controller.error(signal.reason);
+            signal.addEventListener("abort", onAbort, { once: true });
+          },
+          cancel() {
+            if (onAbort) {
+              signal.removeEventListener("abort", onAbort);
+            }
+          },
+        });
+        markUpstreamHeadersSent();
+        return new Response(bodyStream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
+
+      const responsePromise = getVersionedApiRoute(
+        releaseIdentityRequest(cookie),
+        releaseIdentityContext(),
+      );
+      responsePromise.catch(() => undefined);
+      let settledEarly: Response | undefined;
+      const onSettled = responsePromise.then(
+        (res) => {
+          settledEarly = res;
+        },
+        () => undefined,
+      );
+      await Promise.race([upstreamHeadersSent, onSettled]);
+      if (settledEarly && !upstreamSignal) {
+        throw new Error(
+          `Expected upstream fetch to send headers, got early HTTP ${settledEarly.status}: ${await settledEarly.clone().text()}`,
+        );
+      }
+      expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+      expect(upstreamSignal).toBeInstanceOf(AbortSignal);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(upstreamSignal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(upstreamSignal?.aborted).toBe(true);
+      const response = await responsePromise;
+      expect(response.status).toBe(504);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(Object.keys(body)).toEqual(["error"]);
+      expect(body).toEqual({
+        error: {
+          code: "WEB_API_UPSTREAM_TIMEOUT",
+          summary: "The upstream API timed out.",
           retryable: true,
         },
       });
