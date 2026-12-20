@@ -9016,9 +9016,10 @@ def settle_transition_worker_handoffs(
 ) -> None:
     """Settle only active worker handoffs provably belonging to this transition.
 
-    Never closes non-worker handoffs (Human/Ops, Orchestrator, etc.),
-    superseded handoffs, excluded handoff objects, or unrelated third-party
-    worker handoffs unless the caller is archiving a task via ``supersede``
+    Preserves non-worker obligations, superseded handoffs and excluded objects.
+    The sole non-worker delivery it may settle is the independent approval's
+    exact-candidate return to a participating owner. Unrelated third-party
+    worker handoffs stay pending unless the caller is archiving via ``supersede``
     after the obligation guard has already rejected every non-worker obligation.
     """
     all_participants = {canonical_agent_name(raw) for raw in participants} - {""}
