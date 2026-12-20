@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page } from "@playwright/test";
 import { test, loginNativeSession, nativeBrowserInput, submitNativeURL } from "./_intakeScorePg";
 import { openOperatorWorkspace } from "./_operatorPersona";
@@ -92,6 +93,143 @@ test.describe.configure({ timeout: 120_000 });
 
 test.describe("Operator shared header layout", () => {
   for (const width of [390, 1024, 1440]) {
+    test(`keyboard reaches every workspace without opening locked workspaces at ${width}px`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 900 });
+      // Match the retained shell-today synthetic operations principal instead
+      // of the default multi-role QA principal, which legitimately grants all tabs.
+      await page.setExtraHTTPHeaders({ "x-subject-id": "operator-ops-lead", "x-roles": "operations_manager",
+        "x-operator-role": "ops-lead", "x-tenant-id": "tenant-a" });
+      await openWorkspace(page, "today");
+      await expect(page.getByTestId("operator-envelope-source")).toHaveText("operator-shell-api-envelope", { timeout: 30_000 });
+      const nav = page.getByRole("navigation", { name: "Operator workspaces" });
+      const buttons = nav.getByRole("button");
+      // The existing synthetic ops-lead entry has both allowed and locked tabs.
+      // Do not derive expected grants from aria-disabled (the value under test).
+      const expected = [
+        { id: "today", name: "今日工作 Today", locked: false },
+        { id: "store", name: "門市營運 Store Ops", locked: false },
+        { id: "growth", name: "營收成長 Growth", locked: false },
+        { id: "network", name: "展店與店網 Network", locked: true },
+        { id: "govern", name: "治理稽核 Govern", locked: false },
+      ];
+      await expect(buttons).toHaveCount(expected.length);
+      for (const [index, workspace] of expected.entries()) {
+        await expect(buttons.nth(index)).toHaveAccessibleName(workspace.name);
+        await expect(buttons.nth(index)).toHaveAttribute("aria-disabled", String(workspace.locked));
+      }
+      const initial = await nav.evaluate((element) => ({
+        clientWidth: element.clientWidth, scrollWidth: element.scrollWidth,
+        scrollLeft: element.scrollLeft, overflowX: getComputedStyle(element).overflowX,
+      }));
+      // Enter through the real tab order, not locator.focus(), click() or
+      // scrollIntoView() on a nav button: those can conceal broken keyboard reachability.
+      await page.getByRole("textbox", { name: "Global search" }).focus();
+      for (let index = 0; index < expected.length; index++) await page.keyboard.press("Shift+Tab");
+      const focused = [];
+      for (const [index, workspace] of expected.entries()) {
+        const button = buttons.nth(index);
+        await expect(button).toBeFocused();
+        const measure = () => button.evaluate((element) => {
+          const box = element.getBoundingClientRect();
+          const scroller = element.closest("nav")!;
+          const navBox = scroller.getBoundingClientRect();
+          // Intersect the scrolling nav's clip with the viewport in both axes.
+          const clip = { left: Math.max(0, navBox.left), top: Math.max(0, navBox.top),
+            right: Math.min(innerWidth, navBox.right), bottom: Math.min(innerHeight, navBox.bottom) };
+          const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+          return {
+            text: element.textContent, scrollLeft: scroller.scrollLeft,
+            box: { left: box.left, right: box.right, top: box.top, bottom: box.bottom }, clip,
+            fullyVisible: box.width > 0 && box.height > 0 && box.left >= clip.left - 0.5
+              && box.right <= clip.right + 0.5 && box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5,
+            centerHit: hit === element || element.contains(hit),
+          };
+        });
+        // Native focus scrolling can settle after the key event. Poll geometry,
+        // never scroll it ourselves or classify intentional initial clipping as a defect.
+        await expect.poll(measure, { message: `${workspace.id} focused box inside nav/viewport and centre hit` })
+          .toMatchObject({ fullyVisible: true, centerHit: true });
+        focused.push(await measure());
+        const before = page.url();
+        const current = await nav.locator('[aria-current="page"]').textContent();
+        for (const key of ["Enter", "Space"]) {
+          await page.keyboard.press(key);
+          if (workspace.locked) {
+            await expect(page.getByText(`營運主管 暫無 ${workspace.name.split(" ")[0]} 權限`, { exact: true })).toBeVisible();
+            expect(page.url()).toBe(before);
+            await expect(nav.locator('[aria-current="page"]')).toHaveText(current!);
+            expect(await page.evaluate(() => sessionStorage.getItem("oday.operator.workspace")))
+              .toBe(new URL(before).searchParams.get("ws"));
+          } else {
+            await expect(button).toHaveAttribute("aria-current", "page");
+            await expect(page).toHaveURL(new RegExp(`[?&]ws=${workspace.id}(?:&|$)`));
+          }
+          await expect(button).toBeFocused();
+        }
+        if (index < expected.length - 1) await page.keyboard.press("Tab");
+      }
+      // Initial clipping on a phone is intentional; the last tab must become
+      // visible and hit-testable after native focus scrolling, and must open.
+      await expect(buttons.last()).toBeFocused();
+      await expect(page.getByTestId("governance-workspace")).toBeVisible();
+      expect((await measureHeader(page)).docScrollWidth).toBeLessThanOrEqual(width);
+      await testInfo.attach(`workspace-keyboard-${width}.json`, {
+        body: JSON.stringify({ initial, focused }, null, 2), contentType: "application/json",
+      });
+      await testInfo.attach(`workspace-last-tab-${width}`, {
+        body: await page.screenshot(), contentType: "image/png",
+      });
+    });
+
+    test(`Global search focus changes its visible frame and header buttons are named at ${width}px`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 900 });
+      await openWorkspace(page, "today");
+      await expect(page.getByTestId("operator-envelope-source")).toHaveText("operator-shell-api-envelope", { timeout: 30_000 });
+      const search = page.getByRole("textbox", { name: "Global search" });
+      const frameStyle = () => search.evaluate((input) => {
+        const frame = input.parentElement!;
+        const style = getComputedStyle(frame);
+        return { focusWithin: frame.matches(":focus-within"), borderColor: style.borderTopColor,
+          borderStyle: style.borderTopStyle, borderWidth: style.borderTopWidth, boxShadow: style.boxShadow };
+      });
+      const before = await frameStyle();
+      await search.focus();
+      await expect(search).toBeFocused();
+      const during = await frameStyle();
+      expect(before.focusWithin).toBe(false);
+      expect(during.focusWithin).toBe(true);
+      expect(during.borderStyle).toBe("solid");
+      expect(parseFloat(during.borderWidth)).toBeGreaterThan(0);
+      expect(during.borderColor).not.toBe(before.borderColor);
+      expect(during.boxShadow).not.toBe(before.boxShadow);
+      expect(during.boxShadow).not.toBe("none");
+      await testInfo.attach(`global-search-focused-${width}`, {
+        body: await page.screenshot(), contentType: "image/png",
+      });
+      // Tab enters the shortcut inside the same frame; only leaving the whole
+      // frame should remove focus-within, not merely blurring the input.
+      await page.keyboard.press("Tab");
+      await expect(page.getByTestId("operator-command-trigger")).toBeFocused();
+      expect(await frameStyle()).toEqual(during);
+      await page.keyboard.press("Tab");
+      await expect(page.getByTestId("operator-notification-button")).toBeFocused();
+      expect(await frameStyle()).toEqual(before);
+      const header = page.locator('[data-screen-label="Top Navigation"]');
+      for (const button of await header.getByRole("button").all()) {
+        if (await button.isVisible()) await expect(button).toHaveAccessibleName(/\S/);
+      }
+      // Keep document-wide button-name diagnostics so any out-of-header
+      // finding retains an exact DOM target instead of being attributed to the shell.
+      const names = await new AxeBuilder({ page }).withRules(["button-name"]).analyze();
+      await testInfo.attach(`header-focus-and-button-names-${width}.json`, {
+        body: JSON.stringify({ before, during, after: await frameStyle(), violations: names.violations }, null, 2),
+        contentType: "application/json",
+      });
+      const headerNames = await new AxeBuilder({ page }).include('[data-screen-label="Top Navigation"]')
+        .withRules(["button-name"]).analyze();
+      expect(headerNames.violations).toEqual([]);
+    });
+
     test(`Today long ingestion identifiers and human titles remain readable at ${width}px`, async ({ page }, testInfo) => {
       // Sanitized identifiers from the predecessor authenticated Today readback.
       // Offline response substitution exercises the actual React/CSS, not live
