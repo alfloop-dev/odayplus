@@ -543,6 +543,7 @@ class GovernanceService:
         role_id: str | None = None,
         correlation_id: str | None = None,
         principal: Any | None = None,
+        include_retained_exports: bool = True,
     ) -> dict[str, Any]:
         """Return the full Govern workspace snapshot.
 
@@ -552,7 +553,11 @@ class GovernanceService:
         """
         if self._require_canonical:
             self._refresh_canonical()
-            retained_packages, retained_audit_rows = self._canonical_retained_exports(principal)
+            retained_packages, retained_audit_rows = (
+                self._canonical_retained_exports(principal)
+                if include_retained_exports
+                else ([], [])
+            )
             audit_rows = retained_audit_rows + _clone(self._state["auditRows"])
             evidence_packages = retained_packages
         else:

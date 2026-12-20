@@ -140,6 +140,7 @@ def create_governance_sub_router(
     service_resolver: Any = None,
     read_service_resolver: Any = None,
     snapshot_reader: Any = None,
+    approval_snapshot_reader: Any = None,
 ) -> APIRouter:
     """Return the Govern sub-router wired to a shared GovernanceService."""
     router = APIRouter(prefix="/governance", tags=["operator-governance"])
@@ -180,6 +181,7 @@ def create_governance_sub_router(
                 role_id=getattr(request.state, "operator_role_id", None) or x_operator_role,
                 correlation_id=request.state.correlation_id,
                 principal=getattr(request.state, "operator_principal", None),
+                include_retained_exports=True,
             )
         except GovernanceExportUnavailable as exc:
             raise _unavailable_http_exception(exc) from exc
@@ -193,6 +195,7 @@ def create_governance_sub_router(
             ).snapshot(
                 correlation_id=request.state.correlation_id,
                 principal=getattr(request.state, "operator_principal", None),
+                include_retained_exports=True,
             )
         except GovernanceExportUnavailable as exc:
             raise _unavailable_http_exception(exc) from exc
@@ -216,8 +219,15 @@ def create_governance_sub_router(
         try:
             principal, role = verified_actor(request)
             replay_only = False
-            if snapshot_reader is not None or read_service_resolver is not None:
-                visible = snapshot_reader(request) if snapshot_reader is not None else resolve_service(request, service, read_service_resolver).snapshot()
+            visibility_reader = approval_snapshot_reader or snapshot_reader
+            if visibility_reader is not None or read_service_resolver is not None:
+                visible = (
+                    visibility_reader(request)
+                    if visibility_reader is not None
+                    else resolve_service(request, service, read_service_resolver).snapshot(
+                        include_retained_exports=False,
+                    )
+                )
                 # Native owner rows are a read projection, not a Govern
                 # ApprovalRecord or authority to use the generic command.
                 if any(row["id"] == body.approvalId and row.get("module") == "Store Ops"

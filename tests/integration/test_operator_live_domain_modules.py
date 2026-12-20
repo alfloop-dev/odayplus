@@ -2656,6 +2656,14 @@ def test_canonical_governance_readback_surfaces_unavailable_when_delivered_worm_
     finally:
         bundle1.engine.close()
 
+    non_governance_paths = (
+        "/bootstrap",
+        "/today",
+        "/search?q=",
+        "/shell/search?q=",
+        "/shell/tasks",
+    )
+
     # Restart #1: both delivered exports and linked audit rows read back cleanly.
     app2, bundle2, _sink2 = _reopen_formal_governance_app(db_path, worm_dir)
     try:
@@ -2681,6 +2689,13 @@ def test_canonical_governance_readback_surfaces_unavailable_when_delivered_worm_
             )
             assert hist_ok.status_code == 200, hist_ok.text
             assert hist_ok.json()["count"] == 2
+
+            # Baseline: non-governance surfaces are healthy before WORM removal.
+            for path in non_governance_paths:
+                baseline_resp = client.get(f"{BASE}{path}", headers=auth_headers)
+                assert baseline_resp.status_code == 200, (
+                    f"baseline {path}: {baseline_resp.status_code} {baseline_resp.text}"
+                )
     finally:
         bundle2.engine.close()
 
@@ -2705,6 +2720,41 @@ def test_canonical_governance_readback_surfaces_unavailable_when_delivered_worm_
             )
             assert hist_err.status_code == 503, hist_err.text
             assert "retained_external_receipt_unavailable" in hist_err.text
+
+            # Non-governance operator reads and shell surfaces must stay healthy
+            # for the same qualified exporter even when a delivered WORM object
+            # is missing.
+            for path in non_governance_paths:
+                ok_resp = client.get(f"{BASE}{path}", headers=auth_headers)
+                assert ok_resp.status_code == 200, f"{path}: {ok_resp.status_code} {ok_resp.text}"
+                assert "retained_external_receipt_unavailable" not in ok_resp.text
+
+            # An actor who can both export governance evidence and approve
+            # decisions still gets 503 on the two governance read surfaces,
+            # while POST /governance/decisions visibility pre-check skips
+            # retained WORM verification and returns 404 (not 503).
+            approver_exporter_headers = _canonical_export_headers(
+                tenant,
+                roles="auditor,site_reviewer,operations_manager",
+                idempotency_key="idem-decision-precheck-1",
+                extra={"X-Operator-Role": "ops-lead"},
+            )
+            for gov_path in ("/governance/snapshot", "/governance/evidence-packages"):
+                gov_err = client.get(f"{BASE}{gov_path}", headers=approver_exporter_headers)
+                assert gov_err.status_code == 503, gov_err.text
+                assert "retained_external_receipt_unavailable" in gov_err.text
+
+            missing_decision = client.post(
+                f"{BASE}/governance/decisions",
+                headers=approver_exporter_headers,
+                json={
+                    "approvalId": "nonexistent-approval",
+                    "action": "approve",
+                    "reason": "check visibility",
+                },
+            )
+            assert missing_decision.status_code == 404, missing_decision.text
+            assert "retained_external_receipt_unavailable" not in missing_decision.text
 
             assert _snapshot_durable_tables(bundle3.engine) == before
 
@@ -2751,5 +2801,47 @@ def test_canonical_governance_readback_surfaces_unavailable_when_delivered_worm_
                 assert pkg1["id"] not in h_resp.text
                 assert pkg2["id"] not in h_resp.text
                 assert "retained_external_receipt_unavailable" not in h_resp.text
+
+            # Deciding a real visible pending approval also remains functional
+            # while Export #1's external WORM object is missing.
+            gov_state_repo = DurableOperatorDomainStateRepository(
+                SqliteDocumentStore(bundle3.engine),
+                "governance",
+            )
+            seeded_state = gov_state_repo.load(tenant) or {
+                "approvals": [],
+                "decisions": [],
+                "auditRows": [],
+                "statusBoard": [],
+                "evidencePackages": [],
+                "receipts": {},
+            }
+            seeded_state["approvals"].append(
+                {
+                    "id": "APP-WORM-MISSING-1",
+                    "module": "Ops",
+                    "title": "Pending approval during WORM outage",
+                    "status": "pending",
+                    "entityRef": "APP-WORM-MISSING-1",
+                }
+            )
+            gov_state_repo.save(tenant, seeded_state)
+            decided = client.post(
+                f"{BASE}/governance/decisions",
+                headers=_canonical_export_headers(
+                    tenant,
+                    roles="auditor,site_reviewer,operations_manager",
+                    idempotency_key="idem-decision-worm-missing-1",
+                    extra={"X-Operator-Role": "ops-lead"},
+                ),
+                json={
+                    "approvalId": "APP-WORM-MISSING-1",
+                    "action": "approve",
+                    "reason": "approve despite unrelated missing WORM export",
+                },
+            )
+            assert decided.status_code == 200, decided.text
+            assert decided.json()["approvalId"] == "APP-WORM-MISSING-1"
+            assert decided.json()["status"] == "approved"
     finally:
         bundle3.engine.close()
