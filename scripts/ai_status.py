@@ -10777,7 +10777,7 @@ def _matching_review_handoff_events(
         previous_ts = timestamp
         kind = entry.get("type")
         if finalize and kind in {
-            "assign", "branch_retargeted", "review_submission", "reopen", "re_review", "handoff", "start", "done",
+            "branch_retargeted", "review_submission", "reopen", "re_review", "handoff", "start", "done",
             *ROLE_TRANSFER_LOG_TYPES, ASSIGNMENT_REPAIR_LOG_TYPE,
         }:
             matches.clear()
@@ -10789,7 +10789,13 @@ def _matching_review_handoff_events(
                 rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)",
                 str(entry.get("message") or ""),
             )
-            owner, reviewer = assigned.groups() if assigned else (None, None)
+            assigned_roles = assigned.groups() if assigned else (None, None)
+            # Re-recording both existing seats (e.g. a title update) does not
+            # revoke the exact candidate's approval. A changed or unprovable
+            # pair does; assigning the old pair back cannot restore it.
+            if finalize and (not assigned or assigned_roles != (owner, reviewer)):
+                matches.clear()
+            owner, reviewer = assigned_roles
         elif kind == "branch_retargeted":
             anchor = None
         elif kind in ROLE_TRANSFER_LOG_TYPES or kind == ASSIGNMENT_REPAIR_LOG_TYPE:

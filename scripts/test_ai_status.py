@@ -403,7 +403,7 @@ def legacy_review_receipt(mode: str, evolution: str | None = None) -> tuple[dict
     return {"tasks": [task], "handoffs": handoffs, "blockers": []}, logs
 
 
-def legacy_finalize_receipt() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def legacy_finalize_receipt(*, rerecord_roles: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Frozen submit_review -> approve output from dev 0679807da153803da6d0dfcbea967cd03761f1e3.
 
     scripts/ai_status.py blob c9c77b642e54aacd472a88c4f03843123e0d5b2f;
@@ -439,6 +439,13 @@ def legacy_finalize_receipt() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         {"ts": "2026-12-20T12:00:02Z", "agent": "Claude", "type": "review_approved", "task_id": "REG-002",
          "message": "Independent reviewer approved"},
     ]
+    if rerecord_roles:
+        # Same pinned writer's native command_assign(..., "Updated title only")
+        # after approval. It preserves both handoffs and all approval fields;
+        # a title/next string does not convey (or revoke) review authority.
+        task.update(title="Updated title only", next="Ownership updated", last_update="2026-12-20T12:00:03Z")
+        logs.append({"ts": "2026-12-20T12:00:03Z", "agent": "Orchestrator", "type": "assign", "task_id": "REG-002",
+                     "message": "Assigned REG-002 to Human/Ops with reviewer Claude"})
     return {"agents": [], "tasks": [task], "handoffs": handoffs, "blockers": []}, logs
 
 
@@ -2851,7 +2858,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                         self.assertEqual(board["handoffs"][0]["status"], ai_status.HANDOFF_SUPERSEDED)
 
     def test_human_owner_formal_finalize_handoff_merge_gate_and_done(self) -> None:
-        for legacy, independent in ((False, False), (False, True), (True, False), (True, True)):
+        for legacy, independent in ((False, False), (False, True), (True, False), (True, True),
+                                    ("rerecorded", False), ("rerecorded", True)):
             with self.subTest(legacy=legacy, independent=independent), tempfile.TemporaryDirectory() as directory:
                 board = copy.deepcopy(self.state)
                 task = board["tasks"][0]
@@ -2864,7 +2872,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 board["handoffs"] = []
                 sha = task["review_submission"]["remote_sha"]
                 if legacy:
-                    board, logs = legacy_finalize_receipt()
+                    board, logs = legacy_finalize_receipt(rerecord_roles=legacy == "rerecorded")
                     board["agents"] = copy.deepcopy(self.state["agents"])
                     task = board["tasks"][0]
                     (Path(directory) / "ai-activity-log.jsonl").write_text("".join(json.dumps(e) + "\n" for e in logs))
@@ -2878,6 +2886,17 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         ai_status.command_approve(board, ["REG-002", "Independent reviewer approved"])
                     formal = board["handoffs"][-1]
                     self.assertEqual(formal["to"], "Human/Ops")
+                    if legacy == "rerecorded":
+                        self.assertEqual(task["title"], "Updated title only")
+                        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
+                        before_handoffs = copy.deepcopy(board["handoffs"])
+                        # The current writer must compose with the old writer's
+                        # role-preserving assignment too, without a new grant.
+                        with mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}), \
+                             mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T12:00:04Z"):
+                            ai_status.command_assign(board, ["REG-002", "Human/Ops", "Claude", "Retitled again"])
+                        self.assertEqual(board["handoffs"], before_handoffs)
+                        self.assertEqual(task["title"], "Retitled again")
                     for _ in range(3):
                         ai_status.normalize_handoffs(board)
                         self.assertEqual([h for h in board["handoffs"] if h["status"] == "pending"], [formal])
@@ -2958,7 +2977,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             "missing_assign", "missing_submission", "missing_approval", "duplicate_approval", "duplicate_handoff",
             "wrong_approver", "wrong_roles", "wrong_message", "wrong_time", "partial_stamp", "partial_candidate",
             "event_bound", "source_mismatch", "same_account", "later_re_review", "later_approval", "retargeted",
-            "independent_handoff", "independent_blocker", "explicit_wait",
+            "independent_handoff", "independent_blocker", "explicit_wait", "owner_changed_back", "reviewer_changed_back",
+            "malformed_assign", "incomplete_assign", "later_submission", "branch_changed_back",
         )
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
@@ -2993,6 +3013,26 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 elif case in {"later_re_review", "later_approval"}:
                     logs.append({"task_id": "REG-002", "ts": "2026-12-20T12:00:03Z", "agent": "Claude",
                                  "type": "re_review" if case == "later_re_review" else "review_approved", "message": "New delivery"})
+                elif case in {"owner_changed_back", "reviewer_changed_back", "malformed_assign", "incomplete_assign"}:
+                    changed = {
+                        "owner_changed_back": "Assigned REG-002 to Codex with reviewer Claude",
+                        "reviewer_changed_back": "Assigned REG-002 to Human/Ops with reviewer Gemini",
+                        "malformed_assign": "Assigned REG-002 to Human/Ops with reviewer Claude extra",
+                        "incomplete_assign": "Assigned REG-002 to Human/Ops",
+                    }[case]
+                    logs.extend([
+                        {"task_id": "REG-002", "ts": "2026-12-20T12:00:03Z", "agent": "Orchestrator",
+                         "type": "assign", "message": changed},
+                        {**logs[0], "ts": "2026-12-20T12:00:04Z"},
+                    ])
+                elif case == "later_submission":
+                    logs.append({**copy.deepcopy(logs[1]), "ts": "2026-12-20T12:00:03Z"})
+                elif case == "branch_changed_back":
+                    logs.extend([
+                        {"task_id": "REG-002", "ts": f"2026-12-20T12:00:0{n}Z", "agent": "Human/Ops",
+                         "type": "branch_retargeted", "branch": branch, "message": "Retarget candidate"}
+                        for n, branch in ((3, "task/REG-002-new"), (4, "task/REG-002"))
+                    ])
                 elif case == "retargeted":
                     task["branch"] = "task/REG-002-new"
                 elif case == "independent_handoff":
