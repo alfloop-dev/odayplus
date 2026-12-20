@@ -3552,7 +3552,12 @@ def _blocker_is_active_obligation(
     waiting_for = str(blocker.get("waiting_for") or "").strip()
     if not waiting_for:
         return True
-    if is_human_gate_agent(waiting_for) or waiting_for in runtime_ai_status.NON_WORKER_ACTORS:
+    canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
+    if (
+        is_human_gate_agent(waiting_for)
+        or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+        or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
+    ):
         return True
     workers = (
         known_worker_names
@@ -3589,7 +3594,7 @@ def _task_active_board_obligations(
             ignore_orchestrator_event_ref is not None
             and not str(blocker.get("kind") or "").strip()
             and not runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker)
-            and str(blocker.get("waiting_for") or "").strip() == "Orchestrator"
+            and runtime_ai_status.canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
             and _record_matches_event_ref(blocker, ignore_orchestrator_event_ref)
         )
         and _blocker_is_active_obligation(
@@ -3603,15 +3608,17 @@ def _task_active_board_obligations(
     )
     has_pending_non_worker_handoff = any(
         str(handoff.get("task_id") or "").strip() == task_id
-        and str(handoff.get("status") or "").strip().lower() != "done"
+        and str(handoff.get("status") or "").strip().lower()
+        not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
         and not (
             ignore_orchestrator_event_ref is not None
-            and str(handoff.get("to") or "").strip() == "Orchestrator"
+            and runtime_ai_status.canonical_agent_name(handoff.get("to")) == "Orchestrator"
             and _record_matches_event_ref(handoff, ignore_orchestrator_event_ref)
         )
         and (
             is_human_gate_agent(str(handoff.get("to") or ""))
-            or str(handoff.get("to") or "").strip() in runtime_ai_status.NON_WORKER_ACTORS
+            or runtime_ai_status.canonical_agent_name(handoff.get("to"))
+            in runtime_ai_status.NON_WORKER_ACTORS
         )
         for handoff in (board.get("handoffs") or [])
         if isinstance(handoff, dict)

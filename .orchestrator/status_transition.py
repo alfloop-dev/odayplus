@@ -908,14 +908,15 @@ def requeue_task_for_ci_repair(
         # holding work that is no longer theirs, which is how a reviewer keeps
         # being woken for a task that is back in implementation.
         task.pop("waiting_for", None)
-        for handoff in status.get("handoffs", []) or []:
-            if handoff.get("task_id") != task_id or handoff.get("status") == "done":
-                continue
-            handoff_to = str(handoff.get("to") or "").strip()
-            if sv.is_human_gate_agent(handoff_to) or handoff_to in runtime_ai_status.NON_WORKER_ACTORS:
-                continue
-            handoff["status"] = "done"
-            handoff["resolved_at"] = task["last_update"]
+        runtime_ai_status.settle_transition_worker_handoffs(
+            status,
+            task_id,
+            participants={
+                str(task.get("owner") or "").strip(),
+                str(task.get("reviewer") or "").strip(),
+            },
+            timestamp=task["last_update"],
+        )
     if not _supervisor_module().commit_canonical_task_transition(config, status):
         return False
     entry = (
