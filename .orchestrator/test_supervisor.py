@@ -22168,6 +22168,60 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertTrue(real_advance(config, json.loads(path.read_text()), {"review_approved"}))
                 route.assert_called_once()
 
+    def test_native_static_gate_stops_scheduled_merge_and_repeated_admission(self) -> None:
+        import dispatch_engine
+        from test_ai_status import legacy_review_receipt
+
+        real_sync = ai_status.sync_all
+        for route_state in ("auto_merge", "merge_queue"):
+            with self.subTest(route_state=route_state), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                config, path, state = self._enter_event_harness(stack, Path(directory), reviewer="Human/Ops")
+                receipt, logs = legacy_review_receipt("submit_review")
+                board = json.loads(path.read_text())
+                board["tasks"][0].update(receipt["tasks"][0])
+                board["handoffs"] = receipt["handoffs"]
+                path.write_text(json.dumps(board))
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                stack.enter_context(mock.patch.object(ai_status, "sync_all", side_effect=real_sync))
+                for name in ("write_current_work", "write_dashboard_bundle", "sync_docs_site"):
+                    stack.enter_context(mock.patch.object(ai_status, name))
+                stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40))
+                stack.enter_context(mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None))
+                stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
+                posted = []
+                stack.enter_context(mock.patch.object(ai_status, "post_task_review_status_payload",
+                    side_effect=lambda payload: posted.append(payload) or (True, "")))
+                scheduled = {"id": "PR_1953", "state": "OPEN", "merged": False,
+                             "isInMergeQueue": route_state == "merge_queue",
+                             "autoMergeRequest": {} if route_state == "auto_merge" else None}
+                stack.enter_context(mock.patch.object(ai_status, "fetch_pr_scheduled_merge_state",
+                                                       side_effect=lambda *_a: (dict(scheduled), "")))
+                def halt(*_args):
+                    scheduled.update(isInMergeQueue=False, autoMergeRequest=None)
+                    return True, ""
+                dequeue = stack.enter_context(mock.patch.object(ai_status, "dequeue_pr_from_merge_queue", side_effect=halt))
+                disable = stack.enter_context(mock.patch.object(ai_status, "disable_pr_auto_merge", side_effect=halt))
+                self._native("Human/Ops", "approve", "EVENT-1", "Approved exact head")
+                posted.clear()
+                with mock.patch.dict(os.environ, {"TASK_METADATA_JSON": json.dumps({"production_gate": "pending"})}):
+                    self._native("Orchestrator", "assign", "EVENT-1", "Antigravity", "Human/Ops")
+                held = json.loads(path.read_text())
+                self.assertEqual(held["tasks"][0]["production_gate"], "pending")
+                self.assertEqual(held["tasks"][0]["approved_head"], "a" * 40)
+                self.assertEqual(posted[-1]["state"], "pending")
+                self.assertEqual((dequeue.call_count, disable.call_count),
+                                 (1, 0) if route_state == "merge_queue" else (0, 1))
+                route = stack.enter_context(mock.patch.object(dispatch_engine, "route_approved_pr_to_merge"))
+                for _ in range(3):
+                    self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(
+                        config, json.loads(path.read_text()), {"review_approved"}))
+                    self._native("Orchestrator", "sync")
+                self.assertEqual(self._tick(config, state, times=2), [])
+                self.assertEqual(self._tick(config, {"workers": {}, "queue": {"events": {}}}, times=1), [])
+                route.assert_not_called()
+                self.assertTrue(all(payload["state"] == "pending" for payload in posted))
+                self.assertNotIn("merge_route", json.loads(path.read_text())["tasks"][0])
+
     def test_ci_pending_reassert_discards_probe_after_native_candidate_replacement(self) -> None:
         """A's pending probe cannot time/requeue a fresh review or approval of B."""
         from test_ai_status import legacy_review_receipt
@@ -33853,6 +33907,7 @@ class MergeAdmissionSingleOwnerTests(unittest.TestCase):
             "next": "another writer recorded the route",
         }),
         "left approved state": lambda t: t.update({"status": "blocked", "next": "blocked by operator"}),
+        "new static gate": lambda t: t.update({"production_gate": "pending", "next": "production approval required"}),
     }
 
     def test_a_change_recorded_after_the_reservation_commits_admits_nothing(self) -> None:

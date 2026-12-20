@@ -135,6 +135,34 @@ class ConfigContractTests(unittest.TestCase):
         self.assertNotIn("worker_tree_guard", loaded)
         self.assertEqual(loaded["supervisor"]["poll_interval_seconds"], 30)
 
+    def test_retired_review_churn_settings_are_removed_from_base_and_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            legacy = {"worker_reassignment": {"enabled": True, "review_churn": {
+                "enabled": True, "eligible_statuses": ["todo", "in_progress"],
+                "reassign_after_reopens": 2, "require_different_account_pool": True,
+            }}}
+            base = self._write(root, "config.json", legacy)
+            overlay = self._write(root, "config.local.json", {"worker_reassignment": {"review_churn": {
+                "reassign_after_reopens": 99, "require_different_account_pool": False,
+                "enabled": False,
+            }}})
+            before = (base.read_bytes(), overlay.read_bytes())
+            loaded = common.load_config(base, overlay_paths=(overlay,))
+            self.assertEqual(loaded["worker_reassignment"], {"enabled": True, "review_churn": {
+                "enabled": False, "eligible_statuses": ["todo", "in_progress"],
+            }})
+            self.assertEqual((base.read_bytes(), overlay.read_bytes()), before)
+            self.assertIn("reassign_after_reopens", legacy["worker_reassignment"]["review_churn"])
+            # Only the explicitly retired keys are ignored, never malformed
+            # sections, unrelated unknown settings or direct schema validation.
+            with self.assertRaises(common.ConfigError):
+                common.validate_config(legacy, source=base)
+            for churn in ({"typo": True}, "invalid", ["enabled"]):
+                bad = self._write(root, "bad.json", {"worker_reassignment": {"review_churn": churn}})
+                with self.assertRaises(common.ConfigError):
+                    common.load_config(bad)
+
     def test_json_comments_are_rejected_in_runtime_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "runtime.json"

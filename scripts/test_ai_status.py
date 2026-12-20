@@ -403,7 +403,9 @@ def legacy_review_receipt(mode: str, evolution: str | None = None) -> tuple[dict
     return {"tasks": [task], "handoffs": handoffs, "blockers": []}, logs
 
 
-def legacy_finalize_receipt(*, rerecord_roles: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def legacy_finalize_receipt(
+    *, rerecord_roles: bool = False, optional_pin_correction: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Frozen submit_review -> approve output from dev 0679807da153803da6d0dfcbea967cd03761f1e3.
 
     scripts/ai_status.py blob c9c77b642e54aacd472a88c4f03843123e0d5b2f;
@@ -439,6 +441,26 @@ def legacy_finalize_receipt(*, rerecord_roles: bool = False) -> tuple[dict[str, 
         {"ts": "2026-12-20T12:00:02Z", "agent": "Claude", "type": "review_approved", "task_id": "REG-002",
          "message": "Independent reviewer approved"},
     ]
+    if optional_pin_correction:
+        # Also captured from blob c9c77b642e54aacd472a88c4f03843123e0d5b2f:
+        # native product assign(pin) -> assign(pin=None) -> submit_review ->
+        # approve. Full pin-removal validator ran with empty isolated native
+        # runtime/queue and a fresh scratch Git checkout; only PR/source/CI
+        # probes were stubbed. Keep its exact serialized assignment and clocks.
+        task.update(summary_zh=None, phase="Unassigned", task_class="product", priority="P2",
+                    last_update="2026-12-20T12:00:03Z")
+        submission["verified_at"] = "2026-12-20T12:00:02Z"
+        logs[1].update(ts="2026-12-20T12:00:02Z", submission=copy.deepcopy(submission))
+        logs[2]["ts"] = "2026-12-20T12:00:03Z"
+        handoffs[0].update(created_at="2026-12-20T12:00:02Z", resolved_at="2026-12-20T12:00:03Z")
+        handoffs[1]["created_at"] = "2026-12-20T12:00:03Z"
+        logs.insert(1, {
+            "ts": "2026-12-20T12:00:01Z", "agent": "Orchestrator", "type": "assign", "task_id": "REG-002",
+            "message": "Assigned REG-002 to Human/Ops with reviewer Claude "
+                       "(cleared erroneous optional pin frozen_evidence_base_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)",
+            "previous_frozen_evidence_base_sha": "a" * 40, "frozen_evidence_base_sha": None,
+            "cleared_optional_pin": "frozen_evidence_base_sha",
+        })
     if rerecord_roles:
         # Same pinned writer's native command_assign(..., "Updated title only")
         # after approval. It preserves both handoffs and all approval fields;
@@ -2859,7 +2881,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
 
     def test_human_owner_formal_finalize_handoff_merge_gate_and_done(self) -> None:
         for legacy, independent in ((False, False), (False, True), (True, False), (True, True),
-                                    ("rerecorded", False), ("rerecorded", True)):
+                                    ("rerecorded", False), ("rerecorded", True),
+                                    ("pin_corrected", False), ("pin_corrected", True)):
             with self.subTest(legacy=legacy, independent=independent), tempfile.TemporaryDirectory() as directory:
                 board = copy.deepcopy(self.state)
                 task = board["tasks"][0]
@@ -2872,7 +2895,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 board["handoffs"] = []
                 sha = task["review_submission"]["remote_sha"]
                 if legacy:
-                    board, logs = legacy_finalize_receipt(rerecord_roles=legacy == "rerecorded")
+                    board, logs = legacy_finalize_receipt(rerecord_roles=legacy == "rerecorded",
+                                                          optional_pin_correction=legacy == "pin_corrected")
                     board["agents"] = copy.deepcopy(self.state["agents"])
                     task = board["tasks"][0]
                     (Path(directory) / "ai-activity-log.jsonl").write_text("".join(json.dumps(e) + "\n" for e in logs))
@@ -2972,6 +2996,63 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             self.assertEqual(task["delivery"]["pr_merge_commit"], "d" * 40)
                             self.assertEqual(formal["status"], "done")
 
+    def test_submit_new_candidate_settles_only_proven_old_finalize_delivery(self) -> None:
+        for legacy in (False, True):
+            for fault in (None, "independent_handoff", "independent_gate", "missing_evidence", "unverified_candidate"):
+                with self.subTest(legacy=legacy, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    board, logs = legacy_finalize_receipt()
+                    board["agents"] = copy.deepcopy(self.state["agents"])
+                    task, formal = board["tasks"][0], board["handoffs"][-1]
+                    old_sha = task["approved_head"]
+                    if not legacy:
+                        formal.update(handoff_kind="review_finalize", review_candidate={
+                            key: task["review_submission"].get(key)
+                            for key in ai_status._LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS
+                        })
+                    if fault == "independent_handoff":
+                        board["handoffs"].append({"task_id": task["id"], "from": "Claude", "to": "Human/Ops",
+                                                  "status": "pending", "message": "Separate operations approval"})
+                    elif fault == "independent_gate":
+                        task["production_gate"] = "pending"
+                    elif fault == "missing_evidence":
+                        if legacy:
+                            logs.pop()
+                        else:
+                            formal["review_candidate"]["remote_sha"] = "c" * 40
+                    log_path = Path(directory) / "activity.jsonl"
+                    log_path.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                    fresh = {**task["review_submission"], "remote_sha": "b" * 40, "source_head": "b" * 40,
+                             "verified_at": "2026-12-20T12:00:03Z"}
+                    with (
+                        mock.patch.object(ai_status, "LOG_FILE", log_path),
+                        mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T12:00:03Z"),
+                        mock.patch.object(ai_status, "review_submission_for_task", return_value=fresh) as verify,
+                        mock.patch.object(ai_status, "resolve_task_sha", return_value="b" * 40),
+                        mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+                        mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                    ):
+                        if fault == "unverified_candidate":
+                            verify.side_effect = SystemExit("remote candidate not verified")
+                        if fault:
+                            before = copy.deepcopy(board)
+                            with self.assertRaises(SystemExit):
+                                ai_status.command_submit_review(board, [task["id"], "123", "Candidate B"])
+                            self.assertEqual(board, before)
+                            continue
+                        ai_status.command_submit_review(board, [task["id"], "123", "Candidate B"])
+                        self.assertEqual(formal["status"], "done")
+                        self.assertEqual(formal["resolved_at"], "2026-12-20T12:00:03Z")
+                        self.assertEqual(task["review_submission"]["remote_sha"], "b" * 40)
+                        self.assertEqual(task["last_approved_head"], old_sha)
+                        self.assertNotIn("approved_head", task)
+                        self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
+                        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
+                        with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}):
+                            ai_status.command_re_review(board, [task["id"], "Review candidate B"])
+                            ai_status.command_approve(board, [task["id"], "Candidate B independently approved"])
+                        self.assertEqual(task["approved_head"], "b" * 40)
+                        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
+
     def test_legacy_finalize_evidence_and_independent_obligations_fail_closed(self) -> None:
         cases = (
             "missing_assign", "missing_submission", "missing_approval", "duplicate_approval", "duplicate_handoff",
@@ -2979,13 +3060,31 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             "event_bound", "source_mismatch", "same_account", "later_re_review", "later_approval", "retargeted",
             "independent_handoff", "independent_blocker", "explicit_wait", "owner_changed_back", "reviewer_changed_back",
             "malformed_assign", "incomplete_assign", "later_submission", "branch_changed_back",
+            "pin_missing_marker", "pin_missing_previous", "pin_mismatched_previous", "pin_missing_null",
+            "pin_not_cleared", "pin_mismatched_suffix", "pin_wrong_roles",
         )
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
-                board, logs = legacy_finalize_receipt()
+                board, logs = legacy_finalize_receipt(optional_pin_correction=case.startswith("pin_"))
                 board["agents"] = copy.deepcopy(self.state["agents"])
                 task, formal = board["tasks"][0], board["handoffs"][-1]
-                if case.startswith("missing_"):
+                if case.startswith("pin_"):
+                    correction = logs[1]
+                    if case == "pin_missing_marker":
+                        correction.pop("cleared_optional_pin")
+                    elif case == "pin_missing_previous":
+                        correction.pop("previous_frozen_evidence_base_sha")
+                    elif case == "pin_mismatched_previous":
+                        correction["previous_frozen_evidence_base_sha"] = "b" * 40
+                    elif case == "pin_missing_null":
+                        correction.pop("frozen_evidence_base_sha")
+                    elif case == "pin_not_cleared":
+                        correction["frozen_evidence_base_sha"] = "a" * 40
+                    elif case == "pin_mismatched_suffix":
+                        correction["message"] += " extra"
+                    else:
+                        correction["message"] = correction["message"].replace("reviewer Claude", "reviewer Gemini")
+                elif case.startswith("missing_"):
                     logs.pop({"missing_assign": 0, "missing_submission": 1, "missing_approval": 2}[case])
                 elif case == "duplicate_approval":
                     logs.append(copy.deepcopy(logs[-1]))
