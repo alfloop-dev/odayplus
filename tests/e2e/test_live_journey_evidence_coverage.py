@@ -6223,7 +6223,7 @@ def test_runner_authorizations_are_what_the_product_records() -> None:
         if "approver" in spec.granted_actors:
             assert spec.readback.path == spec.read.path
             assert spec.readback.authorization == spec.read.authorization
-    assert len(seen) == 6 + 3 + 10  # reads, extra reads, writes
+    assert len(seen) == 6 + 4 + 10  # reads, extra reads, writes
 
 
 def test_policy_probe_authorization_is_what_the_product_records() -> None:
@@ -7534,8 +7534,8 @@ _WRITE_REPLIES = [
     ("governance", "/api/v1/operator/governance/decisions", "idempotentReplay", "write:decision"),
     (
         "governance",
-        "/api/v1/operator/governance/evidence-package",
-        "idempotentReplay",
+        "/api/v1/audit/evidence/export",
+        "replayed",
         "write:export_evidence_package",
     ),
     ("franchise", "/api/v1/operator/shell/franchisee/reports", "idempotentReplay", "write:report"),
@@ -7757,7 +7757,6 @@ _HISTORIES = [
     ("expansion", "scenario", "status_history", "read:operator_solve_binding"),
     ("governance", "governance", "decisions", "read:governance_history"),
     ("governance", "governance", "auditRows", "read:governance_history"),
-    ("governance", "governance", "evidencePackages", "read:governance_history"),
     ("franchise", "store", "reports", "read:read_own_store:scope_binding"),
 ]
 
@@ -7792,7 +7791,7 @@ def test_issue_without_a_history_yet_is_admitted(key: str) -> None:
     [("operations", "issue.workflowRecords"), ("operations", "issue.outcomeReviews"),
      ("operations", "issue.replyReviews"), ("expansion", "approvals"),
      ("expansion", "status_history"), ("governance", "decisions"),
-     ("governance", "auditRows"), ("governance", "evidencePackages"),
+     ("governance", "auditRows"),
      ("intake", "auditEvents")],
 )
 @pytest.mark.parametrize("row", [None, "broken"])
@@ -7999,9 +7998,9 @@ def test_resealed_expansion_submitted_approvals_must_be_clean_and_distinct(fault
         (
             "governance",
             "GET",
-            "/api/v1/operator/governance/snapshot",
-            lambda p: bool(p["evidencePackages"]),
-            lambda p: p["evidencePackages"].append(None),
+            "/api/v1/audit/evidence/exports",
+            lambda p: bool(p["exports"]),
+            lambda p: p["exports"].append(None),
         ),
         (
             "intake",
@@ -8037,7 +8036,6 @@ def test_post_write_readback_with_null_history_row_is_refused(
         ("expansion", "status_history"),
         ("governance", "decisions"),
         ("governance", "auditRows"),
-        ("governance", "evidencePackages"),
         ("intake", "auditEvents"),
         ("operations", "issue.replyReviews"),
     ],
@@ -8885,18 +8883,20 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
     gov["actor"]["verified_grants"].pop("exporter")
     gov["scope"]["actors"].pop("exporter")
     gov["scope"]["account_ids"].pop("exporter")
+    gov["scope"]["records"].pop("evidence_decision_id")
+    gov["scope"]["foreign_records"].pop("evidence_decision_id")
     gov["scope"]["authorized_actions"].pop("export_evidence_package")
     gov["scope"]["authorized_outcomes"].pop("governance_export")
-    gov["before"]["state"].pop("evidencePackages")
-    gov["after"]["state"].pop("evidencePackages")
-    gov["captured"].pop("evidence_package_id")
-    gov["captured"].pop("governance_export_audit_id")
+    gov["captured"].pop("evidence_export_id")
+    gov["captured"].pop("evidence_export_artifact_sha256")
+    gov["captured"].pop("evidence_export_record_hash")
     gov["captured"].pop("exporter_read")
     gov["captured"].pop("exporter_readback")
     gov["correlation_ids"].pop("export_evidence_package")
     gov["write_readbacks"].pop("export_evidence_package")
     gov["audit_refs"] = [ref for ref in gov["audit_refs"] if ref["write"] == "decision"]
     gov["negative_probes"].pop("decision_role_export_denied")
+    gov["negative_probes"].pop("cross_tenant_export_denied")
     fixtures.reseal(receipt)
     assert fixtures.failing_checks(receipt) == {"business_journey:governance"}
     report = fixtures.gate_report(receipt)
@@ -8907,18 +8907,20 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
 @pytest.mark.parametrize(
     "fault",
     [
-        "evidence_package_id",
-        "governance_export_audit_id",
+        "evidence_export_id",
+        "evidence_export_artifact_sha256",
+        "evidence_export_record_hash",
         "exporter_read",
         "exporter_readback",
-        "pkg_by",
-        "pkg_range",
-        "pkg_mod",
-        "pkg_fmt",
-        "pkg_id",
-        "export_audit_summary",
+        "export_decision_id",
+        "export_reason",
+        "export_classification",
+        "export_masked",
+        "export_id",
         "export_audit_ref",
+        "export_audit_sha256",
         "decision_role_export_denied",
+        "cross_tenant_export_denied",
         "governance_export_outcome",
     ],
 )
@@ -8926,50 +8928,68 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
     receipt, _, _ = fixtures.run()
     _assert_full(receipt)
     gov = receipt["journeys"]["governance"]
-    if fault in {"evidence_package_id", "governance_export_audit_id", "exporter_read", "exporter_readback"}:
+    if fault in {
+        "evidence_export_id",
+        "evidence_export_artifact_sha256",
+        "evidence_export_record_hash",
+        "exporter_read",
+        "exporter_readback",
+    }:
         gov["captured"].pop(fault)
-    elif fault == "pkg_by":
-        gov["after"]["state"]["evidencePackages"][0]["by"] = gov["scope"]["account_ids"]["primary"]
-    elif fault == "pkg_range":
-        gov["after"]["state"]["evidencePackages"][0]["range"] = "1999-01-01 – 1999-01-02"
-    elif fault == "pkg_mod":
-        gov["after"]["state"]["evidencePackages"][0]["mod"] = "Tampered"
-    elif fault == "pkg_fmt":
-        gov["after"]["state"]["evidencePackages"][0]["fmt"] = "CSV"
-    elif fault == "pkg_id":
-        gov["after"]["state"]["evidencePackages"][0]["id"] = "EVD-OTHER"
-    elif fault == "export_audit_summary":
-        export_audit = next(r for r in gov["after"]["state"]["auditRows"] if r["category"] == "export")
-        export_audit["summary"] = "tampered"
+    elif fault == "export_decision_id":
+        gov["captured"]["exporter_readback"]["exports"][0]["decision_id"] = "other-decision"
+    elif fault == "export_reason":
+        gov["captured"]["exporter_readback"]["exports"][0]["reason"] = "tampered"
+    elif fault == "export_classification":
+        gov["captured"]["exporter_readback"]["exports"][0]["classification"] = "public"
+    elif fault == "export_masked":
+        gov["captured"]["exporter_readback"]["exports"][0]["masked"] = False
+    elif fault == "export_id":
+        gov["captured"]["exporter_readback"]["exports"][0]["export_id"] = "EVD-OTHER"
     elif fault == "export_audit_ref":
         ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
-        ref["event_id"] = "unrelated"
+        ref["entity"] = "audit-evidence/unrelated"
+    elif fault == "export_audit_sha256":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["artifact_sha256"] = "0" * 64
     elif fault == "decision_role_export_denied":
         gov["negative_probes"]["decision_role_export_denied"] = False
+    elif fault == "cross_tenant_export_denied":
+        gov["negative_probes"]["cross_tenant_export_denied"] = False
     else:
-        gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "CSV"
+        gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "pdf"
     _resealed_refusal(receipt, "governance")
 
 
-def test_governance_preserves_existing_evidence_package_history_and_refuses_replacement() -> None:
+def test_governance_preserves_existing_evidence_export_history_and_refuses_replacement() -> None:
+    exporter_id = fixtures.account_id("governance.auditor")
     prior = {
-        "id": "EVD-2026-0705-01",
-        "range": "2026-05-01 – 2026-05-31",
-        "mod": "Store Ops",
-        "fmt": "PDF",
-        "t": "2026-06-01 09:00",
-        "by": "prior-auditor",
+        "_requested_by": exporter_id,
+        "export_id": "evd-export-prior-0001",
+        "decision_id": "sitescore-decision-prior-0001",
+        "reason": "Prior canonical retained export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
     }
     web = fixtures.BusinessWeb()
-    web.governance["evidencePackages"] = [deepcopy(prior)]
+    web.evidence_exports = [deepcopy(prior)]
     receipt, _, _ = fixtures.run(web)
     _assert_full(receipt)
     gov = receipt["journeys"]["governance"]
-    after_pkgs = gov["after"]["state"]["evidencePackages"]
-    assert len(after_pkgs) == 2
-    assert after_pkgs[1] == prior
-    assert after_pkgs[0]["id"] == gov["captured"]["evidence_package_id"]
-    assert after_pkgs[0]["id"] != prior["id"]
+    after_exports = gov["captured"]["exporter_readback"]["exports"]
+    assert len(after_exports) == 2
+    assert after_exports[0]["export_id"] == prior["export_id"]
+    assert after_exports[1]["export_id"] == gov["captured"]["evidence_export_id"]
+    assert after_exports[1]["export_id"] != prior["export_id"]
 
     # Replacing or dropping prior history fails both runner and gate.
     class DropPriorHistoryWeb(fixtures.BusinessWeb):
@@ -8977,13 +8997,13 @@ def test_governance_preserves_existing_evidence_package_history_and_refuses_repl
             resp = super().request(method, path, **kwargs)
             if (
                 method == "POST"
-                and path == "/api/v1/operator/governance/evidence-package"
-                and resp.status == 200
+                and path == "/api/v1/audit/evidence/export"
+                and resp.status == 201
             ):
-                self.governance["evidencePackages"] = [self.governance["evidencePackages"][0]]
+                self.evidence_exports = [self.evidence_exports[-1]]
             return resp
 
     bad_web = DropPriorHistoryWeb()
-    bad_web.governance["evidencePackages"] = [deepcopy(prior)]
+    bad_web.evidence_exports = [deepcopy(prior)]
     bad_receipt, _, _ = fixtures.run(bad_web)
-    _assert_only_journey_fails(bad_receipt, "governance", "readback:governance_written_export")
+    _assert_only_journey_fails(bad_receipt, "governance", "readback:exporter_evidence_exports")
