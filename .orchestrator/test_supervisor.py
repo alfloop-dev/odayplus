@@ -13470,31 +13470,132 @@ class WorkerReassignmentTests(unittest.TestCase):
                     self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
 
     def test_owner_commands_that_clear_the_wait_do_not_decide_it(self) -> None:
-        """`start` and an owner's own reopen close native blockers; neither answers the finding."""
+        """`start` and an owner's own reopen close native blockers; neither answers or duplicates the handoff."""
         for command in (("start",), ("reopen", "--reason=control_plane_recovery")):
-            with (
-                self.subTest(command=command[0]),
-                tempfile.TemporaryDirectory() as directory,
-                contextlib.ExitStack() as stack,
-            ):
-                config, path, state = self._enter_event_harness(stack, Path(directory))
-                self._native("Claude", "reopen", "EVENT-1", self.WAIT_TEXT, "--reason=review_finding")
-                self.assertEqual(self._tick(config, state), [])
-                self._assert_waiting_once(path)
-                board = self._native("Antigravity", command[0], "EVENT-1", "Resuming", *command[1:])
-                self.assertEqual(board["tasks"][0]["status"], "in_progress")
-                self.assertTrue(all(b["status"] == "resolved" for b in board["blockers"]))
-                self.assertEqual(self._tick(config, state), [])
-                if command[0] == "start":
-                    # Orchestrator's handoff is still pending, so there is nothing to raise again.
-                    board = json.loads(path.read_text())
-                    self.assertEqual([h["status"] for h in board["handoffs"] if h["to"] == "Orchestrator"], ["pending"])
-                else:
-                    # Reopen closed the handoff as well: the wait is restored, not silently lost.
+            for decision_owner, new_event_kind in (("Antigravity", "note"), ("Codex", "reopen")):
+                with (
+                    self.subTest(command=command[0], decision_owner=decision_owner, new_event_kind=new_event_kind),
+                    tempfile.TemporaryDirectory() as directory,
+                    contextlib.ExitStack() as stack,
+                ):
+                    config, path, state = self._enter_event_harness(stack, Path(directory))
+                    board = self._native("Claude", "reopen", "EVENT-1", self.WAIT_TEXT, "--reason=review_finding")
+                    first_event = board["tasks"][0]["review_reopen_history"][-1]
+                    first_ref = ("EVENT-1", first_event["event_id"], first_event["event_version"])
+
+                    self.assertEqual(self._tick(config, state), [])
+                    self._assert_waiting_once(path, handovers=1)
+                    initial_board = json.loads(path.read_text())
+                    initial_handoff = next(h for h in initial_board["handoffs"] if h["to"] == "Orchestrator")
+                    initial_handoff_created_at = initial_handoff["created_at"]
+                    activity_path = Path(config["paths"]["activity_log"])
+                    waits = [
+                        json.loads(line)
+                        for line in activity_path.read_text().splitlines()
+                        if line.strip() and json.loads(line).get("type") == "review_churn_supervisor_decision_wait"
+                    ]
+                    self.assertEqual(len(waits), 1)
+
+                    board = self._native("Antigravity", command[0], "EVENT-1", "Resuming", *command[1:])
+                    self.assertEqual(board["tasks"][0]["status"], "in_progress")
+                    self.assertTrue(all(b["status"] == "resolved" for b in board["blockers"]))
+
+                    # Consecutive ticks and supervisor restart/replay must restore the exact same handover once.
+                    self.assertEqual(self._tick(config, state, times=3), [])
+                    restarted_state: dict[str, Any] = {}
+                    self.assertEqual(self._tick(config, restarted_state, times=3), [])
+
+                    task = self._assert_waiting_once(path, handovers=1)
+                    self.assertIsNone(task.get("helper_execution_lease"))
+                    replayed_board = json.loads(path.read_text())
+                    orch_handoffs = [h for h in replayed_board["handoffs"] if h["to"] == "Orchestrator"]
+                    self.assertEqual(len(orch_handoffs), 1)
+                    self.assertEqual(orch_handoffs[0]["status"], "pending")
+                    self.assertEqual(orch_handoffs[0]["created_at"], initial_handoff_created_at)
+                    self.assertIsNone(orch_handoffs[0].get("resolved_at"))
+                    self.assertEqual(
+                        (
+                            orch_handoffs[0].get("task_id"),
+                            orch_handoffs[0].get("event_id"),
+                            orch_handoffs[0].get("event_version"),
+                        ),
+                        first_ref,
+                    )
+                    orch_blockers = [b for b in replayed_board["blockers"] if b.get("waiting_for") == "Orchestrator"]
+                    self.assertEqual(len(orch_blockers), 1)
+                    self.assertEqual(orch_blockers[0]["status"], "open")
+                    self.assertIsNone(orch_blockers[0].get("resolved_at"))
+                    self.assertEqual(
+                        (
+                            orch_blockers[0].get("task_id"),
+                            orch_blockers[0].get("event_id"),
+                            orch_blockers[0].get("event_version"),
+                        ),
+                        first_ref,
+                    )
+                    waits = [
+                        json.loads(line)
+                        for line in activity_path.read_text().splitlines()
+                        if line.strip() and json.loads(line).get("type") == "review_churn_supervisor_decision_wait"
+                    ]
+                    self.assertEqual(len(waits), 1)
+
+                    if decision_owner != "Antigravity":
+                        self._native("Orchestrator", "assign", "EVENT-1", decision_owner, "Claude")
+                    self._native("Orchestrator", "note", "EVENT-1", f"{decision_owner} continues")
+                    self._close_wait_fixture(path)
+                    decided_task = json.loads(path.read_text())["tasks"][0]
+                    if decision_owner != "Antigravity":
+                        self.assertFalse(supervisor.agent_can_take_task(config, "Antigravity", decided_task, role="helper"))
+                        self.assertFalse(supervisor.agent_can_take_task(config, "Antigravity", decided_task, role="owner"))
+                    self.assertEqual(
+                        self._tick(config, restarted_state, times=3),
+                        [(decision_owner.lower(), "owned_in_progress_dispatch")],
+                    )
+                    self.assertIsNone(json.loads(path.read_text())["tasks"][0].get("helper_execution_lease"))
+
+                    # A genuinely new event must be handed over and decided independently.
+                    Path(config["paths"]["event_queue"]).write_text("")
+                    restarted_state["workers"] = {}
+                    if new_event_kind == "note":
+                        new_board = self._native("Claude", "note", "EVENT-1", self.WAIT_TEXT)
+                        new_event = new_board["tasks"][0]["note_history"][-1]
+                    else:
+                        new_board = self._native("Claude", "reopen", "EVENT-1", self.WAIT_TEXT, "--reason=review_finding")
+                        new_event = new_board["tasks"][0]["review_reopen_history"][-1]
+                    new_ref = ("EVENT-1", new_event["event_id"], new_event["event_version"])
+                    self.assertNotEqual(new_ref, first_ref)
+                    self.assertEqual(self._tick(config, restarted_state), [])
                     self._assert_waiting_once(path, handovers=2)
-                self._native("Orchestrator", "note", "EVENT-1", "Antigravity continues")
-                self._close_wait_fixture(path)
-                self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
+                    after_new = json.loads(path.read_text())
+                    orch_handoffs = [h for h in after_new["handoffs"] if h["to"] == "Orchestrator"]
+                    self.assertEqual(len(orch_handoffs), 2)
+                    pending_handoffs = [h for h in orch_handoffs if h["status"] == "pending"]
+                    self.assertEqual(len(pending_handoffs), 1)
+                    self.assertEqual(
+                        (
+                            pending_handoffs[0].get("task_id"),
+                            pending_handoffs[0].get("event_id"),
+                            pending_handoffs[0].get("event_version"),
+                        ),
+                        new_ref,
+                    )
+                    open_blockers = [b for b in after_new["blockers"] if b["status"] == "open"]
+                    self.assertEqual(len(open_blockers), 1)
+                    self.assertEqual(
+                        (
+                            open_blockers[0].get("task_id"),
+                            open_blockers[0].get("event_id"),
+                            open_blockers[0].get("event_version"),
+                        ),
+                        new_ref,
+                    )
+                    waits = [
+                        json.loads(line)
+                        for line in activity_path.read_text().splitlines()
+                        if line.strip() and json.loads(line).get("type") == "review_churn_supervisor_decision_wait"
+                    ]
+                    self.assertEqual(len(waits), 2)
 
     def test_note_after_consumed_continuation_survives_progress_and_log_rotation(self) -> None:
         for rotate in (False, True):
@@ -13575,22 +13676,63 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertIsNone(board["tasks"][0].get("helper_execution_lease"))
                 self.assertFalse([b for b in board["blockers"] if b["status"] == "open"])
 
-    def test_notes_on_a_never_rejected_card_wait_only_when_not_a_work_log(self) -> None:
-        for author, waits in (("Antigravity", False), ("Codex", False), ("Claude", True), ("Human/Ops", True)):
+    def test_notes_on_a_never_rejected_card_wait_for_supervisor_decision(self) -> None:
+        for author in ("Antigravity", "Pi", "Codex", "Claude", "Human/Ops"):
             with (
                 self.subTest(author=author),
                 tempfile.TemporaryDirectory() as directory,
                 contextlib.ExitStack() as stack,
             ):
                 config, path, state = self._enter_event_harness(stack, Path(directory), status="in_progress")
-                self._native(author, "note", "EVENT-1", self.WAIT_TEXT)
-                queued = self._tick(config, state)
-                if waits:
-                    self.assertEqual(queued, [])
-                    task = self._assert_waiting_once(path)
-                    self.assertEqual(task["review_churn_epoch_failed_owners"], [])
-                else:
-                    self.assertEqual(queued, [("antigravity", "owned_in_progress_dispatch")])
+                board = self._native(author, "note", "EVENT-1", self.WAIT_TEXT)
+                noted = board["tasks"][0]["note_history"][-1]
+                expected_ref = ("EVENT-1", noted["event_id"], noted["event_version"])
+                task_before = board["tasks"][0]
+                for lane, role in (
+                    ("Antigravity", "owner"),
+                    ("Codex", "owner"),
+                    ("Pi", "helper"),
+                    ("Claude", "reviewer"),
+                ):
+                    self.assertFalse(supervisor.agent_can_take_task(config, lane, task_before, role=role))
+                # Offer helpers/other lanes before the owner to ensure zero helper leases too.
+                for _ in range(3):
+                    supervisor.dispatch_ready_tasks(
+                        config, state, {}, agent_ids_override=["pi", "codex", "antigravity", "claude"]
+                    )
+                self.assertEqual(supervisor.load_event_queue(config), [])
+                task = self._assert_waiting_once(path, handovers=1)
+                self.assertEqual(task["review_churn_epoch_failed_owners"], [])
+                saved = json.loads(path.read_text())
+                for record in (task["review_churn_decision_event"], saved["blockers"][0], saved["handoffs"][0]):
+                    self.assertEqual(
+                        (record.get("task_id"), record.get("event_id"), record.get("event_version")),
+                        expected_ref,
+                    )
+
+                self._native("Orchestrator", "note", "EVENT-1", "Decision recorded; Antigravity continues")
+                self._close_wait_fixture(path)
+                self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
+
+        # Ordinary work records (`start`, `progress`, and log-only lines) stay dispatchable.
+        with (
+            self.subTest(author="ordinary_work_log"),
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.ExitStack() as stack,
+        ):
+            config, path, state = self._enter_event_harness(stack, Path(directory), status="in_progress")
+            self._native("Antigravity", "start", "EVENT-1", "Starting implementation")
+            self._native("Antigravity", "progress", "EVENT-1", "Implemented step 1")
+            with Path(config["paths"]["activity_log"]).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "ts": "2026-12-20T00:00:00Z", "agent": "Antigravity", "type": "note",
+                    "task_id": "EVENT-1", "message": "log-only note",
+                }) + "\n")
+            self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["tasks"][0]["status"], "in_progress")
+            self.assertEqual(saved["handoffs"], [])
+            self.assertEqual(saved["blockers"], [])
 
     def test_decision_covers_only_the_event_versions_it_followed(self) -> None:
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:

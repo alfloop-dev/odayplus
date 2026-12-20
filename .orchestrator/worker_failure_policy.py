@@ -3178,6 +3178,37 @@ def sync_dispatched_task_status(config: dict[str, Any], event: dict[str, Any]) -
 def sync_preempted_task_status(config: dict[str, Any], worker: dict[str, Any]) -> bool:
     return status_transition.sync_preempted_task_status(config, worker)
 
+def _normalized_event_ref(
+    task_id: str,
+    event_reference: dict[str, Any] | None,
+) -> tuple[str, str, int] | None:
+    if not isinstance(event_reference, dict):
+        return None
+    if event_reference.get("event_schema_version") != 1:
+        return None
+    event_id = str(event_reference.get("event_id") or "").strip()
+    version = event_reference.get("event_version")
+    ref_task_id = str(event_reference.get("task_id") or task_id).strip()
+    if not task_id or ref_task_id != task_id or not event_id or type(version) is not int or version <= 0:
+        return None
+    return (task_id, event_id, version)
+
+
+def _record_matches_event_ref(
+    record: Any,
+    ref: tuple[str, str, int] | None,
+) -> bool:
+    if ref is None or not isinstance(record, dict):
+        return False
+    return (
+        record.get("event_schema_version") == 1
+        and str(record.get("task_id") or "").strip() == ref[0]
+        and str(record.get("event_id") or "").strip() == ref[1]
+        and type(record.get("event_version")) is int
+        and record.get("event_version") == ref[2]
+    )
+
+
 @_entrypoint
 def persist_task_reassignment(
     config: dict[str, Any],
@@ -3274,34 +3305,68 @@ def persist_task_reassignment(
             handoff["status"] = "done"
             handoff["resolved_at"] = timestamp
 
+    normalized_ref = _normalized_event_ref(task_id, event_reference)
+
     if new_status == "blocked" and new_waiting_for:
         # Use the native blocker shape in the same version-checked transaction
         # as the task and handoff. A task-only blocked label is not sufficient
         # for the existing decision manager to identify the outstanding wait.
-        status.setdefault("blockers", []).append(
-            {
-                **(event_reference or {}),
-                "task_id": task_id,
-                "owner": old_owner,
-                "waiting_for": new_waiting_for,
-                "message": message,
-                "status": "open",
-                "created_at": timestamp,
-            }
+        blockers = status.setdefault("blockers", [])
+        existing_blocker = next(
+            (
+                blocker
+                for blocker in reversed(blockers)
+                if _record_matches_event_ref(blocker, normalized_ref)
+                and str(blocker.get("waiting_for") or "").strip() == new_waiting_for
+                and not str(blocker.get("kind") or "").strip()
+            ),
+            None,
         )
+        if existing_blocker is not None:
+            existing_blocker["status"] = "open"
+            existing_blocker["message"] = message
+            existing_blocker.pop("resolved_at", None)
+            existing_blocker.pop("resolution_ref", None)
+        else:
+            blockers.append(
+                {
+                    **(event_reference or {}),
+                    "task_id": task_id,
+                    "owner": old_owner,
+                    "waiting_for": new_waiting_for,
+                    "message": message,
+                    "status": "open",
+                    "created_at": timestamp,
+                }
+            )
 
     if handoff_to:
-        status.setdefault("handoffs", []).append(
-            {
-                **(event_reference or {}),
-                "task_id": task_id,
-                "from": handoff_from or old_owner or old_reviewer or new_owner,
-                "to": handoff_to,
-                "message": message,
-                "status": "pending",
-                "created_at": timestamp,
-            }
+        handoffs = status.setdefault("handoffs", [])
+        existing_handoff = next(
+            (
+                handoff
+                for handoff in reversed(handoffs)
+                if _record_matches_event_ref(handoff, normalized_ref)
+                and str(handoff.get("to") or "").strip() == handoff_to
+            ),
+            None,
         )
+        if existing_handoff is not None:
+            existing_handoff["status"] = "pending"
+            existing_handoff["message"] = message
+            existing_handoff.pop("resolved_at", None)
+        else:
+            handoffs.append(
+                {
+                    **(event_reference or {}),
+                    "task_id": task_id,
+                    "from": handoff_from or old_owner or old_reviewer or new_owner,
+                    "to": handoff_to,
+                    "message": message,
+                    "status": "pending",
+                    "created_at": timestamp,
+                }
+            )
 
     committed = commit_canonical_task_transition(config, status)
     if committed and status_snapshot is not None:
@@ -3414,6 +3479,7 @@ def _task_active_board_obligations(
     *,
     status: dict[str, Any] | None = None,
     allow_worker_dependency_blocker: bool = False,
+    ignore_orchestrator_event_ref: tuple[str, str, int] | None = None,
 ) -> tuple[bool, bool]:
     if not isinstance(task, dict):
         return False, False
@@ -3430,6 +3496,13 @@ def _task_active_board_obligations(
     known_worker_names = {item.casefold() for item in known_agent_display_names(config)}
     has_open_blocker = any(
         str(blocker.get("task_id") or "").strip() == task_id
+        and not (
+            ignore_orchestrator_event_ref is not None
+            and not str(blocker.get("kind") or "").strip()
+            and not runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker)
+            and str(blocker.get("waiting_for") or "").strip() == "Orchestrator"
+            and _record_matches_event_ref(blocker, ignore_orchestrator_event_ref)
+        )
         and _blocker_is_active_obligation(
             config,
             blocker,
@@ -3442,6 +3515,11 @@ def _task_active_board_obligations(
     has_pending_non_worker_handoff = any(
         str(handoff.get("task_id") or "").strip() == task_id
         and str(handoff.get("status") or "").strip().lower() != "done"
+        and not (
+            ignore_orchestrator_event_ref is not None
+            and str(handoff.get("to") or "").strip() == "Orchestrator"
+            and _record_matches_event_ref(handoff, ignore_orchestrator_event_ref)
+        )
         and (
             is_human_gate_agent(str(handoff.get("to") or ""))
             or str(handoff.get("to") or "").strip() in runtime_ai_status.NON_WORKER_ACTORS
@@ -3589,18 +3667,6 @@ def _undecided_task_event(
     notes = [_task_event(task_id, "note", entry) for entry in _dict_entries(task.get("note_history"))]
     answers = [event for event in notes if event.agent == "Orchestrator" and event.version]
     events = [event for event in notes if event.agent != "Orchestrator"]
-    if not (
-        substantive_review_reopen_count(task)
-        or task.get("review_reopen_history")
-        or task.get("human_continuation_approval_history")
-        or task.get("review_churn_decision_event")
-    ):
-        # Nobody has rejected or paused this card, so a worker lane's own notes
-        # are its work log. The reviewer's or a non-worker's are still addressed
-        # to whoever runs the card next.
-        workers = {name.casefold() for name in known_agent_display_names(config)}
-        workers.discard(str(task.get("reviewer") or "").strip().casefold())
-        events = [event for event in events if event.agent.casefold() not in workers]
     events += [
         event
         for entry in _dict_entries(task.get("review_reopen_history"))
@@ -3803,10 +3869,26 @@ def reassign_tasks_after_review_churn(
                 or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
                 or (waiting_for and waiting_for != "Orchestrator" and waiting_for.casefold() not in known_workers)
                 or task.get("human_continuation_approval") is not None
-                or any(_task_active_board_obligations(config, task, status=status))
             ):
                 break
             event = _undecided_task_event(config, task, status=status)
+            event_ref_key = (
+                _normalized_event_ref(
+                    task_id,
+                    {"event_schema_version": 1, "event_id": event.event_id, "event_version": event.version},
+                )
+                if event is not None and event.version
+                else None
+            )
+            if any(
+                _task_active_board_obligations(
+                    config,
+                    task,
+                    status=status,
+                    ignore_orchestrator_event_ref=event_ref_key,
+                )
+            ):
+                break
             reset_updates = (
                 {
                     "review_churn_reassigned_at_count": 0,
@@ -3866,6 +3948,34 @@ def reassign_tasks_after_review_churn(
                 f"Evidence: {event.message or 'consult the retained reviewer handoff and submitted PR'}. "
                 "Awaiting Orchestrator decision on the original task; no automatic dispatch is authorized until decided."
             )
+            existing_decision_event = task.get("review_churn_decision_event")
+            same_event_handed_over = event_ref_key is not None and (
+                _record_matches_event_ref(existing_decision_event, event_ref_key)
+                or any(
+                    _record_matches_event_ref(handoff, event_ref_key)
+                    and str(handoff.get("to") or "").strip() == "Orchestrator"
+                    for handoff in _dict_entries(status.get("handoffs"))
+                )
+                or any(
+                    _record_matches_event_ref(blocker, event_ref_key)
+                    and str(blocker.get("waiting_for") or "").strip() == "Orchestrator"
+                    for blocker in _dict_entries(status.get("blockers"))
+                )
+            )
+            decision_event = (
+                dict(existing_decision_event)
+                if same_event_handed_over and _record_matches_event_ref(existing_decision_event, event_ref_key)
+                else {
+                    **reference,
+                    "task_id": task_id,
+                    "kind": event.kind,
+                    "at": utc_now(),
+                    "owner": owner,
+                    "reviewer": reviewer,
+                    "review_reopen_count": reopen_count,
+                    "task_event_version": _nonnegative_int(task.get("task_event_version")),
+                }
+            )
             if persist_task_reassignment(
                 config,
                 task_id=task_id,
@@ -3879,34 +3989,26 @@ def reassign_tasks_after_review_churn(
                 task_updates={
                     **reset_updates,
                     "review_churn_epoch_failed_owners": failed_owners,
-                    "review_churn_decision_event": {
-                        **reference,
-                        "task_id": task_id,
-                        "kind": event.kind,
-                        "at": utc_now(),
-                        "owner": owner,
-                        "reviewer": reviewer,
-                        "review_reopen_count": reopen_count,
-                        "task_event_version": _nonnegative_int(task.get("task_event_version")),
-                    },
+                    "review_churn_decision_event": decision_event,
                 },
                 event_reference=reference if event.version else None,
                 status_snapshot=status,
             ):
-                write_activity_log(
-                    config,
-                    {
-                        "type": "review_churn_supervisor_decision_wait",
-                        "task_id": task_id,
-                        "message": message,
-                        "source": event.kind,
-                        **reference,
-                        "review_reopen_count": reopen_count,
-                        "owner": owner,
-                        "reviewer": reviewer,
-                        "epoch_failed_owners": failed_owners,
-                    },
-                )
+                if not same_event_handed_over:
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "review_churn_supervisor_decision_wait",
+                            "task_id": task_id,
+                            "message": message,
+                            "source": event.kind,
+                            **reference,
+                            "review_reopen_count": reopen_count,
+                            "owner": owner,
+                            "reviewer": reviewer,
+                            "epoch_failed_owners": failed_owners,
+                        },
+                    )
                 clear_task_failure_streaks_for_task(state, task_id)
                 changed = True
                 break
