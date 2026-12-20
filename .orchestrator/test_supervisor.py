@@ -12328,7 +12328,7 @@ class WorkerReassignmentTests(unittest.TestCase):
         stack.enter_context(mock.patch.dict(os.environ, PANTHEON_STATUS_ROOT=str(root), ORCH_STATUS_ROOT=str(root)))
         for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks"):
             stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
-        for name in ("reassign_unavailable_reviewers", "advance_approved_prs_to_merge", "recover_conflicted_review_prs",
+        for name in ("advance_approved_prs_to_merge", "recover_conflicted_review_prs",
                      "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
             stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
         stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", return_value=True))
@@ -13864,6 +13864,298 @@ class WorkerReassignmentTests(unittest.TestCase):
             recovered_board = json.loads(path.read_text())
             self.assertEqual(recovered_board["tasks"][0]["status"], "todo")
             self.assertEqual(recovered_board["blockers"][0]["status"], "resolved")
+
+    def test_isolated_board_wait_and_authorization_role_matrix(self) -> None:
+        """Isolated-board matrix for owner, helper, reviewer, and old rejected owner.
+
+        Covers: (1) blocked bare Human/Ops notification vs dev dispatch,
+        (2) undecided explicit wait & one-shot release after legal decision,
+        (3) active human obligations, (4) worker dependency blocker recovery,
+        and (5) unconsumed / consumed continuation authorizations.
+        """
+        def _retry_event(task: dict[str, Any], event_key: str) -> dict[str, Any]:
+            owner = str(task["owner"])
+            owner_id = owner.lower()
+            return {
+                "event_key": event_key,
+                "task_id": task["id"],
+                "target_agent": owner_id,
+                "target_display_name": owner,
+                "provider": owner_id,
+                "reason": "github_retry",
+                "metadata": {
+                    "task": {
+                        "id": task["id"],
+                        "owner": owner,
+                        "reviewer": task["reviewer"],
+                    }
+                },
+            }
+
+        def _assert_all_actors_blocked(
+            config: dict[str, Any],
+            board: dict[str, Any],
+            task: dict[str, Any],
+            *,
+            label: str,
+            owner: str = "Antigravity",
+            helper: str = "Codex",
+            reviewer: str = "Claude",
+            old_owner: str = "Pi",
+        ) -> None:
+            for lane, role in (
+                (owner, "owner"),
+                (helper, "helper"),
+                (reviewer, "reviewer"),
+                (old_owner, "helper"),
+                (old_owner, "owner"),
+                (owner, None),
+            ):
+                self.assertFalse(
+                    supervisor.agent_can_take_task(config, lane, task, role=role, status=board),
+                    f"{label}: {lane}/{role} must not take task",
+                )
+
+        # 1. Blocked bare notification: reachable by owner_notification_block_reason
+        #    for the current owner only; zero dev dispatches and zero churn writes.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                waiting_for="Human/Ops",
+                review_reopen_count=1,
+                review_churn_reassigned_at_count=1,
+                review_churn_epoch_failed_owners=["Pi"],
+                review_reopen_history=[{
+                    "event_schema_version": 1,
+                    "event_id": "1" * 32,
+                    "event_version": 1,
+                    "count": 1,
+                    "at": "2026-12-15T00:00:00Z",
+                    "by": "Claude",
+                    "owner": "Pi",
+                    "reason": "review_finding",
+                    "category": "substantive_review",
+                    "is_churn": True,
+                    "message": "Already adjudicated prior round",
+                }],
+                note_history=[{
+                    "event_schema_version": 1,
+                    "event_id": "2" * 32,
+                    "event_version": 2,
+                    "ts": "2026-12-15T00:05:00Z",
+                    "agent": "Orchestrator",
+                    "type": "note",
+                    "task_id": "EVENT-1",
+                    "message": "Antigravity assigned after prior round",
+                }],
+                task_event_version=2,
+            )
+            board = json.loads(path.read_text())
+            task = board["tasks"][0]
+            self.assertTrue(
+                supervisor.agent_can_take_task(config, "Antigravity", task, role="owner", status=board)
+            )
+            for lane, role in (
+                ("Codex", "owner"),
+                ("Codex", "helper"),
+                ("Claude", "reviewer"),
+                ("Pi", "helper"),
+                ("Antigravity", None),
+                ("Antigravity", "helper"),
+                ("Antigravity", "reviewer"),
+            ):
+                self.assertFalse(
+                    supervisor.agent_can_take_task(config, lane, task, role=role, status=board),
+                    f"bare notification must not admit {lane}/{role}",
+                )
+            retry = _retry_event(task, "github-resume:bare-notification")
+            self.assertIsNone(supervisor.owner_notification_block_reason(config, retry, {"EVENT-1": task}))
+            self.assertIsNone(supervisor.stale_dispatch_skip_message(config, retry, {"EVENT-1": task}))
+            self.assertEqual(self._tick(config, state), [])
+            before_text = path.read_text()
+            self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, board))
+            self.assertEqual(path.read_text(), before_text)
+
+        # 2. Undecided explicit wait: zero dispatch for all 4 actors until legal
+        #    decision + unblock; after reassignment only the designated owner gets
+        #    one lease and the old failed owner cannot reclaim via helper.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(stack, Path(directory))
+            self._native("Claude", "reopen", "EVENT-1", self.WAIT_TEXT, "--reason=review_finding")
+            self.assertEqual(self._tick(config, state), [])
+            self._assert_waiting_once(path)
+            self._native("Orchestrator", "assign", "EVENT-1", "Codex", "Claude")
+            self._native("Orchestrator", "note", "EVENT-1", "Codex takes over once unblocked")
+            blocked_board = json.loads(path.read_text())
+            blocked_task = blocked_board["tasks"][0]
+            _assert_all_actors_blocked(
+                config, blocked_board, blocked_task,
+                label="undecided_wait_still_blocked",
+                owner="Codex", helper="Pi", reviewer="Claude", old_owner="Antigravity",
+            )
+            retry = _retry_event(blocked_task, "github-resume:undecided-wait")
+            self.assertIsNotNone(supervisor.owner_notification_block_reason(config, retry, {"EVENT-1": blocked_task}))
+            self.assertIsNotNone(supervisor.stale_dispatch_skip_message(config, retry, {"EVENT-1": blocked_task}))
+            self.assertEqual(self._tick(config, state), [])
+
+            # Release after the recorded Orchestrator decision: only Codex dispatches once.
+            self._close_wait_fixture(path)
+            released_board = json.loads(path.read_text())
+            released_task = released_board["tasks"][0]
+            self.assertTrue(
+                supervisor.agent_can_take_task(config, "Codex", released_task, role="owner", status=released_board)
+            )
+            self.assertFalse(
+                supervisor.agent_can_take_task(config, "Antigravity", released_task, role="helper", status=released_board)
+            )
+            self.assertFalse(
+                supervisor.agent_can_take_task(config, "Antigravity", released_task, role="owner", status=released_board)
+            )
+            self.assertEqual(self._tick(config, state), [("codex", "owned_in_progress_dispatch")])
+
+        # 3. Active human obligations block all 4 actors, github_retry, dispatch,
+        #    and are never overwritten by review-churn scans.
+        human_cases = (
+            ("todo_waiting_human", {"status": "todo", "waiting_for": "Human/Ops"}, [], []),
+            ("in_progress_waiting_human", {"status": "in_progress", "waiting_for": "Human/Ops"}, [], []),
+            (
+                "blocked_open_human_blocker",
+                {"status": "blocked"},
+                [{"task_id": "EVENT-1", "waiting_for": "Human/Ops", "status": "open", "message": "Human sign-off"}],
+                [],
+            ),
+            (
+                "blocked_deployment_blocker",
+                {"status": "blocked"},
+                [{"task_id": "EVENT-1", "kind": "deployment", "waiting_for": "Human/Ops", "status": "open"}],
+                [],
+            ),
+            (
+                "blocked_pending_human_handoff",
+                {"status": "blocked"},
+                [],
+                [{"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops", "status": "pending"}],
+            ),
+        )
+        for label, task_fields, blockers, handoffs in human_cases:
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(
+                    stack, Path(directory), review_reopen_count=2, **task_fields
+                )
+                board = json.loads(path.read_text())
+                board["blockers"] = blockers
+                board["handoffs"] = handoffs
+                path.write_text(json.dumps(board))
+                task = board["tasks"][0]
+                _assert_all_actors_blocked(config, board, task, label=label)
+                retry = _retry_event(task, f"github-resume:{label}")
+                self.assertIsNotNone(supervisor.owner_notification_block_reason(config, retry, {"EVENT-1": task}))
+                self.assertIsNotNone(supervisor.stale_dispatch_skip_message(config, retry, {"EVENT-1": task}))
+                self.assertEqual(self._tick(config, state), [])
+                before_text = path.read_text()
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, board))
+                self.assertEqual(path.read_text(), before_text)
+
+        # 4. Worker dependency blocker waits while upstream is in_progress and
+        #    recovers to todo once upstream is done.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                depends_on=["UP-1"],
+                waiting_for="Claude",
+                blocked_reason="waiting for dependencies: UP-1",
+                next="waiting for dependencies: UP-1",
+            )
+            dep_board = {
+                "tasks": [
+                    json.loads(path.read_text())["tasks"][0],
+                    {"id": "UP-1", "status": "in_progress", "depends_on": [], "non_dispatchable": True},
+                ],
+                "blockers": [{
+                    "task_id": "EVENT-1",
+                    "owner": "Antigravity",
+                    "waiting_for": "Claude",
+                    "kind": "dependency",
+                    "status": "open",
+                    "message": "waiting for dependencies: UP-1",
+                }],
+                "handoffs": [],
+                "_status_write_revision": "rev-dep-pending",
+            }
+            path.write_text(json.dumps(dep_board))
+            task_index = supervisor.task_index_from_status(config, dep_board)
+            self.assertFalse(
+                supervisor.normalize_mainline_task_assignment(
+                    config, dep_board["tasks"][0], task_index, status_snapshot=dep_board
+                )
+            )
+            self.assertEqual(self._tick(config, state), [])
+            self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "blocked")
+
+            dep_board["tasks"][1]["status"] = "done"
+            dep_board["_status_write_revision"] = "rev-dep-done"
+            path.write_text(json.dumps(dep_board))
+            self.assertTrue(
+                supervisor.agent_can_take_task(
+                    config, "Antigravity", dep_board["tasks"][0], role="owner", status=dep_board
+                )
+            )
+            task_index = supervisor.task_index_from_status(config, dep_board)
+            self.assertTrue(
+                supervisor.normalize_mainline_task_assignment(
+                    config, dep_board["tasks"][0], task_index, status_snapshot=dep_board
+                )
+            )
+            recovered = json.loads(path.read_text())
+            self.assertEqual(recovered["tasks"][0]["status"], "todo")
+            self.assertEqual(recovered["blockers"][0]["status"], "resolved")
+
+        # 5. Pending continuation approval blocks all 4 actors, and a consumed
+        #    approval never authorizes a newer wait event arriving afterwards.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            reopened_before = {
+                "event_schema_version": 1, "event_id": "a" * 32, "event_version": 1, "count": 6,
+                "at": "2026-08-29T00:00:00Z", "by": "Claude", "owner": "Antigravity", "is_churn": True,
+                "message": "Original finding covered by continuation permit",
+            }
+            config, path, state = self._enter_event_harness(
+                stack, Path(directory), status="blocked", waiting_for="Human/Ops",
+                review_reopen_count=6, review_churn_escalated_at_count=6,
+                review_churn_escalated_at="2026-08-30T00:00:00Z",
+                review_reopen_history=[reopened_before], task_event_version=1,
+            )
+            self._native("Human/Ops", "approve_continuation", "EVENT-1", "One pass", "2099-01-01T00:00:00Z")
+            pending_board = json.loads(path.read_text())
+            pending_task = pending_board["tasks"][0]
+            _assert_all_actors_blocked(config, pending_board, pending_task, label="pending_continuation")
+            retry = _retry_event(pending_task, "github-resume:pending-continuation")
+            self.assertIsNotNone(supervisor.owner_notification_block_reason(config, retry, {"EVENT-1": pending_task}))
+            self.assertEqual(self._tick(config, state), [])
+
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            for new_event in ("note", "reopen"):
+                if new_event == "note":
+                    self._native("Claude", "note", "EVENT-1", self.WAIT_TEXT)
+                else:
+                    self._native("Claude", "reopen", "EVENT-1", "New finding after permit", "--reason=review_finding")
+                wait_board = json.loads(path.read_text())
+                wait_task = wait_board["tasks"][0]
+                _assert_all_actors_blocked(
+                    config, wait_board, wait_task, label=f"consumed_then_{new_event}",
+                    owner="Antigravity", helper="Codex", reviewer="Claude", old_owner="Antigravity",
+                )
+                self.assertEqual(self._tick(config, state), [])
+                self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+                self._native("Orchestrator", "note", "EVENT-1", f"Decided {new_event}; resume")
+                self._close_wait_fixture(path)
 
     def test_reassign_tasks_after_review_churn_ignores_non_eligible_and_blocked_statuses(self) -> None:
         for task_status, include_blocked_in_eligible in (

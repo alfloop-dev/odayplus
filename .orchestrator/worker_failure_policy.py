@@ -2515,14 +2515,21 @@ def agent_can_take_task(
             # On blocked cards, an ordinary OpsBus question (bare waiting_for=Human/Ops
             # with no open board blocker, pending handoff, continuation permit,
             # structural human gate, or unconsumed review-churn escalation) must remain
-            # reachable by owner_notification_block_reason (github_retry / PR #1666).
-            # Non-human non-worker waiters (e.g. Orchestrator or external actors) and
-            # any active board obligation still fail closed here.
-            if task_status != "blocked":
-                if waiting_is_human or waiting_is_non_worker:
+            # reachable by owner_notification_block_reason (github_retry / PR #1666)
+            # for the current owner only. Other lanes, helpers, reviewers, non-human
+            # non-worker waiters (e.g. Orchestrator), and any active board obligation
+            # still fail closed here.
+            if waiting_is_human or waiting_is_non_worker:
+                owner_id = normalize_agent_id(str(task.get("owner") or ""))
+                bare_owner_notification = (
+                    task_status == "blocked"
+                    and waiting_is_human
+                    and role == ROLE_OWNER
+                    and bool(owner_id)
+                    and normalized == owner_id
+                )
+                if not bare_owner_notification:
                     return False
-            elif waiting_is_non_worker and not waiting_is_human:
-                return False
         if any(
             _task_active_board_obligations(
                 config,
@@ -3340,12 +3347,15 @@ def _remember_board_snapshot(
         _RECENT_BOARD_SNAPSHOTS.pop(next(iter(_RECENT_BOARD_SNAPSHOTS)))
 
 
+_UNREADABLE_BOARD = object()
+
+
 def _board_snapshot_for_task_gates(
     config: dict[str, Any],
     *,
     task: dict[str, Any] | None = None,
     status: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
+) -> Any:
     if isinstance(status, dict):
         _remember_board_snapshot(config, status)
         return status
@@ -3359,7 +3369,10 @@ def _board_snapshot_for_task_gates(
             tasks_path = str((config.get("schema") or {}).get("tasks_path") or "tasks")
             if any(item is task for item in (cached[1].get(tasks_path) or ())):
                 return cached[1]
-    loaded = load_status(config)
+    try:
+        loaded = load_status(config)
+    except (OSError, ValueError):
+        return _UNREADABLE_BOARD
     if isinstance(loaded, dict):
         _RECENT_BOARD_SNAPSHOTS[key] = (stamp, loaded)
         if len(_RECENT_BOARD_SNAPSHOTS) > 32:
@@ -3410,6 +3423,8 @@ def _task_active_board_obligations(
     if not task_id:
         return False, False
     board = _board_snapshot_for_task_gates(config, task=task, status=status)
+    if board is _UNREADABLE_BOARD:
+        return True, False
     if not isinstance(board, dict):
         return False, False
     known_worker_names = {item.casefold() for item in known_agent_display_names(config)}
@@ -3593,7 +3608,18 @@ def _undecided_task_event(
     ]
     # The reviewer's routing handoff repeats the reopen reference. It matters
     # only when the task's own history no longer carries that event.
-    board = _board_snapshot_for_task_gates(config, task=task, status=status) or {}
+    board = _board_snapshot_for_task_gates(config, task=task, status=status)
+    if board is _UNREADABLE_BOARD:
+        return _TaskEvent(
+            kind="board_unreadable",
+            event_id="",
+            version=0,
+            at="",
+            agent="",
+            message="canonical status file could not be read",
+        )
+    if not isinstance(board, dict):
+        board = {}
     known_ids = {event.event_id for event in events if event.event_id}
     events += [
         event
