@@ -2511,7 +2511,6 @@ def task_has_unresolved_decision_obligation(
     *,
     status: dict[str, Any] | None = None,
     allow_worker_dependency_blocker: bool = False,
-    include_static_gates: bool = True,
 ) -> bool:
     """Return True when a task has an unresolved gate, board wait, or undecided event.
 
@@ -2523,7 +2522,7 @@ def task_has_unresolved_decision_obligation(
     task_status = str(task.get("status") or "").strip().lower()
     if task_status in {"done", "archived", "cancelled"}:
         return False
-    if include_static_gates and (
+    if (
         task_is_human_gate(task)
         or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
         or bool(task.get("non_dispatchable"))

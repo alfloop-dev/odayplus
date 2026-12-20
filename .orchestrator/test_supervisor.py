@@ -21916,7 +21916,7 @@ class WorkerReassignmentTests(unittest.TestCase):
                 for _ in range(3):
                     current = json.loads(path.read_text())
                     self.assertEqual(supervisor.task_has_unresolved_decision_obligation(
-                        config, current["tasks"][0], status=current, include_static_gates=False), bool(fault))
+                        config, current["tasks"][0], status=current), bool(fault))
                     if fault:
                         for actor, role in (("Claude", "reviewer"), ("Codex", "helper"), ("Pi", "owner")):
                             self.assertFalse(supervisor.agent_can_take_task(config, actor, current["tasks"][0], role=role))
@@ -22190,13 +22190,13 @@ class WorkerReassignmentTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
                 posted = []
                 stack.enter_context(mock.patch.object(ai_status, "post_task_review_status_payload",
-                    side_effect=lambda payload: posted.append(payload) or (True, "")))
+                    side_effect=lambda payload, posted=posted: posted.append(payload) or (True, "")))
                 scheduled = {"id": "PR_1953", "state": "OPEN", "merged": False,
                              "isInMergeQueue": route_state == "merge_queue",
                              "autoMergeRequest": {} if route_state == "auto_merge" else None}
                 stack.enter_context(mock.patch.object(ai_status, "fetch_pr_scheduled_merge_state",
-                                                       side_effect=lambda *_a: (dict(scheduled), "")))
-                def halt(*_args):
+                                                       side_effect=lambda *_a, scheduled=scheduled: (dict(scheduled), "")))
+                def halt(*_args, scheduled=scheduled):
                     scheduled.update(isInMergeQueue=False, autoMergeRequest=None)
                     return True, ""
                 dequeue = stack.enter_context(mock.patch.object(ai_status, "dequeue_pr_from_merge_queue", side_effect=halt))
