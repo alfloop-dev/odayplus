@@ -146,12 +146,12 @@ def _parse_canonical_window(date_from: str, date_to: str) -> tuple[datetime, dat
             )
         try:
             parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        except ValueError as exc:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            else:
+                parsed = parsed.astimezone(UTC)
+        except (ValueError, OverflowError) as exc:
             raise GovernancePolicyError("invalid dateFrom/dateTo window") from exc
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        else:
-            parsed = parsed.astimezone(UTC)
         return parsed
 
     start = _parse(date_from, end_of_day=False)

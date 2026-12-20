@@ -2030,6 +2030,16 @@ def test_canonical_governance_export_persists_delivers_and_reads_back_after_rest
             422,
             "CANONICAL_EVIDENCE_PERIOD_DENIED",
         ),
+        (
+            lambda p: {**p, "dateFrom": "0001-01-01T00:00:00+01:00"},
+            422,
+            "invalid dateFrom/dateTo window",
+        ),
+        (
+            lambda p: {**p, "dateTo": "9999-12-31T23:59:59-01:00"},
+            422,
+            "invalid dateFrom/dateTo window",
+        ),
     ],
 )
 def test_canonical_governance_export_refuses_invalid_or_unsupported_requests(
