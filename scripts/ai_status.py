@@ -3113,7 +3113,7 @@ def _handoff_has_legacy_review_provenance(
     if not task_id:
         return False
     effective_logs = logs if logs is not None else _load_logs_fail_closed()
-    sent = _matching_review_handoff_events(task, handoff, effective_logs, finalize=finalize)
+    sent = _matching_review_handoff_events(task, handoff, effective_logs, finalize=finalize, handoffs=handoffs)
     if len(sent) != 1:
         return False
     identity = ("task_id", "from", "to", "created_at", "message")
@@ -10740,6 +10740,7 @@ def _matching_review_submission_events(
 
 def _matching_review_handoff_events(
     task: dict[str, Any], handoff: dict[str, Any], logs: list[dict[str, Any]], *, finalize: bool = False,
+    handoffs: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Prove native submit_review, handoff, re_review and approval deliveries separately.
 
@@ -10768,6 +10769,8 @@ def _matching_review_handoff_events(
     owner = reviewer = None
     anchor: dict[str, Any] | None = None
     approval: tuple[dict[str, Any], str] | None = None
+    delivery: dict[str, Any] | None = None
+    downgrade: dict[str, Any] | None = None
     approval_count = restore_delivery_count = 0
     previous_ts: datetime | None = None
     seen_submissions: set[str] = set()
@@ -10781,15 +10784,18 @@ def _matching_review_handoff_events(
         previous_ts = timestamp
         kind = entry.get("type")
         if finalize and kind in {
-            "branch_retargeted", "review_submission", "reopen", "re_review", "handoff", "start", "done",
+            "branch_retargeted", "review_submission", "reopen", "re_review", "handoff", "done",
             *ROLE_TRANSFER_LOG_TYPES, ASSIGNMENT_REPAIR_LOG_TYPE,
         }:
             matches.clear()
             approval, approval_count = None, 0
-        if finalize and kind == "progress":
-            # Progress settles the earlier delivery but preserves the durable
-            # reviewer signature that restore_approved is allowed to re-freeze.
+            delivery = downgrade = None
+        if finalize and kind in {"progress", "start"}:
+            # Both native commands settle the earlier owner delivery while
+            # retaining the same candidate's durable reviewer signature.
             matches.clear()
+            downgrade = entry if approval and entry.get("agent") == owner else None
+            restore_delivery_count = 0
         if kind in {"review_submission", "pre_review", "review_approved"}:
             had_verified_candidate = True
         if kind == "assign":
@@ -10816,6 +10822,7 @@ def _matching_review_handoff_events(
             if finalize and (not assigned or assigned_roles != (owner, reviewer)):
                 matches.clear()
                 approval, approval_count = None, 0
+                delivery = downgrade = None
             owner, reviewer = assigned_roles
         elif kind == "branch_retargeted":
             anchor = None
@@ -10848,6 +10855,7 @@ def _matching_review_handoff_events(
                     and all(not review_independence_block_reason(author, reviewer)
                             for author in [anchor.get("submitted_by"), *(anchor.get("source_authors") or [])])):
                 approval = (anchor, reviewer)
+                delivery, downgrade = entry, None
                 if timestamp == created and entry.get("message") == handoff.get("message"):
                     matches.append(anchor)
                 else:
@@ -10855,22 +10863,48 @@ def _matching_review_handoff_events(
             else:
                 matches.clear()
                 approval = None
+                delivery = downgrade = None
         elif finalize and kind == "restore_approved":
-            # The owner restores, but never signs. The unique original
-            # reviewer approval must survive unchanged seats and candidate;
-            # neither the restore actor nor today's roles can replace it.
-            if timestamp == created:
-                restore_delivery_count += 1
-            if (timestamp == created and restore_delivery_count == 1 and anchor is not None
+            # The owner restores, but never signs. Old CLI writers logged this
+            # command before sync independently timestamped the new delivery.
+            # Prove the transaction from the retained signature, the owner's
+            # downgrade and its settled prior delivery, then the unique return
+            # receipt. No same-second assumption or elapsed-time allowance.
+            restore_delivery_count += 1
+            prior = [
+                other for other in handoffs or []
+                if isinstance(other, dict) and delivery and downgrade
+                and other.get("task_id") == task_id
+                and (other.get("from"), other.get("to")) == (reviewer, owner)
+                and other.get("status") == "done"
+                and other.get("message") == delivery.get("message")
+                and other.get("resolved_at") == downgrade.get("ts")
+                and (prior_created := parse_timestamp(other.get("created_at"))) is not None
+                and parse_timestamp(delivery.get("ts")) <= prior_created <= parse_timestamp(downgrade.get("ts"))
+                and (delivery.get("type") != "review_approved" or other.get("created_at") == delivery.get("ts"))
+            ]
+            returned = [
+                other for other in handoffs or []
+                if isinstance(other, dict) and other.get("task_id") == task_id
+                and (other.get("from"), other.get("to")) == (reviewer, owner)
+                and other.get("message") == entry.get("message")
+                and (return_created := parse_timestamp(other.get("created_at"))) is not None
+                and return_created >= timestamp
+            ]
+            if (restore_delivery_count == 1 and anchor is not None
                     and approval == (anchor, task.get("last_approved_by"))
                     and (owner, reviewer) == (target, sender)
                     and reviewer == task.get("last_approved_by")
                     and entry.get("agent") == owner
                     and entry.get("approved_head") == anchor.get("remote_sha")
-                    and entry.get("message") == handoff.get("message")):
-                matches.append(anchor)
+                    and len(prior) == len(returned) == 1):
+                delivery, downgrade = entry, None
+                matches.clear()
+                if returned[0] == handoff:
+                    matches.append(anchor)
             else:
                 matches.clear()
+                delivery = downgrade = None
         elif not finalize and kind in {"handoff", "re_review"} and timestamp == created:
             unpublished_request = kind == "re_review" and submission is None and not had_verified_candidate
             if (anchor is None and not unpublished_request) or (owner, reviewer) != (sender, target):

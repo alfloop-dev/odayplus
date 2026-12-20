@@ -405,6 +405,7 @@ def legacy_review_receipt(mode: str, evolution: str | None = None) -> tuple[dict
 
 def legacy_finalize_receipt(
     *, rerecord_roles: bool = False, optional_pin_correction: bool = False, restored_approval: bool = False,
+    restore_via_start: bool = False, delayed_restore_sync: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Frozen submit_review -> approve output from dev 0679807da153803da6d0dfcbea967cd03761f1e3.
 
@@ -469,11 +470,12 @@ def legacy_finalize_receipt(
         logs.append({"ts": "2026-12-20T12:00:03Z", "agent": "Orchestrator", "type": "assign", "task_id": "REG-002",
                      "message": "Assigned REG-002 to Human/Ops with reviewer Claude"})
     if restored_approval:
-        # Captured with the same ai_status.py blob at origin/dev 443ba69a825d:
-        # native assign -> submit_review -> independent approve -> owner
-        # progress -> restore_approved -> sync/normalize, fixed clock and only
-        # PR/source/CI probes stubbed. Restore is the owner's action, NOT a
-        # second reviewer signature; the new delivery still comes from Claude.
+        # Also captured from origin/dev f74424c9aba9 (same writer blob):
+        # assign -> submit_review -> independent approve -> owner progress OR
+        # start -> restore_approved -> native sync/normalize. The command and
+        # sync clocks are independent: sync may create the delivery a second
+        # later, without changing task.last_update or the restore event's ts.
+        # Restore is the owner's action, NOT a second reviewer signature.
         assert not rerecord_roles and not optional_pin_correction
         progress = {
             "event_schema_version": 1, "event_id": "7667ef5bea4b498f913c2ef97a22763c",
@@ -482,12 +484,19 @@ def legacy_finalize_receipt(
         }
         restored = {"ts": "2026-12-20T12:00:04Z", "agent": "Human/Ops", "type": "restore_approved",
                     "task_id": "REG-002", "message": "Restore unchanged approved candidate", "approved_head": sha}
+        if restore_via_start:
+            # start is not versioned by the old native writer.
+            progress = {key: value for key, value in progress.items()
+                        if key not in {"event_schema_version", "event_id", "event_version"}}
+            progress["type"] = "start"
+        else:
+            task.update(task_event_version=1, last_task_event=copy.deepcopy(progress))
         task.update(next=restored["message"], last_update=restored["ts"],
-                    review_notes_zh=["Independent reviewer approved"], task_event_version=1,
-                    last_task_event=copy.deepcopy(progress))
+                    review_notes_zh=["Independent reviewer approved"])
         handoffs[-1].update(status="done", resolved_at=progress["ts"])
         handoffs.append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
-                         "message": restored["message"], "status": "pending", "created_at": restored["ts"]})
+                         "message": restored["message"], "status": "pending",
+                         "created_at": "2026-12-20T12:00:05Z" if delayed_restore_sync else restored["ts"]})
         logs.extend([progress, restored])
     return {"agents": [], "tasks": [task], "handoffs": handoffs, "blockers": []}, logs
 
@@ -2904,7 +2913,9 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         for legacy, independent in ((False, False), (False, True), (True, False), (True, True),
                                     ("rerecorded", False), ("rerecorded", True),
                                     ("pin_corrected", False), ("pin_corrected", True),
-                                    ("restored", False), ("restored", True)):
+                                    *((history, independent)
+                                      for history in ("restored", "restored_delayed", "started_restore", "started_restore_delayed")
+                                      for independent in (False, True))):
             with self.subTest(legacy=legacy, independent=independent), tempfile.TemporaryDirectory() as directory:
                 board = copy.deepcopy(self.state)
                 task = board["tasks"][0]
@@ -2919,7 +2930,9 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 if legacy:
                     board, logs = legacy_finalize_receipt(rerecord_roles=legacy == "rerecorded",
                                                           optional_pin_correction=legacy == "pin_corrected",
-                                                          restored_approval=legacy == "restored")
+                                                          restored_approval=legacy in {"restored", "restored_delayed", "started_restore", "started_restore_delayed"},
+                                                          restore_via_start=legacy in {"started_restore", "started_restore_delayed"},
+                                                          delayed_restore_sync=legacy in {"restored_delayed", "started_restore_delayed"})
                     board["agents"] = copy.deepcopy(self.state["agents"])
                     task = board["tasks"][0]
                     (Path(directory) / "ai-activity-log.jsonl").write_text("".join(json.dumps(e) + "\n" for e in logs))
@@ -3192,14 +3205,42 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             "restore_actor_is_reviewer", "restore_actor_is_author", "restore_sha", "restore_message", "restore_time",
             "same_source", "self_review", "owner_changed_back", "reviewer_changed_back", "branch_changed_back",
             "later_submission", "source_drift", "candidate_drift", "independent_handoff", "independent_blocker",
-            "explicit_wait",
+            "explicit_wait", "missing_downgrade", "wrong_downgrade_actor", "missing_settled_delivery",
+            "unsettled_delivery", "wrong_settlement", "wrong_prior_message", "wrong_prior_sender",
+            "wrong_prior_time", "ambiguous_return_time", "duplicate_restore_later", "long_sync_delay",
         )
-        for case in cases:
-            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
-                board, logs = legacy_finalize_receipt(restored_approval=True)
+        for case, via_start, delayed in ((case, via_start, delayed) for case in cases
+                                         for via_start in (False, True) for delayed in (False, True)):
+            with self.subTest(case=case, via_start=via_start, delayed=delayed), tempfile.TemporaryDirectory() as directory:
+                board, logs = legacy_finalize_receipt(restored_approval=True, restore_via_start=via_start,
+                                                       delayed_restore_sync=delayed)
                 board["agents"] = copy.deepcopy(self.state["agents"])
                 task, formal = board["tasks"][0], board["handoffs"][-1]
-                if case.startswith("missing_"):
+                if case == "missing_downgrade":
+                    logs.pop(-2)
+                elif case == "wrong_downgrade_actor":
+                    logs[-2]["agent"] = "Codex"
+                elif case == "missing_settled_delivery":
+                    board["handoffs"].pop(-2)
+                elif case == "unsettled_delivery":
+                    board["handoffs"][-2]["status"] = "pending"
+                elif case == "wrong_settlement":
+                    board["handoffs"][-2]["resolved_at"] = "2026-12-20T12:00:04Z"
+                elif case == "wrong_prior_message":
+                    board["handoffs"][-2]["message"] = "Other operations approval"
+                elif case == "wrong_prior_sender":
+                    board["handoffs"][-2]["from"] = "Codex"
+                elif case == "wrong_prior_time":
+                    board["handoffs"][-2]["created_at"] = "2026-12-20T12:00:03Z"
+                elif case == "ambiguous_return_time":
+                    board["handoffs"].append({**formal, "created_at": "2026-12-20T12:00:06Z"})
+                elif case == "duplicate_restore_later":
+                    logs.append({**logs[-1], "ts": "2026-12-20T12:00:05Z"})
+                elif case == "long_sync_delay":
+                    # There is no elapsed-time window: the unique native
+                    # transaction receipts, not temporal proximity, bind it.
+                    formal["created_at"] = "2026-12-21T12:00:00Z"
+                elif case.startswith("missing_"):
                     if case == "missing_signer":
                         task.pop("last_approved_by")
                     else:
@@ -3230,7 +3271,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 elif case == "restore_message":
                     logs[-1]["message"] = "Unrelated operation"
                 elif case == "restore_time":
-                    logs[-1]["ts"] = "2026-12-20T12:00:05Z"
+                    logs[-1]["ts"] = "2026-12-20T12:00:06Z"
                 elif case == "same_source":
                     task["review_submission"]["source_authors"] = ["Claude2"]
                     logs[1]["submission"]["source_authors"] = ["Claude2"]
@@ -3269,7 +3310,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                     mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
                     mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
                 ):
-                    valid = case in {"valid", "same_roles"}
+                    valid = case in {"valid", "same_roles", "long_sync_delay"}
                     before = copy.deepcopy(board)
                     for _ in range(3):
                         ai_status.normalize_handoffs(board)
