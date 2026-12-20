@@ -950,3 +950,63 @@ def test_platform_global_pending_uses_same_exact_five_minute_boundary(tmp_path):
         assert queue.get(job.job_id).status == job.status
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("runtime_env", ["dev", "development", "staging"])
+def test_non_production_runtime_allows_intake_read_enable_after_dual_approval(tmp_path, runtime_env):
+    engine = SqliteEngine(tmp_path / f"flags-{runtime_env}.sqlite")
+    store = SqliteDocumentStore(engine)
+    registry = DurableFeatureFlagRegistry(store, runtime_env=runtime_env)
+    registry.initialize_defaults()
+    audit = DurableAuditLog(engine)
+    try:
+        _register_scoped_read(registry, audit)
+        registry.execute("approve", SCOPED_KEY, actor="admin-a", correlation_id="approve-a",
+                         audit_log=audit, configuration_version=1)
+        registry.execute("approve", SCOPED_KEY, actor="admin-b", correlation_id="approve-b",
+                         audit_log=audit, configuration_version=1)
+        result = registry.execute("enable", SCOPED_KEY, actor="admin-a", correlation_id="enable-non-prod",
+                                  audit_log=audit, configuration_version=1)
+        assert result.flag.enabled is True
+        assert registry.is_enabled(SCOPED_KEY, tenant_id=SCOPED_TENANT_A) is True
+        assert registry.is_enabled(SCOPED_KEY, tenant_id=SCOPED_TENANT_B) is False
+
+        # Unwired intake flags remain refused even in dev/staging.
+        unwired = "assisted_intake_v1_promotion"
+        registry.execute("register", unwired, actor="admin-a", correlation_id="reg-unwired",
+                         audit_log=audit, flag=FeatureFlag(key=unwired, owner="admin-a", high_risk=True,
+                             scope=FlagScope.TENANT, bindings=(FlagScopeBinding(SCOPED_TENANT_A),)))
+        registry.execute("approve", unwired, actor="admin-a", correlation_id="unwired-a",
+                         audit_log=audit, configuration_version=1)
+        registry.execute("approve", unwired, actor="admin-b", correlation_id="unwired-b",
+                         audit_log=audit, configuration_version=1)
+        with pytest.raises(FeatureFlagOperationDisabled, match="INTAKE_FLAG_CONSUMER_NOT_INTEGRATED"):
+            registry.execute("enable", unwired, actor="admin-a", correlation_id="enable-unwired",
+                             audit_log=audit, configuration_version=1)
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("runtime_env", [None, "production", "unknown-env"])
+def test_production_or_default_runtime_still_requires_intake_release_authority(tmp_path, monkeypatch, runtime_env):
+    from modules.listing.application.intake_release_governance import IntakeFlagActivationDenied
+
+    monkeypatch.delenv("ODAY_RUNTIME_ENV", raising=False)
+    monkeypatch.delenv("ODAY_ENV", raising=False)
+    engine = SqliteEngine(tmp_path / f"flags-prod-{runtime_env}.sqlite")
+    store = SqliteDocumentStore(engine)
+    registry = DurableFeatureFlagRegistry(store, runtime_env=runtime_env)
+    registry.initialize_defaults()
+    audit = DurableAuditLog(engine)
+    try:
+        _register_scoped_read(registry, audit)
+        registry.execute("approve", SCOPED_KEY, actor="admin-a", correlation_id="approve-a",
+                         audit_log=audit, configuration_version=1)
+        registry.execute("approve", SCOPED_KEY, actor="admin-b", correlation_id="approve-b",
+                         audit_log=audit, configuration_version=1)
+        with pytest.raises(IntakeFlagActivationDenied, match="INTAKE_RELEASE_AUTHORITY_REQUIRED"):
+            registry.execute("enable", SCOPED_KEY, actor="admin-a", correlation_id="enable-prod",
+                             audit_log=audit, configuration_version=1)
+        assert registry.get(SCOPED_KEY).enabled is False
+    finally:
+        engine.close()
