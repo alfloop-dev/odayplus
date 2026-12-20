@@ -14,7 +14,7 @@ function Bands({ value }: { value?: PriceSimulation }) {
       <div key={key}>{label} (P10/P50/P90): <strong>{value[key].p10} / {value[key].p50} / {value[key].p90}</strong></div>)}
   </>;
 }
-export function PriceOpsWorkbench({ recommendation: rec, segmentName }: { recommendation: PriceOpsRecommendation; segmentName: string }) {
+export function PriceOpsWorkbench({ recommendation: rec, segmentName, activeRoleId }: { recommendation: PriceOpsRecommendation; segmentName: string; activeRoleId?: string | null }) {
   const [comparison, setComparison] = useState<PriceComparison | null>(null);
   const [loading, setLoading] = useState(!!(rec.planId && rec.itemId));
   const [candidate, setCandidate] = useState(rec.candidatePrice.replace(/[^0-9.]/g, ""));
@@ -31,14 +31,14 @@ export function PriceOpsWorkbench({ recommendation: rec, segmentName }: { recomm
   useEffect(() => {
     mounted.current = true;
     if (rec.planId && rec.itemId) {
-      void fetchPriceComparison(rec.planId, rec.itemId).then(value => {
+      void fetchPriceComparison(rec.planId, rec.itemId, activeRoleId).then(value => {
         if (!mounted.current) return;
         setComparison(value); setLoading(false);
         if (!value) setError("定價計畫或模擬資料未取得，請重新選取或重新載入。");
       });
     }
     return () => { mounted.current = false; };
-  }, [rec.planId, rec.itemId]);
+  }, [rec.planId, rec.itemId, activeRoleId]);
   const item = comparison?.items.find(item => item.item_id === rec.itemId);
   const simulated = scenario?.items.find(item => item.item_id === rec.itemId);
   const price = Number(candidate);
@@ -53,7 +53,7 @@ export function PriceOpsWorkbench({ recommendation: rec, segmentName }: { recomm
     if (!canSimulate || pending.current || !rec.planId || !rec.itemId) return;
     pending.current = true; setBusy(true); setError(null); setRecord(null); setScenario(null);
     if (simulationIntent.current?.price !== price) simulationIntent.current = { price, intent: priceIntent() };
-    const result = await simulatePriceScenario(rec.planId, rec.itemId, price, simulationIntent.current.intent);
+    const result = await simulatePriceScenario(rec.planId, rec.itemId, price, simulationIntent.current.intent, activeRoleId);
     if (!mounted.current) return;
     pending.current = false; setBusy(false);
     if (result) { setScenario(result); writeIntent.current = null; }
@@ -65,7 +65,7 @@ export function PriceOpsWorkbench({ recommendation: rec, segmentName }: { recomm
     if (writeIntent.current?.signature !== signature) writeIntent.current = { signature, intent: priceIntent() };
     pending.current = true; setBusy(true); setError(null);
     const result = await writePriceDecision({ planId: rec.planId, actor: comparison.actor_id, decision,
-      reason: reason.trim(), scenarioId: scenario.scenario_id, intent: writeIntent.current.intent });
+      reason: reason.trim(), scenarioId: scenario.scenario_id, intent: writeIntent.current.intent, roleId: activeRoleId });
     if (!mounted.current) return;
     pending.current = false; setBusy(false);
     if (result) setRecord(result);
