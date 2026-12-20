@@ -1685,3 +1685,1642 @@ def test_live_operator_shell_missing_masters_or_native_owner_still_returns_503(
                     assert response.json()["detail"]["code"] == expected_code
         finally:
             bundle.engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Canonical Governance evidence export integration tests (DEV-FIX-3C0803795101B6E8)
+# ---------------------------------------------------------------------------
+
+
+def _seed_canonical_sitescore_decision(db_path: Path, worm_dir: Path):
+    """Create a genuine canonical SiteScore decision using real producers in isolated SQLite."""
+    from modules.opsboard.audit.application.evidence_general_factory import (
+        GeneralSiteScoreExportFactory,
+    )
+    from shared.audit.worm import LocalAppendOnlyWormSink
+    from tests.integration.test_audit_sitescore_evidence_resolver import decide
+    from tests.unit.test_network_canonical_review_projection import report
+    from tests.unit.test_network_review_canonical_action_metadata import (
+        TENANT,
+        install_real_related_producers,
+    )
+
+    sink = LocalAppendOnlyWormSink(worm_dir)
+    bundle = _durable_bundle(db_path, worm_sink=sink)
+    factory = GeneralSiteScoreExportFactory(
+        bundle,
+        audit_log=bundle.audit_log,
+        evidence_store=bundle.evidence_store,
+        queue=bundle.job_queue,
+    )
+    service = factory(TENANT)
+    source_owner = service.admission.source_owner
+    workflow = source_owner.review_owner._decision_workflow
+    install_real_related_producers(
+        bundle.engine,
+        source_owner.decisions,
+        workflow,
+        source_owner.review_owner,
+    )
+    frozen = source_owner.reports.save_report(report())
+    parts = (
+        bundle.engine,
+        source_owner.reports,
+        source_owner.decisions,
+        bundle.audit_log,
+        workflow,
+        source_owner.review_owner,
+    )
+    outcome = decide(parts, frozen)
+    events = bundle.audit_log.list_resource_events(
+        tenant_id=TENANT,
+        resource=f"sitescore/decision/{outcome.decision.decision_id}",
+        event_type="sitescore.decision.v1",
+    )
+    period_start = min(e.occurred_at for e in events).isoformat()
+    period_end = max(e.occurred_at for e in events).isoformat()
+    return bundle, sink, TENANT, outcome.decision, period_start, period_end
+
+
+def _reopen_formal_governance_app(db_path: Path, worm_dir: Path):
+    """Build a fresh real create_app bound to the isolated durable bundle and LocalWORM sink."""
+    from apps.api.oday_api.main import create_app
+    from shared.audit.worm import LocalAppendOnlyWormSink
+
+    sink = LocalAppendOnlyWormSink(worm_dir)
+    bundle = _durable_bundle(db_path, worm_sink=sink)
+    app = create_app(
+        persistence=bundle,
+        operator_live_repository=OperatorLiveRepository(bundle),
+        external_provider_validation=lambda: None,
+    )
+    return app, bundle, sink
+
+
+def _canonical_export_headers(
+    tenant_id: str,
+    *,
+    subject_id: str = "independent-exporter",
+    roles: str = "auditor,site_reviewer",
+    idempotency_key: str | None = "gov-export-idem-1",
+    correlation_id: str = "gov-export-corr-1",
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    headers = {
+        "X-Subject-Id": subject_id,
+        "X-Roles": roles,
+        "X-Operator-Role": "pm-audit",
+        "X-Tenant-Id": tenant_id,
+        "X-Correlation-Id": correlation_id,
+    }
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _canonical_export_payload(decision: Any, period_start: str, period_end: str, **overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "dateFrom": period_start,
+        "dateTo": period_end,
+        "modules": ["SiteScore"],
+        "contents": ["Decision Log", "Audit Trail"],
+        "format": "json",
+        "decisionId": decision.decision_id,
+        "expectedDecisionVersion": decision.version,
+        "reason": "Independent governance evidence review",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _snapshot_durable_tables(engine: Any) -> dict[str, list[tuple[Any, ...]]]:
+    tables = (
+        "durable_evidence_bundles",
+        "durable_jobs",
+        "durable_documents",
+        "durable_sequences",
+    )
+    state = {
+        name: [tuple(row) for row in engine.query(f"SELECT * FROM {name} ORDER BY 1,2")]
+        for name in tables
+    }
+    state["export_audit_events"] = [
+        tuple(row)
+        for row in engine.query(
+            "SELECT * FROM durable_audit_events WHERE event_type IN (?, ?) ORDER BY event_id",
+            ("audit.evidence_export.v1", "audit.evidence.retained_snapshot.v1"),
+        )
+    ]
+    return state
+
+
+def test_canonical_governance_export_persists_delivers_and_reads_back_after_restart(
+    tmp_path: Path,
+) -> None:
+    from modules.opsboard.audit.application.evidence_general_factory import (
+        GeneralSiteScoreExportFactory,
+    )
+    from shared.audit.integrity import sha256_hex
+
+    db_path = tmp_path / "gov-canonical-e2e.sqlite3"
+    worm_dir = tmp_path / "gov-canonical-worm"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    headers = _canonical_export_headers(tenant)
+    payload = _canonical_export_payload(decision, period_start, period_end)
+
+    # First process: export via formal create_app operator governance route.
+    app1, bundle1, _sink1 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app1) as client:
+            created = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=payload,
+            )
+            assert created.status_code == 200, created.text
+            body = created.json()
+            assert body.get("idempotentReplay") is None
+            pkg = body["package"]
+            export_meta = body["export"]
+            assert pkg["id"] == export_meta["export_id"]
+            assert pkg["decisionId"] == decision.decision_id
+            assert pkg["decisionVersion"] == decision.version
+            assert pkg["sections"] == ["decision_log", "audit"]
+            assert pkg["format"] == "json"
+            assert pkg["actor"] == "independent-exporter"
+            assert pkg["correlationId"] == "gov-export-corr-1"
+            assert pkg["retentionPolicy"] == "audit-5y"
+            assert pkg["deliveryStatus"] == "pending"
+            assert pkg["externalAcknowledged"] is False
+            assert pkg["downloadReady"] is False
+            assert export_meta["replayed"] is False
+
+            stored = bundle1.evidence_store.get(pkg["id"])
+            assert stored is not None
+            assert pkg["artifactSha256"] == sha256_hex(stored.bundle["document"])
+            assert pkg["bundleChecksum"] == stored.bundle_checksum
+            assert pkg["recordHash"] == stored.record_hash
+            assert pkg["sourceDigest"] == stored.bundle["source_digest"]
+            assert pkg["auditEventId"] == stored.audit_event_id
+
+            # Single persistence flow: no duplicate write in operator_domain_state:governance.
+            gov_docs = bundle1.engine.query(
+                "SELECT doc_id FROM durable_documents WHERE collection LIKE ?",
+                ("%governance%",),
+            )
+            assert gov_docs == []
+    finally:
+        bundle1.engine.close()
+
+    # Restart #1: verify snapshot, history, audit correlation, and idempotency replay.
+    app2, bundle2, _sink2 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app2) as client:
+            snap = client.get(f"{BASE}/governance/snapshot", headers=headers)
+            assert snap.status_code == 200, snap.text
+            snap_data = snap.json()
+            assert len(snap_data["evidencePackages"]) == 1
+            hist = snap_data["evidencePackages"][0]
+            for key in (
+                "id",
+                "decisionId",
+                "decisionVersion",
+                "artifactSha256",
+                "bundleChecksum",
+                "recordHash",
+                "sourceDigest",
+                "auditEventId",
+                "correlationId",
+            ):
+                assert hist[key] == pkg[key]
+            assert hist["deliveryStatus"] == "pending"
+            assert hist["externalAcknowledged"] is False
+            assert hist["downloadReady"] is False
+
+            audit_match = [
+                row
+                for row in snap_data["auditRows"]
+                if row.get("id") == pkg["auditEventId"]
+            ]
+            assert len(audit_match) == 1
+            audit_row = audit_match[0]
+            assert audit_row["category"] == "export"
+            assert audit_row["correlationId"] == "gov-export-corr-1"
+            assert audit_row["exportId"] == pkg["id"]
+            assert audit_row["decisionId"] == decision.decision_id
+            assert audit_row["bundleChecksum"] == pkg["bundleChecksum"]
+            assert audit_row["artifactSha256"] == pkg["artifactSha256"]
+            assert audit_row["eventHash"]
+
+            history_resp = client.get(
+                f"{BASE}/governance/evidence-packages", headers=headers
+            )
+            assert history_resp.status_code == 200, history_resp.text
+            assert history_resp.json()["count"] == 1
+            assert history_resp.json()["items"][0] == hist
+
+            # Replay exact request after restart -> idempotent, no duplicate rows.
+            replay = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=payload,
+            )
+            assert replay.status_code == 200, replay.text
+            assert replay.json()["idempotentReplay"] is True
+            assert replay.json()["export"]["replayed"] is True
+            assert replay.json()["package"]["id"] == pkg["id"]
+            assert replay.json()["package"]["artifactSha256"] == pkg["artifactSha256"]
+            assert replay.json()["package"]["auditEventId"] == pkg["auditEventId"]
+            assert len(bundle2.evidence_store.list_all()) == 1
+
+            # Deliver queued retained WORM job via the real delivery owner.
+            factory = GeneralSiteScoreExportFactory(
+                bundle2,
+                audit_log=bundle2.audit_log,
+                evidence_store=bundle2.evidence_store,
+                queue=bundle2.job_queue,
+            )
+            delivery = factory(tenant).delivery
+            job = delivery.queue.get_by_idempotency_key(delivery._key(pkg["id"]))
+            assert job is not None
+            delivery.deliver(job)
+    finally:
+        bundle2.engine.close()
+
+    # Restart #2: verify delivered status & download readiness persist.
+    app3, bundle3, _sink3 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app3) as client:
+            snap3 = client.get(f"{BASE}/governance/snapshot", headers=headers).json()
+            hist3 = client.get(
+                f"{BASE}/governance/evidence-packages", headers=headers
+            ).json()
+            assert len(snap3["evidencePackages"]) == 1
+            assert hist3["count"] == 1
+            row = snap3["evidencePackages"][0]
+            assert row == hist3["items"][0]
+            assert row["id"] == pkg["id"]
+            assert row["artifactSha256"] == pkg["artifactSha256"]
+            assert row["deliveryStatus"] == "delivered"
+            assert row["externalAcknowledged"] is True
+            assert row["downloadReady"] is True
+    finally:
+        bundle3.engine.close()
+
+
+@pytest.mark.parametrize(
+    ("mutator", "expected_status", "expected_fragment"),
+    [
+        (lambda p: {**p, "modules": ["Growth"]}, 503, "unsupported_module_scope"),
+        (
+            lambda p: {**p, "modules": ["SiteScore", "Growth"]},
+            503,
+            "unsupported_module_scope",
+        ),
+        (
+            lambda p: {
+                k: v
+                for k, v in p.items()
+                if k not in ("decisionId", "expectedDecisionVersion")
+            },
+            503,
+            "source_selector_required",
+        ),
+        (
+            lambda p: {**p, "contents": ["Outcome 對比"]},
+            503,
+            "unsupported_contents",
+        ),
+        (
+            lambda p: {**p, "format": "PDF"},
+            503,
+            "unimplemented_artifact_format",
+        ),
+        (
+            lambda p: {**p, "format": "CSV"},
+            503,
+            "unimplemented_artifact_format",
+        ),
+        (
+            lambda p: {**p, "expectedDecisionVersion": p["expectedDecisionVersion"] + 1},
+            503,
+            "CANONICAL_EVIDENCE_VERSION_CHANGED",
+        ),
+        (lambda p: {**p, "expectedDecisionVersion": True}, 422, ""),
+        (lambda p: {**p, "expectedDecisionVersion": 0}, 422, ""),
+        (lambda p: {**p, "reason": "   "}, 422, "reason"),
+        (
+            lambda p: {**p, "retentionPolicy": "custom-1d"},
+            422,
+            "retentionPolicy",
+        ),
+        (
+            lambda p: {**p, "authorized_by": "spoofed-approver"},
+            422,
+            "unexpected fields",
+        ),
+        (
+            lambda p: {**p, "dateFrom": "2099-01-01", "dateTo": "2099-01-02"},
+            422,
+            "CANONICAL_EVIDENCE_PERIOD_DENIED",
+        ),
+        (
+            lambda p: {**p, "dateFrom": "0001-01-01T00:00:00+01:00"},
+            422,
+            "invalid dateFrom/dateTo window",
+        ),
+        (
+            lambda p: {**p, "dateTo": "9999-12-31T23:59:59-01:00"},
+            422,
+            "invalid dateFrom/dateTo window",
+        ),
+    ],
+)
+def test_canonical_governance_export_refuses_invalid_or_unsupported_requests(
+    tmp_path: Path,
+    mutator: Any,
+    expected_status: int,
+    expected_fragment: str,
+) -> None:
+    db_path = tmp_path / "gov-refusals.sqlite3"
+    worm_dir = tmp_path / "gov-refusals-worm"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    app, bundle, _sink = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        headers = _canonical_export_headers(tenant, idempotency_key="gov-refusal-key")
+        bad_payload = mutator(_canonical_export_payload(decision, period_start, period_end))
+        before_bundles = bundle.evidence_store.list_all()
+        before_events = bundle.engine.query(
+            "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+            ("audit.evidence_export.v1",),
+        )
+        with TestClient(app) as client:
+            resp = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=bad_payload,
+            )
+            assert resp.status_code == expected_status, resp.text
+            if expected_fragment:
+                assert expected_fragment in resp.text
+        assert bundle.evidence_store.list_all() == before_bundles
+        after_events = bundle.engine.query(
+            "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+            ("audit.evidence_export.v1",),
+        )
+        assert after_events == before_events
+    finally:
+        bundle.engine.close()
+
+
+def test_canonical_governance_export_idempotency_conflict_and_missing_key(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "gov-idem.sqlite3"
+    worm_dir = tmp_path / "gov-idem-worm"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    app, bundle, _sink = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        base_payload = _canonical_export_payload(decision, period_start, period_end)
+        with TestClient(app) as client:
+            # Missing idempotency key -> 422 with zero writes.
+            no_key = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=_canonical_export_headers(tenant, idempotency_key=None),
+                json=base_payload,
+            )
+            assert no_key.status_code == 422, no_key.text
+            assert bundle.evidence_store.list_all() == []
+
+            headers = _canonical_export_headers(tenant, idempotency_key="gov-conflict-key")
+            first = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=base_payload,
+            )
+            assert first.status_code == 200, first.text
+            before_count = len(bundle.evidence_store.list_all())
+            for changed in (
+                {**base_payload, "reason": "Different reason text"},
+                {**base_payload, "contents": ["Audit Trail"]},
+                {**base_payload, "programLabel": "Changed label"},
+            ):
+                conflict = client.post(
+                    f"{BASE}/governance/evidence-package",
+                    headers=headers,
+                    json=changed,
+                )
+                assert conflict.status_code == 409, conflict.text
+                assert "IDEMPOTENCY_CONFLICT" in conflict.text
+            assert len(bundle.evidence_store.list_all()) == before_count
+            events = bundle.engine.query(
+                "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+                ("audit.evidence_export.v1",),
+            )
+            assert len(events) == 1
+    finally:
+        bundle.engine.close()
+
+
+def test_canonical_governance_export_authz_scope_and_tenant_isolation(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "gov-authz.sqlite3"
+    worm_dir = tmp_path / "gov-authz-worm"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    app, bundle, _sink = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        payload = _canonical_export_payload(decision, period_start, period_end)
+        with TestClient(app) as client:
+            # Missing audit:EXPORT, missing sitescore:VIEW, missing operator_console:VIEW.
+            for roles in (
+                "operations_manager,site_reviewer",
+                "auditor",
+                "compliance_officer",
+            ):
+                bad_headers = _canonical_export_headers(
+                    tenant,
+                    subject_id="unauth-user",
+                    roles=roles,
+                    idempotency_key=f"denied-{roles}",
+                )
+                resp = client.post(
+                    f"{BASE}/governance/evidence-package",
+                    headers=bad_headers,
+                    json=payload,
+                )
+                assert resp.status_code == 403, f"roles={roles}: {resp.status_code} {resp.text}"
+            assert bundle.evidence_store.list_all() == []
+
+            # Legitimate export by independent exporter.
+            good_headers = _canonical_export_headers(
+                tenant,
+                subject_id="independent-exporter",
+                idempotency_key="valid-tenant-a-key",
+            )
+            ok = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=good_headers,
+                json=payload,
+            )
+            assert ok.status_code == 200, ok.text
+
+            # Cross-tenant caller with identical subject_id cannot see or export Tenant A data.
+            foreign_headers = _canonical_export_headers(
+                "foreign-tenant-b",
+                subject_id="independent-exporter",
+                idempotency_key="foreign-attempt-key",
+            )
+            assert (
+                client.post(
+                    f"{BASE}/governance/evidence-package",
+                    headers=foreign_headers,
+                    json=payload,
+                ).status_code
+                == 404
+            )
+            assert (
+                client.get(
+                    f"{BASE}/governance/snapshot", headers=foreign_headers
+                ).json()["evidencePackages"]
+                == []
+            )
+            assert (
+                client.get(
+                    f"{BASE}/governance/evidence-packages", headers=foreign_headers
+                ).json()["items"]
+                == []
+            )
+
+            # Different subject in same tenant sees no exports owned by another exporter.
+            other_subject_headers = _canonical_export_headers(
+                tenant,
+                subject_id="another-exporter",
+                idempotency_key="other-subject-key",
+            )
+            assert (
+                client.get(
+                    f"{BASE}/governance/evidence-packages",
+                    headers=other_subject_headers,
+                ).json()["items"]
+                == []
+            )
+
+            # Unauthorized/narrowed role holders see no exports on snapshot/history.
+            for roles, operator_role in (
+                ("operations_manager,site_reviewer", "ops-lead"),
+                ("auditor", "pm-audit"),
+            ):
+                read_headers = _canonical_export_headers(
+                    tenant,
+                    subject_id="independent-exporter",
+                    roles=roles,
+                    extra={"X-Operator-Role": operator_role},
+                )
+                snap_resp = client.get(f"{BASE}/governance/snapshot", headers=read_headers)
+                assert snap_resp.status_code == 200, snap_resp.text
+                assert snap_resp.json()["evidencePackages"] == []
+                hist_resp = client.get(
+                    f"{BASE}/governance/evidence-packages", headers=read_headers
+                )
+                assert hist_resp.status_code == 200, hist_resp.text
+                assert hist_resp.json()["items"] == []
+
+            # Scope narrowing blocks both fresh export and idempotent replay.
+            narrowed_zone_headers = _canonical_export_headers(
+                tenant,
+                subject_id="independent-exporter",
+                idempotency_key="valid-tenant-a-key",
+                extra={"X-Heat-Zone-Ids": "foreign-zone"},
+            )
+            assert (
+                client.post(
+                    f"{BASE}/governance/evidence-package",
+                    headers=narrowed_zone_headers,
+                    json=payload,
+                ).status_code
+                == 404
+            )
+            zone_snap = client.get(
+                f"{BASE}/governance/snapshot", headers=narrowed_zone_headers
+            )
+            assert zone_snap.status_code == 200, zone_snap.text
+            assert zone_snap.json()["evidencePackages"] == []
+            zone_hist = client.get(
+                f"{BASE}/governance/evidence-packages", headers=narrowed_zone_headers
+            )
+            assert zone_hist.status_code == 200, zone_hist.text
+            assert zone_hist.json()["items"] == []
+
+            narrowed_store_headers = _canonical_export_headers(
+                tenant,
+                subject_id="independent-exporter",
+                idempotency_key="valid-tenant-a-key",
+                extra={"X-Store-Ids": "foreign-store"},
+            )
+            assert (
+                client.post(
+                    f"{BASE}/governance/evidence-package",
+                    headers=narrowed_store_headers,
+                    json=payload,
+                ).status_code
+                == 404
+            )
+            store_snap = client.get(
+                f"{BASE}/governance/snapshot", headers=narrowed_store_headers
+            )
+            assert store_snap.status_code == 503, store_snap.text
+            assert "PRICEOPS_STORE_BINDING_UNAVAILABLE" in store_snap.text
+            assert ok.json()["package"]["id"] not in store_snap.text
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize("phase", ["record_insert", "delivery_stage"])
+def test_canonical_governance_export_failure_is_atomic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    from shared.audit.retained_delivery import RetainedEvidenceDelivery
+
+    db_path = tmp_path / f"gov-atomic-{phase}.sqlite3"
+    worm_dir = tmp_path / f"gov-atomic-worm-{phase}"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    app, bundle, sink = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        before = _snapshot_durable_tables(bundle.engine)
+        before_worm = set(sink._root.rglob("*.json"))
+        if phase == "record_insert":
+            original_insert = bundle.evidence_store._insert
+
+            def fail_insert(record: Any) -> None:
+                original_insert(record)
+                raise RuntimeError("Injected failure after retained record insert")
+
+            monkeypatch.setattr(bundle.evidence_store, "_insert", fail_insert)
+        else:
+            original_stage = RetainedEvidenceDelivery.stage
+
+            def fail_stage(self: Any, record: Any) -> None:
+                original_stage(self, record)
+                raise RuntimeError("Injected failure after retained delivery stage")
+
+            monkeypatch.setattr(RetainedEvidenceDelivery, "stage", fail_stage)
+
+        headers = _canonical_export_headers(tenant, idempotency_key=f"atomic-{phase}")
+        payload = _canonical_export_payload(decision, period_start, period_end)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            resp = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=payload,
+            )
+            assert resp.status_code >= 500
+            assert _snapshot_durable_tables(bundle.engine) == before
+            import json
+
+            added_worm = set(sink._root.rglob("*.json")) - before_worm
+            assert not any("retained" in str(p) for p in added_worm)
+            for worm_path in added_worm:
+                data = json.loads(worm_path.read_text())
+                assert data.get("event_type") not in {
+                    "audit.evidence_export.v1",
+                    "audit.evidence.retained_snapshot.v1",
+                }
+                assert data.get("action") != "export"
+            assert (
+                client.get(
+                    f"{BASE}/governance/snapshot", headers=headers
+                ).json()["evidencePackages"]
+                == []
+            )
+            assert (
+                client.get(
+                    f"{BASE}/governance/evidence-packages", headers=headers
+                ).json()["items"]
+                == []
+            )
+    finally:
+        bundle.engine.close()
+
+
+def test_create_app_wires_real_export_factory_into_operator_governance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect import getclosurevars
+
+    from apps.api.oday_api import main
+    from apps.api.oday_api.security import dependencies
+    from modules.opsboard.audit.application.evidence_general_factory import (
+        GeneralSiteScoreExportFactory,
+    )
+    from shared.audit.worm import LocalAppendOnlyWormSink
+
+    db_path = tmp_path / "gov-main-wiring.sqlite3"
+    worm_dir = tmp_path / "gov-main-wiring-worm"
+    seed_bundle, _seed_sink, tenant, _decision, _start, _end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    sink = LocalAppendOnlyWormSink(worm_dir)
+    bundle = _durable_bundle(db_path, worm_sink=sink)
+    try:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+        monkeypatch.setenv("ODP_PERSISTENCE", "sqlite")
+        monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+        monkeypatch.setattr(dependencies, "_default_boundary", None)
+        app = main.create_app(
+            persistence=bundle,
+            external_provider_validation=lambda: None,
+        )
+        app.openapi()
+
+        def _join(prefix: str, part: str) -> str:
+            joined = f"{prefix.rstrip('/')}/{part.lstrip('/')}"
+            return joined if joined.startswith("/") else f"/{joined}"
+
+        def leaves(routes: Any, prefix: str = ""):
+            for route in routes:
+                path = getattr(route, "path_format", None) or getattr(route, "path", None)
+                if isinstance(path, str) and path:
+                    sub = getattr(route, "routes", None)
+                    if sub:
+                        yield from leaves(sub, _join(prefix, path))
+                    else:
+                        yield _join(prefix, path), route
+                    continue
+                nested = getattr(route, "original_router", None)
+                if nested is None:
+                    continue
+                context = getattr(route, "include_context", None)
+                nested_prefix = getattr(context, "prefix", "") or ""
+                next_prefix = _join(prefix, nested_prefix) if nested_prefix else prefix
+                yield from leaves(getattr(nested, "routes", []), next_prefix)
+
+        gov_endpoint = next(
+            route.endpoint
+            for full_path, route in leaves(app.routes)
+            if full_path == "/api/v1/operator/governance/evidence-package"
+        )
+        gov_resolver = getclosurevars(gov_endpoint).nonlocals["service_resolver"]
+        gov_factory = gov_resolver._factory
+        gov_export_factory = getclosurevars(gov_factory).nonlocals[
+            "canonical_evidence_export_for_tenant"
+        ]
+        assert isinstance(gov_export_factory, GeneralSiteScoreExportFactory)
+        assert gov_export_factory.bundle is bundle
+        assert gov_export_factory(tenant).engine is bundle.engine
+
+        audit_endpoint = next(
+            route.endpoint
+            for full_path, route in leaves(app.routes)
+            if full_path == "/audit/evidence/export"
+        )
+        audit_factory = getclosurevars(
+            getclosurevars(audit_endpoint).nonlocals["canonical_service"]
+        ).nonlocals["canonical_service_for_tenant"]
+        assert audit_factory is gov_export_factory
+        assert isinstance(audit_factory, GeneralSiteScoreExportFactory)
+        assert audit_factory.bundle is bundle
+        assert audit_factory(tenant).engine is bundle.engine
+
+        blocked = TestClient(app).post(
+            "/api/v1/operator/governance/evidence-package",
+            headers=_canonical_export_headers(tenant),
+            json={},
+        )
+        assert blocked.status_code == 503
+        assert "SQLITE_NOT_PRODUCTION_PERSISTENCE" in blocked.text
+    finally:
+        bundle.engine.close()
+
+
+@pytest.mark.parametrize(
+    ("failure_mode", "expected_status", "expected_fragment"),
+    [
+        ("record_none", 503, "retained_record_unavailable"),
+        ("record_error", 500, ""),
+        ("event_none", 503, "retained_audit_event_unavailable"),
+        ("event_error", 500, ""),
+        ("event_mismatch", 503, "retained_audit_event_unavailable"),
+    ],
+)
+def test_canonical_governance_export_readback_or_event_failure_rolls_back_and_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+    expected_status: int,
+    expected_fragment: str,
+) -> None:
+    import json
+
+    from shared.audit.retained_delivery import RetainedEvidenceDelivery
+
+    db_path = tmp_path / f"gov-readback-{failure_mode}.sqlite3"
+    worm_dir = tmp_path / f"gov-readback-worm-{failure_mode}"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    app, bundle, sink = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        before = _snapshot_durable_tables(bundle.engine)
+        before_worm = set(sink._root.rglob("*.json"))
+        headers = _canonical_export_headers(tenant, idempotency_key=f"readback-{failure_mode}")
+        payload = _canonical_export_payload(decision, period_start, period_end)
+
+        fault_triggered = 0
+        stage_completed = False
+        readback_started = False
+
+        with monkeypatch.context() as mp:
+            original_stage = RetainedEvidenceDelivery.stage
+            original_get = bundle.evidence_store.get
+            original_get_event = bundle.audit_log.get_event
+
+            def tracked_stage(self: Any, record: Any) -> None:
+                nonlocal stage_completed
+                original_stage(self, record)
+                stage_completed = True
+
+            def wrapped_get(export_id: str) -> Any:
+                nonlocal fault_triggered, readback_started
+                readback_started = True
+                if failure_mode == "record_none":
+                    fault_triggered += 1
+                    return None
+                if failure_mode == "record_error":
+                    fault_triggered += 1
+                    raise RuntimeError("Injected readback failure")
+                return original_get(export_id)
+
+            def wrapped_get_event(event_id: str, *, tenant_id: str) -> Any:
+                nonlocal fault_triggered
+                if readback_started and failure_mode.startswith("event_"):
+                    fault_triggered += 1
+                    if failure_mode == "event_none":
+                        return None
+                    if failure_mode == "event_error":
+                        raise RuntimeError("Injected audit readback failure")
+                    event = original_get_event(event_id, tenant_id=tenant_id)
+                    assert event is not None
+                    return replace(event, resource="audit-evidence/mismatched")
+                return original_get_event(event_id, tenant_id=tenant_id)
+
+            mp.setattr(RetainedEvidenceDelivery, "stage", tracked_stage)
+            mp.setattr(bundle.evidence_store, "get", wrapped_get)
+            mp.setattr(bundle.audit_log, "get_event", wrapped_get_event)
+
+            with TestClient(app, raise_server_exceptions=False) as client:
+                failed = client.post(
+                    f"{BASE}/governance/evidence-package",
+                    headers=headers,
+                    json=payload,
+                )
+
+        assert stage_completed is True
+        assert fault_triggered == 1
+        assert failed.status_code == expected_status, failed.text
+        if expected_fragment:
+            assert expected_fragment in failed.text
+        assert _snapshot_durable_tables(bundle.engine) == before
+        added_worm = set(sink._root.rglob("*.json")) - before_worm
+        assert not any("retained" in str(p) for p in added_worm)
+        for worm_path in added_worm:
+            data = json.loads(worm_path.read_text())
+            assert data.get("event_type") not in {
+                "audit.evidence_export.v1",
+                "audit.evidence.retained_snapshot.v1",
+            }
+            assert data.get("action") != "export"
+
+        with TestClient(app) as client:
+            assert (
+                client.get(
+                    f"{BASE}/governance/snapshot", headers=headers
+                ).json()["evidencePackages"]
+                == []
+            )
+            assert (
+                client.get(
+                    f"{BASE}/governance/evidence-packages", headers=headers
+                ).json()["items"]
+                == []
+            )
+
+            # Retry with the exact same Idempotency-Key succeeds cleanly.
+            retried = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=payload,
+            )
+            assert retried.status_code == 200, retried.text
+            retry_body = retried.json()
+            assert retry_body.get("idempotentReplay") is None
+            assert retry_body["export"]["replayed"] is False
+            pkg = retry_body["package"]
+            assert len(bundle.evidence_store.list_all()) == 1
+            export_events = bundle.engine.query(
+                "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+                ("audit.evidence_export.v1",),
+            )
+            assert len(export_events) == 1
+            snap = client.get(f"{BASE}/governance/snapshot", headers=headers)
+            assert snap.status_code == 200, snap.text
+            assert [row["id"] for row in snap.json()["evidencePackages"]] == [pkg["id"]]
+            hist = client.get(f"{BASE}/governance/evidence-packages", headers=headers)
+            assert hist.status_code == 200, hist.text
+            assert [row["id"] for row in hist.json()["items"]] == [pkg["id"]]
+    finally:
+        bundle.engine.close()
+
+
+def test_canonical_governance_readback_surfaces_unavailable_when_delivered_worm_missing_while_isolating_unauthorized(
+    tmp_path: Path,
+) -> None:
+    from modules.opsboard.audit.application.evidence_general_factory import (
+        GeneralSiteScoreExportFactory,
+    )
+
+    db_path = tmp_path / "gov-worm-missing.sqlite3"
+    worm_dir = tmp_path / "gov-worm-missing-store"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    auth_headers = _canonical_export_headers(tenant, idempotency_key="idem-worm-1")
+
+    # Create and deliver two valid exports.
+    app1, bundle1, _sink1 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app1) as client:
+            first = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=auth_headers,
+                json=_canonical_export_payload(
+                    decision,
+                    period_start,
+                    period_end,
+                    reason="Delivered export one",
+                ),
+            )
+            assert first.status_code == 200, first.text
+            pkg1 = first.json()["package"]
+
+            second = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=_canonical_export_headers(
+                    tenant,
+                    idempotency_key="idem-worm-2",
+                    correlation_id="gov-export-corr-2",
+                ),
+                json=_canonical_export_payload(
+                    decision,
+                    period_start,
+                    period_end,
+                    reason="Delivered export two",
+                ),
+            )
+            assert second.status_code == 200, second.text
+            pkg2 = second.json()["package"]
+
+        factory = GeneralSiteScoreExportFactory(
+            bundle1,
+            audit_log=bundle1.audit_log,
+            evidence_store=bundle1.evidence_store,
+            queue=bundle1.job_queue,
+        )
+        delivery = factory(tenant).delivery
+        job1 = delivery.queue.get_by_idempotency_key(delivery._key(pkg1["id"]))
+        job2 = delivery.queue.get_by_idempotency_key(delivery._key(pkg2["id"]))
+        assert job1 is not None and job2 is not None
+        receipt1 = delivery.deliver(job1)
+        delivery.deliver(job2)
+    finally:
+        bundle1.engine.close()
+
+    non_governance_paths = (
+        "/bootstrap",
+        "/today",
+        "/search?q=",
+        "/shell/search?q=",
+        "/shell/tasks",
+    )
+
+    # Restart #1: both delivered exports and linked audit rows read back cleanly.
+    app2, bundle2, _sink2 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app2) as client:
+            snap_ok = client.get(f"{BASE}/governance/snapshot", headers=auth_headers)
+            assert snap_ok.status_code == 200, snap_ok.text
+            snap_data = snap_ok.json()
+            assert {row["id"] for row in snap_data["evidencePackages"]} == {
+                pkg1["id"],
+                pkg2["id"],
+            }
+            for row in snap_data["evidencePackages"]:
+                assert row["deliveryStatus"] == "delivered"
+                assert row["externalAcknowledged"] is True
+                assert row["downloadReady"] is True
+            linked_audit_ids = {
+                row["id"] for row in snap_data["auditRows"] if row.get("category") == "export"
+            }
+            assert {pkg1["auditEventId"], pkg2["auditEventId"]} <= linked_audit_ids
+
+            hist_ok = client.get(
+                f"{BASE}/governance/evidence-packages", headers=auth_headers
+            )
+            assert hist_ok.status_code == 200, hist_ok.text
+            assert hist_ok.json()["count"] == 2
+
+            # Baseline: non-governance surfaces are healthy before WORM removal.
+            for path in non_governance_paths:
+                baseline_resp = client.get(f"{BASE}{path}", headers=auth_headers)
+                assert baseline_resp.status_code == 200, (
+                    f"baseline {path}: {baseline_resp.status_code} {baseline_resp.text}"
+                )
+    finally:
+        bundle2.engine.close()
+
+    # Remove Export #1's external WORM object while leaving Export #2 intact.
+    missing_path = next(
+        p for p in worm_dir.rglob("*.json") if p.resolve().as_uri() == receipt1["object_uri"]
+    )
+    missing_path.unlink()
+
+    # Restart #2: authorized reads fail loudly with 503 instead of empty 200;
+    # unauthorized/foreign/narrowed callers stay isolated with empty 200.
+    app3, bundle3, _sink3 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        before = _snapshot_durable_tables(bundle3.engine)
+        with TestClient(app3) as client:
+            snap_err = client.get(f"{BASE}/governance/snapshot", headers=auth_headers)
+            assert snap_err.status_code == 503, snap_err.text
+            assert "retained_external_receipt_unavailable" in snap_err.text
+
+            hist_err = client.get(
+                f"{BASE}/governance/evidence-packages", headers=auth_headers
+            )
+            assert hist_err.status_code == 503, hist_err.text
+            assert "retained_external_receipt_unavailable" in hist_err.text
+
+            # Non-governance operator reads and shell surfaces must stay healthy
+            # for the same qualified exporter even when a delivered WORM object
+            # is missing.
+            for path in non_governance_paths:
+                ok_resp = client.get(f"{BASE}{path}", headers=auth_headers)
+                assert ok_resp.status_code == 200, f"{path}: {ok_resp.status_code} {ok_resp.text}"
+                assert "retained_external_receipt_unavailable" not in ok_resp.text
+
+            # An actor who can both export governance evidence and approve
+            # decisions still gets 503 on the two governance read surfaces,
+            # while POST /governance/decisions visibility pre-check skips
+            # retained WORM verification and returns 404 (not 503).
+            approver_exporter_headers = _canonical_export_headers(
+                tenant,
+                roles="auditor,site_reviewer,operations_manager",
+                idempotency_key="idem-decision-precheck-1",
+                extra={"X-Operator-Role": "ops-lead"},
+            )
+            for gov_path in ("/governance/snapshot", "/governance/evidence-packages"):
+                gov_err = client.get(f"{BASE}{gov_path}", headers=approver_exporter_headers)
+                assert gov_err.status_code == 503, gov_err.text
+                assert "retained_external_receipt_unavailable" in gov_err.text
+
+            missing_decision = client.post(
+                f"{BASE}/governance/decisions",
+                headers=approver_exporter_headers,
+                json={
+                    "approvalId": "nonexistent-approval",
+                    "action": "approve",
+                    "reason": "check visibility",
+                },
+            )
+            assert missing_decision.status_code == 404, missing_decision.text
+            assert "retained_external_receipt_unavailable" not in missing_decision.text
+
+            assert _snapshot_durable_tables(bundle3.engine) == before
+
+            isolated_callers = [
+                _canonical_export_headers(
+                    tenant,
+                    subject_id="independent-exporter",
+                    roles="operations_manager,site_reviewer",
+                    extra={"X-Operator-Role": "ops-lead"},
+                ),
+                _canonical_export_headers(
+                    tenant,
+                    subject_id="independent-exporter",
+                    roles="auditor",
+                    extra={"X-Operator-Role": "pm-audit"},
+                ),
+                _canonical_export_headers(
+                    "foreign-tenant-b",
+                    subject_id="independent-exporter",
+                ),
+                _canonical_export_headers(
+                    tenant,
+                    subject_id="another-exporter",
+                ),
+                _canonical_export_headers(
+                    tenant,
+                    subject_id="independent-exporter",
+                    extra={"X-Heat-Zone-Ids": "foreign-zone"},
+                ),
+            ]
+            for isolated in isolated_callers:
+                s_resp = client.get(f"{BASE}/governance/snapshot", headers=isolated)
+                assert s_resp.status_code == 200, s_resp.text
+                assert s_resp.json()["evidencePackages"] == []
+                assert pkg1["id"] not in s_resp.text
+                assert pkg2["id"] not in s_resp.text
+                assert "retained_external_receipt_unavailable" not in s_resp.text
+
+                h_resp = client.get(
+                    f"{BASE}/governance/evidence-packages", headers=isolated
+                )
+                assert h_resp.status_code == 200, h_resp.text
+                assert h_resp.json()["items"] == []
+                assert pkg1["id"] not in h_resp.text
+                assert pkg2["id"] not in h_resp.text
+                assert "retained_external_receipt_unavailable" not in h_resp.text
+
+            # Deciding a real visible pending approval also remains functional
+            # while Export #1's external WORM object is missing.
+            gov_state_repo = DurableOperatorDomainStateRepository(
+                SqliteDocumentStore(bundle3.engine),
+                "governance",
+            )
+            seeded_state = gov_state_repo.load(tenant) or {
+                "approvals": [],
+                "decisions": [],
+                "auditRows": [],
+                "statusBoard": [],
+                "evidencePackages": [],
+                "receipts": {},
+            }
+            seeded_state["approvals"].append(
+                {
+                    "id": "APP-WORM-MISSING-1",
+                    "module": "Ops",
+                    "title": "Pending approval during WORM outage",
+                    "status": "pending",
+                    "entityRef": "APP-WORM-MISSING-1",
+                }
+            )
+            gov_state_repo.save(tenant, seeded_state)
+            decided = client.post(
+                f"{BASE}/governance/decisions",
+                headers=_canonical_export_headers(
+                    tenant,
+                    roles="auditor,site_reviewer,operations_manager",
+                    idempotency_key="idem-decision-worm-missing-1",
+                    extra={"X-Operator-Role": "ops-lead"},
+                ),
+                json={
+                    "approvalId": "APP-WORM-MISSING-1",
+                    "action": "approve",
+                    "reason": "approve despite unrelated missing WORM export",
+                },
+            )
+            assert decided.status_code == 200, decided.text
+            assert decided.json()["approvalId"] == "APP-WORM-MISSING-1"
+            assert decided.json()["status"] == "approved"
+    finally:
+        bundle3.engine.close()
+
+
+def test_canonical_governance_export_normalizes_offset_window_for_replay_and_restart(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from shared.audit.persistence import verify_retained_evidence
+
+    db_path = tmp_path / "gov-offset-window.sqlite3"
+    worm_dir = tmp_path / "gov-offset-window-worm"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    tz_plus8 = timezone(timedelta(hours=8))
+    dt_start = datetime.fromisoformat(period_start).astimezone(UTC)
+    dt_end = datetime.fromisoformat(period_end).astimezone(UTC)
+    start_utc = dt_start.isoformat()
+    end_utc = dt_end.isoformat()
+    start_plus8 = dt_start.astimezone(tz_plus8).isoformat()
+    end_plus8 = dt_end.astimezone(tz_plus8).isoformat()
+    start_z = start_utc.replace("+00:00", "Z")
+    end_z = end_utc.replace("+00:00", "Z")
+    assert start_plus8.endswith("+08:00") and end_plus8.endswith("+08:00")
+    assert start_z.endswith("Z") and end_z.endswith("Z")
+
+    headers = _canonical_export_headers(tenant, idempotency_key="gov-export-offset-idem-1")
+    plus8_payload = _canonical_export_payload(decision, start_plus8, end_plus8)
+    z_payload = _canonical_export_payload(decision, start_z, end_z)
+
+    app1, bundle1, _sink1 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app1) as client:
+            created = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=plus8_payload,
+            )
+            assert created.status_code == 200, created.text
+            body = created.json()
+            assert body.get("idempotentReplay") is None
+            pkg = body["package"]
+            export_meta = body["export"]
+            assert export_meta["replayed"] is False
+            assert pkg["scope"]["dateFrom"] == start_utc
+            assert pkg["scope"]["dateTo"] == end_utc
+            assert pkg["range"] == f"{start_utc} – {end_utc}"
+
+            stored = bundle1.evidence_store.get(pkg["id"])
+            assert stored is not None
+            assert stored.period_start.isoformat() == start_utc
+            assert stored.period_end.isoformat() == end_utc
+            assert stored.bundle["selected_scope"]["period_start"] == start_utc
+            assert stored.bundle["selected_scope"]["period_end"] == end_utc
+            verify_retained_evidence(stored)
+
+            replay = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=z_payload,
+            )
+            assert replay.status_code == 200, replay.text
+            replay_body = replay.json()
+            assert replay_body["idempotentReplay"] is True
+            assert replay_body["export"]["replayed"] is True
+            for key in (
+                "id",
+                "artifactSha256",
+                "bundleChecksum",
+                "recordHash",
+                "auditEventId",
+            ):
+                assert replay_body["package"][key] == pkg[key]
+            assert len(bundle1.evidence_store.list_all()) == 1
+            export_events = bundle1.engine.query(
+                "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+                ("audit.evidence_export.v1",),
+            )
+            assert len(export_events) == 1
+
+            # Negative cross-offset order check: start > end once normalized to UTC.
+            bad_order = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=_canonical_export_headers(
+                    tenant, idempotency_key="gov-export-offset-bad-order-1"
+                ),
+                json=_canonical_export_payload(
+                    decision,
+                    (dt_end + timedelta(seconds=1)).astimezone(tz_plus8).isoformat(),
+                    end_z,
+                ),
+            )
+            assert bad_order.status_code == 422, bad_order.text
+            assert len(bundle1.evidence_store.list_all()) == 1
+            assert len(
+                bundle1.engine.query(
+                    "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+                    ("audit.evidence_export.v1",),
+                )
+            ) == 1
+    finally:
+        bundle1.engine.close()
+
+    app2, bundle2, _sink2 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app2) as client:
+            snap = client.get(f"{BASE}/governance/snapshot", headers=headers)
+            assert snap.status_code == 200, snap.text
+            snap_data = snap.json()
+            assert len(snap_data["evidencePackages"]) == 1
+            hist = snap_data["evidencePackages"][0]
+            for key in (
+                "id",
+                "artifactSha256",
+                "bundleChecksum",
+                "recordHash",
+                "sourceDigest",
+                "auditEventId",
+                "correlationId",
+            ):
+                assert hist[key] == pkg[key]
+            assert hist["range"] == f"{start_utc} – {end_utc}"
+
+            audit_match = [
+                row
+                for row in snap_data["auditRows"]
+                if row.get("id") == pkg["auditEventId"]
+            ]
+            assert len(audit_match) == 1
+            audit_row = audit_match[0]
+            assert audit_row["category"] == "export"
+            assert audit_row["exportId"] == pkg["id"]
+            assert audit_row["decisionId"] == decision.decision_id
+            assert audit_row["correlationId"] == pkg["correlationId"]
+            assert audit_row["bundleChecksum"] == pkg["bundleChecksum"]
+            assert audit_row["artifactSha256"] == pkg["artifactSha256"]
+            assert audit_row["eventHash"]
+
+            history_resp = client.get(
+                f"{BASE}/governance/evidence-packages", headers=headers
+            )
+            assert history_resp.status_code == 200, history_resp.text
+            assert history_resp.json()["count"] == 1
+            assert history_resp.json()["items"][0] == hist
+
+            replay_after = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=z_payload,
+            )
+            assert replay_after.status_code == 200, replay_after.text
+            assert replay_after.json()["idempotentReplay"] is True
+            assert replay_after.json()["package"]["id"] == pkg["id"]
+            assert len(bundle2.evidence_store.list_all()) == 1
+    finally:
+        bundle2.engine.close()
+
+
+@pytest.mark.requires_live_env
+def test_canonical_governance_export_postgresql_offset_window_replay_and_restart(
+    intake_blank_db,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from datetime import UTC, timedelta, timezone
+
+    from apps.api.oday_api.main import create_app
+    from apps.api.oday_api.security import dependencies
+    from modules.listing.domain.models import CandidateSiteDraft, ListingDedupKey
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from modules.opsboard.audit.application.evidence_general_factory import (
+        GeneralSiteScoreExportFactory,
+    )
+    from shared.audit.persistence import verify_retained_evidence
+    from shared.domain.models import AddressLocation, CandidateSite, Listing
+    from shared.infrastructure.persistence.assisted_listing_intake import (
+        apply_upgrade_to_database,
+    )
+    from shared.infrastructure.persistence.factory import build_persistence
+    from shared.infrastructure.persistence.operator_network_listings import (
+        DurableAssistedIntakeRepository,
+    )
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+    from shared.infrastructure.persistence.repositories import DurableApprovalRepository
+    from shared.workflow.sitescore import DecisionAction
+    from tests.integration.test_assisted_listing_postgresql_runtime import (
+        _database_url,
+        _install_canonical_runtime,
+    )
+    from tests.unit.test_network_canonical_review_projection import report
+
+    database_url = _database_url(intake_blank_db)
+    apply_upgrade_to_database(database_url)
+    _install_canonical_runtime(database_url)
+    with intake_blank_db.connect(autocommit=True) as conn:
+        conn.execute(
+            """
+            ALTER TABLE core.stores
+                ADD COLUMN IF NOT EXISTS tenant_id UUID,
+                ADD COLUMN IF NOT EXISTS brand_id UUID,
+                ADD COLUMN IF NOT EXISTS source_store_id VARCHAR(255),
+                ADD COLUMN IF NOT EXISTS store_name VARCHAR(255),
+                ADD COLUMN IF NOT EXISTS store_status VARCHAR(50),
+                ADD COLUMN IF NOT EXISTS ownership_type VARCHAR(50),
+                ADD COLUMN IF NOT EXISTS store_format_code VARCHAR(100),
+                ADD COLUMN IF NOT EXISTS opened_on DATE,
+                ADD COLUMN IF NOT EXISTS closed_on DATE,
+                ADD COLUMN IF NOT EXISTS address_id UUID,
+                ADD COLUMN IF NOT EXISTS region_code VARCHAR(100),
+                ADD COLUMN IF NOT EXISTS service_start_time TIME,
+                ADD COLUMN IF NOT EXISTS service_end_time TIME,
+                ADD COLUMN IF NOT EXISTS effective_from TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS effective_to TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS is_current BOOLEAN
+            """
+        )
+
+    pg_tenant = TENANT
+    worm_dir = tmp_path / "gov-pg-offset-worm"
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    monkeypatch.setenv("ODP_PERSISTENCE", "postgresql")
+    monkeypatch.setenv("ODAY_DATABASE_URL", database_url)
+    monkeypatch.setenv("ODP_AUDIT_WORM_SINK_URI", f"file://{worm_dir}")
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    for env_key in list(os.environ):
+        if env_key.startswith("ODP_AUTH_"):
+            monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setattr(dependencies, "_bound_persistence", dependencies._bound_persistence)
+    monkeypatch.setattr(dependencies, "_bound_audit_log", dependencies._bound_audit_log)
+    monkeypatch.setattr(dependencies, "_default_boundary", dependencies._default_boundary)
+
+    seed_bundle = build_persistence(mode="postgresql")
+    try:
+        assert isinstance(seed_bundle.engine, PostgresEngine)
+        assert seed_bundle.is_production is True
+        factory = GeneralSiteScoreExportFactory(
+            seed_bundle,
+            audit_log=seed_bundle.audit_log,
+            evidence_store=seed_bundle.evidence_store,
+            queue=seed_bundle.job_queue,
+        )
+        source_owner = factory(pg_tenant).admission.source_owner
+        workflow = source_owner.review_owner._decision_workflow
+        store = TenantScopedDocumentStore(SqliteDocumentStore(seed_bundle.engine), pg_tenant)
+        approvals = DurableApprovalRepository(store)
+        workflow._approval_store = approvals
+        listings_repo = DurableListingRepository(store)
+        intake_repo = DurableAssistedIntakeRepository(store)
+        listing = Listing(
+            listing_id="pg-listing",
+            address_id="pg-address",
+            tenant_id=pg_tenant,
+        )
+        address = AddressLocation(
+            address_id="pg-address",
+            raw_address="pg recorded address",
+            tenant_id=pg_tenant,
+        )
+        listings_repo.save_listing(
+            listing,
+            address,
+            ListingDedupKey("pg-source", "pg-property", "pg address", 0, 0),
+        )
+        candidate = CandidateSite(
+            candidate_site_id=report().candidate_site_id,
+            listing_id=listing.listing_id,
+            address_id=address.address_id,
+            site_status="scored",
+        )
+        listings_repo.save_candidate(
+            CandidateSiteDraft(
+                listing=listing,
+                address=address,
+                candidate_site=candidate,
+            )
+        )
+        candidate_service = NetworkListingService(
+            listing_repository=listings_repo,
+            intake_repository=intake_repo,
+            seed_fixtures=False,
+            tenant_id=pg_tenant,
+        )
+        candidate_service._review_decision_repository = source_owner.decisions
+        source_owner.review_owner._candidate_workflow_service = candidate_service
+
+        frozen = source_owner.reports.save_report(report())
+        opened = workflow.open_decision(
+            frozen,
+            created_by="pg-source-maker",
+            tenant_id=pg_tenant,
+            correlation_id="pg-create-cid",
+            verified_creator=True,
+        )
+        workflow.submit_for_review(
+            opened.decision_id,
+            submitted_by="pg-source-maker",
+            correlation_id="pg-submit-cid",
+            submission_summary="Recorded engineering submission",
+            verified_submitter=True,
+        )
+        outcome = workflow.decide(
+            opened.decision_id,
+            action=DecisionAction.REJECT,
+            actor="pg-authorized-reviewer",
+            reason="Recorded engineering decision, not human UAT",
+            correlation_id="pg-decide-cid",
+            network_action="REJECT",
+            actor_role_id="siteReviewer",
+        )
+        decision = outcome.decision
+        events = seed_bundle.audit_log.list_resource_events(
+            tenant_id=pg_tenant,
+            resource=f"sitescore/decision/{decision.decision_id}",
+            event_type="sitescore.decision.v1",
+        )
+        dt_start = min(e.occurred_at for e in events).astimezone(UTC)
+        dt_end = max(e.occurred_at for e in events).astimezone(UTC)
+    finally:
+        seed_bundle.engine.close()
+
+    tz_plus8 = timezone(timedelta(hours=8))
+    start_utc = dt_start.isoformat()
+    end_utc = dt_end.isoformat()
+    start_plus8 = dt_start.astimezone(tz_plus8).isoformat()
+    end_plus8 = dt_end.astimezone(tz_plus8).isoformat()
+    start_z = start_utc.replace("+00:00", "Z")
+    end_z = end_utc.replace("+00:00", "Z")
+    assert start_plus8.endswith("+08:00") and end_plus8.endswith("+08:00")
+    assert start_z.endswith("Z") and end_z.endswith("Z")
+
+    headers = _canonical_export_headers(
+        pg_tenant, idempotency_key="gov-pg-offset-idem-1"
+    )
+    plus8_payload = _canonical_export_payload(decision, start_plus8, end_plus8)
+    z_payload = _canonical_export_payload(decision, start_z, end_z)
+
+    bundle1 = build_persistence(mode="postgresql")
+    try:
+        app1 = create_app(
+            persistence=bundle1,
+            external_provider_validation=lambda: None,
+        )
+        with TestClient(app1) as client:
+            created = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=plus8_payload,
+            )
+            assert created.status_code == 200, created.text
+            body = created.json()
+            assert body.get("idempotentReplay") is None
+            pkg = body["package"]
+            assert body["export"]["replayed"] is False
+            assert pkg["scope"]["dateFrom"] == start_utc
+            assert pkg["scope"]["dateTo"] == end_utc
+            assert pkg["range"] == f"{start_utc} – {end_utc}"
+
+            raw_row = bundle1.engine.query_one(
+                "SELECT period_start, period_end FROM durable_evidence_bundles "
+                "WHERE export_id = ?",
+                (pkg["id"],),
+            )
+            assert raw_row is not None
+            assert raw_row["period_start"] == start_utc
+            assert raw_row["period_end"] == end_utc
+
+            stored = bundle1.evidence_store.get(pkg["id"])
+            assert stored is not None
+            assert stored.period_start.isoformat() == start_utc
+            assert stored.period_end.isoformat() == end_utc
+            verify_retained_evidence(stored)
+
+            replay = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=z_payload,
+            )
+            assert replay.status_code == 200, replay.text
+            replay_body = replay.json()
+            assert replay_body["idempotentReplay"] is True
+            assert replay_body["export"]["replayed"] is True
+            for key in (
+                "id",
+                "artifactSha256",
+                "bundleChecksum",
+                "recordHash",
+                "auditEventId",
+            ):
+                assert replay_body["package"][key] == pkg[key]
+            assert len(
+                bundle1.engine.query(
+                    "SELECT export_id FROM durable_evidence_bundles"
+                )
+            ) == 1
+            assert len(
+                bundle1.engine.query(
+                    "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+                    ("audit.evidence_export.v1",),
+                )
+            ) == 1
+    finally:
+        bundle1.engine.close()
+
+    bundle2 = build_persistence(mode="postgresql")
+    try:
+        app2 = create_app(
+            persistence=bundle2,
+            external_provider_validation=lambda: None,
+        )
+        with TestClient(app2) as client:
+            snap = client.get(f"{BASE}/governance/snapshot", headers=headers)
+            assert snap.status_code == 200, snap.text
+            snap_data = snap.json()
+            assert len(snap_data["evidencePackages"]) == 1
+            hist = snap_data["evidencePackages"][0]
+            for key in (
+                "id",
+                "artifactSha256",
+                "bundleChecksum",
+                "recordHash",
+                "sourceDigest",
+                "auditEventId",
+                "correlationId",
+            ):
+                assert hist[key] == pkg[key]
+            assert hist["range"] == f"{start_utc} – {end_utc}"
+
+            audit_match = [
+                row
+                for row in snap_data["auditRows"]
+                if row.get("id") == pkg["auditEventId"]
+            ]
+            assert len(audit_match) == 1
+            audit_row = audit_match[0]
+            assert audit_row["category"] == "export"
+            assert audit_row["exportId"] == pkg["id"]
+            assert audit_row["decisionId"] == decision.decision_id
+            assert audit_row["correlationId"] == pkg["correlationId"]
+            assert audit_row["bundleChecksum"] == pkg["bundleChecksum"]
+            assert audit_row["artifactSha256"] == pkg["artifactSha256"]
+            assert audit_row["eventHash"]
+
+            history_resp = client.get(
+                f"{BASE}/governance/evidence-packages", headers=headers
+            )
+            assert history_resp.status_code == 200, history_resp.text
+            assert history_resp.json()["count"] == 1
+            assert history_resp.json()["items"][0] == hist
+
+            replay_after = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=z_payload,
+            )
+            assert replay_after.status_code == 200, replay_after.text
+            assert replay_after.json()["idempotentReplay"] is True
+            assert replay_after.json()["package"]["id"] == pkg["id"]
+            assert len(bundle2.evidence_store.list_all()) == 1
+
+            reloaded = bundle2.evidence_store.get(pkg["id"])
+            assert reloaded is not None
+            assert reloaded.period_start.isoformat() == start_utc
+            assert reloaded.period_end.isoformat() == end_utc
+            verify_retained_evidence(reloaded)
+    finally:
+        bundle2.engine.close()

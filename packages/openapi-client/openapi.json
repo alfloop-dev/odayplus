@@ -6604,6 +6604,41 @@
             "title": "Dateto",
             "type": "string"
           },
+          "decisionId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decisionid"
+          },
+          "expectedDecisionVersion": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expecteddecisionversion"
+          },
+          "expectedDocumentSha256": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expecteddocumentsha256"
+          },
           "format": {
             "default": "PDF",
             "title": "Format",
@@ -6615,6 +6650,28 @@
             },
             "title": "Modules",
             "type": "array"
+          },
+          "programLabel": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Programlabel"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
           },
           "retentionPolicy": {
             "anyOf": [
