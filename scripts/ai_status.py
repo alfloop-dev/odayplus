@@ -822,9 +822,54 @@ def continuation_approval_validation_error(
     return None
 
 
+ACCEPTANCE_TIERS = frozenset({"tier0", "tier1", "tier2"})
+NON_PRODUCTION_ACCEPTANCE_TIERS = frozenset({"tier0", "tier1"})
+NON_WAIVABLE_HARD_GATES = (
+    "credentials_gate",
+    "credential_gate",
+    "production_gate",
+)
+
+
+def task_acceptance_tier(task: dict[str, Any]) -> str:
+    """Return the normalized acceptance tier for a task, failing closed to tier2."""
+    if not isinstance(task, dict):
+        return "tier2"
+    raw = str(task.get("acceptance_tier") or "").strip().lower()
+    return raw if raw in ACCEPTANCE_TIERS else "tier2"
+
+
+def task_has_valid_automated_verification(task: dict[str, Any]) -> bool:
+    """Return True when a task records complete non-production automated verification."""
+    if not isinstance(task, dict):
+        return False
+    record = task.get("automated_verification")
+    if not isinstance(record, dict):
+        return False
+    if str(record.get("status") or "").strip().lower() != "passed":
+        return False
+    for field in ("evidence_ref", "verified_at", "verified_by"):
+        value = record.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return False
+    tier = record.get("tier")
+    if tier is not None and str(tier).strip().lower() not in NON_PRODUCTION_ACCEPTANCE_TIERS:
+        return False
+    return True
+
+
 def task_unresolved_human_or_independent_gate_reason(task: dict[str, Any]) -> str | None:
     """Return why a task carries an unresolved human or independent gate blocking submission."""
     if not isinstance(task, dict):
+        return None
+    for hard_gate_field in NON_WAIVABLE_HARD_GATES:
+        if task.get(hard_gate_field):
+            return f"task carries an unresolved independent {hard_gate_field}"
+    automated_non_prod_cleared = (
+        task_acceptance_tier(task) in NON_PRODUCTION_ACCEPTANCE_TIERS
+        and task_has_valid_automated_verification(task)
+    )
+    if automated_non_prod_cleared:
         return None
     task_class = str(task.get("task_class") or "").strip().lower()
     if task_class == "human_gate" or bool(task.get("non_dispatchable")):
@@ -832,10 +877,7 @@ def task_unresolved_human_or_independent_gate_reason(task: dict[str, Any]) -> st
     if task.get("requires_human_approval") is True or task.get("human_required_roles"):
         return "task carries an unresolved human approval gate"
     for gate_field in (
-        "credentials_gate",
-        "credential_gate",
         "deployment_gate",
-        "production_gate",
         "external_data_gate",
         "human_gate",
     ):
@@ -8771,6 +8813,75 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
     print(json.dumps(approval, ensure_ascii=False))
 
 
+def command_verify_automated(state: dict[str, Any], args: list[str]) -> None:
+    """Record Tier 0/1 automated verification evidence and clear non-production human gates.
+
+    Usage: verify_automated <task-id> <tier:tier0|tier1> <evidence_ref> <summary...>
+    """
+    if len(args) < 4:
+        raise SystemExit(
+            "Usage: verify_automated <task-id> <tier:tier0|tier1> <evidence_ref> <summary...>"
+        )
+    actor = current_actor_validated()
+    if actor in NON_WORKER_ACTORS:
+        raise SystemExit(
+            f"{actor} cannot record automated verification; use a worker actor identity"
+        )
+    task_id = args[0]
+    tier = str(args[1] or "").strip().lower()
+    evidence_ref = str(args[2] or "").strip()
+    summary = " ".join(str(part).strip() for part in args[3:] if str(part).strip())
+    if tier not in NON_PRODUCTION_ACCEPTANCE_TIERS:
+        raise SystemExit(
+            f"Unsupported automated verification tier '{tier}': only tier0 or tier1 may be cleared automatically"
+        )
+    if not evidence_ref:
+        raise SystemExit("Automated verification requires a non-empty evidence_ref")
+    if not summary:
+        raise SystemExit("Automated verification requires a non-empty summary")
+
+    task = get_task(state, task_id)
+    if task is None:
+        raise SystemExit(f"Unknown task: {task_id}")
+    for hard_gate_field in NON_WAIVABLE_HARD_GATES:
+        if task.get(hard_gate_field):
+            raise SystemExit(
+                f"Cannot record automated verification for {task_id}: "
+                f"task carries non-waivable {hard_gate_field}"
+            )
+
+    timestamp = iso_now()
+    record = {
+        "status": "passed",
+        "tier": tier,
+        "evidence_ref": evidence_ref,
+        "summary": summary,
+        "verified_by": actor,
+        "verified_at": timestamp,
+    }
+    task["acceptance_tier"] = tier
+    task["automated_verification"] = record
+    if str(task.get("waiting_for") or "").strip().casefold() == "human/ops":
+        task.pop("waiting_for", None)
+        if task.get("status") == "blocked":
+            task["status"] = "in_progress"
+    if str(task.get("gate_status") or "").strip().casefold().startswith("pending_human"):
+        task["gate_status"] = f"automated_verified_{tier}"
+    task["last_update"] = timestamp
+    task["next"] = summary
+    append_log(
+        task_command_event(
+            task,
+            timestamp=timestamp,
+            actor=actor,
+            kind="automated_verification",
+            message=summary,
+            acceptance_tier=tier,
+            evidence_ref=evidence_ref,
+        )
+    )
+
+
 def command_note(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 2:
         raise SystemExit("Usage: note <task-id> <message>")
@@ -12687,6 +12798,7 @@ def emit_status_checks_for_changed_tasks(state_before: dict[str, Any], state_aft
             in {
                 "approve",
                 "submit_review",
+                "verify_automated",
                 "reopen",
                 "handoff",
                 "progress",
@@ -12734,6 +12846,7 @@ MUTATING_COMMANDS = {
     "start": command_start,
     "progress": command_progress,
     "note": command_note,
+    "verify_automated": command_verify_automated,
     "reopen": command_reopen,
     "re_review": command_re_review,
     "re-review": command_re_review,

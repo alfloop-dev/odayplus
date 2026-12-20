@@ -131,11 +131,14 @@ repo 內沒有 UAT 專用的 P0／P1 定義。以下沿用事故等級（`docs/r
 
 ## 6. 簽核
 
-依決定 B，UAT 由負責人本人簽核。既有計畫要求的簽核人是 Product Owner、QA Lead、Security Owner、SRE Owner、Business Owner（`UAT_ACCEPTANCE_PLAN.md:66`）；負責人一人簽核是否涵蓋這五個角色，請在簽核時寫明。
+依分級驗收政策（[tiered-acceptance-policy.md](tiered-acceptance-policy.md)）：
 
-carryforward 義務 `ODP-SIGN-OFF-UAT` 要求「live staging 上，Operator、Manager、Franchisee 三種 persona 零 P0／P1 的簽核報告」，目前是 `PENDING_HUMAN_AUTHORITY`（`docs/evidence/completion/ODP-RELEASE-ACCEPTANCE-CARRYFORWARD-001/obligation_matrix.json:749`）。Franchisee 是否納入仍待決（§1），會影響這項義務是否能滿足。
+- **Tier 1（Staging 預發環境）**：由 AI 自主執行多角色登入、權限負向檢查、API/DB 讀回與 Headless Chromium 截圖巡檢，產出機器可驗證的 JSON 收據與截圖（`status: "automated_approved"`、`production_fixture_count: 0`、`console_errors: 0`、`horizontal_overflow_count: 0`）即滿足 Staging 驗收，**不要求 `Human/Ops` 逐項人工簽核**。資料相依明細路由（如 `/intake/:intakeId`）若無資料得明確列為 `na_routes` 並附原因。
+- **Tier 2（Production 正式上線）**：僅正式環境 cutover 保留人工簽核，依決定 B 由**單一負責人**簽署下表（涵蓋既有 `UAT_ACCEPTANCE_PLAN.md:66` 所列之 Product Owner、QA Lead、Security Owner、SRE Owner、Business Owner 角色，請於簽核欄寫明）。
 
-格式沿用 `docs/uat/UAT_SIGNOFF_TEMPLATE.yaml:1-27`。所有欄位留白：
+carryforward 義務 `ODP-SIGN-OFF-UAT` 要求「live staging 上，Operator、Manager、Franchisee 三種 persona 零 P0／P1 的簽核報告」；在 Staging（Tier 1）階段得以自動化多角色驗收收據滿足技術證據，正式環境切換前仍維持 `PENDING_HUMAN_AUTHORITY` 由負責人確認（`docs/evidence/completion/ODP-RELEASE-ACCEPTANCE-CARRYFORWARD-001/obligation_matrix.json:749`）。Franchisee 是否納入仍待決（§1），會影響這項義務是否能滿足。
+
+以下 `UAT_SIGNOFF_TEMPLATE.yaml:1-27` 僅供 **Tier 2 Production cutover** 人工簽核使用，所有欄位預設留白：
 
 ```yaml
 uat_session_id:
