@@ -21898,7 +21898,7 @@ class WorkerReassignmentTests(unittest.TestCase):
                      "autoMergeRequest": {} if route_state == "auto_merge" else None}, "")))
                 dequeue = stack.enter_context(mock.patch.object(ai_status, "dequeue_pr_from_merge_queue", return_value=(False, "offline")))
                 disable = stack.enter_context(mock.patch.object(ai_status, "disable_pr_auto_merge", return_value=(False, "offline")))
-                route = stack.enter_context(mock.patch.object(dispatch_engine, "route_approved_pr_to_merge", return_value=(route_state, "scheduled")))
+                route = stack.enter_context(mock.patch.object(dispatch_engine, "route_approved_pr_to_merge", return_value=("armed" if route_state == "auto_merge" else "queued", "scheduled")))
                 stack.enter_context(mock.patch.object(dispatch_engine, "advance_approved_prs_to_merge", side_effect=real_advance))
                 self._native("Human/Ops", "approve", "EVENT-1", "Approved exact head")
                 self.assertTrue(real_advance(config, json.loads(path.read_text()), {"review_approved"}))

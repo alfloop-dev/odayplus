@@ -11948,6 +11948,9 @@ def _settle_orchestrator_decision_wait(
         canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
         for blocker in remaining_open_blockers
     )
+    designated_review_handoffs = _designated_reviewer_submission_handoffs(
+        task, state, acting_reviewer=canonical_agent_name(task.get("reviewer"))
+    )
     remaining_non_worker_handoffs = [
         handoff
         for handoff in (state.get("handoffs") or [])
@@ -11956,6 +11959,7 @@ def _settle_orchestrator_decision_wait(
         and str(handoff.get("status") or "").strip().lower()
         not in {"done", HANDOFF_SUPERSEDED}
         and canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
+        and handoff not in designated_review_handoffs
     ]
     remaining_orch_handoff = any(
         canonical_agent_name(handoff.get("to")) == "Orchestrator"
