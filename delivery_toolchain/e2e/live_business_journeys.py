@@ -483,7 +483,7 @@ STORE_OPS_REPLY_REVIEW_SUBMISSION_FIELDS: frozenset[str] = frozenset(
     {"channel", "decision", "draftReply", "reviewerNote", "publishAfterApproval"}
 )
 #: Actor slots a journey may use. ``denied`` is always required.
-ACTOR_SLOTS = ("primary", "approver", "marketer", "denied")
+ACTOR_SLOTS = ("primary", "approver", "marketer", "exporter", "denied")
 
 #: Keys a receipt must never carry, at any depth.
 FORBIDDEN_RECEIPT_KEYS = frozenset(
@@ -881,9 +881,14 @@ class JourneySpec:
     #: readback path -> template the readback must equal.
     readback_bindings: Mapping[str, str] = field(default_factory=dict)
     domain_audit: DomainAuditSpec | None = None
+    extra_domain_audits: tuple[DomainAuditSpec, ...] = ()
+    actor_operator_roles: Mapping[str, str] = field(default_factory=dict)
     policy: PolicySpec | None = None
     extra_reads: tuple[Step, ...] = ()
     ui_checks: tuple[UiCheckSpec, ...] = ()
+
+    def operator_role_for(self, actor: str) -> str:
+        return self.actor_operator_roles.get(actor, self.operator_role)
 
     @property
     def actors(self) -> tuple[str, ...]:
@@ -1329,16 +1334,21 @@ JOURNEYS: tuple[JourneySpec, ...] = (
     ),
     JourneySpec(
         journey_id="governance",
-        title="Business approval decision (not user administration)",
+        title="Business approval decision and evidence package export (not user administration)",
         selector="/operator?ws=govern",
         actor_roles={
             "primary": frozenset({"operations_manager", "executive"}),
+            "exporter": frozenset({"auditor", "compliance_officer"}),
             "denied": frozenset({"expansion_user", "marketing_manager"}),
         },
         operator_role="ops-lead",
+        actor_operator_roles={"exporter": "pm-audit"},
         required_records=("approval_id",),
         required_foreign=("approval_id",),
-        writes_allowed={"decision": frozenset({"approve", "return", "reject"})},
+        writes_allowed={
+            "decision": frozenset({"approve", "return", "reject"}),
+            "export_evidence_package": frozenset({"export"}),
+        },
         reason_rules={"decision": (frozenset({"return", "reject"}), "reason", 10)},
         domain_audit=DomainAuditSpec(
             write="decision",
@@ -1350,6 +1360,21 @@ JOURNEYS: tuple[JourneySpec, ...] = (
             },
             event_type="operator.governance.decision",
         ),
+        extra_domain_audits=(
+            DomainAuditSpec(
+                write="export_evidence_package",
+                list_path="auditRows",
+                match={
+                    "category": "export",
+                    "correlationId": "{correlation.export_evidence_package}",
+                    "actor": "{account.exporter}",
+                    "action": "{governance_export.audit_action}",
+                    "module": "Govern",
+                    "entityRef": "{captured.evidence_package_id}",
+                },
+                event_type="operator.governance.evidence_package_export",
+            ),
+        ),
         action_fields={"decision": "action"},
         requires_named_approval=True,
         read=Step(
@@ -1357,6 +1382,15 @@ JOURNEYS: tuple[JourneySpec, ...] = (
             "GET",
             f"{V1}/operator/governance/snapshot",
             authorization=("view", "operator_console"),
+        ),
+        extra_reads=(
+            Step(
+                "read_evidence_packages",
+                "GET",
+                f"{V1}/operator/governance/evidence-packages",
+                actor="exporter",
+                authorization=("view", "operator_console"),
+            ),
         ),
         writes=(
             _write(
@@ -1373,6 +1407,41 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                     "decision.approvalId": "{record.approval_id}", "decision.actor": "{account.primary}",
                     "decision.finalDecision": "{governance.final_decision}", "decision.reason": "{governance.reason}",
                     "correlation_id": "{correlation.decision}",
+                },
+            ),
+            _write(
+                "export_evidence_package",
+                "POST",
+                f"{V1}/operator/governance/evidence-package",
+                actor="exporter",
+                body_overrides={"actorName": "{account.exporter}"},
+                authorization=("export", "audit"),
+                required=(
+                    "package.id",
+                    "package.file",
+                    "package.range",
+                    "package.format",
+                    "package.actor",
+                    "package.role",
+                    "package.correlationId",
+                    "package.retentionPolicy",
+                    "package.generatedAt",
+                    "package.scope.dateFrom",
+                    "package.scope.dateTo",
+                    "correlation_id",
+                ),
+                nonempty_lists=("package.scope.modules", "package.scope.contents"),
+                capture={"evidence_package_id": "package.id"},
+                response_bindings={
+                    "package.actor": "{account.exporter}",
+                    "package.role": "pm-audit",
+                    "package.format": "{governance_export.format}",
+                    "package.range": "{governance_export.range}",
+                    "package.retentionPolicy": "{governance_export.retentionPolicy}",
+                    "package.scope.dateFrom": "{governance_export.dateFrom}",
+                    "package.scope.dateTo": "{governance_export.dateTo}",
+                    "package.correlationId": "{correlation.export_evidence_package}",
+                    "correlation_id": "{correlation.export_evidence_package}",
                 },
             ),
         ),
@@ -1393,6 +1462,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
             "approvals[id={record.approval_id}].entityRef",
             "decisions",
             "auditRows",
+            "evidencePackages",
         ),
         provenance_paths=(
             "approvals[id={record.approval_id}].id",
@@ -2852,6 +2922,100 @@ def governance_outcome(action: str, body: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+def governance_export_outcome(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonical Evidence Package export contract matching GovernanceService."""
+    raw_from = body.get("dateFrom")
+    raw_to = body.get("dateTo")
+    date_from = raw_from.strip() if isinstance(raw_from, str) else ""
+    date_to = raw_to.strip() if isinstance(raw_to, str) else ""
+    raw_modules = body.get("modules")
+    modules = (
+        [item.strip() for item in raw_modules if isinstance(item, str) and item.strip()]
+        if isinstance(raw_modules, list)
+        else []
+    )
+    raw_contents = body.get("contents")
+    contents = (
+        [item.strip() for item in raw_contents if isinstance(item, str) and item.strip()]
+        if isinstance(raw_contents, list)
+        else []
+    )
+    raw_fmt = body.get("format")
+    fmt = raw_fmt.strip() if isinstance(raw_fmt, str) else ""
+    raw_retention = body.get("retentionPolicy")
+    retention = raw_retention.strip() if isinstance(raw_retention, str) else ""
+    scope_range = f"{date_from} – {date_to}" if date_from and date_to else ""
+    mod = "＋".join(modules)
+    audit_summary = (
+        f"匯出 Evidence Package：範圍 {scope_range} · 模組 {mod} · 格式 {fmt} · "
+        f"內容 {'／'.join(contents)} · 保留策略 {retention}"
+        if scope_range and mod and fmt and contents and retention
+        else ""
+    )
+    return {
+        "dateFrom": date_from,
+        "dateTo": date_to,
+        "modules": modules,
+        "contents": contents,
+        "format": fmt,
+        "retentionPolicy": retention,
+        "range": scope_range,
+        "mod": mod,
+        "audit_action": "Export Evidence Package",
+        "audit_summary": audit_summary,
+    }
+
+
+def _governance_export_body_problems(
+    body: Mapping[str, Any], *, expected_exporter_id: str | None = None
+) -> list[str]:
+    problems: list[str] = []
+    date_from = body.get("dateFrom")
+    date_to = body.get("dateTo")
+    parsed_from = _parse_iso_date(date_from) if _nonempty_str(date_from) and date_from == date_from.strip() else None
+    parsed_to = _parse_iso_date(date_to) if _nonempty_str(date_to) and date_to == date_to.strip() else None
+    if parsed_from is None or parsed_to is None:
+        problems.append("governance export requires canonical ISO dateFrom and dateTo")
+    elif parsed_from > parsed_to:
+        problems.append("governance export dateFrom must not be after dateTo")
+    for field_name in ("modules", "contents"):
+        raw = body.get(field_name)
+        values = _nonempty_string_list(raw)
+        if values is None or any(item != item.strip() for item in raw):
+            problems.append(f"governance export {field_name} must be a non-empty list of trimmed strings")
+    for field_name in ("format", "retentionPolicy"):
+        raw = body.get(field_name)
+        if not _nonempty_str(raw) or raw != raw.strip():
+            problems.append(f"governance export requires a canonical trimmed {field_name}")
+    if (
+        expected_exporter_id is not None
+        and _present(body.get("actorName"))
+        and body["actorName"] != expected_exporter_id
+    ):
+        problems.append("governance export actorName must bind the authenticated exporter account UUID")
+    return problems
+
+
+def _payload_tenant_mismatch(value: Any, tenant_id: str) -> bool:
+    """Return True if any explicit tenant_id/tenantId on payload or items differs."""
+    if not isinstance(value, Mapping):
+        return False
+    for key in ("tenant_id", "tenantId"):
+        if key in value and value[key] is not None:
+            if _canonical_uuid(value[key]) != tenant_id:
+                return True
+    for nested_key in ("package",):
+        nested = value.get(nested_key)
+        if isinstance(nested, Mapping) and _payload_tenant_mismatch(nested, tenant_id):
+            return True
+    items = value.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, Mapping) and _payload_tenant_mismatch(item, tenant_id):
+                return True
+    return False
+
+
 def operations_expected_state(
     before: Mapping[str, Any], action: str, body: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -3938,6 +4102,8 @@ def audit_identities(entry: Mapping[str, Any]) -> list[tuple[str, Any]]:
     reads = list(_as_dict(_as_dict(entry.get("actor")).get("verified_grants")).values())
     if "approver_readback" in captured:
         reads.append(_as_dict(captured["approver_readback"]).get("served_decision"))
+    if "exporter_readback" in captured:
+        reads.append(_as_dict(captured["exporter_readback"]).get("served_decision"))
     raw_refs = entry.get("audit_refs")
     refs = [_as_dict(ref) for ref in raw_refs] if isinstance(raw_refs, list) else []
     policy = _as_dict(entry.get("policy_outcome"))
@@ -4199,6 +4365,13 @@ class JourneyScope:
                     **governance_outcome(str(_as_dict(self.writes.get("decision")).get("action")), _as_dict(_as_dict(self.writes.get("decision")).get("body"))),
                     "audit_reason": str(_as_dict(_as_dict(self.writes.get("decision")).get("body")).get("reason") or "").strip(),
                 } if self.journey_id == "governance" else None,
+                "governance_export": (
+                    governance_export_outcome(
+                        _as_dict(_as_dict(self.writes.get("export_evidence_package")).get("body"))
+                    )
+                    if self.journey_id == "governance"
+                    else None
+                ),
                 "transition_body": dict(_as_dict(_as_dict(self.writes.get("transition")).get("body")))
                 if self.journey_id == "operations" else None,
                 "price_action_reason": (
@@ -4532,6 +4705,11 @@ def journey_scope(
                     blockers.append(("scope-authorization", "governance actorName must bind the authenticated account UUID"))
                 if isinstance(body.get("reason"), str) and body["reason"] != body["reason"].strip():
                     blockers.append(("scope-authorization", "governance reason must bind canonical trimmed content"))
+            if spec.journey_id == "governance" and key == "export_evidence_package":
+                for problem in _governance_export_body_problems(
+                    body, expected_exporter_id=account_ids.get("exporter")
+                ):
+                    blockers.append(("scope-authorization", problem))
             if spec.journey_id == "franchise" and key == "report":
                 if not isinstance(body.get("category"), str) or not isinstance(body.get("message"), str) or not body["message"].strip():
                     blockers.append(("scope-authorization", "report category and non-empty message are required"))
@@ -5053,6 +5231,16 @@ def _slot_business_role_requirements(
 ) -> tuple[frozenset[str], frozenset[str]]:
     """Return ``(required_any_roles, forbidden_roles)`` for ``slot`` under ``spec``."""
     required = spec.actor_roles.get(slot, frozenset())
+    if spec.journey_id == "governance":
+        primary_roles = spec.actor_roles.get("primary", frozenset())
+        exporter_roles = spec.actor_roles.get("exporter", frozenset())
+        if slot == "primary":
+            return required, exporter_roles
+        if slot == "exporter":
+            return required, primary_roles
+        if slot == "denied":
+            return required, primary_roles | exporter_roles
+        return required, frozenset()
     forbidden = _denied_write_roles(spec) if slot == "denied" else frozenset()
     return required, forbidden
 
@@ -5472,6 +5660,9 @@ class JourneyRunner:
                 str(_as_dict(self.scope.writes.get("decision")).get("action")),
                 _as_dict(_as_dict(self.scope.writes.get("decision")).get("body")),
             ),
+            "governance_export": governance_export_outcome(
+                _as_dict(_as_dict(self.scope.writes.get("export_evidence_package")).get("body"))
+            ),
             "correlation": dict(self.result.correlation_ids),
             "approval_ref": self.scope.approval_ref,
             "tenant_id": self.scope.tenant_id,
@@ -5493,8 +5684,9 @@ class JourneyRunner:
             "origin": self.origin,
             "cookie": _cookie_header(self.cookies.get(acting, {})),
         }
-        if self.spec.operator_role:
-            headers["x-operator-role"] = self.spec.operator_role
+        op_role = self.spec.operator_role_for(acting)
+        if op_role:
+            headers["x-operator-role"] = op_role
         body: dict[str, Any] | None = None
         if step.body_from:
             body = dict(_as_dict(_as_dict(self.scope.writes.get(step.body_from)).get("body")))
@@ -6059,17 +6251,46 @@ class JourneyRunner:
                 return None
         if self.spec.journey_id == "governance":
             unreadable = [
-                key for key in ("decisions", "auditRows") if not _object_rows(payload.get(key))
+                key
+                for key in ("decisions", "auditRows", "evidencePackages")
+                if not _object_rows(payload.get(key))
             ]
+            pkgs_payload = (
+                extra_response.payload
+                if "extra_response" in locals() and not extra_response.failed
+                else {}
+            )
+            pkgs_corr = extra_correlation if "extra_correlation" in locals() else ""
+            pkgs_items = pkgs_payload.get("items")
+            pkgs_count = pkgs_payload.get("count")
+            tenant_bad = _payload_tenant_mismatch(pkgs_payload, self.scope.tenant_id)
+            history_errors: list[str] = []
+            if unreadable:
+                history_errors.append(
+                    f"history the new decision must be told apart from is unreadable: {unreadable}"
+                )
+            if tenant_bad:
+                history_errors.append("evidence-packages response carries a foreign tenant")
+            if not _object_rows(pkgs_items):
+                history_errors.append("evidence-packages items must be an array of objects")
+            elif type(pkgs_count) is not int or pkgs_count != len(pkgs_items):
+                history_errors.append(f"evidence-packages count={pkgs_count!r} does not match items")
+            elif pkgs_payload.get("correlation_id") != pkgs_corr:
+                history_errors.append("evidence-packages correlation_id mismatch")
+            elif not unreadable and pkgs_items != payload.get("evidencePackages"):
+                history_errors.append("evidence-packages items differ from governance snapshot")
             if not self.result.check(
-                not unreadable,
+                not history_errors,
                 "read:governance_history",
-                "complete"
-                if not unreadable
-                else f"history the new decision must be told apart from is unreadable: {unreadable}",
-                "business-data",
+                "complete" if not history_errors else "; ".join(history_errors),
+                "tenant-isolation" if tenant_bad else "business-data",
             ):
                 return None
+            self.result.captured["exporter_read"] = {
+                "correlation_id": pkgs_corr,
+                "count": len(pkgs_items),
+                "items": copy.deepcopy(pkgs_items),
+            }
         if self.spec.journey_id == "expansion" and not self.result.check(
             netplan_disclosure_ready(payload, self.scope.records, self.scope.tenant_id),
             "preflight:existing_disclosure_prerequisite",
@@ -6369,6 +6590,92 @@ class JourneyRunner:
             "durable-readback",
         )
 
+    def exporter_readback(self) -> bool:
+        """The independent exporter must read back the new package in its tenant."""
+
+        if "exporter" not in self.spec.granted_actors:
+            return True
+        read_step = grant_step(self.spec, "exporter")
+        response, correlation_id = self.send(
+            read_step, actor="exporter", label="exporter-readback"
+        )
+        payload = response.payload if not response.failed else {}
+        markers = find_surrogate_values(payload)
+        tenant_bad = not response.failed and _payload_tenant_mismatch(payload, self.scope.tenant_id)
+        items = payload.get("items")
+        count = payload.get("count")
+        before_items = _as_dict(self.result.captured.get("exporter_read")).get("items")
+        pkg_id = self.captured.get("evidence_package_id")
+        written_pkg = _as_dict(
+            self.write_responses.get("export_evidence_package", {}).get("package")
+        )
+        expected_export = governance_export_outcome(
+            _as_dict(_as_dict(self.scope.writes.get("export_evidence_package")).get("body"))
+        )
+        matched = (
+            [row for row in items if row.get("id") == pkg_id]
+            if _object_rows(items)
+            else []
+        )
+        row = matched[0] if len(matched) == 1 else {}
+        history_ok = (
+            not response.failed
+            and response.status == 200
+            and not markers
+            and not tenant_bad
+            and payload.get("correlation_id") == correlation_id
+            and _object_rows(items)
+            and _object_rows(before_items)
+            and type(count) is int
+            and count == len(items)
+            and len(items) == len(before_items) + 1
+            and items == self.after_payload.get("evidencePackages")
+            and all(item.get("id") != pkg_id for item in before_items)
+            and len(matched) == 1
+            and [item for item in items if item.get("id") != pkg_id] == before_items
+            and row.get("id") == pkg_id == written_pkg.get("id")
+            and row.get("range") == expected_export["range"] == written_pkg.get("range")
+            and row.get("mod") == expected_export["mod"]
+            and row.get("fmt") == expected_export["format"] == written_pkg.get("format")
+            and _present(row.get("t"))
+            and row.get("t") == written_pkg.get("generatedAt")
+            and row.get("by") == self.scope.account_ids.get("exporter") == written_pkg.get("actor")
+        )
+        if not self.result.check(
+            history_ok,
+            "readback:exporter_evidence_packages",
+            (
+                f"package={pkg_id} count={count}"
+                if history_ok
+                else _failure_detail(response, expected="200 matching new evidence package")
+                + (f" surrogatePaths={markers[:5]}" if markers else "")
+            ),
+            "tenant-isolation" if tenant_bad else ("data-binding" if markers else "durable-readback"),
+        ):
+            return False
+        evidence = self.authorization_event(
+            "exporter", correlation_id, expected_authorization(read_step)
+        )
+        self.result.captured["exporter_readback"] = {
+            "correlation_id": correlation_id,
+            "count": len(items),
+            "package_id": pkg_id,
+            "items": copy.deepcopy(items),
+            "served_decision": evidence,
+        }
+        wrong_tenant = evidence is not None and evidence["tenant_id"] != self.scope.tenant_id
+        return self.result.check(
+            evidence is not None
+            and not wrong_tenant
+            and evidence["account_ref"] == self.scope.account_ids.get("exporter")
+            and self.evidence_is_distinct(),
+            "readback:exporter_served_decision",
+            f"the allow decision for {correlation_id} must name the exporter, the tenant and "
+            f"this read ({' '.join(expected_authorization(read_step))}), "
+            "and be neither an earlier read's decision nor a write's",
+            "tenant-isolation" if wrong_tenant else "durable-readback",
+        )
+
     def ui_ready(self) -> bool:
         if not self.spec.ui_checks:
             return True
@@ -6389,6 +6696,54 @@ class JourneyRunner:
             "negative:cross_tenant_denied",
             _failure_detail(response, expected="403/404/422 for a foreign-tenant record"),
             "tenant-isolation",
+        )
+
+    def probe_decision_role_export_denied(self, before: Mapping[str, Any]) -> bool:
+        """Reproduce #1891: decision role cannot export Evidence Package and leaves no side effects."""
+        export_step = next(
+            (step for step in self.spec.writes if step.name == "export_evidence_package"),
+            None,
+        )
+        if export_step is None:
+            return True
+        probe_step = Step(
+            name=export_step.name,
+            method=export_step.method,
+            path=export_step.path,
+            actor="primary",
+            body_from=export_step.body_from,
+            body_overrides={"actorName": "{account.primary}"},
+            idempotent=True,
+        )
+        response, _ = self.send(probe_step, actor="primary", label="decision-export-denied")
+        refused = not response.failed and response.status in DENIED_STATUSES
+        snap, _ = self.send(self.spec.readback, actor="primary", label="decision-export-denied-snapshot")
+        pkgs, _ = self.send(
+            grant_step(self.spec, "exporter"),
+            actor="exporter",
+            label="decision-export-denied-packages",
+        )
+        before_pkgs = _as_dict(before.get("state")).get("evidencePackages")
+        pkgs_items = pkgs.payload.get("items") if not pkgs.failed else None
+        pkgs_count = pkgs.payload.get("count") if not pkgs.failed else None
+        unchanged = (
+            not snap.failed
+            and snap.status == 200
+            and self._is_bound_record(snap.payload)
+            and _same_json(self.identity(snap.payload), before)
+            and not pkgs.failed
+            and pkgs.status == 200
+            and _object_rows(pkgs_items)
+            and type(pkgs_count) is int
+            and pkgs_count == len(pkgs_items)
+            and pkgs_items == before_pkgs
+        )
+        self.result.negative_probes["decision_role_export_denied"] = refused and unchanged
+        return self.result.check(
+            refused and unchanged,
+            "negative:decision_role_export_denied",
+            f"status={response.status} (expected 401/403) stateAndHistoryUnchanged={unchanged}",
+            "authorization",
         )
 
     def probe_denied_role(self, before: Mapping[str, Any]) -> bool:
@@ -6461,6 +6816,40 @@ class JourneyRunner:
                 self.captured[name] = value
                 self.result.captured[name] = value
             self.write_responses[step.name] = copy.deepcopy(payload)
+            if self.spec.journey_id == "governance" and step.name == "export_evidence_package":
+                pkg = _as_dict(payload.get("package"))
+                pkg_scope = _as_dict(pkg.get("scope"))
+                expected_export = governance_export_outcome(
+                    _as_dict(_as_dict(self.scope.writes.get("export_evidence_package")).get("body"))
+                )
+                export_markers = find_surrogate_values(payload)
+                tenant_bad = _payload_tenant_mismatch(payload, self.scope.tenant_id)
+                meta_errors: list[str] = []
+                if tenant_bad:
+                    meta_errors.append("export response carries a foreign tenant")
+                if export_markers:
+                    meta_errors.append(f"surrogatePaths={export_markers[:5]}")
+                if pkg_scope.get("modules") != expected_export["modules"]:
+                    meta_errors.append("package.scope.modules mismatch")
+                if pkg_scope.get("contents") != expected_export["contents"]:
+                    meta_errors.append("package.scope.contents mismatch")
+                if pkg.get("range") != expected_export["range"]:
+                    meta_errors.append("package.range mismatch")
+                if pkg.get("retentionPolicy") != expected_export["retentionPolicy"]:
+                    meta_errors.append("package.retentionPolicy mismatch")
+                if not _nonempty_str(pkg.get("file")):
+                    meta_errors.append("package.file missing")
+                if not _nonempty_str(pkg.get("generatedAt")):
+                    meta_errors.append("package.generatedAt missing")
+                if not self.result.check(
+                    not meta_errors,
+                    "write:export_evidence_package:metadata",
+                    "valid" if not meta_errors else "; ".join(meta_errors),
+                    "tenant-isolation"
+                    if tenant_bad
+                    else ("data-binding" if export_markers else "business-write"),
+                ):
+                    return False
             if self.spec.journey_id == "operations" and step.name == "transition":
                 op_write = _as_dict(self.scope.writes.get("transition"))
                 op_action = str(op_write.get("action") or "")
@@ -7449,7 +7838,78 @@ class JourneyRunner:
             if audited:
                 self.captured["governance_audit_id"] = audit["id"]
                 self.result.captured["governance_audit_id"] = audit["id"]
-            return self.result.check(fresh and same, "readback:governance_written_decision", "new decision must match this POST's durable id and content", "durable-readback") and self.result.check(audited, "audit:decision", "new governance audit must match scoped actor/action/target/reason", "audit")
+            decision_ok = self.result.check(
+                fresh and same,
+                "readback:governance_written_decision",
+                "new decision must match this POST's durable id and content",
+                "durable-readback",
+            )
+            decision_audit_ok = self.result.check(
+                audited,
+                "audit:decision",
+                "new governance audit must match scoped actor/action/target/reason",
+                "audit",
+            )
+            pkg_id = self.captured.get("evidence_package_id")
+            written_pkg = _as_dict(
+                self.write_responses.get("export_evidence_package", {}).get("package")
+            )
+            expected_export = governance_export_outcome(
+                _as_dict(_as_dict(self.scope.writes.get("export_evidence_package")).get("body"))
+            )
+            old_pkgs = self.before_payload.get("evidencePackages")
+            after_pkgs = payload.get("evidencePackages")
+            pkg_matches = (
+                [row for row in after_pkgs if row.get("id") == pkg_id]
+                if _object_rows(after_pkgs)
+                else []
+            )
+            export_fresh = (
+                _present(pkg_id)
+                and _object_rows(old_pkgs)
+                and _object_rows(after_pkgs)
+                and len(after_pkgs) == len(old_pkgs) + 1
+                and all(row.get("id") != pkg_id for row in old_pkgs)
+                and len(pkg_matches) == 1
+                and [row for row in after_pkgs if row.get("id") != pkg_id] == old_pkgs
+            )
+            pkg_row = pkg_matches[0] if len(pkg_matches) == 1 else {}
+            export_same = (
+                export_fresh
+                and pkg_row.get("id") == pkg_id == written_pkg.get("id")
+                and pkg_row.get("range") == expected_export["range"] == written_pkg.get("range")
+                and pkg_row.get("mod") == expected_export["mod"]
+                and pkg_row.get("fmt") == expected_export["format"] == written_pkg.get("format")
+                and _present(pkg_row.get("t"))
+                and pkg_row.get("t") == written_pkg.get("generatedAt")
+                and pkg_row.get("by") == self.scope.account_ids.get("exporter") == written_pkg.get("actor")
+            )
+            export_spec = next(
+                (spec for spec in self.spec.extra_domain_audits if spec.write == "export_evidence_package"),
+                None,
+            )
+            export_audit = self._domain_audit_row(export_spec) if export_spec is not None else None
+            export_audited = (
+                export_audit is not None
+                and export_audit.get("id") != self.captured.get("governance_audit_id")
+                and str(export_audit.get("summary") or "").strip() == expected_export["audit_summary"]
+            )
+            if export_audited and export_audit is not None:
+                self.captured["governance_export_audit_id"] = export_audit["id"]
+                self.result.captured["governance_export_audit_id"] = export_audit["id"]
+            export_ok = self.result.check(
+                export_fresh and export_same,
+                "readback:governance_written_export",
+                "new evidence package history row must match this POST's durable id, exporter, range, modules, format and timestamp",
+                "durable-readback",
+            )
+            export_audit_ok = self.result.check(
+                export_audited,
+                "audit:export_evidence_package",
+                "new governance export audit must match scoped exporter/action/package/correlation/summary",
+                "audit",
+            )
+            return decision_ok and decision_audit_ok and export_ok and export_audit_ok
         if journey not in {"expansion", "franchise"}:
             return True
         is_approval = journey == "expansion"
@@ -7850,7 +8310,11 @@ class JourneyRunner:
                         actor_val = row.get("actor")
                         action_val = row.get("action")
                         entity_val = row.get("entityRef")
-                        reason_val = str(row.get("reason") or "").strip()
+                        reason_val = (
+                            str(row.get("summary") or "").strip()
+                            if step.name == "export_evidence_package"
+                            else str(row.get("reason") or "").strip()
+                        )
                         corr_val = row.get("correlationId")
                     else:
                         meta = _as_dict(row.get("metadata"))
@@ -8123,7 +8587,8 @@ class JourneyRunner:
         )
 
     def _domain_audits(self) -> tuple[DomainAuditSpec, ...]:
-        return (self.spec.domain_audit,) if self.spec.domain_audit is not None else ()
+        primary = (self.spec.domain_audit,) if self.spec.domain_audit is not None else ()
+        return primary + self.spec.extra_domain_audits
 
     def verify_policy(self) -> bool:
         policy = self.spec.policy
@@ -8314,9 +8779,11 @@ class JourneyRunner:
         self.http.writes_armed = True
         if not self.probe_cross_tenant() or not self.probe_denied_role(before):
             return
+        if self.spec.journey_id == "governance" and not self.probe_decision_role_export_denied(before):
+            return
         if not self.perform_writes() or not self.await_job():
             return
-        if not self.readback(before) or not self.approver_readback():
+        if not self.readback(before) or not self.approver_readback() or not self.exporter_readback():
             return
         self.verify_policy()
         self.verify_audit()
@@ -9027,6 +9494,22 @@ def expected_audit_binding(
             reason_exact=str(gov.get("audit_reason") or "").strip() or None,
             require_reason_exact=True,
         )
+    if spec.journey_id == "governance" and step.name == "export_evidence_package":
+        gov_export = _as_dict(outcomes.get("governance_export"))
+        pkg_id = captured.get("evidence_package_id")
+        audit_event_id = captured.get("governance_export_audit_id")
+        return ExpectedAuditBinding(
+            source="durable-readback",
+            actor=actor,
+            action=str(gov_export.get("audit_action") or "Export Evidence Package"),
+            entity=str(pkg_id) if _present(pkg_id) else None,
+            correlation_id=corr,
+            event_type_exact="operator.governance.evidence_package_export",
+            event_id_exact=audit_event_id if _nonempty_str(audit_event_id) else None,
+            require_event_id_exact=True,
+            reason_exact=str(gov_export.get("audit_summary") or "").strip() or None,
+            require_reason_exact=True,
+        )
     if spec.journey_id == "franchise" and step.name == "report":
         report_id = captured.get("report_id")
         return ExpectedAuditBinding(
@@ -9589,6 +10072,106 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         )
         if not fresh or not bound or not audit_bound:
             problems.append("durable governance decision/action/actor/audit binding missing")
+        gov_export_raw = outcomes.get("governance_export")
+        gov_export_dict = _as_dict(gov_export_raw)
+        export_problems = (
+            _governance_export_body_problems(gov_export_raw)
+            if isinstance(gov_export_raw, Mapping)
+            else ["governance export outcome missing"]
+        )
+        expected_export = governance_export_outcome(gov_export_dict) if not export_problems else {}
+        exporter_account = _as_dict(scope.get("account_ids")).get("exporter")
+        pkg_id = captures.get("evidence_package_id")
+        before_pkgs = before_state.get("evidencePackages")
+        after_pkgs = after_state.get("evidencePackages")
+        matched_pkgs = (
+            [item for item in after_pkgs if item.get("id") == pkg_id]
+            if _object_rows(after_pkgs)
+            else []
+        )
+        pkg_row = matched_pkgs[0] if len(matched_pkgs) == 1 else {}
+        export_fresh = (
+            _present(pkg_id)
+            and _object_rows(before_pkgs)
+            and _object_rows(after_pkgs)
+            and len(after_pkgs) == len(before_pkgs) + 1
+            and all(item.get("id") != pkg_id for item in before_pkgs)
+            and len(matched_pkgs) == 1
+            and [item for item in after_pkgs if item.get("id") != pkg_id] == before_pkgs
+        )
+        export_bound = (
+            not export_problems
+            and gov_export_dict == expected_export
+            and _canonical_uuid(exporter_account) is not None
+            and exporter_account != account
+            and pkg_row.get("id") == pkg_id
+            and pkg_row.get("range") == expected_export["range"]
+            and pkg_row.get("mod") == expected_export["mod"]
+            and pkg_row.get("fmt") == expected_export["format"]
+            and _present(pkg_row.get("t"))
+            and pkg_row.get("by") == exporter_account
+        )
+        export_audit_id = captures.get("governance_export_audit_id")
+        matched_export_audits = (
+            [item for item in audits if item.get("id") == export_audit_id]
+            if _object_rows(audits)
+            else []
+        )
+        export_audit_row = matched_export_audits[0] if len(matched_export_audits) == 1 else {}
+        export_audit_bound = (
+            not export_problems
+            and _present(export_audit_id)
+            and export_audit_id != audit_id
+            and _object_rows(prior_audits)
+            and _object_rows(audits)
+            and all(item.get("id") != export_audit_id for item in prior_audits)
+            and export_audit_row.get("category") == "export"
+            and export_audit_row.get("actor") == exporter_account
+            and export_audit_row.get("action") == expected_export["audit_action"]
+            and export_audit_row.get("module") == "Govern"
+            and export_audit_row.get("entityRef") == pkg_id
+            and export_audit_row.get("correlationId") == correlation_ids.get("export_evidence_package")
+            and str(export_audit_row.get("summary") or "").strip() == expected_export["audit_summary"]
+            and any(
+                ref.get("write") == "export_evidence_package"
+                and ref.get("event_id") == export_audit_id
+                for ref in audit_refs
+            )
+        )
+        if not export_fresh or not export_bound or not export_audit_bound:
+            problems.append("durable governance evidence-package export/exporter/history/audit binding missing")
+        exporter_read = _as_dict(captures.get("exporter_read"))
+        exporter_readback = _as_dict(captures.get("exporter_readback"))
+        exporter_grant = _as_dict(_as_dict(actor.get("verified_grants")).get("exporter"))
+        exporter_rb_decision = _as_dict(exporter_readback.get("served_decision"))
+        exporter_views_ok = (
+            _object_rows(before_pkgs)
+            and _object_rows(after_pkgs)
+            and exporter_read.get("items") == before_pkgs
+            and type(exporter_read.get("count")) is int
+            and exporter_read.get("count") == len(before_pkgs)
+            and _nonempty_str(exporter_read.get("correlation_id"))
+            and exporter_read.get("correlation_id") == exporter_grant.get("correlation_id")
+            and exporter_readback.get("items") == after_pkgs
+            and type(exporter_readback.get("count")) is int
+            and exporter_readback.get("count") == len(after_pkgs)
+            and exporter_readback.get("package_id") == pkg_id
+            and _nonempty_str(exporter_readback.get("correlation_id"))
+            and exporter_rb_decision.get("correlation_id") == exporter_readback.get("correlation_id")
+            and _nonempty_str(exporter_rb_decision.get("event_id"))
+            and exporter_rb_decision.get("outcome") == "allow"
+            and scope_tenant is not None
+            and exporter_rb_decision.get("tenant_id") == scope_tenant
+            and _canonical_uuid(exporter_account) is not None
+            and exporter_rb_decision.get("account_ref") == exporter_account
+            and decision_authorizes(
+                exporter_rb_decision.get("action"),
+                exporter_rb_decision.get("resource"),
+                expected_authorization(grant_step(spec, "exporter")),
+            )
+        )
+        if not exporter_views_ok:
+            problems.append("exporter's own evidence-packages readback missing or different")
     if spec.journey_id in {"expansion", "franchise"}:
         approval = spec.journey_id == "expansion"
         id_key, list_key = ("approval_id", "approvals") if approval else ("reportId", "reports")
@@ -9870,6 +10453,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         "write": binding_writes,
         "captured": captures,
         "governance": _as_dict(outcomes.get("governance")),
+        "governance_export": _as_dict(outcomes.get("governance_export")),
         "correlation": correlation_ids,
         "approval_ref": scope_approval_ref,
         "tenant_id": scope_tenant,
@@ -10222,6 +10806,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
     for probe in ("cross_tenant_denied", "wrong_role_denied"):
         if probes.get(probe) is not True:
             problems.append(f"negative probe {probe} not proven")
+    if spec.journey_id == "governance" and probes.get("decision_role_export_denied") is not True:
+        problems.append("negative probe decision_role_export_denied not proven")
     if spec.policy is not None:
         # Recheck the saved, non-payload proof at the receipt trust boundary;
         # a resealed boolean or legacy fresh refusal is not policy evidence.
@@ -10425,12 +11011,18 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                     ["read:target_listing_binding", "read:target_snapshot_evidence"]
                 )
         if spec.journey_id == "governance":
-            # The readback audits the decision, then the trail is audited again.
+            # The readback audits decision and export, then the trail is audited again.
             required_checks.extend(
                 [
                     "read:governance_history",
+                    "negative:decision_role_export_denied",
+                    "write:export_evidence_package:metadata",
                     "readback:governance_written_decision",
                     "audit:decision",
+                    "readback:governance_written_export",
+                    "audit:export_evidence_package",
+                    "readback:exporter_evidence_packages",
+                    "readback:exporter_served_decision",
                 ]
             )
         if spec.journey_id == "franchise":

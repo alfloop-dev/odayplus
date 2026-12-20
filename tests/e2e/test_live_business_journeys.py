@@ -104,6 +104,9 @@ ACCOUNTS: dict[str, frozenset[str]] = {
     "expansion.analyst": frozenset({"marketing_manager"}),
     # governance
     "governance.lead": frozenset({"operations_manager"}),
+    "governance.auditor": frozenset({"auditor"}),
+    "governance.compliance": frozenset({"compliance_officer", "operator_viewer"}),
+    "governance.bare_compliance": frozenset({"compliance_officer"}),
     "growth.marketer": frozenset({"marketing_manager"}),
     # franchise
     "franchisee.owner": frozenset({"franchisee"}),
@@ -126,7 +129,11 @@ ACTORS: dict[str, dict[str, str]] = {
         "approver": "network.approver",
         "denied": "expansion.analyst",
     },
-    "governance": {"primary": "governance.lead", "denied": "growth.marketer"},
+    "governance": {
+        "primary": "governance.lead",
+        "exporter": "governance.auditor",
+        "denied": "growth.marketer",
+    },
     "franchise": {"primary": "franchisee.owner", "denied": "ops.regional"},
     "intake": {"primary": "intake.manager", "denied": "pricing.analyst"},
 }
@@ -221,7 +228,9 @@ GUARDS: tuple[tuple[str, str, str, str], ...] = (
     ("GET", r".*/operator/network-rebalance", "view", "listing"),
     ("POST", r".*/operator/network-rebalance/stores/[^/]+/netplan/solve", "update", "listing"),
     ("GET", r".*/operator/governance/snapshot", "view", "operator_console"),
+    ("GET", r".*/operator/governance/evidence-packages", "view", "operator_console"),
     ("POST", r".*/operator/governance/decisions", "approve", "intervention"),
+    ("POST", r".*/operator/governance/evidence-package", "export", "audit"),
     ("GET", r".*/operator/shell/franchisee", "view", "franchisee_portal"),
     ("POST", r".*/operator/shell/franchisee/reports", "create", "franchisee_portal"),
     ("GET", r".*/operator/network-listings(?:/intake/[^/]+)?", "view", "listing"),
@@ -386,6 +395,7 @@ class BusinessWeb:
             ],
             "decisions": [],
             "auditRows": [],
+            "evidencePackages": [],
         }
         self.store = {
             "store": {"id": "ST-0412"},
@@ -1140,8 +1150,38 @@ class BusinessWeb:
         self.route("POST", rf"{v1}/netplan/scenarios/([^/]+)/(solve|submit|decide)", scenario_step)
 
         # governance ---------------------------------------------------------
+        def _gov_operator_role_allowed(ctx: Ctx) -> str | None:
+            from apps.api.oday_api.security.dependencies import _OPERATOR_ROLE_BY_PLATFORM_ROLE
+            from shared.auth import Role
+
+            allowed: set[str] = set()
+            for role_name in ctx.roles:
+                try:
+                    allowed.update(_OPERATOR_ROLE_BY_PLATFORM_ROLE.get(Role(role_name), ()))
+                except ValueError:
+                    continue
+            if not allowed:
+                return None
+            requested = ctx.headers.get("x-operator-role", "").strip()
+            if requested:
+                return requested if requested in allowed else None
+            return sorted(allowed)[0]
+
         def snapshot(ctx: Ctx) -> Resp:
             return Resp(200, self.governance)
+
+        def list_evidence_packages(ctx: Ctx) -> Resp:
+            if _gov_operator_role_allowed(ctx) is None:
+                return Resp(403, {"error": {"code": "FORBIDDEN"}})
+            items = deepcopy(self.governance["evidencePackages"])
+            return Resp(
+                200,
+                {
+                    "items": items,
+                    "count": len(items) if isinstance(items, list) else 0,
+                    "correlation_id": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         def decision(ctx: Ctx) -> Resp:
             if ctx.body.get("action") not in {"approve", "return", "reject"}:
@@ -1194,8 +1234,75 @@ class BusinessWeb:
                 },
             )
 
+        def export_evidence_package(ctx: Ctx) -> Resp:
+            selected_role = _gov_operator_role_allowed(ctx)
+            if selected_role is None:
+                return Resp(403, {"error": {"code": "FORBIDDEN"}})
+            refused = self.denied(ctx, "governance_export", {"auditor", "compliance_officer"})
+            if refused:
+                return refused
+            outcome = bj.governance_export_outcome(ctx.body)
+            ordinal = len(self.governance["evidencePackages"]) + 3
+            file_ext = "zip" if outcome["format"].upper().startswith("CSV") else "pdf"
+            pkg_id = f"EVD-2026-0705-{ordinal:02d}"
+            corr = ctx.headers.get("x-correlation-id")
+            actor_uid = account_id(ctx.actor)
+            generated_at = "2026-10-08 07:00"
+            record = {
+                "id": pkg_id,
+                "file": f"{pkg_id}.{file_ext}",
+                "size": "4.2 MB",
+                "range": outcome["range"],
+                "scope": {
+                    "dateFrom": outcome["dateFrom"],
+                    "dateTo": outcome["dateTo"],
+                    "modules": list(outcome["modules"]),
+                    "contents": list(outcome["contents"]),
+                },
+                "format": outcome["format"],
+                "actor": actor_uid,
+                "role": selected_role,
+                "correlationId": corr,
+                "retentionPolicy": outcome["retentionPolicy"],
+                "generatedAt": generated_at,
+            }
+            history_entry = {
+                "id": pkg_id,
+                "range": outcome["range"],
+                "mod": outcome["mod"],
+                "fmt": outcome["format"],
+                "t": generated_at,
+                "by": actor_uid,
+            }
+            if (
+                "governance" not in self.non_durable
+                and "governance_export" not in self.non_durable
+            ):
+                self.governance["evidencePackages"].insert(0, history_entry)
+            if (
+                "governance" not in self.drop_audit
+                and "governance_export" not in self.drop_audit
+            ):
+                self.governance["auditRows"].insert(
+                    0,
+                    {
+                        "id": f"AUD-GOV-EXP-{ordinal:02d}",
+                        "category": "export",
+                        "timestamp": generated_at,
+                        "actor": actor_uid,
+                        "action": outcome["audit_action"],
+                        "module": "Govern",
+                        "entityRef": pkg_id,
+                        "summary": outcome["audit_summary"],
+                        "correlationId": corr,
+                    },
+                )
+            return Resp(200, {"package": record, "correlation_id": corr})
+
         self.route("GET", rf"{v1}/operator/governance/snapshot", snapshot)
+        self.route("GET", rf"{v1}/operator/governance/evidence-packages", list_evidence_packages)
         self.route("POST", rf"{v1}/operator/governance/decisions", decision)
+        self.route("POST", rf"{v1}/operator/governance/evidence-package", export_evidence_package)
 
         # franchise ----------------------------------------------------------
         def own_store(ctx: Ctx) -> Resp:
@@ -1588,7 +1695,18 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
         "decision": {
             "action": "approve",
             "body": {"action": "approve", "reason": "Within approved band"},
-        }
+        },
+        "export_evidence_package": {
+            "action": "export",
+            "body": {
+                "dateFrom": "2026-06-01",
+                "dateTo": "2026-07-03",
+                "modules": ["Store Ops", "Growth", "Network"],
+                "contents": ["Audit Trail", "Decision Log"],
+                "format": "PDF",
+                "retentionPolicy": "7 天簽章 URL，actor 欄位遮罩",
+            },
+        },
     }
     scopes["governance"]["approval_ref"] = "GOV-CAB-2026-77"
     scopes["franchise"]["writes"] = {
@@ -3951,7 +4069,13 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
 
 
 @pytest.mark.parametrize("action,reason", [("approve", "Offline scoped approval"), ("return", "Offline scoped return justification"), ("reject", "Offline scoped reject justification")])
-def test_runner_matches_actual_governance_http_decision_audit(action: str, reason: str) -> None:
+@pytest.mark.parametrize(
+    "exporter_account",
+    ["governance.auditor", "governance.compliance"],
+)
+def test_runner_matches_actual_governance_http_decision_audit(
+    action: str, reason: str, exporter_account: str
+) -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -3973,44 +4097,256 @@ def test_runner_matches_actual_governance_http_decision_audit(action: str, reaso
         service,
         require_view_permission_fn=require_operator_permission(),
         require_decision_permission_fn=require_operator_permission("intervention", Action.APPROVE),
+        require_export_permission_fn=require_operator_permission("audit", Action.EXPORT),
     ), prefix="/api/v1/operator")
-    client = TestClient(app, headers={
-        "x-subject-id": account_id("governance.lead"), "x-roles": "operations_manager",
-        "x-tenant-id": TENANT, "x-operator-role": "ops-lead",
-    })
+    client = TestClient(app)
 
     class RealGovernanceWeb(BusinessWeb):
         def __init__(self) -> None:
             super().__init__()
             self.governance = service.snapshot()
+            self.decision_export_status: int | None = None
 
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
             response = super().request(method, path, **kwargs)
-            if method == "POST" and path.endswith("/governance/decisions") and response.status == 200:
-                written = client.post(path, json=kwargs["body"], headers={
-                    "x-correlation-id": kwargs["headers"]["x-correlation-id"],
-                    "idempotency-key": kwargs["headers"]["idempotency-key"],
-                })
-                assert written.status_code == 200, written.text
-                self.governance = client.get("/api/v1/operator/governance/snapshot").json()
-                return Resp(written.status_code, written.json())
+            bare = urllib.parse.urlsplit(path).path
+            if bare.startswith("/api/v1/operator/governance/"):
+                headers = {str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()}
+                cookie = headers.get("cookie", "")
+                actor = cookie.split("odp_session=sess-", 1)[1] if "odp_session=sess-" in cookie else ""
+                if actor:
+                    req_headers = {
+                        "x-subject-id": account_id(actor),
+                        "x-roles": ",".join(sorted(ACCOUNTS[actor])),
+                        "x-tenant-id": TENANT,
+                        "x-operator-role": headers.get("x-operator-role", ""),
+                        "x-correlation-id": headers.get("x-correlation-id", "offline"),
+                    }
+                    if headers.get("idempotency-key"):
+                        req_headers["idempotency-key"] = headers["idempotency-key"]
+                    real = client.request(
+                        method,
+                        path,
+                        json=kwargs.get("body") if method == "POST" else None,
+                        headers=req_headers,
+                    )
+                    if method == "POST" and bare.endswith("/evidence-package") and actor == "governance.lead":
+                        self.decision_export_status = real.status_code
+                    if real.status_code == 200:
+                        self.governance = service.snapshot()
+                    return Resp(real.status_code, real.json())
             return response
 
     scope = scope_document()
     entry = scope["journeys"]["governance"]
+    entry["actors"]["exporter"] = exporter_account
+    entry["account_ids"]["exporter"] = account_id(exporter_account)
     entry["records"]["approval_id"] = original["id"]
     entry["writes"]["decision"] = {"action": action, "body": {"action": action, "reason": reason}}
-    receipt, _, _ = run(web=RealGovernanceWeb(), scope=scope, selection=["governance"])
+    env = credential_env()
+    exp_prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+    env[f"{exp_prefix}_USERNAME"] = exporter_account
+    env[f"{exp_prefix}_PASSWORD"] = password_for(exporter_account)
+    web = RealGovernanceWeb()
+    receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
     result = receipt["journeys"]["governance"]
-    assert result["status"] == "PASSED"
+    assert web.decision_export_status == 403
+    assert result["status"] == "PASSED", result["first_failure"]
+    assert result["negative_probes"]["decision_role_export_denied"] is True
     actual = service.snapshot()
     row = next(item for item in actual["decisions"] if item["id"] == result["captured"]["decision_id"])
     assert row["actor"] == entry["account_ids"]["primary"]
     assert row["approvalId"] == original["id"]
     assert row["finalDecision"] == {"approve": "Approved", "return": "Returned", "reject": "Rejected"}[action]
     assert row["reason"] == reason
+    pkg_id = result["captured"]["evidence_package_id"]
+    assert any(item["id"] == pkg_id and item["by"] == entry["account_ids"]["exporter"] for item in actual["evidencePackages"])
     assert any(item["id"] == result["captured"]["governance_audit_id"] for item in actual["auditRows"])
+    assert any(item["id"] == result["captured"]["governance_export_audit_id"] and item["entityRef"] == pkg_id for item in actual["auditRows"])
     assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], result) == []
+
+
+def test_reproduce_1891_governance_export_403_has_zero_side_effects_and_keeps_api_rbac() -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from apps.api.app.routes.operator_modules.governance import create_governance_sub_router
+    from apps.api.oday_api.security.dependencies import require_operator_permission
+    from modules.opsboard.application.governance import GovernanceService
+    from shared.auth import Action
+
+    service = GovernanceService()
+    before = service.snapshot()
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def offline_correlation(request: Any, call_next: Any) -> Any:
+        request.state.correlation_id = request.headers.get("x-correlation-id", "offline")
+        return await call_next(request)
+
+    app.include_router(
+        create_governance_sub_router(
+            service,
+            require_view_permission_fn=require_operator_permission(),
+            require_decision_permission_fn=require_operator_permission("intervention", Action.APPROVE),
+            require_export_permission_fn=require_operator_permission("audit", Action.EXPORT),
+        ),
+        prefix="/api/v1/operator",
+    )
+    client = TestClient(app)
+    body = journey_scopes()["governance"]["writes"]["export_evidence_package"]["body"]
+    for label, roles, op_role in (
+        ("ops-mgr", "operations_manager", "ops-lead"),
+        ("exec", "executive", "ops-lead"),
+        ("bare-compliance", "compliance_officer", "pm-audit"),
+    ):
+        resp = client.post(
+            "/api/v1/operator/governance/evidence-package",
+            json=body,
+            headers={
+                "x-subject-id": account_id(label),
+                "x-roles": roles,
+                "x-tenant-id": TENANT,
+                "x-operator-role": op_role,
+                "x-correlation-id": f"corr-denied-{label}",
+                "idempotency-key": f"idem-denied-{label}",
+            },
+        )
+        assert resp.status_code == 403, (label, resp.status_code, resp.text)
+        assert service.snapshot()["evidencePackages"] == before["evidencePackages"]
+        assert service.snapshot()["auditRows"] == before["auditRows"]
+
+
+def test_governance_export_role_and_scope_failures_block_before_any_write() -> None:
+    spec = bj.JOURNEYS_BY_ID["governance"]
+    # 1. Missing exporter slot in scope
+    scope = scope_document()
+    scope["journeys"]["governance"]["actors"].pop("exporter")
+    scope["journeys"]["governance"]["account_ids"].pop("exporter")
+    receipt, web, _ = run(scope=scope, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    _zero_writes(receipt, web, "governance")
+
+    # 2. Missing exporter credentials
+    env = credential_env()
+    exp_prefix = spec.env_prefix("exporter")
+    env.pop(f"{exp_prefix}_PASSWORD")
+    receipt, web, _ = run(environ=env, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    assert "preflight:exporter_credential" in blockers(receipt, "governance")
+    _zero_writes(receipt, web, "governance")
+
+    # 3. Duplicate exporter == primary
+    scope = scope_document()
+    scope["journeys"]["governance"]["actors"]["exporter"] = "governance.lead"
+    scope["journeys"]["governance"]["account_ids"]["exporter"] = account_id("governance.lead")
+    receipt, web, _ = run(scope=scope, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    _zero_writes(receipt, web, "governance")
+
+    # 4. Exporter holding decision role or wrong role or platform_admin
+    for bad_roles in (
+        frozenset({"operations_manager"}),
+        frozenset({"executive"}),
+        frozenset({"operations_manager", "auditor"}),
+        frozenset({"auditor", "platform_admin"}),
+    ):
+        web = BusinessWeb()
+        web.account_roles["governance.auditor"] = bad_roles
+        receipt, web, _ = run(web, selection=["governance"])
+        assert receipt["journeys"]["governance"]["status"] == "BLOCKED", bad_roles
+        assert blockers(receipt, "governance") == {"actor:exporter_authoritative_roles": "business-role"}
+        _zero_writes(receipt, web, "governance")
+
+    # 5. Primary decision actor also holding auditor violates separation
+    web = BusinessWeb()
+    web.account_roles["governance.lead"] = frozenset({"operations_manager", "auditor"})
+    receipt, web, _ = run(web, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    assert blockers(receipt, "governance") == {"actor:primary_authoritative_roles": "business-role"}
+    _zero_writes(receipt, web, "governance")
+
+    # 6. Invalid export scope fields and actorName override
+    for mutate in (
+        lambda w: w.pop("export_evidence_package"),
+        lambda w: w["export_evidence_package"]["body"].update(dateFrom="2026-08-01", dateTo="2026-07-01"),
+        lambda w: w["export_evidence_package"]["body"].update(modules=[]),
+        lambda w: w["export_evidence_package"]["body"].update(contents=[]),
+        lambda w: w["export_evidence_package"]["body"].update(format=""),
+        lambda w: w["export_evidence_package"]["body"].update(retentionPolicy="  "),
+        lambda w: w["export_evidence_package"]["body"].update(actorName="forged-actor"),
+    ):
+        scope = scope_document()
+        mutate(scope["journeys"]["governance"]["writes"])
+        receipt, web, _ = run(scope=scope, selection=["governance"])
+        assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+        _zero_writes(receipt, web, "governance")
+
+
+def test_governance_decision_role_export_allowed_or_side_effect_fails_probe() -> None:
+    web = BusinessWeb()
+    web.open_rbac.add("governance_export")
+    receipt, _, _ = run(web, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "FAILED"
+    assert blockers(receipt, "governance") == {"negative:decision_role_export_denied": "authorization"}
+    assert receipt["journeys"]["governance"]["negative_probes"]["decision_role_export_denied"] is False
+
+    class SideEffectOn403Web(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "POST"
+                and urllib.parse.urlsplit(path).path.endswith("/evidence-package")
+                and resp.status == 403
+            ):
+                self.governance["evidencePackages"].insert(
+                    0,
+                    {"id": "EVD-SIDE-EFFECT", "range": "2026-06-01 – 2026-07-03", "mod": "Store Ops", "fmt": "PDF", "t": "2026-10-08 07:00", "by": account_id("governance.lead")},
+                )
+            return resp
+
+    receipt2, _, _ = run(SideEffectOn403Web(), selection=["governance"])
+    assert receipt2["journeys"]["governance"]["status"] == "FAILED"
+    assert blockers(receipt2, "governance") == {"negative:decision_role_export_denied": "authorization"}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["non_durable_export", "drop_export_audit", "packages_count_mismatch", "foreign_tenant_packages", "foreign_tenant_export_resp", "tamper_export_audit_summary"],
+)
+def test_governance_export_readback_tenant_and_audit_defects_fail(fault: str) -> None:
+    class FaultyWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            if fault == "packages_count_mismatch" and method == "GET" and bare.endswith("/evidence-packages") and self.governance["evidencePackages"]:
+                resp.payload["count"] = 0
+            elif fault == "foreign_tenant_packages" and method == "GET" and bare.endswith("/evidence-packages"):
+                resp.payload["tenant_id"] = FOREIGN_TENANT
+            elif fault == "foreign_tenant_export_resp" and method == "POST" and bare.endswith("/evidence-package") and resp.status == 200:
+                resp.payload["tenant_id"] = FOREIGN_TENANT
+            elif fault == "tamper_export_audit_summary" and method == "POST" and bare.endswith("/evidence-package") and resp.status == 200:
+                self.governance["auditRows"][0]["summary"] = "tampered summary"
+            return resp
+
+    web = FaultyWeb()
+    if fault == "non_durable_export":
+        web.non_durable.add("governance_export")
+    elif fault == "drop_export_audit":
+        web.drop_audit.add("governance_export")
+    receipt, _, _ = run(web, selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (fault, entry["first_failure"])
+    if fault == "foreign_tenant_packages":
+        assert "tenant-isolation" in blockers(receipt, "governance").values()
+    elif fault == "foreign_tenant_export_resp":
+        assert blockers(receipt, "governance") == {"write:export_evidence_package:metadata": "tenant-isolation"}
+    elif fault == "non_durable_export":
+        assert "readback:governance_written_export" in blockers(receipt, "governance")
+    elif fault in {"drop_export_audit", "tamper_export_audit_summary"}:
+        assert "audit:export_evidence_package" in blockers(receipt, "governance")
+    else:
+        assert "readback:exporter_evidence_packages" in blockers(receipt, "governance")
 
 
 @pytest.mark.parametrize("fault", ["status", "replacement", "finalDecision", "reason", "actor", "approvalId", "auditActor", "auditAction", "auditReason", "auditTarget", "auditCorrelation"])
@@ -4739,6 +5075,7 @@ def simulated_six_journey_inputs() -> tuple[dict[str, Any], dict[str, str], bj.I
         **SIMULATED_SEVEN_ACTORS,
         "sim-marketing-mgr": (["marketing_manager"], []),
         "sim-exec-planner": (["executive"], ["RB-801"]),
+        "sim-auditor": (["auditor"], []),
     }
     users: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
@@ -4765,7 +5102,11 @@ def simulated_six_journey_inputs() -> tuple[dict[str, Any], dict[str, str], bj.I
             "approver": "sim-exec-approver",
             "denied": "sim-pricing-mgr",
         },
-        "governance": {"primary": "sim-ops-mgr", "denied": "sim-expansion-user"},
+        "governance": {
+            "primary": "sim-ops-mgr",
+            "exporter": "sim-auditor",
+            "denied": "sim-expansion-user",
+        },
         "franchise": {"primary": "sim-franchisee-s1", "denied": "sim-ops-mgr"},
         "intake": {"primary": "sim-site-reviewer", "denied": "sim-pricing-mgr"},
     }
@@ -4877,6 +5218,28 @@ def test_simulated_six_journeys_verify_spec_actors_with_supplemental_slot_fixtur
         assert row["requests"]["worker_or_provider_triggers"] == 0
         assert row["requests"]["auth_requests"] == 0
         assert row["requests"]["reads"] == 0
+        if jid == "governance":
+            assert blockers(receipt, jid) == {
+                "preflight:simulated_isolation": "release",
+                "preflight:simulated_tenant": "scope-authorization",
+                "actor:exporter_invitation_provenance": "business-role",
+                "actor:exporter_store_scope": "scope-authorization",
+                "preflight:business_invitation": "business-role",
+                "preflight:business_store_scope": "scope-authorization",
+            }
+            checks = {c["name"]: c for c in row["checks"]}
+            inv_map = row["actor"]["invitation_provenance"]
+            assert set(inv_map) == set(spec.actors)
+            for slot in ("primary", "denied"):
+                assert checks[f"actor:{slot}_invitation_provenance"]["ok"] is True
+                assert checks[f"actor:{slot}_store_scope"]["ok"] is True
+                assert inv_map[slot]["status"] == "VERIFIED"
+            assert checks["actor:exporter_invitation_provenance"]["ok"] is False
+            assert checks["actor:exporter_store_scope"]["ok"] is False
+            assert checks["preflight:business_store_scope"]["ok"] is False
+            assert "disallowed_business_role" in inv_map["exporter"]["failures"]
+            assert inv_map["exporter"]["status"] == "FAILED"
+            continue
         assert blockers(receipt, jid) == {
             "preflight:simulated_isolation": "release",
             "preflight:simulated_tenant": "scope-authorization",

@@ -6214,7 +6214,7 @@ def test_runner_authorizations_are_what_the_product_records() -> None:
                 # expansion_user adds the listing grants some single roles lack.
                 roles = ",".join([*sorted(spec.actor_roles[step.actor]), "expansion_user"])
                 path, recorded = _recorded_decisions(
-                    client, log, step, variables, roles, spec.operator_role
+                    client, log, step, variables, roles, spec.operator_role_for(step.actor)
                 )
                 expected = bj.expected_authorization(step, action)
                 assert ("allow", *expected) in recorded, (spec.journey_id, step.name, action, recorded)
@@ -6223,7 +6223,7 @@ def test_runner_authorizations_are_what_the_product_records() -> None:
         if "approver" in spec.granted_actors:
             assert spec.readback.path == spec.read.path
             assert spec.readback.authorization == spec.read.authorization
-    assert len(seen) == 6 + 2 + 9  # reads, extra reads, writes
+    assert len(seen) == 6 + 3 + 10  # reads, extra reads, writes
 
 
 def test_policy_probe_authorization_is_what_the_product_records() -> None:
@@ -7532,6 +7532,12 @@ _WRITE_REPLIES = [
     ("operations", "/api/v1/operator/store-ops/issues/", "idempotentReplay", "write:transition"),
     ("growth", "/api/v1/priceops/plans/", "idempotent_replay", "write:price_action"),
     ("governance", "/api/v1/operator/governance/decisions", "idempotentReplay", "write:decision"),
+    (
+        "governance",
+        "/api/v1/operator/governance/evidence-package",
+        "idempotentReplay",
+        "write:export_evidence_package",
+    ),
     ("franchise", "/api/v1/operator/shell/franchisee/reports", "idempotentReplay", "write:report"),
 ]
 
@@ -7751,6 +7757,7 @@ _HISTORIES = [
     ("expansion", "scenario", "status_history", "read:operator_solve_binding"),
     ("governance", "governance", "decisions", "read:governance_history"),
     ("governance", "governance", "auditRows", "read:governance_history"),
+    ("governance", "governance", "evidencePackages", "read:governance_history"),
     ("franchise", "store", "reports", "read:read_own_store:scope_binding"),
 ]
 
@@ -7785,7 +7792,8 @@ def test_issue_without_a_history_yet_is_admitted(key: str) -> None:
     [("operations", "issue.workflowRecords"), ("operations", "issue.outcomeReviews"),
      ("operations", "issue.replyReviews"), ("expansion", "approvals"),
      ("expansion", "status_history"), ("governance", "decisions"),
-     ("governance", "auditRows"), ("intake", "auditEvents")],
+     ("governance", "auditRows"), ("governance", "evidencePackages"),
+     ("intake", "auditEvents")],
 )
 @pytest.mark.parametrize("row", [None, "broken"])
 def test_receipt_with_an_unreadable_prior_history_is_refused(
@@ -7989,6 +7997,13 @@ def test_resealed_expansion_submitted_approvals_must_be_clean_and_distinct(fault
             lambda p: p["auditRows"].append(None),
         ),
         (
+            "governance",
+            "GET",
+            "/api/v1/operator/governance/snapshot",
+            lambda p: bool(p["evidencePackages"]),
+            lambda p: p["evidencePackages"].append(None),
+        ),
+        (
             "intake",
             "GET",
             "/api/v1/operator/network-listings/intake/LI-6001",
@@ -8022,6 +8037,7 @@ def test_post_write_readback_with_null_history_row_is_refused(
         ("expansion", "status_history"),
         ("governance", "decisions"),
         ("governance", "auditRows"),
+        ("governance", "evidencePackages"),
         ("intake", "auditEvents"),
         ("operations", "issue.replyReviews"),
     ],
@@ -8816,6 +8832,21 @@ def test_simulated_seven_role_invitation_verification_cannot_claim_full_acceptan
     assert receipt["summary"]["full_acceptance_eligible"] is False
     for jid in fixtures.bj.JOURNEY_IDS:
         row = receipt["journeys"][jid]
+        if jid == "governance":
+            assert fixtures.blockers(receipt, jid) == {
+                "preflight:simulated_isolation": "release",
+                "preflight:simulated_tenant": "scope-authorization",
+                "actor:exporter_invitation_provenance": "business-role",
+                "actor:exporter_store_scope": "scope-authorization",
+                "preflight:business_invitation": "business-role",
+                "preflight:business_store_scope": "scope-authorization",
+            }
+            for slot in ("primary", "denied"):
+                assert row["actor"]["invitation_provenance"][slot]["status"] == "VERIFIED"
+                assert row["actor"]["invitation_provenance"][slot]["evidence_class"] == "SIMULATED"
+            assert row["actor"]["invitation_provenance"]["exporter"]["status"] == "FAILED"
+            assert "disallowed_business_role" in row["actor"]["invitation_provenance"]["exporter"]["failures"]
+            continue
         assert fixtures.blockers(receipt, jid) == {
             "preflight:simulated_isolation": "release",
             "preflight:simulated_tenant": "scope-authorization",
@@ -8843,3 +8874,116 @@ def test_simulated_seven_role_invitation_verification_cannot_claim_full_acceptan
     forged_report = fixtures.gate_report(forged)
     assert forged_report["full_acceptance"]["status"] == "BLOCKED"
     assert forged_report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
+    receipt, _, _ = fixtures.run()
+    gov = receipt["journeys"]["governance"]
+    gov["actor"]["subjects"].pop("exporter")
+    gov["actor"]["account_ids"].pop("exporter")
+    gov["actor"]["verified_business_roles"].pop("exporter")
+    gov["actor"]["verified_grants"].pop("exporter")
+    gov["scope"]["actors"].pop("exporter")
+    gov["scope"]["account_ids"].pop("exporter")
+    gov["scope"]["authorized_actions"].pop("export_evidence_package")
+    gov["scope"]["authorized_outcomes"].pop("governance_export")
+    gov["before"]["state"].pop("evidencePackages")
+    gov["after"]["state"].pop("evidencePackages")
+    gov["captured"].pop("evidence_package_id")
+    gov["captured"].pop("governance_export_audit_id")
+    gov["captured"].pop("exporter_read")
+    gov["captured"].pop("exporter_readback")
+    gov["correlation_ids"].pop("export_evidence_package")
+    gov["write_readbacks"].pop("export_evidence_package")
+    gov["audit_refs"] = [ref for ref in gov["audit_refs"] if ref["write"] == "decision"]
+    gov["negative_probes"].pop("decision_role_export_denied")
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:governance"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "evidence_package_id",
+        "governance_export_audit_id",
+        "exporter_read",
+        "exporter_readback",
+        "pkg_by",
+        "pkg_range",
+        "pkg_mod",
+        "pkg_fmt",
+        "pkg_id",
+        "export_audit_summary",
+        "export_audit_ref",
+        "decision_role_export_denied",
+        "governance_export_outcome",
+    ],
+)
+def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    gov = receipt["journeys"]["governance"]
+    if fault in {"evidence_package_id", "governance_export_audit_id", "exporter_read", "exporter_readback"}:
+        gov["captured"].pop(fault)
+    elif fault == "pkg_by":
+        gov["after"]["state"]["evidencePackages"][0]["by"] = gov["scope"]["account_ids"]["primary"]
+    elif fault == "pkg_range":
+        gov["after"]["state"]["evidencePackages"][0]["range"] = "1999-01-01 – 1999-01-02"
+    elif fault == "pkg_mod":
+        gov["after"]["state"]["evidencePackages"][0]["mod"] = "Tampered"
+    elif fault == "pkg_fmt":
+        gov["after"]["state"]["evidencePackages"][0]["fmt"] = "CSV"
+    elif fault == "pkg_id":
+        gov["after"]["state"]["evidencePackages"][0]["id"] = "EVD-OTHER"
+    elif fault == "export_audit_summary":
+        export_audit = next(r for r in gov["after"]["state"]["auditRows"] if r["category"] == "export")
+        export_audit["summary"] = "tampered"
+    elif fault == "export_audit_ref":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["event_id"] = "unrelated"
+    elif fault == "decision_role_export_denied":
+        gov["negative_probes"]["decision_role_export_denied"] = False
+    else:
+        gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "CSV"
+    _resealed_refusal(receipt, "governance")
+
+
+def test_governance_preserves_existing_evidence_package_history_and_refuses_replacement() -> None:
+    prior = {
+        "id": "EVD-2026-0705-01",
+        "range": "2026-05-01 – 2026-05-31",
+        "mod": "Store Ops",
+        "fmt": "PDF",
+        "t": "2026-06-01 09:00",
+        "by": "prior-auditor",
+    }
+    web = fixtures.BusinessWeb()
+    web.governance["evidencePackages"] = [deepcopy(prior)]
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+    gov = receipt["journeys"]["governance"]
+    after_pkgs = gov["after"]["state"]["evidencePackages"]
+    assert len(after_pkgs) == 2
+    assert after_pkgs[1] == prior
+    assert after_pkgs[0]["id"] == gov["captured"]["evidence_package_id"]
+    assert after_pkgs[0]["id"] != prior["id"]
+
+    # Replacing or dropping prior history fails both runner and gate.
+    class DropPriorHistoryWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "POST"
+                and path == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                self.governance["evidencePackages"] = [self.governance["evidencePackages"][0]]
+            return resp
+
+    bad_web = DropPriorHistoryWeb()
+    bad_web.governance["evidencePackages"] = [deepcopy(prior)]
+    bad_receipt, _, _ = fixtures.run(bad_web)
+    _assert_only_journey_fails(bad_receipt, "governance", "readback:governance_written_export")
