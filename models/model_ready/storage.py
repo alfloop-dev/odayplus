@@ -46,6 +46,14 @@ class ModelReadyInventory:
     test_row_count: int = 0
     tenant_count: int = 0
     source_snapshot_count: int = 0
+    # Same view_name/version only. None means the guarded stats query did not run.
+    # total = eligible + ineligible (FALSE) + unknown eligibility (NULL).
+    # eligible = labeled + eligible_unlabeled; label absence on excluded rows
+    # is not counted again as an independent exclusion.
+    total_row_count: int | None = None
+    ineligible_row_count: int | None = None
+    unknown_eligibility_row_count: int | None = None
+    eligible_unlabeled_row_count: int | None = None
 
     @property
     def ready(self) -> bool:
@@ -78,6 +86,10 @@ class ModelReadyInventory:
             "test_row_count": self.test_row_count,
             "tenant_count": self.tenant_count,
             "source_snapshot_count": self.source_snapshot_count,
+            "total_row_count": self.total_row_count,
+            "ineligible_row_count": self.ineligible_row_count,
+            "unknown_eligibility_row_count": self.unknown_eligibility_row_count,
+            "eligible_unlabeled_row_count": self.eligible_unlabeled_row_count,
             "ready": self.ready,
         }
 
@@ -227,23 +239,28 @@ class PostgresModelReadySource:
         )
         stats = (
             self.client.query_one(
-                f"WITH eligible AS ("
+                f"WITH scoped AS MATERIALIZED ("
                 f"SELECT {spec.temporal_column} AS observed_at, {tenant_projection}, "
-                f"source_snapshot_ids, ntile(5) OVER ("
-                f"ORDER BY {spec.temporal_column}, entity_id"
-                f") AS temporal_fifth "
+                f"entity_id, source_snapshot_ids, is_training_eligible, "
+                f"{spec.label_column} IS NOT NULL AS has_label "
                 f"FROM {spec.relation} "
-                f"WHERE view_name = ? AND view_version = ? "
-                f"AND is_training_eligible = true "
-                f"AND {spec.label_column} IS NOT NULL"
+                f"WHERE view_name = ? AND view_version = ?"
+                f"), scoped_stats AS ("
+                f"SELECT count(*) AS total_count, "
+                f"count(*) FILTER (WHERE is_training_eligible IS TRUE) AS eligible_count, "
+                f"count(*) FILTER (WHERE is_training_eligible IS FALSE) AS ineligible_count, "
+                f"count(*) FILTER (WHERE is_training_eligible IS NULL) AS unknown_eligibility_count, "
+                f"count(*) FILTER (WHERE is_training_eligible IS TRUE AND NOT has_label) "
+                f"AS eligible_unlabeled_count FROM scoped"
+                f"), eligible AS ("
+                f"SELECT observed_at, tenant_id, source_snapshot_ids, ntile(5) OVER ("
+                f"ORDER BY observed_at, entity_id) AS temporal_fifth "
+                f"FROM scoped WHERE is_training_eligible = true AND has_label"
                 f"), source_ids AS ("
                 f"SELECT DISTINCT unnest(source_snapshot_ids) AS source_snapshot_id "
                 f"FROM eligible"
-                f") SELECT "
-                f"(SELECT count(*) FROM {spec.relation} "
-                f"WHERE view_name = ? AND view_version = ? "
-                f"AND is_training_eligible = true) AS eligible_count, "
-                f"count(*) AS labeled_count, "
+                f") SELECT scoped_stats.*, labeled_stats.* FROM scoped_stats CROSS JOIN ("
+                f"SELECT count(*) AS labeled_count, "
                 f"count(*) FILTER (WHERE temporal_fifth <= 3) AS train_count, "
                 f"count(*) FILTER (WHERE temporal_fifth = 4) AS validation_count, "
                 f"count(*) FILTER (WHERE temporal_fifth = 5) AS test_count, "
@@ -251,13 +268,8 @@ class PostgresModelReadySource:
                 f"(SELECT count(*) FROM source_ids) AS source_snapshot_count, "
                 f"min(observed_at) AS temporal_min, "
                 f"max(observed_at) AS temporal_max "
-                f"FROM eligible",
-                (
-                    relation,
-                    spec.expected_view_version,
-                    relation,
-                    spec.expected_view_version,
-                ),
+                f"FROM eligible) AS labeled_stats",
+                (relation, spec.expected_view_version),
             )
             or {}
         )
@@ -280,6 +292,14 @@ class PostgresModelReadySource:
             test_row_count=int(stats.get("test_count") or 0),
             tenant_count=int(stats.get("tenant_count") or 0),
             source_snapshot_count=int(stats.get("source_snapshot_count") or 0),
+            total_row_count=int(stats["total_count"]) if "total_count" in stats else None,
+            ineligible_row_count=int(stats["ineligible_count"]) if "ineligible_count" in stats else None,
+            unknown_eligibility_row_count=(
+                int(stats["unknown_eligibility_count"]) if "unknown_eligibility_count" in stats else None
+            ),
+            eligible_unlabeled_row_count=(
+                int(stats["eligible_unlabeled_count"]) if "eligible_unlabeled_count" in stats else None
+            ),
         )
 
     def load(self, spec: ModelSpec, bounds: DataBounds) -> LoadedModelReadyRows:
