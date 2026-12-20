@@ -351,3 +351,78 @@ def test_current_release_record_does_not_authorize_release() -> None:
     )
     assert not authorized
     assert "conditional" in reason
+
+
+def _tier1_automated_payload(tmp_path: Path, release_sha: str = TEST_SHA, *, include_intake: bool = False) -> dict:
+    payload = valid_remote_visual_payload(tmp_path, release_sha)
+    payload["status"] = "automated_approved"
+    payload["automated_checks"] = {
+        "authenticated_business_role": True,
+        "console_errors": 0,
+        "horizontal_overflow_count": 0,
+    }
+    if not include_intake:
+        payload["routes"] = [r for r in payload["routes"] if r != "/intake/:intakeId"]
+        payload["screenshots"] = [s for s in payload["screenshots"] if s["route"] != "/intake/:intakeId"]
+        payload["na_routes"] = [
+            {"route": "/intake/:intakeId", "reason": "0 readable intake cases in Staging"}
+        ]
+    return payload
+
+
+def test_tier1_automated_approval_accepts_18_core_pngs_with_intake_na(tmp_path: Path) -> None:
+    payload = _tier1_automated_payload(tmp_path)
+    assert len(payload["screenshots"]) == 18
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps(payload), encoding="utf-8")
+    assert GATE.validate_remote_visual_approval(approval, expected_release_sha=TEST_SHA, tier="tier1") == []
+
+
+@pytest.mark.parametrize("mutator,expected", [
+    (lambda p: p.pop("automated_checks"), "automated_checks"),
+    (lambda p: p["automated_checks"].__setitem__("console_errors", 1), "console_errors"),
+    (lambda p: p["automated_checks"].__setitem__("horizontal_overflow_count", 1), "horizontal_overflow_count"),
+    (lambda p: p["automated_checks"].__setitem__("authenticated_business_role", False), "authenticated_business_role"),
+    (lambda p: p.__setitem__("na_routes", [{"route": "/operator", "reason": "core route"}]), "not eligible for N/A"),
+    (lambda p: p.__setitem__("na_routes", [{"route": "/intake/:intakeId", "reason": "  "}]), "non-empty reason"),
+])
+def test_tier1_automated_approval_enforces_checks_and_na_route_bounds(tmp_path: Path, mutator, expected: str) -> None:
+    payload = _tier1_automated_payload(tmp_path)
+    mutator(payload)
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps(payload), encoding="utf-8")
+    errors = GATE.validate_remote_visual_approval(approval, expected_release_sha=TEST_SHA, tier="tier1")
+    assert any(expected in error for error in errors), errors
+
+
+def test_tier2_rejects_automated_approved_and_na_routes_even_if_payload_claims_tier1(tmp_path: Path) -> None:
+    payload = _tier1_automated_payload(tmp_path)
+    payload["acceptance_tier"] = "tier1"
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps(payload), encoding="utf-8")
+    errors = GATE.validate_remote_visual_approval(approval, expected_release_sha=TEST_SHA, tier="tier2")
+    assert any("status must be approved" in error for error in errors), errors
+    assert any("na_routes are not permitted" in error for error in errors), errors
+
+
+def test_cli_require_go_tier1_skips_production_go_and_validates_visual_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    registry = json.loads(GATE.REGISTRY_PATH.read_text(encoding="utf-8"))
+    candidate_sha = registry["release"]["candidate_sha"]
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps(_tier1_automated_payload(tmp_path, candidate_sha)), encoding="utf-8")
+    go = tmp_path / "go.md"
+    go.write_text(_go_record("conditional go for staging", "pending-human"), encoding="utf-8")
+    monkeypatch.setattr(GATE, "REGISTRY_PATH", registry_path)
+    monkeypatch.setattr(GATE, "REMOTE_VISUAL_APPROVAL_PATH", approval)
+    monkeypatch.setattr(GATE, "RELEASE_GO_PATH", go)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--require-go", "--tier", "tier1", "--report"])
+    with pytest.raises(SystemExit) as result:
+        GATE.main()
+    output = capsys.readouterr().out
+    assert result.value.code == 0, output
+    assert "[SKIP] Tier tier1" in output
+    assert "[PASS] Package 10 authenticated Cloud Run visual approval is complete." in output

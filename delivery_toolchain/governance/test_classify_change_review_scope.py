@@ -101,3 +101,45 @@ def test_execution_control_evidence_with_product_path_requires_product_review() 
         ],
         "non_tooling_paths": ["services/order-service/main.py"],
     }
+
+
+def test_review_gate_auto_approves_non_high_risk_dev_product_paths() -> None:
+    manifest = scope.load_manifest()
+    result = scope.classify_review_gate(
+        [
+            "apps/web/features/growth/GrowthWorkspace.tsx",
+            "apps/web/src/lib/api/client.ts",
+        ],
+        manifest,
+    )
+    assert result["scope"] == "product_or_mixed"
+    assert result["review_gate_mode"] == "ci_verified_dev"
+    assert result["high_risk_paths"] == []
+
+
+def test_review_gate_requires_reviewer_for_high_risk_trust_boundary_paths() -> None:
+    manifest = scope.load_manifest()
+    result = scope.classify_review_gate(
+        [
+            "apps/web/features/growth/GrowthWorkspace.tsx",
+            "shared/auth/feature_flags.py",
+            ".github/branch-protection/policy.json",
+            "apps/api/oday_api/security/dependencies.py",
+        ],
+        manifest,
+    )
+    assert result["scope"] == "product_or_mixed"
+    assert result["review_gate_mode"] == "high_risk_product"
+    assert result["high_risk_paths"] == [
+        ".github/branch-protection/policy.json",
+        "apps/api/oday_api/security/dependencies.py",
+        "shared/auth/feature_flags.py",
+    ]
+
+
+def test_review_gate_fails_closed_on_empty_or_missing_high_risk_rules() -> None:
+    manifest = scope.load_manifest()
+    assert scope.classify_review_gate([], manifest)["review_gate_mode"] == "high_risk_product"
+    no_rules = scope.classify_review_gate(["apps/web/app/page.tsx"], manifest_fixture())
+    assert no_rules["review_gate_mode"] == "high_risk_product"
+    assert no_rules["high_risk_paths"] == ["apps/web/app/page.tsx"]
