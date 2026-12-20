@@ -1400,10 +1400,21 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
 
         self.assertEqual(task["status"], "review")
 
-        # 2. Reviewer reopens task to in_progress
+        # 2. Reviewer reopens task to in_progress; Orchestrator decides that reopen event.
         with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False):
             ai_status.command_reopen(self.state, ["REG-002", "Please fix XYZ"])
         self.assertEqual(task["status"], "in_progress")
+        reopen_ev = task["review_reopen_history"][-1]
+        with mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}, clear=False):
+            ai_status.command_note(
+                self.state,
+                [
+                    "REG-002",
+                    "Proceed with merged recovery",
+                    f"--event-id={reopen_ev['event_id']}",
+                    f"--event-version={reopen_ev['event_version']}",
+                ],
+            )
 
         # 3. Owner submits merged recovery for the same PR now merged
         pr_merged = {
@@ -3399,6 +3410,18 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
         self.run_as("Codex2", ai_status.command_reopen, [self.TASK_ID, "needs another look"], head=head)
         self.assertEqual(self.task["status"], "in_progress")
         self.assertEqual(self.task["review_submission"], submitted)
+        reopen_ev = self.task["review_reopen_history"][-1]
+        self.run_as(
+            "Orchestrator",
+            ai_status.command_note,
+            [
+                self.TASK_ID,
+                "Proceed with merged recovery",
+                f"--event-id={reopen_ev['event_id']}",
+                f"--event-version={reopen_ev['event_version']}",
+            ],
+            head=head,
+        )
 
         self.git("checkout", "-q", "dev")
         self.git("merge", "--no-ff", "-q", "-m", "Merge pull request #4300 (integration)", self.codex_commit)
@@ -3567,6 +3590,18 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
         )
         self.run_as("Codex2", ai_status.command_reopen, [self.TASK_ID, "needs another look"], head=head)
         self.assertEqual(self.task["status"], "in_progress")
+        reopen_ev = self.task["review_reopen_history"][-1]
+        self.run_as(
+            "Orchestrator",
+            ai_status.command_note,
+            [
+                self.TASK_ID,
+                "Proceed with resubmission",
+                f"--event-id={reopen_ev['event_id']}",
+                f"--event-version={reopen_ev['event_version']}",
+            ],
+            head=head,
+        )
 
         self.git("checkout", "-q", "dev")
         self.git("merge", "--no-ff", "-q", "-m", "Merge pull request #4300 (integration)", self.codex_commit)
@@ -3628,6 +3663,18 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
         self.task["reviewer"] = "Codex2"
         self.run_as("Codex2", ai_status.command_reopen, [self.TASK_ID, "one more look"], head=head)
         self.assertEqual(self.task["review_submission"], submitted)
+        reopen_ev2 = self.task["review_reopen_history"][-1]
+        self.run_as(
+            "Orchestrator",
+            ai_status.command_note,
+            [
+                self.TASK_ID,
+                "Proceed with merged recovery",
+                f"--event-id={reopen_ev2['event_id']}",
+                f"--event-version={reopen_ev2['event_version']}",
+            ],
+            head=head,
+        )
 
         # The unchanged head merges cleanly as `N`, and the branch is deleted.
         self.git("checkout", "-q", "dev")
@@ -15494,6 +15541,7 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             owner="Claude",
             reviewer="Codex",
             waiting_for="Orchestrator",
+            review_reopen_count=0,
             task_event_version=1,
             note_history=[{"ts": fixed_ts, "agent": "Codex", "type": "note", "task_id": "ODP-LEGACY-001", "message": "Legacy wait"}],
             review_churn_decision_event={
@@ -18293,6 +18341,414 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         ai_status.command_start(neg_state, ["ODP-OBL-001", "Must not clear"])
                 self.assertEqual(json.dumps(neg_state, sort_keys=True), before)
+                append_log.assert_not_called()
+
+    def test_undecided_native_reopen_blocks_all_transitions_and_review_gate(self) -> None:
+        """Round-18 P1 #1 unit: native reviewer reopen holds transitions and gate before churn tick."""
+        sha = "1" * 40
+        state = self._base_state(
+            status="review",
+            task_overrides={
+                "task_event_version": 0,
+                "review_reopen_count": 0,
+                "review_reopen_history": [],
+                "approved_head": None,
+            },
+        )
+        state["tasks"][0].pop("approved_head", None)
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T08:00:00Z"),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_reopen(state, ["ODP-OBL-001", "Round 1 defect", "--reason=review_finding"])
+        ev1 = state["tasks"][0]["review_reopen_history"][-1]
+        self.assertEqual(ev1["event_version"], 1)
+
+        def _assert_blocked(cur_state: dict[str, Any], *, expected_ver: int) -> None:
+            pattern = f"undecided reopen event v{expected_ver}"
+            # re_review, submit_review, handoff
+            for actor, fn, fn_args in (
+                ("Codex", ai_status.command_re_review, ["ODP-OBL-001", "Try re_review"]),
+                ("Codex", ai_status.command_submit_review, ["ODP-OBL-001", "1950", "Try submit"]),
+                ("Codex", ai_status.command_handoff, ["ODP-OBL-001", "Claude", "Try handoff"]),
+            ):
+                snap = copy.deepcopy(cur_state)
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": actor}, clear=False),
+                    mock.patch.object(ai_status, "append_log"),
+                ):
+                    with self.assertRaisesRegex(SystemExit, pattern):
+                        fn(cur_state, fn_args)
+                self.assertEqual(cur_state, snap)
+
+            # approve (in review)
+            rev_state = copy.deepcopy(cur_state)
+            rev_state["tasks"][0]["status"] = "review"
+            rev_snap = copy.deepcopy(rev_state)
+            with (
+                mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False),
+                mock.patch.object(ai_status, "role_provider_assignment_block_reason", return_value=None),
+                mock.patch.object(ai_status, "review_independence_block_reason", return_value=None),
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
+                mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+                mock.patch.object(ai_status, "append_log"),
+            ):
+                with self.assertRaisesRegex(SystemExit, pattern):
+                    ai_status.command_approve(rev_state, ["ODP-OBL-001", "Try approve"])
+            self.assertEqual(rev_state, rev_snap)
+
+            # done (in review_approved) + task_review_gate + payload
+            app_state = copy.deepcopy(cur_state)
+            app_state["tasks"][0]["status"] = "review_approved"
+            app_state["tasks"][0]["approved_head"] = sha
+            app_snap = copy.deepcopy(app_state)
+            with (
+                mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+                mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                mock.patch.object(ai_status, "append_log"),
+            ):
+                with self.assertRaisesRegex(SystemExit, pattern):
+                    ai_status.command_done(app_state, ["ODP-OBL-001", "Try done"])
+            self.assertEqual(app_state, app_snap)
+            self.assertIn(
+                pattern,
+                ai_status.task_review_gate_obligation_hold_reason(app_state["tasks"][0], state=app_state) or "",
+            )
+            with (
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                mock.patch.object(ai_status, "task_repository_slug_safe", return_value="alfloop-dev/odayplus"),
+            ):
+                payload = ai_status.task_review_status_payload(
+                    app_state["tasks"][0], "review_approved", state=app_state
+                )
+            self.assertEqual(payload["state"], "pending")
+
+        _assert_blocked(state, expected_ver=1)
+
+        # Flagless Orchestrator note and non-Orchestrator binding attempt cannot clear ev1.
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T08:01:00Z"),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_note(state, ["ODP-OBL-001", "Flagless note"])
+        _assert_blocked(state, expected_ver=1)
+
+        with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False):
+            with self.assertRaisesRegex(SystemExit, "Only Orchestrator can bind"):
+                ai_status.command_note(
+                    state,
+                    [
+                        "ODP-OBL-001",
+                        "Unauthorized binding",
+                        f"--event-id={ev1['event_id']}",
+                        f"--event-version={ev1['event_version']}",
+                    ],
+                )
+        _assert_blocked(state, expected_ver=1)
+
+        # Explicit Orchestrator decision clears ev1 so re_review, approve, and gate succeed.
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T08:02:00Z"),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_note(
+                state,
+                [
+                    "ODP-OBL-001",
+                    "Adjudicated ev1",
+                    f"--event-id={ev1['event_id']}",
+                    f"--event-version={ev1['event_version']}",
+                ],
+            )
+        self.assertIsNone(
+            ai_status.task_review_gate_obligation_hold_reason(state["tasks"][0], state=state)
+        )
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T08:03:00Z"),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_re_review(state, ["ODP-OBL-001", "Fixed round 1"])
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False),
+            mock.patch.object(ai_status, "role_provider_assignment_block_reason", return_value=None),
+            mock.patch.object(ai_status, "review_independence_block_reason", return_value=None),
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+            mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
+            mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T08:04:00Z"),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_approve(state, ["ODP-OBL-001", "Approved round 1"])
+        with (
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+            mock.patch.object(ai_status, "task_repository_slug_safe", return_value="alfloop-dev/odayplus"),
+        ):
+            self.assertEqual(
+                ai_status.task_review_status_payload(
+                    state["tasks"][0], "review_approved", state=state
+                )["state"],
+                "success",
+            )
+
+        # Independent board obligation still blocks even after ev1 is decided.
+        indep = copy.deepcopy(state)
+        indep["blockers"].append(
+            {
+                "task_id": "ODP-OBL-001",
+                "owner": "Codex",
+                "waiting_for": "Human/Ops",
+                "message": "Waiting for manual sign-off",
+                "status": "open",
+            }
+        )
+        self.assertIsNotNone(
+            ai_status.task_review_gate_obligation_hold_reason(indep["tasks"][0], state=indep)
+        )
+
+        # Subsequent reviewer reopen (ev2) blocks all transitions and gate again immediately.
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T08:05:00Z"),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_reopen(state, ["ODP-OBL-001", "Round 2 defect", "--reason=review_finding"])
+        ev2 = state["tasks"][0]["review_reopen_history"][-1]
+        _assert_blocked(state, expected_ver=ev2["event_version"])
+
+    def test_legacy_candidate_exhaustion_continuation_issuance_coverage_and_refusals(self) -> None:
+        """Round-18 P1 #2 unit: exact origin/dev no-alt issuance, scoped coverage, and 8 refusals."""
+        v1_r1 = {
+            "event_schema_version": 1,
+            "event_id": "a" * 32,
+            "event_version": 1,
+            "task_id": "ODP-OBL-001",
+            "count": 1,
+            "at": "2026-12-20T01:00:00Z",
+            "by": "Claude",
+            "owner": "Gemini",
+            "message": "Round 1",
+            "reason": "review_finding",
+            "category": "substantive_review",
+            "is_churn": True,
+        }
+        v1_r2 = {
+            "event_schema_version": 1,
+            "event_id": "b" * 32,
+            "event_version": 2,
+            "task_id": "ODP-OBL-001",
+            "count": 2,
+            "at": "2026-12-20T02:00:00Z",
+            "by": "Claude",
+            "owner": "Codex",
+            "message": "Round 2",
+            "reason": "review_finding",
+            "category": "substantive_review",
+            "is_churn": True,
+        }
+
+        def _no_alt_state(**overrides: Any) -> dict[str, Any]:
+            extra_blockers = overrides.pop("blockers", [])
+            task_overrides = {
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "review_reopen_count": 2,
+                "review_churn_reassigned_at_count": 2,
+                "review_churn_previous_owner": "Codex",
+                "review_churn_last_reassigned_at": "2026-12-20T02:05:00Z",
+                "review_churn_epoch_failed_owners": ["Gemini", "Codex"],
+                "next": "Review churn fail-closed: no viable alternative owner available after 2 reviewer reopens.",
+                "task_event_version": 2,
+                "review_reopen_history": [copy.deepcopy(v1_r1), copy.deepcopy(v1_r2)],
+                **overrides,
+            }
+            state = self._base_state(
+                status="blocked",
+                waiting_for="Human/Ops",
+                blockers=extra_blockers,
+                task_overrides=task_overrides,
+            )
+            state["tasks"][0].pop("approved_head", None)
+            state["tasks"][0].pop("merge_route", None)
+            return state
+
+        # Positive: exact origin/dev no-alt wait issues covered_reopen_refs, validates, and scopes coverage.
+        state = _no_alt_state()
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T02:10:00Z"),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            ai_status.command_approve_continuation(
+                state,
+                ["ODP-OBL-001", "Authorize one recovery run", "2099-01-01T00:00:00Z", "nonce-no-alt-ok"],
+            )
+            issued = json.loads(out.getvalue())
+        task = state["tasks"][0]
+        self.assertEqual(
+            issued["covered_reopen_refs"],
+            [
+                {"event_schema_version": 1, "event_id": "a" * 32, "event_version": 1},
+                {"event_schema_version": 1, "event_id": "b" * 32, "event_version": 2},
+            ],
+        )
+        self.assertEqual(issued["review_churn_reassigned_at_count"], 2)
+        self.assertEqual(issued["review_churn_last_reassigned_at"], "2026-12-20T02:05:00Z")
+        self.assertEqual(issued["review_churn_previous_owner"], "Codex")
+        self.assertIsNone(ai_status.continuation_approval_validation_error(task, issued, state=state))
+
+        # Malformed bool review_churn_reassigned_at_count must be rejected.
+        self.assertIn(
+            "malformed",
+            ai_status.continuation_approval_validation_error(
+                task, dict(issued, review_churn_reassigned_at_count=True), state=state
+            )
+            or "",
+        )
+        # Empty covered_reopen_refs on no-alt approval without blocker must be rejected.
+        self.assertIn(
+            "same-round",
+            ai_status.continuation_approval_validation_error(
+                task, dict(issued, covered_reopen_refs=[]), state=state
+            )
+            or "",
+        )
+
+        # Once consumed, coverage includes ONLY rounds 1 and 2 (never notes, recovery reopens, or round 3).
+        consumed = dict(
+            issued,
+            status="consumed",
+            consumed_at="2026-12-20T02:11:00Z",
+            consumed_by="Orchestrator",
+            consumed_task_event_version=issued["task_event_version"],
+        )
+        task["human_continuation_approval_history"] = [consumed]
+        task.pop("human_continuation_approval", None)
+        cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
+        self.assertTrue(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id="a" * 32,
+                event_version=1,
+                is_churn_reopen=True,
+                reopen_count=1,
+                event_at=v1_r1["at"],
+            )
+        )
+        self.assertTrue(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id="b" * 32,
+                event_version=2,
+                is_churn_reopen=True,
+                reopen_count=2,
+                event_at=v1_r2["at"],
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="note",
+                event_id="b" * 32,
+                event_version=2,
+                is_churn_reopen=True,
+                reopen_count=2,
+                event_at=v1_r2["at"],
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id="c" * 32,
+                event_version=3,
+                is_churn_reopen=False,
+                reopen_count=2,
+                event_at="2026-12-20T02:04:00Z",
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id="d" * 32,
+                event_version=3,
+                is_churn_reopen=True,
+                reopen_count=3,
+                event_at="2026-12-20T02:20:00Z",
+            )
+        )
+
+        # 8 insufficient-evidence refusals: SystemExit, zero board mutation, zero nonce burn.
+        refusals = (
+            ("empty_history", dict(review_reopen_history=[])),
+            (
+                "recovery_only_history",
+                dict(
+                    review_reopen_history=[
+                        dict(
+                            v1_r2,
+                            reason="control_plane_recovery",
+                            category="control_plane_recovery",
+                            is_churn=False,
+                        )
+                    ]
+                ),
+            ),
+            ("missing_exact_round", dict(review_reopen_history=[copy.deepcopy(v1_r1)])),
+            (
+                "mismatched_round_owner",
+                dict(review_reopen_history=[copy.deepcopy(v1_r1), dict(v1_r2, owner="Gemini")]),
+            ),
+            (
+                "reopen_after_last_reassigned_at",
+                dict(
+                    review_reopen_history=[
+                        copy.deepcopy(v1_r1),
+                        dict(v1_r2, at="2026-12-20T02:06:00Z"),
+                    ]
+                ),
+            ),
+            ("malformed_last_reassigned_at", dict(review_churn_last_reassigned_at="not-a-timestamp")),
+            ("previous_owner_mismatch", dict(review_churn_previous_owner="Gemini")),
+            (
+                "unclassified_open_human_blocker",
+                dict(
+                    blockers=[
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "owner": "Codex",
+                            "waiting_for": "Human/Ops",
+                            "message": "等待客戶書面同意",
+                            "status": "open",
+                        }
+                    ]
+                ),
+            ),
+        )
+        for label, overrides in refusals:
+            with self.subTest(case=label):
+                neg_state = _no_alt_state(**overrides)
+                before = copy.deepcopy(neg_state)
+                nonce = f"nonce-refuse-{label}"
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                    mock.patch.object(ai_status, "append_log") as append_log,
+                ):
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_approve_continuation(
+                            neg_state,
+                            ["ODP-OBL-001", f"Must refuse {label}", "2099-01-01T00:00:00Z", nonce],
+                        )
+                self.assertEqual(neg_state, before)
+                self.assertNotIn(nonce, neg_state.get("human_continuation_approval_nonce_registry") or {})
                 append_log.assert_not_called()
 
 

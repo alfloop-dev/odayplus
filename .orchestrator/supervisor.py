@@ -4516,14 +4516,12 @@ def consume_human_continuation_approvals(
         has_static_gate = bool(
             runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
         )
-        undecided_v1, has_undecided_legacy = runtime_ai_status._task_undecided_events(
-            status, task, task_id
-        )
-        has_remaining_undecided = bool(undecided_v1) or has_undecided_legacy
-
         # The existing review-churn policy uses this checkpoint to avoid
         # re-escalating the same reopen epoch on every ready-dispatch tick.
-        # Do not advance past undecided reviewer reopens beyond the escalation epoch.
+        # Advance only to the consumed escalation epoch before checking
+        # remaining undecided events so the consumed legacy escalation itself
+        # is not mistaken for an unhandled reopen, while never advancing past
+        # undecided reviewer reopens beyond that epoch.
         try:
             escalated_count = max(
                 0,
@@ -4535,11 +4533,14 @@ def consume_human_continuation_approvals(
             )
         except (TypeError, ValueError):
             escalated_count = 0
-        if has_remaining_undecided:
-            checkpoint_target = escalated_count if escalated_count > 0 else reassigned_count
-        else:
-            checkpoint_target = escalated_count if escalated_count > 0 else reopen_count
-        task["review_churn_reassigned_at_count"] = max(reassigned_count, checkpoint_target)
+        if escalated_count > 0:
+            task["review_churn_reassigned_at_count"] = max(reassigned_count, escalated_count)
+        undecided_v1, has_undecided_legacy = runtime_ai_status._task_undecided_events(
+            status, task, task_id
+        )
+        has_remaining_undecided = bool(undecided_v1) or has_undecided_legacy
+        if not has_remaining_undecided and escalated_count == 0:
+            task["review_churn_reassigned_at_count"] = max(reassigned_count, reopen_count)
         task["review_churn_continuation_consumed_at"] = now
         task["review_churn_continuation_consumed_by"] = consumed.get("issued_by")
         task.pop("helper_execution_lease", None)
