@@ -8976,6 +8976,14 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "exporter_readback_foreign_ledger_digest_changed",
         "operator_packages_status_403",
         "operator_packages_reason_tampered",
+        "after_exports_foreign_tenant_id",
+        "after_exports_foreign_tenantId",
+        "after_op_packages_foreign_tenant_id",
+        "after_op_packages_foreign_tenantId",
+        "before_and_after_exports_foreign_tenant_id",
+        "before_and_after_op_packages_foreign_tenantId",
+        "foreign_exports_home_tenant_id",
+        "foreign_op_packages_home_tenantId",
     ],
 )
 def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
@@ -9081,6 +9089,78 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["exporter_readback"]["operator_packages_status"] = 403
     elif fault == "operator_packages_reason_tampered":
         gov["captured"]["exporter_readback"]["operator_packages"][0]["reason"] = "tampered"
+    elif fault == "after_exports_foreign_tenant_id":
+        gov["captured"]["exporter_readback"]["exports"][0]["tenant_id"] = fixtures.FOREIGN_TENANT
+    elif fault == "after_exports_foreign_tenantId":
+        gov["captured"]["exporter_readback"]["exports"][0]["tenantId"] = fixtures.FOREIGN_TENANT
+    elif fault == "after_op_packages_foreign_tenant_id":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["tenant_id"] = fixtures.FOREIGN_TENANT
+    elif fault == "after_op_packages_foreign_tenantId":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["tenantId"] = fixtures.FOREIGN_TENANT
+    elif fault == "before_and_after_exports_foreign_tenant_id":
+        prior = {
+            "export_id": "evd-prior-foreign-tenant",
+            "decision_id": "sitescore-decision-prior-0001",
+            "tenant_id": fixtures.FOREIGN_TENANT,
+        }
+        gov["captured"]["exporter_read"]["exports"].insert(0, deepcopy(prior))
+        gov["captured"]["exporter_read"]["count"] = len(gov["captured"]["exporter_read"]["exports"])
+        gov["captured"]["exporter_readback"]["exports"].insert(0, deepcopy(prior))
+        gov["captured"]["exporter_readback"]["count"] = len(
+            gov["captured"]["exporter_readback"]["exports"]
+        )
+        gov["captured"]["decision_role_export_denied"]["exporter_exports_count"] = len(
+            gov["captured"]["exporter_read"]["exports"]
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_exports_count"] = len(
+            gov["captured"]["exporter_read"]["exports"]
+        )
+    elif fault == "before_and_after_op_packages_foreign_tenantId":
+        prior = {
+            "id": "evd-prior-foreign-op",
+            "decisionId": "sitescore-decision-prior-0001",
+            "tenantId": fixtures.FOREIGN_TENANT,
+        }
+        gov["captured"]["exporter_read"]["operator_packages"].insert(0, deepcopy(prior))
+        gov["captured"]["exporter_read"]["operator_packages_count"] = len(
+            gov["captured"]["exporter_read"]["operator_packages"]
+        )
+        gov["captured"]["exporter_readback"]["operator_packages"].insert(0, deepcopy(prior))
+        gov["captured"]["exporter_readback"]["operator_packages_count"] = len(
+            gov["captured"]["exporter_readback"]["operator_packages"]
+        )
+        gov["captured"]["decision_role_export_denied"]["exporter_operator_packages_count"] = len(
+            gov["captured"]["exporter_read"]["operator_packages"]
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages_count"] = len(
+            gov["captured"]["exporter_read"]["operator_packages"]
+        )
+    elif fault == "foreign_exports_home_tenant_id":
+        prior = {
+            "export_id": "evd-foreign-carrying-home-tenant",
+            "decision_id": "sitescore-decision-foreign-prior",
+            "tenant_id": fixtures.TENANT,
+        }
+        gov["captured"]["foreign_exporter_read"]["exports"].append(prior)
+        gov["captured"]["foreign_exporter_read"]["count"] = len(
+            gov["captured"]["foreign_exporter_read"]["exports"]
+        )
+        gov["captured"]["cross_tenant_export_denied"]["foreign_exports_count"] = len(
+            gov["captured"]["foreign_exporter_read"]["exports"]
+        )
+    elif fault == "foreign_op_packages_home_tenantId":
+        prior = {
+            "id": "evd-foreign-op-carrying-home-tenant",
+            "decisionId": "sitescore-decision-foreign-prior",
+            "tenantId": fixtures.TENANT,
+        }
+        gov["captured"]["foreign_exporter_read"]["operator_packages"].append(prior)
+        gov["captured"]["foreign_exporter_read"]["operator_packages_count"] = len(
+            gov["captured"]["foreign_exporter_read"]["operator_packages"]
+        )
+        gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages_count"] = len(
+            gov["captured"]["foreign_exporter_read"]["operator_packages"]
+        )
     else:
         gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "pdf"
     _resealed_refusal(receipt, "governance")

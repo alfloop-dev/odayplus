@@ -199,8 +199,13 @@ def test_tenant_retained_ledger_detects_invisible_exports_and_isolates_tenants(c
     assert ledger["correlation_id"] == "corr-invisible-same-tenant"
     assert ledger["tenant_retained_count"] == 2
     assert ledger["correlation_match_count"] == 1
-    assert ledger["correlation_export_ids"] == [invisible.export_id]
+    assert ledger["correlation_export_ids"] == []
     assert "bundle" not in ledger and "document" not in ledger and "governance_log" not in ledger
+
+    own_ledger = reader.tenant_retained_ledger(actor, correlation_id=record.correlation_id)
+    assert own_ledger["tenant_retained_count"] == 2
+    assert own_ledger["correlation_match_count"] == 1
+    assert own_ledger["correlation_export_ids"] == [record.export_id]
 
     foreign_match = reader.tenant_retained_ledger(actor, correlation_id="corr-foreign-only")
     assert foreign_match["tenant_retained_count"] == 2
@@ -208,17 +213,68 @@ def test_tenant_retained_ledger_detects_invisible_exports_and_isolates_tenants(c
     assert foreign_match["correlation_export_ids"] == []
     assert all_rows(service.engine) == before
 
+    # Higher-classification same-tenant export is excluded for CONFIDENTIAL clearance.
+    restricted_checksum = sha256_hex({"kind": "restricted"})
+    delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=f"evd-restricted-{uuid4().hex[:8]}",
+            program_id=record.program_id,
+            purpose="restricted same-tenant export",
+            requested_by="governance.lead",
+            audit_event_id="",
+            bundle_checksum=restricted_checksum,
+            data_classification="restricted",
+            sensitive=True,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-restricted-same-tenant",
+            bundle={
+                "identity_boundary": {"tenant_id": actor.tenant_id, "subject_id": "governance.lead"},
+                "bundle_checksum": restricted_checksum,
+            },
+        )
+    )
+    after_restricted = all_rows(service.engine)
+    restricted_view = reader.tenant_retained_ledger(
+        actor, correlation_id="corr-restricted-same-tenant"
+    )
+    assert restricted_view["tenant_retained_count"] == 2
+    assert restricted_view["correlation_match_count"] == 0
+    assert restricted_view["correlation_export_ids"] == []
+    assert restricted_view["tenant_retained_digest"] == ledger["tenant_retained_digest"]
+
+    # Candidate-scoped principal sees zero exports for an out-of-scope candidate.
+    other_candidate_actor = replace(
+        actor, scope=replace(actor.scope, store_ids=frozenset({"not-this-candidate"}))
+    )
+    scoped_empty = reader.tenant_retained_ledger(
+        other_candidate_actor, correlation_id=record.correlation_id
+    )
+    assert scoped_empty["tenant_retained_count"] == 0
+    assert scoped_empty["correlation_match_count"] == 0
+    assert scoped_empty["correlation_export_ids"] == []
+    assert scoped_empty["tenant_retained_digest"] == sha256_hex([])
+
     with pytest.raises(ValueError, match="correlation_id"):
         reader.tenant_retained_ledger(actor, correlation_id="   ")
 
     for bad_actor in (
         replace(actor, roles=frozenset({Role.OPERATIONS_MANAGER})),
         replace(actor, roles=frozenset({Role.SITE_REVIEWER})),
+        replace(actor, roles=frozenset({Role.AUDITOR})),
+        replace(actor, roles=frozenset({Role.COMPLIANCE_OFFICER})),
+        replace(actor, scope=replace(actor.scope, modules=frozenset({"sitescore"}))),
+        replace(actor, scope=replace(actor.scope, modules=frozenset({"operator_console"}))),
+        replace(actor, scope=replace(actor.scope, clearance=DataClassification.INTERNAL)),
         replace(actor, authenticated=False),
     ):
         with pytest.raises(SiteScoreEvidenceDenied):
             reader.tenant_retained_ledger(bad_actor)
-    assert all_rows(service.engine) == before
+    assert all_rows(service.engine) == after_restricted
 
 
 def test_belongs_to_tenant_never_overrides_explicit_foreign_boundary_or_conflicts(case, tmp_path):
@@ -320,8 +376,8 @@ def test_belongs_to_tenant_never_overrides_explicit_foreign_boundary_or_conflict
         },
     )
 
-    # Unrelated indeterminate record between two other tenants does not break actor's ledger
-    # unless explicitly queried with its correlation_id.
+    # Unrelated indeterminate record between two other tenants is foreign and
+    # unobservable to actor even when explicitly queried with its correlation_id.
     unrelated_indeterminate = _save(
         delivery,
         default_program_id="other-tenant-decision",
@@ -335,9 +391,44 @@ def test_belongs_to_tenant_never_overrides_explicit_foreign_boundary_or_conflict
         corr="corr-unrelated-other-tenants",
     )
 
+    # Secondary-only conflict between two foreign tenants is also foreign and unobservable.
+    from shared.audit.events import AuditEvent
+
+    foreign_a_event = delivery.audit_log.record(
+        AuditEvent(
+            event_type="audit.evidence_export.v1",
+            actor="other.subject",
+            action="export",
+            resource="audit-evidence/evd-secondary-foreign-conflict",
+            outcome="success",
+            correlation_id="corr-secondary-foreign-conflict",
+            metadata={"tenant_id": "other-tenant-a"},
+        )
+    )
+    secondary_foreign_conflict = _save(
+        delivery,
+        default_program_id="other-tenant-decision",
+        default_subject_id="other.subject",
+        bundle={},
+        audit_event_id=foreign_a_event.event_id,
+        corr="corr-secondary-foreign-conflict",
+    )
+    delivery.store.put(
+        "audit.retained_evidence_delivery",
+        secondary_foreign_conflict.export_id,
+        {
+            "tenant_id": "other-tenant-b",
+            "export_id": secondary_foreign_conflict.export_id,
+            "bundle_checksum": secondary_foreign_conflict.bundle_checksum,
+            "record_hash": secondary_foreign_conflict.record_hash,
+        },
+    )
+
     for label, candidate in (
         ("foreign_boundary_with_home_intent_and_ids", foreign_with_intent),
         ("legacy_foreign_boundary_with_home_intent", legacy_foreign),
+        ("unrelated_two_foreign_tenants_conflict", unrelated_indeterminate),
+        ("secondary_only_two_foreign_tenants_conflict", secondary_foreign_conflict),
     ):
         assert reader._classify_record_tenant(candidate, tenant_id=actor.tenant_id) == (
             "foreign",
@@ -345,19 +436,17 @@ def test_belongs_to_tenant_never_overrides_explicit_foreign_boundary_or_conflict
         ), label
         assert reader._belongs_to_tenant(candidate, tenant_id=actor.tenant_id) is False, label
 
-    assert reader._classify_record_tenant(unrelated_indeterminate, tenant_id=actor.tenant_id) == (
-        "indeterminate",
-        False,
-    )
     ledger = reader.tenant_retained_ledger(actor, correlation_id=foreign_with_intent.correlation_id)
     assert ledger["tenant_retained_count"] == 1
     assert ledger["correlation_match_count"] == 0
     assert ledger["correlation_export_ids"] == []
 
-    with pytest.raises(
-        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
-    ):
-        reader.tenant_retained_ledger(actor, correlation_id="corr-unrelated-other-tenants")
+    for corr in ("corr-unrelated-other-tenants", "corr-secondary-foreign-conflict"):
+        unrelated_ledger = reader.tenant_retained_ledger(actor, correlation_id=corr)
+        assert unrelated_ledger["tenant_retained_count"] == 1
+        assert unrelated_ledger["correlation_match_count"] == 0
+        assert unrelated_ledger["correlation_export_ids"] == []
+        assert unrelated_ledger["tenant_retained_digest"] == ledger["tenant_retained_digest"]
 
     # Positive regression: legitimately purged home-tenant record stays in tenant ledger.
     purged = governance(delivery, record, "purge")

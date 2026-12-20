@@ -459,6 +459,79 @@ def test_canonical_evidence_ledger_http_scope_and_authz(case, tmp_path, monkeypa
         denied = client.get("/audit/evidence/ledger")
         assert denied.status_code == 403, denied_roles
 
+    for bare_roles in ([Role.AUDITOR.value], [Role.COMPLIANCE_OFFICER.value]):
+        mapping[actor.subject_id]["roles"] = bare_roles
+        denied = client.get("/audit/evidence/ledger")
+        assert denied.status_code == 404, bare_roles
+
+    mapping[actor.subject_id]["roles"] = [Role.AUDITOR.value, Role.SITE_REVIEWER.value]
+    for restricted_scope in (
+        {"tenant_id": actor.tenant_id, "modules": ["sitescore"]},
+        {"tenant_id": actor.tenant_id, "modules": ["operator_console"]},
+        {"tenant_id": actor.tenant_id, "clearance": "internal"},
+    ):
+        mapping[actor.subject_id]["scope"] = restricted_scope
+        denied = client.get("/audit/evidence/ledger")
+        assert denied.status_code == 404, restricted_scope
+
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "store_ids": ["not-this-candidate"],
+    }
+    scoped_empty = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-ledger-created"}
+    )
+    assert scoped_empty.status_code == 200
+    assert scoped_empty.json()["tenant_retained_count"] == 0
+    assert scoped_empty.json()["correlation_match_count"] == 0
+    assert scoped_empty.json()["correlation_export_ids"] == []
+
+    # Restore full authorized scope and verify another subject's export on the same
+    # candidate is counted without disclosing its export_id.
+    from uuid import uuid4
+
+    from shared.audit.persistence import RetainedEvidence
+
+    mapping[actor.subject_id]["scope"] = {"tenant_id": actor.tenant_id}
+    other_id = f"evd-http-other-subject-{uuid4().hex[:8]}"
+    other_checksum = sha256_hex({"export_id": other_id})
+    home_record = delivery.evidence_store.get(export_id)
+    now = datetime.now(UTC)
+    delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=other_id,
+            program_id=home_record.program_id,
+            purpose="other subject export on authorized candidate",
+            requested_by="other.authorized.exporter",
+            audit_event_id="",
+            bundle_checksum=other_checksum,
+            data_classification="confidential",
+            sensitive=False,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-ledger-other-subject",
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": actor.tenant_id,
+                    "subject_id": "other.authorized.exporter",
+                },
+                "bundle_checksum": other_checksum,
+            },
+        )
+    )
+    other_subject_resp = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-ledger-other-subject"}
+    )
+    assert other_subject_resp.status_code == 200
+    assert other_subject_resp.json()["tenant_retained_count"] == 2
+    assert other_subject_resp.json()["correlation_match_count"] == 1
+    assert other_subject_resp.json()["correlation_export_ids"] == []
+    assert other_id not in other_subject_resp.text
+
     no_owner_client, _, _, _ = client_parts(case, tmp_path / "no-owner", monkeypatch, owner=False)
     unconfigured = no_owner_client.get("/audit/evidence/ledger")
     assert unconfigured.status_code == 503
@@ -531,6 +604,55 @@ def test_canonical_evidence_ledger_http_rejects_foreign_boundary_overrides_and_r
     assert resp.json()["tenant_retained_count"] == 1
     assert resp.json()["correlation_match_count"] == 0
     assert resp.json()["correlation_export_ids"] == []
+
+    # 1b. Conflicting record strictly between two unrelated foreign tenants -> 200,
+    # 0 matches, identical digest (never exposes existence of foreign conflict via 503).
+    unrelated_conflict_id = f"evd-http-foreign-conflict-{uuid4().hex[:8]}"
+    unrelated_conflict_checksum = sha256_hex({"export_id": unrelated_conflict_id})
+    delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=unrelated_conflict_id,
+            program_id="other-tenant-decision",
+            purpose="unrelated two-foreign-tenants conflict",
+            requested_by="other.subject",
+            audit_event_id="",
+            bundle_checksum=unrelated_conflict_checksum,
+            data_classification="confidential",
+            sensitive=False,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-two-foreign-tenants-conflict",
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": "other-tenant-a",
+                    "subject_id": "other.subject",
+                },
+                "export_governance": {
+                    "identity_boundary": "http-principal:"
+                    + canonical_json(
+                        {"subject_id": "other.subject", "tenant_id": "other-tenant-b"}
+                    )
+                },
+                "bundle_checksum": unrelated_conflict_checksum,
+            },
+        )
+    )
+    unrelated_resp = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": "corr-two-foreign-tenants-conflict"},
+    )
+    assert unrelated_resp.status_code == 200
+    assert unrelated_resp.json()["tenant_retained_count"] == 1
+    assert unrelated_resp.json()["correlation_match_count"] == 0
+    assert unrelated_resp.json()["correlation_export_ids"] == []
+    assert unrelated_resp.json()["tenant_retained_digest"] == resp.json()["tenant_retained_digest"]
+    assert "other-tenant-a" not in unrelated_resp.text
+    assert "other-tenant-b" not in unrelated_resp.text
+    assert unrelated_conflict_id not in unrelated_resp.text
 
     # 2. Contradictory explicit identity_boundary vs legacy export_governance.identity_boundary -> 503.
     conflict_export_id = f"evd-http-conflict-{uuid4().hex[:8]}"

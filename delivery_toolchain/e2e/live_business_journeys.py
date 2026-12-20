@@ -7422,6 +7422,18 @@ class JourneyRunner:
             return True
         return False
 
+    @staticmethod
+    def _audit_event_row_readable(row: Mapping[str, Any]) -> bool:
+        return (
+            _nonempty_str(row.get("event_id"))
+            and _nonempty_str(row.get("event_type"))
+            and _nonempty_str(row.get("actor"))
+            and _nonempty_str(row.get("action"))
+            and _nonempty_str(row.get("resource"))
+            and _nonempty_str(_event_outcome(row))
+            and isinstance(row.get("metadata"), Mapping)
+        )
+
     def _verify_export_refusal_audit(
         self,
         correlation_id: str,
@@ -7436,6 +7448,20 @@ class JourneyRunner:
         ev_resp, events = self.audit_events("exporter", correlation_id)
         if ev_resp.failed or ev_resp.status != 200:
             return None, [f"{label}:audit_events_unreadable(status={ev_resp.status})"]
+        raw_events = ev_resp.payload.get("events")
+        if not _object_rows(raw_events):
+            return None, [f"{label}:audit_events_malformed"]
+        if (
+            _payload_tenant_mismatch(ev_resp.payload, self.scope.tenant_id)
+            or any(row.get("correlation_id") != correlation_id for row in raw_events)
+            or any(not self._audit_event_row_readable(row) for row in raw_events)
+            or any(
+                _canonical_uuid(_as_dict(row.get("metadata")).get("tenant_id"))
+                != self.scope.tenant_id
+                for row in raw_events
+            )
+        ):
+            return None, [f"{label}:audit_event_unreadable"]
         export_events = [
             ev for ev in events if ev.get("event_type") == "audit.evidence_export.v1"
         ]
@@ -7577,12 +7603,16 @@ class JourneyRunner:
             reasons.append(f"{label}:foreign_audit_tenant_mismatch")
         if any(row.get("correlation_id") != correlation_id for row in raw_events):
             reasons.append(f"{label}:foreign_audit_correlation_mismatch")
+        if any(not self._audit_event_row_readable(row) for row in raw_events):
+            reasons.append(f"{label}:foreign_audit_event_unreadable")
         if any(
             _canonical_uuid(_as_dict(ev.get("metadata")).get("tenant_id"))
             != self.scope.foreign_tenant_id
-            for ev in events
+            for ev in raw_events
         ):
             reasons.append(f"{label}:foreign_audit_tenant_mismatch")
+        if reasons:
+            return proof, reasons
         export_events = [
             ev for ev in events if ev.get("event_type") == "audit.evidence_export.v1"
         ]
@@ -11580,6 +11610,14 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         exporter_views_ok = (
             _object_rows(before_exports)
             and _object_rows(after_exports)
+            and scope_tenant is not None
+            and scope_foreign_tenant is not None
+            and not _payload_tenant_mismatch({"exports": before_exports}, scope_tenant)
+            and not _payload_tenant_mismatch({"exports": after_exports}, scope_tenant)
+            and not _payload_tenant_mismatch({"exports": before_foreign_exports}, scope_foreign_tenant)
+            and not _payload_tenant_mismatch({"items": before_op_packages}, scope_tenant)
+            and not _payload_tenant_mismatch({"items": after_op_packages}, scope_tenant)
+            and not _payload_tenant_mismatch({"items": before_foreign_op_packages}, scope_foreign_tenant)
             and type(exporter_read.get("count")) is int
             and exporter_read.get("count") == len(before_exports)
             and _nonempty_str(exporter_read.get("correlation_id"))

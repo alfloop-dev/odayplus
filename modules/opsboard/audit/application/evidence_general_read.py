@@ -25,7 +25,7 @@ from shared.audit.durable_delivery import DurableAuditDelivery
 from shared.audit.events import AuditEvent
 from shared.audit.integrity import sha256_hex
 from shared.audit.retained_delivery import JOB_TYPE, verified_retained_receipt
-from shared.auth import Action, Principal, rbac_allows
+from shared.auth import Action, DataClassification, Principal, rbac_allows
 from shared.workflow.sitescore import SiteScoreDecision
 
 
@@ -305,7 +305,10 @@ class GeneralSiteScoreRetainedReader:
             observed, has_invalid_secondary = self._observe_secondary_tenants(
                 record, tenant_id=tenant_id
             )
-            touches = tenant_id in explicit_tenants or tenant_id in observed or has_invalid_secondary
+            all_attributed = explicit_tenants | observed
+            if not has_invalid_secondary and all_attributed and tenant_id not in all_attributed:
+                return "foreign", False
+            touches = tenant_id in all_attributed or has_invalid_secondary
             return "indeterminate", touches
 
         has_audit_id = isinstance(record.audit_event_id, str) and bool(record.audit_event_id.strip())
@@ -370,9 +373,90 @@ class GeneralSiteScoreRetainedReader:
             return "indeterminate", tenant_id in observed_tenants
         if observed_tenants == {tenant_id}:
             return "tenant", True
-        if len(observed_tenants) == 1:
+        if observed_tenants and tenant_id not in observed_tenants:
             return "foreign", False
         return "indeterminate", tenant_id in observed_tenants
+
+    def _record_visible_in_ledger(
+        self, record, *, principal: Principal, tenant_id: str
+    ) -> bool:
+        """Check per-record classification clearance and candidate ABAC scope."""
+        raw_class = (
+            record.data_classification.strip().upper()
+            if isinstance(record.data_classification, str)
+            else ""
+        )
+        record_class = DataClassification.__members__.get(
+            raw_class, DataClassification.HIGHLY_RESTRICTED
+        )
+        if record.sensitive and record_class < DataClassification.RESTRICTED:
+            record_class = DataClassification.RESTRICTED
+        if not principal.scope.permits_classification(record_class):
+            return False
+
+        candidate_id: str | None = None
+        if isinstance(record.program_id, str) and record.program_id.strip():
+            try:
+                decision = self.service.admission.source_owner.decisions.get_decision(
+                    record.program_id
+                )
+            except Exception as exc:
+                raise SiteScoreEvidenceUnavailable(
+                    "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
+                ) from exc
+            if (
+                isinstance(decision, SiteScoreDecision)
+                and decision.tenant_id == tenant_id
+                and isinstance(decision.candidate_site_id, str)
+                and decision.candidate_site_id.strip()
+            ):
+                candidate_id = decision.candidate_site_id.strip()
+
+        if candidate_id is None and isinstance(record.audit_event_id, str) and record.audit_event_id.strip():
+            try:
+                event = self.service.delivery.audit_log.get_event(
+                    record.audit_event_id, tenant_id=tenant_id
+                )
+            except Exception as exc:
+                raise SiteScoreEvidenceUnavailable(
+                    "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+                ) from exc
+            raw_candidate = (
+                event.metadata.get("candidate_id") if event is not None else None
+            )
+            if isinstance(raw_candidate, str) and raw_candidate.strip():
+                candidate_id = raw_candidate.strip()
+
+        if candidate_id is None and isinstance(record.bundle, dict):
+            doc = record.bundle.get("document")
+            sections = doc.get("sections") if isinstance(doc, dict) else None
+            decision_log = sections.get("decision_log") if isinstance(sections, dict) else None
+            if (
+                isinstance(decision_log, list)
+                and decision_log
+                and isinstance(decision_log[0], dict)
+            ):
+                raw_candidate = decision_log[0].get("candidate_id")
+                if isinstance(raw_candidate, str) and raw_candidate.strip():
+                    candidate_id = raw_candidate.strip()
+
+        if candidate_id is not None:
+            try:
+                self.service.admission.source_owner._authorize(principal, candidate_id)
+            except SiteScoreEvidenceDenied:
+                return False
+            return True
+
+        scope = principal.scope
+        if (
+            scope.brand_ids
+            or scope.region_ids
+            or scope.store_ids
+            or scope.assigned_area_ids
+            or scope.heat_zone_ids
+        ):
+            return False
+        return True
 
     def _belongs_to_tenant(self, record, *, tenant_id: str) -> bool:
         """Determine whether a persisted retained export belongs to ``tenant_id``.
@@ -392,10 +476,18 @@ class GeneralSiteScoreRetainedReader:
         self.service._binding(principal)
         tenant_id = principal.tenant_id.strip() if isinstance(principal.tenant_id, str) else ""
         if (
-            not principal.authenticated
+            not isinstance(principal, Principal)
+            or not principal.authenticated
             or not tenant_id
+            or not isinstance(principal.subject_id, str)
+            or not principal.subject_id.strip()
             or not rbac_allows(principal, "audit", Action.VIEW)
             or not rbac_allows(principal, "audit", Action.EXPORT)
+            or not rbac_allows(principal, "operator_console", Action.VIEW)
+            or not principal.scope.permits_module("operator_console")
+            or not rbac_allows(principal, "sitescore", Action.VIEW)
+            or not principal.scope.permits_module("sitescore")
+            or not principal.scope.permits_classification(SUPPORTED_CLASSIFICATION)
         ):
             raise SiteScoreEvidenceDenied("CANONICAL_EVIDENCE_SCOPE_DENIED")
         normalized_corr: str | None = None
@@ -410,46 +502,47 @@ class GeneralSiteScoreRetainedReader:
                 raise SiteScoreEvidenceUnavailable(
                     "CANONICAL_EVIDENCE_LEDGER_STORE_UNAVAILABLE"
                 ) from exc
-            tenant_records = []
+            scoped_records = []
             for record in records:
-                classification, touches_tenant = self._classify_record_tenant(
+                classification, _touches_tenant = self._classify_record_tenant(
                     record, tenant_id=tenant_id
                 )
                 if classification == "tenant":
-                    tenant_records.append(record)
-                elif classification == "indeterminate" and (
-                    touches_tenant
-                    or (normalized_corr is not None and record.correlation_id == normalized_corr)
-                ):
+                    if self._record_visible_in_ledger(
+                        record, principal=principal, tenant_id=tenant_id
+                    ):
+                        scoped_records.append(record)
+                elif classification == "indeterminate":
                     raise SiteScoreEvidenceUnavailable(
                         "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
                     )
         digest = sha256_hex(
             [
                 {
-                    "export_id": record.export_id,
-                    "program_id": record.program_id,
-                    "requested_by": record.requested_by,
-                    "correlation_id": record.correlation_id,
-                    "audit_event_id": record.audit_event_id,
                     "record_hash": record.record_hash,
+                    "correlation_id": record.correlation_id,
+                    "owned_by_caller": record.requested_by == principal.subject_id,
                 }
-                for record in tenant_records
+                for record in scoped_records
             ]
         )
         corr_records = (
-            [record for record in tenant_records if record.correlation_id == normalized_corr]
+            [record for record in scoped_records if record.correlation_id == normalized_corr]
             if normalized_corr is not None
             else []
         )
         return {
             "tenant_id": tenant_id,
             "correlation_id": normalized_corr,
-            "tenant_retained_count": len(tenant_records),
+            "tenant_retained_count": len(scoped_records),
             "tenant_retained_digest": digest,
             "correlation_match_count": len(corr_records) if normalized_corr is not None else None,
             "correlation_export_ids": (
-                [record.export_id for record in corr_records]
+                [
+                    record.export_id
+                    for record in corr_records
+                    if record.requested_by == principal.subject_id
+                ]
                 if normalized_corr is not None
                 else []
             ),
