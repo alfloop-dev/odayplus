@@ -378,7 +378,9 @@ test.describe("Operator shared header layout", () => {
       await openWorkspace(page, "network");
       await page.evaluate(() => document.fonts.ready);
       const radarTab = page.getByTestId("network-tab-1");
-      await expect(radarTab).toBeVisible();
+      // The deferred Network owner may still show its loading status after
+      // the shared header is ready. Keep every geometry/click assertion below.
+      await expect(radarTab).toBeVisible({ timeout: 30_000 });
       await radarTab.evaluate((element) => element.scrollIntoView({ block: "start", behavior: "instant" }));
       const scrolled = await radarTab.evaluate((element) => ({
         controlTop: element.getBoundingClientRect().top,
