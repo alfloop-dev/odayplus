@@ -40,6 +40,7 @@ __all__ = [
     "GovernanceNotFound",
     "GovernancePolicyError",
     "GovernanceConflict",
+    "GovernanceAccessDenied",
     "GovernanceExportUnavailable",
     "DECISION_ACTIONS",
 ]
@@ -101,8 +102,215 @@ def _growth_decision_provenance(item: dict[str, Any]) -> tuple[str | None, str |
     return model, snapshot
 
 
+class GovernanceAccessDenied(PermissionError):
+    """Raised when the verified principal lacks required canonical export authority."""
+
+
 class GovernanceExportUnavailable(RuntimeError):
     """Formal export has no admitted artifact/policy binding yet."""
+
+
+_CANONICAL_SECTION_MAP = {
+    "decision_log": "decision_log",
+    "decision log": "decision_log",
+    "audit": "audit",
+    "audit trail": "audit",
+}
+
+
+def _parse_canonical_window(date_from: str, date_to: str) -> tuple[datetime, datetime]:
+    """Parse Governance date/datetime range into UTC-aware bounds."""
+    if (
+        not isinstance(date_from, str)
+        or not date_from.strip()
+        or not isinstance(date_to, str)
+        or not date_to.strip()
+    ):
+        raise GovernancePolicyError("invalid dateFrom/dateTo window")
+
+    def _parse(raw: str, *, end_of_day: bool) -> datetime:
+        text = raw.strip()
+        if len(text) == 10 and "T" not in text and " " not in text:
+            try:
+                parsed_date = datetime.strptime(text, "%Y-%m-%d").date()
+            except ValueError as exc:
+                raise GovernancePolicyError("invalid dateFrom/dateTo window") from exc
+            if end_of_day:
+                return datetime(
+                    parsed_date.year, parsed_date.month, parsed_date.day,
+                    23, 59, 59, 999999, tzinfo=UTC,
+                )
+            return datetime(
+                parsed_date.year, parsed_date.month, parsed_date.day,
+                0, 0, 0, tzinfo=UTC,
+            )
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise GovernancePolicyError("invalid dateFrom/dateTo window") from exc
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed
+
+    start = _parse(date_from, end_of_day=False)
+    end = _parse(date_to, end_of_day=True)
+    if start > end:
+        raise GovernancePolicyError("invalid dateFrom/dateTo window")
+    return start, end
+
+
+def _extract_retained_metadata(record: Any, event: Any) -> dict[str, Any]:
+    """Extract safe canonical metadata from active or purged retained evidence."""
+    meta = dict(getattr(event, "metadata", None) or {}) if event is not None else {}
+    sections: list[str] = []
+    decision_version: int | None = None
+    source_digest: str | None = meta.get("source_digest") if isinstance(meta.get("source_digest"), str) else None
+    artifact_sha256: str | None = meta.get("artifact_sha256") if isinstance(meta.get("artifact_sha256"), str) else None
+    program_label: str | None = meta.get("program_label") if isinstance(meta.get("program_label"), str) else None
+
+    if getattr(record, "purged_at", None) is None and isinstance(getattr(record, "bundle", None), dict):
+        bundle = record.bundle
+        selection = bundle.get("selection") if isinstance(bundle.get("selection"), dict) else {}
+        selector = selection.get("selector") if isinstance(selection.get("selector"), dict) else {}
+        raw_sections = selector.get("sections")
+        if isinstance(raw_sections, (list, tuple)):
+            sections = [str(item) for item in raw_sections if isinstance(item, str) and item.strip()]
+        raw_version = selector.get("expected_decision_version")
+        if type(raw_version) is int and raw_version >= 1:
+            decision_version = raw_version
+        if isinstance(selection.get("program_label"), str):
+            program_label = selection["program_label"]
+        if isinstance(bundle.get("source_digest"), str):
+            source_digest = bundle["source_digest"]
+        if isinstance(bundle.get("artifact_sha256"), str):
+            artifact_sha256 = bundle["artifact_sha256"]
+
+    if not sections:
+        raw_meta_sections = meta.get("selected_sections")
+        if isinstance(raw_meta_sections, (list, tuple)):
+            sections = [str(item) for item in raw_meta_sections if isinstance(item, str) and item.strip()]
+        elif isinstance(getattr(record, "export_scope", None), str) and record.export_scope.strip():
+            sections = [part.strip() for part in record.export_scope.split(",") if part.strip()]
+
+    return {
+        "sections": sections,
+        "decision_version": decision_version,
+        "source_digest": source_digest,
+        "artifact_sha256": artifact_sha256,
+        "program_label": program_label,
+    }
+
+
+def _canonical_evidence_history_row(record: Any, event: Any, summary: dict[str, Any]) -> dict[str, Any]:
+    """Project a retained SiteScore export into Governance history format."""
+    extracted = _extract_retained_metadata(record, event)
+    return {
+        "id": record.export_id,
+        "range": f"{record.period_start.isoformat()} – {record.period_end.isoformat()}",
+        "mod": "SiteScore",
+        "fmt": "json",
+        "t": record.generated_at.isoformat(),
+        "by": record.requested_by,
+        "module": "SiteScore",
+        "entityRef": record.program_id,
+        "decisionId": record.program_id,
+        "decisionVersion": extracted["decision_version"],
+        "sections": extracted["sections"],
+        "reason": record.purpose,
+        "programLabel": extracted["program_label"],
+        "auditEventId": record.audit_event_id,
+        "correlationId": record.correlation_id,
+        "sourceDigest": extracted["source_digest"],
+        "artifactSha256": extracted["artifact_sha256"],
+        "bundleChecksum": record.bundle_checksum,
+        "recordHash": record.record_hash,
+        "classification": record.data_classification,
+        "retentionPolicy": record.retention_class,
+        "retainUntil": record.retain_until.isoformat(),
+        "legalHold": record.legal_hold,
+        "purgedAt": record.purged_at.isoformat() if record.purged_at else None,
+        "deliveryStatus": summary["delivery_status"],
+        "externalAcknowledged": summary["external_acknowledged"],
+        "downloadReady": summary["download_ready"],
+    }
+
+
+def _canonical_evidence_audit_row(record: Any, event: Any) -> dict[str, Any]:
+    """Project an immutable export AuditEvent into Governance auditRows format."""
+    extracted = _extract_retained_metadata(record, event)
+    occurred = event.occurred_at.isoformat()
+    return {
+        "id": event.event_id,
+        "category": "export",
+        "timestamp": occurred,
+        "occurredAt": occurred,
+        "actor": event.actor,
+        "action": event.action,
+        "eventType": event.event_type,
+        "outcome": event.outcome,
+        "module": "SiteScore",
+        "entityRef": record.program_id,
+        "exportId": record.export_id,
+        "decisionId": record.program_id,
+        "correlationId": event.correlation_id,
+        "bundleChecksum": record.bundle_checksum,
+        "artifactSha256": extracted["artifact_sha256"],
+        "sourceDigest": extracted["source_digest"],
+        "eventHash": event.event_hash,
+        "reason": record.purpose,
+        "summary": (
+            f"Exported SiteScore evidence {record.export_id} "
+            f"for {record.program_id} ({record.export_scope})"
+        ),
+    }
+
+
+def _canonical_export_package_record(
+    record: Any,
+    event: Any,
+    retained: dict[str, Any],
+    *,
+    role: str,
+) -> dict[str, Any]:
+    """Build the Governance POST /evidence-package response payload from committed state."""
+    extracted = _extract_retained_metadata(record, event)
+    sections = extracted["sections"]
+    return {
+        "id": record.export_id,
+        "file": f"{record.export_id}.json",
+        "size": f"{retained['artifact_bytes']} B",
+        "range": f"{record.period_start.isoformat()} – {record.period_end.isoformat()}",
+        "scope": {
+            "dateFrom": record.period_start.isoformat(),
+            "dateTo": record.period_end.isoformat(),
+            "modules": ["SiteScore"],
+            "contents": sections,
+        },
+        "format": "json",
+        "actor": record.requested_by,
+        "role": role,
+        "correlationId": record.correlation_id,
+        "retentionPolicy": record.retention_class,
+        "generatedAt": record.generated_at.isoformat(),
+        "decisionId": record.program_id,
+        "decisionVersion": extracted["decision_version"],
+        "sections": sections,
+        "reason": record.purpose,
+        "programLabel": extracted["program_label"],
+        "auditEventId": record.audit_event_id,
+        "sourceDigest": extracted["source_digest"],
+        "bundleChecksum": record.bundle_checksum,
+        "recordHash": record.record_hash,
+        "artifactSha256": retained["artifact_sha256"],
+        "artifactBytes": retained["artifact_bytes"],
+        "artifactMediaType": retained["artifact_media_type"],
+        "retainUntil": record.retain_until.isoformat(),
+        "classification": record.data_classification,
+        "deliveryStatus": retained["delivery_status"],
+        "externalAcknowledged": retained["external_acknowledged"],
+        "downloadReady": retained["download_ready"],
+        "receiptId": retained["receipt_id"],
+    }
 
 
 class GovernanceService:
@@ -126,6 +334,7 @@ class GovernanceService:
         priceops_repository: Any | None = None,
         tenant_id: str | None = None,
         require_canonical: bool = False,
+        canonical_evidence_export_provider: Any | None = None,
     ) -> None:
         self._seed_fixtures = seed_fixtures
         self._growth = growth_service
@@ -136,6 +345,7 @@ class GovernanceService:
         self._priceops_repository = priceops_repository
         self._tenant_id = tenant_id
         self._require_canonical = require_canonical
+        self._canonical_evidence_export_provider = canonical_evidence_export_provider
         self._state = _clone(
             initial_state
             if initial_state is not None
@@ -203,11 +413,89 @@ class GovernanceService:
     # Read path
     # ------------------------------------------------------------------
 
+    def _resolve_canonical_evidence_export(self) -> Any:
+        from modules.opsboard.audit.application.evidence_general_retention import (
+            GeneralSiteScoreRetainedExport,
+        )
+        from modules.opsboard.audit.application.sitescore_evidence import (
+            SiteScoreEvidenceUnavailable,
+        )
+
+        if self._canonical_evidence_export_provider is None:
+            raise SiteScoreEvidenceUnavailable("CANONICAL_EVIDENCE_EXPORT_REQUIRED")
+        retained_service = self._canonical_evidence_export_provider()
+        if not isinstance(retained_service, GeneralSiteScoreRetainedExport):
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_INPUT_REQUIRED:general_export_owner"
+            )
+        decision_engine = getattr(self._sitescore_decision_repository, "engine", None)
+        if decision_engine is not None and retained_service.engine is not decision_engine:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_INPUT_REQUIRED:same_engine_general_source_owner"
+            )
+        return retained_service
+
+    def _canonical_retained_exports(
+        self,
+        principal: Any | None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        from modules.opsboard.audit.application.evidence_general_admission import (
+            SUPPORTED_CLASSIFICATION,
+        )
+        from modules.opsboard.audit.application.evidence_general_read import (
+            GeneralSiteScoreRetainedReader,
+        )
+        from modules.opsboard.audit.application.sitescore_evidence import (
+            SiteScoreEvidenceDenied,
+            SiteScoreEvidenceUnavailable,
+        )
+        from shared.auth import Action, Principal, rbac_allows
+
+        if not self._require_canonical or self._canonical_evidence_export_provider is None:
+            return [], []
+        if (
+            not isinstance(principal, Principal)
+            or not principal.authenticated
+            or not principal.subject_id
+            or not principal.tenant_id
+            or (self._tenant_id and principal.tenant_id != self._tenant_id)
+        ):
+            return [], []
+        if (
+            not rbac_allows(principal, "audit", Action.EXPORT)
+            or not rbac_allows(principal, "operator_console", Action.VIEW)
+            or not principal.scope.permits_module("operator_console")
+            or not rbac_allows(principal, "sitescore", Action.VIEW)
+            or not principal.scope.permits_classification(SUPPORTED_CLASSIFICATION)
+        ):
+            return [], []
+        try:
+            retained_service = self._resolve_canonical_evidence_export()
+            summaries = GeneralSiteScoreRetainedReader(retained_service).history(principal)
+        except (SiteScoreEvidenceDenied, SiteScoreEvidenceUnavailable):
+            return [], []
+        packages: list[dict[str, Any]] = []
+        audit_rows: list[dict[str, Any]] = []
+        for summary in reversed(summaries):
+            record = retained_service.delivery.evidence_store.get(summary["export_id"])
+            if record is None:
+                continue
+            event = retained_service.delivery.audit_log.get_event(
+                record.audit_event_id,
+                tenant_id=principal.tenant_id,
+            )
+            if event is None:
+                continue
+            packages.append(_canonical_evidence_history_row(record, event, summary))
+            audit_rows.append(_canonical_evidence_audit_row(record, event))
+        return packages, audit_rows
+
     def snapshot(
         self,
         *,
         role_id: str | None = None,
         correlation_id: str | None = None,
+        principal: Any | None = None,
     ) -> dict[str, Any]:
         """Return the full Govern workspace snapshot.
 
@@ -217,18 +505,24 @@ class GovernanceService:
         """
         if self._require_canonical:
             self._refresh_canonical()
+            retained_packages, retained_audit_rows = self._canonical_retained_exports(principal)
+            audit_rows = retained_audit_rows + _clone(self._state["auditRows"])
+            evidence_packages = retained_packages
+        else:
+            audit_rows = _clone(self._state["auditRows"])
+            evidence_packages = _clone(self._state["evidencePackages"])
         approvals = self._merged_approvals()
         decisions = self._merged_decisions()
         return {
             "approvals": approvals,
             "decisions": decisions,
-            "auditRows": _clone(self._state["auditRows"]),
+            "auditRows": audit_rows,
             "statusBoard": _clone(self._state["statusBoard"]),
-            "evidencePackages": _clone(self._state["evidencePackages"]),
+            "evidencePackages": evidence_packages,
             "counts": {
                 "pendingApprovals": sum(1 for a in approvals if a["status"] == "pending"),
                 "decisions": len(decisions),
-                "auditRows": len(self._state["auditRows"]),
+                "auditRows": len(audit_rows),
             },
             "role_id": role_id,
             "correlation_id": correlation_id,
@@ -887,6 +1181,204 @@ class GovernanceService:
     # Write path — evidence package export
     # ------------------------------------------------------------------
 
+    def _export_canonical_evidence_package(
+        self,
+        *,
+        date_from: str,
+        date_to: str,
+        modules: list[str],
+        contents: list[str],
+        fmt: str,
+        role: str,
+        retention_policy: str | None,
+        tenant_id: str | None,
+        idempotency_key: str | None,
+        correlation_id: str | None,
+        principal: Any | None,
+        decision_id: str | None,
+        expected_decision_version: int | None,
+        reason: str | None,
+        program_label: str | None,
+        expected_document_sha256: str | None,
+        extra_fields: tuple[str, ...],
+    ) -> dict[str, Any]:
+        """Delegate canonical SiteScore evidence export to the single governed retention service."""
+        from modules.opsboard.audit.application.evidence_general_admission import (
+            SUPPORTED_CLASSIFICATION,
+            GeneralDecisionEvidenceSelection,
+        )
+        from modules.opsboard.audit.application.evidence_projection import EvidencePolicyScope
+        from modules.opsboard.audit.application.sitescore_evidence import (
+            SiteScoreEvidenceDenied,
+            SiteScoreEvidenceSelector,
+            SiteScoreEvidenceUnavailable,
+        )
+        from shared.api.idempotency import IdempotencyConflictError
+        from shared.audit.persistence import resolve_retention_policy
+        from shared.auth import Action, Principal, rbac_allows
+
+        # 1. Governed export provider must be wired.
+        if self._canonical_evidence_export_provider is None:
+            raise GovernanceExportUnavailable("CANONICAL_EVIDENCE_EXPORT_REQUIRED")
+
+        # 2. Only exact SiteScore scope with explicit source selector is admitted.
+        selected_modules = [m.strip() for m in modules if isinstance(m, str) and m.strip()]
+        if decision_id is None and expected_decision_version is None:
+            if selected_modules != ["SiteScore"]:
+                raise GovernanceExportUnavailable("CANONICAL_EVIDENCE_EXPORT_REQUIRED")
+            raise GovernanceExportUnavailable(
+                "CANONICAL_EVIDENCE_EXPORT_REQUIRED:source_selector_required"
+            )
+        if selected_modules != ["SiteScore"]:
+            raise GovernanceExportUnavailable(
+                "CANONICAL_EVIDENCE_EXPORT_REQUIRED:unsupported_module_scope"
+            )
+
+        # 3. Verify authenticated principal, tenant binding, RBAC, and clearance
+        # BEFORE looking up any decision record (prevents existence oracle).
+        if (
+            not isinstance(principal, Principal)
+            or not principal.authenticated
+            or not isinstance(principal.subject_id, str)
+            or not principal.subject_id.strip()
+            or not isinstance(principal.tenant_id, str)
+            or not principal.tenant_id.strip()
+        ):
+            raise GovernancePolicyError("AUTHENTICATED_ACTOR_REQUIRED")
+        if (self._tenant_id and principal.tenant_id != self._tenant_id) or (
+            tenant_id is not None and tenant_id != principal.tenant_id
+        ):
+            raise GovernancePolicyError("TENANT_SCOPE_DENIED")
+        if (
+            not rbac_allows(principal, "audit", Action.EXPORT)
+            or not rbac_allows(principal, "operator_console", Action.VIEW)
+            or not principal.scope.permits_module("operator_console")
+            or not rbac_allows(principal, "sitescore", Action.VIEW)
+            or not principal.scope.permits_classification(SUPPORTED_CLASSIFICATION)
+        ):
+            raise GovernanceAccessDenied("CANONICAL_EVIDENCE_SCOPE_DENIED")
+
+        # 4. Validate request contract fields strictly without coercion or fallback.
+        if extra_fields:
+            raise GovernancePolicyError(
+                "unexpected fields are not permitted in canonical evidence export: "
+                + ", ".join(sorted(extra_fields))
+            )
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise GovernancePolicyError("Idempotency-Key required")
+        if not isinstance(correlation_id, str) or not correlation_id.strip():
+            raise GovernancePolicyError("correlation_id required")
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            raise GovernancePolicyError("decisionId must be a non-empty string")
+        if type(expected_decision_version) is not int or expected_decision_version < 1:
+            raise GovernancePolicyError("expectedDecisionVersion must be a positive integer")
+        if not contents:
+            raise GovernancePolicyError(
+                "contents must select at least one supported section (decision_log, audit)"
+            )
+        mapped_sections: list[str] = []
+        for item in contents:
+            if not isinstance(item, str):
+                raise GovernanceExportUnavailable(
+                    "CANONICAL_EVIDENCE_EXPORT_REQUIRED:unsupported_contents"
+                )
+            mapped = _CANONICAL_SECTION_MAP.get(item.strip().lower())
+            if mapped is None:
+                raise GovernanceExportUnavailable(
+                    "CANONICAL_EVIDENCE_EXPORT_REQUIRED:unsupported_contents"
+                )
+            if mapped in mapped_sections:
+                raise GovernancePolicyError("duplicate evidence sections")
+            mapped_sections.append(mapped)
+
+        normalized_fmt = fmt.strip().lower() if isinstance(fmt, str) else ""
+        if normalized_fmt in ("pdf", "csv"):
+            raise GovernanceExportUnavailable(
+                "CANONICAL_EVIDENCE_INPUT_REQUIRED:unimplemented_artifact_format"
+            )
+        if normalized_fmt != "json":
+            raise GovernancePolicyError(f"unsupported evidence format: {fmt!r}")
+        if not isinstance(reason, str) or not reason.strip():
+            raise GovernancePolicyError("reason is required for canonical evidence export")
+
+        canonical_retention = resolve_retention_policy("confidential", sensitive=False)
+        if (
+            retention_policy is not None
+            and retention_policy.strip()
+            and retention_policy.strip() != canonical_retention.retention_class
+        ):
+            raise GovernancePolicyError(
+                "retentionPolicy cannot override governed canonical retention policy "
+                f"({canonical_retention.retention_class})"
+            )
+
+        period_start, period_end = _parse_canonical_window(date_from, date_to)
+        try:
+            selector = SiteScoreEvidenceSelector(
+                decision_id.strip(),
+                expected_decision_version,
+                tuple(mapped_sections),
+            )
+            scope = EvidencePolicyScope(
+                "json",
+                "authenticated-response",
+                period_start,
+                period_end,
+            )
+            selection = GeneralDecisionEvidenceSelection(
+                selector,
+                reason.strip(),
+                scope,
+                program_label=program_label,
+            )
+        except ValueError as exc:
+            raise GovernancePolicyError(str(exc)) from exc
+
+        # 5. Resolve same-engine retained export owner.
+        try:
+            retained_service = self._resolve_canonical_evidence_export()
+        except SiteScoreEvidenceUnavailable as exc:
+            raise GovernanceExportUnavailable(str(exc)) from exc
+
+        # 6. Execute single atomic retained export (record + audit + intent + job + receipt).
+        try:
+            retained = retained_service.export(
+                principal,
+                selection,
+                idempotency_key=idempotency_key.strip(),
+                correlation_id=correlation_id.strip(),
+                expected_document_sha256=expected_document_sha256,
+            )
+        except IdempotencyConflictError as exc:
+            raise GovernanceConflict("IDEMPOTENCY_CONFLICT") from exc
+        except SiteScoreEvidenceDenied as exc:
+            if str(exc) == "CANONICAL_EVIDENCE_PERIOD_DENIED":
+                raise GovernancePolicyError(str(exc)) from exc
+            raise GovernanceNotFound("retained evidence source not available") from exc
+        except SiteScoreEvidenceUnavailable as exc:
+            raise GovernanceExportUnavailable(str(exc)) from exc
+        except ValueError as exc:
+            raise GovernancePolicyError(str(exc)) from exc
+
+        # 7. Read back committed facts from the retained store and audit log.
+        record = retained_service.delivery.evidence_store.get(retained["export_id"])
+        if record is None:
+            raise GovernanceExportUnavailable(
+                "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_record_unavailable"
+            )
+        event = retained_service.delivery.audit_log.get_event(
+            record.audit_event_id,
+            tenant_id=principal.tenant_id,
+        )
+        result = {
+            "package": _canonical_export_package_record(record, event, retained, role=role),
+            "export": dict(retained),
+            "correlation_id": record.correlation_id,
+        }
+        if retained["replayed"]:
+            result["idempotentReplay"] = True
+        return result
+
     def export_evidence_package(
         self,
         *,
@@ -901,6 +1393,13 @@ class GovernanceService:
         tenant_id: str | None = None,
         idempotency_key: str | None = None,
         correlation_id: str | None = None,
+        principal: Any | None = None,
+        decision_id: str | None = None,
+        expected_decision_version: int | None = None,
+        reason: str | None = None,
+        program_label: str | None = None,
+        expected_document_sha256: str | None = None,
+        extra_fields: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Produce an Evidence Package export record.
 
@@ -909,7 +1408,25 @@ class GovernanceService:
         Appends an Audit Trail event and a history entry.
         """
         if self._require_canonical or not self._seed_fixtures:
-            raise GovernanceExportUnavailable("CANONICAL_EVIDENCE_EXPORT_REQUIRED")
+            return self._export_canonical_evidence_package(
+                date_from=date_from,
+                date_to=date_to,
+                modules=modules,
+                contents=contents,
+                fmt=fmt,
+                role=role,
+                retention_policy=retention_policy,
+                tenant_id=tenant_id,
+                idempotency_key=idempotency_key,
+                correlation_id=correlation_id,
+                principal=principal,
+                decision_id=decision_id,
+                expected_decision_version=expected_decision_version,
+                reason=reason,
+                program_label=program_label,
+                expected_document_sha256=expected_document_sha256,
+                extra_fields=extra_fields,
+            )
         actor = actor_name or role
         replay_key, request_sha, cached = self._command_replay(
             operation="export_evidence_package", payload={"dateFrom": date_from, "dateTo": date_to,

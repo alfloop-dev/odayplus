@@ -2430,12 +2430,23 @@ else:
         from modules.opsboard.audit.application.evidence_general_factory import (
             GeneralSiteScoreExportFactory,
         )
+        canonical_evidence_export_factory = (
+            GeneralSiteScoreExportFactory(
+                bundle,
+                audit_log=audit_log,
+                evidence_store=evidence_store,
+                queue=job_queue,
+            )
+            if require_live_data or operator_live_repository is not None
+            else None
+        )
         mount_versioned(
             api, create_audit_router(
                 audit_log=audit_log, evidence_store=evidence_store,
                 boundary=default_boundary(),
-                canonical_service_for_tenant=(GeneralSiteScoreExportFactory(bundle, audit_log=audit_log,
-                    evidence_store=evidence_store, queue=job_queue) if require_live_data else None),
+                canonical_service_for_tenant=(
+                    canonical_evidence_export_factory if require_live_data else None
+                ),
             )
         )
         mount_versioned(
@@ -2811,6 +2822,7 @@ else:
                 netplan_request_owner=native_netplan_owner,
                 netplan_runtime_mode=domain_runtime_mode,
                 evidence_store=evidence_store,
+                canonical_evidence_export_for_tenant=canonical_evidence_export_factory,
                 intake_repository=operator_intake_repository,
                 intake_workflow_store=assisted_intake_store,
                 intake_workflow_policy=(

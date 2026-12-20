@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from apps.api.app.routes.operator_modules.live_service import resolve_service
 from modules.opsboard.application.governance import (
     DECISION_ACTIONS,
+    GovernanceAccessDenied,
     GovernanceConflict,
     GovernanceExportUnavailable,
     GovernanceNotFound,
@@ -113,6 +114,11 @@ class EvidencePackagePayload(BaseModel):
     role: str = "營運主管"
     actorName: str | None = None
     retentionPolicy: str | None = None
+    decisionId: str | None = None
+    expectedDecisionVersion: int | None = Field(default=None, strict=True, ge=1)
+    reason: str | None = None
+    programLabel: str | None = None
+    expectedDocumentSha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +173,7 @@ def create_governance_sub_router(
         snapshot = snapshot_reader(request) if snapshot_reader is not None else resolve_service(request, service, read_service_resolver or service_resolver).snapshot(
             role_id=getattr(request.state, "operator_role_id", None) or x_operator_role,
             correlation_id=request.state.correlation_id,
+            principal=getattr(request.state, "operator_principal", None),
         )
         return {**snapshot, "actionAuthority": action_authority(request)}
 
@@ -174,7 +181,10 @@ def create_governance_sub_router(
     def list_evidence_packages(request: Request) -> dict[str, Any]:
         snap = snapshot_reader(request) if snapshot_reader is not None else resolve_service(
             request, service, read_service_resolver or service_resolver
-        ).snapshot(correlation_id=request.state.correlation_id)
+        ).snapshot(
+            correlation_id=request.state.correlation_id,
+            principal=getattr(request.state, "operator_principal", None),
+        )
         items = snap["evidencePackages"]
         return {
             "items": items,
@@ -258,7 +268,18 @@ def create_governance_sub_router(
                 retention_policy=body.retentionPolicy,
                 idempotency_key=idempotency_key,
                 correlation_id=request.state.correlation_id,
+                principal=principal,
+                decision_id=body.decisionId,
+                expected_decision_version=body.expectedDecisionVersion,
+                reason=body.reason,
+                program_label=body.programLabel,
+                expected_document_sha256=body.expectedDocumentSha256,
+                extra_fields=tuple(sorted((body.model_extra or {}).keys())),
             )
+        except GovernanceAccessDenied as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except GovernanceNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except GovernanceExportUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except GovernancePolicyError as exc:

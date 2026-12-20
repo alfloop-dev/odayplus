@@ -144,6 +144,7 @@ def create_operator_router(
     netplan_request_owner: Any | None = None,
     netplan_runtime_mode: str | None = None,
     evidence_store: Any | None = None,
+    canonical_evidence_export_for_tenant: Any | None = None,
     intake_repository: Any | None = None,
     intake_workflow_store: Any | None = None,
     intake_workflow_policy: Any | None = None,
@@ -1206,6 +1207,11 @@ def create_operator_router(
                 priceops_repository=priceops_owner,
                 tenant_id=tenant_id,
                 require_canonical=True,
+                canonical_evidence_export_provider=(
+                    (lambda: canonical_evidence_export_for_tenant(tenant_id))
+                    if callable(canonical_evidence_export_for_tenant)
+                    else None
+                ),
             )
 
         def save_governance_growth(
@@ -1222,7 +1228,6 @@ def create_operator_router(
             exporter=lambda service: service.export_state(),
             mutating_methods={
                 "decide",
-                "export_evidence_package",
                 "upsert_approval",
             },
             after_save=save_governance_growth,
@@ -1273,7 +1278,9 @@ def create_operator_router(
                         store_ids=context["store_ids"],
                     )
                 snapshot = governance_read_service(request).snapshot(
-                    role_id=context["role_id"], correlation_id=context["correlation_id"],
+                    role_id=context["role_id"],
+                    correlation_id=context["correlation_id"],
+                    principal=principal,
                 )
                 projected = project_pending_snapshot(
                     snapshot, native_state, principal=principal,
