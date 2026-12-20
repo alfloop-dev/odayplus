@@ -403,6 +403,45 @@ def legacy_review_receipt(mode: str, evolution: str | None = None) -> tuple[dict
     return {"tasks": [task], "handoffs": handoffs, "blockers": []}, logs
 
 
+def legacy_finalize_receipt() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Frozen submit_review -> approve output from dev 0679807da153803da6d0dfcbea967cd03761f1e3.
+
+    scripts/ai_status.py blob c9c77b642e54aacd472a88c4f03843123e0d5b2f;
+    isolated board, fixed clock, only PR/source/CI probes stubbed. No stamps
+    have been removed from a current-writer delivery to simulate an upgrade.
+    """
+    sha = "1111111122222222333333334444444455555555"
+    submission = {
+        "pr_number": 123, "remote_sha": sha, "branch": "task/REG-002", "base_branch": "dev",
+        "source_head": sha, "source_base": "b" * 40, "source_authors": ["Codex"],
+        "submitted_by": "Human/Ops", "pr_url": "https://example.invalid/pr/123",
+        "verified_at": "2026-12-20T12:00:01Z",
+    }
+    task = {
+        "id": "REG-002", "title": "Promotion gate", "phase": "Epic C", "owner": "Human/Ops",
+        "reviewer": "Claude", "status": "review_approved", "depends_on": [], "artifacts": [],
+        "acceptance": [], "next": "Independent reviewer approved", "last_update": "2026-12-20T12:00:02Z",
+        "branch": "task/REG-002", "pr_number": 123, "pr_url": "https://example.invalid/pr/123",
+        "review_submission": submission, "approved_head": sha, "last_approved_head": sha,
+        "last_approved_by": "Claude",
+    }
+    handoffs = [
+        {"task_id": "REG-002", "from": "Human/Ops", "to": "Claude", "message": "Candidate ready",
+         "status": "done", "created_at": "2026-12-20T12:00:01Z", "resolved_at": "2026-12-20T12:00:02Z"},
+        {"task_id": "REG-002", "from": "Claude", "to": "Human/Ops", "message": "Independent reviewer approved",
+         "status": "pending", "created_at": "2026-12-20T12:00:02Z"},
+    ]
+    logs = [
+        {"ts": "2026-12-20T12:00:00Z", "agent": "Orchestrator", "type": "assign", "task_id": "REG-002",
+         "message": "Assigned REG-002 to Human/Ops with reviewer Claude"},
+        {"ts": "2026-12-20T12:00:01Z", "agent": "Human/Ops", "type": "review_submission", "task_id": "REG-002",
+         "message": "Submitted PR #123 to Claude: Candidate ready", "submission": copy.deepcopy(submission)},
+        {"ts": "2026-12-20T12:00:02Z", "agent": "Claude", "type": "review_approved", "task_id": "REG-002",
+         "message": "Independent reviewer approved"},
+    ]
+    return {"agents": [], "tasks": [task], "handoffs": handoffs, "blockers": []}, logs
+
+
 class ReviewApprovedWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.state = {
@@ -2812,8 +2851,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                         self.assertEqual(board["handoffs"][0]["status"], ai_status.HANDOFF_SUPERSEDED)
 
     def test_human_owner_formal_finalize_handoff_merge_gate_and_done(self) -> None:
-        for independent in (False, True):
-            with self.subTest(independent=independent), tempfile.TemporaryDirectory() as directory:
+        for legacy, independent in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(legacy=legacy, independent=independent), tempfile.TemporaryDirectory() as directory:
                 board = copy.deepcopy(self.state)
                 task = board["tasks"][0]
                 task.update(owner="Human/Ops", reviewer="Claude", branch="task/REG-002", pr_number=123,
@@ -2824,24 +2863,33 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 # Keep Codex's bound source range and real account independence.
                 board["handoffs"] = []
                 sha = task["review_submission"]["remote_sha"]
+                if legacy:
+                    board, logs = legacy_finalize_receipt()
+                    board["agents"] = copy.deepcopy(self.state["agents"])
+                    task = board["tasks"][0]
+                    (Path(directory) / "ai-activity-log.jsonl").write_text("".join(json.dumps(e) + "\n" for e in logs))
                 with (
                     mock.patch.object(ai_status, "LOG_FILE", Path(directory) / "ai-activity-log.jsonl"),
                     mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
                     mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
                     mock.patch.dict(os.environ, {"AI_NAME": "Claude"}),
                 ):
-                    ai_status.command_approve(board, ["REG-002", "Independent reviewer approved"])
+                    if not legacy:
+                        ai_status.command_approve(board, ["REG-002", "Independent reviewer approved"])
                     formal = board["handoffs"][-1]
                     self.assertEqual(formal["to"], "Human/Ops")
                     for field in ("remote_sha", "pr_number", "branch", "base_branch", "submitted_by", "source_authors"):
                         altered = copy.deepcopy(board)
-                        altered["handoffs"][-1]["review_candidate"][field] = "unrelated"
+                        if legacy:
+                            altered["tasks"][0]["review_submission"][field] = "unrelated"
+                        else:
+                            altered["handoffs"][-1]["review_candidate"][field] = "unrelated"
                         self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(altered["tasks"][0], state=altered))
                     if not independent:
                         rereview = copy.deepcopy(board)
-                        with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}):
+                        with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}), mock.patch.object(ai_status, "append_log"):
                             ai_status.command_re_review(rereview, ["REG-002", "Review same candidate again"])
-                        self.assertEqual(rereview["handoffs"][0]["status"], "done")
+                        self.assertEqual(rereview["handoffs"][-2]["status"], "done")
                         self.assertEqual(rereview["tasks"][0]["status"], "review")
                     if independent:
                         board["handoffs"].append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
