@@ -3028,12 +3028,92 @@ def waiting_for_is_historical_resolved_pointer(
     return True
 
 
+def _handoff_is_designated_reviewer_submission_handoff(
+    task: dict[str, Any] | None,
+    handoff: Any,
+    *,
+    acting_reviewer: str | None = None,
+) -> bool:
+    """Return True only for the active review-submission handoff to the task's assigned reviewer."""
+    if not isinstance(task, dict) or not isinstance(handoff, dict):
+        return False
+    if str(task.get("status") or "").strip().lower() != "review":
+        return False
+    task_id = str(task.get("id") or "").strip()
+    if not task_id or str(handoff.get("task_id") or "").strip() != task_id:
+        return False
+    if str(handoff.get("status") or "").strip().lower() != "pending":
+        return False
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    if not reviewer:
+        return False
+    if acting_reviewer is not None and canonical_agent_name(acting_reviewer) != reviewer:
+        return False
+    if canonical_agent_name(handoff.get("to")) != reviewer:
+        return False
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict):
+        return False
+    submitted_sha = str(submission.get("remote_sha") or "").strip()
+    pr_number = submission.get("pr_number")
+    if (
+        not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", submitted_sha)
+        or isinstance(pr_number, bool)
+        or not isinstance(pr_number, int)
+        or pr_number <= 0
+    ):
+        return False
+    owner = canonical_agent_name(task.get("owner"))
+    submitted_by = canonical_agent_name(submission.get("submitted_by"))
+    allowed_senders = {agent for agent in (owner, submitted_by) if agent}
+    handoff_from = canonical_agent_name(handoff.get("from"))
+    if not handoff_from or handoff_from not in allowed_senders or handoff_from == reviewer:
+        return False
+    if (
+        handoff.get("event_id")
+        or handoff.get("event_version") is not None
+        or handoff.get("event_schema_version") is not None
+        or handoff.get("reason") == MERGE_GROUP_FAILURE_HANDOFF_REASON
+        or handoff.get("superseded_by_assignment")
+        or task_unresolved_human_or_independent_gate_reason(handoff)
+    ):
+        return False
+    handoff_pr = handoff.get("pr_number")
+    return (
+        handoff.get("handoff_kind") == "review_submission"
+        and str(handoff.get("submission_sha") or "").strip() == submitted_sha
+        and not isinstance(handoff_pr, bool)
+        and handoff_pr == pr_number
+    )
+
+
+def _review_submission_handoff_provenance(task: dict[str, Any]) -> dict[str, Any]:
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict):
+        return {}
+    submitted_sha = str(submission.get("remote_sha") or "").strip()
+    pr_number = submission.get("pr_number")
+    if (
+        not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", submitted_sha)
+        or isinstance(pr_number, bool)
+        or not isinstance(pr_number, int)
+        or pr_number <= 0
+    ):
+        return {}
+    return {
+        "handoff_kind": "review_submission",
+        "submission_sha": submitted_sha,
+        "pr_number": pr_number,
+    }
+
+
 def task_unresolved_board_obligation_reason(
     task: dict[str, Any] | None,
     *,
     state: dict[str, Any] | None = None,
     allow_worker_blockers: bool = False,
     allow_dependency_blockers: bool = False,
+    ignore_designated_review_handoff_for: str | None = None,
 ) -> str | None:
     """Return why a task carries an unresolved gate, continuation, blocker, wait, or handoff.
 
@@ -3070,6 +3150,15 @@ def task_unresolved_board_obligation_reason(
                 continue
             if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
                 continue
+            if (
+                ignore_designated_review_handoff_for
+                and _handoff_is_designated_reviewer_submission_handoff(
+                    task,
+                    handoff,
+                    acting_reviewer=ignore_designated_review_handoff_for,
+                )
+            ):
+                continue
             target = canonical_agent_name(handoff.get("to"))
             if target in NON_WORKER_ACTORS:
                 return f"pending handoff to {target}"
@@ -3089,6 +3178,7 @@ def task_review_gate_obligation_hold_reason(
     task: dict[str, Any] | None,
     *,
     state: dict[str, Any] | None = None,
+    ignore_designated_review_handoff_for: str | None = None,
 ) -> str | None:
     """Return why a task-review-gate must remain held (never success) despite approved_head."""
     if not isinstance(task, dict):
@@ -3096,7 +3186,11 @@ def task_review_gate_obligation_hold_reason(
     task_status = str(task.get("status") or "").strip().lower()
     if task_status in {"done", "archived", "cancelled"}:
         return None
-    board_hold = task_unresolved_board_obligation_reason(task, state=state)
+    board_hold = task_unresolved_board_obligation_reason(
+        task,
+        state=state,
+        ignore_designated_review_handoff_for=ignore_designated_review_handoff_for,
+    )
     if board_hold:
         return board_hold
     return task_undecided_decision_reason(
@@ -8639,13 +8733,15 @@ def settle_transition_worker_handoffs(
     participants: set[str] | frozenset[str],
     timestamp: str | None = None,
     include_other_workers: bool = False,
+    exclude: tuple[Any, ...] | list[Any] = (),
+    include_untargeted: bool = False,
 ) -> None:
     """Settle only active worker handoffs provably belonging to this transition.
 
     Never closes non-worker handoffs (Human/Ops, Orchestrator, etc.),
-    superseded handoffs, or unrelated third-party worker handoffs unless the
-    caller is archiving a task via ``supersede`` after the obligation guard has
-    already rejected every non-worker obligation.
+    superseded handoffs, excluded handoff objects, or unrelated third-party
+    worker handoffs unless the caller is archiving a task via ``supersede``
+    after the obligation guard has already rejected every non-worker obligation.
     """
     canonical_participants = {
         name
@@ -8657,6 +8753,8 @@ def settle_transition_worker_handoffs(
     for handoff in state.get("handoffs", []) or []:
         if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
             continue
+        if exclude and any(handoff is item for item in exclude):
+            continue
         handoff_status = str(handoff.get("status") or "").strip().lower()
         if handoff_status in {"done", HANDOFF_SUPERSEDED}:
             continue
@@ -8665,7 +8763,10 @@ def settle_transition_worker_handoffs(
         target = canonical_agent_name(handoff.get("to"))
         if target in NON_WORKER_ACTORS:
             continue
-        if not include_other_workers and target not in canonical_participants:
+        if not target:
+            if not include_untargeted:
+                continue
+        elif not include_other_workers and target not in canonical_participants:
             continue
         handoff["status"] = "done"
         handoff["resolved_at"] = resolved_at
@@ -8945,12 +9046,17 @@ def _normalize_review_approved_handoffs(
         handoff
         for handoff in pending
         if canonical_agent_name(handoff.get("to")) == owner
-        and handoff.get("status") != HANDOFF_SUPERSEDED
+        and str(handoff.get("status") or "").strip().lower() != HANDOFF_SUPERSEDED
     ]
     preserved_non_worker = [
         handoff for handoff in pending if _is_preserved_non_worker_handoff(handoff)
     ]
     for handoff in pending:
+        if (
+            str(handoff.get("status") or "").strip().lower() == HANDOFF_SUPERSEDED
+            and canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
+        ):
+            continue
         if handoff not in owner_handoffs and handoff not in preserved_non_worker:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
@@ -8986,14 +9092,32 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
                 # recovery; they stay pending, ambiguous, and nothing is
                 # dispatched or released from them.
                 continue
-            if task_status in {"in_progress", "blocked", "done"}:
+            if task_status == "done":
+                for handoff in pending:
+                    handoff["status"] = "done"
+                    handoff["resolved_at"] = iso_now()
+                continue
+            if task_status in {"in_progress", "blocked"}:
                 # The merge_group owner-return keeps its one committed cause:
                 # the same reviewer decision is still owed once the owner's
                 # publisher has verified the merged PR.
                 if merge_group_recovery_publication_pending(task, pending):
                     continue
+                participants = {
+                    name
+                    for name in (
+                        canonical_agent_name(task.get("owner")),
+                        canonical_agent_name(task.get("reviewer")),
+                    )
+                    if name
+                }
                 for handoff in pending:
-                    if task_status != "done" and _is_preserved_non_worker_handoff(handoff):
+                    if str(handoff.get("status") or "").strip().lower() == HANDOFF_SUPERSEDED:
+                        continue
+                    if _is_preserved_non_worker_handoff(handoff):
+                        continue
+                    target = canonical_agent_name(handoff.get("to"))
+                    if target and target not in participants:
                         continue
                     handoff["status"] = "done"
                     handoff["resolved_at"] = iso_now()
@@ -9004,12 +9128,30 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
 
         # A superseded handoff neither outranks the current one nor is closed by
         # it: `assign` settles it once its holder is gone. Pending non-worker
-        # decision handoffs (Orchestrator / Human/Ops) are likewise preserved.
+        # decision handoffs (Orchestrator / Human/Ops) and third-party worker
+        # handoffs are likewise preserved.
+        participants = (
+            {
+                name
+                for name in (
+                    canonical_agent_name(task.get("owner")),
+                    canonical_agent_name(task.get("reviewer")),
+                )
+                if name
+            }
+            if task
+            else None
+        )
         current = [
             handoff
             for handoff in pending
-            if handoff.get("status") != HANDOFF_SUPERSEDED
+            if str(handoff.get("status") or "").strip().lower() != HANDOFF_SUPERSEDED
             and not _is_preserved_non_worker_handoff(handoff)
+            and (
+                participants is None
+                or not canonical_agent_name(handoff.get("to"))
+                or canonical_agent_name(handoff.get("to")) in participants
+            )
         ]
         for handoff in current[:-1]:
             handoff["status"] = "done"
@@ -11444,7 +11586,8 @@ def _settle_orchestrator_decision_wait(
             for handoff in (state.get("handoffs") or [])
             if isinstance(handoff, dict)
             and str(handoff.get("task_id") or "").strip() == task_id
-            and str(handoff.get("status") or "").strip().lower() != "done"
+            and str(handoff.get("status") or "").strip().lower()
+            not in {"done", HANDOFF_SUPERSEDED}
             and canonical_agent_name(handoff.get("to")) == "Orchestrator"
             and _record_matches_task_event_ref(handoff, decision_ref)
         ]
@@ -11516,7 +11659,8 @@ def _settle_orchestrator_decision_wait(
         for handoff in (state.get("handoffs") or [])
         if isinstance(handoff, dict)
         and str(handoff.get("task_id") or "").strip() == task_id
-        and str(handoff.get("status") or "").strip().lower() != "done"
+        and str(handoff.get("status") or "").strip().lower()
+        not in {"done", HANDOFF_SUPERSEDED}
         and canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
     ]
     remaining_orch_handoff = any(
@@ -11754,12 +11898,27 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
         reviewer=reviewer,
         message=message,
     )
-    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task,
+        state=state,
+        ignore_designated_review_handoff_for=(actor if actor == reviewer else None),
+    )
     if obligation_reason:
         raise SystemExit(
             f"Cannot reopen {task_id}: unresolved obligation ({obligation_reason}). "
             "Resolve the obligation via its authorized actor before reopening."
         )
+    designated_review_handoffs = (
+        [
+            handoff
+            for handoff in (state.get("handoffs") or [])
+            if _handoff_is_designated_reviewer_submission_handoff(
+                task, handoff, acting_reviewer=actor
+            )
+        ]
+        if actor == reviewer
+        else []
+    )
     clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
 
     timestamp = iso_now()
@@ -11778,6 +11937,9 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     settle_transition_worker_handoffs(
         state, task_id, participants={owner, reviewer}, timestamp=timestamp
     )
+    for handoff in designated_review_handoffs:
+        handoff["status"] = "done"
+        handoff["resolved_at"] = timestamp
 
     event = task_command_event(
         task, timestamp=timestamp, actor=actor, kind="reopen", message=message,
@@ -12319,6 +12481,7 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
                 "message": message,
                 "status": "pending",
                 "created_at": timestamp,
+                **_review_submission_handoff_provenance(task),
             }
         )
     append_log(
@@ -12464,6 +12627,7 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
             "message": message,
             "status": "pending",
             "created_at": timestamp,
+            **_review_submission_handoff_provenance(task),
         }
     )
     append_log({"ts": timestamp, "agent": actor, "type": "handoff", "task_id": task_id, "message": f"Handoff to {to_agent}: {message}"})
@@ -12510,6 +12674,7 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
                 "message": message,
                 "status": "pending",
                 "created_at": timestamp,
+                **_review_submission_handoff_provenance(task),
             }
         )
     append_log({"ts": timestamp, "agent": actor, "type": "re_review", "task_id": task_id, "message": message})
@@ -13319,9 +13484,18 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
     # The same gate that refuses submission refuses the signature: a human or
     # independent gate raised while the task sat in review is not cleared by an
     # automated reviewer approving the head.
-    gate_reason = task_review_gate_obligation_hold_reason(task, state=state)
+    gate_reason = task_review_gate_obligation_hold_reason(
+        task, state=state, ignore_designated_review_handoff_for=actor
+    )
     if gate_reason:
         raise SystemExit(f"Cannot approve task {task_id}: {gate_reason}. No approval was recorded.")
+    designated_review_handoffs = [
+        handoff
+        for handoff in (state.get("handoffs") or [])
+        if _handoff_is_designated_reviewer_submission_handoff(
+            task, handoff, acting_reviewer=actor
+        )
+    ]
     clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
 
     # B20: the approved head is the whole basis of the post-review freeze.
@@ -13445,6 +13619,9 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
         task["review_file"] = review_file
 
     settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
+    for handoff in designated_review_handoffs:
+        handoff["status"] = "done"
+        handoff["resolved_at"] = timestamp
     ensure_review_finalize_handoff(
         state,
         task,

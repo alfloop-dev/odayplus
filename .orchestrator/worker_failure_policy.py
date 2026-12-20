@@ -3343,6 +3343,46 @@ def persist_task_reassignment(
     ):
         return False
 
+    known_workers: set[str] | None = None
+    if resolve_open_blockers:
+        declared_dependencies = [
+            str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()
+        ]
+        done_statuses = {
+            str(value).lower()
+            for value in ready_dispatch_settings(config).get("dependency_done_statuses", ["done"])
+        }
+        task_map = task_index_from_status(config, status)
+        dependencies_released = bool(declared_dependencies) and dependencies_satisfied(
+            task, task_map, done_statuses
+        )
+        known_workers = {item.casefold() for item in known_agent_display_names(config)}
+        last_event = task.get("last_task_event")
+        if (
+            not dependencies_released
+            or (
+                isinstance(last_event, dict)
+                and str(last_event.get("type") or "").strip().lower() == "blocker"
+            )
+            or bool(str(task.get("blocker") or "").strip())
+            or bool(str(task.get("blocked_by") or "").strip())
+        ):
+            return False
+        for blocker in status.get("blockers", []) or []:
+            if not isinstance(blocker, dict):
+                return False
+            if str(blocker.get("task_id") or "").strip() != task_id:
+                continue
+            if str(blocker.get("status") or "").strip().lower() == "resolved":
+                continue
+            if not blocker_auto_recovery_authorized(
+                config,
+                blocker,
+                dependencies_released=True,
+                known_worker_names=known_workers,
+            ):
+                return False
+
     old_owner = str(task.get("owner") or "")
     old_reviewer = str(task.get("reviewer") or "")
     handed_over = task.get("review_churn_decision_event")
@@ -3374,25 +3414,33 @@ def persist_task_reassignment(
 
     if resolve_open_blockers:
         for blocker in status.get("blockers", []) or []:
-            if blocker.get("task_id") != task_id or blocker.get("status") == "resolved":
+            if not isinstance(blocker, dict):
                 continue
-            blocker_wait = str(blocker.get("waiting_for") or "").strip()
-            if (
-                runtime_ai_status._waiting_for_is_non_worker(blocker_wait)
-                or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker)
+            if str(blocker.get("task_id") or "").strip() != task_id:
+                continue
+            if str(blocker.get("status") or "").strip().lower() == "resolved":
+                continue
+            if not blocker_auto_recovery_authorized(
+                config,
+                blocker,
+                dependencies_released=True,
+                known_worker_names=known_workers,
             ):
                 continue
             blocker["status"] = "resolved"
             blocker["resolved_at"] = timestamp
             blocker["resolution_ref"] = f"scheduler_reassignment:{task_id}"
 
-    for handoff in status.get("handoffs", []) or []:
-        if handoff.get("task_id") != task_id or handoff.get("status") == "done":
-            continue
-        target = str(handoff.get("to") or "")
-        if target in {old_owner, old_reviewer} and target not in {new_owner, new_reviewer}:
-            handoff["status"] = "done"
-            handoff["resolved_at"] = timestamp
+    runtime_ai_status.settle_transition_worker_handoffs(
+        status,
+        task_id,
+        participants={
+            actor
+            for actor in (old_owner, old_reviewer)
+            if actor and actor not in {new_owner, new_reviewer}
+        },
+        timestamp=timestamp,
+    )
 
     normalized_ref = _normalized_event_ref(task_id, event_reference)
 
@@ -3437,6 +3485,8 @@ def persist_task_reassignment(
                 for handoff in reversed(handoffs)
                 if _record_matches_event_ref(handoff, normalized_ref)
                 and str(handoff.get("to") or "").strip() == handoff_to
+                and str(handoff.get("status") or "").strip().lower()
+                != runtime_ai_status.HANDOFF_SUPERSEDED
             ),
             None,
         )
@@ -3535,6 +3585,51 @@ def _board_snapshot_for_task_gates(
     return {}
 
 
+def _blocker_has_native_event_binding(blocker: dict[str, Any]) -> bool:
+    return bool(
+        blocker.get("event_id")
+        or blocker.get("event_version") is not None
+        or blocker.get("event_schema_version") is not None
+    )
+
+
+@_entrypoint
+def blocker_auto_recovery_authorized(
+    config: dict[str, Any],
+    blocker: Any,
+    *,
+    dependencies_released: bool,
+    known_worker_names: set[str] | None = None,
+) -> bool:
+    """Return True only for an unbound, open dependency blocker whose dependencies completed."""
+    if not dependencies_released or not isinstance(blocker, dict):
+        return False
+    if str(blocker.get("status") or "").strip().lower() != "open":
+        return False
+    if str(blocker.get("kind") or "").strip().casefold() != "dependency":
+        return False
+    if _blocker_has_native_event_binding(blocker):
+        return False
+    if runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker):
+        return False
+    waiting_for = str(blocker.get("waiting_for") or "").strip()
+    if not waiting_for:
+        return False
+    canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
+    if (
+        is_human_gate_agent(waiting_for)
+        or waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+        or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
+    ):
+        return False
+    workers = (
+        known_worker_names
+        if known_worker_names is not None
+        else {item.casefold() for item in known_agent_display_names(config)}
+    )
+    return waiting_for.casefold() in workers
+
+
 def _blocker_is_active_obligation(
     config: dict[str, Any],
     blocker: dict[str, Any],
@@ -3544,10 +3639,18 @@ def _blocker_is_active_obligation(
 ) -> bool:
     if str(blocker.get("status") or "").strip().lower() == "resolved":
         return False
+    if allow_worker_dependency_blocker and blocker_auto_recovery_authorized(
+        config,
+        blocker,
+        dependencies_released=True,
+        known_worker_names=known_worker_names,
+    ):
+        return False
+    if _blocker_has_native_event_binding(blocker):
+        return True
     if runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker):
         return True
-    kind = str(blocker.get("kind") or "").strip().casefold()
-    if kind and not (allow_worker_dependency_blocker and kind == "dependency"):
+    if str(blocker.get("kind") or "").strip():
         return True
     waiting_for = str(blocker.get("waiting_for") or "").strip()
     if not waiting_for:
@@ -3934,7 +4037,8 @@ def reassign_tasks_after_review_churn(
             has_pending_same_handoff = event_ref_key is not None and any(
                 _record_matches_event_ref(handoff, event_ref_key)
                 and str(handoff.get("to") or "").strip() == "Orchestrator"
-                and str(handoff.get("status") or "").strip().lower() != "done"
+                and str(handoff.get("status") or "").strip().lower()
+                not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
                 for handoff in _dict_entries(status.get("handoffs"))
             )
             has_open_same_blocker = event_ref_key is not None and any(
@@ -3949,6 +4053,8 @@ def reassign_tasks_after_review_churn(
                 or any(
                     _record_matches_event_ref(handoff, event_ref_key)
                     and str(handoff.get("to") or "").strip() == "Orchestrator"
+                    and str(handoff.get("status") or "").strip().lower()
+                    != runtime_ai_status.HANDOFF_SUPERSEDED
                     for handoff in _dict_entries(status.get("handoffs"))
                 )
                 or any(

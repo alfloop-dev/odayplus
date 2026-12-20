@@ -1200,7 +1200,9 @@ def _stalled_route_may_return_to_owner(
         task_is_human_gate(task)
         or bool(task.get("non_dispatchable"))
         or is_human_gate_agent(task.get("owner"))
-        or is_human_gate_agent(task.get("waiting_for"))
+        or _supervisor_module().task_has_unresolved_decision_obligation(
+            config, task, status=status
+        )
     ):
         return False
     if helper_claim_is_live(task.get("helper_execution_lease")):
@@ -1537,7 +1539,6 @@ def recover_conflicted_review_prs(
             task_is_human_gate(task)
             or bool(task.get("non_dispatchable"))
             or is_human_gate_agent(task.get("owner"))
-            or is_human_gate_agent(task.get("waiting_for"))
             or _supervisor_module().task_has_unresolved_decision_obligation(
                 config, task, status=status
             )
@@ -1707,7 +1708,6 @@ def recover_failed_ci_review_prs(
             task_is_human_gate(task)
             or bool(task.get("non_dispatchable"))
             or is_human_gate_agent(task.get("owner"))
-            or is_human_gate_agent(task.get("waiting_for"))
             or _supervisor_module().task_has_unresolved_decision_obligation(
                 config, task, status=status
             )
@@ -2566,7 +2566,8 @@ def _helper_claim_budget(
 
 def _helper_dispatch_eligible(
     config, state, task, target_agent, task_map, agent_loads, provider_report=None,
-    *, active_quota_counts=None, pending_quota_counts=None, dispatchable_agent_ids=None, handoffs=None,
+    *, active_quota_counts=None, pending_quota_counts=None, dispatchable_agent_ids=None,
+    handoffs=None, status_snapshot=None,
 ):
     """The helper lane's existing eligibility rule, for selection and interruption."""
     settings = ready_dispatch_settings(config)
@@ -2584,7 +2585,9 @@ def _helper_dispatch_eligible(
     if (
         status not in statuses or status in {"review", "review_approved", "blocked", "done"}
         or task_is_human_gate(task) or bool(task.get("non_dispatchable"))
-        or is_human_gate_agent(str(task.get("waiting_for") or ""))
+        or _supervisor_module().task_has_unresolved_decision_obligation(
+            config, task, status=status_snapshot
+        )
         or is_human_gate_agent(str(owner or ""))
         or target in {normalize_agent_id(str(owner or "")), normalize_agent_id(str(reviewer or ""))}
         or runtime_ai_status.merge_group_recovery_publication_pending(
@@ -4002,6 +4005,7 @@ def dispatch_ready_tasks(
                             status_dirty = reassert_approved_review_gate_if_due(
                                 config,
                                 task,
+                                status=status,
                                 now_ts=now_ts,
                             )
                             start_ts = task.get("ci_pending_since_ts")
@@ -4121,6 +4125,7 @@ def dispatch_ready_tasks(
                         config, state, task, target_agent, task_map, agent_loads, provider_report,
                         active_quota_counts=active_quota_counts, pending_quota_counts=pending_quota_counts,
                         dispatchable_agent_ids=agent_ids_override or None, handoffs=status.get("handoffs"),
+                        status_snapshot=status,
                     ):
                         reason = REASON_HELPER_CLAIM
                         priority = 4
@@ -4320,7 +4325,9 @@ def dispatch_ready_tasks(
                     or live_status in {"review", "review_approved", "blocked", "done"}
                     or task_is_human_gate(live_task)
                     or bool(live_task.get("non_dispatchable"))
-                    or is_human_gate_agent(str(live_task.get("waiting_for") or ""))
+                    or _supervisor_module().task_has_unresolved_decision_obligation(
+                        config, live_task, status=status
+                    )
                     or is_human_gate_agent(str(live_task.get(owner_field) or ""))
                     or not dependencies_satisfied(live_task, task_map, dependency_done_statuses)
                     or not independent
@@ -4361,7 +4368,7 @@ def dispatch_ready_tasks(
                         continue
 
             if not agent_can_take_task(
-                config, target_agent, live_task, role=dispatch_reason_role(reason)
+                config, target_agent, live_task, role=dispatch_reason_role(reason), status=status
             ):
                 agent_deferred_task_ids.add(task_id)
                 continue

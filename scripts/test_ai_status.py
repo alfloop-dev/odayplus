@@ -2594,6 +2594,96 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         ai_status.normalize_handoffs(self.state)
         self.assertTrue(all(h["status"] == "done" for h in self.state["handoffs"]))
 
+    def test_normalize_handoffs_preserves_superseded_and_third_party_worker_handoffs(self) -> None:
+        for task_status in ("in_progress", "blocked", "review_approved"):
+            with self.subTest(task_status=task_status):
+                self.state["tasks"][0]["status"] = task_status
+                self.state["tasks"][0]["owner"] = "Codex"
+                self.state["tasks"][0]["reviewer"] = "Claude"
+                if task_status == "review_approved":
+                    self.state["tasks"][0]["approved_head"] = "a" * 40
+                else:
+                    self.state["tasks"][0].pop("approved_head", None)
+                self.state["handoffs"] = [
+                    {
+                        "task_id": "REG-002",
+                        "from": "Codex",
+                        "to": "orchestrator",
+                        "status": ai_status.HANDOFF_SUPERSEDED,
+                        "message": "historical superseded",
+                    },
+                    {
+                        "task_id": "REG-002",
+                        "from": "Codex",
+                        "to": "Pi",
+                        "status": "pending",
+                        "message": "third-party worker follow-up",
+                    },
+                    {
+                        "task_id": "REG-002",
+                        "from": "Codex",
+                        "to": "Claude",
+                        "status": "pending",
+                        "message": "participant handoff",
+                    },
+                ]
+                ai_status.normalize_handoffs(self.state)
+                by_to = {h["to"]: h["status"] for h in self.state["handoffs"] if h["to"] != "Codex"}
+                self.assertEqual(by_to["orchestrator"], ai_status.HANDOFF_SUPERSEDED)
+                if task_status == "review_approved":
+                    self.assertEqual(by_to["Claude"], "done")
+                    self.assertTrue(
+                        any(h.get("to") == "Codex" and h.get("status") == "pending" for h in self.state["handoffs"])
+                    )
+                else:
+                    self.assertEqual(by_to["Pi"], "pending")
+                    self.assertEqual(by_to["Claude"], "done")
+
+    def test_designated_human_ops_reviewer_submission_handoff_scope(self) -> None:
+        sha = "a" * 40
+        task = {
+            "id": "REG-002",
+            "status": "review",
+            "owner": "Codex",
+            "reviewer": "Human/Ops",
+            "review_submission": {
+                "pr_number": 77,
+                "remote_sha": sha,
+                "submitted_by": "Codex",
+            },
+        }
+        stamped = {
+            "task_id": "REG-002",
+            "from": "Codex",
+            "to": "Human/Ops",
+            "status": "pending",
+            "handoff_kind": "review_submission",
+            "submission_sha": sha,
+            "pr_number": 77,
+        }
+        unstamped = {
+            "task_id": "REG-002",
+            "from": "Codex",
+            "to": "Human/Ops",
+            "status": "pending",
+            "message": "Independent security approval",
+        }
+        state_only = {"tasks": [task], "blockers": [], "handoffs": [dict(stamped)]}
+        self.assertIsNone(
+            ai_status.task_review_gate_obligation_hold_reason(
+                task, state=state_only, ignore_designated_review_handoff_for="Human/Ops"
+            )
+        )
+        self.assertIsNotNone(
+            ai_status.task_review_gate_obligation_hold_reason(task, state=state_only)
+        )
+        state_extra = {"tasks": [task], "blockers": [], "handoffs": [dict(stamped), dict(unstamped)]}
+        self.assertIsNotNone(
+            ai_status.task_review_gate_obligation_hold_reason(
+                task, state=state_extra, ignore_designated_review_handoff_for="Human/Ops"
+            )
+        )
+
     def test_supersede_closes_legacy_blocker_and_resolves_blocker_entries(self) -> None:
         self.state["tasks"][0]["status"] = "blocked"
         self.state["tasks"][0]["waiting_for"] = "Gemini"

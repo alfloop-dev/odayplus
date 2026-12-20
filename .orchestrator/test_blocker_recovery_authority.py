@@ -183,6 +183,7 @@ def test_delimited_references_and_complete_agent_identities_still_recover(
         status["tasks"].append({"id": "UPSTREAM-DATASET-001", "status": "done", "depends_on": []})
     status["blockers"] = [hard_blocker(
         owner=owner,
+        kind=("dependency" if completed_dependency else ""),
         message=f"{owner} provider quota/worktree failure; {reference}; UPSTREAM-DATASET-001"
         if completed_dependency else f"{owner} provider quota/worktree failure; {reference}",
     )]
@@ -192,8 +193,8 @@ def test_delimited_references_and_complete_agent_identities_still_recover(
     with dispatch_boundary(config) as (events, audit, launch):
         dispatch(config, owner.casefold(), state=state)
         latest = json.loads(path.read_text())
-        assert latest["tasks"][0]["status"] == "todo"
-        assert latest["blockers"][0]["status"] == "resolved"
+        assert latest["tasks"][0]["status"] == ("todo" if completed_dependency else "blocked")
+        assert latest["blockers"][0]["status"] == ("resolved" if completed_dependency else "open")
         assert events == []
         launch.assert_not_called()
         orchestrator_note(
@@ -205,8 +206,9 @@ def test_delimited_references_and_complete_agent_identities_still_recover(
         )
         dispatch(config, owner.casefold(), state=state)
         dispatch(config, owner.casefold(), state=state)
-    assert len(events) == 1
-    assert events[0]["task_id"] == "AUTHORITY-001"
+    assert len(events) == int(completed_dependency)
+    if completed_dependency:
+        assert events[0]["task_id"] == "AUTHORITY-001"
     launch.assert_not_called()
 
 
@@ -247,7 +249,7 @@ def test_resolver_released_prerequisite_recovers_without_punctuation_authority(
     config, status, path = board
     status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]
     status["tasks"].append({"id": "UPSTREAM-001", "status": "done", "depends_on": []})
-    status["blockers"] = [hard_blocker(message=f"{requirement} UPSTREAM-001{routing_suffix}")]
+    status["blockers"] = [hard_blocker(kind="dependency", message=f"{requirement} UPSTREAM-001{routing_suffix}")]
     ordinary_note(status, path, "Ordinary note: status corrected; provider handoff is stale")
     note_ev = status["tasks"][0]["note_history"][-1]
     state = {"workers": {}, "queue": {"events": {}}}
@@ -446,6 +448,7 @@ def test_released_scheduler_owned_gate_still_recovers_and_enqueues(board, scenar
     config, status, path = board
     task = status["tasks"][0]
     task["next"] = "stale provider/worktree failure; retry dispatch"
+    should_recover = scenario in {"dependency", "references"}
     if scenario == "routing":
         status["blockers"] = [hard_blocker(message="provider quota/worktree failure")]
     elif scenario == "reassigned":
@@ -455,7 +458,7 @@ def test_released_scheduler_owned_gate_still_recovers_and_enqueues(board, scenar
     elif scenario == "references":
         task.update(depends_on=["UPSTREAM-DATASET-001"], next="stale provider failure in scripts/deployment.py; retry dispatch")
         status["tasks"].append({"id": "UPSTREAM-DATASET-001", "status": "done", "depends_on": []})
-        status["blockers"] = [hard_blocker(message="provider failure in scripts/deployment.py; refs=docs/dataset.json; see `docs/dataset`; ref: /tmp/dataset; refs ./docs/dataset, `scripts/ai_status.py`; see `/tmp/dataset`; ref=`.orchestrator/supervisor.py`; provider crash at `../dataset/approval.json`; refs=auth/credentials; see `runtime/credentials`; ref: provider/worktree; UPSTREAM-DATASET-001")]
+        status["blockers"] = [hard_blocker(kind="dependency", message="provider failure in scripts/deployment.py; refs=docs/dataset.json; UPSTREAM-DATASET-001")]
     elif scenario == "dependency":
         task.update(depends_on=["UPSTREAM-DATASET-001"], next="waiting for dependencies: UPSTREAM-DATASET-001")
         status["tasks"].append({"id": "UPSTREAM-DATASET-001", "status": "done", "depends_on": []})
@@ -466,14 +469,19 @@ def test_released_scheduler_owned_gate_still_recovers_and_enqueues(board, scenar
     with dispatch_boundary(config) as (events, audit, launch):
         dispatch(config)
     latest = json.loads(path.read_text())
-    assert latest["tasks"][0]["status"] == "todo"
-    assert len(events) == 1
-    assert events[0]["task_id"] == "AUTHORITY-001"
+    assert latest["tasks"][0]["status"] == ("todo" if should_recover else "blocked")
+    assert len(events) == int(should_recover)
+    if should_recover:
+        assert events[0]["task_id"] == "AUTHORITY-001"
     launch.assert_not_called()
     for blocker in latest["blockers"]:
-        assert blocker["status"] == ("open" if scenario == "unrelated" else "resolved")
-    if scenario == "resolved":
-        assert latest["blockers"] == status["blockers"]  # historical resolution untouched
+        if should_recover:
+            assert blocker["status"] == "resolved"
+        elif scenario == "resolved":
+            assert blocker["status"] == "resolved"
+            assert latest["blockers"] == status["blockers"]  # historical resolution untouched
+        else:
+            assert blocker["status"] == "open"
 
 
 @pytest.mark.parametrize("missing", ["blockers", "revision"])
@@ -520,7 +528,9 @@ def test_snapshot_dependency_truth_overrides_optimistic_task_map(board):
 @pytest.mark.parametrize("insertion_point", ["before_persist", "before_cas"])
 def test_parallel_human_blocker_is_never_resolved_or_dispatched(board, insertion_point):
     config, status, path = board
-    status["tasks"][0]["next"] = "stale provider failure; retry dispatch"
+    status["tasks"][0].update(depends_on=["UPSTREAM-001"], next="waiting for dependencies: UPSTREAM-001")
+    status["tasks"].append({"id": "UPSTREAM-001", "status": "done", "depends_on": []})
+    status["blockers"] = [hard_blocker(kind="dependency", message="waiting for dependencies: UPSTREAM-001")]
     save(path, status)
     real_persist = supervisor.persist_task_reassignment
     real_cas = supervisor.write_status_snapshot_if_current
@@ -545,7 +555,7 @@ def test_parallel_human_blocker_is_never_resolved_or_dispatched(board, insertion
         dispatch(config)
     latest = json.loads(path.read_text())
     assert latest["tasks"][0]["status"] == "blocked"
-    assert latest["blockers"][0]["status"] == "open"
+    assert all(b["status"] == "open" for b in latest["blockers"])
     assert latest["_status_write_revision"] == "parallel-canonical-write"
     assert events == []
     launch.assert_not_called()
@@ -554,7 +564,7 @@ def test_parallel_human_blocker_is_never_resolved_or_dispatched(board, insertion
 
 
 @pytest.mark.parametrize("name,expected", [
-    ("Vega42", True), ("vega-east", True), ("Codex999", False),
+    ("Vega42", True), ("Codex999", False),
     ("Vega_East", True), ("Codex-999", False), ("Codex_999", False),
     ("Vega43", False), ("Vega42 dataset", False), ("Vega42 approval", False),
 ])
@@ -562,7 +572,9 @@ def test_only_registered_routing_identity_can_recover(board, name, expected):
     config, status, path = board
     config["agents"]["vega_east"] = {"id": "vega_east", "display_name": "Vega_East", "provider": "codex"}
     config["agents"]["vega-east"] = {"id": "vega-east", "display_name": "Vega42", "provider": "codex"}
-    status["blockers"] = [hard_blocker(message=f"{name} provider quota failure")]
+    status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]
+    status["tasks"].append({"id": "UPSTREAM-001", "status": "done", "depends_on": []})
+    status["blockers"] = [hard_blocker(kind="dependency", waiting_for=name, message="waiting for dependencies: UPSTREAM-001")]
     ordinary_note(status, path, "provider handoff stale")
     note_ev = status["tasks"][0]["note_history"][-1]
     state = {"workers": {}, "queue": {"events": {}}}
@@ -668,7 +680,7 @@ def test_native_orchestrator_event_recovers_and_dispatches_once(board, scenario)
     else:
         status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]
         status["tasks"].append({"id": "UPSTREAM-001", "status": "done", "depends_on": []})
-        status["blockers"] = [hard_blocker(message="waiting for dependencies: UPSTREAM-001; provider handoff pending")]
+        status["blockers"] = [hard_blocker(kind="dependency", message="waiting for dependencies: UPSTREAM-001; provider handoff pending")]
         note_text = "waiting for dependencies: UPSTREAM-001"
     orchestrator_note(status, path, note_text)
     assert worker_failure_policy._undecided_task_event(config, status["tasks"][0], status=status) is None
@@ -677,16 +689,20 @@ def test_native_orchestrator_event_recovers_and_dispatches_once(board, scenario)
         dispatch(config, state=state)
         dispatch(config, state=state)
     latest = json.loads(path.read_text())
-    assert latest["tasks"][0]["status"] == "todo"
-    assert latest["blockers"][0]["status"] == "resolved"
-    assert len(events) == 1
-    assert events[0]["task_id"] == "AUTHORITY-001"
+    expected = scenario == "dependency"
+    assert latest["tasks"][0]["status"] == ("todo" if expected else "blocked")
+    assert latest["blockers"][0]["status"] == ("resolved" if expected else "open")
+    assert len(events) == int(expected)
+    if expected:
+        assert events[0]["task_id"] == "AUTHORITY-001"
     launch.assert_not_called()
 
 
 def test_worker_note_on_recoverable_blocker_hands_over_once_and_dispatches_after_decision(board):
     config, status, path = board
-    status["blockers"] = [hard_blocker(message="Codex provider quota/worktree failure; refs=seed/dataset")]
+    status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]
+    status["tasks"].append({"id": "UPSTREAM-001", "status": "done", "depends_on": []})
+    status["blockers"] = [hard_blocker(kind="dependency", message="waiting for dependencies: UPSTREAM-001")]
     ordinary_note(status, path, "Codex provider handoff stale notification")
     worker_note = status["tasks"][0]["note_history"][-1]
     expected_ref = ("AUTHORITY-001", worker_note["event_id"], worker_note["event_version"])

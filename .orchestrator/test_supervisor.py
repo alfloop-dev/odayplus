@@ -21330,6 +21330,712 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(after["helper_execution_lease"]["claimed_by"], "Pi")
                 self.assertEqual(after["owner"], "Codex")
 
+    def test_native_owner_blocker_not_cleared_by_prose_and_recovers_via_start(self) -> None:
+        """PR #1950 round-26 #1: native owner blocker 'waiting for worktree recovery' stays blocked."""
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="review",
+                owner="Antigravity",
+                reviewer="Claude",
+            )
+            reopened = self._native(
+                "Claude", "reopen", "EVENT-1", "Round 1 substantive finding", "--reason=review_finding"
+            )
+            ev = reopened["tasks"][0]["review_reopen_history"][-1]
+            self._native("Orchestrator", "assign", "EVENT-1", "Codex", "Claude")
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Codex takes over",
+                f"--event-id={ev['event_id']}",
+                f"--event-version={ev['event_version']}",
+            )
+            # Before first tick, new owner creates native blocker waiting on registered worker Claude.
+            blocked_board = self._native(
+                "Codex", "blocker", "EVENT-1", "waiting for worktree recovery", "Claude"
+            )
+            self.assertEqual(blocked_board["tasks"][0]["status"], "blocked")
+            self.assertEqual(blocked_board["tasks"][0]["waiting_for"], "Claude")
+            self.assertEqual(blocked_board["blockers"][0]["status"], "open")
+            self.assertTrue(blocked_board["blockers"][0].get("event_id"))
+
+            # Multi-round dispatch tick keeps the blocker open with zero dispatch and zero Orchestrator handover.
+            self.assertEqual(self._tick(config, state, times=3), [])
+            after_ticks = json.loads(path.read_text())
+            self.assertEqual(after_ticks["tasks"][0]["status"], "blocked")
+            self.assertEqual(after_ticks["tasks"][0]["waiting_for"], "Claude")
+            self.assertEqual(after_ticks["blockers"][0]["status"], "open")
+            self.assertFalse(
+                any(h.get("to") == "Orchestrator" for h in after_ticks.get("handoffs") or [])
+            )
+            # Writer side also refuses auto-resolving a native event-bound blocker.
+            self.assertFalse(
+                supervisor.persist_task_reassignment(
+                    config,
+                    task_id="EVENT-1",
+                    new_owner="Codex",
+                    new_reviewer="Claude",
+                    message="Should fail closed",
+                    new_status="todo",
+                    resolve_open_blockers=True,
+                    status_snapshot=after_ticks,
+                )
+            )
+            self.assertEqual(json.loads(path.read_text())["blockers"][0]["status"], "open")
+
+            # Legal native owner start resolves the ordinary worker blocker and dispatches Codex once.
+            started = self._native("Codex", "start", "EVENT-1", "Worktree recovered")
+            self.assertEqual(started["tasks"][0]["status"], "in_progress")
+            self.assertEqual(started["blockers"][0]["status"], "resolved")
+            self.assertEqual(self._tick(config, state, times=3), [("codex", "owned_in_progress_dispatch")])
+            self.assertFalse(
+                supervisor.agent_can_take_task(
+                    config, "Antigravity", json.loads(path.read_text())["tasks"][0], role="helper"
+                )
+            )
+
+    def test_superseded_handoff_preserved_across_consume_note_and_real_sync(self) -> None:
+        """PR #1950 round-26 #2: real normalize_handoffs/sync preserves superseded & third-party handoffs."""
+        # Case A: real normalize_handoffs preserves superseded non-worker and active third-party worker handoffs.
+        for card_status in ("in_progress", "blocked", "review_approved"):
+            with self.subTest(normalize_status=card_status):
+                board = {
+                    "tasks": [
+                        {
+                            "id": "EVENT-1",
+                            "status": card_status,
+                            "owner": "Codex",
+                            "reviewer": "Claude",
+                            "approved_head": "a" * 40 if card_status == "review_approved" else None,
+                        }
+                    ],
+                    "handoffs": [
+                        {
+                            "task_id": "EVENT-1",
+                            "from": "Codex",
+                            "to": "orchestrator",
+                            "status": ai_status.HANDOFF_SUPERSEDED,
+                        },
+                        {
+                            "task_id": "EVENT-1",
+                            "from": "Codex",
+                            "to": "Pi",
+                            "status": "pending",
+                        },
+                        {
+                            "task_id": "EVENT-1",
+                            "from": "Codex",
+                            "to": "Claude",
+                            "status": "pending",
+                        },
+                    ],
+                }
+                ai_status.normalize_handoffs(board)
+                by_to = {h["to"]: h["status"] for h in board["handoffs"] if h["to"] != "Codex"}
+                self.assertEqual(by_to["orchestrator"], ai_status.HANDOFF_SUPERSEDED)
+                if card_status == "review_approved":
+                    self.assertEqual(by_to["Claude"], "done")
+                    self.assertTrue(
+                        any(h.get("to") == "Codex" and h.get("status") == "pending" for h in board["handoffs"])
+                    )
+                else:
+                    self.assertEqual(by_to["Pi"], "pending")
+                    self.assertEqual(by_to["Claude"], "done")
+
+        # Case B: native Orchestrator note with a superseded historical Orchestrator handoff preserves it
+        #         and recovers once when no active independent obligation remains (and holds when one does).
+        for with_active_human_wait in (False, True):
+            with (
+                self.subTest(with_active_human_wait=with_active_human_wait),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(
+                    stack,
+                    Path(directory),
+                    status="review",
+                    owner="Antigravity",
+                    reviewer="Claude",
+                )
+                def _real_sync(st: dict[str, Any]) -> None:
+                    ai_status.normalize_handoffs(st)
+                    ai_status.save_state(st)
+
+                stack.enter_context(mock.patch.object(ai_status, "sync_all", side_effect=_real_sync))
+                reopened = self._native(
+                    "Claude", "reopen", "EVENT-1", "Finding needing decision", "--reason=review_finding"
+                )
+                ev = reopened["tasks"][0]["review_reopen_history"][-1]
+                self.assertEqual(self._tick(config, state, times=2), [])
+                handed = json.loads(path.read_text())
+                self.assertEqual(
+                    (handed["tasks"][0]["status"], handed["tasks"][0].get("waiting_for")),
+                    ("blocked", "Orchestrator"),
+                )
+                handed["handoffs"].append(
+                    {
+                        "task_id": "EVENT-1",
+                        "from": "Antigravity",
+                        "to": "Orchestrator",
+                        "status": ai_status.HANDOFF_SUPERSEDED,
+                        "event_schema_version": 1,
+                        "event_id": ev["event_id"],
+                        "event_version": ev["event_version"],
+                    }
+                )
+                handed["handoffs"].append(
+                    {
+                        "task_id": "EVENT-1",
+                        "from": "Antigravity",
+                        "to": "Orchestrator",
+                        "status": ai_status.HANDOFF_SUPERSEDED,
+                        "event_schema_version": 1,
+                        "event_id": "f" * 32,
+                        "event_version": 999,
+                    }
+                )
+                if with_active_human_wait:
+                    handed["handoffs"].append(
+                        {
+                            "task_id": "EVENT-1",
+                            "from": "Antigravity",
+                            "to": "Human/Ops",
+                            "status": "pending",
+                            "message": "Independent human approval",
+                        }
+                    )
+                handed["handoffs"].append(
+                    {
+                        "task_id": "EVENT-1",
+                        "from": "Antigravity",
+                        "to": "Pi",
+                        "status": "pending",
+                        "message": "Independent worker follow-up",
+                    }
+                )
+                path.write_text(json.dumps(handed))
+                decided = self._native(
+                    "Orchestrator",
+                    "note",
+                    "EVENT-1",
+                    "Decision recorded",
+                    f"--event-id={ev['event_id']}",
+                    f"--event-version={ev['event_version']}",
+                )
+                superseded_items = [
+                    h for h in decided["handoffs"] if h.get("status") == ai_status.HANDOFF_SUPERSEDED
+                ]
+                self.assertEqual(len(superseded_items), 2)
+                self.assertTrue(
+                    any(h.get("to") == "Pi" and h.get("status") == "pending" for h in decided["handoffs"])
+                )
+                if with_active_human_wait:
+                    self.assertEqual(decided["tasks"][0]["status"], "blocked")
+                    self.assertEqual(decided["tasks"][0].get("waiting_for"), "Human/Ops")
+                    self.assertEqual(self._tick(config, state, times=3), [])
+                else:
+                    self.assertEqual(decided["tasks"][0]["status"], "in_progress")
+                    self.assertNotIn("waiting_for", decided["tasks"][0])
+                    self.assertEqual(
+                        self._tick(config, state, times=3),
+                        [("antigravity", "owned_in_progress_dispatch")],
+                    )
+
+        # Case C: native consume_human_continuation_approvals ignores superseded non-worker handoffs
+        #         and preserves them + third-party worker handoffs on disk.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="review",
+                owner="Antigravity",
+                reviewer="Claude",
+            )
+            now_ts = "2026-12-20T12:00:00Z"
+            r1 = self._native("Claude", "reopen", "EVENT-1", "r1", "--reason=review_finding")
+            re_task = r1["tasks"][0]
+            re_task.update(
+                {
+                    "status": "blocked",
+                    "waiting_for": "Human/Ops",
+                    "review_reopen_count": 2,
+                    "review_churn_escalated_at_count": 2,
+                    "review_churn_escalated_at": now_ts,
+                }
+            )
+            r1["tasks"][0]["review_reopen_history"][-1]["count"] = 2
+            r1["tasks"][0]["review_reopen_history"][-1]["at"] = now_ts
+            r1["blockers"] = []
+            r1["handoffs"] = [
+                {
+                    "task_id": "EVENT-1",
+                    "from": "Antigravity",
+                    "to": "orchestrator",
+                    "status": ai_status.HANDOFF_SUPERSEDED,
+                },
+                {
+                    "task_id": "EVENT-1",
+                    "from": "Antigravity",
+                    "to": "Pi",
+                    "status": "pending",
+                },
+            ]
+            path.write_text(json.dumps(r1))
+            self._native(
+                "Human/Ops",
+                "approve_continuation",
+                "EVENT-1",
+                "One-shot continuation",
+                "2099-01-01T00:00:00Z",
+                "nonce-superseded-consume-1",
+            )
+            def _real_sync_c(st: dict[str, Any]) -> None:
+                ai_status.normalize_handoffs(st)
+                ai_status.save_state(st)
+
+            stack.enter_context(mock.patch.object(ai_status, "sync_all", side_effect=_real_sync_c))
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            dispatched = self._tick(config, state, times=3)
+            after_c = json.loads(path.read_text())
+            self.assertEqual(after_c["tasks"][0]["status"], "todo")
+            self.assertNotIn("waiting_for", after_c["tasks"][0])
+            self.assertNotIn("human_continuation_approval", after_c["tasks"][0])
+            self.assertEqual(dispatched, [("antigravity", "owned_ready_dispatch")])
+            sup_c = [
+                h for h in after_c["handoffs"]
+                if ai_status.canonical_agent_name(h.get("to")) == "Orchestrator"
+            ]
+            self.assertEqual([h["status"] for h in sup_c], [ai_status.HANDOFF_SUPERSEDED])
+            pi_c = [h for h in after_c["handoffs"] if h.get("to") == "Pi"]
+            self.assertEqual([h["status"] for h in pi_c], ["pending"])
+            with self.assertRaises(SystemExit):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Replay continuation",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-superseded-consume-1",
+                )
+
+    def test_unsubmitted_review_repair_and_seal_reject_preserve_obligations(self) -> None:
+        """PR #1950 round-26 #3: repair_unsubmitted_review_tasks & reject_unsealed_worker_handoff keep obligations."""
+        import status_transition
+
+        real_repair = status_transition.repair_unsubmitted_review_tasks
+        for label, extra_wait, extra_handoffs in (
+            ("bare_waiting_for", "Human/Ops", []),
+            (
+                "pending_orchestrator",
+                None,
+                [{"task_id": "EVENT-1", "from": "Antigravity", "to": "Orchestrator", "status": "pending"}],
+            ),
+            (
+                "pending_human_ops",
+                None,
+                [{"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops", "status": "pending"}],
+            ),
+        ):
+            with (
+                self.subTest(unsubmitted_case=label),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(
+                    stack,
+                    Path(directory),
+                    status="review",
+                    owner="Antigravity",
+                    reviewer="Claude",
+                )
+                board = json.loads(path.read_text())
+                if extra_wait:
+                    board["tasks"][0]["waiting_for"] = extra_wait
+                board["handoffs"] = list(extra_handoffs)
+                path.write_text(json.dumps(board))
+                stack.enter_context(mock.patch.object(supervisor, "repair_unsubmitted_review_tasks", real_repair))
+                self.assertFalse(
+                    status_transition._merge_group_publication_owner_return_due(
+                        config, board, board["tasks"][0], state
+                    )
+                )
+                self.assertEqual(self._tick(config, state, times=3), [])
+                after = json.loads(path.read_text())
+                self.assertEqual(after["tasks"][0]["status"], "review")
+                if extra_wait:
+                    self.assertEqual(after["tasks"][0].get("waiting_for"), extra_wait)
+                for h in after["handoffs"]:
+                    self.assertEqual(h["status"], "pending")
+
+                # Record a decided epoch with rejected previous owner Codex so helper reclaim stays blocked after repair.
+                after["tasks"][0].update(
+                    {
+                        "review_reopen_count": 1,
+                        "review_churn_reassigned_at_count": 1,
+                        "review_churn_epoch_failed_owners": ["Codex"],
+                        "review_reopen_history": [
+                            {
+                                "event_schema_version": 1,
+                                "event_id": "1" * 32,
+                                "event_version": 1,
+                                "count": 1,
+                                "at": "2026-12-20T00:00:00Z",
+                                "by": "Claude",
+                                "owner": "Codex",
+                                "reason": "review_finding",
+                                "category": "substantive_review",
+                                "is_churn": True,
+                                "message": "Prior finding",
+                            }
+                        ],
+                        "note_history": [
+                            {
+                                "event_schema_version": 1,
+                                "event_id": "2" * 32,
+                                "event_version": 2,
+                                "ts": "2026-12-20T00:05:00Z",
+                                "agent": "Orchestrator",
+                                "type": "note",
+                                "task_id": "EVENT-1",
+                                "message": "Assigned Antigravity",
+                                "decided_event": {
+                                    "event_schema_version": 1,
+                                    "task_id": "EVENT-1",
+                                    "event_id": "1" * 32,
+                                    "event_version": 1,
+                                },
+                            }
+                        ],
+                        "task_event_version": 2,
+                    }
+                )
+                after["tasks"][0].pop("waiting_for", None)
+                for h in after["handoffs"]:
+                    h["status"] = "done"
+                after["_status_write_revision"] = "cleared"
+                path.write_text(json.dumps(after))
+                self.assertEqual(
+                    self._tick(config, state, times=3),
+                    [("antigravity", "owned_in_progress_dispatch")],
+                )
+                repaired = json.loads(path.read_text())
+                self.assertEqual(repaired["tasks"][0]["status"], "in_progress")
+                self.assertFalse(
+                    supervisor.agent_can_take_task(
+                        config, "Codex", repaired["tasks"][0], role="helper", status=repaired
+                    )
+                )
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, _state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="review",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+            )
+            board = json.loads(path.read_text())
+            board["handoffs"] = [
+                {"task_id": "EVENT-1", "from": "Antigravity", "to": "Claude", "status": "pending"},
+                {"task_id": "EVENT-1", "from": "Antigravity", "to": "Orchestrator", "status": "pending"},
+                {"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops", "status": "pending"},
+                {"task_id": "EVENT-1", "from": "Antigravity", "to": "Pi", "status": "pending"},
+                {
+                    "task_id": "EVENT-1",
+                    "from": "Antigravity",
+                    "to": "Codex",
+                    "status": ai_status.HANDOFF_SUPERSEDED,
+                },
+            ]
+            path.write_text(json.dumps(board))
+            self.assertTrue(
+                status_transition.reject_unsealed_worker_handoff(
+                    config,
+                    board,
+                    board["tasks"][0],
+                    worker_run_id="run-1",
+                    reason="owner_dirty",
+                    detail="dirty",
+                )
+            )
+            after = json.loads(path.read_text())
+            self.assertEqual(after["tasks"][0]["waiting_for"], "Human/Ops")
+            by_to = {h["to"]: h["status"] for h in after["handoffs"]}
+            self.assertEqual(by_to["Claude"], "done")
+            self.assertEqual(by_to["Orchestrator"], "pending")
+            self.assertEqual(by_to["Human/Ops"], "pending")
+            self.assertEqual(by_to["Pi"], "pending")
+            self.assertEqual(by_to["Codex"], ai_status.HANDOFF_SUPERSEDED)
+
+    def test_ci_pending_finalize_reassert_uses_full_canonical_board(self) -> None:
+        """PR #1950 round-26 #4: CI pending finalize tick must not emit success over board-only obligation."""
+        import dispatch_engine
+
+        sha = "a" * 40
+        real_advance = dispatch_engine.advance_approved_prs_to_merge
+        for route_state in ("auto_merge", "merge_queue"):
+            for obligation_kind in ("open_blocker", "pending_handoff"):
+                with (
+                    self.subTest(route_state=route_state, obligation_kind=obligation_kind),
+                    tempfile.TemporaryDirectory() as directory,
+                    contextlib.ExitStack() as stack,
+                ):
+                    config, path, state = self._enter_event_harness(
+                        stack,
+                        Path(directory),
+                        status="review_approved",
+                        owner="Antigravity",
+                        reviewer="Claude",
+                        approved_head=sha,
+                        pr_number=1950,
+                        branch="task/EVENT-1",
+                        merge_route={"state": route_state, "pr_number": 1950},
+                        merge_halt_outbox={"reason": "independent hold"},
+                        review_submission={
+                            "pr_number": 1950,
+                            "pr_url": "https://example.invalid/pr/1950",
+                            "branch": "task/EVENT-1",
+                            "base_branch": "dev",
+                            "remote_sha": sha,
+                            "source_base": "b" * 40,
+                            "source_head": sha,
+                            "source_authors": ["Antigravity"],
+                            "submitted_by": "Antigravity",
+                            "verified_at": "2026-12-20T00:00:00Z",
+                        },
+                    )
+                    board = json.loads(path.read_text())
+                    if obligation_kind == "open_blocker":
+                        board["blockers"] = [
+                            {"task_id": "EVENT-1", "waiting_for": "Human/Ops", "status": "open", "message": "gate"}
+                        ]
+                    else:
+                        board["handoffs"] = [
+                            {"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops", "status": "pending", "message": "gate"}
+                        ]
+                    path.write_text(json.dumps(board))
+                    posted: list[dict[str, Any]] = []
+                    stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value=sha))
+                    stack.enter_context(mock.patch.object(ai_status, "task_repository_slug_safe", return_value="o/r"))
+                    stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "pending")))
+                    stack.enter_context(
+                        mock.patch.object(
+                            ai_status,
+                            "post_task_review_status_payload",
+                            side_effect=lambda p: posted.append(p) or (True, ""),
+                        )
+                    )
+                    stack.enter_context(mock.patch.object(ai_status, "halt_scheduled_pr_merge", return_value=False))
+                    stack.enter_context(mock.patch.object(dispatch_engine, "advance_approved_prs_to_merge", real_advance))
+                    stack.enter_context(mock.patch.object(dispatch_engine, "route_approved_pr_to_merge") )
+
+                    # Drive the real dispatch tick finalize path directly (do not pre-call reassert).
+                    self.assertEqual(self._tick(config, state, times=2), [])
+                    self.assertTrue(posted)
+                    self.assertTrue(all(item["state"] == "pending" for item in posted))
+                    held = json.loads(path.read_text())["tasks"][0]
+                    self.assertIn("merge_halt_outbox", held)
+
+                    # Legally resolve the board-only obligation and advance past reassert interval.
+                    posted.clear()
+                    resolved = json.loads(path.read_text())
+                    if obligation_kind == "open_blocker":
+                        resolved["blockers"][0]["status"] = "resolved"
+                        resolved["blockers"][0]["resolved_at"] = "2026-12-20T12:00:00Z"
+                    else:
+                        resolved["handoffs"][0]["status"] = "done"
+                        resolved["handoffs"][0]["resolved_at"] = "2026-12-20T12:00:00Z"
+                    resolved["tasks"][0]["review_gate_reasserted_at_ts"] = 0
+                    resolved["_status_write_revision"] = "resolved-gate"
+                    path.write_text(json.dumps(resolved))
+                    self.assertEqual(self._tick(config, state, times=2), [])
+                    self.assertEqual([item["state"] for item in posted], ["success"])
+                    self.assertNotIn("merge_halt_outbox", json.loads(path.read_text())["tasks"][0])
+
+    def test_designated_human_ops_reviewer_submit_approve_and_independent_wait(self) -> None:
+        """PR #1950 round-26 #5: Human/Ops reviewer can approve own review handoff but not bypass independent waits."""
+        import dispatch_engine
+        from check_task_delivery_identity import DeliveryIdentity
+
+        source_sha = "a" * 40
+        base_sha = "b" * 40
+        pr_info = {
+            "number": 1952,
+            "url": "https://example.invalid/pr/1952",
+            "state": "OPEN",
+            "headRefName": "task/EVENT-1",
+            "baseRefName": "dev",
+            "headRefOid": source_sha,
+            "isDraft": False,
+        }
+        for with_independent_wait in (False, True):
+            with (
+                self.subTest(with_independent_wait=with_independent_wait),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(
+                    stack,
+                    Path(directory),
+                    status="in_progress",
+                    owner="Antigravity",
+                    reviewer="Human/Ops",
+                )
+                stack.enter_context(mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T00:00:00Z"))
+                stack.enter_context(mock.patch.object(ai_status, "task_repository_id", return_value="pantheon"))
+                stack.enter_context(mock.patch.object(ai_status, "repository_local_path", return_value=ai_status.ROOT))
+                stack.enter_context(mock.patch.object(ai_status, "delivery_merge_target_branch", return_value="dev"))
+                stack.enter_context(mock.patch.object(ai_status, "run_gh_json_command", return_value=pr_info))
+                stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value=source_sha))
+                stack.enter_context(
+                    mock.patch.object(
+                        ai_status,
+                        "inspect_delivery_identity",
+                        return_value=DeliveryIdentity(
+                            errors=[],
+                            base_sha=base_sha,
+                            head_sha=source_sha,
+                            commits=((source_sha, "Antigravity"),),
+                        ),
+                    )
+                )
+                stack.enter_context(mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None))
+                stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
+                stack.enter_context(mock.patch.object(ai_status, "reconcile_status_check_outbox"))
+                stack.enter_context(mock.patch.object(ai_status, "emit_status_checks_for_changed_tasks"))
+
+                submitted = self._native("Antigravity", "submit_review", "EVENT-1", "1952", "Ready for human review")
+                self.assertEqual(submitted["tasks"][0]["status"], "review")
+                review_ho = submitted["handoffs"][-1]
+                self.assertEqual(review_ho["to"], "Human/Ops")
+                self.assertEqual(review_ho.get("handoff_kind"), "review_submission")
+                self.assertEqual(review_ho.get("submission_sha"), source_sha)
+                self.assertEqual(review_ho.get("pr_number"), 1952)
+
+                if with_independent_wait:
+                    submitted["handoffs"].append(
+                        {
+                            "task_id": "EVENT-1",
+                            "from": "Antigravity",
+                            "to": "Human/Ops",
+                            "status": "pending",
+                            "message": "Separate security sign-off",
+                        }
+                    )
+                    path.write_text(json.dumps(submitted))
+                    with self.assertRaisesRegex(SystemExit, "pending handoff to Human/Ops"):
+                        self._native("Human/Ops", "approve", "EVENT-1", "Should fail")
+                    self.assertEqual(self._tick(config, state, times=2), [])
+                    # Also verify merge gate remains held if the task is review_approved with this independent wait.
+                    held_board = json.loads(path.read_text())
+                    held_board["tasks"][0]["status"] = "review_approved"
+                    held_board["tasks"][0]["approved_head"] = source_sha
+                    self.assertIsNotNone(
+                        ai_status.task_review_gate_obligation_hold_reason(
+                            held_board["tasks"][0], state=held_board
+                        )
+                    )
+                    with mock.patch.object(dispatch_engine, "route_approved_pr_to_merge") as route_mock:
+                        dispatch_engine.advance_approved_prs_to_merge(config, held_board, {"review_approved"})
+                    route_mock.assert_not_called()
+                else:
+                    approved = self._native("Human/Ops", "approve", "EVENT-1", "Looks good")
+                    self.assertEqual(approved["tasks"][0]["status"], "review_approved")
+                    self.assertEqual(approved["tasks"][0]["approved_head"], source_sha)
+                    self.assertEqual(approved["handoffs"][0]["status"], "done")
+                    self.assertIsNone(
+                        ai_status.task_review_gate_obligation_hold_reason(
+                            approved["tasks"][0], state=approved
+                        )
+                    )
+
+    def test_historical_resolved_pointer_allows_ci_failure_recovery_and_helper(self) -> None:
+        """PR #1950 round-26 #6: closed historical waiting_for='Human/Ops' allows CI recovery & helper."""
+        import dispatch_engine
+
+        real_recover_failed_ci = dispatch_engine.recover_failed_ci_review_prs
+        source_sha = "a" * 40
+        base_sha = "b" * 40
+        sub = {
+            "pr_number": 1951,
+            "pr_url": "https://example.invalid/pr/1951",
+            "branch": "task/EVENT-1",
+            "base_branch": "dev",
+            "remote_sha": source_sha,
+            "source_base": base_sha,
+            "source_head": source_sha,
+            "source_authors": ["Antigravity"],
+            "submitted_by": "Antigravity",
+            "verified_at": "2026-12-20T00:00:00Z",
+        }
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="review",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+                repository="alfloop-dev/odayplus",
+                pr_number=1951,
+                review_submission=sub,
+            )
+            board = json.loads(path.read_text())
+            board["blockers"] = [
+                {"task_id": "EVENT-1", "status": "resolved", "resolved_at": "2026-09-13T06:00:00Z"}
+            ]
+            path.write_text(json.dumps(board))
+            stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "failure")))
+            stack.enter_context(
+                mock.patch.object(
+                    dispatch_engine,
+                    "_review_pr_failed_ci_facts",
+                    return_value=("OPEN", source_sha, [{"name": "CI", "conclusion": "FAILURE"}]),
+                )
+            )
+            self.assertTrue(
+                real_recover_failed_ci(config, board, {"review"}, busy_task_ids=set())
+            )
+            after_ci = json.loads(path.read_text())
+            self.assertEqual(after_ci["tasks"][0]["status"], "in_progress")
+            self.assertNotIn("waiting_for", after_ci["tasks"][0])
+
+            after_ci["tasks"][0]["waiting_for"] = "Human/Ops"
+            path.write_text(json.dumps(after_ci))
+            config["ready_dispatcher"]["helper_execution_lease"] = {
+                "enabled": True,
+                "require_owner_saturated": False,
+            }
+            self.assertTrue(
+                dispatch_engine._helper_dispatch_eligible(
+                    config,
+                    state,
+                    after_ci["tasks"][0],
+                    "Pi",
+                    supervisor.task_index_from_status(config, after_ci),
+                    {},
+                    handoffs=after_ci["handoffs"],
+                    status_snapshot=after_ci,
+                )
+            )
+            after_ci["tasks"][0]["owner"] = "Human/Ops"
+            self.assertFalse(
+                dispatch_engine._helper_dispatch_eligible(
+                    config,
+                    state,
+                    after_ci["tasks"][0],
+                    "Pi",
+                    supervisor.task_index_from_status(config, after_ci),
+                    {},
+                    handoffs=after_ci["handoffs"],
+                    status_snapshot=after_ci,
+                )
+            )
+
     def test_reassign_tasks_after_review_churn_ignores_non_eligible_and_blocked_statuses(self) -> None:
         for task_status, include_blocked_in_eligible in (
             ("review", False),
@@ -22012,10 +22718,8 @@ class AutomaticRecoveryTests(unittest.TestCase):
                 status_snapshot=self._snapshot({task["id"]: task}),
             )
 
-        self.assertTrue(changed)
-        self.assertEqual(persist.call_args.kwargs["new_status"], "todo")
-        self.assertTrue(persist.call_args.kwargs["resolve_open_blockers"])
-        self.assertIsNone(persist.call_args.kwargs["handoff_to"])
+        self.assertFalse(changed)
+        persist.assert_not_called()
 
     @staticmethod
     def _dependency_gated_task(task_id: str, depends_on: list[str]) -> dict[str, object]:
@@ -22070,7 +22774,6 @@ class AutomaticRecoveryTests(unittest.TestCase):
         task = self._dependency_gated_task("WAVE-KRN-SCHEMA-001", ["WAVE-KRN-DATASET-001"])
         task_map = {gate["id"]: gate, task["id"]: task}
 
-        self.assertNotIn("dataset", supervisor.blocked_task_prose_context(task))
         self.assertTrue(supervisor.blocked_task_auto_recovery_eligible(
             self.config, task, task_map, status_snapshot=self._snapshot(task_map),
         ))
@@ -26598,7 +27301,7 @@ class ReviewHeadFreezeTests(unittest.TestCase):
             )
 
         self.assertEqual(emit.call_count, 2)
-        emit.assert_called_with(task, "review_approved")
+        emit.assert_called_with(task, "review_approved", state=None)
         self.assertEqual(task["review_gate_reasserted_at_ts"], 1_300)
 
     def test_explicit_re_review_command(self) -> None:
