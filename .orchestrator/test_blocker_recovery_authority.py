@@ -19,6 +19,7 @@ sys.path.insert(0, str(THIS_DIR.parent / "scripts"))
 import ai_status
 import dispatch_engine
 import supervisor
+import worker_failure_policy
 
 
 @pytest.fixture
@@ -50,25 +51,57 @@ def hard_blocker(**updates):
     return {"task_id": "AUTHORITY-001", "owner": "Codex", "waiting_for": "Claude", "status": "open", "message": "External-data/dataset gate: A1 raw/masked and A2/A3 live still missing", **updates}
 
 
-def ordinary_note(status, path, message):
+def native_note(status, path, message, *, actor=None):
     """Use the real note mutation, not a hand-built task.next approximation."""
     with (
-        mock.patch.object(ai_status, "current_actor_validated", return_value=status["tasks"][0]["owner"]),
+        mock.patch.object(ai_status, "current_actor_validated", return_value=actor or status["tasks"][0]["owner"]),
         mock.patch.object(ai_status, "LOG_FILE", path.parent / "note.jsonl"),
     ):
         ai_status.command_note(status, ["AUTHORITY-001", message])
     save(path, status)
 
 
+def ordinary_note(status, path, message):
+    """Record an owner note through the real note mutation."""
+    native_note(status, path, message)
+
+
+def orchestrator_note(status, path, message):
+    """Record a valid Orchestrator decision note through the real note mutation."""
+    native_note(status, path, message, actor="Orchestrator")
+
+
 @contextmanager
-def dispatch_boundary(config):
+def dispatch_boundary(config, *, mock_churn=True):
     """Leave recovery and its full snapshot/persistence wiring unmocked."""
     events = []
+    def _enqueue(_config, event):
+        target_agent = str(event.get("target_agent") or "")
+        agent = supervisor.agent_config_for(_config, target_agent)
+        supervisor.enqueue_event(
+            _config,
+            {
+                "event_key": event.get("key"),
+                "task_id": event.get("task_id"),
+                "target_agent": agent["id"],
+                "provider": str(agent.get("provider") or agent["id"]),
+                "reason": str(event.get("reason") or ""),
+                "message": str(event.get("message") or event.get("reason") or "dispatch"),
+            },
+        )
+        events.append(event)
+        return True
+
+    patched_supervisor = [
+        "repair_open_task_metadata",
+        "repair_unsubmitted_review_tasks",
+        "normalize_task_assignment_integrity",
+    ]
+    if mock_churn:
+        patched_supervisor.append("reassign_tasks_after_review_churn")
+
     with ExitStack() as stack:
-        for name in (
-            "repair_open_task_metadata", "repair_unsubmitted_review_tasks",
-            "reassign_tasks_after_review_churn", "normalize_task_assignment_integrity",
-        ):
+        for name in patched_supervisor:
             stack.enter_context(mock.patch.object(supervisor, name, return_value=False))
         for name in ("advance_approved_prs_to_merge", "recover_conflicted_review_prs", "recover_failed_ci_review_prs", "task_reality_reconcile_is_due"):
             stack.enter_context(mock.patch.object(dispatch_engine, name, return_value=False))
@@ -76,14 +109,16 @@ def dispatch_boundary(config):
         stack.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))
         stack.enter_context(mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None))
         stack.enter_context(mock.patch.object(supervisor, "resolve_task_progress_head", return_value=None))
-        stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=lambda _config, event: events.append(event) or True))
+        stack.enter_context(mock.patch.object(supervisor, "queue_delivery_event", side_effect=_enqueue))
         audit = stack.enter_context(mock.patch.object(supervisor, "write_activity_log"))
         launch = stack.enter_context(mock.patch.object(supervisor, "start_worker_for_request", side_effect=AssertionError("no real launch")))
         yield events, audit, launch
 
 
-def dispatch(config, agent_id="codex"):
-    return supervisor.dispatch_ready_tasks(config, {"workers": {}, "queue": {"events": {}}}, {}, agent_ids_override=[agent_id])
+def dispatch(config, agent_id="codex", state=None):
+    if state is None:
+        state = {"workers": {}, "queue": {"events": {}}}
+    return supervisor.dispatch_ready_tasks(config, state, {}, agent_ids_override=[agent_id])
 
 
 def set_owner(config, status, owner):
@@ -142,11 +177,17 @@ def test_delimited_references_and_complete_agent_identities_still_recover(
         if completed_dependency else f"{owner} provider quota/worktree failure; {reference}",
     )]
     ordinary_note(status, path, f"{owner} provider handoff stale notification")
+    state = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config) as (events, audit, launch):
-        dispatch(config, owner.casefold())
-    latest = json.loads(path.read_text())
-    assert latest["tasks"][0]["status"] == "todo"
-    assert latest["blockers"][0]["status"] == "resolved"
+        dispatch(config, owner.casefold(), state=state)
+        latest = json.loads(path.read_text())
+        assert latest["tasks"][0]["status"] == "todo"
+        assert latest["blockers"][0]["status"] == "resolved"
+        assert events == []
+        launch.assert_not_called()
+        orchestrator_note(latest, path, f"{owner} provider handoff verified; resume dispatch")
+        dispatch(config, owner.casefold(), state=state)
+        dispatch(config, owner.casefold(), state=state)
     assert len(events) == 1
     assert events[0]["task_id"] == "AUTHORITY-001"
     launch.assert_not_called()
@@ -191,12 +232,19 @@ def test_resolver_released_prerequisite_recovers_without_punctuation_authority(
     status["tasks"].append({"id": "UPSTREAM-001", "status": "done", "depends_on": []})
     status["blockers"] = [hard_blocker(message=f"{requirement} UPSTREAM-001{routing_suffix}")]
     ordinary_note(status, path, "Ordinary note: status corrected; provider handoff is stale")
+    state = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config) as (events, audit, launch):
-        dispatch(config)
-    latest = json.loads(path.read_text())
-    assert latest["tasks"][0]["status"] == "todo"
-    assert latest["blockers"][0]["status"] == "resolved"
+        dispatch(config, state=state)
+        latest = json.loads(path.read_text())
+        assert latest["tasks"][0]["status"] == "todo"
+        assert latest["blockers"][0]["status"] == "resolved"
+        assert events == []
+        launch.assert_not_called()
+        orchestrator_note(latest, path, "Upstream dependency verified; resume dispatch")
+        dispatch(config, state=state)
+        dispatch(config, state=state)
     assert len(events) == 1
+    assert events[0]["task_id"] == "AUTHORITY-001"
     launch.assert_not_called()
 
 
@@ -492,11 +540,21 @@ def test_only_registered_routing_identity_can_recover(board, name, expected):
     config["agents"]["vega-east"] = {"id": "vega-east", "display_name": "Vega42", "provider": "codex"}
     status["blockers"] = [hard_blocker(message=f"{name} provider quota failure")]
     ordinary_note(status, path, "provider handoff stale")
+    state = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config) as (events, audit, launch):
-        dispatch(config)
-    latest = json.loads(path.read_text())
-    assert latest["tasks"][0]["status"] == ("todo" if expected else "blocked")
+        dispatch(config, state=state)
+        latest = json.loads(path.read_text())
+        assert latest["tasks"][0]["status"] == ("todo" if expected else "blocked")
+        assert latest["blockers"][0]["status"] == ("resolved" if expected else "open")
+        assert events == []
+        orchestrator_note(latest, path, "provider handoff stale")
+        dispatch(config, state=state)
+        dispatch(config, state=state)
+    after = json.loads(path.read_text())
+    assert after["tasks"][0]["status"] == ("todo" if expected else "blocked")
+    assert after["blockers"][0]["status"] == ("resolved" if expected else "open")
     assert len(events) == int(expected)
+    launch.assert_not_called()
 
 @pytest.mark.parametrize("source", ["blocker", "task"])
 def test_unknown_wait_is_not_masked_before_recovery(board, source):
@@ -507,5 +565,141 @@ def test_unknown_wait_is_not_masked_before_recovery(board, source):
     ordinary_note(status, path, "provider handoff stale")
     with dispatch_boundary(config) as (events, audit, launch):
         dispatch(config)
-    assert json.loads(path.read_text())["tasks"][0]["status"] == "blocked"
+        latest = json.loads(path.read_text())
+        assert latest["tasks"][0]["status"] == "blocked"
+        assert latest["blockers"][0]["status"] == "open"
+        assert not events
+        orchestrator_note(latest, path, "provider handoff stale")
+        assert worker_failure_policy._undecided_task_event(config, latest["tasks"][0], status=latest) is None
+        dispatch(config)
+    after = json.loads(path.read_text())
+    assert after["tasks"][0]["status"] == "blocked"
+    assert after["blockers"][0]["status"] == "open"
     assert not events
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("case,param", [
+    ("unregistered_identity", "Codex999"),
+    ("unregistered_identity", "Vega43"),
+    ("unregistered_identity", "Vega42 approval"),
+    ("unknown_waiting_for", "blocker"),
+    ("unknown_waiting_for", "task"),
+    ("uncompleted_dependency", "todo"),
+    ("uncompleted_dependency", "in_progress"),
+    ("uncompleted_dependency", "blocked"),
+    ("prerequisite_without_depends_on", None),
+])
+def test_wrong_identity_and_uncompleted_dependency_rejected_without_undecided_note(board, case, param):
+    config, status, path = board
+    if case == "unregistered_identity":
+        config["agents"]["vega_east"] = {"id": "vega_east", "display_name": "Vega_East", "provider": "codex"}
+        config["agents"]["vega-east"] = {"id": "vega-east", "display_name": "Vega42", "provider": "codex"}
+        status["blockers"] = [hard_blocker(message=f"{param} provider quota failure")]
+        note_text = "provider handoff stale"
+    elif case == "unknown_waiting_for":
+        status["blockers"] = [hard_blocker(message="provider quota failure")]
+        target = status["blockers"][0] if param == "blocker" else status["tasks"][0]
+        target["waiting_for"] = "Vega43"
+        note_text = "provider handoff stale"
+    elif case == "uncompleted_dependency":
+        status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]
+        status["tasks"].append({"id": "UPSTREAM-001", "status": param, "depends_on": []})
+        status["blockers"] = [hard_blocker(message="waiting for dependencies: UPSTREAM-001")]
+        note_text = "waiting for dependencies: UPSTREAM-001"
+    else:
+        status["blockers"] = [hard_blocker(message="waiting for dependencies; provider handoff pending")]
+        note_text = "waiting for dependencies; provider handoff pending"
+    orchestrator_note(status, path, note_text)
+    assert worker_failure_policy._undecided_task_event(config, status["tasks"][0], status=status) is None
+    with dispatch_boundary(config) as (events, audit, launch):
+        dispatch(config)
+    latest = json.loads(path.read_text())
+    assert latest["tasks"][0]["status"] == "blocked"
+    assert latest["blockers"][0]["status"] == "open"
+    assert events == []
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("scenario", ["routing", "dependency"])
+def test_native_orchestrator_event_recovers_and_dispatches_once(board, scenario):
+    config, status, path = board
+    if scenario == "routing":
+        status["blockers"] = [hard_blocker(message="Codex provider quota/worktree failure; refs=seed/dataset")]
+        note_text = "provider handoff stale"
+    else:
+        status["tasks"][0]["depends_on"] = ["UPSTREAM-001"]
+        status["tasks"].append({"id": "UPSTREAM-001", "status": "done", "depends_on": []})
+        status["blockers"] = [hard_blocker(message="waiting for dependencies: UPSTREAM-001; provider handoff pending")]
+        note_text = "waiting for dependencies: UPSTREAM-001"
+    orchestrator_note(status, path, note_text)
+    assert worker_failure_policy._undecided_task_event(config, status["tasks"][0], status=status) is None
+    state = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config) as (events, audit, launch):
+        dispatch(config, state=state)
+        dispatch(config, state=state)
+    latest = json.loads(path.read_text())
+    assert latest["tasks"][0]["status"] == "todo"
+    assert latest["blockers"][0]["status"] == "resolved"
+    assert len(events) == 1
+    assert events[0]["task_id"] == "AUTHORITY-001"
+    launch.assert_not_called()
+
+
+def test_worker_note_on_recoverable_blocker_hands_over_once_and_dispatches_after_decision(board):
+    config, status, path = board
+    status["blockers"] = [hard_blocker(message="Codex provider quota/worktree failure; refs=seed/dataset")]
+    ordinary_note(status, path, "Codex provider handoff stale notification")
+    worker_note = status["tasks"][0]["note_history"][-1]
+    expected_ref = ("AUTHORITY-001", worker_note["event_id"], worker_note["event_version"])
+    state = {"workers": {}, "queue": {"events": {}}}
+    with dispatch_boundary(config, mock_churn=False) as (events, audit, launch):
+        # Tick 1 recovers the routing blocker on the blocked card; the undecided note still blocks dispatch.
+        dispatch(config, state=state)
+        after_tick1 = json.loads(path.read_text())
+        assert after_tick1["tasks"][0]["status"] == "todo"
+        assert after_tick1["blockers"][0]["status"] == "resolved"
+        assert events == []
+
+        # Ticks 2 & 3 hand the undecided worker note to Orchestrator exactly once.
+        dispatch(config, state=state)
+        dispatch(config, state=state)
+        waiting = json.loads(path.read_text())
+        assert waiting["tasks"][0]["status"] == "blocked"
+        assert waiting["tasks"][0]["waiting_for"] == "Orchestrator"
+        orch_blockers = [b for b in waiting["blockers"] if b.get("waiting_for") == "Orchestrator"]
+        orch_handoffs = [h for h in waiting["handoffs"] if h.get("to") == "Orchestrator"]
+        assert len(orch_blockers) == 1
+        assert orch_blockers[0]["status"] == "open"
+        assert (
+            orch_blockers[0].get("task_id"),
+            orch_blockers[0].get("event_id"),
+            orch_blockers[0].get("event_version"),
+        ) == expected_ref
+        assert len(orch_handoffs) == 1
+        assert orch_handoffs[0]["status"] == "pending"
+        assert (
+            orch_handoffs[0].get("task_id"),
+            orch_handoffs[0].get("event_id"),
+            orch_handoffs[0].get("event_version"),
+        ) == expected_ref
+        assert events == []
+
+        # Record a valid Orchestrator decision and release the Orchestrator wait; Ticks 4 & 5 dispatch once.
+        orchestrator_note(waiting, path, "Verified; resume dispatch")
+        decided = json.loads(path.read_text())
+        decided["tasks"][0]["status"] = "todo"
+        decided["tasks"][0].pop("waiting_for", None)
+        for blocker in decided["blockers"]:
+            if blocker.get("status") == "open":
+                blocker.update(status="resolved", resolved_at="2026-12-20T01:00:00Z")
+        for handoff in decided["handoffs"]:
+            if handoff.get("status") == "pending":
+                handoff.update(status="done", resolved_at="2026-12-20T01:00:00Z")
+        decided["_status_write_revision"] = "orchestrator-released"
+        save(path, decided)
+        dispatch(config, state=state)
+        dispatch(config, state=state)
+    assert len(events) == 1
+    assert events[0]["task_id"] == "AUTHORITY-001"
+    launch.assert_not_called()
