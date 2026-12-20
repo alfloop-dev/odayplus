@@ -2578,11 +2578,11 @@ def agent_can_take_task(
     ):
         return False
     # An owner rejected in this review epoch does not get the card back on its
-    # own, as a helper or as a failover target. Naming it as owner again is a
+    # own, as a helper or as a failover target, even when review-churn
+    # handover automation is disabled. Naming it as owner again is a
     # decision, and that assignment is honoured.
     if (
         role != ROLE_REVIEWER
-        and review_churn_settings(config).get("enabled", True)
         and (role == ROLE_HELPER or normalized != normalize_agent_id(str(task.get("owner") or "")))
         and normalized in {normalize_agent_id(item) for item in _review_churn_failed_owners(task)}
     ):
