@@ -921,6 +921,7 @@ def requeue_task_for_ci_repair(
     task["next"] = message
     task.pop("ci_pending_since_ts", None)
     task.pop("ci_pending_since", None)
+    task.pop("ci_pending_candidate", None)
     task["last_reopened_by"] = "Supervisor"
     task["last_reopened_reason"] = REOPEN_REASON_CONTROL_PLANE_RECOVERY
     task["last_reopen_category"] = REOPEN_CATEGORY_CONTROL_PLANE_RECOVERY

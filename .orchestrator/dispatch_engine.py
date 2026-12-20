@@ -3996,9 +3996,25 @@ def dispatch_ready_tasks(
                         pr_status = "UNKNOWN"
                         ci_status = "unknown"
                         try:
-                            pr_status, ci_status = runtime_ai_status.task_pr_ci_status(task_id, task=task)
+                            submission = task.get("review_submission") or {}
+                            pr_status, ci_status = runtime_ai_status.task_pr_ci_status(
+                                task_id, task=task, expected_head=approved_head,
+                                expected_branch=submission.get("branch"),
+                                expected_base=submission.get("base_branch"),
+                            )
                         except Exception as err:
                             console_log(f"Failed to check CI status for {task_id}: {err}", quiet=SUPERVISOR_LOG_QUIET)
+
+                        # An obligation is an intentional per-card refusal, not a
+                        # failed mandatory transaction. Keep the locked merge-gate
+                        # sync, then let independent cards use this dispatch tick.
+                        if _supervisor_module().task_has_unresolved_decision_obligation(
+                            config, task, status=status
+                        ):
+                            if reassert_approved_review_gate_if_due(config, task, status=status):
+                                resynced = True
+                                break
+                            continue
 
                         if ci_status == "pending":
                             now_ts = datetime.now(UTC).timestamp()
@@ -4015,8 +4031,21 @@ def dispatch_ready_tasks(
                                 # not the newly loaded revision we could commit.
                                 resynced = True
                                 break
+                            submission = task.get("review_submission") or {}
+                            candidate = {
+                                "repository": runtime_ai_status.task_repository_slug_safe(task),
+                                "pr_number": submission.get("pr_number"),
+                                "head": approved_head,
+                                "branch": submission.get("branch"),
+                                "base": submission.get("base_branch"),
+                            }
                             start_ts = task.get("ci_pending_since_ts")
+                            if task.get("ci_pending_candidate") != candidate:
+                                # A legacy unbound timestamp is not evidence that
+                                # this exact repository/PR/candidate has timed out.
+                                start_ts = None
                             if not start_ts:
+                                task["ci_pending_candidate"] = candidate
                                 task["ci_pending_since_ts"] = now_ts
                                 task["ci_pending_since"] = utc_now()
                                 status_dirty = True
@@ -4096,7 +4125,10 @@ def dispatch_ready_tasks(
                                     return changed
                             continue
                         else:
-                            if task.pop("ci_pending_since_ts", None) is not None:
+                            timer_cleared = task.pop("ci_pending_since_ts", None) is not None
+                            timer_cleared = (task.pop("ci_pending_since", None) is not None) or timer_cleared
+                            timer_cleared = (task.pop("ci_pending_candidate", None) is not None) or timer_cleared
+                            if timer_cleared:
                                 if _commit_advisory_status_transition(config, status):
                                     resynced = True
                                     break

@@ -21771,6 +21771,114 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(by_to["Pi"], "pending")
             self.assertEqual(by_to["Codex"], ai_status.HANDOFF_SUPERSEDED)
 
+    def test_finalize_ci_wait_does_not_starve_independent_ready_card(self) -> None:
+        """An obligation parks only its card; failed canonical transactions still abort."""
+        for ci_status in ("failure", "pending"):
+            for obligation in ("blocker", "handoff"):
+                with self.subTest(ci=ci_status, obligation=obligation), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                    config, path, state = self._enter_event_harness(
+                        stack, Path(directory), status="review_approved", approved_head="a" * 40,
+                        ci_pending_since_ts=1, ci_pending_since="2026-12-01T00:00:00Z",
+                    )
+                    config["ready_dispatcher"]["helper_execution_lease"] = {"enabled": False}
+                    board = json.loads(path.read_text())
+                    board["tasks"].append({
+                        "id": "READY-2", "status": "todo", "owner": "Claude", "reviewer": "Codex",
+                        "task_class": "implementation", "branch": "task/READY-2", "priority": "P2",
+                    })
+                    if obligation == "blocker":
+                        board["blockers"].append({"task_id": "EVENT-1", "waiting_for": "Human/Ops", "status": "open"})
+                    else:
+                        board["handoffs"].append({"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops", "status": "pending"})
+                    path.write_text(json.dumps(board))
+                    stack.enter_context(mock.patch.object(ai_status, "resolve_task_checkout_sha", return_value="a" * 40))
+                    stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", ci_status)))
+                    # Exercise the mandatory CI-repair refusal, not a failed CAS.
+                    syncs = []
+                    def sync(_cfg, *, review_gate_task_id=None):
+                        syncs.append(review_gate_task_id)
+                        args = ["--review-gate-task", review_gate_task_id] if review_gate_task_id else []
+                        return ai_status.main(["ai_status.py", "sync", *args]) == 0
+                    stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", side_effect=sync))
+                    self._tick(config, state, times=3)
+                    # A restart sees the durable queued event and cannot send it again.
+                    self._tick(config, {"workers": {}, "queue": {"events": {}}}, times=2)
+                    queued = supervisor.load_event_queue(config)
+                    self.assertEqual([(ev["task_id"], ev["target_agent"]) for ev in queued], [("READY-2", "claude")])
+                    held = json.loads(path.read_text())
+                    self.assertEqual(held["tasks"][0]["status"], "review_approved")
+                    self.assertEqual(held["tasks"][0]["approved_head"], "a" * 40)
+                    self.assertEqual(held["blockers"], board["blockers"])
+                    self.assertEqual(held["handoffs"], board["handoffs"])
+                    if ci_status == "pending":
+                        self.assertIn("EVENT-1", syncs)
+
+    def test_real_ci_probe_candidate_replacement_isolated_across_ticks(self) -> None:
+        """Only GitHub responses are faked: A's cached probe must not time/repair B."""
+        from test_ai_status import legacy_review_receipt
+
+        required = json.loads((ai_status.ROOT / ".github/branch-protection/policy.json").read_text())["required_status_checks"]
+        for elapsed in (False, True):
+            with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                config, path, state = self._enter_event_harness(stack, Path(directory), reviewer="Human/Ops")
+                receipt, logs = legacy_review_receipt("submit_review")
+                board = json.loads(path.read_text())
+                board["tasks"][0].update(receipt["tasks"][0])
+                board["handoffs"] = receipt["handoffs"]
+                if elapsed:
+                    board["tasks"][0].update(ci_pending_since_ts=1, ci_pending_since="2026-12-01T00:00:00Z")
+                path.write_text(json.dumps(board))
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                remote = stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40))
+                checkout = stack.enter_context(mock.patch.object(ai_status, "resolve_task_checkout_sha", return_value="a" * 40))
+                stack.enter_context(mock.patch.object(ai_status, "is_evidence_only_advance", return_value=False))
+                stack.enter_context(mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None))
+                stack.enter_context(mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)))
+                def sync(_cfg, *, review_gate_task_id=None):
+                    args = ["--review-gate-task", review_gate_task_id] if review_gate_task_id else []
+                    return ai_status.main(["ai_status.py", "sync", *args]) == 0
+                stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", side_effect=sync))
+                def response(sha, pending=False):
+                    return {"state": "OPEN", "headRefOid": sha, "headRefName": "task/EVENT-1", "baseRefName": "dev",
+                            "statusCheckRollup": [{"__typename": "StatusContext", "context": name,
+                                                   "state": "PENDING" if pending and name != "task-review-gate" else "SUCCESS"}
+                                                  for name in required]}
+                gh = stack.enter_context(mock.patch.object(ai_status, "run_gh_json_command", return_value=response("a" * 40)))
+                ai_status.clear_ai_status_caches()
+                self._native("Human/Ops", "approve", "EVENT-1", "Approved A")
+                ai_status.clear_ai_status_caches()
+                replaced = {}
+                def query(_args, **_kwargs):
+                    if not replaced:
+                        # Return A after the real writer committed and approved B.
+                        gh.side_effect = None
+                        self._native("Antigravity", "re_review", "EVENT-1", "Publish B")
+                        remote.return_value = checkout.return_value = "c" * 40
+                        fresh = {**receipt["tasks"][0]["review_submission"], "remote_sha": "c" * 40,
+                                 "source_head": "c" * 40, "pr_number": 1954,
+                                 "pr_url": "https://example.invalid/pr/1954"}
+                        with mock.patch.object(ai_status, "review_submission_for_task", return_value=fresh):
+                            self._native("Antigravity", "submit_review", "EVENT-1", "1954", "B ready")
+                        gh.return_value = response("c" * 40)
+                        latest = self._native("Human/Ops", "approve", "EVENT-1", "Approved B")
+                        replaced.update(latest["tasks"][0])
+                        return response("a" * 40, pending=True)
+                    return response("c" * 40)
+                gh.side_effect = query
+                self.assertEqual(self._tick(config, state, times=3), [])
+                self.assertTrue(replaced)
+                task = json.loads(path.read_text())["tasks"][0]
+                self.assertEqual((task["status"], task.get("approved_head")), ("review_approved", "c" * 40))
+                self.assertNotIn("ci_pending_since_ts", task)
+                self.assertNotIn("ci_repair_last_requeued_ts", task)
+                # The ordinary cache path, not just the forced approve probe,
+                # must have asked for B's exact PR/SHA/branch/base.
+                self.assertTrue(any("1954" in call.args[0] and "headRefOid" in call.args[0][call.args[0].index("--json") + 1]
+                                    and "headRefName" in call.args[0][call.args[0].index("--json") + 1]
+                                    and "baseRefName" in call.args[0][call.args[0].index("--json") + 1]
+                                    for call in gh.call_args_list))
+                ai_status.clear_ai_status_caches()
+
     def test_ci_pending_finalize_reassert_uses_full_canonical_board(self) -> None:
         """PR #1950 round-26 #4: CI pending finalize tick must not emit success over board-only obligation."""
         import dispatch_engine

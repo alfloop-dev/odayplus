@@ -5121,7 +5121,7 @@ def pull_request_status_for_branch(
     return primary
 
 
-_CI_STATUS_CACHE: dict[str, tuple[float, tuple[str | None, str]]] = {}
+_CI_STATUS_CACHE: dict[tuple[Any, ...], tuple[float, tuple[str | None, str]]] = {}
 _TASK_SHA_CACHE: dict[str, tuple[float, str | None]] = {}
 
 
@@ -5190,28 +5190,32 @@ def task_pr_ci_status(
     expected_base: str | None = None,
 ) -> tuple[str | None, str]:
     now = time.time()
-    strict_identity = bool(expected_head or expected_branch or expected_base)
-    if strict_identity:
-        task = loaded_task_record(task_id, task)
+    task = loaded_task_record(task_id, task)
     submission = (task or {}).get("review_submission") or {}
+    if expected_head:
+        expected_branch = expected_branch or submission.get("branch")
+        expected_base = expected_base or submission.get("base_branch")
+    strict_identity = bool(expected_head or expected_branch or expected_base)
     number = submission.get("pr_number") if strict_identity else None
     if strict_identity and (
         not number or not str(number).isdigit()
         or str((task or {}).get("pr_number") or number) != str(number)
     ):
         return None, "unknown"
+    root, repo_args, pr_number = task_pr_lookup_scope(task_id, task)
+    if repository_root is not None:
+        root = repository_root
+    # Bind both strict and legacy reads to the resolved repository and exact
+    # candidate. A task id (or repository alias) can outlive a PR or binding.
     cache_key = (
-        f"{task_id}:{repository_root}:{(task or {}).get('repository')}:{number}:"
-        f"{expected_head}:{expected_branch}:{expected_base}"
+        task_id, str(root), tuple(repo_args), number or pr_number,
+        json.dumps(submission, sort_keys=True),
+        expected_head, expected_branch, expected_base,
     )
     if max_age_seconds > 0 and cache_key in _CI_STATUS_CACHE:
         ts, val = _CI_STATUS_CACHE[cache_key]
         if now - ts < max_age_seconds:
             return val
-
-    root, repo_args, pr_number = task_pr_lookup_scope(task_id, task)
-    if repository_root is not None:
-        root = repository_root
     # The recorded PR number is exact; the branch names are the fallback for
     # records that predate it.
     selectors: list[str] = []
@@ -12846,6 +12850,8 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     task["review_submission"] = submission
+    for field in ("ci_pending_candidate", "ci_pending_since_ts", "ci_pending_since"):
+        task.pop(field, None)
     task["branch"] = submission["branch"]
     task["pr_number"] = submission["pr_number"]
     task["pr_url"] = submission["pr_url"]
