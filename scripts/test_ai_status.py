@@ -2684,6 +2684,256 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             )
         )
 
+    def test_legacy_human_ops_reviewer_submission_handoff_lifecycle_and_guards(self) -> None:
+        sha = "a" * 40
+        new_sha = "c" * 40
+        base_sha = "b" * 40
+        created_at = "2026-12-19T12:00:00Z"
+        msg = "Ready for Human/Ops review"
+
+        def make_legacy_case() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            submission = {
+                "pr_number": 77,
+                "pr_url": "https://example.invalid/pr/77",
+                "branch": "task/REG-002",
+                "base_branch": "dev",
+                "remote_sha": sha,
+                "source_base": base_sha,
+                "source_head": sha,
+                "source_authors": ["Codex"],
+                "submitted_by": "Codex",
+                "verified_at": created_at,
+            }
+            task = {
+                "id": "REG-002",
+                "title": "Legacy Human/Ops review",
+                "phase": "Supervisor",
+                "status": "review",
+                "owner": "Codex",
+                "reviewer": "Human/Ops",
+                "branch": "task/REG-002",
+                "pr_number": 77,
+                "pr_url": "https://example.invalid/pr/77",
+                "next": msg,
+                "last_update": created_at,
+                "review_submission": dict(submission),
+                "depends_on": [],
+                "artifacts": [],
+                "acceptance": [],
+            }
+            # Exact origin/dev:scripts/ai_status.py:9521-9529 handoff shape (no provenance stamp).
+            legacy_handoff = {
+                "task_id": "REG-002",
+                "from": "Codex",
+                "to": "Human/Ops",
+                "message": msg,
+                "status": "pending",
+                "created_at": created_at,
+            }
+            state = {
+                "agents": copy.deepcopy(self.state["agents"]),
+                "tasks": [task],
+                "blockers": [],
+                "handoffs": [legacy_handoff],
+                "workload": {},
+                "workload_summary": {},
+            }
+            log_entry = {
+                "ts": created_at,
+                "agent": "Codex",
+                "type": "review_submission",
+                "task_id": "REG-002",
+                "message": f"Submitted PR #77 to Human/Ops: {msg}",
+                "submission": dict(submission),
+            }
+            return state, task, log_entry
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "ai-activity-log.jsonl"
+
+            def write_log(entries: list[dict[str, Any]]) -> None:
+                log_file.write_text(
+                    "".join(json.dumps(entry) + "\n" for entry in entries),
+                    encoding="utf-8",
+                )
+
+            # 1. Default caller without ignore_designated_review_handoff_for still reports hold.
+            state, task, log_entry = make_legacy_case()
+            write_log([log_entry])
+            with mock.patch.object(ai_status, "LOG_FILE", log_file):
+                self.assertIsNotNone(
+                    ai_status.task_review_gate_obligation_hold_reason(task, state=state)
+                )
+                self.assertIsNone(
+                    ai_status.task_review_gate_obligation_hold_reason(
+                        task, state=state, ignore_designated_review_handoff_for="Human/Ops"
+                    )
+                )
+
+            # 2. Human/Ops can pre_review (keeps legacy handoff pending) and then approve.
+            state, task, log_entry = make_legacy_case()
+            write_log([log_entry])
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log_file),
+                mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
+                mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "pending")),
+            ):
+                ai_status.command_pre_review(state, ["REG-002", sha, "Looks reasonable so far"])
+            self.assertEqual(task["status"], "review")
+            self.assertIn("pre_review", task)
+            self.assertEqual(state["handoffs"][0]["status"], "pending")
+
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log_file),
+                mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
+                mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+            ):
+                ai_status.command_approve(state, ["REG-002", "Approved by Human/Ops"])
+            self.assertEqual(task["status"], "review_approved")
+            self.assertEqual(task["approved_head"], sha)
+            self.assertEqual(state["handoffs"][0]["status"], "done")
+            self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=state))
+            self.assertTrue(
+                any(
+                    h.get("to") == "Codex" and h.get("status") == "pending"
+                    for h in state["handoffs"]
+                )
+            )
+
+            # 3. Human/Ops can reopen (closes legacy handoff and creates reopen handoff to owner).
+            state, task, log_entry = make_legacy_case()
+            write_log([log_entry])
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log_file),
+                mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+            ):
+                ai_status.command_reopen(state, ["REG-002", "Please address finding", "--reason=review_finding"])
+            self.assertEqual(task["status"], "in_progress")
+            self.assertEqual(task["review_reopen_count"], 1)
+            self.assertEqual(state["handoffs"][0]["status"], "done")
+            pending_reopen = [h for h in state["handoffs"] if h.get("status") == "pending"]
+            self.assertEqual(len(pending_reopen), 1)
+            self.assertEqual(pending_reopen[0]["from"], "Human/Ops")
+            self.assertEqual(pending_reopen[0]["to"], "Codex")
+
+            # 4. Same-SHA submit_review upgrades the legacy handoff in place without duplicates.
+            state, task, log_entry = make_legacy_case()
+            write_log([log_entry])
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log_file),
+                mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+                mock.patch.object(
+                    ai_status, "review_submission_for_task", return_value=dict(task["review_submission"])
+                ),
+                mock.patch.object(
+                    dispatch_policy,
+                    "task_review_source_identity",
+                    return_value=mock.Mock(error=None),
+                ),
+            ):
+                ai_status.command_submit_review(state, ["REG-002", "77", "Refreshed same SHA"])
+            self.assertEqual(task["status"], "review")
+            self.assertEqual(len(state["handoffs"]), 1)
+            self.assertEqual(state["handoffs"][0]["status"], "pending")
+            self.assertEqual(state["handoffs"][0]["handoff_kind"], "review_submission")
+            self.assertEqual(state["handoffs"][0]["submission_sha"], sha)
+            self.assertEqual(state["handoffs"][0]["pr_number"], 77)
+            ai_status.normalize_handoffs(state)
+            self.assertEqual(len([h for h in state["handoffs"] if h["status"] == "pending"]), 1)
+
+            # 5. New-SHA submit_review settles legacy handoff and appends one stamped handoff.
+            state, task, log_entry = make_legacy_case()
+            write_log([log_entry])
+            new_sub = {**task["review_submission"], "remote_sha": new_sha, "source_head": new_sha}
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log_file),
+                mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+                mock.patch.object(ai_status, "review_submission_for_task", return_value=new_sub),
+                mock.patch.object(
+                    dispatch_policy,
+                    "task_review_source_identity",
+                    return_value=mock.Mock(error=None),
+                ),
+            ):
+                ai_status.command_submit_review(state, ["REG-002", "77", "New head ready"])
+            self.assertEqual(state["handoffs"][0]["status"], "done")
+            pending_new = [h for h in state["handoffs"] if h["status"] == "pending"]
+            self.assertEqual(len(pending_new), 1)
+            self.assertEqual(pending_new[0]["handoff_kind"], "review_submission")
+            self.assertEqual(pending_new[0]["submission_sha"], new_sha)
+            self.assertEqual(pending_new[0]["pr_number"], 77)
+
+            # 6. Coexisting independent pending Human/Ops handoff blocks approve, pre_review, reopen, submit_review.
+            state, task, log_entry = make_legacy_case()
+            state["handoffs"].append(
+                {
+                    "task_id": "REG-002",
+                    "from": "Codex",
+                    "to": "Human/Ops",
+                    "status": "pending",
+                    "message": "Independent security approval",
+                }
+            )
+            write_log([log_entry])
+            before = copy.deepcopy(state)
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log_file),
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
+                mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "pending")),
+            ):
+                with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False):
+                    with self.assertRaisesRegex(SystemExit, "pending handoff to Human/Ops"):
+                        ai_status.command_pre_review(state, ["REG-002", sha, "Should fail"])
+                    with self.assertRaisesRegex(SystemExit, "pending handoff to Human/Ops"):
+                        ai_status.command_approve(state, ["REG-002", "Should fail"])
+                    with self.assertRaisesRegex(SystemExit, "pending handoff to Human/Ops"):
+                        ai_status.command_reopen(state, ["REG-002", "Should fail"])
+                with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False):
+                    with self.assertRaisesRegex(SystemExit, "pending handoff to Human/Ops"):
+                        ai_status.command_submit_review(state, ["REG-002", "77", "Should fail"])
+            self.assertEqual(state, before)
+
+            # 7. Fail-closed provenance counterexamples: missing log, mismatched fields, duplicate handoff.
+            state, task, _ = make_legacy_case()
+            write_log([])
+            with mock.patch.object(ai_status, "LOG_FILE", log_file):
+                self.assertIsNotNone(
+                    ai_status.task_review_gate_obligation_hold_reason(
+                        task, state=state, ignore_designated_review_handoff_for="Human/Ops"
+                    )
+                )
+
+            for field, bad_value in (
+                ("remote_sha", "d" * 40),
+                ("pr_number", 88),
+                ("branch", "task/OTHER"),
+            ):
+                with self.subTest(mismatch_field=field):
+                    state, task, log_entry = make_legacy_case()
+                    log_entry["submission"][field] = bad_value
+                    write_log([log_entry])
+                    with mock.patch.object(ai_status, "LOG_FILE", log_file):
+                        self.assertIsNotNone(
+                            ai_status.task_review_gate_obligation_hold_reason(
+                                task, state=state, ignore_designated_review_handoff_for="Human/Ops"
+                            )
+                        )
+
+            state, task, log_entry = make_legacy_case()
+            state["handoffs"].append(dict(state["handoffs"][0]))
+            write_log([log_entry])
+            with mock.patch.object(ai_status, "LOG_FILE", log_file):
+                self.assertIsNotNone(
+                    ai_status.task_review_gate_obligation_hold_reason(
+                        task, state=state, ignore_designated_review_handoff_for="Human/Ops"
+                    )
+                )
+
     def test_supersede_closes_legacy_blocker_and_resolves_blocker_entries(self) -> None:
         self.state["tasks"][0]["status"] = "blocked"
         self.state["tasks"][0]["waiting_for"] = "Gemini"

@@ -2976,6 +2976,9 @@ def _blocker_is_ordinary_worker_blocker(
 def waiting_for_is_historical_resolved_pointer(
     task: dict[str, Any] | None,
     state: dict[str, Any] | None,
+    *,
+    ignore_designated_review_handoff_for: str | None = None,
+    logs: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Return True only when ``task['waiting_for']`` is strictly a stale historical pointer.
 
@@ -3017,13 +3020,113 @@ def waiting_for_is_historical_resolved_pointer(
     if not has_matching_resolved_blocker:
         return False
 
+    resolved_logs = logs
     for handoff in state.get("handoffs") or []:
         if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
             continue
         if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
             continue
+        if ignore_designated_review_handoff_for:
+            if resolved_logs is None and _needs_legacy_review_handoff_logs(
+                task, handoff, acting_reviewer=ignore_designated_review_handoff_for
+            ):
+                resolved_logs = _load_logs_fail_closed()
+            if _handoff_is_designated_reviewer_submission_handoff(
+                task,
+                handoff,
+                acting_reviewer=ignore_designated_review_handoff_for,
+                state=state,
+                logs=resolved_logs,
+            ):
+                continue
         target = canonical_agent_name(handoff.get("to"))
         if target in NON_WORKER_ACTORS:
+            return False
+    return True
+
+
+_REVIEW_HANDOFF_STAMP_FIELDS = ("handoff_kind", "submission_sha", "pr_number")
+_LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS = (
+    "pr_number",
+    "pr_url",
+    "branch",
+    "base_branch",
+    "remote_sha",
+    "source_base",
+    "source_head",
+    "source_authors",
+    "submitted_by",
+)
+
+
+def _load_logs_fail_closed() -> list[dict[str, Any]]:
+    try:
+        return load_logs()
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+
+
+def _needs_legacy_review_handoff_logs(
+    task: dict[str, Any],
+    handoff: dict[str, Any],
+    *,
+    acting_reviewer: str | None,
+) -> bool:
+    if not acting_reviewer:
+        return False
+    if str(task.get("status") or "").strip().lower() != "review":
+        return False
+    if any(field in handoff for field in _REVIEW_HANDOFF_STAMP_FIELDS):
+        return False
+    return canonical_agent_name(handoff.get("to")) == canonical_agent_name(acting_reviewer)
+
+
+def _handoff_is_legacy_review_submission_handoff(
+    task: dict[str, Any],
+    handoff: dict[str, Any],
+    *,
+    handoffs: list[Any] | None,
+    logs: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Return True only when an unstamped handoff is uniquely proven by `review_submission` logs."""
+    if not isinstance(handoffs, list):
+        return False
+    if any(field in handoff for field in _REVIEW_HANDOFF_STAMP_FIELDS):
+        return False
+    created_at = handoff.get("created_at")
+    if not isinstance(created_at, str) or not created_at.strip():
+        return False
+    if not isinstance(handoff.get("message"), str):
+        return False
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict):
+        return False
+    raw_branch = submission.get("branch")
+    raw_base = submission.get("base_branch")
+    if not isinstance(raw_branch, str) or not raw_branch.strip():
+        return False
+    if not isinstance(raw_base, str) or not raw_base.strip():
+        return False
+    task_id = str(task.get("id") or "").strip()
+    if not task_id:
+        return False
+    effective_logs = logs if logs is not None else _load_logs_fail_closed()
+    sent = _matching_review_submission_events(task_id, handoff, effective_logs)
+    if len(sent) != 1:
+        return False
+    identity = ("task_id", "from", "to", "created_at", "message")
+    alike = sum(
+        isinstance(other, dict)
+        and all(other.get(field) == handoff.get(field) for field in identity)
+        for other in handoffs
+    )
+    if alike != 1:
+        return False
+    for field in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS:
+        if sent[0].get(field) != submission.get(field):
+            return False
+    for field in ("pr_number", "pr_url", "branch"):
+        if task.get(field) != submission.get(field):
             return False
     return True
 
@@ -3033,6 +3136,8 @@ def _handoff_is_designated_reviewer_submission_handoff(
     handoff: Any,
     *,
     acting_reviewer: str | None = None,
+    state: dict[str, Any] | None = None,
+    logs: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Return True only for the active review-submission handoff to the task's assigned reviewer."""
     if not isinstance(task, dict) or not isinstance(handoff, dict):
@@ -3073,18 +3178,52 @@ def _handoff_is_designated_reviewer_submission_handoff(
         handoff.get("event_id")
         or handoff.get("event_version") is not None
         or handoff.get("event_schema_version") is not None
-        or handoff.get("reason") == MERGE_GROUP_FAILURE_HANDOFF_REASON
+        or bool(handoff.get("reason"))
         or handoff.get("superseded_by_assignment")
         or task_unresolved_human_or_independent_gate_reason(handoff)
     ):
         return False
-    handoff_pr = handoff.get("pr_number")
-    return (
-        handoff.get("handoff_kind") == "review_submission"
-        and str(handoff.get("submission_sha") or "").strip() == submitted_sha
-        and not isinstance(handoff_pr, bool)
-        and handoff_pr == pr_number
+    if any(field in handoff for field in _REVIEW_HANDOFF_STAMP_FIELDS):
+        handoff_pr = handoff.get("pr_number")
+        return (
+            handoff.get("handoff_kind") == "review_submission"
+            and str(handoff.get("submission_sha") or "").strip() == submitted_sha
+            and not isinstance(handoff_pr, bool)
+            and handoff_pr == pr_number
+        )
+    return _handoff_is_legacy_review_submission_handoff(
+        task,
+        handoff,
+        handoffs=(state.get("handoffs") if isinstance(state, dict) else None),
+        logs=logs,
     )
+
+
+def _designated_reviewer_submission_handoffs(
+    task: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    acting_reviewer: str,
+    logs: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    resolved_logs = logs
+    matches: list[dict[str, Any]] = []
+    for handoff in state.get("handoffs") or []:
+        if not isinstance(handoff, dict):
+            continue
+        if resolved_logs is None and _needs_legacy_review_handoff_logs(
+            task, handoff, acting_reviewer=acting_reviewer
+        ):
+            resolved_logs = _load_logs_fail_closed()
+        if _handoff_is_designated_reviewer_submission_handoff(
+            task,
+            handoff,
+            acting_reviewer=acting_reviewer,
+            state=state,
+            logs=resolved_logs,
+        ):
+            matches.append(handoff)
+    return matches
 
 
 def _review_submission_handoff_provenance(task: dict[str, Any]) -> dict[str, Any]:
@@ -3114,6 +3253,7 @@ def task_unresolved_board_obligation_reason(
     allow_worker_blockers: bool = False,
     allow_dependency_blockers: bool = False,
     ignore_designated_review_handoff_for: str | None = None,
+    logs: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Return why a task carries an unresolved gate, continuation, blocker, wait, or handoff.
 
@@ -3133,6 +3273,7 @@ def task_unresolved_board_obligation_reason(
         return "pending human continuation approval"
     task_id = str(task.get("id") or "").strip()
     has_open_ordinary_worker_blocker = False
+    resolved_logs = logs
     if isinstance(state, dict) and task_id:
         for blocker in state.get("blockers") or []:
             if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
@@ -3150,21 +3291,30 @@ def task_unresolved_board_obligation_reason(
                 continue
             if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
                 continue
-            if (
-                ignore_designated_review_handoff_for
-                and _handoff_is_designated_reviewer_submission_handoff(
+            if ignore_designated_review_handoff_for:
+                if resolved_logs is None and _needs_legacy_review_handoff_logs(
+                    task, handoff, acting_reviewer=ignore_designated_review_handoff_for
+                ):
+                    resolved_logs = _load_logs_fail_closed()
+                if _handoff_is_designated_reviewer_submission_handoff(
                     task,
                     handoff,
                     acting_reviewer=ignore_designated_review_handoff_for,
-                )
-            ):
-                continue
+                    state=state,
+                    logs=resolved_logs,
+                ):
+                    continue
             target = canonical_agent_name(handoff.get("to"))
             if target in NON_WORKER_ACTORS:
                 return f"pending handoff to {target}"
     waiting_for = str(task.get("waiting_for") or "").strip()
     if waiting_for and _waiting_for_is_non_worker(waiting_for):
-        if not waiting_for_is_historical_resolved_pointer(task, state):
+        if not waiting_for_is_historical_resolved_pointer(
+            task,
+            state,
+            ignore_designated_review_handoff_for=ignore_designated_review_handoff_for,
+            logs=resolved_logs,
+        ):
             return f"waiting for {canonical_agent_name(waiting_for) or waiting_for}"
     if task_status == "blocked":
         if not allow_worker_blockers:
@@ -3179,6 +3329,7 @@ def task_review_gate_obligation_hold_reason(
     *,
     state: dict[str, Any] | None = None,
     ignore_designated_review_handoff_for: str | None = None,
+    logs: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Return why a task-review-gate must remain held (never success) despite approved_head."""
     if not isinstance(task, dict):
@@ -3190,6 +3341,7 @@ def task_review_gate_obligation_hold_reason(
         task,
         state=state,
         ignore_designated_review_handoff_for=ignore_designated_review_handoff_for,
+        logs=logs,
     )
     if board_hold:
         return board_hold
@@ -12020,17 +12172,15 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
             "Resolve the obligation via its authorized actor before reopening."
         )
     designated_review_handoffs = (
-        [
-            handoff
-            for handoff in (state.get("handoffs") or [])
-            if _handoff_is_designated_reviewer_submission_handoff(
-                task, handoff, acting_reviewer=actor
-            )
-        ]
+        _designated_reviewer_submission_handoffs(task, state, acting_reviewer=actor)
         if actor == reviewer
         else []
     )
-    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task,
+        state,
+        ignore_designated_review_handoff_for=(actor if actor == reviewer else None),
+    )
 
     timestamp = iso_now()
     task["status"] = "in_progress"
@@ -12466,13 +12616,20 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
     reviewer = canonical_agent_name(task.get("reviewer"))
     if not reviewer:
         raise SystemExit(f"{task_id} has no assigned reviewer")
-    obligation_reason = task_review_gate_obligation_hold_reason(task, state=state)
+    obligation_reason = task_review_gate_obligation_hold_reason(
+        task, state=state, ignore_designated_review_handoff_for=reviewer
+    )
     if obligation_reason:
         raise SystemExit(
             f"Cannot submit {task_id} for review: {obligation_reason}. "
             "Resolve the obligation via its authorized actor before submitting for review."
         )
-    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
+    designated_review_handoffs = _designated_reviewer_submission_handoffs(
+        task, state, acting_reviewer=reviewer
+    )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task, state, ignore_designated_review_handoff_for=reviewer
+    )
 
     submission = review_submission_for_task(task, pr_number, actor=actor)
     # Who submitted is recorded here, at the one moment it is certain. It is the
@@ -12561,8 +12718,20 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
         if current_status == "review":
             # Already in review for the same head: update submission metadata without duplicate handoffs or wiping approval
             task["review_submission"] = submission
+            changed = False
+            if clear_historical_waiting_for and task.pop("waiting_for", None) is not None:
+                changed = True
+            provenance = _review_submission_handoff_provenance(task)
+            if provenance:
+                for handoff in designated_review_handoffs:
+                    for key, value in provenance.items():
+                        if key not in handoff:
+                            handoff[key] = value
+                            changed = True
             if message and task.get("next") != message:
                 task["next"] = message
+                changed = True
+            if changed:
                 task["last_update"] = iso_now()
             return
 
@@ -12584,6 +12753,9 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
     task.pop("helper_execution_lease", None)
     settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     if not merge_group_recovery_publication:
+        for handoff in designated_review_handoffs:
+            handoff["status"] = "done"
+            handoff["resolved_at"] = timestamp
         state.setdefault("handoffs", []).append(
             {
                 "task_id": task_id,
@@ -12713,13 +12885,25 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
             "Run delivery_toolchain/git/task_finalize.sh, then "
             f"AI_NAME={actor} ./scripts/ai-status.sh submit_review {task_id} <pr-number> <message>."
         )
-    obligation_reason = task_review_gate_obligation_hold_reason(task, state=state)
+    owner = canonical_agent_name(task.get("owner"))
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    ignore_reviewer = reviewer if (owner and reviewer and owner != reviewer) else None
+    obligation_reason = task_review_gate_obligation_hold_reason(
+        task, state=state, ignore_designated_review_handoff_for=ignore_reviewer
+    )
     if obligation_reason:
         raise SystemExit(
             f"Cannot hand off {task_id} for review: unresolved obligation ({obligation_reason}). "
             "Resolve the obligation via its authorized actor before handing off."
         )
-    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
+    designated_review_handoffs = (
+        _designated_reviewer_submission_handoffs(task, state, acting_reviewer=reviewer)
+        if ignore_reviewer
+        else []
+    )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task, state, ignore_designated_review_handoff_for=ignore_reviewer
+    )
     timestamp = iso_now()
     task["status"] = "review"
     if clear_historical_waiting_for:
@@ -12730,6 +12914,9 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
     task.pop("pre_review", None)
     task.pop("helper_execution_lease", None)
     settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
+    for handoff in designated_review_handoffs:
+        handoff["status"] = "done"
+        handoff["resolved_at"] = timestamp
     state.setdefault("handoffs", []).append(
         {
             "task_id": task_id,
@@ -12757,13 +12944,23 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
     reviewer = canonical_agent_name(task.get("reviewer"))
     if actor not in {owner, reviewer}:
         raise SystemExit(f"Only the owner ({owner}) or reviewer ({reviewer}) can request re-review for {task_id}")
-    obligation_reason = task_review_gate_obligation_hold_reason(task, state=state)
+    ignore_reviewer = reviewer if (owner and reviewer and owner != reviewer) else None
+    obligation_reason = task_review_gate_obligation_hold_reason(
+        task, state=state, ignore_designated_review_handoff_for=ignore_reviewer
+    )
     if obligation_reason:
         raise SystemExit(
             f"Cannot request re-review for {task_id}: unresolved obligation ({obligation_reason}). "
             "Resolve the obligation via its authorized actor before requesting re-review."
         )
-    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
+    designated_review_handoffs = (
+        _designated_reviewer_submission_handoffs(task, state, acting_reviewer=reviewer)
+        if ignore_reviewer
+        else []
+    )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task, state, ignore_designated_review_handoff_for=ignore_reviewer
+    )
     timestamp = iso_now()
     task["status"] = "review"
     if clear_historical_waiting_for:
@@ -12777,6 +12974,9 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
         state, task_id, participants={owner, reviewer}, timestamp=timestamp
     )
     if owner and reviewer and owner != reviewer:
+        for handoff in designated_review_handoffs:
+            handoff["status"] = "done"
+            handoff["resolved_at"] = timestamp
         state.setdefault("handoffs", []).append(
             {
                 "task_id": task_id,
@@ -13600,14 +13800,12 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
     )
     if gate_reason:
         raise SystemExit(f"Cannot approve task {task_id}: {gate_reason}. No approval was recorded.")
-    designated_review_handoffs = [
-        handoff
-        for handoff in (state.get("handoffs") or [])
-        if _handoff_is_designated_reviewer_submission_handoff(
-            task, handoff, acting_reviewer=actor
-        )
-    ]
-    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
+    designated_review_handoffs = _designated_reviewer_submission_handoffs(
+        task, state, acting_reviewer=actor
+    )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
+        task, state, ignore_designated_review_handoff_for=actor
+    )
 
     # B20: the approved head is the whole basis of the post-review freeze.
     # command_done and both supervisor dispatch gates are guarded by

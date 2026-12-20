@@ -21953,6 +21953,135 @@ class WorkerReassignmentTests(unittest.TestCase):
                         )
                     )
 
+    def test_legacy_human_ops_reviewer_submission_handoff_native_and_coexisting_wait(self) -> None:
+        """PR #1950: origin/dev unstamped review_submission handoff to Human/Ops works when proven by audit log."""
+        import dispatch_engine
+
+        source_sha = "a" * 40
+        base_sha = "b" * 40
+        created_at = "2026-12-19T12:00:00Z"
+        msg = "Ready for legacy human review"
+
+        def seed_legacy(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+            submission = {
+                "pr_number": 1953,
+                "pr_url": "https://example.invalid/pr/1953",
+                "branch": "task/EVENT-1",
+                "base_branch": "dev",
+                "remote_sha": source_sha,
+                "source_base": base_sha,
+                "source_head": source_sha,
+                "source_authors": ["Antigravity"],
+                "submitted_by": "Antigravity",
+                "verified_at": created_at,
+            }
+            board = json.loads(path.read_text())
+            board["tasks"][0].update(
+                status="review",
+                owner="Antigravity",
+                reviewer="Human/Ops",
+                branch="task/EVENT-1",
+                pr_number=1953,
+                pr_url="https://example.invalid/pr/1953",
+                next=msg,
+                last_update=created_at,
+                review_submission=submission,
+            )
+            board["handoffs"] = [
+                {
+                    "task_id": "EVENT-1",
+                    "from": "Antigravity",
+                    "to": "Human/Ops",
+                    "message": msg,
+                    "status": "pending",
+                    "created_at": created_at,
+                }
+            ]
+            path.write_text(json.dumps(board))
+            log_entry = {
+                "ts": created_at,
+                "agent": "Antigravity",
+                "type": "review_submission",
+                "task_id": "EVENT-1",
+                "message": f"Submitted PR #1953 to Human/Ops: {msg}",
+                "submission": submission,
+            }
+            ai_status.LOG_FILE.write_text(json.dumps(log_entry) + "\n", encoding="utf-8")
+            return board, submission
+
+        for mode in ("approve", "reopen", "independent_wait"):
+            with (
+                self.subTest(mode=mode),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(
+                    stack,
+                    Path(directory),
+                    status="review",
+                    owner="Antigravity",
+                    reviewer="Human/Ops",
+                )
+                seed_legacy(path)
+                stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value=source_sha))
+                stack.enter_context(mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None))
+                stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
+                stack.enter_context(mock.patch.object(ai_status, "reconcile_status_check_outbox"))
+                stack.enter_context(mock.patch.object(ai_status, "emit_status_checks_for_changed_tasks"))
+
+                if mode == "approve":
+                    approved = self._native("Human/Ops", "approve", "EVENT-1", "Looks good")
+                    self.assertEqual(approved["tasks"][0]["status"], "review_approved")
+                    self.assertEqual(approved["tasks"][0]["approved_head"], source_sha)
+                    self.assertEqual(approved["handoffs"][0]["status"], "done")
+                    self.assertIsNone(
+                        ai_status.task_review_gate_obligation_hold_reason(
+                            approved["tasks"][0], state=approved
+                        )
+                    )
+                elif mode == "reopen":
+                    reopened = self._native(
+                        "Human/Ops", "reopen", "EVENT-1", "Needs follow-up", "--reason=review_finding"
+                    )
+                    self.assertEqual(reopened["tasks"][0]["status"], "in_progress")
+                    self.assertEqual(reopened["handoffs"][0]["status"], "done")
+                    self.assertTrue(
+                        any(
+                            h.get("from") == "Human/Ops"
+                            and h.get("to") == "Antigravity"
+                            and h.get("status") == "pending"
+                            for h in reopened["handoffs"]
+                        )
+                    )
+                else:
+                    board = json.loads(path.read_text())
+                    board["handoffs"].append(
+                        {
+                            "task_id": "EVENT-1",
+                            "from": "Antigravity",
+                            "to": "Human/Ops",
+                            "status": "pending",
+                            "message": "Separate security sign-off",
+                        }
+                    )
+                    path.write_text(json.dumps(board))
+                    with self.assertRaisesRegex(SystemExit, "pending handoff to Human/Ops"):
+                        self._native("Human/Ops", "approve", "EVENT-1", "Should fail")
+                    with self.assertRaisesRegex(SystemExit, "pending handoff to Human/Ops"):
+                        self._native("Human/Ops", "reopen", "EVENT-1", "Should fail")
+                    self.assertEqual(self._tick(config, state, times=2), [])
+                    held_board = json.loads(path.read_text())
+                    held_board["tasks"][0]["status"] = "review_approved"
+                    held_board["tasks"][0]["approved_head"] = source_sha
+                    self.assertIsNotNone(
+                        ai_status.task_review_gate_obligation_hold_reason(
+                            held_board["tasks"][0], state=held_board
+                        )
+                    )
+                    with mock.patch.object(dispatch_engine, "route_approved_pr_to_merge") as route_mock:
+                        dispatch_engine.advance_approved_prs_to_merge(config, held_board, {"review_approved"})
+                    route_mock.assert_not_called()
+
     def test_historical_resolved_pointer_allows_ci_failure_recovery_and_helper(self) -> None:
         """PR #1950 round-26 #6: closed historical waiting_for='Human/Ops' allows CI recovery & helper."""
         import dispatch_engine
