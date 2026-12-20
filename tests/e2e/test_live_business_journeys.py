@@ -5415,6 +5415,108 @@ def test_canonical_offline_unreadable_history_ledger_or_foreign_evidence_fails(
         env_parts["engine"].close()
 
 
+@pytest.mark.parametrize("case_mode", ["ledger_read_exception_503", "foreign_boundary_with_home_intent"])
+def test_canonical_offline_ledger_read_exception_and_foreign_boundary_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_mode: str,
+) -> None:
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        delivery = env_parts["delivery"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        triggered = False
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal triggered
+            bare = urllib.parse.urlsplit(path).path
+            if case_mode == "ledger_read_exception_503":
+                if (
+                    method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                    and not triggered
+                ):
+                    triggered = True
+
+                    def _boom(*args: Any, **kwargs: Any) -> Any:
+                        raise RuntimeError("injected durable ledger read failure")
+
+                    monkeypatch.setattr(evidence_store, "list_all", _boom)
+                    check_resp = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": headers["x-correlation-id"]},
+                        headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+                    )
+                    assert check_resp.status_code == 503
+            else:
+                if (
+                    method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 404
+                    and body.get("decision_id") == env_parts["foreign_decision"].decision_id
+                    and not triggered
+                ):
+                    triggered = True
+                    cross_corr = headers["x-correlation-id"]
+                    foreign_rec = _persist_raw_retained_export(
+                        evidence_store,
+                        export_id="evd-foreign-boundary-home-intent",
+                        decision_id=env_parts["decision"].decision_id,
+                        tenant_id=FOREIGN_TENANT,
+                        requested_by=account_id("foreign.auditor"),
+                        correlation_id=cross_corr,
+                    )
+                    delivery.store.put(
+                        "audit.retained_evidence_delivery",
+                        foreign_rec.export_id,
+                        {
+                            "tenant_id": TENANT,
+                            "export_id": foreign_rec.export_id,
+                            "bundle_checksum": foreign_rec.bundle_checksum,
+                            "record_hash": foreign_rec.record_hash,
+                        },
+                    )
+                    home_ledger = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": cross_corr},
+                        headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+                    )
+                    assert home_ledger.status_code == 200
+                    assert home_ledger.json()["tenant_retained_count"] == 0
+                    assert home_ledger.json()["correlation_match_count"] == 0
+                    foreign_ledger = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": cross_corr},
+                        headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+                    )
+                    assert foreign_ledger.status_code == 200
+                    assert foreign_ledger.json()["tenant_retained_count"] == 1
+                    assert foreign_ledger.json()["correlation_match_count"] == 1
+                    assert foreign_ledger.json()["correlation_export_ids"] == [foreign_rec.export_id]
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert triggered is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (case_mode, entry["first_failure"])
+        if case_mode == "ledger_read_exception_503":
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+    finally:
+        env_parts["engine"].close()
+
+
 def test_governance_export_role_and_scope_failures_block_before_any_write() -> None:
     spec = bj.JOURNEYS_BY_ID["governance"]
     # 1. Missing exporter slot in scope

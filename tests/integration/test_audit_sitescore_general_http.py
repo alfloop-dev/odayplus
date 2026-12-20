@@ -462,3 +462,90 @@ def test_canonical_evidence_ledger_http_scope_and_authz(case, tmp_path, monkeypa
     no_owner_client, _, _, _ = client_parts(case, tmp_path / "no-owner", monkeypatch, owner=False)
     unconfigured = no_owner_client.get("/audit/evidence/ledger")
     assert unconfigured.status_code == 503
+
+
+def test_canonical_evidence_ledger_http_rejects_foreign_boundary_overrides_and_returns_503_on_read_error(
+    case, tmp_path, monkeypatch
+):
+    from uuid import uuid4
+
+    from shared.audit.integrity import canonical_json
+    from shared.audit.persistence import RetainedEvidence
+
+    client, parts, body, _mapping = client_parts(case, tmp_path, monkeypatch)
+    _service, delivery, actor, _selection, _sink = parts
+
+    created = client.post(
+        "/audit/evidence/export",
+        json=body,
+        headers={"x-correlation-id": "corr-ledger-valid-home"},
+    )
+    assert created.status_code == 201
+    home_record = delivery.evidence_store.get(created.json()["export_id"])
+
+    now = datetime.now(UTC)
+    foreign_export_id = f"evd-http-foreign-{uuid4().hex[:8]}"
+    foreign_checksum = sha256_hex({"export_id": foreign_export_id})
+    foreign_record = delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=foreign_export_id,
+            program_id=home_record.program_id,
+            purpose="foreign override attempt",
+            requested_by=actor.subject_id,
+            audit_event_id=home_record.audit_event_id,
+            bundle_checksum=foreign_checksum,
+            data_classification="confidential",
+            sensitive=False,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-ledger-foreign-override",
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": "other-owned-tenant",
+                    "subject_id": actor.subject_id,
+                },
+                "export_governance": {
+                    "identity_boundary": "http-principal:"
+                    + canonical_json(
+                        {"subject_id": actor.subject_id, "tenant_id": actor.tenant_id}
+                    )
+                },
+                "bundle_checksum": foreign_checksum,
+            },
+        )
+    )
+    delivery.store.put(
+        "audit.retained_evidence_delivery",
+        foreign_record.export_id,
+        {
+            "tenant_id": actor.tenant_id,
+            "export_id": foreign_record.export_id,
+            "bundle_checksum": foreign_record.bundle_checksum,
+            "record_hash": foreign_record.record_hash,
+        },
+    )
+
+    resp = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-ledger-foreign-override"}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["tenant_retained_count"] == 1
+    assert resp.json()["correlation_match_count"] == 0
+    assert resp.json()["correlation_export_ids"] == []
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("durable read unavailable")
+
+    for target_obj, attr in (
+        (delivery.store, "get"),
+        (delivery.audit_log, "get_event"),
+        (delivery.evidence_store, "list_all"),
+    ):
+        with monkeypatch.context() as m:
+            m.setattr(target_obj, attr, _boom)
+            err = client.get("/audit/evidence/ledger")
+            assert err.status_code == 503, attr
