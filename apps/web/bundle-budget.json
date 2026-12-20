@@ -13,6 +13,11 @@
   "routes": {
     "/operator": 300,
     "/intake/[intakeId]": 300,
-    "/franchisee": 130
+    "/franchisee": 130,
+    "/notifications": 150,
+    "/notifications/reports/[reportId]": 150,
+    "/tasks": 150,
+    "/tasks/[taskId]": 150,
+    "/settings/notifications": 150
   }
 }
