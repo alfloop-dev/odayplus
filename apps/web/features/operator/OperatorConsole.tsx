@@ -1432,6 +1432,11 @@ export function OperatorConsole({
                   ].join(" ")}
                   key={workspace.id}
                   onClick={() => handleWorkspaceClick(workspaceId)}
+                  onFocus={(event) => {
+                    // Native focus can leave half a tab clipped when its centre
+                    // is already inside the nav. Reveal it without selecting it.
+                    event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+                  }}
                   title={isLocked ? `${activeRole.label} locked` : workspace.description}
                   type="button"
                 >

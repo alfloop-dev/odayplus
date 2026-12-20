@@ -9,6 +9,10 @@ import type { OperatorHeatZone } from "../../apps/web/features/operator/types";
  * ODP-UI-AUDIT-20261008, F01-F06 / F10). The header must not change with the
  * mounted workspace or data state, must keep the Package 10 sizes, and must
  * not widen the document at any breakpoint edge.
+ *
+ * ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-2 reconnects here for the parent
+ * ODP-P10-REMOTE-VISUAL-APPROVAL-001 remote re-check; these synthetic local
+ * browser results are not remote operations evidence or human visual approval.
  */
 const WORKSPACES = ["today", "store", "growth", "network", "govern"] as const;
 const WIDTHS = [390, 1024, 1240, 1241, 1279, 1280, 1440, 1920] as const;
@@ -123,8 +127,11 @@ test.describe("Operator shared header layout", () => {
       }));
       // Enter through the real tab order, not locator.focus(), click() or
       // scrollIntoView() on a nav button: those can conceal broken keyboard reachability.
+      const entryURL = page.url();
       await page.getByRole("textbox", { name: "Global search" }).focus();
       for (let index = 0; index < expected.length; index++) await page.keyboard.press("Shift+Tab");
+      expect(page.url(), "focus alone must not select a workspace").toBe(entryURL);
+      await expect(nav.locator('[aria-current="page"]')).toHaveAccessibleName(expected[0].name);
       const focused = [];
       for (const [index, workspace] of expected.entries()) {
         const button = buttons.nth(index);
@@ -147,9 +154,18 @@ test.describe("Operator shared header layout", () => {
         });
         // Native focus scrolling can settle after the key event. Poll geometry,
         // never scroll it ourselves or classify intentional initial clipping as a defect.
-        await expect.poll(measure, { message: `${workspace.id} focused box inside nav/viewport and centre hit` })
-          .toMatchObject({ fullyVisible: true, centerHit: true });
-        focused.push(await measure());
+        try {
+          await expect.poll(measure, { message: `${workspace.id} focused box inside nav/viewport and centre hit` })
+            .toMatchObject({ fullyVisible: true, centerHit: true });
+        } finally {
+          focused.push(await measure());
+          await testInfo.attach(`workspace-focus-${workspace.id}-${width}.json`, {
+            body: JSON.stringify({ initial, focused }, null, 2), contentType: "application/json",
+          });
+          if (index === expected.length - 1) await testInfo.attach(`workspace-focused-last-tab-${width}`, {
+            body: await page.screenshot(), contentType: "image/png",
+          });
+        }
         const before = page.url();
         const current = await nav.locator('[aria-current="page"]').textContent();
         for (const key of ["Enter", "Space"]) {
@@ -166,7 +182,13 @@ test.describe("Operator shared header layout", () => {
           }
           await expect(button).toBeFocused();
         }
-        if (index < expected.length - 1) await page.keyboard.press("Tab");
+        if (index < expected.length - 1) {
+          const selectedURL = page.url();
+          const selectedName = await nav.locator('[aria-current="page"]').textContent();
+          await page.keyboard.press("Tab");
+          expect(page.url(), "Tab must move focus without opening a workspace").toBe(selectedURL);
+          await expect(nav.locator('[aria-current="page"]')).toHaveText(selectedName!);
+        }
       }
       // Initial clipping on a phone is intentional; the last tab must become
       // visible and hit-testable after native focus scrolling, and must open.
