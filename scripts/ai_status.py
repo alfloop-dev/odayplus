@@ -954,6 +954,41 @@ def continuation_approval_validation_error(
                 raw_approval_version = approval.get("task_event_version")
                 if type(raw_approval_version) is int and entry["event_version"] > raw_approval_version:
                     return "approval covered_blocker_refs event_version exceeds task_event_version"
+    if "covered_reopen_refs" in approval:
+        raw_reopens = approval.get("covered_reopen_refs")
+        if not isinstance(raw_reopens, list):
+            return "approval covered_reopen_refs is malformed"
+        raw_approval_version = approval.get("task_event_version")
+        approval_version = raw_approval_version if type(raw_approval_version) is int and raw_approval_version >= 0 else None
+        raw_escalated = approval.get("review_churn_escalated_at_count")
+        approval_escalated_count = _continuation_nonnegative_int(raw_escalated) if raw_escalated is not None else 0
+        valid_churn_reopens: set[tuple[str, int]] = set()
+        for entry in task.get("review_reopen_history") or []:
+            if not isinstance(entry, dict):
+                continue
+            is_churn = (
+                entry.get("is_churn") is True
+                or str(entry.get("reason") or "").strip().lower() == "review_finding"
+            )
+            if not is_churn:
+                continue
+            entry_count = _continuation_nonnegative_int(entry.get("count"))
+            if approval_escalated_count > 0 and entry_count > approval_escalated_count:
+                continue
+            ref = _normalized_task_event_ref(task_id, entry)
+            if ref is not None and ref[2] > 0:
+                valid_churn_reopens.add((ref[1], ref[2]))
+        for entry in raw_reopens:
+            if not isinstance(entry, dict):
+                return "approval covered_reopen_refs entry is malformed"
+            ev_id = str(entry.get("event_id") or "").strip()
+            ev_ver = entry.get("event_version")
+            if entry.get("event_schema_version") != 1 or not ev_id or type(ev_ver) is not int or ev_ver <= 0:
+                return "approval covered_reopen_refs entry is malformed"
+            if approval_version is not None and ev_ver > approval_version:
+                return "approval covered_reopen_refs event_version exceeds task_event_version"
+            if (ev_id, ev_ver) not in valid_churn_reopens:
+                return "approval covered_reopen_refs does not match a valid substantive churn reopen"
     if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
         return "approval issuer is not Human/Ops"
     if not str(approval.get("approval_id") or "").strip():
@@ -1065,8 +1100,6 @@ def _event_ref_to_dict(ref: tuple[str, str, int]) -> dict[str, Any]:
 class OrchestratorDecisionCoverage(NamedTuple):
     bound_v1_refs: frozenset[tuple[str, int]]
     bound_legacy_ids: frozenset[str]
-    unbound_decided_version: int
-    unbound_answers: tuple[tuple[int, str], ...]
 
 
 def task_orchestrator_decision_coverage(
@@ -1075,8 +1108,6 @@ def task_orchestrator_decision_coverage(
 ) -> OrchestratorDecisionCoverage:
     bound_v1_refs: set[tuple[str, int]] = set()
     bound_legacy_ids: set[str] = set()
-    unbound_answers: list[tuple[int, str]] = []
-    unbound_decided_version = 0
 
     for entry in task.get("note_history") or []:
         if not isinstance(entry, dict):
@@ -1100,17 +1131,11 @@ def task_orchestrator_decision_coverage(
             elif ref is not None and ref[2] == 0 and ref[1].startswith("legacy:"):
                 bound_legacy_ids.add(ref[1])
             # Malformed or future decided_event fails closed.
-        else:
-            ts = str(entry.get("ts") or entry.get("at") or "").strip()
-            unbound_answers.append((ver, ts))
-            if ver > unbound_decided_version:
-                unbound_decided_version = ver
+        # Ordinary Orchestrator notes without decided_event never settle or cover events.
 
     return OrchestratorDecisionCoverage(
         bound_v1_refs=frozenset(bound_v1_refs),
         bound_legacy_ids=frozenset(bound_legacy_ids),
-        unbound_decided_version=unbound_decided_version,
-        unbound_answers=tuple(unbound_answers),
     )
 
 
@@ -1130,14 +1155,10 @@ def orchestrator_decision_covers_event(
     if event_version > 0 and event_id:
         if (event_id, event_version) in coverage.bound_v1_refs:
             return True
-        if event_version <= coverage.unbound_decided_version:
-            return True
         if reassigned and de_ref == (task_id, event_id, event_version):
             return True
         return False
     if legacy_event_id and legacy_event_id in coverage.bound_legacy_ids:
-        return True
-    if any(_timestamp_strictly_later(ans_ts, event_at) for _ans_ver, ans_ts in coverage.unbound_answers):
         return True
     if isinstance(decision_event, dict) and str(decision_event.get("task_id") or "").strip() == task_id:
         handed_legacy_id = str(decision_event.get("legacy_event_id") or "").strip()
@@ -1155,9 +1176,6 @@ def orchestrator_decision_covers_event(
                 and handed_legacy_id
                 and handed_legacy_id in coverage.bound_legacy_ids
             ):
-                return True
-            de_task_ver = _continuation_nonnegative_int(decision_event.get("task_event_version"))
-            if any(ans_ver > de_task_ver for ans_ver, _ts in coverage.unbound_answers):
                 return True
     return False
 
@@ -1215,7 +1233,7 @@ def _task_undecided_events(
     task_id: str,
 ) -> tuple[list[tuple[str, str, int]], bool]:
     coverage = task_orchestrator_decision_coverage(task, task_id)
-    continuations = _consumed_continuation_boundaries_for_task(task, task_id) if task_id else []
+    continuation_coverage = task_continuation_decision_coverage(task, task_id) if task_id else ContinuationDecisionCoverage(frozenset(), ())
     decision_event = task.get("review_churn_decision_event")
     if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
         decision_event = {}
@@ -1240,15 +1258,6 @@ def _task_undecided_events(
     undecided_v1: dict[tuple[str, str, int], None] = {}
     has_undecided_legacy = False
 
-    def _is_answered_by_continuation(ts: str, ver: int, is_native: bool) -> bool:
-        for issued_at, covered_ver in continuations:
-            if covered_ver is not None and is_native:
-                if ver <= covered_ver and not _timestamp_strictly_later(ts, issued_at):
-                    return True
-            elif _timestamp_strictly_later(issued_at, ts):
-                return True
-        return False
-
     known_v1_ids: set[str] = set()
     for idx, entry in enumerate(task.get("note_history") or []):
         if not isinstance(entry, dict):
@@ -1267,8 +1276,6 @@ def _task_undecided_events(
         )
         if is_native:
             known_v1_ids.add(event_id)
-        if _is_answered_by_continuation(ts, ver if is_native else 0, is_native):
-            continue
         legacy_id = ""
         if not is_native:
             legacy_id = _legacy_task_event_id(
@@ -1306,7 +1313,20 @@ def _task_undecided_events(
             continue
         known_v1_ids.add(ref[1])
         ts = str(entry.get("ts") or entry.get("at") or entry.get("created_at") or "").strip()
-        if _is_answered_by_continuation(ts, ref[2], True):
+        is_churn = (
+            entry.get("is_churn") is True
+            or str(entry.get("reason") or "").strip().lower() == "review_finding"
+        )
+        entry_count = _continuation_nonnegative_int(entry.get("count"))
+        if continuation_decision_covers_event(
+            continuation_coverage,
+            event_kind="reopen",
+            event_id=ref[1],
+            event_version=ref[2],
+            is_churn_reopen=is_churn,
+            reopen_count=entry_count,
+            event_at=ts,
+        ):
             continue
         if orchestrator_decision_covers_event(
             coverage,
@@ -1330,7 +1350,15 @@ def _task_undecided_events(
         if ref is None or ref[2] <= 0 or ref[1] in known_v1_ids:
             continue
         ts = str(entry.get("ts") or entry.get("at") or entry.get("created_at") or "").strip()
-        if _is_answered_by_continuation(ts, ref[2], True):
+        if continuation_decision_covers_event(
+            continuation_coverage,
+            event_kind="reopen",
+            event_id=ref[1],
+            event_version=ref[2],
+            is_churn_reopen=True,
+            reopen_count=reopen_count,
+            event_at=ts,
+        ):
             continue
         if orchestrator_decision_covers_event(
             coverage,
@@ -1465,11 +1493,17 @@ def resolve_continuation_covered_blockers(
     return resolved_count
 
 
-def _consumed_continuation_boundaries_for_task(
+class ContinuationDecisionCoverage(NamedTuple):
+    covered_reopen_v1_refs: frozenset[tuple[str, int]]
+    legacy_reopen_epochs: tuple[tuple[int, int | None, str], ...]
+
+
+def task_continuation_decision_coverage(
     task: dict[str, Any],
     task_id: str,
-) -> list[tuple[str, int | None]]:
-    boundaries: list[tuple[str, int | None]] = []
+) -> ContinuationDecisionCoverage:
+    covered_reopen_v1_refs: set[tuple[str, int]] = set()
+    legacy_reopen_epochs: list[tuple[int, int | None, str]] = []
     for approval in task.get("human_continuation_approval_history") or []:
         if not isinstance(approval, dict):
             continue
@@ -1501,21 +1535,68 @@ def _consumed_continuation_boundaries_for_task(
                 continue
         if "nonce" in approval and not _continuation_approval_nonce_is_valid(approval.get("nonce")):
             continue
+        issued_ver: int | None = None
         if "task_event_version" in approval:
-            issued_ver = approval.get("task_event_version")
-            if type(issued_ver) is not int or issued_ver < 0:
+            raw_issued_ver = approval.get("task_event_version")
+            if type(raw_issued_ver) is not int or raw_issued_ver < 0:
                 continue
             if "consumed_task_event_version" in approval:
                 consumed_ver = approval.get("consumed_task_event_version")
-                if type(consumed_ver) is not int or consumed_ver < 0 or consumed_ver != issued_ver:
+                if type(consumed_ver) is not int or consumed_ver < 0 or consumed_ver != raw_issued_ver:
                     continue
             current_ver = task.get("task_event_version")
-            if type(current_ver) is int and current_ver >= 0 and issued_ver > current_ver:
+            if type(current_ver) is int and current_ver >= 0 and raw_issued_ver > current_ver:
                 continue
-            boundaries.append((issued_at, issued_ver))
+            issued_ver = raw_issued_ver
+        if "covered_reopen_refs" in approval:
+            raw_reopens = approval.get("covered_reopen_refs")
+            if not isinstance(raw_reopens, list):
+                continue
+            for entry in raw_reopens:
+                if not isinstance(entry, dict):
+                    continue
+                ev_id = str(entry.get("event_id") or "").strip()
+                ev_ver = entry.get("event_version")
+                if entry.get("event_schema_version") != 1 or not ev_id or type(ev_ver) is not int or ev_ver <= 0:
+                    continue
+                if issued_ver is not None and ev_ver > issued_ver:
+                    continue
+                covered_reopen_v1_refs.add((ev_id, ev_ver))
         else:
-            boundaries.append((issued_at, None))
-    return boundaries
+            escalated_count = max(
+                _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count")),
+                _continuation_nonnegative_int(approval.get("review_reopen_count")),
+            )
+            legacy_reopen_epochs.append((escalated_count, issued_ver, issued_at))
+    return ContinuationDecisionCoverage(
+        covered_reopen_v1_refs=frozenset(covered_reopen_v1_refs),
+        legacy_reopen_epochs=tuple(legacy_reopen_epochs),
+    )
+
+
+def continuation_decision_covers_event(
+    coverage: ContinuationDecisionCoverage,
+    *,
+    event_kind: str,
+    event_id: str = "",
+    event_version: int = 0,
+    is_churn_reopen: bool = False,
+    reopen_count: int = 0,
+    event_at: str = "",
+) -> bool:
+    if event_kind != "reopen" or not is_churn_reopen:
+        return False
+    if event_version > 0 and event_id and (event_id, event_version) in coverage.covered_reopen_v1_refs:
+        return True
+    for escalated_count, issued_ver, issued_at in coverage.legacy_reopen_epochs:
+        if escalated_count <= 0 or reopen_count <= 0 or reopen_count > escalated_count:
+            continue
+        if issued_ver is not None and event_version > 0:
+            if event_version <= issued_ver and not _timestamp_strictly_later(event_at, issued_at):
+                return True
+        elif _timestamp_strictly_later(issued_at, event_at):
+            return True
+    return False
 
 
 def task_review_gate_obligation_hold_reason(
@@ -1563,7 +1644,6 @@ def task_review_gate_obligation_hold_reason(
 
     note_history = [entry for entry in (task.get("note_history") or []) if isinstance(entry, dict)]
     coverage = task_orchestrator_decision_coverage(task, task_id)
-    continuations = _consumed_continuation_boundaries_for_task(task, task_id) if task_id else []
     decision_event = task.get("review_churn_decision_event")
     if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
         decision_event = {}
@@ -1587,17 +1667,6 @@ def task_review_gate_obligation_hold_reason(
             and bool(event_id)
             and str(entry.get("task_id") or task_id).strip() == task_id
         )
-        answered = False
-        for issued_at, covered_ver in continuations:
-            if covered_ver is not None and is_native:
-                if ver <= covered_ver and not _timestamp_strictly_later(ts, issued_at):
-                    answered = True
-                    break
-            elif _timestamp_strictly_later(issued_at, ts):
-                answered = True
-                break
-        if answered:
-            continue
         legacy_id = ""
         if not is_native:
             legacy_id = _legacy_task_event_id(
@@ -1641,10 +1710,8 @@ def task_review_gate_obligation_hold_reason(
                 reopen_count=reopen_count,
             ):
                 return "pending Supervisor decision event"
-        else:
-            de_task_ver = _continuation_nonnegative_int(decision_event.get("task_event_version"))
-            if not any(ans_ver > de_task_ver for ans_ver, _ts in coverage.unbound_answers):
-                return "pending Supervisor decision event"
+        elif not reassigned:
+            return "pending Supervisor decision event"
     return None
 
 
@@ -9764,6 +9831,38 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
                 "superseded_by_task_event_version": task_event_version,
             }
         )
+    escalated_count = max(
+        _continuation_nonnegative_int(task.get("review_churn_escalated_at_count")),
+        _continuation_nonnegative_int(task.get("review_reopen_count")),
+    )
+    covered_reopen_refs: list[dict[str, Any]] = []
+    seen_reopen_refs: set[tuple[str, int]] = set()
+    for entry in task.get("review_reopen_history") or []:
+        if not isinstance(entry, dict):
+            continue
+        is_churn = (
+            entry.get("is_churn") is True
+            or str(entry.get("reason") or "").strip().lower() == "review_finding"
+        )
+        if not is_churn:
+            continue
+        entry_count = _continuation_nonnegative_int(entry.get("count"))
+        if escalated_count > 0 and entry_count > escalated_count:
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is None or ref[2] <= 0 or ref[2] > task_event_version:
+            continue
+        key = (ref[1], ref[2])
+        if key in seen_reopen_refs:
+            continue
+        seen_reopen_refs.add(key)
+        covered_reopen_refs.append(
+            {
+                "event_schema_version": 1,
+                "event_id": ref[1],
+                "event_version": ref[2],
+            }
+        )
     approval = {
         "approval_id": uuid.uuid4().hex,
         "approval_type": "human_ops_continuation",
@@ -9784,6 +9883,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         ),
         "task_event_version": task_event_version,
         "covered_blocker_refs": covered_blocker_refs,
+        "covered_reopen_refs": covered_reopen_refs,
         "consumed_at": None,
         "consumed_by": None,
         "consumption_reason": None,
@@ -9841,7 +9941,7 @@ def _settle_orchestrator_decision_wait(
     decision_ref = _normalized_task_event_ref(task_id, decision_event)
     if decision_ref is None:
         return False
-    if bound_ref is not None and bound_ref != decision_ref:
+    if bound_ref is None or bound_ref != decision_ref:
         return False
 
     was_waiting_orch = canonical_agent_name(task.get("waiting_for")) == "Orchestrator"
@@ -10062,27 +10162,7 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
         return
 
     explicit_ref = _parse_note_decision_binding_flags(task_id, task, state, extra_args, actor)
-    bound_ref: tuple[str, str, int] | None = None
-    if actor == "Orchestrator":
-        if explicit_ref is not None:
-            bound_ref = explicit_ref
-        else:
-            decision_event = task.get("review_churn_decision_event")
-            de_ref = (
-                _normalized_task_event_ref(task_id, decision_event)
-                if isinstance(decision_event, dict) and not decision_event.get("settled_by_event_id")
-                else None
-            )
-            if de_ref is not None:
-                bound_ref = de_ref
-            else:
-                undecided_v1, _has_undecided_legacy = _task_undecided_events(state, task, task_id)
-                if len(undecided_v1) == 1:
-                    bound_ref = undecided_v1[0]
-                elif len(undecided_v1) > 1:
-                    raise SystemExit(
-                        f"Multiple undecided events exist on {task_id}; specify --event-id and --event-version to bind the reviewed event"
-                    )
+    bound_ref: tuple[str, str, int] | None = explicit_ref if actor == "Orchestrator" else None
 
     history = task.setdefault("note_history", [])
     if not isinstance(history, list):
@@ -10096,9 +10176,10 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
     history.append(deepcopy(event))
     task["last_update"] = timestamp
     task["next"] = message
-    _settle_orchestrator_decision_wait(
-        state, task, event=event, timestamp=timestamp, actor=actor, bound_ref=bound_ref
-    )
+    if bound_ref is not None:
+        _settle_orchestrator_decision_wait(
+            state, task, event=event, timestamp=timestamp, actor=actor, bound_ref=bound_ref
+        )
     append_log(event)
 
 

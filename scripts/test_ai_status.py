@@ -12677,6 +12677,12 @@ class StatusCheckEmissionTests(unittest.TestCase):
                         "type": "note",
                         "task_id": "ODP-GATE-HOLD-1",
                         "message": "Decision cleared",
+                        "decided_event": {
+                            "event_schema_version": 1,
+                            "task_id": "ODP-GATE-HOLD-1",
+                            "event_id": "2" * 32,
+                            "event_version": 2,
+                        },
                     }
                 )
                 with (
@@ -14898,11 +14904,12 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                             "--event-version=1",
                         ],
                     )
-                # Ambiguous decision with >=2 unhanded-over undecided events fails closed.
-                with self.assertRaisesRegex(SystemExit, "Multiple undecided events"):
-                    ai_status.command_note(state, ["ODP-DECISION-001", "Ambiguous decision"])
+                # Flagless note with >=2 undecided events records an ordinary note without deciding either.
+                ai_status.command_note(state, ["ODP-DECISION-001", "Ordinary note while ambiguous"])
+                ordinary_note = task["note_history"][-1]
+                self.assertNotIn("decided_event", ordinary_note)
 
-                # Hand over A via review_churn_decision_event; implicit note binds ONLY A.
+                # Hand over A via review_churn_decision_event; flagless note STILL does not bind or settle A.
                 task["review_churn_decision_event"] = {
                     "event_schema_version": 1,
                     "task_id": "ODP-DECISION-001",
@@ -14917,9 +14924,47 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                 }
                 task["status"] = "blocked"
                 task["waiting_for"] = "Orchestrator"
-                ai_status.command_note(state, ["ODP-DECISION-001", "Decision for A"])
+                ai_status.command_note(state, ["ODP-DECISION-001", "Ordinary note with active handover"])
+                ordinary_handed = task["note_history"][-1]
+                self.assertNotIn("decided_event", ordinary_handed)
+                self.assertIsNone(task["review_churn_decision_event"].get("settled_by_event_id"))
+                self.assertEqual(task["status"], "blocked")
+                self.assertEqual(task["waiting_for"], "Orchestrator")
 
-        orch_note = task["note_history"][-1]
+                coverage_before = ai_status.task_orchestrator_decision_coverage(task, "ODP-DECISION-001")
+                self.assertFalse(
+                    ai_status.orchestrator_decision_covers_event(
+                        coverage_before,
+                        task_id="ODP-DECISION-001",
+                        event_id=event_a["event_id"],
+                        event_version=event_a["event_version"],
+                    )
+                )
+                self.assertFalse(
+                    ai_status.orchestrator_decision_covers_event(
+                        coverage_before,
+                        task_id="ODP-DECISION-001",
+                        event_id=event_b["event_id"],
+                        event_version=event_b["event_version"],
+                    )
+                )
+
+                # Explicit binding settles and covers ONLY A.
+                ai_status.command_note(
+                    state,
+                    [
+                        "ODP-DECISION-001",
+                        "Decision for A",
+                        f"--event-id={event_a['event_id']}",
+                        f"--event-version={event_a['event_version']}",
+                    ],
+                )
+
+                # Even with a single sole undecided event (B), flagless note stays ordinary and never binds B.
+                ai_status.command_note(state, ["ODP-DECISION-001", "Ordinary note with sole undecided B"])
+                self.assertNotIn("decided_event", task["note_history"][-1])
+
+        orch_note = next(e for e in task["note_history"] if e.get("message") == "Decision for A")
         self.assertEqual(orch_note["decided_event"]["event_id"], event_a["event_id"])
         self.assertEqual(orch_note["decided_event"]["event_version"], event_a["event_version"])
         self.assertEqual(task["status"], "blocked")
@@ -14944,6 +14989,153 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         )
         hold_reason = ai_status.task_review_gate_obligation_hold_reason(task, state=state)
         self.assertIsNotNone(hold_reason)
+
+    def test_continuation_decision_coverage_never_swallows_notes_and_validates_reopen_refs(self) -> None:
+        fixed_ts = "2026-12-20T05:30:00Z"
+        reopen_ev = {
+            "event_schema_version": 1,
+            "event_id": "1" * 32,
+            "event_version": 1,
+            "count": 4,
+            "at": fixed_ts,
+            "by": "Codex",
+            "owner": "Claude",
+            "is_churn": True,
+            "reason": "review_finding",
+            "message": "Churn finding",
+        }
+        task = self._task(
+            id="ODP-CONT-COV-001",
+            status="blocked",
+            owner="Claude",
+            reviewer="Codex",
+            waiting_for="Human/Ops",
+            review_reopen_count=4,
+            review_churn_escalated_at=fixed_ts,
+            review_churn_escalated_at_count=4,
+            review_reopen_history=[reopen_ev],
+            task_event_version=1,
+            note_history=[],
+        )
+        state = self._state(task)
+        with (
+            mock.patch.object(ai_status, "iso_now", return_value=fixed_ts),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False):
+                ai_status.command_note(state, ["ODP-CONT-COV-001", "等待客戶書面同意"])
+                note_b = dict(task["note_history"][-1])
+                ai_status.command_blocker(
+                    state,
+                    ["ODP-CONT-COV-001", "Escalated to Human/Ops after review churn", "Human/Ops"],
+                )
+                blk_a = dict(state["blockers"][-1])
+            with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False):
+                ai_status.command_approve_continuation(
+                    state,
+                    [
+                        "ODP-CONT-COV-001",
+                        "Allow blocker A only",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-cov-1",
+                        f"--event-id={blk_a['event_id']}",
+                        f"--event-version={blk_a['event_version']}",
+                    ],
+                )
+        approval = task["human_continuation_approval"]
+        self.assertEqual(
+            approval["covered_reopen_refs"],
+            [{"event_schema_version": 1, "event_id": reopen_ev["event_id"], "event_version": 1}],
+        )
+        self.assertIsNone(ai_status.continuation_approval_validation_error(task, approval))
+
+        # Tampered covered_reopen_refs pointing at a note is rejected.
+        tampered = dict(
+            approval,
+            covered_reopen_refs=[
+                {"event_schema_version": 1, "event_id": note_b["event_id"], "event_version": note_b["event_version"]}
+            ],
+        )
+        self.assertIn(
+            "covered_reopen_refs",
+            ai_status.continuation_approval_validation_error(task, tampered) or "",
+        )
+
+        # Even once consumed, note B stays uncovered; only the bound churn reopen is covered.
+        consumed = dict(
+            approval,
+            status="consumed",
+            consumed_at=fixed_ts,
+            consumed_by="Orchestrator",
+            consumed_task_event_version=approval["task_event_version"],
+        )
+        task["human_continuation_approval_history"] = [consumed]
+        task.pop("human_continuation_approval", None)
+        cov = ai_status.task_continuation_decision_coverage(task, "ODP-CONT-COV-001")
+        self.assertTrue(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id=reopen_ev["event_id"],
+                event_version=1,
+                is_churn_reopen=True,
+                reopen_count=4,
+                event_at=fixed_ts,
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="note",
+                event_id=note_b["event_id"],
+                event_version=note_b["event_version"],
+                is_churn_reopen=False,
+                event_at=fixed_ts,
+            )
+        )
+        undecided_v1, _ = ai_status._task_undecided_events(state, task, "ODP-CONT-COV-001")
+        self.assertIn(("ODP-CONT-COV-001", note_b["event_id"], note_b["event_version"]), undecided_v1)
+
+        # Pre-upgrade legacy consumed approval without covered_reopen_refs covers prior churn reopen, never note B.
+        task["human_continuation_approval_history"] = [
+            {
+                "approval_id": "apr-legacy-hist",
+                "status": "consumed",
+                "task_id": "ODP-CONT-COV-001",
+                "task_scope": "ODP-CONT-COV-001",
+                "scope": {"task_id": "ODP-CONT-COV-001"},
+                "issued_by": "Human/Ops",
+                "issued_at": "2026-12-20T05:31:00Z",
+                "consumed_at": "2026-12-20T05:31:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "nonce": "nonce-legacy-hist-cov",
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 4,
+            }
+        ]
+        legacy_cov = ai_status.task_continuation_decision_coverage(task, "ODP-CONT-COV-001")
+        self.assertTrue(
+            ai_status.continuation_decision_covers_event(
+                legacy_cov,
+                event_kind="reopen",
+                event_id=reopen_ev["event_id"],
+                event_version=1,
+                is_churn_reopen=True,
+                reopen_count=4,
+                event_at=fixed_ts,
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                legacy_cov,
+                event_kind="note",
+                event_id=note_b["event_id"],
+                event_version=note_b["event_version"],
+                is_churn_reopen=False,
+                event_at=fixed_ts,
+            )
+        )
 
     def test_command_note_legacy_event_id_binding(self) -> None:
         fixed_ts = "2026-12-20T05:10:00Z"

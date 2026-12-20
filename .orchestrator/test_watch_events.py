@@ -601,9 +601,17 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                     self.assertEqual((task["status"], task["waiting_for"], task["owner"]), ("blocked", "Orchestrator", self.OWNER))
                     self.assertEqual(self.agents(self.TASK), [self.OLD])
 
-                # The decision is a native Orchestrator note; the native
-                # transaction settles the Orchestrator wait without direct board edits.
-                self.command("Orchestrator", "note", self.TASK, f"{self.OWNER} fixes the finding")
+                # The decision is a native Orchestrator note bound to the exact
+                # handed-over event; the native transaction settles the wait.
+                decision_event = task["review_churn_decision_event"]
+                self.command(
+                    "Orchestrator",
+                    "note",
+                    self.TASK,
+                    f"{self.OWNER} fixes the finding",
+                    f"--event-id={decision_event['event_id']}",
+                    f"--event-version={decision_event['event_version']}",
+                )
                 for _round in range(3):
                     self.tick(runtime)
                 self.assertEqual(self.agents(self.TASK), [self.OLD, self.OWNER])

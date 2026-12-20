@@ -1434,6 +1434,10 @@ DECIDED_REOPEN_FIELDS = {
         "event_schema_version": 1, "event_id": "b" * 32, "event_version": 2,
         "ts": "2026-12-01T00:05:00Z", "agent": "Orchestrator", "type": "note",
         "task_id": "ODP-TEST-ROT", "message": "Antigravity5 repairs with the regression first",
+        "decided_event": {
+            "event_schema_version": 1, "task_id": "ODP-TEST-ROT",
+            "event_id": "a" * 32, "event_version": 1,
+        },
     }],
 }
 # Counterexample: a reopen count with no identifiable event and no recorded

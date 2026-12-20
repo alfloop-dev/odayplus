@@ -12903,7 +12903,14 @@ class WorkerReassignmentTests(unittest.TestCase):
                         )
                     with mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}):
                         self.assertEqual(
-                            ai_status.main(["ai_status.py", "note", task_id, "Orchestrator guidance recorded"]),
+                            ai_status.main([
+                                "ai_status.py",
+                                "note",
+                                task_id,
+                                "Orchestrator guidance recorded",
+                                f"--event-id={noted['event_id']}",
+                                f"--event-version={noted['event_version']}",
+                            ]),
                             0,
                         )
                     unblocked = json.loads(path.read_text())
@@ -12950,6 +12957,7 @@ class WorkerReassignmentTests(unittest.TestCase):
                                 "note",
                                 task_id,
                                 "Legacy reopen round reviewed; resume repair",
+                                f"--legacy-event-id={legacy_handover['legacy_event_id']}",
                             ]),
                             0,
                         )
@@ -13533,8 +13541,15 @@ class WorkerReassignmentTests(unittest.TestCase):
                     self.assertEqual(task["review_churn_decision_event"]["event_version"], event["event_version"])
 
                     # Naming the original owner again is a decision like any other.
-                    # Native Orchestrator note settles only this event wait without JSON edits.
-                    self._native("Orchestrator", "note", "EVENT-1", "Consent verified; Antigravity continues")
+                    # Explicit Orchestrator decision note settles only this event wait without JSON edits.
+                    self._native(
+                        "Orchestrator",
+                        "note",
+                        "EVENT-1",
+                        "Consent verified; Antigravity continues",
+                        f"--event-id={event['event_id']}",
+                        f"--event-version={event['event_version']}",
+                    )
                     settled_board = json.loads(path.read_text())
                     self.assertEqual(settled_board["tasks"][0]["status"], "in_progress")
                     self.assertNotIn("waiting_for", settled_board["tasks"][0])
@@ -13615,7 +13630,14 @@ class WorkerReassignmentTests(unittest.TestCase):
 
                     if decision_owner != "Antigravity":
                         self._native("Orchestrator", "assign", "EVENT-1", decision_owner, "Claude")
-                    self._native("Orchestrator", "note", "EVENT-1", f"{decision_owner} continues")
+                    self._native(
+                        "Orchestrator",
+                        "note",
+                        "EVENT-1",
+                        f"{decision_owner} continues",
+                        f"--event-id={first_event['event_id']}",
+                        f"--event-version={first_event['event_version']}",
+                    )
                     decided_task = json.loads(path.read_text())["tasks"][0]
                     if decision_owner != "Antigravity":
                         self.assertFalse(supervisor.agent_can_take_task(config, "Antigravity", decided_task, role="helper"))
@@ -13845,7 +13867,13 @@ class WorkerReassignmentTests(unittest.TestCase):
                         # Valid Orchestrator decision dispatches the original card exactly once.
                         if decision_owner != "Antigravity":
                             self._native("Orchestrator", "assign", "EVENT-1", decision_owner, "Claude")
-                        self._native("Orchestrator", "note", "EVENT-1", f"{decision_owner} continues legacy recovery")
+                        self._native(
+                            "Orchestrator",
+                            "note",
+                            "EVENT-1",
+                            f"{decision_owner} continues legacy recovery",
+                            f"--legacy-event-id={legacy_id}",
+                        )
                         decided_task = json.loads(path.read_text())["tasks"][0]
                         if decision_owner != "Antigravity" and label != "legacy_recovery_reopen":
                             self.assertFalse(supervisor.agent_can_take_task(config, "Antigravity", decided_task, role="helper"))
@@ -13920,7 +13948,8 @@ class WorkerReassignmentTests(unittest.TestCase):
                 "next": "Escalated to Human/Ops after repeated review churn.",
             }
 
-        # Direction A: single, duplicate-text, and outer-whitespace versioned notes BEFORE approve_continuation in same second.
+        # Direction A: pre-approval notes are NOT swallowed by continuation approval;
+        # after consumption the card stays blocked waiting for Orchestrator until explicitly decided.
         for label, pre_notes in (
             ("single_pre_note", ["Clarified scope before Human/Ops reviewed the wait"]),
             (
@@ -13939,16 +13968,34 @@ class WorkerReassignmentTests(unittest.TestCase):
             ):
                 _pin_clock(stack)
                 config, path, state = self._enter_event_harness(stack, Path(directory), **_base_overrides())
+                recorded_pre_notes = []
                 for text in pre_notes:
                     pre_board = self._native("Claude", "note", "EVENT-1", text)
-                    self.assertEqual(pre_board["tasks"][0]["note_history"][-1]["ts"], same_sec)
+                    recorded_pre_notes.append(dict(pre_board["tasks"][0]["note_history"][-1]))
+                    self.assertEqual(recorded_pre_notes[-1]["ts"], same_sec)
                 self._native("Human/Ops", "approve_continuation", "EVENT-1", "One pass", "2099-01-01T00:00:00Z", f"nonce-same-sec-{label}")
                 self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+                after_consume = json.loads(path.read_text())
+                still_held = after_consume["tasks"][0]
+                self.assertEqual(still_held["status"], "blocked")
+                self.assertEqual(still_held["waiting_for"], "Orchestrator")
+                self.assertEqual(still_held["human_continuation_approval_history"][-1]["issued_at"], same_sec)
+                self.assertFalse(supervisor.agent_can_take_task(config, "Antigravity", still_held, role="owner", status=after_consume))
+                self.assertEqual(self._tick(config, state), [])
+                for pre_note in recorded_pre_notes:
+                    self._native(
+                        "Orchestrator",
+                        "note",
+                        "EVENT-1",
+                        "Pre-approval note reviewed",
+                        f"--event-id={pre_note['event_id']}",
+                        f"--event-version={pre_note['event_version']}",
+                    )
                 released = json.loads(path.read_text())["tasks"][0]
-                self.assertEqual(released["status"], "todo")
-                self.assertEqual(released["human_continuation_approval_history"][-1]["issued_at"], same_sec)
+                self.assertEqual(released["status"], "in_progress")
+                self.assertNotIn("waiting_for", released)
                 self.assertTrue(supervisor.agent_can_take_task(config, "Antigravity", released, role="owner"))
-                self.assertEqual(self._tick(config, state), [("antigravity", "owned_ready_dispatch")])
+                self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
 
                 # Consumed nonce cannot be reused.
                 with self.assertRaises(SystemExit):
@@ -13970,7 +14017,16 @@ class WorkerReassignmentTests(unittest.TestCase):
                 _pin_clock(stack)
                 config, path, state = self._enter_event_harness(stack, Path(directory), **_base_overrides())
                 if pre_note_text is not None:
-                    self._native("Claude", "note", "EVENT-1", pre_note_text)
+                    pre_board = self._native("Claude", "note", "EVENT-1", pre_note_text)
+                    pre_note = pre_board["tasks"][0]["note_history"][-1]
+                    self._native(
+                        "Orchestrator",
+                        "note",
+                        "EVENT-1",
+                        "Pre-note reviewed before continuation",
+                        f"--event-id={pre_note['event_id']}",
+                        f"--event-version={pre_note['event_version']}",
+                    )
                 self._native("Human/Ops", "approve_continuation", "EVENT-1", "One pass", "2099-01-01T00:00:00Z", f"nonce-{label}")
                 self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
                 post_board = self._native("Claude", "note", "EVENT-1", post_note_text)
@@ -13992,7 +14048,8 @@ class WorkerReassignmentTests(unittest.TestCase):
 
         # Direction C: note written AFTER approve_continuation and BEFORE consume retires
         # the superseded approval (preserving nonce history), keeps the card blocked on
-        # Human/Ops, allows immediate re-issuance with a new nonce, and resumes once.
+        # Human/Ops, allows immediate re-issuance with a new nonce, and resumes once
+        # after both the continuation is consumed and the notes are explicitly decided.
         for label, pre_note_text, post_note_text, supervisor_first in (
             ("same_text_supervisor_first", "Clarified scope before Human/Ops reviewed the wait", "Clarified scope before Human/Ops reviewed the wait", True),
             ("same_text_reissue_first", "Clarified scope before Human/Ops reviewed the wait", "Clarified scope before Human/Ops reviewed the wait", False),
@@ -14008,10 +14065,12 @@ class WorkerReassignmentTests(unittest.TestCase):
                 config, path, state = self._enter_event_harness(stack, Path(directory), **_base_overrides())
                 old_nonce = f"nonce-old-{label}"
                 new_nonce = f"nonce-new-{label}"
-                self._native("Claude", "note", "EVENT-1", pre_note_text)
+                pre_board = self._native("Claude", "note", "EVENT-1", pre_note_text)
+                pre_note = dict(pre_board["tasks"][0]["note_history"][-1])
                 self._native("Human/Ops", "approve_continuation", "EVENT-1", "One pass", "2099-01-01T00:00:00Z", old_nonce)
                 issued_ver = json.loads(path.read_text())["tasks"][0]["human_continuation_approval"]["task_event_version"]
-                self._native("Claude", "note", "EVENT-1", post_note_text)
+                post_board = self._native("Claude", "note", "EVENT-1", post_note_text)
+                post_note = dict(post_board["tasks"][0]["note_history"][-1])
                 new_ver = json.loads(path.read_text())["tasks"][0]["task_event_version"]
                 self.assertGreater(new_ver, issued_ver)
 
@@ -14041,12 +14100,23 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertIn(old_nonce, reissued_board["human_continuation_approval_nonce_registry"])
                 self.assertIn(new_nonce, reissued_board["human_continuation_approval_nonce_registry"])
 
-                # New approval is consumed once and dispatches the original task exactly once.
+                # New approval is consumed once; undecided notes keep the card blocked until explicitly decided.
                 self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
                 self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
-                self.assertEqual(self._tick(config, state, times=3), [("antigravity", "owned_ready_dispatch")])
+                self.assertEqual(self._tick(config, state), [])
+                self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "blocked")
+                for note_ev in (pre_note, post_note):
+                    self._native(
+                        "Orchestrator",
+                        "note",
+                        "EVENT-1",
+                        "Note reviewed after continuation",
+                        f"--event-id={note_ev['event_id']}",
+                        f"--event-version={note_ev['event_version']}",
+                    )
+                self.assertEqual(self._tick(config, state, times=3), [("antigravity", "owned_in_progress_dispatch")])
 
-        # Direction D: legacy consumed approval without task_event_version covers strictly earlier notes only.
+        # Direction D: legacy consumed approval without task_event_version never batch-clears independent notes.
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             _pin_clock(stack)
             config, path, state = self._enter_event_harness(stack, Path(directory), **_base_overrides())
@@ -14083,15 +14153,11 @@ class WorkerReassignmentTests(unittest.TestCase):
             board["_status_write_revision"] = "legacy-consumed-earlier"
             path.write_text(json.dumps(board))
             earlier_task = json.loads(path.read_text())["tasks"][0]
-            self.assertTrue(supervisor.agent_can_take_task(config, "Antigravity", earlier_task, role="owner", status=board))
-
-            same_sec_board = self._native("Claude", "note", "EVENT-1", "Same-second note without version boundary")
-            same_sec_note = same_sec_board["tasks"][0]["note_history"][-1]
-            self.assertFalse(supervisor.agent_can_take_task(config, "Antigravity", same_sec_board["tasks"][0], role="owner", status=same_sec_board))
+            self.assertFalse(supervisor.agent_can_take_task(config, "Antigravity", earlier_task, role="owner", status=board))
             self.assertEqual(self._tick(config, state), [])
             waiting = self._assert_waiting_once(path, handovers=1)
-            self.assertEqual(waiting["review_churn_decision_event"]["event_id"], same_sec_note["event_id"])
-            self.assertEqual(waiting["review_churn_decision_event"]["event_version"], same_sec_note["event_version"])
+            self.assertEqual(waiting["review_churn_decision_event"]["event_id"], "a" * 32)
+            self.assertEqual(waiting["review_churn_decision_event"]["event_version"], 4)
 
         # Independent Human/Ops obligation remains closed even after same-second continuation consumption.
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
@@ -14165,6 +14231,12 @@ class WorkerReassignmentTests(unittest.TestCase):
                         "type": "note",
                         "task_id": "EVENT-1",
                         "message": "Prior finding decided",
+                        "decided_event": {
+                            "event_schema_version": 1,
+                            "task_id": "EVENT-1",
+                            "event_id": "r" * 32,
+                            "event_version": 1,
+                        },
                     }
                 ],
                 "task_event_version": 2,
@@ -14259,7 +14331,14 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(len(waits), 1)
 
                 # Valid Orchestrator decision restores exactly one reviewer dispatch with exact head preserved.
-                self._native("Orchestrator", "note", "EVENT-1", "Reviewed wait note; proceed with independent review")
+                self._native(
+                    "Orchestrator",
+                    "note",
+                    "EVENT-1",
+                    "Reviewed wait note; proceed with independent review",
+                    f"--event-id={note_event['event_id']}",
+                    f"--event-version={note_event['event_version']}",
+                )
                 self.assertEqual(self._tick(config, restarted_state, times=3), [("claude", "review_ready_dispatch")])
                 dispatched_task = json.loads(path.read_text())["tasks"][0]
                 self.assertEqual(dispatched_task["status"], "review")
@@ -14345,7 +14424,14 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(held["tasks"][0]["reviewer"], "Claude")
             self.assertEqual(sum(h.get("to") == "Orchestrator" for h in held["handoffs"]), 1)
             self.assertEqual(held["handoffs"][0].get("event_id"), note_event["event_id"])
-            self._native("Orchestrator", "note", "EVENT-1", "Decision recorded")
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Decision recorded",
+                f"--event-id={note_event['event_id']}",
+                f"--event-version={note_event['event_version']}",
+            )
             after_note = json.loads(path.read_text())["tasks"][0]
             self.assertFalse(supervisor.is_task_review_dispatch_eligible(config, after_note, "Claude"))
             self.assertEqual(self._tick(config, state, times=3), [("codex", "review_ready_dispatch")])
@@ -14398,6 +14484,12 @@ class WorkerReassignmentTests(unittest.TestCase):
                     "type": "note",
                     "task_id": "EVENT-1",
                     "message": "Prior finding decided",
+                    "decided_event": {
+                        "event_schema_version": 1,
+                        "task_id": "EVENT-1",
+                        "event_id": "f" * 32,
+                        "event_version": 1,
+                    },
                 }
             ],
             "task_event_version": 2,
@@ -14482,7 +14574,14 @@ class WorkerReassignmentTests(unittest.TestCase):
                 # Valid Orchestrator decision dispatches finalize exactly once with exact approved_head.
                 self.assertEqual(post_mock.call_args_list[0].args[0]["state"], "pending")
                 post_mock.reset_mock()
-                self._native("Orchestrator", "note", "EVENT-1", "Decision recorded; proceed with finalize")
+                self._native(
+                    "Orchestrator",
+                    "note",
+                    "EVENT-1",
+                    "Decision recorded; proceed with finalize",
+                    f"--event-id={note_event['event_id']}",
+                    f"--event-version={note_event['event_version']}",
+                )
                 self.assertEqual(post_mock.call_args.args[0]["state"], "success")
                 self.assertEqual(post_mock.call_args.args[0]["sha"], approved_sha)
                 self.assertEqual(self._tick(config, restarted_state, times=3), [("antigravity", "owned_finalize_dispatch")])
@@ -14549,6 +14648,12 @@ class WorkerReassignmentTests(unittest.TestCase):
                     "type": "note",
                     "task_id": "EVENT-1",
                     "message": "Prior finding decided",
+                    "decided_event": {
+                        "event_schema_version": 1,
+                        "task_id": "EVENT-1",
+                        "event_id": "f" * 32,
+                        "event_version": 1,
+                    },
                 }
             ],
         }
@@ -14637,7 +14742,14 @@ class WorkerReassignmentTests(unittest.TestCase):
             # Valid Orchestrator decision settles only the Orchestrator wait natively (no JSON rewrite);
             # owner finalize handoff and approved_head stay.
             post_mock.reset_mock()
-            self._native("Orchestrator", "note", "EVENT-1", "Decision recorded; proceed to merge and finalize")
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Decision recorded; proceed to merge and finalize",
+                f"--event-id={note_event['event_id']}",
+                f"--event-version={note_event['event_version']}",
+            )
             decided_board = json.loads(path.read_text())
             self.assertNotIn("waiting_for", decided_board["tasks"][0])
             self.assertEqual(decided_board["tasks"][0]["status"], "review_approved")
@@ -14694,8 +14806,16 @@ class WorkerReassignmentTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(supervisor.runtime_ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
             route_mock = stack.enter_context(mock.patch.object(dispatch_engine, "route_approved_pr_to_merge"))
 
-            self._native("Claude", "note", "EVENT-1", self.WAIT_TEXT)
-            self._native("Orchestrator", "note", "EVENT-1", "Engineering wait cleared only")
+            noted = self._native("Claude", "note", "EVENT-1", self.WAIT_TEXT)
+            note_ev = noted["tasks"][0]["note_history"][-1]
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Engineering wait cleared only",
+                f"--event-id={note_ev['event_id']}",
+                f"--event-version={note_ev['event_version']}",
+            )
             still_held = json.loads(path.read_text())
             open_human = [b for b in still_held["blockers"] if b.get("waiting_for") == "Human/Ops" and b.get("status") == "open"]
             self.assertEqual(len(open_human), 1)
@@ -14750,7 +14870,8 @@ class WorkerReassignmentTests(unittest.TestCase):
                     review_churn_previous_owner="Pi", review_churn_epoch_failed_owners=["Pi"],
                     review_churn_last_reassigned_at="2026-12-14T02:30:00Z", review_reopen_history=history,
                 )
-                self._native("Claude", "reopen", "EVENT-1", "Regression still missing", "--reason=review_finding")
+                reopened = self._native("Claude", "reopen", "EVENT-1", "Regression still missing", "--reason=review_finding")
+                reopen_ev = reopened["tasks"][0]["review_reopen_history"][-1]
                 if not decided_before_tick:
                     self.assertEqual(self._tick(config, state), [])
                     task = self._assert_waiting_once(path)
@@ -14761,7 +14882,14 @@ class WorkerReassignmentTests(unittest.TestCase):
                 if not decided_before_tick:
                     self.assertEqual(self._tick(config, state), [])
                 if decision == "note":
-                    self._native("Orchestrator", "note", "EVENT-1", "Codex takes over with a new regression plan")
+                    self._native(
+                        "Orchestrator",
+                        "note",
+                        "EVENT-1",
+                        "Codex takes over with a new regression plan",
+                        f"--event-id={reopen_ev['event_id']}",
+                        f"--event-version={reopen_ev['event_version']}",
+                    )
                 else:
                     self._native("Codex", "reopen", "EVENT-1", "Taking over", "--reason=control_plane_recovery")
                 task = json.loads(path.read_text())["tasks"][0]
@@ -14808,7 +14936,14 @@ class WorkerReassignmentTests(unittest.TestCase):
                         expected_ref,
                     )
 
-                self._native("Orchestrator", "note", "EVENT-1", "Decision recorded; Antigravity continues")
+                self._native(
+                    "Orchestrator",
+                    "note",
+                    "EVENT-1",
+                    "Decision recorded; Antigravity continues",
+                    f"--event-id={noted['event_id']}",
+                    f"--event-version={noted['event_version']}",
+                )
                 self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
 
         # Ordinary work records (`start`, `progress`, and log-only lines) stay dispatchable.
@@ -14834,8 +14969,16 @@ class WorkerReassignmentTests(unittest.TestCase):
     def test_decision_covers_only_the_event_versions_it_followed(self) -> None:
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             config, path, state = self._enter_event_harness(stack, Path(directory))
-            self._native("Claude", "reopen", "EVENT-1", "First finding", "--reason=review_finding")
-            self._native("Orchestrator", "note", "EVENT-1", "Repair with this plan")
+            reopened = self._native("Claude", "reopen", "EVENT-1", "First finding", "--reason=review_finding")
+            reopen_ev = reopened["tasks"][0]["review_reopen_history"][-1]
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Repair with this plan",
+                f"--event-id={reopen_ev['event_id']}",
+                f"--event-version={reopen_ev['event_version']}",
+            )
             decided = json.loads(path.read_text())["tasks"][0]
             self.assertTrue(supervisor.agent_can_take_task(config, "Antigravity", decided, role="owner"))
             # Same second, later version: ordered by version, never by timestamp.
@@ -15188,6 +15331,12 @@ class WorkerReassignmentTests(unittest.TestCase):
                     "type": "note",
                     "task_id": "EVENT-1",
                     "message": "Antigravity assigned after prior round",
+                    "decided_event": {
+                        "event_schema_version": 1,
+                        "task_id": "EVENT-1",
+                        "event_id": "1" * 32,
+                        "event_version": 1,
+                    },
                 }],
                 task_event_version=2,
             )
@@ -15239,7 +15388,14 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(self._tick(config, state), [])
 
             # Native Orchestrator decision settles the wait directly (no JSON edits); only Codex dispatches once.
-            self._native("Orchestrator", "note", "EVENT-1", "Codex takes over once unblocked")
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Codex takes over once unblocked",
+                f"--event-id={blocked_task['review_churn_decision_event']['event_id']}",
+                f"--event-version={blocked_task['review_churn_decision_event']['event_version']}",
+            )
             released_board = json.loads(path.read_text())
             released_task = released_board["tasks"][0]
             self.assertTrue(
@@ -15381,9 +15537,11 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
             for new_event in ("note", "reopen"):
                 if new_event == "note":
-                    self._native("Claude", "note", "EVENT-1", self.WAIT_TEXT)
+                    ev_board = self._native("Claude", "note", "EVENT-1", self.WAIT_TEXT)
+                    ev_obj = ev_board["tasks"][0]["note_history"][-1]
                 else:
-                    self._native("Claude", "reopen", "EVENT-1", "New finding after permit", "--reason=review_finding")
+                    ev_board = self._native("Claude", "reopen", "EVENT-1", "New finding after permit", "--reason=review_finding")
+                    ev_obj = ev_board["tasks"][0]["review_reopen_history"][-1]
                 wait_board = json.loads(path.read_text())
                 wait_task = wait_board["tasks"][0]
                 _assert_all_actors_blocked(
@@ -15392,7 +15550,14 @@ class WorkerReassignmentTests(unittest.TestCase):
                 )
                 self.assertEqual(self._tick(config, state), [])
                 self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
-                self._native("Orchestrator", "note", "EVENT-1", f"Decided {new_event}; resume")
+                self._native(
+                    "Orchestrator",
+                    "note",
+                    "EVENT-1",
+                    f"Decided {new_event}; resume",
+                    f"--event-id={ev_obj['event_id']}",
+                    f"--event-version={ev_obj['event_version']}",
+                )
 
     def test_review_approved_already_queued_and_auto_merge_halted_on_wait_and_recovered(self) -> None:
         """Already-queued and auto-merge-armed PRs halt immediately on a same-status wait note, survive remote failures, and recover after decision."""
@@ -15492,7 +15657,8 @@ class WorkerReassignmentTests(unittest.TestCase):
                 )
 
                 # Step 1: same-status wait note while remote fails -> durable pending gate + merge_halt_outbox.
-                self._native("Claude", "note", "EVENT-1", self.WAIT_TEXT)
+                noted = self._native("Claude", "note", "EVENT-1", self.WAIT_TEXT)
+                note_event = noted["tasks"][0]["note_history"][-1]
                 held = json.loads(path.read_text())["tasks"][0]
                 self.assertEqual(held["status"], "review_approved")
                 self.assertEqual(held["approved_head"], approved_sha)
@@ -15561,7 +15727,14 @@ class WorkerReassignmentTests(unittest.TestCase):
                 post_mock.reset_mock()
                 fetch_mock.side_effect = None
                 fetch_mock.return_value = (pr_unscheduled, "")
-                self._native("Orchestrator", "note", "EVENT-1", "Decision recorded; resume merge")
+                self._native(
+                    "Orchestrator",
+                    "note",
+                    "EVENT-1",
+                    "Decision recorded; resume merge",
+                    f"--event-id={note_event['event_id']}",
+                    f"--event-version={note_event['event_version']}",
+                )
                 resumed_board = json.loads(path.read_text())
                 self.assertEqual(resumed_board["tasks"][0]["approved_head"], approved_sha)
                 self.assertEqual(resumed_board["tasks"][0]["review_gate_state"], "success")
@@ -16121,9 +16294,16 @@ class WorkerReassignmentTests(unittest.TestCase):
                 event_b = board_b["tasks"][0]["note_history"][-1]
                 self.assertGreater(event_b["event_version"], event_a["event_version"])
 
-                # 3. Orchestrator submits decision for A (implicit binding to unsettled handed-over A).
+                # 3. Orchestrator submits explicit decision for A only.
                 post_mock.reset_mock()
-                self._native("Orchestrator", "note", "EVENT-1", "Decision for A only")
+                self._native(
+                    "Orchestrator",
+                    "note",
+                    "EVENT-1",
+                    "Decision for A only",
+                    f"--event-id={event_a['event_id']}",
+                    f"--event-version={event_a['event_version']}",
+                )
                 after_dec_a = json.loads(path.read_text())
                 task_after_a = after_dec_a["tasks"][0]
                 orch_note_a = task_after_a["note_history"][-1]
@@ -16142,6 +16322,17 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(config, after_dec_a, {"review_approved"}))
                 route_mock.assert_not_called()
 
+                # 3b. Resending a flagless Orchestrator note BEFORE B is handed over records an ordinary note only.
+                post_mock.reset_mock()
+                self._native("Orchestrator", "note", "EVENT-1", "Resent flagless decision for A before B handover")
+                after_resend_before = json.loads(path.read_text())
+                self.assertNotIn("decided_event", after_resend_before["tasks"][0]["note_history"][-1])
+                self.assertEqual(after_resend_before["tasks"][0]["waiting_for"], "Orchestrator")
+                self.assertEqual(after_resend_before["tasks"][0]["review_gate_state"], "pending")
+                self.assertTrue(all(call.args[0]["state"] != "success" for call in post_mock.call_args_list))
+                self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(config, after_resend_before, {"review_approved"}))
+                route_mock.assert_not_called()
+
                 # 4. Next tick hands over B once; repeat ticks are idempotent, zero dispatch and zero merge.
                 self.assertEqual(self._tick(config, state, times=3), [])
                 after_b_handover = json.loads(path.read_text())
@@ -16155,6 +16346,18 @@ class WorkerReassignmentTests(unittest.TestCase):
                 )
                 self.assertEqual(sum(h["to"] == "Orchestrator" for h in after_b_handover["handoffs"]), 2)
                 self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(config, after_b_handover, {"review_approved"}))
+                route_mock.assert_not_called()
+
+                # 4b. Resending a flagless Orchestrator note AFTER B is handed over still does NOT settle B.
+                post_mock.reset_mock()
+                self._native("Orchestrator", "note", "EVENT-1", "Resent flagless decision for A after B handover")
+                after_resend_after = json.loads(path.read_text())
+                self.assertNotIn("decided_event", after_resend_after["tasks"][0]["note_history"][-1])
+                self.assertIsNone(after_resend_after["tasks"][0]["review_churn_decision_event"].get("settled_by_event_id"))
+                self.assertEqual(after_resend_after["tasks"][0]["waiting_for"], "Orchestrator")
+                self.assertEqual(after_resend_after["tasks"][0]["review_gate_state"], "pending")
+                self.assertTrue(all(call.args[0]["state"] != "success" for call in post_mock.call_args_list))
+                self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(config, after_resend_after, {"review_approved"}))
                 route_mock.assert_not_called()
 
                 # 5. Stale explicit decision for A does NOT settle B.
@@ -16201,74 +16404,105 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, json.loads(path.read_text())))
                 self.assertEqual(self._tick(config, state), [])
 
-        # Part 2: ordinary in_progress card across both implicit and explicit binding for A.
-        for binding in ("implicit", "explicit"):
-            with (
-                self.subTest(card="in_progress", binding=binding),
-                tempfile.TemporaryDirectory() as directory,
-                contextlib.ExitStack() as stack,
+        # Part 2: ordinary in_progress card with explicit decision for A and flagless resends around B handover.
+        with (
+            self.subTest(card="in_progress", binding="explicit_and_flagless_resend"),
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.ExitStack() as stack,
+        ):
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="in_progress",
+                owner="Antigravity",
+                reviewer="Claude",
+            )
+            board_a = self._native("Claude", "note", "EVENT-1", "Wait A on ordinary card")
+            event_a = board_a["tasks"][0]["note_history"][-1]
+            self.assertEqual(self._tick(config, state, times=2), [])
+
+            board_b = self._native("Claude", "note", "EVENT-1", "Wait B arriving before A decision")
+            event_b = board_b["tasks"][0]["note_history"][-1]
+
+            # Explicit decision for A only.
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Decision for A only",
+                f"--event-id={event_a['event_id']}",
+                f"--event-version={event_a['event_version']}",
+            )
+            after_a = json.loads(path.read_text())
+            task_after_a = after_a["tasks"][0]
+            self.assertEqual(task_after_a["status"], "blocked")
+            self.assertEqual(task_after_a["waiting_for"], "Orchestrator")
+            for role, agent in (
+                ("owner", "Antigravity"),
+                ("helper", "Codex"),
+                ("reviewer", "Claude"),
+                ("helper", "Antigravity"),
             ):
-                config, path, state = self._enter_event_harness(
-                    stack,
-                    Path(directory),
-                    status="in_progress",
-                    owner="Antigravity",
-                    reviewer="Claude",
-                )
-                board_a = self._native("Claude", "note", "EVENT-1", "Wait A on ordinary card")
-                event_a = board_a["tasks"][0]["note_history"][-1]
-                self.assertEqual(self._tick(config, state, times=2), [])
+                self.assertFalse(supervisor.agent_can_take_task(config, agent, task_after_a, role=role, status=after_a))
 
-                board_b = self._native("Claude", "note", "EVENT-1", "Wait B arriving before A decision")
-                event_b = board_b["tasks"][0]["note_history"][-1]
+            # Flagless resend BEFORE B handover must not bind or decide B.
+            self._native("Orchestrator", "note", "EVENT-1", "Flagless resend before B handover")
+            after_pre = json.loads(path.read_text())
+            self.assertNotIn("decided_event", after_pre["tasks"][0]["note_history"][-1])
+            self.assertEqual(after_pre["tasks"][0]["status"], "blocked")
+            self.assertEqual(after_pre["tasks"][0]["waiting_for"], "Orchestrator")
 
-                decision_flags = (
-                    (f"--event-id={event_a['event_id']}", f"--event-version={event_a['event_version']}")
-                    if binding == "explicit"
-                    else ()
-                )
-                self._native("Orchestrator", "note", "EVENT-1", "Decision for A only", *decision_flags)
-                after_a = json.loads(path.read_text())
-                task_after_a = after_a["tasks"][0]
-                self.assertEqual(task_after_a["status"], "blocked")
-                self.assertEqual(task_after_a["waiting_for"], "Orchestrator")
-                for role, agent in (
-                    ("owner", "Antigravity"),
-                    ("helper", "Codex"),
-                    ("reviewer", "Claude"),
-                    ("helper", "Antigravity"),
-                ):
-                    self.assertFalse(supervisor.agent_can_take_task(config, agent, task_after_a, role=role, status=after_a))
-                # First tick hands over B once; repeat ticks do not dispatch or duplicate B.
-                self.assertEqual(self._tick(config, state, times=3), [])
-                after_b = json.loads(path.read_text())
-                self.assertEqual(
-                    after_b["tasks"][0]["review_churn_decision_event"]["event_id"],
-                    event_b["event_id"],
-                )
-                self.assertEqual(sum(h["to"] == "Orchestrator" for h in after_b["handoffs"]), 2)
-                self.assertEqual(sum(b["status"] == "open" for b in after_b["blockers"]), 1)
+            # First tick hands over B once; repeat ticks do not dispatch or duplicate B.
+            self.assertEqual(self._tick(config, state, times=3), [])
+            after_b = json.loads(path.read_text())
+            self.assertEqual(
+                after_b["tasks"][0]["review_churn_decision_event"]["event_id"],
+                event_b["event_id"],
+            )
+            self.assertEqual(sum(h["to"] == "Orchestrator" for h in after_b["handoffs"]), 2)
+            self.assertEqual(sum(b["status"] == "open" for b in after_b["blockers"]), 1)
 
-                # Stale decision for A still leaves B open and undispatched.
-                self._native(
-                    "Orchestrator",
-                    "note",
-                    "EVENT-1",
-                    "Stale A decision",
-                    f"--event-id={event_a['event_id']}",
-                    f"--event-version={event_a['event_version']}",
-                )
-                self.assertEqual(self._tick(config, state, times=2), [])
-                self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "blocked")
+            # Flagless resend AFTER B handover must not settle B or dispatch any role.
+            self._native("Orchestrator", "note", "EVENT-1", "Flagless resend after B handover")
+            after_post = json.loads(path.read_text())
+            self.assertNotIn("decided_event", after_post["tasks"][0]["note_history"][-1])
+            self.assertIsNone(after_post["tasks"][0]["review_churn_decision_event"].get("settled_by_event_id"))
+            for role, agent in (
+                ("owner", "Antigravity"),
+                ("helper", "Codex"),
+                ("reviewer", "Claude"),
+                ("helper", "Antigravity"),
+            ):
+                self.assertFalse(supervisor.agent_can_take_task(config, agent, after_post["tasks"][0], role=role, status=after_post))
+            self.assertEqual(self._tick(config, state, times=2), [])
 
-                # Deciding B releases the card and dispatches the owner exactly once.
-                self._native("Orchestrator", "note", "EVENT-1", "Decision for B; resume owner")
-                self.assertEqual(self._tick(config, state, times=3), [("antigravity", "owned_in_progress_dispatch")])
-                final = json.loads(path.read_text())
-                self.assertEqual(final["tasks"][0]["status"], "in_progress")
-                self.assertNotIn("waiting_for", final["tasks"][0])
-                self.assertTrue(all(b["status"] == "resolved" for b in final["blockers"]))
-                self.assertTrue(all(h["status"] == "done" for h in final["handoffs"] if h["to"] == "Orchestrator"))
+            # Stale decision for A still leaves B open and undispatched.
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Stale A decision",
+                f"--event-id={event_a['event_id']}",
+                f"--event-version={event_a['event_version']}",
+            )
+            self.assertEqual(self._tick(config, state, times=2), [])
+            self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "blocked")
+
+            # Explicit decision for B releases the card and dispatches the owner exactly once.
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Decision for B; resume owner",
+                f"--event-id={event_b['event_id']}",
+                f"--event-version={event_b['event_version']}",
+            )
+            self.assertEqual(self._tick(config, state, times=3), [("antigravity", "owned_in_progress_dispatch")])
+            final = json.loads(path.read_text())
+            self.assertEqual(final["tasks"][0]["status"], "in_progress")
+            self.assertNotIn("waiting_for", final["tasks"][0])
+            self.assertTrue(all(b["status"] == "resolved" for b in final["blockers"]))
+            self.assertTrue(all(h["status"] == "done" for h in final["handoffs"] if h["to"] == "Orchestrator"))
 
     def test_single_continuation_permit_preserves_independent_human_ops_blocker(self) -> None:
         """One continuation permit may bind only one provable blocker; independent Human/Ops waits stay open."""
@@ -16479,6 +16713,321 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(after["blockers"][0]["status"], "resolved")
             self.assertEqual(after["tasks"][0]["status"], "todo")
             self.assertNotIn("waiting_for", after["tasks"][0])
+
+    def test_continuation_for_blocker_a_preserves_independent_owner_note_b_and_merge_hold(self) -> None:
+        """Consuming a continuation bound to blocker A never clears an independent owner note B."""
+        import dispatch_engine
+
+        fixed_ts = "2026-12-20T05:30:00Z"
+        client_consent_msg = "等待客戶書面同意後才可繼續"
+        churn_msg = "Escalated to Human/Ops after review churn; wait for manual decision."
+
+        # Part 1: owner note B (v1) + native blocker A (v2) + continuation approved for A only.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+                review_reopen_count=4,
+                review_churn_escalated_at=fixed_ts,
+                review_churn_escalated_at_count=4,
+                task_event_version=0,
+            )
+            stack.enter_context(mock.patch.object(ai_status, "iso_now", return_value=fixed_ts))
+
+            board_note = self._native("Antigravity", "note", "EVENT-1", client_consent_msg)
+            note_b = dict(board_note["tasks"][0]["note_history"][-1])
+            board_blk = self._native("Antigravity", "blocker", "EVENT-1", churn_msg, "Human/Ops")
+            blk_a = dict(board_blk["blockers"][-1])
+            self.assertGreater(blk_a["event_version"], note_b["event_version"])
+
+            # Issue for A, expire, reject expired nonce replay, reissue with fresh nonce.
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Allow blocker A only (expired)",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-note-b-expired",
+                    f"--event-id={blk_a['event_id']}",
+                    f"--event-version={blk_a['event_version']}",
+                )
+            expired_board = json.loads(path.read_text())
+            expired_board["tasks"][0]["human_continuation_approval"]["expires_at"] = "2020-01-01T00:00:00Z"
+            path.write_text(json.dumps(expired_board))
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            with self.assertRaisesRegex(SystemExit, "already been used"):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Replay expired nonce",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-note-b-expired",
+                    f"--event-id={blk_a['event_id']}",
+                    f"--event-version={blk_a['event_version']}",
+                )
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Allow blocker A only",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-note-b-valid",
+                    f"--event-id={blk_a['event_id']}",
+                    f"--event-version={blk_a['event_version']}",
+                )
+
+            # Consume A: blocker A resolves, note B remains undecided, card stays blocked (NOT todo).
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            after = json.loads(path.read_text())
+            after_task = after["tasks"][0]
+            self.assertEqual([b["status"] for b in after["blockers"]], ["resolved"])
+            self.assertEqual(after_task["status"], "blocked")
+            self.assertEqual(after_task["waiting_for"], "Orchestrator")
+            for role, agent in (
+                ("owner", "Antigravity"),
+                ("helper", "Codex"),
+                ("reviewer", "Claude"),
+                ("helper", "Antigravity"),
+            ):
+                self.assertFalse(supervisor.agent_can_take_task(config, agent, after_task, role=role, status=after))
+
+            # Next tick hands over B once; repeat ticks are idempotent with zero dispatch.
+            self.assertEqual(self._tick(config, state, times=3), [])
+            handed = json.loads(path.read_text())
+            self.assertEqual(handed["tasks"][0]["review_churn_decision_event"]["event_id"], note_b["event_id"])
+            self.assertEqual(handed["tasks"][0]["review_churn_decision_event"]["event_version"], note_b["event_version"])
+            self.assertEqual(sum(h["to"] == "Orchestrator" for h in handed["handoffs"]), 1)
+
+            # Consumed nonce remains permanently recorded as used and cannot be reused.
+            self.assertTrue(ai_status._continuation_approval_nonce_in_use(handed, "nonce-note-b-valid"))
+            with self.assertRaisesRegex(SystemExit, "not waiting for Human/Ops"):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Reuse consumed nonce",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-note-b-valid",
+                )
+            with tempfile.TemporaryDirectory() as replay_dir, contextlib.ExitStack() as replay_stack:
+                _r_cfg, replay_path, _r_state = self._enter_event_harness(
+                    replay_stack,
+                    Path(replay_dir),
+                    status="blocked",
+                    owner="Antigravity",
+                    reviewer="Claude",
+                    waiting_for="Human/Ops",
+                    review_reopen_count=4,
+                    review_churn_escalated_at=fixed_ts,
+                    review_churn_escalated_at_count=4,
+                    task_event_version=1,
+                )
+                replay_board = json.loads(replay_path.read_text())
+                replay_board["human_continuation_approval_nonce_registry"] = dict(
+                    handed["human_continuation_approval_nonce_registry"]
+                )
+                replay_path.write_text(json.dumps(replay_board))
+                with self.assertRaisesRegex(SystemExit, "already been used"):
+                    self._native(
+                        "Human/Ops",
+                        "approve_continuation",
+                        "EVENT-1",
+                        "Replay consumed nonce on another Human/Ops wait",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-note-b-valid",
+                    )
+
+            # Flagless Orchestrator note does NOT settle B.
+            self._native("Orchestrator", "note", "EVENT-1", "Ordinary note while B waits")
+            self.assertNotIn("decided_event", json.loads(path.read_text())["tasks"][0]["note_history"][-1])
+            self.assertEqual(self._tick(config, state, times=2), [])
+            self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "blocked")
+
+            # Explicit decision for B settles B and dispatches owner exactly once.
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Client written consent verified; resume",
+                f"--event-id={note_b['event_id']}",
+                f"--event-version={note_b['event_version']}",
+            )
+            self.assertEqual(self._tick(config, state, times=3), [("antigravity", "owned_in_progress_dispatch")])
+            final = json.loads(path.read_text())
+            self.assertEqual(final["tasks"][0]["status"], "in_progress")
+            self.assertNotIn("waiting_for", final["tasks"][0])
+
+        # Part 2: review_approved card (unrouted / queued / armed) with consumed continuation for A + owner note B.
+        approved_sha = "e" * 40
+        source_base = "f" * 40
+        real_reconcile = ai_status.reconcile_status_check_outbox
+        real_advance = dispatch_engine.advance_approved_prs_to_merge
+        for mode in ("unrouted", "queued", "armed"):
+            with (
+                self.subTest(card="review_approved", mode=mode),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                overrides = {
+                    "status": "review_approved",
+                    "owner": "Antigravity",
+                    "reviewer": "Claude",
+                    "approved_head": approved_sha,
+                    "pr_number": 1950,
+                    "review_gate_sha": approved_sha,
+                    "review_gate_state": "success",
+                    "review_gate_target": {
+                        "repo_slug": "alfloop-dev/odayplus",
+                        "sha": approved_sha,
+                        "context": "task-review-gate",
+                    },
+                    **(
+                        {}
+                        if mode == "unrouted"
+                        else {
+                            "merge_route": {
+                                "head": approved_sha,
+                                "route": mode,
+                                "pr_number": 1950,
+                                "at": fixed_ts,
+                                "attempts": 1,
+                            }
+                        }
+                    ),
+                    "review_submission": {
+                        "pr_number": 1950,
+                        "pr_url": "https://example.invalid/pr/1950",
+                        "branch": "task/EVENT-1",
+                        "base_branch": "dev",
+                        "remote_sha": approved_sha,
+                        "source_base": source_base,
+                        "source_head": approved_sha,
+                        "source_authors": ["Antigravity"],
+                        "submitted_by": "Antigravity",
+                        "ci_status": "success",
+                    },
+                    "task_event_version": 2,
+                    "note_history": [
+                        {
+                            "event_schema_version": 1,
+                            "event_id": "7" * 32,
+                            "event_version": 1,
+                            "ts": fixed_ts,
+                            "agent": "Antigravity",
+                            "type": "note",
+                            "task_id": "EVENT-1",
+                            "message": client_consent_msg,
+                        }
+                    ],
+                    "human_continuation_approval_history": [
+                        {
+                            "approval_id": "apr-a-consumed",
+                            "approval_type": "human_ops_continuation",
+                            "status": "consumed",
+                            "task_id": "EVENT-1",
+                            "task_scope": "EVENT-1",
+                            "scope": {"task_id": "EVENT-1"},
+                            "reason": "Allow blocker A only",
+                            "issued_by": "Human/Ops",
+                            "issued_at": fixed_ts,
+                            "consumed_at": fixed_ts,
+                            "consumed_by": "Orchestrator",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "nonce": f"nonce-ra-cont-{mode}",
+                            "review_reopen_count": 4,
+                            "review_churn_escalated_at_count": 4,
+                            "task_event_version": 2,
+                            "consumed_task_event_version": 2,
+                            "covered_blocker_refs": [
+                                {"event_schema_version": 1, "event_id": "8" * 32, "event_version": 2}
+                            ],
+                            "covered_reopen_refs": [],
+                        }
+                    ],
+                }
+                config, path, state = self._enter_event_harness(stack, Path(directory), **overrides)
+                stack.enter_context(mock.patch.object(ai_status, "reconcile_status_check_outbox", side_effect=real_reconcile))
+                stack.enter_context(mock.patch.object(dispatch_engine, "advance_approved_prs_to_merge", side_effect=real_advance))
+                stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value=approved_sha))
+                stack.enter_context(mock.patch.object(supervisor.runtime_ai_status, "resolve_task_sha", return_value=approved_sha))
+                stack.enter_context(mock.patch.object(supervisor.runtime_ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
+                stack.enter_context(mock.patch.object(ai_status, "task_repository_slug_safe", return_value="alfloop-dev/odayplus"))
+                route_mock = stack.enter_context(
+                    mock.patch.object(dispatch_engine, "route_approved_pr_to_merge", return_value=("queued", "re-admitted"))
+                )
+                post_mock = stack.enter_context(
+                    mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(True, ""))
+                )
+                pr_node = {
+                    "id": "PR_NODE_1950",
+                    "state": "OPEN",
+                    "merged": False,
+                    "isInMergeQueue": mode == "queued",
+                    "mergeQueueEntry": {"id": "MQE_1"} if mode == "queued" else None,
+                    "autoMergeRequest": {"enabledAt": fixed_ts} if mode == "armed" else None,
+                }
+                pr_unscheduled = {
+                    "id": "PR_NODE_1950",
+                    "state": "OPEN",
+                    "merged": False,
+                    "isInMergeQueue": False,
+                    "mergeQueueEntry": None,
+                    "autoMergeRequest": None,
+                }
+                fetch_mock = stack.enter_context(
+                    mock.patch.object(ai_status, "fetch_pr_scheduled_merge_state", return_value=(pr_node, ""))
+                )
+                dequeue_mock = stack.enter_context(mock.patch.object(ai_status, "dequeue_pr_from_merge_queue", return_value=(True, "")))
+                disable_mock = stack.enter_context(mock.patch.object(ai_status, "disable_pr_auto_merge", return_value=(True, "")))
+
+                board_now = json.loads(path.read_text())
+                hold_reason = ai_status.task_review_gate_obligation_hold_reason(board_now["tasks"][0], state=board_now)
+                self.assertIsNotNone(hold_reason)
+                self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(config, board_now, {"review_approved"}))
+                route_mock.assert_not_called()
+
+                # Sync halts scheduled merge & sets gate pending without clearing approved_head.
+                self._native("Orchestrator", "sync")
+                held_board = json.loads(path.read_text())
+                self.assertEqual(held_board["tasks"][0]["review_gate_state"], "pending")
+                self.assertEqual(held_board["tasks"][0]["approved_head"], approved_sha)
+                if mode == "queued":
+                    dequeue_mock.assert_called_once_with("PR_NODE_1950")
+                elif mode == "armed":
+                    disable_mock.assert_called_once_with("PR_NODE_1950")
+                self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(config, held_board, {"review_approved"}))
+                route_mock.assert_not_called()
+
+                # Flagless Orchestrator note never clears note B or resumes merge.
+                post_mock.reset_mock()
+                fetch_mock.return_value = (pr_unscheduled, "")
+                self._native("Orchestrator", "note", "EVENT-1", "Ordinary note; do not clear B")
+                self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(config, json.loads(path.read_text()), {"review_approved"}))
+                route_mock.assert_not_called()
+
+                # Explicit decision for note B restores gate success and admits merge exactly once.
+                post_mock.reset_mock()
+                self._native(
+                    "Orchestrator",
+                    "note",
+                    "EVENT-1",
+                    "Client consent verified; resume merge",
+                    f"--event-id={'7' * 32}",
+                    "--event-version=1",
+                )
+                resumed = json.loads(path.read_text())
+                self.assertEqual(resumed["tasks"][0]["review_gate_state"], "success")
+                self.assertEqual(resumed["tasks"][0]["approved_head"], approved_sha)
+                self.assertEqual(post_mock.call_args.args[0]["state"], "success")
+                self.assertTrue(dispatch_engine.advance_approved_prs_to_merge(config, resumed, {"review_approved"}))
+                route_mock.assert_called_once()
 
     def test_reassign_tasks_after_review_churn_ignores_non_eligible_and_blocked_statuses(self) -> None:
         for task_status, include_blocked_in_eligible in (
@@ -19622,10 +20171,17 @@ class PruneOrphanWorktreesTests(unittest.TestCase):
             "resolve_worker_base",
             return_value=(mock.Mock(sha="a" * 40, remote_ref="origin/dev"), None),
         )
+        self._status_patcher = mock.patch.object(
+            supervisor,
+            "load_status",
+            return_value={"tasks": []},
+        )
         self._registry_patcher.start()
         self._base_patcher.start()
+        self._status_patcher.start()
         self.addCleanup(self._registry_patcher.stop)
         self.addCleanup(self._base_patcher.stop)
+        self.addCleanup(self._status_patcher.stop)
 
     # The shared protected body domain proof that precedes status
     # (worktree_cleanliness.protected_body_checkout_refusal), answered with
@@ -19921,6 +20477,89 @@ class PruneOrphanWorktreesTests(unittest.TestCase):
         ):
             result = supervisor.prune_orphan_worktrees(config, state)
         self.assertFalse(result)
+
+    def test_refuses_clean_merged_orphan_when_board_is_unreadable_or_malformed(self) -> None:
+        base = Path("/tmp/wt").resolve()
+        record_path = str(base / "task-x")
+        records = [{"worktree": record_path, "branch": "refs/heads/task/X"}]
+        merged_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="  task/X\n", stderr="")
+        runs = {("git", "branch", "--merged"): merged_proc}
+        for label, patch_kwargs in (
+            ("missing_tasks", {"return_value": {}}),
+            ("os_error", {"side_effect": OSError("unreadable board")}),
+        ):
+            with self.subTest(case=label):
+                config = {"worker_worktree_housekeeping": {"enabled": True, "tick_interval_seconds": 0}}
+                state: dict = {}
+                with (
+                    mock.patch.object(supervisor, "load_status", **patch_kwargs),
+                    mock.patch.object(supervisor, "worker_worktree_settings", return_value={"enabled": True, "root_configured": True, "git_network_timeout_seconds": 30}),
+                    mock.patch.object(supervisor, "_worker_worktree_base_root", return_value=base),
+                    mock.patch.object(supervisor, "config_path", return_value=Path("/repo/ai-status.json")),
+                    mock.patch.object(supervisor, "_scan_process_paths_in_root", return_value=set()),
+                    mock.patch.object(supervisor, "_git_ref_exists", side_effect=lambda _root, ref: ref == "origin/dev"),
+                    mock.patch.object(supervisor, "_git_worktree_records", return_value=records),
+                    mock.patch.object(Path, "exists", return_value=True),
+                    mock.patch.object(supervisor.subprocess, "run", side_effect=self._stub_subprocess_run(runs)),
+                ):
+                    self.assertFalse(supervisor.prune_orphan_worktrees(config, state))
+                self.assertEqual(
+                    state["worker_worktree_housekeeping"]["last_scan"]["skipped"],
+                    {"protected_metadata_refused": 1},
+                )
+
+    def test_refuses_clean_merged_orphan_when_metadata_is_unreadable(self) -> None:
+        base = Path("/tmp/wt").resolve()
+        record_path = str(base / "task-x")
+        records = [{"worktree": record_path, "branch": "refs/heads/task/X"}]
+        merged_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="  task/X\n", stderr="")
+
+        def unreadable_metadata_run(cmd, *args, **kwargs):
+            cmd_tuple = tuple(str(c) for c in cmd)
+            if cmd_tuple in self._DOMAIN_METADATA and kwargs.get("cwd") is not None:
+                return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: unreadable index")
+            if cmd_tuple[:3] == ("git", "branch", "--merged"):
+                return merged_proc
+            raise AssertionError(f"unexpected subprocess.run call: {cmd_tuple}")
+
+        config = {"worker_worktree_housekeeping": {"enabled": True, "tick_interval_seconds": 0}}
+        state: dict = {}
+        with (
+            mock.patch.object(supervisor, "worker_worktree_settings", return_value={"enabled": True, "root_configured": True, "git_network_timeout_seconds": 30}),
+            mock.patch.object(supervisor, "_worker_worktree_base_root", return_value=base),
+            mock.patch.object(supervisor, "config_path", return_value=Path("/repo/ai-status.json")),
+            mock.patch.object(supervisor, "_scan_process_paths_in_root", return_value=set()),
+            mock.patch.object(supervisor, "_git_ref_exists", side_effect=lambda _root, ref: ref == "origin/dev"),
+            mock.patch.object(supervisor, "_git_worktree_records", return_value=records),
+            mock.patch.object(Path, "exists", return_value=True),
+            mock.patch.object(supervisor.subprocess, "run", side_effect=unreadable_metadata_run),
+        ):
+            self.assertFalse(supervisor.prune_orphan_worktrees(config, state))
+        self.assertEqual(
+            state["worker_worktree_housekeeping"]["last_scan"]["skipped"],
+            {"protected_metadata_refused": 1},
+        )
+
+        # Unreadable/corrupt archive protection record also fails closed without removing the worktree.
+        import worker_workspace
+
+        state2: dict = {}
+        with (
+            mock.patch.object(worker_workspace, "_worktree_protection_record", side_effect=ValueError("archive holds no usable task")),
+            mock.patch.object(supervisor, "worker_worktree_settings", return_value={"enabled": True, "root_configured": True, "git_network_timeout_seconds": 30}),
+            mock.patch.object(supervisor, "_worker_worktree_base_root", return_value=base),
+            mock.patch.object(supervisor, "config_path", return_value=Path("/repo/ai-status.json")),
+            mock.patch.object(supervisor, "_scan_process_paths_in_root", return_value=set()),
+            mock.patch.object(supervisor, "_git_ref_exists", side_effect=lambda _root, ref: ref == "origin/dev"),
+            mock.patch.object(supervisor, "_git_worktree_records", return_value=records),
+            mock.patch.object(Path, "exists", return_value=True),
+            mock.patch.object(supervisor.subprocess, "run", side_effect=self._stub_subprocess_run({("git", "branch", "--merged"): merged_proc})),
+        ):
+            self.assertFalse(supervisor.prune_orphan_worktrees(config, state2))
+        self.assertEqual(
+            state2["worker_worktree_housekeeping"]["last_scan"]["skipped"],
+            {"protected_metadata_refused": 1},
+        )
 
 
 class PruneOrphanWorktreeAccountingTests(PruneOrphanWorktreesTests):

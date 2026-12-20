@@ -3626,61 +3626,6 @@ def _review_or_finalize_statuses(config: dict[str, Any]) -> set[str]:
     return statuses
 
 
-def _consumed_continuation_boundary(
-    task: dict[str, Any],
-    task_id: str,
-    approval: dict[str, Any],
-) -> tuple[str, int | None] | None:
-    """Return ``(issued_at, covered_version)`` for a verifiable consumed continuation.
-
-    Approvals signed with ``task_event_version`` prove the exact monotonic
-    per-task event boundary at issuance (and consumption). Legacy records that
-    lack ``task_event_version`` yield ``covered_version=None`` so callers fall
-    back to strictly-earlier timestamp proof only.
-    """
-    if str(approval.get("status") or "").strip().lower() != "consumed":
-        return None
-    if str(approval.get("task_id") or "").strip() != task_id:
-        return None
-    if "task_scope" in approval and str(approval.get("task_scope") or "").strip() != task_id:
-        return None
-    if "scope" in approval:
-        scope = approval.get("scope")
-        scoped_task_id = scope.get("task_id") if isinstance(scope, dict) else scope
-        if str(scoped_task_id or "").strip() != task_id:
-            return None
-    if approval.get("issued_by") != "Human/Ops":
-        return None
-    issued_at = str(approval.get("issued_at") or "").strip()
-    if parse_iso_timestamp(issued_at) is None:
-        return None
-    consumed_at = approval.get("consumed_at")
-    if consumed_at:
-        if parse_iso_timestamp(str(consumed_at).strip()) is None or _later_than(issued_at, consumed_at):
-            return None
-    expires_at = approval.get("expires_at")
-    if expires_at:
-        if parse_iso_timestamp(str(expires_at).strip()) is None or not _later_than(expires_at, issued_at):
-            return None
-        if consumed_at and not _later_than(expires_at, consumed_at):
-            return None
-    if "nonce" in approval and not runtime_ai_status._continuation_approval_nonce_is_valid(approval.get("nonce")):
-        return None
-    if "task_event_version" in approval:
-        issued_ver = approval.get("task_event_version")
-        if type(issued_ver) is not int or issued_ver < 0:
-            return None
-        if "consumed_task_event_version" in approval:
-            consumed_ver = approval.get("consumed_task_event_version")
-            if type(consumed_ver) is not int or consumed_ver < 0 or consumed_ver != issued_ver:
-                return None
-        current_ver = task.get("task_event_version")
-        if type(current_ver) is int and current_ver >= 0 and issued_ver > current_ver:
-            return None
-        return issued_at, issued_ver
-    return issued_at, None
-
-
 def _task_event(task_id: str, kind: str, entry: dict[str, Any]) -> _TaskEvent:
     version = entry.get("event_version")
     event_id = str(entry.get("event_id") or "").strip()
@@ -3894,11 +3839,16 @@ def _undecided_task_event(
         notes.append(note_event)
     coverage = runtime_ai_status.task_orchestrator_decision_coverage(task, task_id)
     events = [event for event in notes if event.agent != "Orchestrator"]
-    events += [
-        event
-        for entry in _dict_entries(task.get("review_reopen_history"))
-        if (event := _task_event(task_id, "reopen", entry)).version
-    ]
+    reopen_meta: dict[tuple[str, int], tuple[bool, int]] = {}
+    for entry in _dict_entries(task.get("review_reopen_history")):
+        event = _task_event(task_id, "reopen", entry)
+        if not event.version:
+            continue
+        events.append(event)
+        reopen_meta[(event.event_id, event.version)] = (
+            _is_substantive_reopen(entry),
+            _nonnegative_int(entry.get("count")),
+        )
     # The reviewer's routing handoff repeats the reopen reference. It matters
     # only when the task's own history no longer carries that event.
     board = _board_snapshot_for_task_gates(config, task=task, status=status)
@@ -3913,15 +3863,18 @@ def _undecided_task_event(
         )
     if not isinstance(board, dict):
         board = {}
+    reopen_count = substantive_review_reopen_count(task)
     known_ids = {event.event_id for event in events if event.event_id}
-    events += [
-        event
-        for entry in _dict_entries(board.get("handoffs"))
-        if str(entry.get("task_id") or "").strip() == task_id
-        and str(entry.get("to") or "").strip() != "Orchestrator"
-        and (event := _task_event(task_id, "reopen", entry)).version
-        and event.event_id not in known_ids
-    ]
+    for entry in _dict_entries(board.get("handoffs")):
+        if str(entry.get("task_id") or "").strip() != task_id:
+            continue
+        if str(entry.get("to") or "").strip() == "Orchestrator":
+            continue
+        event = _task_event(task_id, "reopen", entry)
+        if not event.version or event.event_id in known_ids:
+            continue
+        events.append(event)
+        reopen_meta[(event.event_id, event.version)] = (True, reopen_count)
     handed_over = task.get("review_churn_decision_event")
     if not isinstance(handed_over, dict) or str(handed_over.get("task_id") or "").strip() != task_id:
         handed_over = {}
@@ -3929,7 +3882,6 @@ def _undecided_task_event(
         normalize_agent_id(str(handed_over.get(role) or "")) != normalize_agent_id(str(task.get(role) or ""))
         for role in ("owner", "reviewer")
     )
-    reopen_count = substantive_review_reopen_count(task)
     legacy = (
         _legacy_reopen_event(task, task_id, coverage=coverage, reassigned=reassigned)
         if task_status not in review_or_finalize
@@ -3939,18 +3891,23 @@ def _undecided_task_event(
         events.append(legacy)
     if not events:
         return None
-    continuations = [
-        boundary
-        for approval in _dict_entries(task.get("human_continuation_approval_history"))
-        if (boundary := _consumed_continuation_boundary(task, task_id, approval)) is not None
-    ]
+    continuation_coverage = runtime_ai_status.task_continuation_decision_coverage(task, task_id)
 
     def decided(event: _TaskEvent) -> bool:
-        for issued_at, covered_version in continuations:
-            if covered_version is not None and event.version > 0:
-                if event.version <= covered_version and not _later_than(event.at, issued_at):
-                    return True
-            elif _later_than(issued_at, event.at):
+        if event.kind == "reopen":
+            if event.version > 0:
+                is_churn, entry_count = reopen_meta.get((event.event_id, event.version), (False, 0))
+            else:
+                is_churn, entry_count = (True, reopen_count)
+            if runtime_ai_status.continuation_decision_covers_event(
+                continuation_coverage,
+                event_kind=event.kind,
+                event_id=event.event_id,
+                event_version=event.version,
+                is_churn_reopen=is_churn,
+                reopen_count=entry_count,
+                event_at=event.at,
+            ):
                 return True
         return runtime_ai_status.orchestrator_decision_covers_event(
             coverage,

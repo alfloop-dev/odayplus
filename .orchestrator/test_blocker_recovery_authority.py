@@ -66,9 +66,19 @@ def ordinary_note(status, path, message):
     native_note(status, path, message)
 
 
-def orchestrator_note(status, path, message):
+def orchestrator_note(status, path, message, *, event_id=None, event_version=None, legacy_event_id=None):
     """Record a valid Orchestrator decision note through the real note mutation."""
-    native_note(status, path, message, actor="Orchestrator")
+    extra = []
+    if event_id is not None and event_version is not None:
+        extra = [f"--event-id={event_id}", f"--event-version={event_version}"]
+    elif legacy_event_id is not None:
+        extra = [f"--legacy-event-id={legacy_event_id}"]
+    with (
+        mock.patch.object(ai_status, "current_actor_validated", return_value="Orchestrator"),
+        mock.patch.object(ai_status, "LOG_FILE", path.parent / "note.jsonl"),
+    ):
+        ai_status.command_note(status, ["AUTHORITY-001", message, *extra])
+    save(path, status)
 
 
 @contextmanager
@@ -177,6 +187,7 @@ def test_delimited_references_and_complete_agent_identities_still_recover(
         if completed_dependency else f"{owner} provider quota/worktree failure; {reference}",
     )]
     ordinary_note(status, path, f"{owner} provider handoff stale notification")
+    note_ev = status["tasks"][0]["note_history"][-1]
     state = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config) as (events, audit, launch):
         dispatch(config, owner.casefold(), state=state)
@@ -185,7 +196,13 @@ def test_delimited_references_and_complete_agent_identities_still_recover(
         assert latest["blockers"][0]["status"] == "resolved"
         assert events == []
         launch.assert_not_called()
-        orchestrator_note(latest, path, f"{owner} provider handoff verified; resume dispatch")
+        orchestrator_note(
+            latest,
+            path,
+            f"{owner} provider handoff verified; resume dispatch",
+            event_id=note_ev["event_id"],
+            event_version=note_ev["event_version"],
+        )
         dispatch(config, owner.casefold(), state=state)
         dispatch(config, owner.casefold(), state=state)
     assert len(events) == 1
@@ -232,6 +249,7 @@ def test_resolver_released_prerequisite_recovers_without_punctuation_authority(
     status["tasks"].append({"id": "UPSTREAM-001", "status": "done", "depends_on": []})
     status["blockers"] = [hard_blocker(message=f"{requirement} UPSTREAM-001{routing_suffix}")]
     ordinary_note(status, path, "Ordinary note: status corrected; provider handoff is stale")
+    note_ev = status["tasks"][0]["note_history"][-1]
     state = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config) as (events, audit, launch):
         dispatch(config, state=state)
@@ -240,7 +258,13 @@ def test_resolver_released_prerequisite_recovers_without_punctuation_authority(
         assert latest["blockers"][0]["status"] == "resolved"
         assert events == []
         launch.assert_not_called()
-        orchestrator_note(latest, path, "Upstream dependency verified; resume dispatch")
+        orchestrator_note(
+            latest,
+            path,
+            "Upstream dependency verified; resume dispatch",
+            event_id=note_ev["event_id"],
+            event_version=note_ev["event_version"],
+        )
         dispatch(config, state=state)
         dispatch(config, state=state)
     assert len(events) == 1
@@ -540,6 +564,7 @@ def test_only_registered_routing_identity_can_recover(board, name, expected):
     config["agents"]["vega-east"] = {"id": "vega-east", "display_name": "Vega42", "provider": "codex"}
     status["blockers"] = [hard_blocker(message=f"{name} provider quota failure")]
     ordinary_note(status, path, "provider handoff stale")
+    note_ev = status["tasks"][0]["note_history"][-1]
     state = {"workers": {}, "queue": {"events": {}}}
     with dispatch_boundary(config) as (events, audit, launch):
         dispatch(config, state=state)
@@ -547,7 +572,13 @@ def test_only_registered_routing_identity_can_recover(board, name, expected):
         assert latest["tasks"][0]["status"] == ("todo" if expected else "blocked")
         assert latest["blockers"][0]["status"] == ("resolved" if expected else "open")
         assert events == []
-        orchestrator_note(latest, path, "provider handoff stale")
+        orchestrator_note(
+            latest,
+            path,
+            "provider handoff stale",
+            event_id=note_ev["event_id"],
+            event_version=note_ev["event_version"],
+        )
         dispatch(config, state=state)
         dispatch(config, state=state)
     after = json.loads(path.read_text())
@@ -563,13 +594,20 @@ def test_unknown_wait_is_not_masked_before_recovery(board, source):
     record = status["blockers"][0] if source == "blocker" else status["tasks"][0]
     record["waiting_for"] = "Vega43"
     ordinary_note(status, path, "provider handoff stale")
+    note_ev = status["tasks"][0]["note_history"][-1]
     with dispatch_boundary(config) as (events, audit, launch):
         dispatch(config)
         latest = json.loads(path.read_text())
         assert latest["tasks"][0]["status"] == "blocked"
         assert latest["blockers"][0]["status"] == "open"
         assert not events
-        orchestrator_note(latest, path, "provider handoff stale")
+        orchestrator_note(
+            latest,
+            path,
+            "provider handoff stale",
+            event_id=note_ev["event_id"],
+            event_version=note_ev["event_version"],
+        )
         assert worker_failure_policy._undecided_task_event(config, latest["tasks"][0], status=latest) is None
         dispatch(config)
     after = json.loads(path.read_text())
@@ -685,8 +723,14 @@ def test_worker_note_on_recoverable_blocker_hands_over_once_and_dispatches_after
         ) == expected_ref
         assert events == []
 
-        # Record a valid Orchestrator decision and release the Orchestrator wait; Ticks 4 & 5 dispatch once.
-        orchestrator_note(waiting, path, "Verified; resume dispatch")
+        # Record a valid Orchestrator decision bound to the reviewed event; Ticks 4 & 5 dispatch once.
+        orchestrator_note(
+            waiting,
+            path,
+            "Verified; resume dispatch",
+            event_id=expected_ref[1],
+            event_version=expected_ref[2],
+        )
         decided = json.loads(path.read_text())
         decided["tasks"][0]["status"] = "todo"
         decided["tasks"][0].pop("waiting_for", None)

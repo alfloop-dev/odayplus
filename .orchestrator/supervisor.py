@@ -4515,6 +4515,10 @@ def consume_human_continuation_approvals(
         has_static_gate = bool(
             runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
         )
+        undecided_v1, has_undecided_legacy = runtime_ai_status._task_undecided_events(
+            status, task, task_id
+        )
+        has_remaining_undecided = bool(undecided_v1) or has_undecided_legacy
 
         # The existing review-churn policy uses this checkpoint to avoid
         # re-escalating the same reopen epoch on every ready-dispatch tick.
@@ -4523,16 +4527,33 @@ def consume_human_continuation_approvals(
         task["review_churn_continuation_consumed_by"] = consumed.get("issued_by")
         task.pop("helper_execution_lease", None)
         task["last_update"] = now
-        if remaining_open_blockers or remaining_non_worker_handoffs or has_static_gate:
+        if (
+            remaining_open_blockers
+            or remaining_non_worker_handoffs
+            or has_static_gate
+            or has_remaining_undecided
+        ):
             task["status"] = "blocked"
             if remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
                 task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
             elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
                 task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
-            else:
+            elif has_static_gate:
                 task["waiting_for"] = str(task.get("waiting_for") or "Human/Ops").strip() or "Human/Ops"
+            else:
+                task["waiting_for"] = "Orchestrator"
             if remaining_open_blockers and str(remaining_open_blockers[-1].get("message") or "").strip():
                 task["next"] = str(remaining_open_blockers[-1]["message"]).strip()
+            elif (
+                has_remaining_undecided
+                and not remaining_open_blockers
+                and not remaining_non_worker_handoffs
+                and not has_static_gate
+            ):
+                task["next"] = (
+                    "Human/Ops continuation approval consumed for its bound blocker; "
+                    "remaining undecided event(s) still await Orchestrator decision."
+                )
         else:
             task["status"] = "todo"
             task.pop("waiting_for", None)
