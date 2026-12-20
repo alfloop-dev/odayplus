@@ -3188,6 +3188,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         cases = (
             "valid", "same_roles", "missing_approval", "missing_submission", "missing_signer",
             "wrong_signer", "wrong_approver", "duplicate_approval", "duplicate_restore", "duplicate_handoff",
+            "ambiguous_approval", "ambiguous_restore",
             "restore_actor_is_reviewer", "restore_actor_is_author", "restore_sha", "restore_message", "restore_time",
             "same_source", "self_review", "owner_changed_back", "reviewer_changed_back", "branch_changed_back",
             "later_submission", "source_drift", "candidate_drift", "independent_handoff", "independent_blocker",
@@ -3211,8 +3212,13 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         task["last_approved_by"] = "Codex"
                     else:
                         logs[2]["agent"] = "Human/Ops"
-                elif case == "duplicate_approval":
-                    logs.insert(3, copy.deepcopy(logs[2]))
+                elif case in {"duplicate_approval", "ambiguous_approval"}:
+                    extra = copy.deepcopy(logs[2])
+                    if case == "ambiguous_approval":
+                        extra["agent"] = "Codex"
+                    logs.insert(2, extra)
+                elif case == "ambiguous_restore":
+                    logs.insert(-1, {**logs[-1], "agent": "Claude"})
                 elif case == "duplicate_restore":
                     logs.append(copy.deepcopy(logs[-1]))
                 elif case == "duplicate_handoff":

@@ -21892,10 +21892,11 @@ class WorkerReassignmentTests(unittest.TestCase):
         from test_ai_status import legacy_finalize_receipt
 
         real_advance = dispatch_engine.advance_approved_prs_to_merge
-        for rerecord, fault in ((rerecord, fault) for rerecord in (False, True)
-                                for fault in (None, "missing_approval", "duplicate_handoff", "independent_handoff", "independent_blocker")):
-            with self.subTest(rerecord=rerecord, fault=fault), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
-                receipt, logs = legacy_finalize_receipt(rerecord_roles=rerecord)
+        for history, fault in ((history, fault) for history in ("direct", "rerecorded", "restored")
+                               for fault in (None, "missing_approval", "duplicate_handoff", "independent_handoff", "independent_blocker")):
+            with self.subTest(history=history, fault=fault), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                receipt, logs = legacy_finalize_receipt(rerecord_roles=history == "rerecorded",
+                                                       restored_approval=history == "restored")
                 config, path, state = self._enter_event_harness(stack, Path(directory), **receipt["tasks"][0])
                 board = json.loads(path.read_text())
                 board["handoffs"] = receipt["handoffs"]
