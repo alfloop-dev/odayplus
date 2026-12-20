@@ -1203,8 +1203,13 @@ export type EvidencePackagePayload = {
   contents?: string[];
   dateFrom: string;
   dateTo: string;
+  decisionId?: string | null;
+  expectedDecisionVersion?: number | null;
+  expectedDocumentSha256?: string | null;
   format?: string;
   modules?: string[];
+  programLabel?: string | null;
+  reason?: string | null;
   retentionPolicy?: string | null;
   role?: string;
 };
