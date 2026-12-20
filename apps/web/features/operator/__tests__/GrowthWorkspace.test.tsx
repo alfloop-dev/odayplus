@@ -9,6 +9,7 @@ import {
   PRICEOPS_RECOMMENDATIONS,
   SEGMENTS,
 } from "../growthViewModel";
+import { fetchPriceComparison } from "../priceOpsApi";
 
 const routerPush = vi.hoisted(() => vi.fn());
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: routerPush }) }));
@@ -1393,6 +1394,49 @@ describe("GrowthWorkspace API loading", () => {
     expect(fetchMock).toHaveBeenCalledWith(
       `/api/v1/operator/growth/actions/${approved.id}/transition`,
       expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("forwards activeRoleId to all Growth read requests instead of defaulting to ops-lead", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    window.sessionStorage.clear();
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.includes("/freshness")) {
+        return new Response(JSON.stringify({ status: "LIVE", updatedAt: "2026-12-20T00:00:00Z", modelVersion: "m1" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<GrowthWorkspace basePath="/operator" searchParams={{}} activeRoleId="marketing-manager" />);
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    for (const [url, init] of fetchMock.mock.calls) {
+      expect(String(url)).toMatch(/^\/api\/v1\/operator\/growth\//);
+      const headers = new Headers((init as RequestInit | undefined)?.headers);
+      expect(headers.get("X-Operator-Role")).toBe("marketing-manager");
+    }
+  });
+
+  it("forwards roleId to PriceOps comparison requests", async () => {
+    window.sessionStorage.clear();
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({}), { status: 403 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchPriceComparison("plan-1", "item-1", "marketing-manager");
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/priceops/plans/plan-1/comparison",
+      expect.objectContaining({
+        method: "GET",
+        headers: expect.objectContaining({ "X-Operator-Role": "marketing-manager" }),
+      }),
     );
   });
 });

@@ -1689,7 +1689,7 @@ export function OperatorConsole({
             }}
           />
         ) : activeWorkspaceId === "govern" ? null : activeWorkspaceId === "growth" ? (
-          <GrowthWorkspace searchParams={searchParams} basePath="/operator" />
+          <GrowthWorkspace searchParams={searchParams} basePath="/operator" activeRoleId={activeRoleId} />
         ) : (
           <OperatorWorkspaceFallback activeRoleLabel={activeRole.label} workspace={activeWorkspace} workspaceId={activeWorkspaceId} />
         )}

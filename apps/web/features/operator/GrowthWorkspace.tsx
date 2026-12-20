@@ -180,11 +180,13 @@ export function GrowthWorkspace({
   searchParams = {},
   basePath = "/operator",
   apiData,
+  activeRoleId,
 }: {
   searchParams?: SearchParams;
   basePath?: string;
   /** Optional pre-fetched API data. Client loading is used when omitted. */
   apiData?: GrowthApiData;
+  activeRoleId?: string | null;
 }) {
   const fixturesAllowed = operatorFixturesAllowed();
   const segmentId = readParam(searchParams.segment);
@@ -228,7 +230,7 @@ export function GrowthWorkspace({
 
     void fetchGrowthApiData(
       { segmentId },
-      { allowFixtureFallback: fixturesAllowed },
+      { allowFixtureFallback: fixturesAllowed, roleId: activeRoleId },
     ).then((result) => {
       if (cancelled) return;
       setResolvedApiData(result);
@@ -240,7 +242,7 @@ export function GrowthWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [apiData, fixturesAllowed, growthReloadToken, segmentId]);
+  }, [activeRoleId, apiData, fixturesAllowed, growthReloadToken, segmentId]);
 
   if (
     !fixturesAllowed &&
@@ -374,6 +376,7 @@ export function GrowthWorkspace({
           </section>
         ) : activeTab === "priceops" ? (
           <RecommendationSection
+            activeRoleId={activeRoleId}
             recommendations={vm.recommendations}
             selectedRecId={priceRecId}
             segments={vm.segments}
@@ -385,6 +388,7 @@ export function GrowthWorkspace({
           </section>
         ) : (
           <CampaignWorkbench
+            activeRoleId={activeRoleId}
             canCreateDraft={canCreateDraft}
             items={vm.items}
             selected={vm.selectedItem}
@@ -402,6 +406,7 @@ export function GrowthWorkspace({
 
       {!canCreateDraft ? null : builderKind ? (
         <GrowthBuilderModal
+          activeRoleId={activeRoleId}
           key={JSON.stringify([
             vm.dataSource,
             builderKind,
@@ -421,6 +426,7 @@ export function GrowthWorkspace({
         />
       ) : vm.draftRecommendation ? (
         <GrowthBuilderModal
+          activeRoleId={activeRoleId}
           key={JSON.stringify(["draft", vm.dataSource, vm.draftRecommendation.id, vm.draftRecommendation.segmentId])}
           initialForm={formFromRecommendation(vm.draftRecommendation)}
           closeHref={href({ builder: undefined, draft: undefined })}
@@ -539,11 +545,13 @@ function SegmentSection({
 
 /** PriceOps tab — pricing recommendation table and interactive simulation workbench. */
 function RecommendationSection({
+  activeRoleId,
   recommendations,
   selectedRecId,
   segments,
   href,
 }: {
+  activeRoleId?: string | null;
   recommendations: PriceOpsRecommendation[];
   selectedRecId?: string;
   segments: GrowthSegment[];
@@ -639,7 +647,7 @@ function RecommendationSection({
 
       {selectedRec ? (
         <PriceOpsWorkbench key={`${selectedRec.id}:${selectedRec.planId}:${selectedRec.itemId}`}
-          recommendation={selectedRec} segmentName={segmentName(selectedRec.segmentId)} />
+          activeRoleId={activeRoleId} recommendation={selectedRec} segmentName={segmentName(selectedRec.segmentId)} />
       ) : selectedRecId ? <p role="status" data-testid="priceops-selection-unavailable">指定定價建議未取得，請從清單重新選取。</p> : null}
 
       <p className={g.tabNote}>
@@ -655,6 +663,7 @@ function RecommendationSection({
  * lifecycle detail panel for the selected action.
  */
 function CampaignWorkbench({
+  activeRoleId,
   canCreateDraft,
   items,
   selected,
@@ -667,6 +676,7 @@ function CampaignWorkbench({
   href,
   governHref,
 }: {
+  activeRoleId?: string | null;
   canCreateDraft: boolean;
   items: GrowthItem[];
   selected: GrowthItem | null;
@@ -812,6 +822,7 @@ function CampaignWorkbench({
       {/* Sticky lifecycle detail */}
       {selected ? (
         <GrowthActionDetail
+          activeRoleId={activeRoleId}
           key={selected.id}
           item={selected}
           recommendation={recommendationFor(selected)}
@@ -831,12 +842,14 @@ function CampaignWorkbench({
 }
 
 function GrowthActionDetail({
+  activeRoleId,
   item,
   recommendation,
   segmentName,
   href,
   governHref,
 }: {
+  activeRoleId?: string | null;
   item: GrowthItem;
   recommendation?: PriceOpsRecommendation;
   segmentName: (id: string) => string;
@@ -951,6 +964,7 @@ function GrowthActionDetail({
 
       {status === "DRAFT" || status === "PENDING_APPROVAL" ? (
         <ApprovalFlowPanel
+          activeRoleId={activeRoleId}
           item={currentItem}
           governHref={governHref}
           onStatusChange={setStatus}
@@ -958,12 +972,13 @@ function GrowthActionDetail({
       ) : null}
       {["APPROVED", "SCHEDULED", "RUNNING", "EXECUTED", "OBSERVING"].includes(status) ? (
         <LifecycleTransitionPanel
+          activeRoleId={activeRoleId}
           item={currentItem}
           onStatusChange={setStatus}
         />
       ) : null}
       {["OUTCOME_READY", "INEFFECTIVE", "CLOSED"].includes(status) ? (
-        <CloseoutPanel key={currentItem.id} item={currentItem} gate={gate} href={href} />
+        <CloseoutPanel activeRoleId={activeRoleId} key={currentItem.id} item={currentItem} gate={gate} href={href} />
       ) : null}
 
       <div data-testid="growth-item-audit">
@@ -995,10 +1010,12 @@ function GrowthActionDetail({
  * state to APPROVED, rejecting returns it to DRAFT.
  */
 function ApprovalFlowPanel({
+  activeRoleId,
   item,
   governHref,
   onStatusChange,
 }: {
+  activeRoleId?: string | null;
   item: GrowthItem;
   governHref: string;
   onStatusChange: (status: GrowthStatus) => void;
@@ -1023,7 +1040,7 @@ function ApprovalFlowPanel({
     busyRef.current = true;
     setBusy(true);
     setApiError(null);
-    const result = await submitGrowthForApproval({ actionId: item.id, idempotencyKey: submitKey.current });
+    const result = await submitGrowthForApproval({ actionId: item.id, idempotencyKey: submitKey.current, roleId: activeRoleId });
     if (!mountedRef.current) return;
     busyRef.current = false;
     setBusy(false);
@@ -1074,9 +1091,11 @@ function ApprovalFlowPanel({
 }
 
 function LifecycleTransitionPanel({
+  activeRoleId,
   item,
   onStatusChange,
 }: {
+  activeRoleId?: string | null;
   item: GrowthItem;
   onStatusChange: (status: GrowthStatus) => void;
 }) {
@@ -1104,6 +1123,7 @@ function LifecycleTransitionPanel({
       actionId: item.id,
       targetStatus: transition.target,
       idempotencyKey: intentRef.current.key,
+      roleId: activeRoleId,
     });
     if (!mountedRef.current) return;
     busyRef.current = false;
@@ -1137,10 +1157,12 @@ function LifecycleTransitionPanel({
 }
 
 function CloseoutPanel({
+  activeRoleId,
   item,
   gate,
   href,
 }: {
+  activeRoleId?: string | null;
   item: GrowthItem;
   gate: CloseoutGate;
   href: (o: Record<string, string | undefined>) => string;
@@ -1171,7 +1193,7 @@ function CloseoutPanel({
       intent.current = { signature, key: newIdempotencyKey() };
     }
     try {
-      const result = await writeGrowthOutcome({ ...request, idempotencyKey: intent.current.key });
+      const result = await writeGrowthOutcome({ ...request, idempotencyKey: intent.current.key, roleId: activeRoleId });
       if (result === null) {
         setApiError("暫時無法確認提交結果，請保留理由並重試相同判斷。");
         return;
@@ -1304,9 +1326,11 @@ const CHANNEL_OPTIONS = ["LINE 推播", "App 首頁", "店內告示", "店內告
  * creates a Govern item and advances the Growth state.
  */
 function GrowthBuilderModal({
+  activeRoleId,
   initialForm,
   closeHref,
 }: {
+  activeRoleId?: string | null;
   initialForm: GrowthBuilderForm;
   closeHref: string;
 }) {
@@ -1352,6 +1376,7 @@ function GrowthBuilderModal({
       observationWindow: form.observationWindow,
       channel: form.channel,
       budget: parseInt(form.budget, 10) || 0,
+      roleId: activeRoleId,
     });
     setChecking(false);
     if (result) {
@@ -1396,7 +1421,7 @@ function GrowthBuilderModal({
     if (!intentRef.current || (!createdDraft && intentRef.current.signature !== signature)) {
       intentRef.current = { signature, createKey: newIdempotencyKey(), submitKey: newIdempotencyKey() };
     }
-    const created = createdDraft ?? await createGrowthDraft({ ...payload, idempotencyKey: intentRef.current.createKey });
+    const created = createdDraft ?? await createGrowthDraft({ ...payload, idempotencyKey: intentRef.current.createKey, roleId: activeRoleId });
     if (!created) {
       if (!mountedRef.current) return;
       setApiError("尚未確認草稿建立結果。輸入已保留，請重試相同內容以核對結果。");
@@ -1408,7 +1433,7 @@ function GrowthBuilderModal({
     if (sendForApproval) {
       // The operator already authorized create-and-submit; leaving the dialog
       // neither cancels the submit nor rolls back the acknowledged create.
-      const submitted = await submitGrowthForApproval({ actionId: created.id, idempotencyKey: intentRef.current.submitKey });
+      const submitted = await submitGrowthForApproval({ actionId: created.id, idempotencyKey: intentRef.current.submitKey, roleId: activeRoleId });
       if (!mountedRef.current) return;
       if (!submitted) {
         setApiError(`草稿 ${created.id} 已建立，但送審尚未確認。可重試送核准，或保留此草稿稍後處理。`);
