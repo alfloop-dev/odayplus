@@ -744,6 +744,8 @@ test.describe("Operator shared header layout", () => {
     ];
     const allRowTestIds = offlineIntakes.map((row) => `intake-inbox-row-${row.id}`);
     const observedQueries: Array<{ intakeStage: string | null; selectedHeatZoneId: string | null }> = [];
+    let delayedEmptyStage: string | null = null;
+    const delayedEmptyMs = 150;
     await page.route(/\/api\/v1\/operator\/network-listings\/intake(\?.*)?$/, async (route) => {
       if (route.request().method() !== "GET") {
         await route.continue();
@@ -759,6 +761,28 @@ test.describe("Operator shared header layout", () => {
         intakeStage,
         selectedHeatZoneId: params.get("selectedHeatZoneId"),
       });
+      if (delayedEmptyStage !== null && intakeStage === delayedEmptyStage) {
+        await new Promise((resolve) => setTimeout(resolve, delayedEmptyMs));
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            items: [],
+            total: 0,
+            page: 1,
+            pageSize: 10,
+            counts: {
+              needsReview: offlineIntakes.filter((item) => item.stage === "NEEDS_REVIEW").length,
+              awaitingEntry: 0,
+              processing: 0,
+              blocked: offlineIntakes.filter((item) => item.stage === "QUARANTINED").length,
+              ready: offlineIntakes.filter((item) => item.stage === "READY").length,
+            },
+            evidenceState: "complete",
+          }),
+        });
+        return;
+      }
       const items = offlineIntakes.filter((item) => {
         if (intakeStage && item.stage !== intakeStage) return false;
         if (intakeMethod && item.intakeMethod !== intakeMethod) return false;
@@ -812,18 +836,50 @@ test.describe("Operator shared header layout", () => {
       screenshotsByteIdentical: boolean;
     }> = {};
 
+    const waitForIntakeGet = (expectedStage: string) =>
+      page.waitForResponse((response) => {
+        if (response.request().method() !== "GET") return false;
+        const url = new URL(response.url());
+        if (url.pathname !== "/api/v1/operator/network-listings/intake") return false;
+        return (url.searchParams.get("intakeStage") ?? "") === expectedStage;
+      });
+
+    const readIntakeTableRowIds = () =>
+      page.evaluate(() => {
+        const table = document.querySelector('[data-testid="intake-table"]');
+        if (!table) return null;
+        return Array.from(
+          table.querySelectorAll('[data-testid^="intake-inbox-row-"]'),
+        ).map((el) => el.getAttribute("data-testid") ?? "");
+      });
+
+    const assertStageFilterRow = async (
+      rowId: string,
+      expectedStageLabel: string,
+      timeout?: number,
+    ) => {
+      const rowTestId = `intake-inbox-row-${rowId}`;
+      await expect
+        .poll(readIntakeTableRowIds, timeout ? { timeout } : undefined)
+        .toEqual([rowTestId]);
+      await expect(page.getByTestId(rowTestId)).toBeVisible(timeout ? { timeout } : undefined);
+      await expect(page.getByTestId(`intake-row-stage-${rowId}`)).toHaveText(
+        expectedStageLabel,
+        timeout ? { timeout } : undefined,
+      );
+    };
+
     for (const width of [390, 1024, 1440] as const) {
       await page.setViewportSize({ width, height: 900 });
       const snapshots: Partial<Record<"radar" | "listings", AliasSnapshot>> = {};
       for (const routeTab of ["radar", "listings"] as const) {
-        const intakeResponse = page.waitForResponse((response) =>
-          response.request().method() === "GET"
-          && new URL(response.url()).pathname === "/api/v1/operator/network-listings/intake");
+        const intakeResponse = waitForIntakeGet("");
         const networkResponse = page.waitForResponse((response) =>
           response.request().method() === "GET"
           && new URL(response.url()).pathname === "/api/v1/operator/network-listings");
         await page.goto(`/operator?ws=network&tab=${routeTab}`);
-        await Promise.all([intakeResponse, networkResponse]);
+        const [initialIntakeResp] = await Promise.all([intakeResponse, networkResponse]);
+        expect(initialIntakeResp.status()).toBe(200);
         const tab = page.getByTestId("network-tab-1");
         const panel = page.getByTestId("network-panel-listings");
         const inbox = page.getByTestId("intake-inbox-view");
@@ -834,6 +890,7 @@ test.describe("Operator shared header layout", () => {
         await expect(tab).toContainText("Listing Radar");
         await expect(panel).toHaveAttribute("data-screen-label", "Network 物件雷達");
         await expect(inbox).toHaveAttribute("data-screen-label", "Listing Inbox 收件匣");
+        await expect.poll(readIntakeTableRowIds, { timeout: 30_000 }).toEqual(allRowTestIds);
         for (const testId of allRowTestIds) {
           await expect(page.getByTestId(testId)).toBeVisible({ timeout: 30_000 });
         }
@@ -857,18 +914,20 @@ test.describe("Operator shared header layout", () => {
         const screenshotSha256 = createHash("sha256").update(screenshot).digest("hex");
 
         const stageSelect = page.getByTestId("intake-filter-stage");
+        const needsReviewResponse = waitForIntakeGet("NEEDS_REVIEW");
         await stageSelect.selectOption("NEEDS_REVIEW");
-        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-REVIEW-1")).toBeVisible();
-        await expect(page.getByTestId("intake-row-stage-IN-OFFLINE-REVIEW-1")).toHaveText("待人工覆核");
-        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-READY-2")).toHaveCount(0);
-        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-QUARANTINED-3")).toHaveCount(0);
+        expect((await needsReviewResponse).status()).toBe(200);
+        await assertStageFilterRow("IN-OFFLINE-REVIEW-1", "待人工覆核");
         const filteredNeedsReviewUrl = new URL(page.url());
         expect(filteredNeedsReviewUrl.searchParams.get("ws")).toBe("network");
         expect(filteredNeedsReviewUrl.searchParams.get("tab")).toBe(routeTab);
         expect(filteredNeedsReviewUrl.searchParams.get("intakeStage")).toBe("NEEDS_REVIEW");
         await expect(tab).toHaveAttribute("aria-selected", "true");
 
+        const clearResponse = waitForIntakeGet("");
         await stageSelect.selectOption("");
+        expect((await clearResponse).status()).toBe(200);
+        await expect.poll(readIntakeTableRowIds).toEqual(allRowTestIds);
         for (const testId of allRowTestIds) {
           await expect(page.getByTestId(testId)).toBeVisible();
         }
@@ -877,18 +936,21 @@ test.describe("Operator shared header layout", () => {
         expect(clearedStageUrl.searchParams.get("tab")).toBe(routeTab);
         expect(clearedStageUrl.searchParams.has("intakeStage")).toBe(false);
 
+        const readyResponse = waitForIntakeGet("READY");
         await stageSelect.selectOption("READY");
-        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-READY-2")).toBeVisible();
-        await expect(page.getByTestId("intake-row-stage-IN-OFFLINE-READY-2")).toHaveText("可決策");
-        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-REVIEW-1")).toHaveCount(0);
-        await expect(page.getByTestId("intake-inbox-row-IN-OFFLINE-QUARANTINED-3")).toHaveCount(0);
+        expect((await readyResponse).status()).toBe(200);
+        await assertStageFilterRow("IN-OFFLINE-READY-2", "可決策");
         const filteredReadyUrl = new URL(page.url());
         expect(filteredReadyUrl.searchParams.get("ws")).toBe("network");
         expect(filteredReadyUrl.searchParams.get("tab")).toBe(routeTab);
         expect(filteredReadyUrl.searchParams.get("intakeStage")).toBe("READY");
+        await expect(tab).toHaveAttribute("aria-selected", "true");
 
+        const resetResponse = waitForIntakeGet("");
         await page.getByTestId("intake-filter-reset").click();
+        expect((await resetResponse).status()).toBe(200);
         await expect(stageSelect).toHaveValue("");
+        await expect.poll(readIntakeTableRowIds).toEqual(allRowTestIds);
         for (const testId of allRowTestIds) {
           await expect(page.getByTestId(testId)).toBeVisible();
         }
@@ -933,10 +995,34 @@ test.describe("Operator shared header layout", () => {
       };
     }
 
+    // Negative check: a delayed empty filtered response must not false-pass
+    // via stale 3-row DOM, loading unmount, or empty-state unmount.
+    const guardStageSelect = page.getByTestId("intake-filter-stage");
+    await expect.poll(readIntakeTableRowIds).toEqual(allRowTestIds);
+    delayedEmptyStage = "NEEDS_REVIEW";
+    try {
+      const delayedEmptyResponse = waitForIntakeGet("NEEDS_REVIEW");
+      await guardStageSelect.selectOption("NEEDS_REVIEW");
+      const [emptyResponse] = await Promise.all([
+        delayedEmptyResponse,
+        expect(assertStageFilterRow("IN-OFFLINE-REVIEW-1", "待人工覆核", 600)).rejects.toThrow(),
+      ]);
+      expect(emptyResponse.status()).toBe(200);
+      await expect(page.getByTestId("intake-inbox-empty")).toBeVisible();
+      await expect(assertStageFilterRow("IN-OFFLINE-REVIEW-1", "待人工覆核", 300)).rejects.toThrow();
+    } finally {
+      delayedEmptyStage = null;
+    }
+    const restoreAfterEmptyGuard = waitForIntakeGet("");
+    await guardStageSelect.selectOption("");
+    expect((await restoreAfterEmptyGuard).status()).toBe(200);
+    await expect.poll(readIntakeTableRowIds).toEqual(allRowTestIds);
+
     await testInfo.attach("radar-vs-listings-alias-3widths.json", {
       body: JSON.stringify({
         scope: "offline-synthetic-only",
         notRemoteVisualApproval: true,
+        delayedEmptyFilterRejected: true,
         observedQueries,
         byWidth: report,
       }, null, 2),
