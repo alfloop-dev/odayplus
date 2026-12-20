@@ -6348,8 +6348,15 @@ _WRITES = [
 def test_write_authorized_for_something_else_is_not_audited(
     journey_id: str, step: Any, change: dict[str, Any]
 ) -> None:
+    # Skip the cross-tenant 404 refusal probe on the same export route so the
+    # test exercises the actual export write's authorization audit decision.
+    when = (
+        (lambda web: any(e.get("event_type") == "audit.evidence_export.v1" for e in web.audit))
+        if (journey_id, step.name) == ("governance", "export_evidence_package")
+        else None
+    )
     web = _MisnamedDecisionWeb(
-        step.method, _route(journey_id, step), fixtures.ACTORS[journey_id][step.actor], change
+        step.method, _route(journey_id, step), fixtures.ACTORS[journey_id][step.actor], change, when
     )
     receipt, _, _ = fixtures.run(web)
     assert web.changed == 1
@@ -8922,6 +8929,15 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "decision_role_export_denied",
         "cross_tenant_export_denied",
         "governance_export_outcome",
+        "decision_refusal_proof_missing",
+        "decision_refusal_outcome_allow",
+        "decision_refusal_export_audit_nonzero",
+        "decision_refusal_authz_event_reused",
+        "decision_refusal_refused_actor_exports_nonzero",
+        "cross_refusal_proof_missing",
+        "cross_refusal_decision_id_altered",
+        "cross_refusal_export_audit_nonzero",
+        "cross_refusal_correlation_reused",
     ],
 )
 def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
@@ -8956,6 +8972,27 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["negative_probes"]["decision_role_export_denied"] = False
     elif fault == "cross_tenant_export_denied":
         gov["negative_probes"]["cross_tenant_export_denied"] = False
+    elif fault == "decision_refusal_proof_missing":
+        gov["captured"].pop("decision_role_export_denied")
+    elif fault == "decision_refusal_outcome_allow":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["authorization_outcome"] = "allow"
+    elif fault == "decision_refusal_export_audit_nonzero":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["export_audit_event_count"] = 1
+    elif fault == "decision_refusal_authz_event_reused":
+        reused = gov["actor"]["verified_grants"]["exporter"]["event_id"]
+        gov["captured"]["decision_role_export_denied"]["canonical"]["authorization_event_id"] = reused
+    elif fault == "decision_refusal_refused_actor_exports_nonzero":
+        gov["captured"]["decision_role_export_denied"]["refused_actor_exports_count"] = 1
+    elif fault == "cross_refusal_proof_missing":
+        gov["captured"].pop("cross_tenant_export_denied")
+    elif fault == "cross_refusal_decision_id_altered":
+        gov["captured"]["cross_tenant_export_denied"]["decision_id"] = "sitescore-decision-7001"
+    elif fault == "cross_refusal_export_audit_nonzero":
+        gov["captured"]["cross_tenant_export_denied"]["export_audit_event_count"] = 1
+    elif fault == "cross_refusal_correlation_reused":
+        reused_corr = gov["correlation_ids"]["export_evidence_package"]
+        gov["correlation_ids"]["cross_tenant_export_denied"] = reused_corr
+        gov["captured"]["cross_tenant_export_denied"]["correlation_id"] = reused_corr
     else:
         gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "pdf"
     _resealed_refusal(receipt, "governance")

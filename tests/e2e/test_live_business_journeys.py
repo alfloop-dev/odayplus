@@ -230,6 +230,7 @@ GUARDS: tuple[tuple[str, str, str, str], ...] = (
     ("POST", r".*/operator/network-rebalance/stores/[^/]+/netplan/solve", "update", "listing"),
     ("GET", r".*/operator/governance/snapshot", "view", "operator_console"),
     ("POST", r".*/operator/governance/decisions", "approve", "intervention"),
+    ("POST", r".*/operator/governance/evidence-package", "export", "audit"),
     ("GET", r".*/audit/evidence/exports", "view", "audit"),
     ("GET", r".*/audit/evidence/sources", "export", "audit"),
     ("POST", r".*/audit/evidence/export", "export", "audit"),
@@ -665,6 +666,49 @@ class BusinessWeb:
                             "metadata": {
                                 "tenant_id": TENANT,
                                 "reason": f"role permits {action} on {resource}",
+                            },
+                        }
+                    )
+                elif (
+                    method == "POST"
+                    and bare in {"/api/v1/audit/evidence/export", "/api/v1/operator/governance/evidence-package"}
+                    and result.status == 403
+                ):
+                    self._event += 1
+                    self.audit.append(
+                        {
+                            "event_id": f"authz-{self._event}",
+                            "event_type": "security.authorization",
+                            "outcome": "deny",
+                            "actor": account_id(actor),
+                            "action": "export",
+                            "resource": "audit",
+                            "correlation_id": headers.get("x-correlation-id"),
+                            "metadata": {
+                                "tenant_id": TENANT,
+                                "reason": "role does not permit export on audit",
+                            },
+                        }
+                    )
+                elif (
+                    method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and result.status == 404
+                    and ctx.roles & {"auditor", "compliance_officer"}
+                ):
+                    self._event += 1
+                    self.audit.append(
+                        {
+                            "event_id": f"authz-{self._event}",
+                            "event_type": "security.authorization",
+                            "outcome": "allow",
+                            "actor": account_id(actor),
+                            "action": "export",
+                            "resource": "audit",
+                            "correlation_id": headers.get("x-correlation-id"),
+                            "metadata": {
+                                "tenant_id": TENANT,
+                                "reason": "role permits export on audit",
                             },
                         }
                     )
@@ -1261,8 +1305,23 @@ class BusinessWeb:
             return bool(roles & {"site_reviewer", "expansion_user", "executive"})
 
         def list_canonical_evidence_exports(ctx: Ctx) -> Resp:
-            if not (ctx.roles & {"auditor", "compliance_officer"}) or not _has_canonical_source_access(ctx.roles):
-                return Resp(403 if not (ctx.roles & {"auditor", "compliance_officer"}) else 404, {"detail": "CANONICAL_EVIDENCE_SCOPE_DENIED"})
+            from shared.auth import Action, Principal, Role, Scope, rbac_allows
+
+            parsed_roles = frozenset(
+                Role(name) for name in ctx.roles if name in Role._value2member_map_
+            )
+            principal = Principal(
+                subject_id=account_id(ctx.actor),
+                roles=parsed_roles,
+                scope=Scope(tenant_id=TENANT),
+            )
+            if not rbac_allows(principal, "audit", Action.VIEW):
+                return Resp(403, {"detail": "CANONICAL_EVIDENCE_SCOPE_DENIED"})
+            if (
+                ctx.roles & {"auditor", "compliance_officer"}
+                and not _has_canonical_source_access(ctx.roles)
+            ):
+                return Resp(404, {"detail": "CANONICAL_EVIDENCE_SCOPE_DENIED"})
             rows = [
                 deepcopy(row)
                 for row in self.evidence_exports
@@ -4185,6 +4244,7 @@ def _build_offline_canonical_governance_app(
     )
     from modules.opsboard.audit.application.sitescore_evidence import (
         SiteScoreCanonicalEvidenceResolver,
+        SiteScoreEvidenceUnavailable,
     )
     from modules.opsboard.audit.evidence_store import DurableEvidenceBundleStore
     from modules.opsboard.auth import (
@@ -4225,84 +4285,136 @@ def _build_offline_canonical_governance_app(
     engine = SqliteEngine(tmp_path / "canonical-governance.sqlite")
     sink = LocalAppendOnlyWormSink(tmp_path / "canonical-governance-worm")
     doc_store = SqliteDocumentStore(engine)
-    tenant_store = TenantScopedDocumentStore(doc_store, TENANT)
-    scores = DurableSiteScoreRepository(tenant_store)
-    decisions = DurableDecisionStore(tenant_store)
-    approvals = DurableApprovalRepository(tenant_store)
-    listings = DurableListingRepository(tenant_store)
-    intake = DurableAssistedIntakeRepository(tenant_store)
-    avm_repo = DurableAVMRepository(tenant_store)
-    netplan_repo = DurableNetPlanRepository(tenant_store)
-    priceops_repo = DurablePriceOpsRepository(tenant_store)
     audit = DurableAuditLog(engine, worm_sink=sink)
     evidence_store = DurableEvidenceBundleStore(engine, worm_sink=sink)
     queue = DurableJobQueue(engine)
 
-    workflow = SiteScoreDecisionWorkflow(store=decisions, audit_log=audit, approval_store=approvals)
-    listing_rec = Listing(listing_id="off-listing-1", address_id="off-addr-1", tenant_id=TENANT)
-    address_rec = AddressLocation(
-        address_id="off-addr-1", raw_address="offline canonical address", tenant_id=TENANT
-    )
-    listings.save_listing(
-        listing_rec,
-        address_rec,
-        ListingDedupKey("offline-src", "offline-prop", "offline canonical address", 0, 0),
-    )
-    sample_report = report(
-        candidate_id="offline-cand-7001",
-        sitescore_run_id="offline-run-7001",
-        target_format_code="offline-format",
-        model_version="offline-sitescore-v3",
-        feature_version="offline-feature-v3",
-        source_snapshot_ids=("offline-snapshot-a",),
-        heat_zone_id="offline-zone-a",
-    )
-    candidate = CandidateSite(
-        candidate_site_id=sample_report.candidate_site_id,
-        listing_id=listing_rec.listing_id,
-        address_id=address_rec.address_id,
-        site_status="scored",
-    )
-    listings.save_candidate(
-        CandidateSiteDraft(listing=listing_rec, address=address_rec, candidate_site=candidate)
-    )
-    candidate_svc = NetworkListingService(
-        listing_repository=listings, intake_repository=intake, seed_fixtures=False, tenant_id=TENANT
-    )
-    candidate_svc._review_decision_repository = decisions
-    review_owner = NetworkReviewService(
-        seed_fixtures=False,
-        require_canonical=True,
-        decision_repository=decisions,
-        sitescore_repository=scores,
-        decision_workflow=workflow,
-        candidate_workflow_service=candidate_svc,
-        audit_delivery_factory=lambda tenant: DurableAuditDelivery(engine, tenant, queue, sink),
-    )
-    frozen = scores.save_report(sample_report)
-    opened = workflow.open_decision(
-        frozen,
-        created_by="offline-maker",
-        tenant_id=TENANT,
-        correlation_id="offline-open-cid",
-        verified_creator=True,
-    )
-    workflow.submit_for_review(
-        opened.decision_id,
-        submitted_by="offline-maker",
-        correlation_id="offline-submit-cid",
-        submission_summary="Offline canonical review submission",
-        verified_submitter=True,
-    )
-    outcome = workflow.decide(
-        opened.decision_id,
-        action=DecisionAction.REJECT,
-        actor="offline-reviewer",
-        reason="Offline canonical decision for audit evidence export proof",
-        correlation_id="offline-decide-cid",
-        network_action="REJECT",
-        actor_role_id="siteReviewer",
-    )
+    def _seed_tenant_canonical_decision(tenant_id: str, suffix: str) -> dict[str, Any]:
+        tenant_store = TenantScopedDocumentStore(doc_store, tenant_id)
+        scores = DurableSiteScoreRepository(tenant_store)
+        decisions = DurableDecisionStore(tenant_store)
+        approvals = DurableApprovalRepository(tenant_store)
+        listings = DurableListingRepository(tenant_store)
+        intake = DurableAssistedIntakeRepository(tenant_store)
+        avm_repo = DurableAVMRepository(tenant_store)
+        netplan_repo = DurableNetPlanRepository(tenant_store)
+        priceops_repo = DurablePriceOpsRepository(tenant_store)
+        workflow = SiteScoreDecisionWorkflow(
+            store=decisions, audit_log=audit, approval_store=approvals
+        )
+        listing_rec = Listing(
+            listing_id=f"off-listing-{suffix}",
+            address_id=f"off-addr-{suffix}",
+            tenant_id=tenant_id,
+        )
+        address_rec = AddressLocation(
+            address_id=f"off-addr-{suffix}",
+            raw_address=f"offline canonical address {suffix}",
+            tenant_id=tenant_id,
+        )
+        listings.save_listing(
+            listing_rec,
+            address_rec,
+            ListingDedupKey(
+                f"offline-src-{suffix}",
+                f"offline-prop-{suffix}",
+                f"offline canonical address {suffix}",
+                0,
+                0,
+            ),
+        )
+        sample_report = report(
+            candidate_id=f"offline-cand-{suffix}",
+            sitescore_run_id=f"offline-run-{suffix}",
+            target_format_code="offline-format",
+            model_version="offline-sitescore-v3",
+            feature_version="offline-feature-v3",
+            source_snapshot_ids=(f"offline-snapshot-{suffix}",),
+            heat_zone_id=f"offline-zone-{suffix}",
+        )
+        candidate = CandidateSite(
+            candidate_site_id=sample_report.candidate_site_id,
+            listing_id=listing_rec.listing_id,
+            address_id=address_rec.address_id,
+            site_status="scored",
+        )
+        listings.save_candidate(
+            CandidateSiteDraft(listing=listing_rec, address=address_rec, candidate_site=candidate)
+        )
+        candidate_svc = NetworkListingService(
+            listing_repository=listings,
+            intake_repository=intake,
+            seed_fixtures=False,
+            tenant_id=tenant_id,
+        )
+        candidate_svc._review_decision_repository = decisions
+        review_owner = NetworkReviewService(
+            seed_fixtures=False,
+            require_canonical=True,
+            decision_repository=decisions,
+            sitescore_repository=scores,
+            decision_workflow=workflow,
+            candidate_workflow_service=candidate_svc,
+            audit_delivery_factory=lambda tenant: DurableAuditDelivery(engine, tenant, queue, sink),
+        )
+        frozen = scores.save_report(sample_report)
+        opened = workflow.open_decision(
+            frozen,
+            created_by=f"offline-maker-{suffix}",
+            tenant_id=tenant_id,
+            correlation_id=f"offline-open-cid-{suffix}",
+            verified_creator=True,
+        )
+        workflow.submit_for_review(
+            opened.decision_id,
+            submitted_by=f"offline-maker-{suffix}",
+            correlation_id=f"offline-submit-cid-{suffix}",
+            submission_summary=f"Offline canonical review submission {suffix}",
+            verified_submitter=True,
+        )
+        outcome = workflow.decide(
+            opened.decision_id,
+            action=DecisionAction.REJECT,
+            actor=f"offline-reviewer-{suffix}",
+            reason=f"Offline canonical decision for audit evidence export proof {suffix}",
+            correlation_id=f"offline-decide-cid-{suffix}",
+            network_action="REJECT",
+            actor_role_id="siteReviewer",
+        )
+        source = SiteScoreCanonicalEvidenceResolver(
+            decisions=decisions,
+            reports=scores,
+            approvals=approvals,
+            audit_log=audit,
+            review_owner=review_owner,
+        )
+        delivery = RetainedEvidenceDelivery(
+            engine=engine,
+            tenant_id=tenant_id,
+            queue=queue,
+            evidence_store=evidence_store,
+            audit_log=audit,
+        )
+        receipts = TenantScopedCommandReceiptStore(
+            queue, "sitescore-general-export", transaction_factory=engine.transaction
+        )
+        export_service = GeneralSiteScoreRetainedExport(
+            GeneralSiteScoreEvidenceAdmission(source), delivery, receipts
+        )
+        return {
+            "decisions": decisions,
+            "approvals": approvals,
+            "avm_repo": avm_repo,
+            "netplan_repo": netplan_repo,
+            "priceops_repo": priceops_repo,
+            "decision": outcome.decision,
+            "delivery": delivery,
+            "export_service": export_service,
+        }
+
+    home_ctx = _seed_tenant_canonical_decision(TENANT, "7001")
+    foreign_ctx = _seed_tenant_canonical_decision(FOREIGN_TENANT, "9001")
+    delivery = home_ctx["delivery"]
     # Create one pending local governance approval for the decision step.
     pending_approval = {
         "id": "GOV-APR-4001",
@@ -4320,35 +4432,33 @@ def _build_offline_canonical_governance_app(
             "evidencePackages": [],
         },
         seed_fixtures=False,
-        sitescore_decision_repository=decisions,
-        sitescore_approval_repository=approvals,
-        avm_repository=avm_repo,
-        netplan_repository=netplan_repo,
-        priceops_repository=priceops_repo,
+        sitescore_decision_repository=home_ctx["decisions"],
+        sitescore_approval_repository=home_ctx["approvals"],
+        avm_repository=home_ctx["avm_repo"],
+        netplan_repository=home_ctx["netplan_repo"],
+        priceops_repository=home_ctx["priceops_repo"],
         tenant_id=TENANT,
         require_canonical=True,
     )
-    source = SiteScoreCanonicalEvidenceResolver(
-        decisions=decisions,
-        reports=scores,
-        approvals=approvals,
-        audit_log=audit,
-        review_owner=review_owner,
-    )
-    delivery = RetainedEvidenceDelivery(
-        engine=engine, tenant_id=TENANT, queue=queue, evidence_store=evidence_store, audit_log=audit
-    )
-    receipts = TenantScopedCommandReceiptStore(
-        queue, "sitescore-general-export", transaction_factory=engine.transaction
-    )
-    export_service = GeneralSiteScoreRetainedExport(
-        GeneralSiteScoreEvidenceAdmission(source), delivery, receipts
-    )
+    export_services = {
+        TENANT: home_ctx["export_service"],
+        FOREIGN_TENANT: foreign_ctx["export_service"],
+    }
+
+    def _service_for_tenant(tenant: str) -> GeneralSiteScoreRetainedExport:
+        selected = export_services.get(tenant)
+        if selected is None:
+            raise SiteScoreEvidenceUnavailable("CANONICAL_EVIDENCE_INPUT_REQUIRED:unknown_tenant")
+        return selected
 
     key = SigningKey(kid="offline-gov", algorithm="HS256", secret=b"offline-canonical-gov-test-key")
     principal_mappings = {
         account_id(name): {"roles": sorted(roles), "scope": {"tenant_id": TENANT}}
         for name, roles in ACCOUNTS.items()
+    }
+    principal_mappings[account_id("foreign.auditor")] = {
+        "roles": ["auditor", "site_reviewer"],
+        "scope": {"tenant_id": FOREIGN_TENANT},
     }
     boundary = AuthenticationBoundary(
         AuthBoundaryConfig(
@@ -4385,7 +4495,7 @@ def _build_offline_canonical_governance_app(
             audit_log=audit,
             evidence_store=evidence_store,
             boundary=boundary,
-            canonical_service_for_tenant=lambda tenant: export_service,
+            canonical_service_for_tenant=_service_for_tenant,
         ),
         prefix="/api/v1",
     )
@@ -4429,9 +4539,12 @@ def _build_offline_canonical_governance_app(
         "engine": engine,
         "gov_service": gov_service,
         "delivery": delivery,
+        "foreign_delivery": foreign_ctx["delivery"],
+        "foreign_export_service": foreign_ctx["export_service"],
         "audit": audit,
         "evidence_store": evidence_store,
-        "decision": outcome.decision,
+        "decision": home_ctx["decision"],
+        "foreign_decision": foreign_ctx["decision"],
         "pending_approval": pending_approval,
         "token_for": token_for,
         "boundary": boundary,
@@ -4465,11 +4578,29 @@ def test_runner_matches_actual_canonical_governance_decision_and_audit_export(
         gov_service = env_parts["gov_service"]
         delivery = env_parts["delivery"]
         decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
         pending_approval = env_parts["pending_approval"]
         token_for = env_parts["token_for"]
         decided_at = decision_obj.history[-1].at
         from_time = (decided_at - timedelta(days=2)).astimezone(UTC).isoformat()
         to_time = (decided_at + timedelta(days=2)).astimezone(UTC).isoformat()
+
+        # Both tenants' canonical SiteScore decisions are persisted and readable by their own exporters.
+        home_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+        )
+        foreign_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+        )
+        assert home_sources.status_code == 200
+        assert foreign_sources.status_code == 200
+        home_ids = {row["decision_id"] for row in home_sources.json()["sources"]}
+        foreign_ids = {row["decision_id"] for row in foreign_sources.json()["sources"]}
+        assert home_ids == {decision_obj.decision_id}
+        assert foreign_ids == {foreign_decision_obj.decision_id}
+        assert decision_obj.decision_id != foreign_decision_obj.decision_id
 
         class RealCanonicalGovernanceWeb(BusinessWeb):
             def __init__(self) -> None:
@@ -4527,7 +4658,7 @@ def test_runner_matches_actual_canonical_governance_decision_and_audit_export(
                             and bare == "/api/v1/audit/evidence/export"
                             and actor == exporter_account
                             and (kwargs.get("body") or {}).get("decision_id")
-                            == "sitescore-decision-foreign-9001"
+                            == foreign_decision_obj.decision_id
                         ):
                             self.foreign_canonical_export_status = real.status_code
                         return Resp(real.status_code, real.json())
@@ -4539,6 +4670,7 @@ def test_runner_matches_actual_canonical_governance_decision_and_audit_export(
         entry["account_ids"]["exporter"] = account_id(exporter_account)
         entry["records"]["approval_id"] = pending_approval["id"]
         entry["records"]["evidence_decision_id"] = decision_obj.decision_id
+        entry["foreign_records"]["evidence_decision_id"] = foreign_decision_obj.decision_id
         entry["writes"]["decision"] = {
             "action": action,
             "body": {"action": action, "reason": reason},
@@ -4568,6 +4700,43 @@ def test_runner_matches_actual_canonical_governance_decision_and_audit_export(
         assert result["status"] == "PASSED", result["first_failure"]
         assert result["negative_probes"]["decision_role_export_denied"] is True
         assert result["negative_probes"]["cross_tenant_export_denied"] is True
+        refusal_corrs = {
+            key: result["correlation_ids"][key]
+            for key in (
+                "decision_role_export_denied_canonical",
+                "decision_role_export_denied_legacy",
+                "cross_tenant_export_denied",
+            )
+        }
+        assert len(set(refusal_corrs.values())) == 3
+        home_events = delivery.audit_log.list_events(tenant_id=TENANT)
+        foreign_events = delivery.audit_log.list_events(tenant_id=FOREIGN_TENANT)
+        for key, corr in refusal_corrs.items():
+            matched = [e for e in home_events if e.correlation_id == corr]
+            assert not any(e.event_type == "audit.evidence_export.v1" for e in matched), (key, matched)
+            expected_outcome = "allow" if key == "cross_tenant_export_denied" else "deny"
+            expected_actor = (
+                entry["account_ids"]["exporter"]
+                if key == "cross_tenant_export_denied"
+                else entry["account_ids"]["primary"]
+            )
+            assert any(
+                e.event_type == "security.authorization"
+                and e.outcome == expected_outcome
+                and e.actor == expected_actor
+                and e.action == "export"
+                and e.resource == "audit"
+                for e in matched
+            ), (key, matched)
+        assert not any(e.event_type == "audit.evidence_export.v1" for e in foreign_events)
+        foreign_exports = client.get(
+            "/api/v1/audit/evidence/exports",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+        )
+        assert foreign_exports.status_code == 200
+        assert foreign_exports.json()["exports"] == []
+        all_retained = list(delivery.evidence_store.list_all())
+        assert len(all_retained) == 1
         actual = gov_service.snapshot()
         row = next(
             item for item in actual["decisions"] if item["id"] == result["captured"]["decision_id"]
@@ -4615,11 +4784,13 @@ def test_reproduce_1891_governance_export_403_and_canonical_503_refusal(
         evidence_store = env_parts["evidence_store"]
         audit = env_parts["audit"]
         decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
         token_for = env_parts["token_for"]
         before_snap = gov_service.snapshot()
         before_exports = list(evidence_store.list_all())
         before_audit_count = len(audit.list_events(tenant_id=TENANT))
         decided_at = decision_obj.history[-1].at
+        foreign_decided_at = foreign_decision_obj.history[-1].at
         canonical_body = {
             "decision_id": decision_obj.decision_id,
             "expected_decision_version": decision_obj.version,
@@ -4629,7 +4800,26 @@ def test_reproduce_1891_governance_export_403_and_canonical_503_refusal(
             "to_time": (decided_at + timedelta(days=1)).astimezone(UTC).isoformat(),
             "format": "json",
         }
+        foreign_canonical_body = {
+            "decision_id": foreign_decision_obj.decision_id,
+            "expected_decision_version": foreign_decision_obj.version,
+            "sections": ["decision_log", "audit"],
+            "reason": "Offline cross-tenant refusal reproduction",
+            "from_time": (foreign_decided_at - timedelta(days=1)).astimezone(UTC).isoformat(),
+            "to_time": (foreign_decided_at + timedelta(days=1)).astimezone(UTC).isoformat(),
+            "format": "json",
+        }
         legacy_body = dict(bj.LEGACY_GOVERNANCE_EXPORT_PROBE_BODY)
+
+        # Confirm the foreign-tenant decision is real and readable by its own exporter.
+        foreign_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+        )
+        assert foreign_sources.status_code == 200
+        assert {row["decision_id"] for row in foreign_sources.json()["sources"]} == {
+            foreign_decision_obj.decision_id
+        }
 
         # 1. Decision roles get 403 on BOTH legacy and canonical export routes.
         for actor, op_role in (("governance.lead", "ops-lead"), ("network.planner", "ops-lead")):
@@ -4679,16 +4869,29 @@ def test_reproduce_1891_governance_export_403_and_canonical_503_refusal(
             )
             assert bare_resp.status_code == 404, (bare_actor, bare_resp.status_code, bare_resp.text)
 
-        # Zero side effects across all refusal probes.
+        # 4. Authorized home-tenant auditor is denied (404) on the real persisted foreign-tenant decision.
+        cross_resp = client.post(
+            "/api/v1/audit/evidence/export",
+            json=foreign_canonical_body,
+            headers={
+                "authorization": f"Bearer {token_for('governance.auditor')}",
+                "x-correlation-id": "corr-home-auditor-foreign-404",
+                "idempotency-key": "idem-home-auditor-foreign-404",
+            },
+        )
+        assert cross_resp.status_code == 404, (cross_resp.status_code, cross_resp.text)
+
+        # Zero side effects across all refusal probes in both tenants.
         assert gov_service.snapshot()["evidencePackages"] == before_snap["evidencePackages"]
         assert gov_service.snapshot()["auditRows"] == before_snap["auditRows"]
         assert list(evidence_store.list_all()) == before_exports
-        export_events = [
-            e
-            for e in audit.list_events(tenant_id=TENANT)
-            if e.event_type == "audit.evidence_export.v1"
-        ]
-        assert export_events == []
+        for tenant in (TENANT, FOREIGN_TENANT):
+            export_events = [
+                e
+                for e in audit.list_events(tenant_id=tenant)
+                if e.event_type == "audit.evidence_export.v1"
+            ]
+            assert export_events == [], (tenant, export_events)
         assert len(audit.list_events(tenant_id=TENANT)) >= before_audit_count
     finally:
         env_parts["engine"].close()
@@ -4826,6 +5029,190 @@ def test_governance_cross_tenant_export_allowed_or_side_effect_fails_probe() -> 
         "negative:cross_tenant_export_denied": "tenant-isolation"
     }
     assert receipt["journeys"]["governance"]["negative_probes"]["cross_tenant_export_denied"] is False
+
+
+@pytest.mark.parametrize(
+    "probe,fault",
+    [
+        ("decision_role", "retained_export_refused_actor"),
+        ("decision_role", "retained_export_exporter"),
+        ("decision_role", "success_export_audit_canonical"),
+        ("decision_role", "success_export_audit_legacy"),
+        ("decision_role", "missing_authz_audit_canonical"),
+        ("decision_role", "missing_authz_audit_legacy"),
+        ("decision_role", "audit_events_500"),
+        ("decision_role", "sources_500"),
+        ("cross_tenant", "retained_export_foreign"),
+        ("cross_tenant", "success_export_audit_cross_tenant"),
+        ("cross_tenant", "missing_authz_audit_cross_tenant"),
+        ("cross_tenant", "audit_events_500"),
+        ("cross_tenant", "sources_500"),
+    ],
+)
+def test_governance_export_refusal_side_effect_audit_and_missing_evidence_fail(
+    probe: str, fault: str
+) -> None:
+    def _retained_row(owner: str, export_id: str, decision_id: str) -> dict[str, Any]:
+        return {
+            "_requested_by": owner,
+            "export_id": export_id,
+            "decision_id": decision_id,
+            "reason": "injected refusal side effect",
+            "generated_at": "2026-10-08T07:00:00+00:00",
+            "period_start": "2026-06-01T00:00:00+00:00",
+            "period_end": "2026-07-03T23:59:59+00:00",
+            "classification": "confidential",
+            "masked": True,
+            "retain_until": "2031-10-08T07:00:00+00:00",
+            "legal_hold": False,
+            "purged_at": None,
+            "delivery_status": "pending",
+            "external_acknowledged": False,
+            "download_ready": False,
+        }
+
+    class FaultyRefusalWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refusal_corrs: set[str] = set()
+            self.cross_corr: str | None = None
+            self.after_decision_probe = False
+            self.after_cross_probe = False
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            headers = {str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()}
+            corr = headers.get("x-correlation-id", "")
+            body = kwargs.get("body") or {}
+            is_canonical_decision_403 = (
+                method == "POST" and bare == "/api/v1/audit/evidence/export" and resp.status == 403
+            )
+            is_legacy_decision_403 = (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 403
+            )
+            is_cross_404 = (
+                method == "POST"
+                and bare == "/api/v1/audit/evidence/export"
+                and resp.status == 404
+                and body.get("decision_id") == "sitescore-decision-foreign-9001"
+            )
+            if is_canonical_decision_403 or is_legacy_decision_403:
+                self.after_decision_probe = True
+                self.refusal_corrs.add(corr)
+                if fault == "retained_export_refused_actor" and is_canonical_decision_403:
+                    # Owned by refused account only; exporter's visible history stays empty.
+                    self.evidence_exports.append(
+                        _retained_row(
+                            account_id("governance.lead"),
+                            "EVD-REFUSED-ACTOR-SIDE-EFFECT",
+                            "sitescore-decision-7001",
+                        )
+                    )
+                elif fault == "retained_export_exporter" and is_canonical_decision_403:
+                    self.evidence_exports.append(
+                        _retained_row(
+                            account_id("governance.auditor"),
+                            "EVD-EXPORTER-SIDE-EFFECT",
+                            "sitescore-decision-7001",
+                        )
+                    )
+                elif fault == "success_export_audit_canonical" and is_canonical_decision_403:
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-canonical-export-success",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("governance.lead"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": TENANT},
+                        }
+                    )
+                elif fault == "success_export_audit_legacy" and is_legacy_decision_403:
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-legacy-export-success",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("governance.lead"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED-LEGACY",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": TENANT},
+                        }
+                    )
+                elif fault == "missing_authz_audit_canonical" and is_canonical_decision_403:
+                    self.audit = [
+                        e
+                        for e in self.audit
+                        if not (e.get("event_type") == "security.authorization" and e.get("correlation_id") == corr)
+                    ]
+                elif fault == "missing_authz_audit_legacy" and is_legacy_decision_403:
+                    self.audit = [
+                        e
+                        for e in self.audit
+                        if not (e.get("event_type") == "security.authorization" and e.get("correlation_id") == corr)
+                    ]
+            elif is_cross_404:
+                self.after_cross_probe = True
+                self.cross_corr = corr
+                if fault == "retained_export_foreign":
+                    self.evidence_exports.append(
+                        _retained_row(
+                            account_id("governance.auditor"),
+                            "EVD-FOREIGN-SIDE-EFFECT",
+                            "sitescore-decision-foreign-9001",
+                        )
+                    )
+                elif fault == "success_export_audit_cross_tenant":
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-cross-export-success",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("governance.auditor"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED-FOREIGN",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": TENANT},
+                        }
+                    )
+                elif fault == "missing_authz_audit_cross_tenant":
+                    self.audit = [
+                        e
+                        for e in self.audit
+                        if not (e.get("event_type") == "security.authorization" and e.get("correlation_id") == corr)
+                    ]
+            elif fault == "audit_events_500" and method == "GET" and bare == "/api/v1/audit/events":
+                query_corr = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query)).get("correlation_id")
+                if probe == "decision_role" and query_corr in self.refusal_corrs:
+                    return Resp(500, {"error": "audit_unavailable"})
+                if probe == "cross_tenant" and query_corr == self.cross_corr:
+                    return Resp(500, {"error": "audit_unavailable"})
+            elif fault == "sources_500" and method == "GET" and bare == "/api/v1/audit/evidence/sources":
+                if probe == "decision_role" and self.after_decision_probe:
+                    return Resp(500, {"error": "sources_unavailable"})
+                if probe == "cross_tenant" and self.after_cross_probe:
+                    return Resp(500, {"error": "sources_unavailable"})
+            return resp
+
+    receipt, _, _ = run(FaultyRefusalWeb(), selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (probe, fault, entry["first_failure"])
+    if probe == "decision_role":
+        assert blockers(receipt, "governance") == {
+            "negative:decision_role_export_denied": "authorization"
+        }
+        assert entry["negative_probes"]["decision_role_export_denied"] is False
+    else:
+        assert blockers(receipt, "governance") == {
+            "negative:cross_tenant_export_denied": "tenant-isolation"
+        }
+        assert entry["negative_probes"]["cross_tenant_export_denied"] is False
 
 
 @pytest.mark.parametrize(

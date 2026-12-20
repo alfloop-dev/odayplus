@@ -4237,6 +4237,15 @@ def audit_identities(entry: Mapping[str, Any]) -> list[tuple[str, Any]]:
         *(("platform", _as_dict(read).get("event_id")) for read in reads),
         *(("platform", ref.get("authorization_event_id")) for ref in refs),
         *(
+            ("platform", proof.get("authorization_event_id"))
+            for proof in (
+                _as_dict(captured.get("decision_role_export_denied")).get("canonical"),
+                _as_dict(captured.get("decision_role_export_denied")).get("legacy"),
+                captured.get("cross_tenant_export_denied"),
+            )
+            if isinstance(proof, Mapping) and "authorization_event_id" in proof
+        ),
+        *(
             (
                 "platform" if ref.get("source") == "platform" else f"{entry.get('journey')}:durable",
                 ref.get("event_id"),
@@ -6868,6 +6877,107 @@ class JourneyRunner:
             "tenant-isolation",
         )
 
+    @staticmethod
+    def _export_response_leaks_artifact(payload: Mapping[str, Any]) -> bool:
+        return any(_nonempty_str(payload.get(key)) for key in ("export_id", "record_hash", "artifact_sha256"))
+
+    def _verify_export_refusal_audit(
+        self,
+        correlation_id: str,
+        *,
+        actor_slot: str,
+        allowed_outcomes: Collection[str],
+        forbid_allow: bool,
+        label: str,
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        """Verify tenant-wide audit trail for a refused export request via exporter's audit:VIEW."""
+        reasons: list[str] = []
+        ev_resp, events = self.audit_events("exporter", correlation_id)
+        if ev_resp.failed or ev_resp.status != 200:
+            return None, [f"{label}:audit_events_unreadable(status={ev_resp.status})"]
+        export_events = [
+            ev for ev in events if ev.get("event_type") == "audit.evidence_export.v1"
+        ]
+        if export_events:
+            reasons.append(
+                f"{label}:unexpected_export_audit_events(count={len(export_events)})"
+            )
+        expected_actor = self.scope.account_ids.get(actor_slot)
+        expected_authz = ("export", "audit")
+        if forbid_allow and any(
+            ev.get("event_type") == SECURITY_EVENT_TYPE
+            and _event_outcome(ev) == "allow"
+            and decision_authorizes(ev.get("action"), ev.get("resource"), expected_authz)
+            for ev in events
+        ):
+            reasons.append(f"{label}:unexpected_export_allow_audit")
+        matched: dict[str, Any] | None = None
+        for ev in events:
+            if ev.get("event_type") != SECURITY_EVENT_TYPE:
+                continue
+            outcome = _event_outcome(ev)
+            meta = _as_dict(ev.get("metadata"))
+            tenant_id = _canonical_uuid(meta.get("tenant_id"))
+            if (
+                outcome in allowed_outcomes
+                and _present(ev.get("event_id"))
+                and ev.get("actor") == expected_actor
+                and tenant_id == self.scope.tenant_id
+                and decision_authorizes(ev.get("action"), ev.get("resource"), expected_authz)
+            ):
+                matched = {
+                    "correlation_id": correlation_id,
+                    "authorization_event_id": ev.get("event_id"),
+                    "authorization_outcome": outcome,
+                    "authorization_action": ev.get("action"),
+                    "authorization_resource": ev.get("resource"),
+                    "actor": ev.get("actor"),
+                    "tenant_id": tenant_id,
+                    "export_audit_event_count": len(export_events),
+                }
+                break
+        if matched is None:
+            reasons.append(f"{label}:missing_authorization_audit")
+            return None, reasons
+        return matched, reasons
+
+    def _verify_canonical_sources_unchanged(self, label: str) -> tuple[bool, str | None, list[str]]:
+        """Confirm durable canonical sources stay tenant-scoped and unchanged after refusal."""
+        sources_step = next(
+            (step for step in self.spec.extra_reads if step.name == "read_evidence_sources"),
+            None,
+        )
+        if sources_step is None:
+            return False, None, [f"{label}:missing_sources_step"]
+        resp, _ = self.send(sources_step, actor="exporter", label=label)
+        if resp.failed or resp.status != 200:
+            return False, None, [f"{label}:sources_unreadable(status={resp.status})"]
+        payload = resp.payload
+        if _payload_tenant_mismatch(payload, self.scope.tenant_id):
+            return False, None, [f"{label}:sources_foreign_tenant"]
+        sources = payload.get("sources")
+        if not _object_rows(sources):
+            return False, None, [f"{label}:sources_not_object_rows"]
+        foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
+        if foreign_decision_id and any(
+            row.get("decision_id") == foreign_decision_id for row in sources
+        ):
+            return False, None, [f"{label}:foreign_decision_visible_in_sources"]
+        expected_read = _as_dict(self.result.captured.get("exporter_read"))
+        decision_id = self.scope.records.get("evidence_decision_id")
+        matched = [row for row in sources if row.get("decision_id") == decision_id]
+        if len(matched) != 1:
+            return False, None, [f"{label}:home_decision_source_count={len(matched)}"]
+        src = matched[0]
+        if (
+            src.get("decision_version") != expected_read.get("decision_version")
+            or src.get("source_digest") != expected_read.get("source_digest")
+            or not isinstance(src.get("source_digest"), str)
+            or not HEX64_PATTERN.fullmatch(src["source_digest"])
+        ):
+            return False, None, [f"{label}:home_decision_source_changed"]
+        return True, src["source_digest"], []
+
     def probe_decision_role_export_denied(self, before: Mapping[str, Any]) -> bool:
         """Decision role cannot export via canonical or legacy route and leaves no side effects."""
         export_step = next(
@@ -6894,10 +7004,12 @@ class JourneyRunner:
             idempotent=True,
         )
         # Send exact legacy probe body via a direct request preserving list fields.
-        canonical_resp, _ = self.send(
+        canonical_resp, canonical_corr = self.send(
             canonical_probe, actor="primary", label="decision-export-denied-canonical"
         )
         legacy_corr = self._correlation("decision-export-denied-legacy")
+        self.result.correlation_ids["decision_role_export_denied_canonical"] = canonical_corr
+        self.result.correlation_ids["decision_role_export_denied_legacy"] = legacy_corr
         legacy_headers = {
             "accept": "application/json",
             "content-type": "application/json",
@@ -6915,35 +7027,143 @@ class JourneyRunner:
             headers=legacy_headers,
             body=dict(LEGACY_GOVERNANCE_EXPORT_PROBE_BODY),
         )
+        reasons: list[str] = []
         canonical_refused = not canonical_resp.failed and canonical_resp.status in DENIED_STATUSES
         legacy_refused = not legacy_resp.failed and legacy_resp.status in DENIED_STATUSES
+        if not canonical_refused:
+            reasons.append(f"canonical_status={canonical_resp.status}")
+        if not legacy_refused:
+            reasons.append(f"legacy_status={legacy_resp.status}")
+        canonical_leaked = not canonical_resp.failed and self._export_response_leaks_artifact(
+            canonical_resp.payload
+        )
+        legacy_leaked = not legacy_resp.failed and self._export_response_leaks_artifact(
+            legacy_resp.payload
+        )
+        if canonical_leaked:
+            reasons.append("canonical_response_leaked_export_artifact")
+        if legacy_leaked:
+            reasons.append("legacy_response_leaked_export_artifact")
+        canonical_audit, canonical_audit_reasons = self._verify_export_refusal_audit(
+            canonical_corr,
+            actor_slot="primary",
+            allowed_outcomes={"deny"},
+            forbid_allow=True,
+            label="canonical",
+        )
+        legacy_audit, legacy_audit_reasons = self._verify_export_refusal_audit(
+            legacy_corr,
+            actor_slot="primary",
+            allowed_outcomes={"deny"},
+            forbid_allow=True,
+            label="legacy",
+        )
+        reasons.extend(canonical_audit_reasons)
+        reasons.extend(legacy_audit_reasons)
         snap, _ = self.send(self.spec.readback, actor="primary", label="decision-export-denied-snapshot")
+        primary_exports_resp, _ = self.send(
+            grant_step(self.spec, "exporter"),
+            actor="primary",
+            label="decision-export-denied-primary-exports",
+        )
         exports_resp, _ = self.send(
             grant_step(self.spec, "exporter"),
             actor="exporter",
             label="decision-export-denied-exports",
         )
+        sources_ok, source_digest, source_reasons = self._verify_canonical_sources_unchanged(
+            "decision-export-denied-sources"
+        )
+        reasons.extend(source_reasons)
         before_exports = _as_dict(self.result.captured.get("exporter_read")).get("exports")
         exports_rows = exports_resp.payload.get("exports") if not exports_resp.failed else None
-        unchanged = (
+        primary_exports_rows = (
+            primary_exports_resp.payload.get("exports")
+            if not primary_exports_resp.failed and primary_exports_resp.status == 200
+            else None
+        )
+        primary_exports_clean = (
+            not primary_exports_resp.failed
+            and (
+                (
+                    primary_exports_resp.status == 200
+                    and _object_rows(primary_exports_rows)
+                    and len(primary_exports_rows) == 0
+                )
+                or primary_exports_resp.status in DENIED_STATUSES
+            )
+        )
+        if not primary_exports_clean:
+            reasons.append(
+                f"refused_actor_exports_not_clean(status={primary_exports_resp.status},"
+                f"count={len(primary_exports_rows) if isinstance(primary_exports_rows, list) else 'invalid'})"
+            )
+        snap_unchanged = (
             not snap.failed
             and snap.status == 200
             and self._is_bound_record(snap.payload)
             and _same_json(self.identity(snap.payload), before)
             and snap.payload.get("evidencePackages") == self.before_payload.get("evidencePackages")
-            and not exports_resp.failed
+            and snap.payload.get("auditRows") == self.before_payload.get("auditRows")
+        )
+        if not snap_unchanged:
+            reasons.append("governance_snapshot_changed")
+        exporter_exports_unchanged = (
+            not exports_resp.failed
             and exports_resp.status == 200
             and _object_rows(exports_rows)
             and exports_rows == before_exports
         )
-        ok = canonical_refused and legacy_refused and unchanged
+        if not exporter_exports_unchanged:
+            reasons.append("exporter_exports_changed")
+        self.result.captured["decision_role_export_denied"] = {
+            "canonical": (
+                {**canonical_audit, "status": canonical_resp.status}
+                if canonical_audit is not None
+                else {"correlation_id": canonical_corr, "status": canonical_resp.status}
+            ),
+            "legacy": (
+                {**legacy_audit, "status": legacy_resp.status}
+                if legacy_audit is not None
+                else {"correlation_id": legacy_corr, "status": legacy_resp.status}
+            ),
+            "refused_actor_exports_status": primary_exports_resp.status,
+            "refused_actor_exports_count": (
+                len(primary_exports_rows)
+                if primary_exports_resp.status == 200 and _object_rows(primary_exports_rows)
+                else (0 if primary_exports_resp.status in DENIED_STATUSES else None)
+            ),
+            "exporter_exports_count": (
+                len(exports_rows) if _object_rows(exports_rows) else None
+            ),
+            "source_digest": source_digest,
+        }
+        distinct_ok = self.evidence_is_distinct()
+        if not distinct_ok:
+            reasons.append("refusal_audit_identities_not_distinct")
+        ok = (
+            canonical_refused
+            and legacy_refused
+            and not canonical_leaked
+            and not legacy_leaked
+            and canonical_audit is not None
+            and legacy_audit is not None
+            and not canonical_audit_reasons
+            and not legacy_audit_reasons
+            and snap_unchanged
+            and primary_exports_clean
+            and exporter_exports_unchanged
+            and sources_ok
+            and distinct_ok
+        )
         self.result.negative_probes["decision_role_export_denied"] = ok
         return self.result.check(
             ok,
             "negative:decision_role_export_denied",
             (
                 f"canonical={canonical_resp.status} legacy={legacy_resp.status} "
-                f"(expected 401/403) stateAndExportsUnchanged={unchanged}"
+                f"(expected 401/403) stateAndExportsUnchanged={snap_unchanged and primary_exports_clean and exporter_exports_unchanged}"
+                + (f" reasons={'; '.join(reasons)}" if reasons else "")
             ),
             "authorization",
         )
@@ -6956,6 +7176,7 @@ class JourneyRunner:
         )
         if export_step is None:
             return True
+        foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
         probe_step = Step(
             name=export_step.name,
             method=export_step.method,
@@ -6965,27 +7186,85 @@ class JourneyRunner:
             body_overrides={"decision_id": "{foreign.evidence_decision_id}"},
             idempotent=True,
         )
-        response, _ = self.send(probe_step, actor="exporter", label="cross-tenant-export")
+        response, cross_corr = self.send(
+            probe_step, actor="exporter", label="cross-tenant-export"
+        )
+        self.result.correlation_ids["cross_tenant_export_denied"] = cross_corr
+        reasons: list[str] = []
         refused = not response.failed and response.status in CROSS_TENANT_REFUSALS
+        if not refused:
+            reasons.append(f"status={response.status}")
+        leaked = not response.failed and self._export_response_leaks_artifact(response.payload)
+        if leaked:
+            reasons.append("response_leaked_export_artifact")
+        cross_audit, cross_audit_reasons = self._verify_export_refusal_audit(
+            cross_corr,
+            actor_slot="exporter",
+            allowed_outcomes={"allow", "deny"},
+            forbid_allow=False,
+            label="cross-tenant",
+        )
+        reasons.extend(cross_audit_reasons)
         exports_resp, _ = self.send(
             grant_step(self.spec, "exporter"),
             actor="exporter",
             label="cross-tenant-export-readback",
         )
+        sources_ok, source_digest, source_reasons = self._verify_canonical_sources_unchanged(
+            "cross-tenant-export-sources"
+        )
+        reasons.extend(source_reasons)
         before_exports = _as_dict(self.result.captured.get("exporter_read")).get("exports")
         exports_rows = exports_resp.payload.get("exports") if not exports_resp.failed else None
+        foreign_row_present = _object_rows(exports_rows) and any(
+            row.get("decision_id") == foreign_decision_id for row in exports_rows
+        )
+        if foreign_row_present:
+            reasons.append("foreign_decision_export_present_in_history")
         unchanged = (
             not exports_resp.failed
             and exports_resp.status == 200
             and _object_rows(exports_rows)
             and exports_rows == before_exports
+            and not foreign_row_present
         )
-        ok = refused and unchanged
+        if not unchanged:
+            reasons.append("exporter_exports_changed")
+        self.result.captured["cross_tenant_export_denied"] = (
+            {
+                **cross_audit,
+                "decision_id": foreign_decision_id,
+                "status": response.status,
+                "exporter_exports_count": len(exports_rows) if _object_rows(exports_rows) else None,
+                "source_digest": source_digest,
+            }
+            if cross_audit is not None
+            else {
+                "correlation_id": cross_corr,
+                "decision_id": foreign_decision_id,
+                "status": response.status,
+                "exporter_exports_count": len(exports_rows) if _object_rows(exports_rows) else None,
+                "source_digest": source_digest,
+            }
+        )
+        distinct_ok = self.evidence_is_distinct()
+        if not distinct_ok:
+            reasons.append("refusal_audit_identities_not_distinct")
+        ok = (
+            refused
+            and not leaked
+            and cross_audit is not None
+            and not cross_audit_reasons
+            and unchanged
+            and sources_ok
+            and distinct_ok
+        )
         self.result.negative_probes["cross_tenant_export_denied"] = ok
         return self.result.check(
             ok,
             "negative:cross_tenant_export_denied",
-            f"status={response.status} (expected 403/404/422) exportsUnchanged={unchanged}",
+            f"status={response.status} (expected 403/404/422) exportsUnchanged={unchanged}"
+            + (f" reasons={'; '.join(reasons)}" if reasons else ""),
             "tenant-isolation",
         )
 
@@ -11023,6 +11302,81 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             problems.append("negative probe decision_role_export_denied not proven")
         if probes.get("cross_tenant_export_denied") is not True:
             problems.append("negative probe cross_tenant_export_denied not proven")
+        exporter_read = _as_dict(captures.get("exporter_read"))
+        before_exports = exporter_read.get("exports")
+        expected_source_digest = exporter_read.get("source_digest")
+        foreign_decision_id = _as_dict(scope.get("foreign_records")).get("evidence_decision_id")
+        write_corr_set = {value for value in write_correlations if _nonempty_str(value)}
+        refusal_decision = _as_dict(captures.get("decision_role_export_denied"))
+        decision_refusal_ok = (
+            isinstance(refusal_decision.get("canonical"), dict)
+            and isinstance(refusal_decision.get("legacy"), dict)
+            and refusal_decision.get("refused_actor_exports_status") in ({200} | DENIED_STATUSES)
+            and type(refusal_decision.get("refused_actor_exports_count")) is int
+            and refusal_decision.get("refused_actor_exports_count") == 0
+            and _object_rows(before_exports)
+            and type(refusal_decision.get("exporter_exports_count")) is int
+            and refusal_decision.get("exporter_exports_count") == len(before_exports)
+            and _nonempty_str(expected_source_digest)
+            and refusal_decision.get("source_digest") == expected_source_digest
+        )
+        for kind, corr_key in (
+            ("canonical", "decision_role_export_denied_canonical"),
+            ("legacy", "decision_role_export_denied_legacy"),
+        ):
+            proof = _as_dict(refusal_decision.get(kind))
+            corr_val = correlation_ids.get(corr_key)
+            decision_refusal_ok = decision_refusal_ok and (
+                _nonempty_str(corr_val)
+                and corr_val not in write_corr_set
+                and proof.get("correlation_id") == corr_val
+                and proof.get("status") in DENIED_STATUSES
+                and _nonempty_str(proof.get("authorization_event_id"))
+                and proof.get("authorization_outcome") == "deny"
+                and decision_authorizes(
+                    proof.get("authorization_action"),
+                    proof.get("authorization_resource"),
+                    ("export", "audit"),
+                )
+                and scope_account_ids.get("primary") is not None
+                and proof.get("actor") == scope_account_ids["primary"]
+                and scope_tenant is not None
+                and proof.get("tenant_id") == scope_tenant
+                and type(proof.get("export_audit_event_count")) is int
+                and proof.get("export_audit_event_count") == 0
+            )
+        if not decision_refusal_ok:
+            problems.append("decision role export refusal audit/source proof missing or invalid")
+        cross_proof = _as_dict(captures.get("cross_tenant_export_denied"))
+        cross_corr_val = correlation_ids.get("cross_tenant_export_denied")
+        cross_refusal_ok = (
+            _nonempty_str(cross_corr_val)
+            and cross_corr_val not in write_corr_set
+            and cross_proof.get("correlation_id") == cross_corr_val
+            and cross_proof.get("status") in CROSS_TENANT_REFUSALS
+            and _nonempty_str(foreign_decision_id)
+            and cross_proof.get("decision_id") == foreign_decision_id
+            and _nonempty_str(cross_proof.get("authorization_event_id"))
+            and cross_proof.get("authorization_outcome") in {"allow", "deny"}
+            and decision_authorizes(
+                cross_proof.get("authorization_action"),
+                cross_proof.get("authorization_resource"),
+                ("export", "audit"),
+            )
+            and scope_account_ids.get("exporter") is not None
+            and cross_proof.get("actor") == scope_account_ids["exporter"]
+            and scope_tenant is not None
+            and cross_proof.get("tenant_id") == scope_tenant
+            and type(cross_proof.get("export_audit_event_count")) is int
+            and cross_proof.get("export_audit_event_count") == 0
+            and _object_rows(before_exports)
+            and type(cross_proof.get("exporter_exports_count")) is int
+            and cross_proof.get("exporter_exports_count") == len(before_exports)
+            and _nonempty_str(expected_source_digest)
+            and cross_proof.get("source_digest") == expected_source_digest
+        )
+        if not cross_refusal_ok:
+            problems.append("cross-tenant export refusal audit/source proof missing or invalid")
     if spec.policy is not None:
         # Recheck the saved, non-payload proof at the receipt trust boundary;
         # a resealed boolean or legacy fresh refusal is not policy evidence.
