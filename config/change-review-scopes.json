@@ -30,5 +30,23 @@
     "include_path_prefixes": [
       "scripts/orchestrator/"
     ]
+  },
+  "high_risk_product_review": {
+    "description": "High-risk trust-boundary paths that always require an independent reviewer on dev PRs. All other product PRs on dev pass task-review-gate automatically once CI is green (ci_verified_dev).",
+    "include_prefixes": [
+      ".github/branch-protection/",
+      "shared/auth/",
+      "apps/api/oday_api/security/",
+      "modules/opsboard/auth/",
+      "alembic/",
+      "migrations/",
+      "infra/migrations/",
+      "modules/billing/",
+      "services/billing/"
+    ],
+    "include_paths": [
+      ".github/workflows/promote-dev-to-main.yml",
+      "modules/opsboard/auth.py"
+    ]
   }
 }
