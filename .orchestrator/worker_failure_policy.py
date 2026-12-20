@@ -2475,9 +2475,21 @@ def _task_has_active_non_worker_waiting_for(
         else {item.casefold() for item in known_agent_display_names(config)}
     )
     waiting_is_human = is_human_gate_agent(waiting_for)
+    canonical_wait = runtime_ai_status.canonical_agent_name(waiting_for)
+    task_status = str(task.get("status") or "").strip().lower()
+    canonical_reviewer = runtime_ai_status.canonical_agent_name(task.get("reviewer"))
+    is_baseline_review_worker = (
+        task_status == "review"
+        and bool(canonical_wait)
+        and canonical_wait == canonical_reviewer
+        and canonical_wait in runtime_ai_status.BASELINE_KNOWN_AGENT_NAMES
+        and not is_human_gate_agent(canonical_wait)
+        and canonical_wait not in runtime_ai_status.NON_WORKER_ACTORS
+    )
     waiting_is_non_worker = (
         waiting_for in runtime_ai_status.NON_WORKER_ACTORS
-        or waiting_for.casefold() not in workers
+        or canonical_wait in runtime_ai_status.NON_WORKER_ACTORS
+        or (waiting_for.casefold() not in workers and not is_baseline_review_worker)
     )
     if not (waiting_is_human or waiting_is_non_worker):
         return False
@@ -2490,7 +2502,6 @@ def _task_has_active_non_worker_waiting_for(
     )
     if is_historical_resolved:
         return False
-    task_status = str(task.get("status") or "").strip().lower()
     if allow_bare_owner_notification and task_status == "blocked" and waiting_is_human:
         return False
     return True

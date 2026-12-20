@@ -860,6 +860,7 @@ def requeue_task_for_ci_repair(
         or bool(task.get("non_dispatchable"))
         or sv.is_human_gate_agent(task.get("owner"))
         or sv.is_human_gate_agent(task.get("waiting_for"))
+        or sv.task_has_unresolved_decision_obligation(config, task, status=status)
     ):
         return False
 
@@ -908,9 +909,13 @@ def requeue_task_for_ci_repair(
         # being woken for a task that is back in implementation.
         task.pop("waiting_for", None)
         for handoff in status.get("handoffs", []) or []:
-            if handoff.get("task_id") == task_id and handoff.get("status") != "done":
-                handoff["status"] = "done"
-                handoff["resolved_at"] = task["last_update"]
+            if handoff.get("task_id") != task_id or handoff.get("status") == "done":
+                continue
+            handoff_to = str(handoff.get("to") or "").strip()
+            if sv.is_human_gate_agent(handoff_to) or handoff_to in runtime_ai_status.NON_WORKER_ACTORS:
+                continue
+            handoff["status"] = "done"
+            handoff["resolved_at"] = task["last_update"]
     if not _supervisor_module().commit_canonical_task_transition(config, status):
         return False
     entry = (

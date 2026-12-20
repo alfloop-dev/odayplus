@@ -20432,6 +20432,412 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertEqual(after["blockers"][0]["status"], "open")
             self.assertEqual(self._tick(config, state, times=2), [])
 
+    def test_origin_dev_consumed_legacy_r4_receipt_survives_native_reassignment(self) -> None:
+        """PR #1950 P1 #1: origin/dev same-second consumed legacy r4 receipt survives assign & multi-tick."""
+        t2 = "2026-12-20T02:05:00Z"
+        t2_consumed = "2026-12-20T02:10:00Z"
+        t4 = "2026-12-20T04:05:00Z"
+        sub = {
+            "pr_number": 1950,
+            "pr_url": "https://example.invalid/pr/1950",
+            "branch": "task/EVENT-1",
+            "remote_sha": "a" * 40,
+            "base_branch": "dev",
+            "verified_at": "2026-12-20T00:30:00Z",
+            "submitted_by": "Antigravity",
+        }
+        consumed_threshold = {
+            "approval_id": "apr-r2-consumed",
+            "status": "consumed",
+            "task_id": "EVENT-1",
+            "task_scope": "EVENT-1",
+            "scope": {"task_id": "EVENT-1"},
+            "reason": "Round 2 continuation",
+            "issued_by": "Human/Ops",
+            "issued_at": t2_consumed,
+            "consumed_at": t2_consumed,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "nonce": "nonce-r2-same-sec-e2e",
+            "review_reopen_count": 2,
+            "review_churn_escalated_at_count": 2,
+            "review_churn_escalated_at": t2,
+        }
+        v1_history = [
+            {
+                "event_schema_version": 1,
+                "event_id": str(count) * 32,
+                "event_version": count,
+                "count": count,
+                "at": ts,
+                "by": "Claude",
+                "owner": owner,
+                "message": f"Round {count} finding",
+                "reason": "review_finding",
+                "category": "substantive_review",
+                "is_churn": True,
+            }
+            for count, owner, ts in (
+                (1, "Pi", "2026-12-20T01:00:00Z"),
+                (2, "Pi", t2),
+                (3, "Antigravity", "2026-12-20T03:00:00Z"),
+                (4, "Antigravity", t4),
+            )
+        ]
+        # Pinned legacy receipt generated verbatim in isolation by commit
+        # 1e1a353a11ed363c81ba49dbb0f7ba8f0b1ea69b:scripts/ai_status.py
+        # (Git blob 82174d989578ab0bdfa56d93b1022f3de8e8d255).
+        pinned_legacy_r4_receipt = {
+            "approval_id": "32e3d64d2fd34fb987fe3b09e3771714",
+            "approval_type": "human_ops_continuation",
+            "blocker_authority_digest": "8fd6af83bc16d289f4ee44895f14ecc55ef892f68a78e170fa77e5c966bf0fed",
+            "blocker_provenance_id": None,
+            "status": "issued",
+            "task_id": "EVENT-1",
+            "task_scope": "EVENT-1",
+            "scope": {"task_id": "EVENT-1"},
+            "reason": "Pre-upgrade same-second round 4 continuation",
+            "issued_by": "Human/Ops",
+            "issued_at": t4,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "nonce": "nonce-origin-dev-same-sec-r4",
+            "review_reopen_count": 4,
+            "review_churn_escalated_at_count": 2,
+            "consumed_at": None,
+            "consumed_by": None,
+            "consumption_reason": None,
+        }
+
+        def _consume_as_origin_dev(board_path: Path) -> dict[str, Any]:
+            """Mirror origin/dev .orchestrator/supervisor.py:4456-4487 consumer transition."""
+            board = json.loads(board_path.read_text())
+            task = board["tasks"][0]
+            receipt = json.loads(json.dumps(pinned_legacy_r4_receipt))
+            self.assertEqual(receipt["blocker_authority_digest"], ai_status.blocker_authority_digest(task))
+            consumed = dict(receipt)
+            consumed.update(
+                {
+                    "status": "consumed",
+                    "consumed_at": t4,
+                    "consumed_by": "Orchestrator",
+                    "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
+                }
+            )
+            task["human_continuation_approval_history"].append(consumed)
+            task.pop("human_continuation_approval", None)
+            task["review_churn_reassigned_at_count"] = max(
+                int(task.get("review_churn_reassigned_at_count", 0) or 0),
+                supervisor.substantive_review_reopen_count(task),
+            )
+            task["review_churn_continuation_consumed_at"] = t4
+            task["review_churn_continuation_consumed_by"] = consumed.get("issued_by")
+            task["status"] = "todo"
+            task.pop("waiting_for", None)
+            task.pop("helper_execution_lease", None)
+            task["last_update"] = t4
+            task["next"] = (
+                "Human/Ops continuation approval consumed for review-churn recovery; "
+                "owner returned to the normal dispatch path."
+            )
+            board.setdefault("human_continuation_approval_nonce_registry", {})[receipt["nonce"]] = {
+                "task_id": "EVENT-1",
+                "approval_id": receipt["approval_id"],
+                "issued_at": t4,
+            }
+            board_path.write_text(json.dumps(board))
+            return board
+
+        def _base_overrides() -> dict[str, Any]:
+            return {
+                "status": "blocked",
+                "waiting_for": "Human/Ops",
+                "owner": "Antigravity",
+                "reviewer": "Claude",
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 2,
+                "review_churn_escalated_at": t2,
+                "review_churn_continuation_consumed_at": t2_consumed,
+                "human_continuation_approval_history": [json.loads(json.dumps(consumed_threshold))],
+                "review_churn_reassigned_at_count": 4,
+                "review_churn_previous_owner": "Antigravity",
+                "review_churn_last_reassigned_at": t4,
+                "review_churn_epoch_failed_owners": ["Pi", "Antigravity"],
+                "next": "Review churn fail-closed: no viable alternative owner available after 4 reviewer reopens.",
+                "task_event_version": 4,
+                "review_reopen_history": json.loads(json.dumps(v1_history)),
+                "review_submission": dict(sub),
+            }
+
+        for follow_up in ("reopen_r5", "owner_note"):
+            with (
+                self.subTest(follow_up=follow_up),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(stack, Path(directory), **_base_overrides())
+                _consume_as_origin_dev(path)
+                reassigned = self._native("Orchestrator", "assign", "EVENT-1", "Codex", "Claude")
+                task = reassigned["tasks"][0]
+                self.assertEqual(task["owner"], "Codex")
+                self.assertEqual(ai_status.task_undecided_decision_events(task, state=reassigned), [])
+                self.assertFalse(
+                    supervisor.task_has_unresolved_decision_obligation(config, task, status=reassigned)
+                )
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, reassigned))
+                queued = self._tick(config, state, times=3)
+                self.assertEqual(queued, [("codex", "owned_ready_dispatch")])
+                after_tick = json.loads(path.read_text())
+                self.assertNotIn("waiting_for", after_tick["tasks"][0])
+                self.assertEqual(after_tick["handoffs"], [])
+
+                # Subsequent event remains independently undecided and hands off once to Orchestrator.
+                Path(config["paths"]["event_queue"]).write_text("")
+                if follow_up == "reopen_r5":
+                    after_tick["tasks"][0]["status"] = "review"
+                    path.write_text(json.dumps(after_tick))
+                    with mock.patch.object(ai_status, "iso_now", return_value=t4):
+                        new_board = self._native(
+                            "Claude", "reopen", "EVENT-1", "Same-second round 5 finding", "--reason=review_finding"
+                        )
+                    self.assertEqual(new_board["tasks"][0]["review_reopen_count"], 5)
+                    self.assertEqual(
+                        [ev.version for ev in ai_status.task_undecided_decision_events(new_board["tasks"][0], state=new_board)],
+                        [5],
+                    )
+                else:
+                    with mock.patch.object(ai_status, "iso_now", return_value=t4):
+                        new_board = self._native("Codex", "note", "EVENT-1", "New owner note after r4 settle")
+                    self.assertEqual(
+                        [(ev.kind, ev.version) for ev in ai_status.task_undecided_decision_events(new_board["tasks"][0], state=new_board)],
+                        [("note", 5)],
+                    )
+                self.assertTrue(
+                    supervisor.task_has_unresolved_decision_obligation(
+                        config, new_board["tasks"][0], status=new_board
+                    )
+                )
+                self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, state, new_board))
+                handed = json.loads(path.read_text())
+                self.assertEqual((handed["tasks"][0]["status"], handed["tasks"][0]["waiting_for"]), ("blocked", "Orchestrator"))
+
+    def test_ci_and_conflict_recovery_preserve_active_obligations_until_decided(self) -> None:
+        """PR #1950 P1 #2: CI/conflict recovery keeps active waits & handoffs until decided."""
+        import dispatch_engine
+        import github_bus
+
+        real_recover_failed_ci = dispatch_engine.recover_failed_ci_review_prs
+        real_recover_conflicted = dispatch_engine.recover_conflicted_review_prs
+        head_sha = "b" * 40
+        sub = {
+            "pr_number": 1950,
+            "pr_url": "https://github.com/alfloop-dev/odayplus/pull/1950",
+            "branch": "task/EVENT-1",
+            "remote_sha": head_sha,
+            "base_branch": "dev",
+            "verified_at": "2026-12-20T00:30:00Z",
+            "submitted_by": "Antigravity",
+        }
+
+        def _ci_for(mode: str) -> tuple[str, str]:
+            return ("OPEN", "failure") if mode == "failed_ci" else ("OPEN", "none")
+
+        def _gh_payload(mode: str) -> dict[str, Any]:
+            if mode == "failed_ci":
+                return {
+                    "state": "OPEN",
+                    "headRefOid": head_sha,
+                    "statusCheckRollup": [
+                        {
+                            "__typename": "CheckRun",
+                            "name": "ai-status",
+                            "workflowName": "CI",
+                            "status": "COMPLETED",
+                            "conclusion": "FAILURE",
+                            "detailsUrl": "https://example.invalid/job/1",
+                            "startedAt": "2026-12-20T01:00:00Z",
+                            "completedAt": "2026-12-20T01:01:00Z",
+                        }
+                    ],
+                }
+            return {"state": "OPEN", "mergeStateStatus": "CONFLICTING", "headRefOid": head_sha}
+
+        # 1. Owner note on complete-submission review card: Orchestrator wait & handoff survive
+        #    both failed-CI and conflicted-PR ticks until legitimately decided.
+        for mode in ("failed_ci", "conflicted"):
+            with (
+                self.subTest(mode=mode, case="owner_note_then_decide"),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(
+                    stack,
+                    Path(directory),
+                    status="review",
+                    owner="Antigravity",
+                    reviewer="Codex",
+                    waiting_for="Codex",
+                    repository="alfloop-dev/odayplus",
+                    pr_number=1950,
+                    depends_on=[],
+                    review_submission=dict(sub),
+                )
+                board = json.loads(path.read_text())
+                board["handoffs"] = [
+                    {
+                        "task_id": "EVENT-1",
+                        "from": "Antigravity",
+                        "to": "Codex",
+                        "status": "pending",
+                    }
+                ]
+                path.write_text(json.dumps(board))
+                noted = self._native("Antigravity", "note", "EVENT-1", "Owner note before CI recovery")
+                note_ev = noted["tasks"][0]["note_history"][-1]
+
+                gh_calls: list[list[str]] = []
+
+                def _fake_gh(
+                    args: list[str],
+                    _mode: str = mode,
+                    _gh_calls: list[list[str]] = gh_calls,
+                    **_kwargs: Any,
+                ) -> subprocess.CompletedProcess[str]:
+                    _gh_calls.append(list(args))
+                    return subprocess.CompletedProcess(
+                        args=["gh", *args],
+                        returncode=0,
+                        stdout=json.dumps(_gh_payload(_mode)),
+                        stderr="",
+                    )
+
+                marker_field = (
+                    dispatch_engine.REVIEW_CI_FAILURE_RECOVERY_HEAD_FIELD
+                    if mode == "failed_ci"
+                    else dispatch_engine.REVIEW_CONFLICT_RECOVERY_HEAD_FIELD
+                )
+                with (
+                    mock.patch.object(
+                        dispatch_engine, "recover_failed_ci_review_prs", real_recover_failed_ci
+                    ),
+                    mock.patch.object(
+                        dispatch_engine, "recover_conflicted_review_prs", real_recover_conflicted
+                    ),
+                    mock.patch.object(ai_status, "task_pr_ci_status", return_value=_ci_for(mode)),
+                    mock.patch.object(github_bus, "run_gh", side_effect=_fake_gh),
+                    mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False),
+                ):
+                    queued_before = self._tick(config, state, times=2)
+                    self.assertEqual(queued_before, [])
+                    self.assertEqual(gh_calls, [])
+                    held = json.loads(path.read_text())
+                    self.assertEqual(held["tasks"][0]["status"], "review")
+                    self.assertEqual(held["tasks"][0]["waiting_for"], "Orchestrator")
+                    self.assertNotIn(marker_field, held["tasks"][0])
+                    self.assertTrue(
+                        any(
+                            h["to"] == "Orchestrator" and h["status"] == "pending"
+                            for h in held["handoffs"]
+                        )
+                    )
+                    self.assertTrue(
+                        any(
+                            b["waiting_for"] == "Orchestrator" and b["status"] == "open"
+                            for b in held["blockers"]
+                        )
+                    )
+
+                    # Legitimate Orchestrator decision unlocks the existing CI/conflict recovery flow.
+                    self._native(
+                        "Orchestrator",
+                        "note",
+                        "EVENT-1",
+                        "Decision allows CI/conflict recovery",
+                        f"--event-id={note_ev['event_id']}",
+                        f"--event-version={note_ev['event_version']}",
+                    )
+                    queued_after = self._tick(config, state, times=1)
+                    self.assertEqual(queued_after, [("antigravity", "owned_in_progress_dispatch")])
+                    recovered = json.loads(path.read_text())
+                    self.assertEqual(recovered["tasks"][0]["status"], "in_progress")
+                    self.assertNotIn("waiting_for", recovered["tasks"][0])
+                    self.assertEqual(recovered["tasks"][0][marker_field], head_sha)
+                    self.assertTrue(
+                        all(h["status"] == "done" for h in recovered["handoffs"])
+                    )
+                    self.assertGreater(len(gh_calls), 0)
+
+        # 2. Bare non-human/non-worker waiting_for pointers stay preserved under both entries.
+        for mode in ("failed_ci", "conflicted"):
+            for wait_target in ("Orchestrator", "Vendor contract"):
+                with (
+                    self.subTest(mode=mode, bare_waiting_for=wait_target),
+                    tempfile.TemporaryDirectory() as directory,
+                    contextlib.ExitStack() as stack,
+                ):
+                    config, path, state = self._enter_event_harness(
+                        stack,
+                        Path(directory),
+                        status="review",
+                        owner="Antigravity",
+                        reviewer="Codex",
+                        waiting_for=wait_target,
+                        repository="alfloop-dev/odayplus",
+                        pr_number=1950,
+                        depends_on=[],
+                        review_submission=dict(sub),
+                    )
+                    with (
+                        mock.patch.object(
+                            dispatch_engine, "recover_failed_ci_review_prs", real_recover_failed_ci
+                        ),
+                        mock.patch.object(
+                            dispatch_engine, "recover_conflicted_review_prs", real_recover_conflicted
+                        ),
+                        mock.patch.object(ai_status, "task_pr_ci_status", return_value=_ci_for(mode)),
+                        mock.patch.object(github_bus, "run_gh") as gh_mock,
+                        mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False),
+                    ):
+                        self.assertEqual(self._tick(config, state, times=2), [])
+                    gh_mock.assert_not_called()
+                    after = json.loads(path.read_text())
+                    self.assertEqual(after["tasks"][0]["status"], "review")
+                    self.assertEqual(after["tasks"][0]["waiting_for"], wait_target)
+
+        # 3. Direct requeue_task_for_ci_repair refuses both review and review_approved with obligations.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, _state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="review",
+                owner="Antigravity",
+                reviewer="Codex",
+                waiting_for="Orchestrator",
+                review_submission=dict(sub),
+            )
+            board = json.loads(path.read_text())
+            with mock.patch.object(supervisor, "commit_canonical_task_transition") as commit_mock:
+                self.assertFalse(
+                    supervisor.requeue_task_for_ci_repair(
+                        config,
+                        board,
+                        board["tasks"][0],
+                        message="Must refuse review with Orchestrator wait",
+                        clear_approval=False,
+                        allow_failed_ci_review=True,
+                    )
+                )
+                approved_task = dict(board["tasks"][0], status="review_approved", approved_head=head_sha)
+                approved_board = {"tasks": [approved_task], "handoffs": [], "blockers": []}
+                self.assertFalse(
+                    supervisor.requeue_task_for_ci_repair(
+                        config,
+                        approved_board,
+                        approved_task,
+                        message="Must refuse review_approved with Orchestrator wait",
+                        clear_approval=True,
+                    )
+                )
+                commit_mock.assert_not_called()
+
     def test_reassign_tasks_after_review_churn_ignores_non_eligible_and_blocked_statuses(self) -> None:
         for task_status, include_blocked_in_eligible in (
             ("review", False),

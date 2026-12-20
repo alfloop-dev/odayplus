@@ -776,6 +776,7 @@ def _continuation_no_alt_wait_bound(
     task: dict[str, Any],
     *,
     source: dict[str, Any] | None = None,
+    require_current_owner_match: bool = True,
 ) -> tuple[int, str, str] | None:
     """Return ``(reassigned_count, last_reassigned_at, previous_owner)`` for a no-alt wait."""
     src = source if isinstance(source, dict) else task
@@ -789,11 +790,96 @@ def _continuation_no_alt_wait_bound(
     previous_owner = canonical_agent_name(src.get("review_churn_previous_owner"))
     if reassigned_count <= 0 or parse_timestamp(last_reassigned_at) is None or not previous_owner:
         return None
-    if source is None:
+    if source is None and require_current_owner_match:
         task_owner = canonical_agent_name(task.get("owner"))
         if not task_owner or previous_owner.casefold() != task_owner.casefold():
             return None
     return (reassigned_count, last_reassigned_at, previous_owner)
+
+
+def _historical_legacy_no_alt_wait_bound(
+    task: dict[str, Any],
+    approval: dict[str, Any],
+) -> ReviewChurnWaitBound | None:
+    """Reconstruct a verifiable historical no-alt wait bound for a consumed pre-upgrade receipt."""
+    if not isinstance(task, dict) or not isinstance(approval, dict):
+        return None
+    if str(approval.get("status") or "").strip().lower() != "consumed":
+        return None
+    if _approval_uses_v2_wait_format(approval):
+        return None
+    if canonical_agent_name(approval.get("consumed_by")) != "Orchestrator":
+        return None
+    if not _is_valid_sha256_hex(approval.get("blocker_authority_digest")):
+        return None
+    if not str(approval.get("approval_id") or "").strip():
+        return None
+    if not _continuation_approval_nonce_is_valid(approval.get("nonce")):
+        return None
+    if "review_reopen_count" not in approval or isinstance(approval.get("review_reopen_count"), bool):
+        return None
+    approval_reopen_count = _continuation_nonnegative_int(approval.get("review_reopen_count"))
+    if approval_reopen_count <= 0:
+        return None
+    issued_dt = parse_timestamp(approval.get("issued_at"))
+    consumed_dt = parse_timestamp(approval.get("consumed_at"))
+    if issued_dt is None or consumed_dt is None:
+        return None
+    issued_utc = issued_dt.astimezone(UTC)
+    if issued_utc > consumed_dt.astimezone(UTC):
+        return None
+    task_reassigned_count = _continuation_nonnegative_int(task.get("review_churn_reassigned_at_count"))
+    if task_reassigned_count < approval_reopen_count:
+        return None
+
+    if task_reassigned_count == approval_reopen_count:
+        task_no_alt = _continuation_no_alt_wait_bound(task, require_current_owner_match=False)
+        if task_no_alt is None or task_no_alt[0] != approval_reopen_count:
+            return None
+        no_alt_dt = parse_timestamp(task_no_alt[1])
+        if no_alt_dt is None or no_alt_dt.astimezone(UTC) > issued_utc:
+            return None
+        return ReviewChurnWaitBound(
+            mode="no_alt",
+            no_alt_count=task_no_alt[0],
+            no_alt_at=task_no_alt[1],
+            no_alt_owner=task_no_alt[2],
+        )
+
+    task_id = str(task.get("id") or "").strip()
+    if not task_id:
+        return None
+    matching: list[dict[str, Any]] = []
+    for entry in task.get("review_reopen_history") or []:
+        if not isinstance(entry, dict) or not _is_substantive_reopen_entry(entry):
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is None or ref[2] <= 0:
+            continue
+        if _continuation_nonnegative_int(entry.get("count")) == approval_reopen_count:
+            matching.append(entry)
+    if len(matching) != 1:
+        return None
+    entry = matching[0]
+    entry_at = str(entry.get("at") or entry.get("ts") or entry.get("created_at") or "").strip()
+    entry_owner = canonical_agent_name(entry.get("owner"))
+    entry_dt = parse_timestamp(entry_at)
+    if entry_dt is None or not entry_owner:
+        return None
+    entry_utc = entry_dt.astimezone(UTC)
+    if entry_utc > issued_utc:
+        return None
+    task_last_reassigned_at = str(task.get("review_churn_last_reassigned_at") or "").strip()
+    if task_last_reassigned_at:
+        task_last_reassigned_dt = parse_timestamp(task_last_reassigned_at)
+        if task_last_reassigned_dt is not None and entry_utc > task_last_reassigned_dt.astimezone(UTC):
+            return None
+    return ReviewChurnWaitBound(
+        mode="no_alt",
+        no_alt_count=approval_reopen_count,
+        no_alt_at=entry_at,
+        no_alt_owner=entry_owner,
+    )
 
 
 def _approval_review_churn_wait_bound(
@@ -836,19 +922,22 @@ def _approval_review_churn_wait_bound(
         if not _approval_uses_v2_wait_format(approval):
             task_no_alt = _continuation_no_alt_wait_bound(task)
             if task_no_alt is not None:
-                candidate_no_alt = ReviewChurnWaitBound(
+                candidate_no_alt: ReviewChurnWaitBound | None = ReviewChurnWaitBound(
                     mode="no_alt",
                     no_alt_count=task_no_alt[0],
                     no_alt_at=task_no_alt[1],
                     no_alt_owner=task_no_alt[2],
                 )
-                if (
-                    _legacy_overlapping_no_alt_wait_error(
-                        task, approval, candidate_no_alt, for_consumption=False
-                    )
-                    is None
-                ):
-                    return candidate_no_alt
+            else:
+                candidate_no_alt = _historical_legacy_no_alt_wait_bound(task, approval)
+            if (
+                candidate_no_alt is not None
+                and _legacy_overlapping_no_alt_wait_error(
+                    task, approval, candidate_no_alt, for_consumption=False
+                )
+                is None
+            ):
+                return candidate_no_alt
         return ReviewChurnWaitBound(
             mode="threshold",
             escalated_count=approval_escalated_count,
@@ -878,6 +967,22 @@ def _approval_review_churn_wait_bound(
             no_alt_at=no_alt_bound[1],
             no_alt_owner=no_alt_bound[2],
         )
+    if (
+        not _approval_uses_v2_wait_format(approval)
+        and _continuation_nonnegative_int(task.get("review_churn_escalated_at_count")) == 0
+    ):
+        historical_no_alt = _historical_legacy_no_alt_wait_bound(task, approval)
+        if historical_no_alt is not None and _continuation_provable_reopen_refs(
+            task,
+            str(task.get("id") or "").strip(),
+            task_event_version=None,
+            wait_bound=historical_no_alt,
+            bound_blocker=None,
+            has_bound_blocker_ref=False,
+            issued_at=str(approval.get("issued_at") or "").strip(),
+            strict_before_issued=False,
+        ):
+            return historical_no_alt
     if has_bound_blocker_ref:
         return ReviewChurnWaitBound(mode="blocker")
     return None

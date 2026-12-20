@@ -1538,6 +1538,9 @@ def recover_conflicted_review_prs(
             or bool(task.get("non_dispatchable"))
             or is_human_gate_agent(task.get("owner"))
             or is_human_gate_agent(task.get("waiting_for"))
+            or _supervisor_module().task_has_unresolved_decision_obligation(
+                config, task, status=status
+            )
         ):
             continue
         # An approved or queued head is frozen, and a live helper lease means
@@ -1705,6 +1708,9 @@ def recover_failed_ci_review_prs(
             or bool(task.get("non_dispatchable"))
             or is_human_gate_agent(task.get("owner"))
             or is_human_gate_agent(task.get("waiting_for"))
+            or _supervisor_module().task_has_unresolved_decision_obligation(
+                config, task, status=status
+            )
         ):
             continue
         # An approved or queued head is frozen, and a live helper lease means

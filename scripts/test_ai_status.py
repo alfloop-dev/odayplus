@@ -20352,6 +20352,272 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
         _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide without owner record")
         self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
 
+    def test_historical_legacy_no_alt_receipt_coverage_survives_reassignment_and_later_rounds(self) -> None:
+        t1 = "2026-12-20T01:00:00Z"
+        t2 = "2026-12-20T02:05:00Z"
+        t2_consumed = "2026-12-20T02:10:00Z"
+        t3 = "2026-12-20T03:00:00Z"
+        t4 = "2026-12-20T04:05:00Z"
+        t5 = "2026-12-20T05:05:00Z"
+
+        def _reopen_entry(count: int, owner: str, ts: str, eid_char: str) -> dict[str, Any]:
+            return {
+                "event_schema_version": 1,
+                "event_id": eid_char * 32,
+                "event_version": count,
+                "task_id": "ODP-OBL-001",
+                "count": count,
+                "at": ts,
+                "by": "Claude",
+                "owner": owner,
+                "message": f"Round {count} finding",
+                "reason": "review_finding",
+                "category": "substantive_review",
+                "is_churn": True,
+            }
+
+        def _build_state(
+            *,
+            include_threshold: bool = True,
+            task_overrides: dict[str, Any] | None = None,
+            receipt_overrides: dict[str, Any] | None = None,
+            drop_receipt_keys: tuple[str, ...] = (),
+            extra_reopens: list[dict[str, Any]] | None = None,
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            reopens = [
+                _reopen_entry(1, "Pi", t1, "1"),
+                _reopen_entry(2, "Pi", t2, "2"),
+                _reopen_entry(3, "Antigravity", t3, "3"),
+                _reopen_entry(4, "Antigravity", t4, "4"),
+            ]
+            if extra_reopens:
+                reopens.extend(extra_reopens)
+            history: list[dict[str, Any]] = []
+            if include_threshold:
+                history.append(
+                    {
+                        "approval_id": "apr-r2-consumed",
+                        "status": "consumed",
+                        "task_id": "ODP-OBL-001",
+                        "task_scope": "ODP-OBL-001",
+                        "scope": {"task_id": "ODP-OBL-001"},
+                        "reason": "Round 2 continuation",
+                        "issued_by": "Human/Ops",
+                        "issued_at": t2_consumed,
+                        "consumed_at": t2_consumed,
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "nonce": "nonce-hist-r2",
+                        "review_reopen_count": 2,
+                        "review_churn_escalated_at_count": 2,
+                        "review_churn_escalated_at": t2,
+                    }
+                )
+            r4_receipt: dict[str, Any] = {
+                "approval_id": "apr-hist-r4-consumed",
+                "approval_type": "human_ops_continuation",
+                "blocker_authority_digest": "b" * 64,
+                "blocker_provenance_id": None,
+                "status": "consumed",
+                "task_id": "ODP-OBL-001",
+                "task_scope": "ODP-OBL-001",
+                "scope": {"task_id": "ODP-OBL-001"},
+                "reason": "Pre-upgrade same-second round 4 continuation",
+                "issued_by": "Human/Ops",
+                "issued_at": t4,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "nonce": "nonce-hist-r4-same-sec",
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 2 if include_threshold else 0,
+                "consumed_at": t4,
+                "consumed_by": "Orchestrator",
+                "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
+            }
+            if receipt_overrides:
+                r4_receipt.update(receipt_overrides)
+            for key in drop_receipt_keys:
+                r4_receipt.pop(key, None)
+            history.append(r4_receipt)
+            ov: dict[str, Any] = {
+                "owner": "Antigravity",
+                "reviewer": "Claude",
+                "review_reopen_count": len(reopens),
+                "review_churn_escalated_at_count": 2 if include_threshold else 0,
+                "review_churn_escalated_at": t2 if include_threshold else "",
+                "review_churn_reassigned_at_count": 4,
+                "review_churn_previous_owner": "Antigravity",
+                "review_churn_last_reassigned_at": t4,
+                "review_churn_continuation_consumed_at": t4,
+                "review_churn_epoch_failed_owners": ["Pi", "Antigravity"],
+                "human_continuation_approval_history": history,
+                "review_reopen_history": reopens,
+                "task_event_version": len(reopens),
+            }
+            if task_overrides:
+                ov.update(task_overrides)
+            state = self._base_state(status="todo", waiting_for="", task_overrides=ov)
+            state["tasks"][0].pop("waiting_for", None)
+            state["tasks"][0].pop("approved_head", None)
+            state["tasks"][0].pop("merge_route", None)
+            state["human_continuation_approval_nonce_registry"] = {
+                "nonce-hist-r4-same-sec": {
+                    "task_id": "ODP-OBL-001",
+                    "approval_id": "apr-hist-r4-consumed",
+                    "issued_at": t4,
+                }
+            }
+            return state, state["tasks"][0]
+
+        def _reassign(state: dict[str, Any], new_owner: str = "Codex", reviewer: str = "Claude") -> None:
+            with (
+                mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}, clear=False),
+                mock.patch.object(ai_status, "append_log"),
+                mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T04:10:00Z"),
+            ):
+                ai_status.command_assign(state, ["ODP-OBL-001", new_owner, reviewer])
+
+        # 1. Overlapping threshold (r2) + consumed same-second legacy r4 receipt survives owner reassignment.
+        state, task = _build_state(include_threshold=True)
+        _reassign(state, "Codex", "Claude")
+        self.assertEqual(task["owner"], "Codex")
+        cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
+        for idx, ts in ((1, t1), (2, t2), (3, t3), (4, t4)):
+            self.assertTrue(
+                ai_status.continuation_decision_covers_event(
+                    cov,
+                    event_kind="reopen",
+                    event_id=str(idx) * 32,
+                    event_version=idx,
+                    is_churn_reopen=True,
+                    reopen_count=idx,
+                    event_at=ts,
+                )
+            )
+        self.assertEqual(ai_status.task_undecided_decision_events(task, state=state), [])
+
+        # Subsequent same-second round-5 reopen and subsequent note stay undecided independently.
+        r5_same_sec = _reopen_entry(5, "Codex", t4, "5")
+        task["review_reopen_history"].append(r5_same_sec)
+        task["review_reopen_count"] = 5
+        task["task_event_version"] = 5
+        undecided_r5 = ai_status.task_undecided_decision_events(task, state=state)
+        self.assertEqual([(ev.kind, ev.event_id, ev.version) for ev in undecided_r5], [("reopen", "5" * 32, 5)])
+
+        state_note, task_note = _build_state(include_threshold=True)
+        _reassign(state_note, "Codex", "Claude")
+        task_note["note_history"] = [
+            {
+                "event_schema_version": 1,
+                "event_id": "a" * 32,
+                "event_version": 5,
+                "ts": t4,
+                "agent": "Codex",
+                "type": "note",
+                "task_id": "ODP-OBL-001",
+                "message": "New owner question",
+            }
+        ]
+        task_note["task_event_version"] = 5
+        undecided_note = ai_status.task_undecided_decision_events(task_note, state=state_note)
+        self.assertEqual([(ev.kind, ev.event_id, ev.version) for ev in undecided_note], [("note", "a" * 32, 5)])
+
+        # 2. Multi-round advancement (Case B): later round 5 overwrites single-slot review_churn_* fields.
+        state_b, task_b = _build_state(
+            include_threshold=True,
+            extra_reopens=[_reopen_entry(5, "Codex", t5, "5")],
+            task_overrides={
+                "owner": "Gemini",
+                "review_churn_reassigned_at_count": 5,
+                "review_churn_previous_owner": "Codex",
+                "review_churn_last_reassigned_at": t5,
+            },
+        )
+        cov_b = ai_status.task_continuation_decision_coverage(task_b, "ODP-OBL-001", state=state_b)
+        self.assertTrue(
+            ai_status.continuation_decision_covers_event(
+                cov_b, event_kind="reopen", event_id="4" * 32, event_version=4,
+                is_churn_reopen=True, reopen_count=4, event_at=t4,
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov_b, event_kind="reopen", event_id="5" * 32, event_version=5,
+                is_churn_reopen=True, reopen_count=5, event_at=t5,
+            )
+        )
+        self.assertEqual(
+            [(ev.kind, ev.event_id, ev.version) for ev in ai_status.task_undecided_decision_events(task_b, state=state_b)],
+            [("reopen", "5" * 32, 5)],
+        )
+
+        # 3. Pure legacy no-alt (no prior threshold escalation) survives reassignment for round 4 only.
+        state_pure, task_pure = _build_state(include_threshold=False)
+        _reassign(state_pure, "Codex", "Claude")
+        cov_pure = ai_status.task_continuation_decision_coverage(task_pure, "ODP-OBL-001", state=state_pure)
+        self.assertTrue(
+            ai_status.continuation_decision_covers_event(
+                cov_pure, event_kind="reopen", event_id="4" * 32, event_version=4,
+                is_churn_reopen=True, reopen_count=4, event_at=t4,
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov_pure, event_kind="reopen", event_id="5" * 32, event_version=5,
+                is_churn_reopen=True, reopen_count=5, event_at=t4,
+            )
+        )
+        self.assertEqual(ai_status.task_undecided_decision_events(task_pure, state=state_pure), [])
+
+        # 4. Fail-closed negatives after reassignment.
+        # 4a. Unconsumed status="issued" receipt must NOT resolve to historical no-alt bound.
+        state_unconsumed, task_unconsumed = _build_state(include_threshold=True)
+        issued_receipt = dict(task_unconsumed["human_continuation_approval_history"].pop(), status="issued", consumed_at=None, consumed_by=None)
+        _reassign(state_unconsumed, "Codex", "Claude")
+        self.assertNotEqual(
+            ai_status._approval_review_churn_wait_bound(task_unconsumed, issued_receipt).mode,
+            "no_alt",
+        )
+
+        neg_cases = (
+            ("missing_digest", True, {}, {}, ("blocker_authority_digest",), None),
+            ("invalid_digest", True, {}, {"blocker_authority_digest": "z" * 64}, (), None),
+            ("non_orchestrator_consumer", True, {}, {"consumed_by": "Codex"}, (), None),
+            ("issued_before_no_alt_at", True, {}, {"issued_at": "2026-12-20T04:04:59Z"}, (), None),
+            ("mismatched_previous_owner", True, {"review_churn_previous_owner": "Gemini"}, {}, (), None),
+            ("missing_prior_r2_consumption", False, {"review_churn_escalated_at_count": 2, "review_churn_escalated_at": t2}, {"review_churn_escalated_at_count": 2}, (), None),
+            (
+                "duplicate_same_count_reopen_case_b",
+                True,
+                {
+                    "owner": "Gemini",
+                    "review_churn_reassigned_at_count": 5,
+                    "review_churn_previous_owner": "Codex",
+                    "review_churn_last_reassigned_at": t5,
+                    "task_event_version": 6,
+                },
+                {},
+                (),
+                [_reopen_entry(4, "Antigravity", t4, "9"), _reopen_entry(5, "Codex", t5, "5")],
+            ),
+        )
+        for label, inc_thr, t_ov, r_ov, drop, extra in neg_cases:
+            with self.subTest(case=label):
+                nstate, ntask = _build_state(
+                    include_threshold=inc_thr,
+                    task_overrides=t_ov,
+                    receipt_overrides=r_ov,
+                    drop_receipt_keys=drop,
+                    extra_reopens=extra,
+                )
+                if "owner" not in t_ov:
+                    _reassign(nstate, "Codex", "Claude")
+                ncov = ai_status.task_continuation_decision_coverage(ntask, "ODP-OBL-001", state=nstate)
+                self.assertFalse(
+                    ai_status.continuation_decision_covers_event(
+                        ncov, event_kind="reopen", event_id="4" * 32, event_version=4,
+                        is_churn_reopen=True, reopen_count=4, event_at=t4,
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
