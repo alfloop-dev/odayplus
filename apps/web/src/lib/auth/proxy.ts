@@ -132,6 +132,10 @@ export async function proxyApiRequest(
   dependencies: {
     resolveServiceIdentityToken?: ServiceIdentityTokenResolver;
     upstreamTimeoutMs?: number;
+    transformOkResponse?: (
+      response: Response,
+      responseHeaders: Headers,
+    ) => Promise<NextResponse> | NextResponse;
   } = {},
 ): Promise<Response> {
   const production = isProductionWebRuntime(environment);
@@ -240,11 +244,14 @@ export async function proxyApiRequest(
         responseHeaders.set(name, value);
       }
     }
-    const proxiedResponse = new NextResponse(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: responseHeaders,
-    });
+    const proxiedResponse =
+      response.ok && dependencies.transformOkResponse
+        ? await dependencies.transformOkResponse(response, responseHeaders)
+        : new NextResponse(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: responseHeaders,
+          });
     if (session?.legacyUpgrade) {
       proxiedResponse.cookies.set(
         webSessionCookieName,
