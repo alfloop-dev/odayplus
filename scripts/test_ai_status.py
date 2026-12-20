@@ -14502,8 +14502,47 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                 )
         self.assertEqual(before, json.dumps(state, sort_keys=True))
 
-        deployment_task = self._task(next="Review churn is also blocked pending production deployment approval.")
+        deployment_task = self._task(deployment_gate=True)
         self.assertIn("independent", ai_status.continuation_approval_gate_error(deployment_task) or "")
+        for gate_field in (
+            "production_gate",
+            "credentials_gate",
+            "external_data_gate",
+            "human_gate",
+        ):
+            gated = self._task(**{gate_field: True})
+            self.assertIn("independent", ai_status.continuation_approval_gate_error(gated) or "")
+        human_gate_task = self._task(task_class="human_gate")
+        self.assertIn("human", ai_status.continuation_approval_gate_error(human_gate_task) or "")
+        deploy_blocker_state = self._state(self._task())
+        deploy_blocker_state["blockers"] = [
+            {
+                "task_id": "ODP-CONTINUATION-001",
+                "owner": "Claude",
+                "waiting_for": "Human/Ops",
+                "kind": "deployment",
+                "message": "Independent deployment gate",
+                "status": "open",
+            }
+        ]
+        self.assertIn(
+            "Human/Ops blockers",
+            ai_status.continuation_approval_gate_error(
+                deploy_blocker_state["tasks"][0], state=deploy_blocker_state
+            )
+            or "",
+        )
+        no_alt_task = self._task(
+            review_churn_escalated_at=None,
+            review_churn_escalated_at_count=0,
+            review_reopen_count=4,
+            review_churn_reassigned_at_count=4,
+            review_churn_previous_owner="Claude",
+            review_churn_last_reassigned_at="2026-12-20T04:05:00Z",
+            owner="Claude",
+            next="No production deployment is required. Fix the regression before review.",
+        )
+        self.assertIsNone(ai_status.continuation_approval_gate_error(no_alt_task))
 
     def test_production_deployment_title_does_not_block_review_churn_approval(self) -> None:
         task = self._task(
@@ -14513,8 +14552,6 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             blocker="Review churn only after repeated reviewer reopenings.",
         )
         state = self._state(task)
-        self.assertNotIn("production", ai_status.blocked_task_prose_context(task))
-        self.assertNotIn("deployment", ai_status.blocked_task_prose_context(task))
         with (
             mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
             mock.patch.object(ai_status, "append_log"),
@@ -14586,10 +14623,9 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         self.assertEqual(len(task["review_reopen_history"]), 6)
         self.assertEqual(task["owner"], "Claude")
         self.assertEqual(task["reviewer"], "Codex2")
-        for reproduction in fixture["read_only_reproduction"].values():
-            self.assertEqual(ai_status.continuation_approval_gate_error(task), reproduction["gate_error"])
-        with self.assertRaisesRegex(SystemExit, "independent"):
-            self._issue(task)
+        # Prose alone never creates an issued approval without explicit Human/Ops issuance.
+        self.assertNotIn("human_continuation_approval", task)
+        self.assertIsNone(ai_status.continuation_approval_gate_error(task))
         sentences = task["next"].split(". ")
         # Exact spans: past refusal; current no-bypass constraints; other-task
         # governing disposition; current no-issuance/findings; completed prereqs.
@@ -14608,25 +14644,58 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                             next="Pending manual production deployment approval")
         parent_before = json.dumps(parent, sort_keys=True)
         approval = self._issue(task)
+        self.assertEqual(approval["blocker_authority_digest"], ai_status.blocker_authority_digest(task))
+        self.assertEqual(approval["blocker_provenance_id"], task["blocker_provenance"]["record_id"])
         self.assertIsNone(ai_status.continuation_approval_validation_error(task, approval))
         self.assertEqual(parent_before, json.dumps(parent, sort_keys=True))
         self.assertIsNotNone(ai_status.continuation_approval_gate_error(parent))
 
     def test_mixed_history_and_current_hard_gate_remains_blocked(self) -> None:
-        for phrase in ("pending credentials", "pending production deployment approval",
-                       "external data authorization required", "manual approval required"):
-            with self.subTest(phrase=phrase):
+        for gate_field in (
+            "credentials_gate",
+            "deployment_gate",
+            "production_gate",
+            "external_data_gate",
+            "human_gate",
+        ):
+            with self.subTest(gate_field=gate_field):
                 history = "Credentials completed; historical deployment refusal. "
-                task = self._task(next=history + phrase)
-                self._adjudicate(task, {"next": [self._segment(history, "historical"),
-                                                self._segment(phrase)]})
+                task = self._task(next=history, **{gate_field: True})
+                self._adjudicate(task, {"next": [self._segment(history, "historical")]})
                 self.assertIn("independent", ai_status.continuation_approval_gate_error(task))
                 with self.assertRaisesRegex(SystemExit, "independent"):
                     self._issue(task)
                 self.assertNotIn("human_continuation_approval", task)
-        task = self._task(next="credential required")
-        self._adjudicate(task, {"next": [self._segment("cred"), self._segment("ential required")]})
-        self.assertIn("independent", ai_status.continuation_approval_gate_error(task))
+        for blocker_kind in ("deployment", ""):
+            with self.subTest(blocker_kind=blocker_kind):
+                task = self._task(next="Historical deployment refusal only.")
+                self._adjudicate(task, {"next": [self._segment(task["next"], "historical")]})
+                state = self._state(task)
+                state["blockers"] = [
+                    {
+                        "task_id": task["id"],
+                        "owner": task["owner"],
+                        "waiting_for": "Human/Ops",
+                        "kind": blocker_kind,
+                        "message": "Open independent Human/Ops wait",
+                        "status": "open",
+                    }
+                ]
+                self.assertIn(
+                    "Human/Ops blockers",
+                    ai_status.continuation_approval_gate_error(task, state=state) or "",
+                )
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                    mock.patch.object(ai_status, "append_log"),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                    self.assertRaisesRegex(SystemExit, "Human/Ops blockers"),
+                ):
+                    ai_status.command_approve_continuation(
+                        state,
+                        [task["id"], "Blocked by open independent wait", "2099-01-01T00:00:00Z", f"nonce-mixed-{blocker_kind or 'empty'}"],
+                    )
+                self.assertNotIn("human_continuation_approval", task)
 
     def test_explicit_gates_and_unclassified_fields_cannot_be_suppressed(self) -> None:
         for field, value in (("credentials_gate", True), ("credential_gate", True),
@@ -14634,13 +14703,27 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                              ("external_data_gate", True), ("human_gate", True),
                              ("requires_human_approval", True), ("human_required_roles", ["Ops"]),
                              ("gate_status", "pending_human_approval"),
-                             ("task_class", "human_gate"), ("non_dispatchable", True),
-                             ("blocker", "Pending manual approval"),
-                             ("failure_reason", "Credentials required")):
+                             ("task_class", "human_gate"), ("non_dispatchable", True)):
             with self.subTest(field=field):
                 task = self._task(next="Credentials already resolved.", **{field: value})
                 self._adjudicate(task, {"next": [self._segment(task["next"], "resolved")]})
                 self.assertIsNotNone(ai_status.continuation_approval_gate_error(task))
+        for blocker_kind in ("deployment", ""):
+            with self.subTest(blocker_kind=blocker_kind):
+                task = self._task(next="Credentials already resolved.")
+                self._adjudicate(task, {"next": [self._segment(task["next"], "resolved")]})
+                state = self._state(task)
+                state["blockers"] = [
+                    {
+                        "task_id": task["id"],
+                        "owner": task["owner"],
+                        "waiting_for": "Human/Ops",
+                        "kind": blocker_kind,
+                        "message": "Independent wait still open",
+                        "status": "open",
+                    }
+                ]
+                self.assertIsNotNone(ai_status.continuation_approval_gate_error(task, state=state))
 
     def test_provenance_ai_ambiguous_incomplete_stale_expired_fail_closed(self) -> None:
         task = self._task(next="Credentials completed.")
@@ -14678,7 +14761,6 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             candidate = json.loads(json.dumps(task))
             mutate(candidate["blocker_provenance"])
             self.assertIsNotNone(ai_status.continuation_approval_gate_error(candidate))
-            self.assertIn("credential", ai_status.blocked_task_prose_context(candidate))
         # Fresh explicit adjudication preserves its predecessor in audit history.
         old_record = task["blocker_provenance"]
         self._adjudicate(task, payload["fields"])
@@ -15804,76 +15886,348 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         )
         self.assertIsNone(ai_status.continuation_approval_gate_error(task))
 
-    def test_ci_job_and_attestation_identifier_prose_group_a(self) -> None:
-        """A3 group (a): CI job names and code identifiers vs actual deploy gates."""
-        # Positive example: CI job reference and function identifier in review-churn task
-        positive_task = self._task(
-            next=(
-                "Review churn: successor build run completed; build job 成功、"
-                "deploy 相關 job 全 skipped; verified with build_sources_off_attestation."
-            ),
+    def test_engineering_prose_without_structured_gate_allows_continuation(self) -> None:
+        """P1 #4: next prose containing deployment/production/credential words does not block."""
+        engineering_notes = (
+            "No production deployment is required. Fix the regression before review.",
+            "Credential parsing helper and authorization header unit tests need cleanup; signoff not involved.",
         )
-        self.assertIsNone(ai_status.continuation_approval_gate_error(positive_task))
-
-        # Negative example: genuine deploy gate prose
-        negative_task = self._task(
-            next="Review churn is blocked; requires manual deploy approval before proceeding.",
-        )
-        self.assertEqual(
-            ai_status.continuation_approval_gate_error(negative_task),
-            "task carries an independent credentials/deployment/production or human gate",
-        )
-
-    def test_credential_and_vpc_flow_logs_code_tokens_group_b(self) -> None:
-        """A3 group (b): file paths, code identifiers, and backticks vs genuine credential/flow log gates."""
-        # Positive example: code identifiers, file paths, and backtick terms
-        positive_task = self._task(
-            next=(
-                "Review churn recovery: inspected credential_helper.py, `GCP VPC Flow Logs`, "
-                "tests/credentials/test_auth.py, infra/vpc_flow_logs.tf, and gcp_vpc_flow_logs module."
-            ),
-        )
-        self.assertIsNone(ai_status.continuation_approval_gate_error(positive_task))
-
-        # Negative examples: genuine natural language gates
-        negative_credential = self._task(
-            next="Review churn blocked: requires manual credential injection from Ops before proceeding.",
-        )
-        self.assertEqual(
-            ai_status.continuation_approval_gate_error(negative_credential),
-            "task carries an independent credentials/deployment/production or human gate",
-        )
-
-        negative_flow_logs = self._task(
-            next="Review churn blocked: awaiting GCP VPC Flow Logs manual verification and operator signoff.",
-        )
-        self.assertEqual(
-            ai_status.continuation_approval_gate_error(negative_flow_logs),
-            "task carries an independent credentials/deployment/production or human gate",
-        )
-
-    def test_natural_language_independent_gates_group_c(self) -> None:
-        """A3 group (c): genuine natural language gates remain fail-closed."""
-        # Positive examples (genuine gates that MUST be blocked)
-        natural_gates = [
-            "pending production deployment approval",
-            "requires manual approval before production deployment",
-            "waiting for operator intervention on production rollout",
-            "blocked pending human gate authorization",
-        ]
-        for gate_phrase in natural_gates:
-            with self.subTest(gate_phrase=gate_phrase):
-                task = self._task(next=f"Review churn occurred, but also {gate_phrase}.")
-                self.assertEqual(
-                    ai_status.continuation_approval_gate_error(task),
-                    "task carries an independent credentials/deployment/production or human gate",
+        for idx, note_text in enumerate(engineering_notes):
+            with self.subTest(mode="threshold", idx=idx):
+                task = self._task(id=f"ODP-PROSE-THR-{idx}", next=note_text)
+                state = self._state(task)
+                self.assertIsNone(ai_status.continuation_approval_gate_error(task, state=state))
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                    mock.patch.object(ai_status, "append_log"),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    ai_status.command_approve_continuation(
+                        state,
+                        [task["id"], "Engineering prose only", "2099-01-01T00:00:00Z", f"nonce-prose-thr-{idx}"],
+                    )
+                self.assertIsNone(
+                    ai_status.continuation_approval_validation_error(
+                        task, task["human_continuation_approval"], state=state
+                    )
+                )
+            with self.subTest(mode="no_alt", idx=idx):
+                task = self._task(
+                    id=f"ODP-PROSE-NOALT-{idx}",
+                    owner="Claude",
+                    task_event_version=1,
+                    review_reopen_count=4,
+                    review_churn_escalated_at=None,
+                    review_churn_escalated_at_count=0,
+                    review_churn_reassigned_at_count=4,
+                    review_churn_previous_owner="Claude",
+                    review_churn_last_reassigned_at="2026-12-20T04:05:00Z",
+                    review_reopen_history=[
+                        {
+                            "event_schema_version": 1,
+                            "event_id": f"{idx + 1}" * 32,
+                            "event_version": 1,
+                            "count": 4,
+                            "at": "2026-12-20T04:04:00Z",
+                            "by": "Codex",
+                            "owner": "Claude",
+                            "message": "Regression in test",
+                            "reason": "review_finding",
+                            "category": "substantive_review",
+                            "is_churn": True,
+                        }
+                    ],
+                    next=note_text,
+                )
+                state = self._state(task)
+                self.assertIsNone(ai_status.continuation_approval_gate_error(task, state=state))
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                    mock.patch.object(ai_status, "append_log"),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    ai_status.command_approve_continuation(
+                        state,
+                        [task["id"], "Engineering prose only", "2099-01-01T00:00:00Z", f"nonce-prose-noalt-{idx}"],
+                    )
+                self.assertIsNone(
+                    ai_status.continuation_approval_validation_error(
+                        task, task["human_continuation_approval"], state=state
+                    )
                 )
 
-        # Negative examples (not hard gates)
-        clean_reopen_task = self._task(
-            next="Review churn only after repeated reviewer reopenings.",
+    def test_structured_gates_open_blockers_and_invalid_provenance_fail_closed(self) -> None:
+        """P1 #4: structured gates, independent Human/Ops blockers, and bad provenance remain blocked."""
+        for field, value in (
+            ("deployment_gate", True),
+            ("production_gate", True),
+            ("credentials_gate", True),
+            ("credential_gate", True),
+            ("external_data_gate", True),
+            ("human_gate", True),
+            ("requires_human_approval", True),
+            ("human_required_roles", ["Ops"]),
+            ("gate_status", "pending_human_release"),
+            ("task_class", "human_gate"),
+            ("non_dispatchable", True),
+        ):
+            with self.subTest(field=field):
+                task = self._task(next="Pure review churn text.", **{field: value})
+                self.assertIsNotNone(ai_status.continuation_approval_gate_error(task, state=self._state(task)))
+        for blocker_kind in ("deployment", ""):
+            with self.subTest(blocker_kind=blocker_kind):
+                task = self._task(next="Pure review churn text.")
+                state = self._state(task)
+                state["blockers"] = [
+                    {
+                        "task_id": task["id"],
+                        "owner": task["owner"],
+                        "waiting_for": "Human/Ops",
+                        "kind": blocker_kind,
+                        "message": "Manual gate still open",
+                        "status": "open",
+                    }
+                ]
+                self.assertIsNotNone(ai_status.continuation_approval_gate_error(task, state=state))
+        bad_prov = self._task(next="No production deployment is required.", blocker_provenance={"issued_by": "Codex"})
+        self.assertIsNotNone(ai_status.continuation_approval_gate_error(bad_prov, state=self._state(bad_prov)))
+
+    def test_same_second_legacy_receipt_coverage_and_ambiguous_legacy_blockers(self) -> None:
+        """P1 #1 & #2 unit: same-second consumption coverage and refusal to batch-close legacy blockers."""
+        t2 = "2026-12-20T02:05:00Z"
+        t2_consumed = "2026-12-20T02:10:00Z"
+        t4 = "2026-12-20T04:05:00Z"
+
+        def _reopen(count: int, owner: str, ts: str, eid_char: str) -> dict[str, Any]:
+            return {
+                "event_schema_version": 1,
+                "event_id": eid_char * 32,
+                "event_version": count,
+                "count": count,
+                "at": ts,
+                "by": "Codex",
+                "owner": owner,
+                "message": f"Round {count} finding",
+                "reason": "review_finding",
+                "category": "substantive_review",
+                "is_churn": True,
+            }
+
+        v1_reopens = [
+            _reopen(1, "Pi", "2026-12-20T01:00:00Z", "1"),
+            _reopen(2, "Pi", t2, "2"),
+            _reopen(3, "Claude", "2026-12-20T03:00:00Z", "3"),
+            _reopen(4, "Claude", t4, "4"),
+        ]
+        consumed_r2 = {
+            "approval_id": "apr-r2",
+            "status": "consumed",
+            "task_id": "ODP-SAME-SEC-001",
+            "task_scope": "ODP-SAME-SEC-001",
+            "scope": {"task_id": "ODP-SAME-SEC-001"},
+            "issued_by": "Human/Ops",
+            "issued_at": t2_consumed,
+            "consumed_at": t2_consumed,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "nonce": "nonce-r2-same-sec",
+            "review_reopen_count": 2,
+            "review_churn_escalated_at_count": 2,
+            "review_churn_escalated_at": t2,
+        }
+        task = self._task(
+            id="ODP-SAME-SEC-001",
+            owner="Claude",
+            reviewer="Codex",
+            task_event_version=4,
+            review_reopen_count=4,
+            review_churn_escalated_at_count=2,
+            review_churn_escalated_at=t2,
+            review_churn_continuation_consumed_at=t2_consumed,
+            human_continuation_approval_history=[consumed_r2],
+            review_churn_reassigned_at_count=4,
+            review_churn_previous_owner="Claude",
+            review_churn_last_reassigned_at=t4,
+            review_reopen_history=copy.deepcopy(v1_reopens),
+            next="No production deployment is required. Fix the regression before review.",
         )
-        self.assertIsNone(ai_status.continuation_approval_gate_error(clean_reopen_task))
+        state = self._state(task)
+        legacy_receipt = {
+            "approval_id": "apr-r4-same-sec",
+            "approval_type": "human_ops_continuation",
+            "blocker_authority_digest": ai_status.blocker_authority_digest(task),
+            "blocker_provenance_id": None,
+            "status": "issued",
+            "task_id": "ODP-SAME-SEC-001",
+            "task_scope": "ODP-SAME-SEC-001",
+            "scope": {"task_id": "ODP-SAME-SEC-001"},
+            "reason": "Same-second legacy round 4 continuation",
+            "issued_by": "Human/Ops",
+            "issued_at": t4,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "nonce": "nonce-r4-same-sec",
+            "review_reopen_count": 4,
+            "review_churn_escalated_at_count": 2,
+            "consumed_at": None,
+            "consumed_by": None,
+            "consumption_reason": None,
+        }
+        self.assertIsNone(
+            ai_status.continuation_approval_validation_error(
+                task, legacy_receipt, state=state, now=ai_status.parse_timestamp(t4)
+            )
+        )
+        updates = ai_status.continuation_consumption_coverage_updates(task, legacy_receipt, state=state)
+        self.assertEqual(updates["review_churn_reassigned_at_count"], 4)
+        self.assertEqual(updates["review_churn_last_reassigned_at"], t4)
+        self.assertEqual(updates["review_churn_previous_owner"], "Claude")
+        self.assertEqual(
+            updates["covered_reopen_refs"],
+            [
+                {"event_schema_version": 1, "event_id": r["event_id"], "event_version": r["event_version"]}
+                for r in v1_reopens
+            ],
+        )
+        archived = dict(legacy_receipt, status="consumed", consumed_at=t4, consumed_by="Orchestrator", **updates)
+        task["human_continuation_approval_history"].append(archived)
+        cov = ai_status.task_continuation_decision_coverage(task, "ODP-SAME-SEC-001", state=state)
+        self.assertTrue(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id="4" * 32,
+                event_version=4,
+                is_churn_reopen=True,
+                reopen_count=4,
+                event_at=t4,
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id="5" * 32,
+                event_version=5,
+                is_churn_reopen=True,
+                reopen_count=5,
+                event_at=t4,
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="note",
+                event_id="6" * 32,
+                event_version=5,
+                is_churn_reopen=False,
+                event_at=t4,
+            )
+        )
+
+        # Threshold same-second legacy receipt also persists exact v1 covered_reopen_refs.
+        thr_task = self._task(
+            id="ODP-SAME-SEC-THR-001",
+            owner="Claude",
+            reviewer="Codex",
+            task_event_version=2,
+            review_reopen_count=2,
+            review_churn_escalated_at_count=2,
+            review_churn_escalated_at=t2,
+            review_reopen_history=copy.deepcopy(v1_reopens[:2]),
+        )
+        thr_receipt = {
+            "approval_id": "apr-thr-same-sec",
+            "blocker_authority_digest": ai_status.blocker_authority_digest(thr_task),
+            "blocker_provenance_id": None,
+            "status": "issued",
+            "task_id": thr_task["id"],
+            "task_scope": thr_task["id"],
+            "scope": {"task_id": thr_task["id"]},
+            "issued_by": "Human/Ops",
+            "issued_at": t2,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "nonce": "nonce-thr-same-sec",
+            "review_reopen_count": 2,
+            "review_churn_escalated_at_count": 2,
+        }
+        thr_updates = ai_status.continuation_consumption_coverage_updates(
+            thr_task, thr_receipt, state=self._state(thr_task)
+        )
+        self.assertEqual(thr_updates["review_churn_escalated_at"], t2)
+        self.assertEqual(len(thr_updates["covered_reopen_refs"]), 2)
+        # Un-digested + un-versioned synthetic receipt stays strict on same-second events:
+        # strictly earlier round 1 (< t2) is kept, while same-second round 2 (== t2) is excluded.
+        undigested_receipt = dict(thr_receipt, approval_id="apr-undigested")
+        undigested_receipt.pop("blocker_authority_digest")
+        undigested_updates = ai_status.continuation_consumption_coverage_updates(
+            thr_task, undigested_receipt, state=self._state(thr_task)
+        )
+        self.assertEqual(
+            undigested_updates["covered_reopen_refs"],
+            [{"event_schema_version": 1, "event_id": "1" * 32, "event_version": 1}],
+        )
+
+        # P1 #2: Two open legacy review_churn blockers with no covered_blocker_refs must fail closed.
+        b1 = {
+            "task_id": "ODP-SAME-SEC-001",
+            "owner": "Claude",
+            "waiting_for": "Human/Ops",
+            "kind": "review_churn",
+            "message": "Review churn wait 1",
+            "status": "open",
+            "created_at": t2,
+        }
+        b2 = {
+            "task_id": "ODP-SAME-SEC-001",
+            "owner": "Claude",
+            "waiting_for": "Human/Ops",
+            "kind": "review_churn",
+            "message": "Review churn wait 2",
+            "status": "open",
+            "created_at": t4,
+        }
+        two_blocker_state = self._state(task)
+        two_blocker_state["blockers"] = [copy.deepcopy(b1), copy.deepcopy(b2)]
+        self.assertIn(
+            "multiple open review_churn",
+            ai_status.continuation_approval_validation_error(
+                task, legacy_receipt, state=two_blocker_state, now=ai_status.parse_timestamp(t4)
+            )
+            or "",
+        )
+        self.assertEqual(
+            ai_status.resolve_continuation_covered_blockers(
+                two_blocker_state, task, legacy_receipt, now=t4
+            ),
+            0,
+        )
+        self.assertEqual([b["status"] for b in two_blocker_state["blockers"]], ["open", "open"])
+
+        # Single older round-2 blocker (created_at < no_alt_at) must stay open.
+        older_state = self._state(task)
+        older_state["blockers"] = [copy.deepcopy(b1)]
+        self.assertEqual(
+            ai_status.resolve_continuation_covered_blockers(older_state, task, legacy_receipt, now=t4),
+            0,
+        )
+        self.assertEqual(older_state["blockers"][0]["status"], "open")
+
+        # Single post-issue blocker (created_at > issued_at) must stay open.
+        post_state = self._state(task)
+        post_state["blockers"] = [dict(copy.deepcopy(b2), created_at="2026-12-20T04:05:01Z")]
+        self.assertEqual(
+            ai_status.resolve_continuation_covered_blockers(post_state, task, legacy_receipt, now=t4),
+            0,
+        )
+        self.assertEqual(post_state["blockers"][0]["status"], "open")
+
+        # Single unambiguous matching legacy review_churn blocker resolves cleanly.
+        single_state = self._state(task)
+        single_state["blockers"] = [copy.deepcopy(b2)]
+        self.assertEqual(
+            ai_status.resolve_continuation_covered_blockers(single_state, task, legacy_receipt, now=t4),
+            1,
+        )
+        self.assertEqual(single_state["blockers"][0]["status"], "resolved")
 
 
 class HistoricalClosemergeProvenanceTests(unittest.TestCase):

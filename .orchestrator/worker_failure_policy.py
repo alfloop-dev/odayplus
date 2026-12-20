@@ -2519,7 +2519,15 @@ def task_has_unresolved_decision_obligation(
         )
     ):
         return True
-    return _undecided_task_event(config, task, status=status) is not None
+    return (
+        _undecided_task_event(
+            config,
+            task,
+            status=status,
+            include_unsettled_decision_event=True,
+        )
+        is not None
+    )
 
 
 @_entrypoint
@@ -3617,28 +3625,22 @@ def _undecided_task_event(
     task: dict[str, Any] | None,
     *,
     status: dict[str, Any] | None = None,
+    include_unsettled_decision_event: bool = False,
 ) -> runtime_ai_status.TaskDecisionEvent | None:
     """Return the newest note/reopen that no actual decision has answered yet.
 
     Delegates event parsing, legacy reopen detection, and decision/continuation
     coverage to ``scripts/ai_status.py`` so dispatch, lifecycle transitions,
-    and ``task-review-gate`` share one decision truth.
+    merge advancement, and ``task-review-gate`` share one decision truth.
+    ``review_churn.enabled`` and ``eligible_statuses`` control handover and
+    rotation only; they never hide an unresolved native obligation.
     """
-    settings = review_churn_settings(config)
-    if not settings.get("enabled", True) or not isinstance(task, dict):
+    if not isinstance(task, dict):
         return None
     task_status = str(task.get("status") or "").strip().lower()
     if task_status in {"done", "archived", "cancelled"}:
         return None
     review_or_finalize = _review_or_finalize_statuses(config)
-    eligible_statuses = {
-        str(value).strip().lower()
-        for value in (settings.get("eligible_statuses") or ())
-        if str(value).strip()
-    } | review_or_finalize
-    awaiting_decision = task_status == "blocked" and task.get("waiting_for") in runtime_ai_status.NON_WORKER_ACTORS
-    if task_status not in eligible_statuses and not awaiting_decision:
-        return None
     schema = config.get("schema", {}) or {}
     task_id = str(task.get(str(schema.get("task_id_field") or "id")) or task.get("id") or "").strip()
     if not task_id:
@@ -3658,7 +3660,7 @@ def _undecided_task_event(
         task,
         state=board if isinstance(board, dict) else {},
         include_legacy_reopen=(task_status not in review_or_finalize),
-        include_unsettled_decision_event=False,
+        include_unsettled_decision_event=include_unsettled_decision_event,
     )
 
 

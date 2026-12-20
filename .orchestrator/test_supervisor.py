@@ -18792,6 +18792,401 @@ class WorkerReassignmentTests(unittest.TestCase):
                         )
                     self.assertEqual(self._tick(config, state, times=2), [])
 
+    def test_same_second_origin_dev_legacy_receipt_and_four_p1_regressions(self) -> None:
+        """PR #1950 P1 #1-#4 E2E regressions: same-second receipt, multi-blocker, settings, and prose."""
+        t2 = "2026-12-20T02:05:00Z"
+        t2_consumed = "2026-12-20T02:10:00Z"
+        t4 = "2026-12-20T04:05:00Z"
+        sub = {
+            "pr_number": 1950,
+            "pr_url": "https://example.invalid/pr/1950",
+            "branch": "task/EVENT-1",
+            "remote_sha": "a" * 40,
+            "base_branch": "dev",
+            "verified_at": "2026-12-20T00:30:00Z",
+            "submitted_by": "Antigravity",
+        }
+        consumed_threshold = {
+            "approval_id": "apr-r2-consumed",
+            "status": "consumed",
+            "task_id": "EVENT-1",
+            "task_scope": "EVENT-1",
+            "scope": {"task_id": "EVENT-1"},
+            "reason": "Round 2 continuation",
+            "issued_by": "Human/Ops",
+            "issued_at": t2_consumed,
+            "consumed_at": t2_consumed,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "nonce": "nonce-r2-same-sec-e2e",
+            "review_reopen_count": 2,
+            "review_churn_escalated_at_count": 2,
+            "review_churn_escalated_at": t2,
+        }
+
+        def _reopen_entry(count: int, owner: str, ts: str, eid_char: str) -> dict[str, Any]:
+            return {
+                "event_schema_version": 1,
+                "event_id": eid_char * 32,
+                "event_version": count,
+                "count": count,
+                "at": ts,
+                "by": "Claude",
+                "owner": owner,
+                "message": f"Round {count} finding",
+                "reason": "review_finding",
+                "category": "substantive_review",
+                "is_churn": True,
+            }
+
+        v1_history = [
+            _reopen_entry(1, "Pi", "2026-12-20T01:00:00Z", "1"),
+            _reopen_entry(2, "Pi", t2, "2"),
+            _reopen_entry(3, "Antigravity", "2026-12-20T03:00:00Z", "3"),
+            _reopen_entry(4, "Antigravity", t4, "4"),
+        ]
+
+        def _same_sec_overrides(**extra: Any) -> dict[str, Any]:
+            return {
+                "status": "blocked",
+                "waiting_for": "Human/Ops",
+                "owner": "Antigravity",
+                "reviewer": "Claude",
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 2,
+                "review_churn_escalated_at": t2,
+                "review_churn_continuation_consumed_at": t2_consumed,
+                "human_continuation_approval_history": [json.loads(json.dumps(consumed_threshold))],
+                "review_churn_reassigned_at_count": 4,
+                "review_churn_previous_owner": "Antigravity",
+                "review_churn_last_reassigned_at": t4,
+                "review_churn_epoch_failed_owners": ["Pi", "Antigravity"],
+                "next": "Review churn fail-closed: no viable alternative owner available after 4 reviewer reopens.",
+                "task_event_version": 4,
+                "review_reopen_history": json.loads(json.dumps(v1_history)),
+                "review_submission": dict(sub),
+                **extra,
+            }
+
+        def _issue_via_origin_dev(root: Path, board_path: Path, nonce: str) -> dict[str, Any]:
+            repo_root = Path(__file__).resolve().parents[1]
+            has_origin_dev = subprocess.run(
+                ["git", "cat-file", "-e", "origin/dev:scripts/ai_status.py"],
+                cwd=repo_root,
+                capture_output=True,
+                check=False,
+            ).returncode == 0
+            if has_origin_dev:
+                source = subprocess.check_output(
+                    ["git", "show", "origin/dev:scripts/ai_status.py"],
+                    cwd=repo_root,
+                    text=True,
+                )
+                legacy_path = root / "origin_dev_ai_status.py"
+                legacy_path.write_text(source, encoding="utf-8")
+                import importlib.util
+
+                spec = importlib.util.spec_from_file_location("origin_dev_ai_status", legacy_path)
+                assert spec is not None and spec.loader is not None
+                legacy_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(legacy_mod)
+                board = json.loads(board_path.read_text())
+                with (
+                    mock.patch.object(legacy_mod, "iso_now", return_value=t4),
+                    mock.patch.object(legacy_mod, "append_log"),
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    legacy_mod.command_approve_continuation(
+                        board,
+                        [
+                            "EVENT-1",
+                            "Pre-upgrade same-second round 4 continuation",
+                            "2099-01-01T00:00:00Z",
+                            nonce,
+                        ],
+                    )
+                board_path.write_text(json.dumps(board))
+                return board["tasks"][0]["human_continuation_approval"]
+
+            # Shallow CI fallback mirroring exact origin/dev:scripts/ai_status.py:8725-8747 output.
+            board = json.loads(board_path.read_text())
+            task = board["tasks"][0]
+            receipt = {
+                "approval_id": f"apr-{nonce}",
+                "approval_type": "human_ops_continuation",
+                "blocker_authority_digest": ai_status.blocker_authority_digest(task),
+                "blocker_provenance_id": (task.get("blocker_provenance") or {}).get("record_id"),
+                "status": "issued",
+                "task_id": "EVENT-1",
+                "task_scope": "EVENT-1",
+                "scope": {"task_id": "EVENT-1"},
+                "reason": "Pre-upgrade same-second round 4 continuation",
+                "issued_by": "Human/Ops",
+                "issued_at": t4,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "nonce": nonce,
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 2,
+                "consumed_at": None,
+                "consumed_by": None,
+                "consumption_reason": None,
+            }
+            task["human_continuation_approval"] = receipt
+            board.setdefault("human_continuation_approval_nonce_registry", {})[nonce] = {
+                "task_id": "EVENT-1",
+                "approval_id": receipt["approval_id"],
+                "issued_at": t4,
+            }
+            board_path.write_text(json.dumps(board))
+            return receipt
+
+        # P1 #1 & P1 #4: Same-second origin/dev receipt with engineering prose consumes once & dispatches once.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            config, path, state = self._enter_event_harness(stack, root, **_same_sec_overrides())
+            nonce = "nonce-origin-dev-same-sec-r4"
+            receipt = _issue_via_origin_dev(root, path, nonce)
+            self.assertEqual(receipt["issued_at"], t4)
+            self.assertNotIn("task_event_version", receipt)
+            self.assertNotIn("covered_reopen_refs", receipt)
+
+            with mock.patch.object(supervisor, "utc_now", return_value=t4):
+                self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+                self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+            resumed = json.loads(path.read_text())
+            resumed_task = resumed["tasks"][0]
+            self.assertEqual(resumed_task["status"], "todo")
+            self.assertNotIn("waiting_for", resumed_task)
+            archived = resumed_task["human_continuation_approval_history"][-1]
+            self.assertEqual(archived["status"], "consumed")
+            self.assertEqual(archived["review_churn_reassigned_at_count"], 4)
+            self.assertEqual(archived["review_churn_last_reassigned_at"], t4)
+            self.assertEqual(archived["review_churn_previous_owner"], "Antigravity")
+            self.assertEqual(
+                archived["covered_reopen_refs"],
+                [
+                    {"event_schema_version": 1, "event_id": r["event_id"], "event_version": r["event_version"]}
+                    for r in v1_history
+                ],
+            )
+            self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, resumed))
+            self.assertEqual(self._tick(config, state, times=2), [("antigravity", "owned_ready_dispatch")])
+
+            # Same-second round-5 reopen is NOT covered and hands off once to Orchestrator.
+            reopen_board = json.loads(path.read_text())
+            reopen_board["tasks"][0]["status"] = "review"
+            path.write_text(json.dumps(reopen_board))
+            with mock.patch.object(ai_status, "iso_now", return_value=t4):
+                reopened5 = self._native(
+                    "Claude", "reopen", "EVENT-1", "Same-second round 5 finding", "--reason=review_finding"
+                )
+            self.assertEqual(reopened5["tasks"][0]["review_reopen_count"], 5)
+            for role, agent in (("owner", "Antigravity"), ("helper", "Pi"), ("reviewer", "Claude")):
+                self.assertFalse(
+                    supervisor.agent_can_take_task(config, agent, reopened5["tasks"][0], role=role, status=reopened5)
+                )
+            self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, state, reopened5))
+            handed = json.loads(path.read_text())
+            self.assertEqual((handed["tasks"][0]["status"], handed["tasks"][0]["waiting_for"]), ("blocked", "Orchestrator"))
+
+        # P1 #2: Two open legacy review_churn blockers with legacy receipt refuse consumption & leave both open.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            config, path, state = self._enter_event_harness(stack, root, **_same_sec_overrides())
+            board = json.loads(path.read_text())
+            board["blockers"] = [
+                {
+                    "task_id": "EVENT-1",
+                    "owner": "Antigravity",
+                    "waiting_for": "Human/Ops",
+                    "kind": "review_churn",
+                    "message": "Review churn wait 1",
+                    "status": "open",
+                    "created_at": t2,
+                },
+                {
+                    "task_id": "EVENT-1",
+                    "owner": "Antigravity",
+                    "waiting_for": "Human/Ops",
+                    "kind": "review_churn",
+                    "message": "Review churn wait 2",
+                    "status": "open",
+                    "created_at": t4,
+                },
+            ]
+            path.write_text(json.dumps(board))
+            # Use legacy receipt shape without covered_blocker_refs.
+            board = json.loads(path.read_text())
+            legacy_receipt = {
+                "approval_id": "apr-two-legacy-blockers",
+                "approval_type": "human_ops_continuation",
+                "blocker_authority_digest": ai_status.blocker_authority_digest(board["tasks"][0]),
+                "blocker_provenance_id": None,
+                "status": "issued",
+                "task_id": "EVENT-1",
+                "task_scope": "EVENT-1",
+                "scope": {"task_id": "EVENT-1"},
+                "reason": "Legacy receipt without blocker ref",
+                "issued_by": "Human/Ops",
+                "issued_at": t4,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "nonce": "nonce-two-legacy-blockers",
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 2,
+                "consumed_at": None,
+                "consumed_by": None,
+                "consumption_reason": None,
+            }
+            board["tasks"][0]["human_continuation_approval"] = legacy_receipt
+            board.setdefault("human_continuation_approval_nonce_registry", {})[legacy_receipt["nonce"]] = {
+                "task_id": "EVENT-1",
+                "approval_id": legacy_receipt["approval_id"],
+                "issued_at": t4,
+            }
+            path.write_text(json.dumps(board))
+            self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+            after = json.loads(path.read_text())
+            self.assertEqual([b["status"] for b in after["blockers"]], ["open", "open"])
+            self.assertEqual(after["tasks"][0]["status"], "blocked")
+            self.assertEqual(after["tasks"][0]["human_continuation_approval"]["status"], "issued")
+            self.assertEqual(self._tick(config, state, times=2), [])
+
+        # P1 #3: review_churn.enabled=False and excluded eligible_statuses still block all roles & merge.
+        for label, rc_override in (
+            ("disabled", {"enabled": False, "eligible_statuses": ["todo", "in_progress"]}),
+            ("excluded_statuses", {"enabled": True, "eligible_statuses": []}),
+        ):
+            for card_status in ("todo", "in_progress", "review", "review_approved"):
+                with self.subTest(case=label, card_status=card_status):
+                    with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                        root = Path(directory)
+                        config, path, state = self._enter_event_harness(
+                            stack,
+                            root,
+                            status=card_status,
+                            owner="Antigravity",
+                            reviewer="Claude",
+                            **({"approved_head": "a" * 40} if card_status == "review_approved" else {}),
+                        )
+                        config["worker_reassignment"]["review_churn"].update(rc_override)
+                        with mock.patch.object(ai_status, "iso_now", return_value=t4):
+                            board = self._native("Claude", "note", "EVENT-1", "Unresolved v1 obligation")
+                        note_ev = board["tasks"][0]["note_history"][-1]
+                        task = board["tasks"][0]
+                        self.assertTrue(
+                            supervisor.task_has_unresolved_decision_obligation(config, task, status=board)
+                        )
+                        for role, agent in (("owner", "Antigravity"), ("helper", "Pi"), ("reviewer", "Claude")):
+                            self.assertFalse(
+                                supervisor.agent_can_take_task(config, agent, task, role=role, status=board)
+                            )
+                        self.assertEqual(self._tick(config, state, times=1), [])
+                        if card_status == "review_approved":
+                            import dispatch_engine
+
+                            with (
+                                mock.patch.object(
+                                    ai_status, "task_pr_ci_status", return_value=("OPEN", "success")
+                                ),
+                                mock.patch.object(dispatch_engine, "route_approved_pr_to_merge") as route_mock,
+                            ):
+                                dispatch_engine.advance_approved_prs_to_merge(config, board, {"review_approved"})
+                            route_mock.assert_not_called()
+                        # Handover policy itself respects enabled=False / excluded statuses.
+                        if label == "disabled" or card_status not in {"review", "review_approved"}:
+                            self.assertFalse(
+                                supervisor.reassign_tasks_after_review_churn(config, state, board)
+                            )
+                        # Once Orchestrator decides the v1 event, the obligation clears.
+                        with mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T04:06:00Z"):
+                            decided = self._native(
+                                "Orchestrator",
+                                "note",
+                                "EVENT-1",
+                                "Decided v1 note",
+                                f"--event-id={note_ev['event_id']}",
+                                f"--event-version={note_ev['event_version']}",
+                            )
+                        self.assertFalse(
+                            supervisor.task_has_unresolved_decision_obligation(
+                                config, decided["tasks"][0], status=decided
+                            )
+                        )
+
+        # P1 #4 positive: engineering prose with deployment/production words consumes & dispatches once.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            root = Path(directory)
+            config, path, state = self._enter_event_harness(
+                stack,
+                root,
+                **_same_sec_overrides(
+                    next="No production deployment is required. Fix the regression before review."
+                ),
+            )
+            with (
+                mock.patch.object(ai_status, "iso_now", return_value=t4),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Pure engineering prose continuation",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-p4-pos-prose",
+                )
+            with mock.patch.object(supervisor, "utc_now", return_value=t4):
+                self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+                self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+            resumed = json.loads(path.read_text())
+            self.assertEqual(resumed["tasks"][0]["status"], "todo")
+            self.assertEqual(self._tick(config, state, times=2), [("antigravity", "owned_ready_dispatch")])
+
+        # P1 #4 negative: same engineering prose WITH deployment_gate=True or open deployment blocker stays blocked.
+        for label, extra_task, extra_blockers in (
+            ("deployment_gate", {"deployment_gate": True}, []),
+            (
+                "open_deployment_blocker",
+                {},
+                [
+                    {
+                        "task_id": "EVENT-1",
+                        "owner": "Antigravity",
+                        "waiting_for": "Human/Ops",
+                        "kind": "deployment",
+                        "message": "Manual deployment approval required",
+                        "status": "open",
+                        "created_at": t4,
+                    }
+                ],
+            ),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                    root = Path(directory)
+                    config, path, state = self._enter_event_harness(
+                        stack,
+                        root,
+                        **_same_sec_overrides(
+                            next="No production deployment is required. Fix the regression before review.",
+                            **extra_task,
+                        ),
+                    )
+                    if extra_blockers:
+                        board = json.loads(path.read_text())
+                        board["blockers"] = extra_blockers
+                        path.write_text(json.dumps(board))
+                    with self.assertRaises(SystemExit):
+                        self._native(
+                            "Human/Ops",
+                            "approve_continuation",
+                            "EVENT-1",
+                            "Should fail closed",
+                            "2099-01-01T00:00:00Z",
+                            f"nonce-p4-neg-{label}",
+                        )
+                    self.assertEqual(self._tick(config, state, times=1), [])
+
     def test_historical_resolved_waiting_for_dispatches_reviewer_and_approves_end_to_end(self) -> None:
         """Finding ① E2E: legacy resolved blocker + historical waiting_for submits, dispatches reviewer, and approves."""
         fixed_ts = "2026-12-20T07:45:00Z"
@@ -19587,19 +19982,56 @@ class HumanContinuationApprovalSupervisorTests(unittest.TestCase):
             write_activity_log.assert_not_called()
 
     def test_independent_production_gate_is_not_released_by_continuation_approval(self) -> None:
-        task = self._task(
+        for label, task_extra, blockers in (
+            ("production_gate", {"production_gate": True}, []),
+            ("deployment_gate", {"deployment_gate": True}, []),
+            (
+                "open_deployment_blocker",
+                {},
+                [
+                    {
+                        "task_id": "EVENT-1",
+                        "owner": "Antigravity",
+                        "waiting_for": "Human/Ops",
+                        "kind": "deployment",
+                        "message": "Manual deployment approval required",
+                        "status": "open",
+                    }
+                ],
+            ),
+        ):
+            with self.subTest(case=label):
+                task = self._task(
+                    self._approval(),
+                    next="Review churn is also blocked pending production deployment approval.",
+                    **task_extra,
+                )
+                if blockers:
+                    blockers = [dict(b, task_id=task["id"], owner=task["owner"]) for b in blockers]
+                status = {"tasks": [task], "blockers": blockers}
+                with (
+                    mock.patch.object(supervisor, "load_status", return_value=status),
+                    mock.patch.object(supervisor, "commit_canonical_task_transition") as commit,
+                    mock.patch.object(supervisor, "write_activity_log"),
+                ):
+                    self.assertFalse(supervisor.consume_human_continuation_approvals(self.config, {}))
+                self.assertEqual(task["status"], "blocked")
+                commit.assert_not_called()
+
+        # Pure engineering prose without structured gates or independent blockers consumes cleanly.
+        prose_task = self._task(
             self._approval(),
-            next="Review churn is also blocked pending production deployment approval.",
+            next="No production deployment is required. Fix the regression before review.",
         )
-        status = {"tasks": [task], "blockers": []}
+        prose_status = {"tasks": [prose_task], "blockers": []}
         with (
-            mock.patch.object(supervisor, "load_status", return_value=status),
-            mock.patch.object(supervisor, "commit_canonical_task_transition") as commit,
+            mock.patch.object(supervisor, "load_status", return_value=prose_status),
+            mock.patch.object(supervisor, "commit_canonical_task_transition", return_value=True),
             mock.patch.object(supervisor, "write_activity_log"),
         ):
-            self.assertFalse(supervisor.consume_human_continuation_approvals(self.config, {}))
-        self.assertEqual(task["status"], "blocked")
-        commit.assert_not_called()
+            self.assertTrue(supervisor.consume_human_continuation_approvals(self.config, {}))
+        self.assertEqual(prose_task["status"], "todo")
+        self.assertEqual(prose_task["human_continuation_approval_history"][-1]["status"], "consumed")
 
     def test_production_deployment_title_does_not_block_review_churn_consumption(self) -> None:
         task = self._task(

@@ -4472,20 +4472,14 @@ def consume_human_continuation_approvals(
             "consumed_by": "Orchestrator",
             "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
         }
-        if (
-            "task_event_version" in approval
-            and type(approval.get("task_event_version")) is int
-            and approval["task_event_version"] >= 0
-        ):
-            consumed_updates["consumed_task_event_version"] = approval["task_event_version"]
-        if (
-            consumed_wait is not None
-            and consumed_wait.mode == "no_alt"
-            and not runtime_ai_status._approval_has_no_alt_binding(approval)
-        ):
-            consumed_updates["review_churn_reassigned_at_count"] = consumed_wait.no_alt_count
-            consumed_updates["review_churn_last_reassigned_at"] = consumed_wait.no_alt_at
-            consumed_updates["review_churn_previous_owner"] = consumed_wait.no_alt_owner
+        consumed_updates.update(
+            runtime_ai_status.continuation_consumption_coverage_updates(
+                task,
+                approval,
+                state=status,
+                wait_bound=consumed_wait,
+            )
+        )
         consumed.update(consumed_updates)
         history = task.get("human_continuation_approval_history")
         history = list(history) if isinstance(history, list) else []
@@ -4942,17 +4936,30 @@ def normalize_mainline_task_assignment(
     reopen_blocked = blocked_task_auto_recovery_eligible(
         config, task, task_map, status_snapshot=status_snapshot,
     )
-    owner_allowed = (
-        task_status not in {"todo", "in_progress", "review_approved", "blocked"}
-        or agent_can_take_task(config, owner, task, role=ROLE_OWNER)
+    has_unresolved_decision = task_has_unresolved_decision_obligation(
+        config,
+        task,
+        status=status_snapshot,
+        allow_bare_owner_notification=True,
+        allow_worker_dependency_blocker=(task_status == "blocked"),
     )
-    # A reviewer label is only executable while the task is in review.  Older
-    # task records commonly keep a coordinator/placeholder reviewer on todo
-    # work; that metadata must not trigger an unnecessary owner reassignment.
-    reviewer_allowed = (
-        task_status != "review"
-        or agent_can_take_task(config, reviewer, task, role=ROLE_REVIEWER)
-    )
+    if has_unresolved_decision:
+        if not reopen_blocked:
+            return False
+        owner_allowed = True
+        reviewer_allowed = True
+    else:
+        owner_allowed = (
+            task_status not in {"todo", "in_progress", "review_approved", "blocked"}
+            or agent_can_take_task(config, owner, task, role=ROLE_OWNER)
+        )
+        # A reviewer label is only executable while the task is in review.  Older
+        # task records commonly keep a coordinator/placeholder reviewer on todo
+        # work; that metadata must not trigger an unnecessary owner reassignment.
+        reviewer_allowed = (
+            task_status != "review"
+            or agent_can_take_task(config, reviewer, task, role=ROLE_REVIEWER)
+        )
     if owner_allowed and reviewer_allowed and not reopen_blocked:
         return False
 

@@ -599,61 +599,6 @@ def blocker_provenance_error(task: dict[str, Any]) -> str | None:
     return None
 
 
-def blocked_task_prose_context(task: dict[str, Any]) -> str:
-    """Return blocker prose without task/dependency identifiers, code identifiers, and paths.
-
-    Titles and summaries describe the work, not why a blocked task is waiting.
-    Continuation eligibility must therefore inspect only the same blocker-facing
-    fields used by Supervisor. Only a valid Human/Ops adjudication can classify
-    exact spans as resolved, historical or other-task; unclassified fields and
-    current spans retain the legacy keyword guard. This is not authorization.
-    We remove identifiers whose tokens can look
-    like hard-gate markers (for example ``...-DATASET-...``), code identifiers,
-    file paths, backtick snippets, key=value pairs, and CI job references.
-    """
-    identifiers = [str(task.get("id") or "")]
-    identifiers.extend(str(dep) for dep in (task.get("depends_on") or []))
-    classifications = {}
-    if "blocker_provenance" in task and blocker_provenance_error(task) is None:
-        classifications = task["blocker_provenance"]["fields"]
-    raw_context = " ".join(
-        "".join(segment["text"] for segment in classifications[key] if segment["kind"] == "current")
-        if key in classifications else str(task.get(key) or "")
-        for key in BLOCKER_PROSE_FIELDS
-    )
-
-    # 1. Strip code blocks and inline backticks
-    context = re.sub(r"```[\s\S]*?```", " ", raw_context)
-    context = re.sub(r"`[^`]*`", " ", context)
-
-    # 2. Strip <key>=<value> pairs
-    context = re.sub(r"[A-Za-z0-9_.\-/]+\s*=\s*[A-Za-z0-9_.\-/]+", " ", context)
-
-    # 3. Strip paths with slashes or files with specified extensions (.py .sh .tf .yml .yaml .json)
-    context = re.sub(r"[A-Za-z0-9_.\-]*/[A-Za-z0-9_.\-/]+", " ", context)
-    context = re.sub(
-        r"\b[A-Za-z0-9_.\-]+\.(?:py|sh|tf|yml|yaml|json)\b",
-        " ",
-        context,
-        flags=re.IGNORECASE,
-    )
-
-    # 4. Strip snake_case identifiers containing underscore
-    context = re.sub(r"\b[A-Za-z0-9_]*_[A-Za-z0-9_]*\b", " ", context)
-
-    # 5. Strip job references (e.g. 'deploy 相關 job', 'build job', 'deploy job')
-    context = re.sub(
-        r"\b[A-Za-z0-9_.\-]+\s*(?:相關\s*)?job\b", " ", context, flags=re.IGNORECASE
-    )
-
-    context = context.casefold()
-    for identifier in identifiers:
-        token = identifier.strip().casefold()
-        if token:
-            context = context.replace(token, " ")
-    return context
-
-
 _NO_ALT_APPROVAL_FIELDS = (
     "review_churn_reassigned_at_count",
     "review_churn_last_reassigned_at",
@@ -819,16 +764,11 @@ def _legacy_overlapping_no_alt_wait_error(
         if approval.get("blocker_provenance_id") != record_id:
             return "approval blocker provenance does not match the task"
         if isinstance(state, dict):
-            for blocker in state.get("blockers") or []:
-                if (
-                    isinstance(blocker, dict)
-                    and str(blocker.get("task_id") or "").strip() == task_id
-                    and str(blocker.get("status") or "").strip().lower() != "resolved"
-                    and str(blocker.get("waiting_for") or "").strip().casefold()
-                    in {"human/ops", "human", "ops"}
-                    and not _is_continuation_eligible_blocker(task_id, blocker)
-                ):
-                    return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
+            eligible_open, ineligible_open = _legacy_open_human_blockers_partition(state, task_id)
+            if ineligible_open:
+                return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
+            if len(eligible_open) > 1:
+                return "task has multiple open review_churn Human/Ops blockers without covered_blocker_refs; escalate ambiguity to Supervisor"
     return None
 
 
@@ -1181,39 +1121,15 @@ def continuation_approval_gate_error(
         provenance_error = blocker_provenance_error(task)
         if provenance_error:
             return provenance_error
-    blocker_context = blocked_task_prose_context(task)
     is_active, active_error = _review_churn_escalation_is_active(task, state=state)
     if not is_active:
         return active_error
-
-    hard_gate_markers = (
-        "credential",
-        "secret",
-        "password",
-        "token",
-        "deploy",
-        "deployment",
-        "production",
-        "prod ",
-        "live-e2e",
-        "live rollout",
-        "dataset",
-        "attestation",
-        "external-data",
-        "external data",
-        "external authorization",
-        "approval required",
-        "approval gate",
-        "authorization",
-        "manual approval",
-        "human gate",
-        "operator intervention",
-        "merge queue",
-        "sign-off",
-        "signoff",
-    )
-    if any(marker in blocker_context for marker in hard_gate_markers):
-        return "task carries an independent credentials/deployment/production or human gate"
+    if isinstance(state, dict):
+        task_id = str(task.get("id") or "").strip()
+        if task_id:
+            eligible_open, ineligible_open = _legacy_open_human_blockers_partition(state, task_id)
+            if (eligible_open or ineligible_open) and not eligible_open:
+                return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
     return None
 
 
@@ -1459,14 +1375,8 @@ def continuation_approval_validation_error(
                 if type(raw_approval_version) is int and entry["event_version"] > raw_approval_version:
                     return "approval covered_blocker_refs event_version exceeds task_event_version"
     if isinstance(state, dict):
-        open_human_blockers = [
-            blocker
-            for blocker in (state.get("blockers") or [])
-            if isinstance(blocker, dict)
-            and str(blocker.get("task_id") or "").strip() == task_id
-            and str(blocker.get("status") or "").strip().lower() != "resolved"
-            and str(blocker.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
-        ]
+        eligible_open, ineligible_open = _legacy_open_human_blockers_partition(state, task_id)
+        open_human_blockers = eligible_open + ineligible_open
         if "covered_blocker_refs" in approval:
             raw_covered = approval.get("covered_blocker_refs")
             if isinstance(raw_covered, list) and len(raw_covered) == 1:
@@ -1478,11 +1388,11 @@ def continuation_approval_validation_error(
             elif isinstance(raw_covered, list) and len(raw_covered) == 0:
                 if open_human_blockers:
                     return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
-        elif open_human_blockers and not any(
-            _is_continuation_eligible_blocker(task_id, blocker)
-            for blocker in open_human_blockers
-        ):
-            return "task has no open verifiable review_churn blocker for continuation"
+        elif open_human_blockers:
+            if not eligible_open:
+                return "task has no open verifiable review_churn blocker for continuation"
+            if len(eligible_open) > 1:
+                return "task has multiple open review_churn Human/Ops blockers without covered_blocker_refs; escalate ambiguity to Supervisor"
     active_wait, active_error = _resolve_active_review_churn_wait(task, state=state)
     if active_wait is None:
         return active_error
@@ -2277,6 +2187,29 @@ def _find_blocker_by_identity_ref(
     return matches[0] if len(matches) == 1 else None
 
 
+def _legacy_open_human_blockers_partition(
+    state: dict[str, Any],
+    task_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition open Human/Ops blockers for ``task_id`` into ``(eligible, ineligible)``."""
+    eligible: list[dict[str, Any]] = []
+    ineligible: list[dict[str, Any]] = []
+    for blocker in state.get("blockers") or []:
+        if (
+            not isinstance(blocker, dict)
+            or str(blocker.get("task_id") or "").strip() != task_id
+            or str(blocker.get("status") or "").strip().lower() == "resolved"
+            or str(blocker.get("waiting_for") or "").strip().casefold()
+            not in {"human/ops", "human", "ops"}
+        ):
+            continue
+        if _is_continuation_eligible_blocker(task_id, blocker):
+            eligible.append(blocker)
+        else:
+            ineligible.append(blocker)
+    return eligible, ineligible
+
+
 def _continuation_provable_reopen_refs(
     task: dict[str, Any],
     task_id: str,
@@ -2285,6 +2218,8 @@ def _continuation_provable_reopen_refs(
     wait_bound: ReviewChurnWaitBound | None,
     bound_blocker: dict[str, Any] | None = None,
     has_bound_blocker_ref: bool = False,
+    issued_at: str = "",
+    strict_before_issued: bool = False,
 ) -> list[dict[str, Any]]:
     """Return substantive v1 reopens provably linked to a review-churn continuation.
 
@@ -2297,6 +2232,8 @@ def _continuation_provable_reopen_refs(
     ``task["review_reopen_count"]``.
     """
     if not task_id or wait_bound is None:
+        return []
+    if issued_at and parse_timestamp(issued_at) is None:
         return []
     if wait_bound.mode == "threshold":
         if wait_bound.escalated_count <= 0:
@@ -2361,6 +2298,14 @@ def _continuation_provable_reopen_refs(
         if blocker_created_at:
             if parse_timestamp(entry_at) is None or _timestamp_strictly_later(entry_at, blocker_created_at):
                 continue
+        if issued_at:
+            if parse_timestamp(entry_at) is None:
+                continue
+            if strict_before_issued:
+                if not _timestamp_strictly_later(issued_at, entry_at):
+                    continue
+            elif _timestamp_strictly_later(entry_at, issued_at):
+                continue
         if require_exact_round and entry_count == bound_count:
             entry_owner = canonical_agent_name(entry.get("owner"))
             if entry_owner and entry_owner.casefold() == expected_owner.casefold():
@@ -2381,6 +2326,82 @@ def _continuation_provable_reopen_refs(
     return covered
 
 
+def continuation_consumption_coverage_updates(
+    task: dict[str, Any],
+    approval: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+    wait_bound: ReviewChurnWaitBound | None = None,
+) -> dict[str, Any]:
+    """Return archived coverage fields to persist when consuming ``approval``.
+
+    Ensures pre-upgrade receipts validated against a same-second wait persist
+    the exact wait binding and provable v1 reopen references they satisfied so
+    later coverage readback does not fall back to strict timestamp inequality.
+    """
+    updates: dict[str, Any] = {}
+    if (
+        "task_event_version" in approval
+        and type(approval.get("task_event_version")) is int
+        and approval["task_event_version"] >= 0
+    ):
+        updates["consumed_task_event_version"] = approval["task_event_version"]
+
+    effective_wait = wait_bound
+    if effective_wait is None:
+        effective_wait, _ = _resolve_active_review_churn_wait(task, state=state)
+
+    if effective_wait is not None:
+        if effective_wait.mode == "no_alt" and not _approval_has_no_alt_binding(approval):
+            updates["review_churn_reassigned_at_count"] = effective_wait.no_alt_count
+            updates["review_churn_last_reassigned_at"] = effective_wait.no_alt_at
+            updates["review_churn_previous_owner"] = effective_wait.no_alt_owner
+        if (
+            effective_wait.mode == "threshold"
+            and effective_wait.escalated_at
+            and "review_churn_escalated_at" not in approval
+        ):
+            updates["review_churn_escalated_at"] = effective_wait.escalated_at
+
+    if "covered_reopen_refs" not in approval:
+        task_id = str(task.get("id") or "").strip()
+        raw_blocker_refs = approval.get("covered_blocker_refs")
+        has_bound_blocker_ref = isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 0
+        bound_blocker = (
+            _find_blocker_by_identity_ref(state, task_id, raw_blocker_refs[0])
+            if has_bound_blocker_ref and len(raw_blocker_refs) == 1
+            else None
+        )
+        approval_ver = (
+            approval["task_event_version"]
+            if "task_event_version" in approval
+            and type(approval.get("task_event_version")) is int
+            and approval["task_event_version"] >= 0
+            else None
+        )
+        issued_at = str(approval.get("issued_at") or "").strip()
+        strict_before_issued = (
+            approval_ver is None
+            and not str(approval.get("blocker_authority_digest") or "").strip()
+        )
+        provable_reopens = _continuation_provable_reopen_refs(
+            task,
+            task_id,
+            task_event_version=approval_ver,
+            wait_bound=effective_wait,
+            bound_blocker=bound_blocker,
+            has_bound_blocker_ref=has_bound_blocker_ref,
+            issued_at=issued_at,
+            strict_before_issued=strict_before_issued,
+        )
+        # Only persist covered_reopen_refs when non-empty so pure-legacy
+        # count-only tasks without v1 reopen history keep legacy coverage.
+        if provable_reopens:
+            updates["covered_reopen_refs"] = provable_reopens
+
+    return updates
+
+
 def resolve_continuation_covered_blockers(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -2392,9 +2413,9 @@ def resolve_continuation_covered_blockers(
 
     Never batch-closes blockers by matching prose such as ``"review churn"`` or
     by bundling multiple open blockers into a single permit. Legacy approvals
-    without ``covered_blocker_refs`` may resolve only explicit
-    ``kind == "review_churn"`` blockers whose event version (when present) is
-    not newer than the approval's ``task_event_version``.
+    without ``covered_blocker_refs`` never close multiple unbound blockers and
+    may resolve only a single unambiguously provable ``review_churn`` blocker
+    whose version/timestamp matches the approval.
     """
     task_id = str(task.get("id") or "").strip()
     if not task_id:
@@ -2405,47 +2426,61 @@ def resolve_continuation_covered_blockers(
     has_covered_refs = isinstance(raw_covered, list)
     if has_covered_refs and len(raw_covered) > 1:
         return 0
-    covered_v1: set[tuple[str, int]] = set()
-    covered_legacy: set[str] = set()
-    if has_covered_refs:
-        for entry in raw_covered:
-            if not isinstance(entry, dict):
-                continue
-            if (
-                entry.get("event_schema_version") == 1
-                and str(entry.get("event_id") or "").strip()
-                and type(entry.get("event_version")) is int
-                and entry["event_version"] > 0
-            ):
-                covered_v1.add((str(entry["event_id"]).strip(), entry["event_version"]))
-            elif isinstance(entry.get("legacy_blocker_fingerprint"), str) and entry["legacy_blocker_fingerprint"].strip():
-                covered_legacy.add(entry["legacy_blocker_fingerprint"].strip())
-
     raw_approval_version = approval.get("task_event_version")
     approval_version = raw_approval_version if type(raw_approval_version) is int and raw_approval_version >= 0 else None
+
+    if not has_covered_refs:
+        eligible_open, _ = _legacy_open_human_blockers_partition(state, task_id)
+        if len(eligible_open) != 1:
+            return 0
+        blocker = eligible_open[0]
+        blocker_ver = blocker.get("event_version")
+        if blocker_ver is not None:
+            if not (type(blocker_ver) is int and blocker_ver > 0 and approval_version is not None and blocker_ver <= approval_version):
+                return 0
+        else:
+            issued_at = str(approval.get("issued_at") or "").strip()
+            created_at = str(blocker.get("created_at") or "").strip()
+            if created_at and issued_at and _timestamp_strictly_later(created_at, issued_at):
+                return 0
+            wait_bound = _approval_review_churn_wait_bound(task, approval)
+            if wait_bound is not None and wait_bound.mode == "no_alt":
+                if parse_timestamp(created_at) is None or _timestamp_strictly_later(
+                    wait_bound.no_alt_at, created_at
+                ):
+                    return 0
+        blocker["status"] = "resolved"
+        blocker["resolved_at"] = now
+        blocker["resolution_ref"] = resolution_ref
+        return 1
+
+    covered_v1: set[tuple[str, int]] = set()
+    covered_legacy: set[str] = set()
+    for entry in raw_covered:
+        if not isinstance(entry, dict):
+            continue
+        if (
+            entry.get("event_schema_version") == 1
+            and str(entry.get("event_id") or "").strip()
+            and type(entry.get("event_version")) is int
+            and entry["event_version"] > 0
+        ):
+            covered_v1.add((str(entry["event_id"]).strip(), entry["event_version"]))
+        elif isinstance(entry.get("legacy_blocker_fingerprint"), str) and entry["legacy_blocker_fingerprint"].strip():
+            covered_legacy.add(entry["legacy_blocker_fingerprint"].strip())
 
     resolved_count = 0
     for blocker in state.get("blockers", []) or []:
         if not _is_continuation_eligible_blocker(task_id, blocker):
             continue
-        kind = str(blocker.get("kind") or "").strip().casefold()
-
-        matched = False
-        if has_covered_refs:
-            identity = _blocker_identity_ref(task_id, blocker)
-            if identity.get("event_schema_version") == 1:
-                matched = (
-                    (identity["event_id"], identity["event_version"]) in covered_v1
-                    and (approval_version is None or identity["event_version"] <= approval_version)
-                )
-            else:
-                matched = identity.get("legacy_blocker_fingerprint") in covered_legacy
-        elif kind == "review_churn":
-            blocker_ver = blocker.get("event_version")
-            if blocker_ver is None:
-                matched = True
-            elif type(blocker_ver) is int and blocker_ver > 0 and approval_version is not None:
-                matched = blocker_ver <= approval_version
+        identity = _blocker_identity_ref(task_id, blocker)
+        if identity.get("event_schema_version") == 1:
+            matched = (
+                (identity["event_id"], identity["event_version"]) in covered_v1
+                and (approval_version is None or identity["event_version"] <= approval_version)
+            )
+        else:
+            matched = identity.get("legacy_blocker_fingerprint") in covered_legacy
 
         if not matched:
             continue
@@ -2543,6 +2578,11 @@ def task_continuation_decision_coverage(
                     wait_bound=wait_bound,
                     bound_blocker=bound_blocker,
                     has_bound_blocker_ref=has_bound_blocker_ref,
+                    issued_at=issued_at,
+                    strict_before_issued=(
+                        issued_ver is None
+                        and not str(approval.get("blocker_authority_digest") or "").strip()
+                    ),
                 )
             }
             for entry in raw_reopens:
@@ -11281,8 +11321,7 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
             raise SystemExit("Only Human/Ops can adjudicate blocker provenance")
         if (task.get("status") != "blocked"
                 or str(task.get("waiting_for") or "").casefold() not in {"human/ops", "human", "ops"}
-                or not (task.get("review_churn_escalated_at")
-                        or _continuation_nonnegative_int(task.get("review_churn_escalated_at_count")))):
+                or not _review_churn_escalation_is_active(task, state=state)[0]):
             raise SystemExit("Blocker provenance requires explicit review-churn Human/Ops escalation")
         if not message.strip():
             raise SystemExit("Blocker provenance requires an audit message")
