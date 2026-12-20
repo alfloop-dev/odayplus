@@ -463,7 +463,7 @@ def process_queue(
             continue
         if record.get("status") in {"started", "completed", "failed"}:
             continue
-        if record.get("status") == "retry_backoff":
+        if model_rotation.has_dispatch_cooldown_wait(record):
             next_retry_at = _parse_iso_utc(str(record.get("next_retry_at") or ""))
             if next_retry_at is not None and next_retry_at > datetime.now(UTC):
                 continue
@@ -515,6 +515,12 @@ def process_queue(
             )
             changed = True
             continue
+        if retire_legacy_queue_retry(config, state, event, record, task_map.get(event.get("task_id"))):
+            changed = True
+            continue
+        if record.get("status") == "retry_backoff" and not model_rotation.has_dispatch_cooldown_wait(record):
+            # A retained terminal holder must be reconciled, not relaunched.
+            continue
         try:
             request = build_request(config, event)
         except Exception as exc:
@@ -535,7 +541,8 @@ def process_queue(
             changed = True
             continue
         request_provider = getattr(request, "provider", event.get("provider"))
-        if pending_dispatch_failure(state, task_map.get(event.get("task_id")), event.get("target_agent")):
+        dispatch_target = event.get("target_agent") or event.get("agent_id") or getattr(request, "agent_id", None)
+        if pending_dispatch_failure(state, task_map.get(event.get("task_id")), dispatch_target, config=config):
             record.update(status="failed", processed_at=utc_now(), error="Awaiting Supervisor decision")
             changed = True
             continue
@@ -818,6 +825,7 @@ def process_queue(
                 failure_worker,
                 failure_reason,
                 failure_kind=str(failure.get("kind") or ""),
+                config=config,
             )
             failure_kind = str(failure.get("kind") or "")
             if should_pause_dispatch_for_failure_kind(failure_kind):
@@ -842,6 +850,9 @@ def process_queue(
             changed = True
             continue
 
+        acknowledge_dispatched_retry(
+            state, task_map.get(event.get("task_id")), dispatch_target, config=config,
+        )
         worker_run_id = outcome or event_id
         queue_started_at = datetime.now(UTC)
         record["status"] = "manual_pending" if delivery and delivery.get("manual_confirmation_required") and not delivery.get("auto_delivered") else "started"
@@ -895,6 +906,11 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         "supersede_deferrals": 0,
     }
     workers = state.setdefault("workers", {})
+    # Poll-local only: a slot already yielded for a candidate must not make
+    # another agent yield for the same card before the dispatcher runs.
+    priority_yields: set[str] = set()
+    priority_yield_agent_slots: dict[str, int] = {}
+    priority_yield_helper_claims: dict[str, int] = {}
     for run_id in list(workers):
         # Retry/fallback launch can replace the nested worker map on save.
         workers = state.setdefault("workers", {})
@@ -1100,6 +1116,10 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             alive=alive,
             runner_reports_failure=runner_reports_failure,
         )
+        # The exit of a stopped helper belongs to the original lease.
+        # A still-running helper must retain a valid claim after renewal.
+        if alive and helper_disposition == "invalid":
+            assignment_matches = False
         if helper_claim_changed:
             poll_counts[
                 "helper_claim_renewals"
@@ -1247,15 +1267,26 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
         # classified, since a real quota failure must still fence its pool.
         if (
             not alive
-            and worker.get("status") in {"fallback", "manual_pending", "waiting_approval", "suspended_approval"}
+            and worker.get("status") in {"fallback", "manual_pending", "waiting_approval", "suspended_approval", "retry_backoff"}
             and supersede_worker_without_queue_event(config, state, worker)
         ):
             changed = True
             continue
+        # Older runtimes parked worker retries on disk. Never replay those
+        # requests automatically or charge a moved task for a former worker.
+        if not alive and worker.get("status") == "retry_backoff":
+            if pending_by_run.get(worker.get("run_id")):
+                continue
+            if supersede_worker_without_execution_authority(config, state, worker):
+                changed = True
+                continue
         if (worker.get("status") == "manual_pending" and not alive and not runner_reports_failure
                 and worker.get("mode") == "file_inbox" and worker.get("run_id")
                 and not pending_by_run.get(worker["run_id"])
                 and task_map.get(worker.get("task_id"), {}).get("supervisor_retry") == worker["run_id"]):
+            if supersede_worker_without_execution_authority(config, state, worker):
+                changed = True
+                continue
             changed = requeue_stale_manual_pending_worker(
                 config, state, worker, reason="Supervisor requested a fresh dispatch."
             ) or changed
@@ -1353,14 +1384,29 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             )
             changed = True
             continue
+        # The query may propose a candidate reservation, but it becomes real
+        # only after the existing safe-boundary check permits interruption.
+        # It judges provider readiness on this poll's own report, not on a
+        # file some other writer left. Do not put these transient keys in the
+        # persisted runtime state.
+        preemption_view = {
+            **state,
+            "_priority_yield_task_ids": set(priority_yields),
+            "_priority_yield_agent_slots": dict(priority_yield_agent_slots),
+            "_priority_yield_helper_claims": dict(priority_yield_helper_claims),
+            "_provider_report": provider_report,
+        }
         if (
             worker.get("queue_event_id")
             and worker.get("status") in active_statuses
             and not local_handoff_verified
-            and higher_priority_ready_task_exists(config, worker, task_map, state)
+            and higher_priority_ready_task_exists(config, worker, task_map, preemption_view)
         ):
             if not worker_can_be_preempted(config, worker, task_map, state, now=now):
                 continue
+            priority_yields.update(preemption_view["_priority_yield_task_ids"])
+            priority_yield_agent_slots.update(preemption_view["_priority_yield_agent_slots"])
+            priority_yield_helper_claims.update(preemption_view["_priority_yield_helper_claims"])
             preserve_worker_worktree_once("preempted_priority_escalation")
             if alive:
                 terminate_worker_pid(worker.get("pid"))
@@ -1772,6 +1818,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 worker,
                 failure_reason,
                 failure_kind=str(failure.get("kind") or ""),
+                config=config,
             )
             console_log(
                 f"worker failure: provider={worker.get('provider')} task={worker.get('task_id')} kind={failure.get('label')} transient={'yes' if failure.get('transient') else 'no'} reason={failure_reason}",
@@ -1853,7 +1900,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             ):
                 worker["status"] = "completed"
                 worker["last_event_at"] = utc_now()
-                clear_task_failure_streak(state, worker=worker)
+                clear_task_failure_streak(state, worker=worker, config=config)
                 write_activity_log(
                     config,
                     {
@@ -1878,7 +1925,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             ):
                 worker["status"] = "completed"
                 worker["last_event_at"] = utc_now()
-                clear_task_failure_streak(state, worker=worker)
+                clear_task_failure_streak(state, worker=worker, config=config)
                 write_activity_log(
                     config,
                     {
@@ -1967,6 +2014,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                         worker,
                         f"Handoff seal rejected: {handoff_seal.reason}: {handoff_seal.detail}",
                         failure_kind="handoff_seal_rejected",
+                        config=config,
                     )
                     worker["status"] = "failed"
                     worker["last_event_at"] = utc_now()
@@ -2029,6 +2077,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     worker,
                     failure_reason,
                     failure_kind="no_progress",
+                    config=config,
                 )
                 worker["status"] = "failed"
                 worker["last_event_at"] = utc_now()

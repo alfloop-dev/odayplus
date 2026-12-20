@@ -535,23 +535,9 @@ def _load() -> dict[str, Any]:
         return {}
 
 
-def _save(state: dict[str, Any]) -> None:
-    state_path = _state_path()
-    with _state_lock(state_path):
-        _write_state_unlocked(state_path, state)
-        _write_migration_marker_unlocked(state_path)
-
-
 def _entry(state: dict[str, Any], provider_id: str) -> dict[str, Any]:
     entry = state.get(provider_id)
     return entry if isinstance(entry, dict) else {}
-
-
-def pool_cooling(
-    config: dict[str, Any] | None, provider_id: str, pool: str, now: datetime | None = None
-) -> bool:
-    """Whether one pool is still inside its quota cooldown window."""
-    return pool_cooldown_until(config, provider_id, pool, now) is not None
 
 
 def pool_cooldown_until(

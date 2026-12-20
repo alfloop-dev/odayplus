@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+from modules.netplan.application.production import NETPLAN_PRODUCTION_SOLVER_VERSION
 from tests.e2e import test_live_business_journeys as fixtures
 
 
@@ -2671,6 +2672,7 @@ def test_resealed_growth_adlift_version_and_store_scope_tamper_is_blocked(target
 
 
 def test_expansion_split_scenario_and_production_solver_versions_pass_full_gate() -> None:
+    assert fixtures.bj.NETPLAN_PRODUCTION_SOLVER_VERSION == NETPLAN_PRODUCTION_SOLVER_VERSION
     web = fixtures.BusinessWeb()
     assert web.scenario["solver_version"] == "netplan-ortools-mip-v1"
     ui = fixtures.OfflineUi()
@@ -2678,16 +2680,47 @@ def test_expansion_split_scenario_and_production_solver_versions_pass_full_gate(
     assert set(receipt["summary"]["statuses"].values()) == {"PASSED"}
     expansion = receipt["journeys"]["expansion"]
     assert expansion["captured"]["scenario_solver_version"] == "netplan-ortools-mip-v1"
-    assert expansion["captured"]["solve_solver_version"] == "netplan-ortools-cp-sat-v2"
-    assert expansion["captured"]["solve_authoritative_contract_version"] == "netplan-ortools-cp-sat-v2"
+    assert expansion["captured"]["solve_solver_version"] == NETPLAN_PRODUCTION_SOLVER_VERSION
+    assert expansion["captured"]["solve_authoritative_contract_version"] == NETPLAN_PRODUCTION_SOLVER_VERSION
     assert expansion["after"]["state"]["solver_version"] == "netplan-ortools-mip-v1"
-    assert expansion["after"]["state"]["solve.result.solver_version"] == "netplan-ortools-cp-sat-v2"
+    assert expansion["after"]["state"]["solve.result.solver_version"] == NETPLAN_PRODUCTION_SOLVER_VERSION
     assert expansion["after"]["state"]["solve.result.solver_status"] == "optimal"
     assert expansion["after"]["state"]["solve.result.infeasible"] is False
     assert fixtures.failing_checks(receipt) == set()
     report = fixtures.gate_report(receipt)
     assert report["full_acceptance"]["status"] == "PASSED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is True
+
+
+@pytest.mark.parametrize(
+    "forged_version",
+    ["netplan-ortools-mip-v1", "netplan-ortools-cp-sat-v2"],
+)
+def test_expansion_forged_consistent_wrong_solver_version_receipt_blocked(
+    forged_version: str,
+) -> None:
+    receipt, _, _ = fixtures.run(fixtures.BusinessWeb(), ui=fixtures.OfflineUi())
+    assert fixtures.failing_checks(receipt) == set()
+    expansion = receipt["journeys"]["expansion"]
+    assert expansion["captured"]["scenario_solver_version"] == "netplan-ortools-mip-v1"
+    expansion["captured"]["solve_solver_version"] = forged_version
+    expansion["captured"]["solve_authoritative_contract_version"] = forged_version
+    expansion["after"]["state"]["solve.result.solver_version"] = forged_version
+    expansion["after"]["state"][
+        "solve.execution_metadata.engines.authoritative.contract_version"
+    ] = forged_version
+    expansion["captured"]["approver_readback"]["identity"] = deepcopy(expansion["after"])
+    fixtures.reseal(receipt)
+    assert (
+        fixtures.bj.journey_receipt_problems(
+            fixtures.bj.JOURNEYS_BY_ID["expansion"], expansion
+        )
+        != []
+    )
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
 
 
 @pytest.mark.parametrize(
@@ -2972,6 +3005,9 @@ def test_expansion_missing_or_non_production_execution_metadata_blocks_before_ui
                     self.scenario["solve"]["result"]["solver_version"] = "netplan-ortools-mip-v1"
                     resp.payload["store"]["netPlanJob"]["solverVersion"] = "netplan-ortools-mip-v1"
                     resp.payload["store"]["netPlanScenarios"][0][
+                        "solverVersion"
+                    ] = "netplan-ortools-mip-v1"
+                    resp.payload["auditEvent"]["metadata"][
                         "solverVersion"
                     ] = "netplan-ortools-mip-v1"
                 return resp

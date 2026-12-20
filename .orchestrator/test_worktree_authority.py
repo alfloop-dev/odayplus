@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -298,6 +299,588 @@ class RegistryBaseCacheTests(unittest.TestCase):
 
 
 PROTECTED = ["guarded/zone"]
+
+
+class LeaseRefusalParityTests(unittest.TestCase):
+    """The question preemption asks has the answer preparation gives.
+
+    Each case asks ``worker_workspace_lease_refusal`` first, proves asking left
+    the repository alone, then runs the real ``prepare_worker_workspace``.
+    """
+
+    TASK = "PARITY-001"
+    BRANCH = "task/PARITY-001"
+
+    _git = staticmethod(RegistryBaseCacheTests._git)
+    _config = RegistryBaseCacheTests._config
+    tearDown = RegistryBaseCacheTests.tearDown
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._template_tmp = tempfile.TemporaryDirectory(prefix="lease-parity-template-")
+        tpl = Path(cls._template_tmp.name)
+        origin = tpl / "origin.git"
+        seed = tpl / "seed"
+        checkout = tpl / "checkout"
+        cls._git(tpl, "init", "--bare", str(origin))
+        cls._git(tpl, "init", "-b", "dev", str(seed))
+        cls._git(seed, "config", "user.name", "Test")
+        cls._git(seed, "config", "user.email", "test@example.invalid")
+        (seed / "README.md").write_text("one\n", encoding="utf-8")
+        cls._git(seed, "add", "README.md")
+        cls._git(seed, "commit", "-m", "base one")
+        cls._git(seed, "remote", "add", "origin", str(origin))
+        cls._git(seed, "push", "-u", "origin", "dev")
+        cls._template_base_one = cls._git(seed, "rev-parse", "HEAD").stdout.strip()
+        cls._git(tpl, "clone", "--no-local", "--branch", "dev", str(origin), str(checkout))
+        cls._git(checkout, "config", "user.name", "Test")
+        cls._git(checkout, "config", "user.email", "test@example.invalid")
+        cls._template_root = tpl
+        cls._template_origin = str(origin)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._template_tmp.cleanup()
+
+    @staticmethod
+    def _rewrite_origin(repo: Path, old_origin: str, new_origin: str) -> None:
+        cfg_path = repo / ".git" / "config"
+        text = cfg_path.read_text(encoding="utf-8")
+        assert old_origin in text, f"expected {old_origin!r} in {cfg_path}"
+        cfg_path.write_text(text.replace(old_origin, new_origin), encoding="utf-8")
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.origin = root / "origin.git"
+        self.checkout = root / "checkout"
+        shutil.copytree(self._template_root / "origin.git", self.origin)
+        shutil.copytree(self._template_root / "checkout", self.checkout)
+        self._rewrite_origin(self.checkout, self._template_origin, str(self.origin))
+        self.base_one = self._template_base_one
+        self._seed_path: Path | None = None
+        self.worktree = root / "worktrees" / "pantheon" / self.TASK.lower()
+        self.state: dict = {}
+
+    @property
+    def seed(self) -> Path:
+        if self._seed_path is None:
+            dest = Path(self.tmp.name) / "seed"
+            shutil.copytree(self._template_root / "seed", dest)
+            self._rewrite_origin(dest, self._template_origin, str(self.origin))
+            self._seed_path = dest
+        return self._seed_path
+
+    def _out(self, cwd: Path, *args: str) -> str:
+        return self._git(cwd, *args).stdout.strip()
+
+    def _commit(self, repo: Path, name: str, text: str = "x\n") -> str:
+        (repo / name).write_text(text, encoding="utf-8")
+        self._git(repo, "add", "-f", name)
+        self._git(repo, "commit", "-m", f"write {name}")
+        return self._out(repo, "rev-parse", "HEAD")
+
+    def _checkout_task(self) -> Path:
+        self._git(self.checkout, "worktree", "add", "-b", self.BRANCH, str(self.worktree), self.base_one)
+        return self.worktree
+
+    def _advance_dev(self, name: str) -> str:
+        head = self._commit(self.seed, name, "from dev\n")
+        self._git(self.seed, "push", "origin", "dev")
+        self._git(self.checkout, "fetch", "origin")
+        return head
+
+    def _footprint(self) -> tuple:
+        trees = [self.checkout] + ([self.worktree] if (self.worktree / ".git").exists() else [])
+        indexes = []
+        for tree in trees:
+            dot_git = tree / ".git"
+            if dot_git.is_dir():
+                git_dir = dot_git
+            elif dot_git.is_file():
+                raw = dot_git.read_text(encoding="utf-8").strip()
+                target = Path(raw.split(":", 1)[1].strip())
+                git_dir = target if target.is_absolute() else (tree / target).resolve()
+            else:
+                indexes.append(None)
+                continue
+            index = git_dir / "index"
+            indexes.append(index.read_bytes() if index.exists() else None)
+        with mock.patch.dict(os.environ, {"GIT_OPTIONAL_LOCKS": "0"}):
+            seen = [self._out(self.checkout, "for-each-ref"), self._out(self.checkout, "worktree", "list", "--porcelain")]
+            if (self.worktree / ".git").exists():
+                seen += [
+                    self._out(self.worktree, "status", "--porcelain=v2", "--branch", "--untracked-files=all"),
+                    self._out(self.worktree, "ls-files", "--stage"),
+                ]
+        return (tuple(indexes), *seen)
+
+    def _assert_parity(
+        self, refusal: str | None, *, reason: str = "owned_in_progress_dispatch", agent: str = "Codex",
+        context_files: list[str] | None = None, **task
+    ) -> supervisor.DeliveryRequest:
+        record = {"id": self.TASK, "owner": "Codex", **task}
+        config = self._config()
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id=agent.lower(),
+            provider="codex",
+            delivery_mode="codex",
+            message="wake",
+            task_id=self.TASK,
+            reason=reason,
+            context_files=context_files or [],
+            metadata={"task": record},
+        )
+        before, state_before = self._footprint(), json.dumps(self.state, sort_keys=True)
+        with (
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+            mock.patch.object(supervisor, "write_activity_log"),
+        ):
+            with mock.patch.object(supervisor, "_run_git_network_command") as network:
+                asked = worker_workspace.worker_workspace_lease_refusal(
+                    config, self.state, request, target_agent=agent
+                )
+            network.assert_not_called()
+            self.assertEqual(self._footprint(), before)
+            self.assertEqual(json.dumps(self.state, sort_keys=True), state_before)
+            self.assertEqual((request.message, request.metadata), ("wake", {"task": record}))
+            ok, message = supervisor.prepare_worker_workspace(
+                config, self.state, request, queue_event_id="event", target_agent=agent, base_cache={}
+            )
+        if refusal is None:
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+        else:
+            self.assertIn(refusal, asked or "(takeable)")
+            self.assertFalse(ok)
+        return request
+
+    def _review(self, head: str) -> dict:
+        return {"reason": "review_ready_dispatch", "status": "review", "review_submission": {"remote_sha": head}}
+
+    def test_new_task_and_clean_task_checkout_are_takeable(self) -> None:
+        self._assert_parity(None)
+        self._assert_parity(None)
+
+    def test_clean_checkout_on_another_branch_is_refused(self) -> None:
+        self._git(self.checkout, "worktree", "add", "-b", "task/OTHER", str(self.worktree), self.base_one)
+        self._assert_parity("wrong_branch")
+
+    def test_detached_checkout_is_takeable_only_when_its_commit_is_on_the_branch(self) -> None:
+        worktree = self._checkout_task()
+        self._commit(worktree, "task.txt")
+        self._git(worktree, "checkout", "--detach", self.base_one)
+        self._assert_parity(None)
+        self._git(worktree, "checkout", "--detach")
+        self._commit(worktree, "orphan.txt")
+        self._assert_parity("unmerged commits")
+
+    def test_review_commit_unknown_to_the_repository_is_refused_with_and_without_a_checkout(self) -> None:
+        self._assert_parity("review_head_unavailable", **self._review("d" * 40))
+        self._checkout_task()
+        self._assert_parity("review_head_unavailable", **self._review("d" * 40))
+
+    def test_review_commit_behind_or_ahead_is_takeable_and_an_unrelated_one_is_not(self) -> None:
+        worktree = self._checkout_task()
+        submitted = self._commit(worktree, "submitted.txt")
+        self._commit(worktree, "later.txt")
+        self._assert_parity(None, **self._review(submitted))
+        self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), submitted)
+        self._git(self.checkout, "checkout", "-b", "unrelated", self.base_one)
+        unrelated = self._commit(self.checkout, "unrelated.txt")
+        self._assert_parity("review_head_mismatch", **self._review(unrelated))
+
+    def test_branch_that_never_contained_the_review_commit_is_refused_before_creation(self) -> None:
+        self._git(self.checkout, "checkout", "-b", self.BRANCH, self.base_one)
+        self._commit(self.checkout, "task.txt")
+        self._git(self.checkout, "checkout", "-b", "unrelated", self.base_one)
+        unrelated = self._commit(self.checkout, "unrelated.txt")
+        self._assert_parity("review_head_mismatch", **self._review(unrelated))
+
+    def test_dirty_checkout_and_unfinished_operation_are_refused(self) -> None:
+        worktree = self._checkout_task()
+        (worktree / "wip.py").write_text("x = 1\n", encoding="utf-8")
+        self._assert_parity("skipped_dirty_worktree")
+        (worktree / "wip.py").unlink()
+        self._git(worktree, "checkout", "-b", "task/INCOMING", self.base_one)
+        self._commit(worktree, "incoming.txt")
+        self._git(worktree, "checkout", self.BRANCH)
+        self._commit(worktree, "task.txt")
+        self._git(worktree, "merge", "--no-ff", "--no-commit", "task/INCOMING")
+        self._assert_parity("unresolved_git_operation")
+
+    def test_sealed_owner_dirt_is_takeable_by_its_owner_alone(self) -> None:
+        worktree = self._checkout_task()
+        (worktree / "wip.py").write_text("x = 1\n", encoding="utf-8")
+        inspection = worktree_cleanliness.inspect_worktree(worktree)
+        self.state["worker_worktrees"] = {
+            "handoff_blocks": {
+                self.TASK: {
+                    "owner": "Codex",
+                    "workspace_path": str(worktree),
+                    "workspace_branch": self.BRANCH,
+                    "dirt_fingerprint": inspection.fingerprint,
+                    "head_sha": self.base_one,
+                    "rejection_count": 1,
+                }
+            }
+        }
+        self._assert_parity("skipped_dirty_worktree", agent="Claude")
+        request = self._assert_parity(None)
+        self.assertEqual(request.metadata["worktree_continuation"], "sealed_owner_dirt")
+
+    def test_seeded_file_the_base_now_tracks_is_refused_by_the_dry_run_checkout(self) -> None:
+        """Handoff-clean, yet Git itself will not fast-forward over the seed."""
+        worktree = self._checkout_task()
+        (worktree / "seeded.md").write_text("seed\n", encoding="utf-8")
+        self.state["worker_worktrees"] = {"leases": {self.TASK: {"materialized_context_files": ["seeded.md"]}}}
+        self._assert_parity(None)
+        self.state["worker_worktrees"]["leases"][self.TASK]["materialized_context_files"] = ["seeded.md"]
+        self._advance_dev("seeded.md")
+        self._assert_parity("checkout_move_refused")
+        self.assertEqual((worktree / "seeded.md").read_text(encoding="utf-8"), "seed\n")
+
+    def test_base_advance_over_a_clean_checkout_is_takeable(self) -> None:
+        worktree = self._checkout_task()
+        head = self._advance_dev("advance.txt")
+        self._assert_parity(None)
+        self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+
+    def test_a_moved_mtime_alone_does_not_refuse_a_base_merge(self) -> None:
+        """The merge refreshes stat data first; the question may not refresh the index.
+
+        Only the timestamp of a file the base changes has moved. Asking is done
+        before anything runs `status`, which would refresh the index itself and
+        hide the stale entry; the index bytes must be what they were.
+        """
+        worktree = self._checkout_task()
+        head = self._advance_dev("README.md")
+        readme = worktree / "README.md"
+        later = readme.stat().st_mtime + 120
+        os.utime(readme, (later, later))
+        index = Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        before = index.read_bytes()
+        record = {"id": self.TASK, "owner": "Codex"}
+        config = self._config()
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id="codex",
+            provider="codex",
+            delivery_mode="codex",
+            message="wake",
+            task_id=self.TASK,
+            reason="owned_in_progress_dispatch",
+            metadata={"task": record},
+        )
+        with mock.patch.object(supervisor, "_run_git_network_command") as network:
+            asked = worker_workspace.worker_workspace_lease_refusal(config, self.state, request, target_agent="Codex")
+        network.assert_not_called()
+        self.assertIsNone(asked)
+        self.assertEqual(index.read_bytes(), before)
+        self._assert_parity(None)
+        self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+
+    def test_a_tracking_ref_without_its_remote_is_refused_without_a_fetch(self) -> None:
+        """`refs/remotes/origin/dev` outlives `remote.origin`; the launch cannot fetch it."""
+        self._git(self.checkout, "config", "--remove-section", "remote.origin")
+        self.assertEqual(self._out(self.checkout, "rev-parse", "refs/remotes/origin/dev"), self.base_one)
+        self._assert_parity("missing_origin_remote")
+        self._checkout_task()
+        self._assert_parity("missing_origin_remote")
+        self._git(self.checkout, "remote", "add", "origin", str(self.origin))
+        self._assert_parity(None)
+
+    def test_paths_and_branches_git_would_not_add_are_refused(self) -> None:
+        self._git(self.checkout, "checkout", "-b", self.BRANCH)
+        self._assert_parity("branch_checked_out_in_root")
+        self._git(self.checkout, "checkout", "dev")
+        # A checkout deleted by hand stays registered until it is pruned.
+        self._git(self.checkout, "worktree", "add", str(self.worktree), self.BRANCH)
+        shutil.rmtree(self.worktree)
+        self._assert_parity("still registered")
+        self._git(self.checkout, "worktree", "prune")
+        self.worktree.mkdir(parents=True)
+        (self.worktree / "foreign.txt").write_text("not ours\n", encoding="utf-8")
+        self._assert_parity("not a registered worktree")
+        (self.worktree / "foreign.txt").unlink()
+        self._assert_parity(None)
+
+    def _lock(self, repo: Path, name: str) -> Path:
+        lock = repo / self._out(repo, "rev-parse", "--git-path", f"{name}.lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        return lock
+
+    def test_branch_names_git_could_not_create_are_refused(self) -> None:
+        for other in (f"{self.BRANCH}/wip", "task"):
+            for packed in (False, True):
+                with self.subTest(other=other, packed=packed):
+                    self._git(self.checkout, "branch", other, self.base_one)
+                    if packed:
+                        self._git(self.checkout, "pack-refs", "--all")
+                    self._assert_parity(f"refs/heads/{other} exists")
+                    self._git(self.checkout, "branch", "-D", other)
+        # Nothing Git lists as a ref, yet the path is taken all the same.
+        heads = self.checkout / ".git" / "refs" / "heads"
+        leftover = self._lock(self.checkout, f"refs/heads/{self.BRANCH}/wip")
+        self._assert_parity("is occupied")
+        leftover.unlink()
+        leftover.parent.rmdir()
+        (heads / self.BRANCH).write_text("not a commit\n", encoding="utf-8")
+        self._assert_parity("is occupied")
+        (heads / self.BRANCH).unlink()
+        # Git clears an empty directory out of its own way.
+        (heads / self.BRANCH / "empty").mkdir(parents=True)
+        self._assert_parity(None)
+
+    def test_reattaching_to_a_branch_only_origin_has_needs_the_name_free(self) -> None:
+        self._git(self.checkout, "update-ref", f"refs/remotes/origin/{self.BRANCH}", self.base_one)
+        self._git(self.checkout, "worktree", "add", "--detach", str(self.worktree), self.base_one)
+        self._git(self.checkout, "branch", f"{self.BRANCH}/wip", self.base_one)
+        self._assert_parity("branch_ref_conflict")
+        self._git(self.checkout, "branch", "-D", f"{self.BRANCH}/wip")
+        self._assert_parity(None)
+
+    def test_locks_that_stop_creating_a_checkout_are_refused(self) -> None:
+        lock = self._lock(self.checkout, f"refs/heads/{self.BRANCH}")
+        self._assert_parity("git_lock_held")
+        lock.unlink()
+        # Tracking origin's branch writes the shared config as well.
+        self._git(self.checkout, "update-ref", f"refs/remotes/origin/{self.BRANCH}", self.base_one)
+        lock = self._lock(self.checkout, "config")
+        self._assert_parity("git_lock_held: config.lock")
+        lock.unlink()
+        self._assert_parity(None)
+
+    def test_branch_lock_stops_a_new_checkout_only_when_the_base_moves_the_branch(self) -> None:
+        self._git(self.checkout, "branch", self.BRANCH, self.base_one)
+        self._advance_dev("advance.txt")
+        lock = self._lock(self.checkout, f"refs/heads/{self.BRANCH}")
+        self._assert_parity("git_lock_held")
+        lock.unlink()
+        self._git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+        self._git(self.checkout, "branch", "-f", self.BRANCH, "origin/dev")
+        self._commit_on_branch_ahead_of_base()
+        self._lock(self.checkout, f"refs/heads/{self.BRANCH}")
+        self._assert_parity(None)
+
+    def _commit_on_branch_ahead_of_base(self) -> None:
+        self._git(self.checkout, "checkout", self.BRANCH)
+        self._commit(self.checkout, "ahead.txt")
+        self._git(self.checkout, "checkout", "dev")
+
+    def test_checkout_locks_stop_every_move_and_only_a_move(self) -> None:
+        worktree = self._checkout_task()
+        tip = self._commit(worktree, "task.txt")
+        # Already on its branch and ahead of the base: nothing to write.
+        for name in ("HEAD", "index"):
+            lock = self._lock(worktree, name)
+            self._assert_parity(None)
+            lock.unlink()
+        # Detached at the branch's own commit: no file moves, HEAD still does.
+        for name in ("HEAD", "index"):
+            with self.subTest(attach=name):
+                self._git(worktree, "checkout", "--detach", tip)
+                lock = self._lock(worktree, name)
+                self._assert_parity(f"git_lock_held: {name}.lock")
+                self.assertTrue(lock.exists())
+                lock.unlink()
+                self._assert_parity(None)
+                self.assertEqual(self._out(worktree, "symbolic-ref", "--short", "HEAD"), self.BRANCH)
+
+    def test_branch_and_orig_head_locks_stop_a_fast_forward_but_not_a_review_pin(self) -> None:
+        worktree = self._checkout_task()
+        head = self._advance_dev("advance.txt")
+        for name in ("ORIG_HEAD", f"refs/heads/{self.BRANCH}"):
+            with self.subTest(name=name):
+                lock = self._lock(worktree, name)
+                self._assert_parity("git_lock_held")
+                lock.unlink()
+        self._assert_parity(None)
+        self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+        self._lock(worktree, "ORIG_HEAD")
+        self._lock(worktree, f"refs/heads/{self.BRANCH}")
+        self._assert_parity(None, **self._review(self.base_one))
+
+    def test_a_remote_name_without_a_url_is_not_a_fetch_target(self) -> None:
+        self._git(self.checkout, "config", "--unset-all", "remote.origin.url")
+        self.assertIn("origin", self._out(self.checkout, "remote").splitlines())
+        self.assertEqual(self._out(self.checkout, "rev-parse", "origin/dev"), self.base_one)
+        self._assert_parity("missing_origin_remote")
+
+    def test_git_rejects_hidden_components_and_dot_suffixes_before_any_checkout(self) -> None:
+        for branch in ("task/.hidden", "task/trailing.", "task/x.lock/child", "task//child", "task/control\x01"):
+            with self.subTest(branch=branch):
+                self._assert_parity("invalid task branch", branch=branch)
+                self.assertFalse(self.worktree.exists())
+
+    def test_required_context_cannot_overlap_canonical_protection(self) -> None:
+        self._assert_parity(
+            "overlaps protected path", protected_paths=["AI_COLLABORATION_GUIDE.md"],
+            context_files=["AI_COLLABORATION_GUIDE.md"],
+        )
+        self.assertFalse(self.worktree.exists())
+
+    def test_first_sparse_checkout_needs_shared_config_without_a_remote_task_branch(self) -> None:
+        configured = subprocess.run(
+            ["git", "config", "--get", "extensions.worktreeConfig"], cwd=self.checkout, capture_output=True, text=True
+        )
+        self.assertNotEqual(configured.stdout.strip(), "true")
+        lock = self._lock(self.checkout, "config")
+        self._assert_parity("git_lock_held: config.lock")
+        self.assertTrue(lock.exists())
+        lock.unlink()
+        self._assert_parity(None)
+
+    def test_checkout_mtime_changes_do_not_rewrite_the_real_index_during_the_probe(self) -> None:
+        tree = self._checkout_task()
+        readme = next(p for p in tree.iterdir() if p.is_file() and p.name != ".git")
+        later = readme.stat().st_mtime + 120
+        os.utime(readme, (later, later))
+        self._assert_parity(None)
+
+    def test_an_unconfigured_root_or_unreadable_board_confirms_nothing(self) -> None:
+        request = self._assert_parity(None)
+        ask = worker_workspace.worker_workspace_lease_refusal
+        config = self._config()
+        self.assertIsNone(ask(config, self.state, request, target_agent="Codex"))
+        self.assertIn("root is not configured", ask({**config, "worker_worktrees": {}}, {}, request, target_agent="Codex"))
+        board = Path(config["paths"]["status_file"])
+        for text in ("{torn", "", json.dumps({"tasks": []})):
+            board.write_text(text, encoding="utf-8")
+            with mock.patch("time.sleep"):
+                self.assertIn("is unavailable", ask(config, self.state, request, target_agent="Codex") or "(takeable)")
+
+    def test_finalization_needs_the_canonical_approved_head(self) -> None:
+        self._assert_parity("no canonical approved head", reason="owned_finalize_dispatch")
+        self._assert_parity(None, reason="owned_finalize_dispatch", approved_head=self.base_one)
+
+    def test_protected_tree_is_refused_for_creation_and_for_the_next_base(self) -> None:
+        self._checkout_task()
+        (self.seed / "guarded" / "zone").mkdir(parents=True)
+        self._advance_dev("guarded/zone/body.txt")
+        self._assert_parity("protected_metadata_refused", protected_paths=PROTECTED)
+        self._git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+        self._git(self.checkout, "branch", "-D", self.BRANCH)
+        self._assert_parity("protected_metadata_refused", protected_paths=PROTECTED)
+
+    def test_source_docs_protection_and_validation_refuse_readonly_without_cache_or_brief(self) -> None:
+        """Read-only lease probe shares source_docs validation and protection without writing caches or briefs."""
+        spec_repo = Path(self.tmp.name) / "spec-repo"
+        spec_repo.mkdir()
+        self._git(spec_repo, "init", "-b", "main")
+        self._git(spec_repo, "config", "user.name", "Test")
+        self._git(spec_repo, "config", "user.email", "test@example.invalid")
+        (spec_repo / "docs").mkdir()
+        (spec_repo / "docs" / "pinned.md").write_text("# pinned spec\n", encoding="utf-8")
+        self._git(spec_repo, "add", "docs/pinned.md")
+        self._git(spec_repo, "commit", "-m", "pinned spec")
+        pinned_sha = self._out(spec_repo, "rev-parse", "HEAD")
+
+        local_spec = self.checkout / "docs" / "secret-spec.md"
+        local_spec.parent.mkdir(parents=True, exist_ok=True)
+        local_spec.write_text("# secret\n", encoding="utf-8")
+        (self.checkout / "AI_COLLABORATION_GUIDE.md").write_text("# guide\n", encoding="utf-8")
+
+        config = self._config()
+        config["coordination"]["repositories"]["spec_repo"] = {
+            "repo": "example/spec",
+            "local_path": str(spec_repo),
+            "default_branch": "main",
+        }
+        brief_path = self.checkout / ".orchestrator" / "task-briefs" / "parity_001.md"
+        cache_dir = self.checkout / ".orchestrator" / "source-doc-cache"
+
+        def _probe(task_fields: dict) -> str | None:
+            record = {
+                "id": self.TASK,
+                "owner": "Codex",
+                "priority": "P0",
+                "mutates_canonical": True,
+                **task_fields,
+            }
+            Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+            request = supervisor.DeliveryRequest(
+                agent_id="codex",
+                provider="codex",
+                delivery_mode="codex",
+                message="wake",
+                task_id=self.TASK,
+                reason="owned_in_progress_dispatch",
+                context_files=common.required_execution_context_files(self.TASK),
+                metadata={"task": record},
+            )
+            before = self._footprint()
+            with (
+                mock.patch.object(common, "task_brief_path", return_value=brief_path),
+                mock.patch.object(supervisor, "_run_git_network_command") as network,
+            ):
+                refusal = worker_workspace.worker_workspace_lease_refusal(
+                    config, self.state, request, target_agent="Codex"
+                )
+            network.assert_not_called()
+            self.assertEqual(self._footprint(), before)
+            self.assertFalse(brief_path.exists())
+            self.assertFalse(cache_dir.exists())
+            return refusal
+
+        # (a) Local source_doc overlapping protected_paths: refused by both probe and prepare_worker_workspace.
+        refusal_protected = _probe(
+            {"source_docs": ["docs/secret-spec.md"], "protected_paths": ["docs/secret-spec.md"]}
+        )
+        self.assertIn("overlaps protected path", refusal_protected or "")
+        with mock.patch.object(common, "task_brief_path", return_value=brief_path):
+            full_context = common.execution_context_files(config, self.TASK)
+        self.assertIn("docs/secret-spec.md", full_context)
+        req_protected = supervisor.DeliveryRequest(
+            agent_id="codex",
+            provider="codex",
+            delivery_mode="codex",
+            message="wake",
+            task_id=self.TASK,
+            reason="owned_in_progress_dispatch",
+            context_files=full_context,
+            metadata={
+                "task": {
+                    "id": self.TASK,
+                    "owner": "Codex",
+                    "priority": "P0",
+                    "mutates_canonical": True,
+                    "source_docs": ["docs/secret-spec.md"],
+                    "protected_paths": ["docs/secret-spec.md"],
+                }
+            },
+        )
+        with mock.patch.object(supervisor, "write_activity_log"):
+            ok, msg = supervisor.prepare_worker_workspace(
+                config, self.state, req_protected, queue_event_id="evt-prot", target_agent="Codex", base_cache={}
+            )
+        self.assertFalse(ok)
+        self.assertIn("overlaps protected path", msg)
+        if brief_path.exists():
+            brief_path.unlink()
+
+        # (b) Missing or traversal source_docs: fail-closed in both read-only probe and execution_context_files.
+        for bad_doc, expected in (
+            ("docs/missing.md", "missing source document"),
+            ("../outside.md", "traversal path rejected"),
+        ):
+            refusal_bad = _probe({"source_docs": [bad_doc]})
+            self.assertIn(expected, refusal_bad or "")
+            with (
+                mock.patch.object(common, "task_brief_path", return_value=brief_path),
+                self.assertRaisesRegex(ValueError, expected),
+            ):
+                common.execution_context_files(config, self.TASK)
+
+        # (c) Pinned cross-repo source_doc: takeable read-only with zero cache, receipt, or brief writes.
+        pinned_ref = f"github://example/spec@{pinned_sha}/docs/pinned.md"
+        self.assertIsNone(_probe({"source_docs": [pinned_ref]}))
+        refusal_cached_prot = _probe(
+            {"source_docs": [pinned_ref], "protected_paths": [".orchestrator/source-doc-cache"]}
+        )
+        self.assertIn("overlaps protected path", refusal_cached_prot or "")
 
 
 class ProtectedWorktreeLifecycleTests(unittest.TestCase):

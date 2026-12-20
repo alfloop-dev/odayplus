@@ -26,6 +26,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +47,8 @@ VALID_CANDIDATE_SOURCE_FEEDS = frozenset(
     {"PARTNER_FEED_EXPANSION", "ASSISTED_INTAKE_VERIFIED", "SIMULATED_PILOT", "MOCK_FIXTURE"}
 )
 
-_QUARTER_RE = re.compile(r"^(?P<year>\d{4})Q(?P<quarter>[1-4])$")
+_QUARTER_RE = re.compile(r"^(?P<year>\d{4})-?Q(?P<quarter>[1-4])$")
+_MONTH_RE = re.compile(r"^(?P<year>\d{4})-(?P<month>0[1-9]|1[0-2])$")
 _DATE_RANGE_RE = re.compile(
     r"^(?P<start>\d{4}-\d{2}-\d{2})\.\.(?P<end>\d{4}-\d{2}-\d{2})$"
 )
@@ -133,7 +135,7 @@ def _optional_non_negative_int(value: Any, *, field_name: str) -> int | None:
 
 
 def parse_planning_horizon(planning_horizon: str) -> tuple[date, date]:
-    """Resolve a planning horizon string (e.g. '2026Q4' or 'YYYY-MM-DD..YYYY-MM-DD')."""
+    """Resolve a planning horizon string (e.g. '2026Q4', '2026-Q4', '2026-10', or 'YYYY-MM-DD..YYYY-MM-DD')."""
     cleaned = str(planning_horizon or "").strip()
     quarter_match = _QUARTER_RE.fullmatch(cleaned)
     if quarter_match:
@@ -147,6 +149,17 @@ def parse_planning_horizon(planning_horizon: str) -> tuple[date, date]:
             end_date = date(year, start_month + 3, 1) - timedelta(days=1)
         return start_date, end_date
 
+    month_match = _MONTH_RE.fullmatch(cleaned)
+    if month_match:
+        year = int(month_match.group("year"))
+        month = int(month_match.group("month"))
+        start_date = date(year, month, 1)
+        if month == 12:
+            end_date = date(year, 12, 31)
+        else:
+            end_date = date(year, month + 1, 1) - timedelta(days=1)
+        return start_date, end_date
+
     range_match = _DATE_RANGE_RE.fullmatch(cleaned)
     if range_match:
         start_date = date.fromisoformat(range_match.group("start"))
@@ -158,7 +171,7 @@ def parse_planning_horizon(planning_horizon: str) -> tuple[date, date]:
         return start_date, end_date
 
     raise ValueError(
-        f"unsupported planning_horizon {planning_horizon!r}; expected 'YYYYQn' or 'YYYY-MM-DD..YYYY-MM-DD'"
+        f"unsupported planning_horizon {planning_horizon!r}; expected 'YYYYQn', 'YYYY-Qn', 'YYYY-MM', or 'YYYY-MM-DD..YYYY-MM-DD'"
     )
 
 
@@ -565,6 +578,7 @@ class LeaseAdmissibilityChecker:
         evaluation_date: date,
         horizon_end: date,
         entity_id: str | None = None,
+        base_keep_cost: float = 0.0,
         base_improve_cost: float = 0.0,
     ) -> LeaseAdmissibilityResult:
         _validate_evaluation_window(evaluation_date, horizon_end)
@@ -585,13 +599,17 @@ class LeaseAdmissibilityChecker:
                 evidence_snapshot_id="missing-store-lease-contract",
                 is_simulated=False,
             )
+        if entity_id is not None and entity_id.strip() != store.store_id.strip():
+            raise ValueError(
+                f"store lease contract store_id {store.store_id!r} does not match expected entity_id {entity_id!r}"
+            )
 
         snap = store.source_snapshot_id
         sim = store.effective_is_simulated
 
         if store.lease_start_date > evaluation_date:
             return LeaseAdmissibilityResult(
-                entity_id=resolved_id,
+                entity_id=store.store_id,
                 action=action,
                 status=LeaseAdmissibilityStatus.INFEASIBLE_WINDOW,
                 fail_closed_triggered=True,
@@ -613,7 +631,7 @@ class LeaseAdmissibilityChecker:
                     action=NetworkAction.KEEP,
                     status=LeaseAdmissibilityStatus.FEASIBLE,
                     fail_closed_triggered=False,
-                    adjusted_budget_cost=0.0,
+                    adjusted_budget_cost=float(base_keep_cost),
                     overlap_window_days=None,
                     reason=(
                         f"Lease valid from {store.lease_start_date.isoformat()} through "
@@ -696,7 +714,7 @@ class LeaseAdmissibilityChecker:
                 action=NetworkAction.KEEP,
                 status=LeaseAdmissibilityStatus.FEASIBLE,
                 fail_closed_triggered=False,
-                adjusted_budget_cost=0.0,
+                adjusted_budget_cost=float(base_keep_cost),
                 overlap_window_days=None,
                 reason=(
                     f"Renewal option available with landlord consent {store.landlord_consent_status.value} "
@@ -785,7 +803,7 @@ class LeaseAdmissibilityChecker:
                 action=NetworkAction.IMPROVE,
                 status=LeaseAdmissibilityStatus.FEASIBLE,
                 fail_closed_triggered=False,
-                adjusted_budget_cost=round(float(base_improve_cost), 2),
+                adjusted_budget_cost=float(base_improve_cost),
                 overlap_window_days=None,
                 reason="Alteration permitted and landlord consent APPROVED.",
                 evidence_snapshot_id=snap,
@@ -857,8 +875,9 @@ class LeaseAdmissibilityChecker:
                 is_simulated=sim,
             )
 
-        total_exit_cost = round(
-            store.early_termination_penalty + store.restoration_cost_estimate, 2
+        total_exit_cost = float(
+            Decimal(str(float(store.early_termination_penalty)))
+            + Decimal(str(float(store.restoration_cost_estimate)))
         )
         status = (
             LeaseAdmissibilityStatus.PENALTY_REQUIRED
@@ -912,6 +931,10 @@ class LeaseAdmissibilityChecker:
                 reason=f"Missing candidate site lease terms for {resolved_id}; fail-closed rejection for OPEN.",
                 evidence_snapshot_id="missing-candidate-lease-terms",
                 is_simulated=False,
+            )
+        if entity_id is not None and entity_id.strip() != site.candidate_site_id.strip():
+            raise ValueError(
+                f"candidate site lease candidate_site_id {site.candidate_site_id!r} does not match expected entity_id {entity_id!r}"
             )
 
         snap = site.source_snapshot_id
@@ -1003,8 +1026,9 @@ class LeaseAdmissibilityChecker:
                 is_simulated=sim,
             )
 
-        deposit_surcharge = round(float(site.security_deposit), 2)
-        adjusted = round(float(base_open_cost) + deposit_surcharge, 2)
+        deposit_dec = Decimal(str(float(site.security_deposit)))
+        deposit_surcharge = float(deposit_dec)
+        adjusted = float(Decimal(str(float(base_open_cost))) + deposit_dec)
         return LeaseAdmissibilityResult(
             entity_id=site.candidate_site_id,
             action=NetworkAction.OPEN,
@@ -1036,10 +1060,38 @@ class LeaseAdmissibilityChecker:
         overlap_cap = (
             self.max_overlap_days if max_overlap_days is None else max_overlap_days
         )
-        pair_id = entity_id or (
-            f"{source.store_id if source is not None else 'missing-source'}"
-            f" -> {dest.candidate_site_id if dest is not None else 'missing-dest'}"
-        )
+        if entity_id is not None:
+            if " -> " not in entity_id:
+                raise ValueError(
+                    f"MOVE entity_id must have '<source> -> <dest>' format, got {entity_id!r}"
+                )
+            expected_source, expected_dest = (
+                part.strip() for part in entity_id.split(" -> ", 1)
+            )
+            if source is not None and expected_source != source.store_id.strip():
+                raise ValueError(
+                    f"MOVE source store lease store_id {source.store_id!r} does not match expected source {expected_source!r}"
+                )
+            if dest is not None and expected_dest != dest.candidate_site_id.strip():
+                raise ValueError(
+                    f"MOVE destination candidate lease candidate_site_id {dest.candidate_site_id!r} does not match expected destination {expected_dest!r}"
+                )
+            source_label = (
+                source.store_id
+                if source is not None
+                else (expected_source or "missing-source")
+            )
+            dest_label = (
+                dest.candidate_site_id
+                if dest is not None
+                else (expected_dest or "missing-dest")
+            )
+            pair_id = f"{source_label} -> {dest_label}"
+        else:
+            pair_id = (
+                f"{source.store_id if source is not None else 'missing-source'}"
+                f" -> {dest.candidate_site_id if dest is not None else 'missing-dest'}"
+            )
         combined_sim = bool(
             (source is not None and source.effective_is_simulated)
             or (dest is not None and dest.effective_is_simulated)
@@ -1072,7 +1124,7 @@ class LeaseAdmissibilityChecker:
             NetworkAction.EXIT,
             evaluation_date=evaluation_date,
             horizon_end=horizon_end,
-            entity_id=pair_id,
+            entity_id=source.store_id,
         )
         if not source_eval.is_admissible:
             return LeaseAdmissibilityResult(
@@ -1092,7 +1144,7 @@ class LeaseAdmissibilityChecker:
             dest,
             evaluation_date=evaluation_date,
             horizon_end=horizon_end,
-            entity_id=pair_id,
+            entity_id=dest.candidate_site_id,
             base_open_cost=0.0,
         )
         if not dest_eval.is_admissible:
@@ -1164,14 +1216,14 @@ class LeaseAdmissibilityChecker:
         overlap_double_rent = round(
             uncovered_overlap_days * (source.monthly_rent / 30.0), 2
         )
-        lease_surcharge = round(
-            source.early_termination_penalty
-            + source.restoration_cost_estimate
-            + dest.security_deposit
-            + overlap_double_rent,
-            2,
+        lease_surcharge_dec = (
+            Decimal(str(float(source.early_termination_penalty)))
+            + Decimal(str(float(source.restoration_cost_estimate)))
+            + Decimal(str(float(dest.security_deposit)))
+            + Decimal(str(overlap_double_rent))
         )
-        adjusted_budget_cost = round(float(base_move_cost) + lease_surcharge, 2)
+        lease_surcharge = float(lease_surcharge_dec)
+        adjusted_budget_cost = float(Decimal(str(float(base_move_cost))) + lease_surcharge_dec)
         requires_penalty = (
             source.early_termination_penalty > 0.0
             or source.restoration_cost_estimate > 0.0

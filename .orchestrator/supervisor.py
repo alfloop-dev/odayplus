@@ -307,6 +307,7 @@ _FAILURE_HELPER_FUNCTIONS = [
 "provider_guardrail_settings",
 "queue_lease_expiry",
 "record_account_pool_canary_success",
+"acknowledge_dispatched_retry",
 "pending_dispatch_failure",
 "record_task_failure_streak",
 "record_worker_runtime_measurement",
@@ -1397,17 +1398,30 @@ def log_runtime_summary(
 
 
 def load_provider_report(config: dict[str, Any]) -> dict[str, Any]:
-    if config.get("supervisor", {}).get("auto_refresh_provider_capabilities", True):
-        try:
-            report = build_provider_capabilities(config)
-            write_provider_capabilities(config, report=report)
-            return report
-        except (KeyError, OSError, ValueError):
-            pass
+    settings = config.get("supervisor", {})
     try:
-        return load_json(config_path(config, "provider_capabilities"), default={}) or {}
+        report = load_json(config_path(config, "provider_capabilities"), default={}) or {}
     except (KeyError, OSError, ValueError):
-        return {}
+        report = {}
+    # A worker can write a report for a different checkout to shared storage.
+    workspace = (report.get("workspace") or {}).get("root")
+    if workspace and workspace != str(THIS_DIR.parent):
+        report = {}
+    if not settings.get("auto_refresh_provider_capabilities", True):
+        return report
+    interval = settings.get("provider_capabilities_refresh_interval_seconds", 900)
+    generated = parse_iso_timestamp(report.get("generated_at"))
+    if interval == 0 or (
+        workspace and generated and generated.tzinfo
+        and 0 <= (datetime.now(UTC) - generated).total_seconds() < interval
+    ):
+        return report
+    try:
+        report = build_provider_capabilities(config)
+        write_provider_capabilities(config, report=report)
+    except (KeyError, OSError, ValueError):
+        pass
+    return report
 
 
 def resolve_agent_model_preference(config: dict[str, Any], agent: dict[str, Any]) -> str | None:
@@ -1595,23 +1609,17 @@ def account_pool_runtime_state(
 
     current_time = now or datetime.now(UTC)
     current_time_iso = isoformat_utc(current_time)
+    # One account may back several pools. Only one can run the recovery task.
+    pool_auth = current_auth or (entry.get("auth_identity_hash") if isinstance(entry, dict) else None)
+    recovering = [
+        other for other_id, other in bucket.items()
+        if pool_auth and other_id != pool_id and isinstance(other, dict)
+        and str(other.get("state") or "").lower() == "recovering"
+        and (other.get("auth_identity_hash") or configured_account_pool_auth_hash(config, other_id)) == pool_auth
+    ]
+    shared_canary = any(int(other.get("effective_concurrency") or 0) > 0 for other in recovering)
     if not isinstance(entry, dict):
-        pool_auth = current_auth
-        is_fenced_by_shared_canary = False
-        if pool_auth:
-            for other_id, other_entry in bucket.items():
-                if isinstance(other_entry, dict):
-                    other_auth = other_entry.get("auth_identity_hash")
-                    if not other_auth:
-                        other_auth = configured_account_pool_auth_hash(config, other_id)
-                    if other_auth == pool_auth:
-                        if (
-                            str(other_entry.get("state") or "").lower() == "recovering"
-                            and int(other_entry.get("effective_concurrency", 0) or 0) > 0
-                        ):
-                            is_fenced_by_shared_canary = True
-                            break
-        if is_fenced_by_shared_canary:
+        if shared_canary:
             entry = {
                 "state": "recovering",
                 "effective_concurrency": 0,
@@ -1628,117 +1636,58 @@ def account_pool_runtime_state(
             }
         bucket[pool_id] = entry
     else:
-        # Reconcile existing entry's auth provenance
-        pool_auth = entry.get("auth_identity_hash")
-        if not pool_auth and current_auth:
+        previous_auth = entry.get("auth_identity_hash")
+        if current_auth and not previous_auth:
             entry["auth_identity_hash"] = current_auth
-            pool_auth = current_auth
-        elif current_auth and pool_auth and current_auth != pool_auth:
-            # Auth rotated from pool_auth to current_auth
+        elif current_auth and current_auth != previous_auth:
             entry_state = str(entry.get("state") or "healthy").strip().lower()
-            if entry_state in {"recovering", "cooldown"}:
-                # Keep exact predecessor epochs so a later disk merge can
-                # distinguish credential rotation from stale cross-auth state.
+            if entry_state in {"recovering", "cooldown", "healthy"}:
+                # Preserve the predecessor epoch for merges with stale writers.
                 previous_epochs = entry.get("superseded_auth_epochs")
                 epochs = list(previous_epochs) if isinstance(previous_epochs, list) else []
                 previous_epoch = account_pool_recovery_epoch(entry)
                 if previous_epoch not in epochs:
                     epochs.append(previous_epoch)
                 entry["superseded_auth_epochs"] = epochs
-                # Provide a bounded current-auth recovery canary path
-                entry["state"] = "recovering"
-                entry["effective_concurrency"] = min(1, configured_limit or 1)
                 entry["auth_identity_hash"] = current_auth
                 entry["generation"] = int(entry.get("generation", 0) or 0) + 1
-                entry["last_probe_at"] = current_time_iso
-                entry["recovery_reason"] = f"auth identity rotated to {current_auth}; bounded canary active"
-                entry.pop("next_probe_at", None)
-                entry.pop("blocked_until", None)
-            elif entry_state == "healthy":
-                previous_epochs = entry.get("superseded_auth_epochs")
-                epochs = list(previous_epochs) if isinstance(previous_epochs, list) else []
-                previous_epoch = account_pool_recovery_epoch(entry)
-                if previous_epoch not in epochs:
-                    epochs.append(previous_epoch)
-                entry["superseded_auth_epochs"] = epochs
-                entry["generation"] = int(entry.get("generation", 0) or 0) + 1
-                entry["auth_identity_hash"] = current_auth
-                entry["effective_concurrency"] = configured_limit
+                if entry_state != "healthy":
+                    entry["state"] = "recovering"
+                    entry["effective_concurrency"] = 1
+                    entry["last_probe_at"] = current_time_iso
+                    entry["recovery_reason"] = f"auth identity rotated to {current_auth}; bounded canary active"
+                    entry.pop("next_probe_at", None)
+                    entry.pop("blocked_until", None)
 
     # Admission is account-scoped even for a previously healthy pool. Joining
     # an account with an unverified recovery must join its canary fence too.
-    if str(entry.get("state") or "healthy").lower() == "healthy" and current_auth:
-        for other_id, other_entry in bucket.items():
-            if other_id == pool_id or not isinstance(other_entry, dict):
-                continue
-            other_auth = other_entry.get("auth_identity_hash") or configured_account_pool_auth_hash(config, other_id)
-            if other_auth == current_auth and other_entry.get("state") == "recovering":
-                entry.update(
-                    state="recovering", effective_concurrency=0,
-                    generation=int(entry.get("generation", 0) or 0) + 1,
-                    last_probe_at=current_time_iso,
-                    recovery_reason="joined shared auth recovery",
-                )
-                for field in ("failure_kind", "last_failure_at", "last_worker_run_id"):
-                    if field in other_entry:
-                        entry[field] = other_entry[field]
-                break
-
     lifecycle = str(entry.get("state") or "healthy").strip().lower()
-    if lifecycle == "cooldown":
+    if lifecycle == "healthy" and current_auth and recovering:
+        lifecycle = "recovering"
+        entry.update(
+            state=lifecycle, effective_concurrency=0,
+            generation=int(entry.get("generation", 0) or 0) + 1,
+            last_probe_at=current_time_iso,
+            recovery_reason="joined shared auth recovery",
+        )
+        for field in ("failure_kind", "last_failure_at", "last_worker_run_id"):
+            if field in recovering[0]:
+                entry[field] = recovering[0][field]
+
+    if lifecycle == "cooldown" and not shared_canary:
         next_probe = _parse_iso_utc(str(entry.get("next_probe_at") or entry.get("blocked_until") or ""))
         if next_probe is not None and next_probe <= current_time:
-            pool_auth = entry.get("auth_identity_hash") or current_auth
-            is_fenced_by_shared_canary = False
-            if pool_auth:
-                for other_id, other_entry in bucket.items():
-                    if other_id != pool_id and isinstance(other_entry, dict):
-                        other_auth = other_entry.get("auth_identity_hash")
-                        if not other_auth:
-                            other_auth = configured_account_pool_auth_hash(config, other_id)
-                        if other_auth == pool_auth:
-                            if (
-                                str(other_entry.get("state") or "").lower() == "recovering"
-                                and int(other_entry.get("effective_concurrency", 0) or 0) > 0
-                            ):
-                                is_fenced_by_shared_canary = True
-                                break
-            if not is_fenced_by_shared_canary:
-                # A real task executed on one slot is the authenticated canary
-                # probe.  This avoids a second provider-specific probe protocol
-                # while still proving the exact credential that will do the work.
-                lifecycle = "recovering"
-                entry["state"] = lifecycle
-                entry["effective_concurrency"] = 1
-                entry["last_probe_at"] = current_time_iso
-                entry["probe_attempts"] = int(entry.get("probe_attempts", 0)) + 1
+            lifecycle = "recovering"
+            entry["state"] = lifecycle
+            entry["effective_concurrency"] = 1
+            entry["last_probe_at"] = current_time_iso
+            entry["probe_attempts"] = int(entry.get("probe_attempts", 0)) + 1
     if lifecycle == "recovering":
-        current_eff = entry.get("effective_concurrency")
-        pool_auth = entry.get("auth_identity_hash") or current_auth
-        has_active_canary_sibling = False
-        if pool_auth:
-            for other_id, other_entry in bucket.items():
-                if other_id != pool_id and isinstance(other_entry, dict):
-                    other_auth = other_entry.get("auth_identity_hash")
-                    if not other_auth:
-                        other_auth = configured_account_pool_auth_hash(config, other_id)
-                    if other_auth == pool_auth:
-                        if (
-                            str(other_entry.get("state") or "").lower() == "recovering"
-                            and int(other_entry.get("effective_concurrency", 0) or 0) > 0
-                        ):
-                            has_active_canary_sibling = True
-                            break
-        if has_active_canary_sibling:
+        if shared_canary:
             entry["effective_concurrency"] = 0
         else:
-            if current_eff is None or int(current_eff or 0) == 0:
-                entry["effective_concurrency"] = min(1, configured_limit or 1)
-            else:
-                try:
-                    entry["effective_concurrency"] = min(int(current_eff), configured_limit or 1)
-                except (TypeError, ValueError):
-                    entry["effective_concurrency"] = min(1, configured_limit or 1)
+            slots = int(entry.get("effective_concurrency") or 0) or 1
+            entry["effective_concurrency"] = min(slots, configured_limit or 1)
     elif lifecycle == "healthy":
         entry["effective_concurrency"] = configured_limit
     return lifecycle, entry
@@ -3625,7 +3574,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         if runner_succeeded and (worker_is_discussion_planning(worker) or worker_is_coordination_dispatch(worker)):
             worker["status"] = "completed"
             worker["last_event_at"] = worker.get("runner_finished_at") or utc_now()
-            clear_task_failure_streak(state, worker=worker)
+            clear_task_failure_streak(state, worker=worker, config=config)
             finalize_queue_event_record(config, state, worker, "completed")
             write_activity_log(
                 config,
@@ -3665,7 +3614,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
             worker["status"] = "completed"
             worker["last_event_at"] = worker.get("runner_finished_at") or utc_now()
             worker["progress_outcome"] = success_outcome
-            clear_task_failure_streak(state, worker=worker)
+            clear_task_failure_streak(state, worker=worker, config=config)
             finalize_queue_event_record(config, state, worker, "completed")
             write_activity_log(
                 config,
@@ -3699,6 +3648,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 worker,
                 reason,
                 failure_kind="no_progress",
+                config=config,
             )
         detected_reason = zero_exit_quota_reason or (
             None if runner_succeeded else detect_worker_failure(worker)
@@ -3720,6 +3670,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 worker,
                 detected_reason,
                 failure_kind=str(failure.get("kind") or ""),
+                config=config,
             )
             failure_kind = str(failure.get("kind") or "")
             if should_pause_dispatch_for_failure_kind(failure_kind):
@@ -5422,6 +5373,43 @@ def finalize_queue_event_record(config: dict[str, Any], state: dict[str, Any], w
         record["error"] = error
 
 
+def retire_legacy_queue_retry(config, state, event, record, task):
+    """Convert an old failed launch into a Supervisor receipt, never a fresh dispatch.
+
+    Only a verified pre-launch model wait has no failed delivery. Existing run
+    holders are handled by poll_workers, including pending approvals.
+    """
+    if record.get("status") != "retry_backoff" or model_rotation.has_dispatch_cooldown_wait(record):
+        return False
+    event_id = event["event_id"]
+    if queue_event_holders(state, event_id):
+        return False
+    reason = "Legacy launch failed; awaiting Supervisor decision"
+    record.update(status="failed", processed_at=utc_now(), error=reason)
+    record.pop("next_retry_at", None)
+    target = event.get("target_agent") or event.get("agent_id")
+    # Preserve a newer receipt, including one with authorization awaiting use.
+    if not task or not target or pending_dispatch_failure(
+        state, dict(task, supervisor_retry=None), target, config=config
+    ):
+        return True
+    # Recheck the original dispatch snapshot. Never borrow today's task as
+    # evidence that a stale attempt belonged to the current owner or reviewer.
+    attempt = {
+        "task_id": event.get("task_id"), "queue_event_id": event_id, "agent_id": target,
+        "provider": event.get("provider"), "reason": event.get("reason"),
+        "request_snapshot": event,
+    }
+    if event.get("reason") == REASON_HELPER_CLAIM:
+        original = ((event.get("metadata") or {}).get("task") or {}).get("helper_execution_lease")
+        if not original or original != task.get("helper_execution_lease"):
+            return True
+    if worker_failure_policy._execution_authority_refusal(config, attempt):
+        return True
+    record_task_failure_streak(state, attempt, reason, failure_kind="capacity_retryable", config=config)
+    return True
+
+
 def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
     events = load_event_queue(config)
     if not events:
@@ -5473,11 +5461,10 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
             changed = True
             continue
 
-        if (
-            not holders
-            and record.get("status") in {"started", "manual_pending", "retry_backoff", "stalled"}
-            and not model_rotation.has_dispatch_cooldown_wait(record)
-        ):
+        if retire_legacy_queue_retry(config, state, event, record, task_map.get(event.get("task_id"))):
+            changed = True
+            continue
+        if not holders and record.get("status") in {"started", "manual_pending", "stalled"}:
             _reset_queue_record_for_redispatch(record, reason="queue record had no worker holding it")
             changed = True
             kept.append(event)

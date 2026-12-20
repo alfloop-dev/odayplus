@@ -319,7 +319,7 @@ def create_user_role_sub_router(
             ProvisioningRefused,
             original_account_readback,
         )
-        from shared.identity.invitation_provenance import invitation_provenance
+        from shared.identity.invitation_provenance import SCOPE_AXES, invitation_provenance
 
         invitations, principal = invitation_context(request)
         if os.environ.get("ODP_DEPLOY_ENV") != "dev" or os.environ.get("ODP_RELEASE_PROFILE") != "dev-admin":
@@ -361,7 +361,17 @@ def create_user_role_sub_router(
                         if existing is not None:
                             raise ProvisioningRefused("PROVISIONING_BINDING_ALREADY_ATTEMPTED")
                         account = svc.get_user(body["account_id"], tenant_id=tenant)
-                        provenance = invitation_provenance(account, svc.get_audit_trail(tenant_id=tenant))
+                        expected_scope = {
+                            "tenant_id": tenant,
+                            "clearance": "CONFIDENTIAL",
+                            **{axis: [] for axis in SCOPE_AXES},
+                        }
+                        provenance = invitation_provenance(
+                            account,
+                            svc.get_audit_trail(tenant_id=tenant),
+                            expected_roles=["platform_admin"],
+                            expected_scope=expected_scope,
+                        )
                         root = journal._events()[0]
                         if (provenance is None or provenance["issuer_account_id"] != actor
                                 or account.get("username") != "odp-dev-smoke"

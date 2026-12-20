@@ -321,3 +321,44 @@ class TestAlternativesClearTheSameBar:
         for candidate in result.alternatives:
             used = sum(a.construction_days or 0.0 for a in candidate.actions)
             assert used <= 50.0, f"alternative uses {used} construction days"
+
+
+class TestMultiPeriodMipReferenceParity:
+    def test_mip_reference_honours_multiperiod_continuity_and_per_period_caps(self) -> None:
+        options = {
+            "store-a": (
+                _option("store-a", NetworkAction.KEEP, gm=-50_000.0, cost=0.0, period_key="2026Q4", construction_days=0.0),
+                ActionOption(
+                    entity_id="store-a",
+                    action=NetworkAction.EXIT,
+                    expected_gross_margin=0.0,
+                    budget_cost=10_000.0,
+                    risk_score=0.2,
+                    capacity_delta=-1,
+                    construction_days=0.0,
+                    period_key="2026Q4",
+                ),
+                _option("store-a", NetworkAction.KEEP, gm=500_000.0, cost=0.0, period_key="2027Q1", construction_days=0.0),
+            ),
+            "site-b": (
+                _option("site-b", NetworkAction.OPEN, gm=220_000.0, cost=120_000.0, period_key="2026Q4", construction_days=30.0),
+                _option("site-b", NetworkAction.KEEP, gm=0.0, cost=0.0, period_key="2026Q4", construction_days=0.0, notes=("defer_candidate_site",)),
+                _option("site-b", NetworkAction.OPEN, gm=200_000.0, cost=120_000.0, period_key="2027Q1", construction_days=20.0),
+                _option("site-b", NetworkAction.KEEP, gm=0.0, cost=0.0, period_key="2027Q1", construction_days=0.0, notes=("defer_candidate_site",)),
+            ),
+        }
+        constraints = NetPlanConstraints(
+            max_budget=250_000.0,
+            enforce_multiperiod_sequencing=True,
+            max_construction_days_by_period={"2026Q4": 25.0, "2027Q1": 25.0},
+        )
+        res = _solve(options, constraints)
+        assert ConstraintClass.SEQUENCING in res.modelled_constraint_classes
+        assert ConstraintClass.CONSTRUCTION in res.modelled_constraint_classes
+        selected_map = {(a.entity_id, a.period_key): a.action for a in res.selected_actions}
+        assert selected_map == {
+            ("store-a", "2026Q4"): NetworkAction.KEEP,
+            ("store-a", "2027Q1"): NetworkAction.KEEP,
+            ("site-b", "2026Q4"): NetworkAction.KEEP,
+            ("site-b", "2027Q1"): NetworkAction.OPEN,
+        }
