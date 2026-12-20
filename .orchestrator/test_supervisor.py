@@ -21977,7 +21977,8 @@ class WorkerReassignmentTests(unittest.TestCase):
                     self._native("Human/Ops", "approve", "EVENT-1", "Approved A")
                     replaced: dict[str, Any] = {}
 
-                    def query_ci(*_args, **_kwargs):
+                    def query_ci(*_args, replaced=replaced, ci=ci, remote=remote, checkout=checkout,
+                                 receipt=receipt, replacement=replacement, **_kwargs):
                         if _kwargs.get("expected_head"):
                             return "OPEN", "success"
                         if not replaced:

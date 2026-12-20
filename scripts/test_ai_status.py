@@ -9588,7 +9588,10 @@ class NativeReassignmentHandoffTests(unittest.TestCase):
 
     def log_owner_transfer(self, handoff: dict[str, Any]) -> None:
         """What the scheduler logs once it handed `handoff`'s addressee the owner role."""
-        self.worker_failure_policy.write_activity_log(ai_status.status_runtime_config(), {
+        # The extracted policy receives facade globals only on its first
+        # entrypoint call. Use the actual logger owner, also in isolated/xdist
+        # execution where no prior policy transaction has warmed that facade.
+        self.supervisor.write_activity_log(ai_status.status_runtime_config(), {
             "type": "task_reassigned", "task_id": self.TASK_ID, "message": handoff["message"],
             "from_owner": handoff["from"], "to_owner": handoff["to"],
         })
