@@ -15009,10 +15009,9 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         # either prior reopen_ev or a newer reviewer reopen B.
         task = self._task(
             id="ODP-CONT-COV-001",
-            status="blocked",
+            status="review",
             owner="Claude",
             reviewer="Codex",
-            waiting_for="Human/Ops",
             review_reopen_count=4,
             review_churn_escalated_at=fixed_ts,
             review_churn_escalated_at_count=4,
@@ -15020,6 +15019,7 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             task_event_version=1,
             note_history=[],
         )
+        task.pop("waiting_for", None)
         state = self._state(task)
         with (
             mock.patch.object(ai_status, "iso_now", return_value=fixed_ts),
@@ -17509,6 +17509,400 @@ class RecordedBranchDeliveryCheckoutTests(unittest.TestCase):
                 cwd=ai_status.ROOT,
                 timeout=ai_status.COMMAND_TIMEOUT_SECONDS,
             )
+
+
+class IndependentObligationTransitionGuardTests(unittest.TestCase):
+    """Status transitions fail closed before mutation when independent obligations remain."""
+
+    def _base_state(
+        self,
+        *,
+        status: str = "review",
+        waiting_for: str | None = None,
+        blockers: list[dict[str, Any]] | None = None,
+        handoffs: list[dict[str, Any]] | None = None,
+        task_overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "id": "ODP-OBL-001",
+            "title": "Obligation guard test",
+            "phase": "Supervisor",
+            "owner": "Codex",
+            "reviewer": "Claude",
+            "status": status,
+            "depends_on": [],
+            "artifacts": [],
+            "acceptance": [],
+            "next": "Active work",
+            "last_update": "2026-12-20T06:00:00Z",
+            "branch": "task/ODP-OBL-001",
+            "pr_number": 1950,
+            "pr_url": "https://github.com/example/repo/pull/1950",
+            "review_submission": {
+                "pr_number": 1950,
+                "pr_url": "https://github.com/example/repo/pull/1950",
+                "branch": "task/ODP-OBL-001",
+                "remote_sha": "1" * 40,
+                "base_branch": "dev",
+                "verified_at": "2026-12-20T06:00:00Z",
+                "source_authors": ["Codex"],
+                "submitted_by": "Codex",
+            },
+            "approved_head": "1" * 40,
+            "merge_route": {"head": "1" * 40, "route": "queued", "pr_number": 1950},
+            "task_event_version": 2,
+            "review_reopen_count": 1,
+            "review_reopen_history": [],
+        }
+        if waiting_for is not None:
+            task["waiting_for"] = waiting_for
+        if task_overrides:
+            task.update(task_overrides)
+        return {
+            "agents": [
+                {"name": "Codex", "role": "worker", "status": "idle"},
+                {"name": "Claude", "role": "worker", "status": "idle"},
+                {"name": "Gemini", "role": "worker", "status": "idle"},
+                {"name": "Orchestrator", "role": "coordinator", "status": "idle"},
+                {"name": "Human/Ops", "role": "operator", "status": "idle"},
+            ],
+            "tasks": [task],
+            "blockers": copy.deepcopy(blockers or []),
+            "handoffs": copy.deepcopy(handoffs or []),
+        }
+
+    def _invoke_transition(self, command: str, actor: str, state: dict[str, Any]) -> None:
+        env = {"AI_NAME": actor}
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+            ai_status, "append_log"
+        ) as append_log:
+            if command == "reopen_finding":
+                ai_status.command_reopen(state, ["ODP-OBL-001", "Reopen attempt", "--reason=review_finding"])
+            elif command == "reopen_recovery":
+                ai_status.command_reopen(
+                    state, ["ODP-OBL-001", "Reopen recovery attempt", "--reason=control_plane_recovery"]
+                )
+            elif command == "re_review":
+                ai_status.command_re_review(state, ["ODP-OBL-001", "Re-review attempt"])
+            elif command == "start":
+                ai_status.command_start(state, ["ODP-OBL-001", "Start attempt"])
+            elif command == "handoff":
+                ai_status.command_handoff(state, ["ODP-OBL-001", "Claude", "Handoff attempt"])
+            elif command == "submit_review":
+                with mock.patch.object(
+                    ai_status,
+                    "review_submission_for_task",
+                    side_effect=AssertionError("submit_review must fail closed before remote PR lookup"),
+                ):
+                    ai_status.command_submit_review(state, ["ODP-OBL-001", "1950", "Submit attempt"])
+            elif command == "approve":
+                with (
+                    mock.patch.object(
+                        ai_status,
+                        "resolve_task_sha",
+                        side_effect=AssertionError("approve must fail closed before resolving head"),
+                    ),
+                    mock.patch.object(ai_status, "role_provider_assignment_block_reason", return_value=None),
+                    mock.patch.object(ai_status, "review_independence_block_reason", return_value=None),
+                ):
+                    ai_status.command_approve(state, ["ODP-OBL-001", "Approve attempt"])
+            elif command == "done":
+                with (
+                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                    mock.patch.object(
+                        ai_status,
+                        "collect_done_delivery_metadata",
+                        side_effect=AssertionError("done must fail closed before collecting delivery"),
+                    ),
+                ):
+                    ai_status.command_done(state, ["ODP-OBL-001", "Done attempt"])
+            elif command == "done_tooling":
+                with (
+                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                    mock.patch.object(
+                        ai_status,
+                        "review_submission_for_task",
+                        side_effect=AssertionError("done_tooling must fail closed before remote PR lookup"),
+                    ),
+                ):
+                    ai_status.command_done_tooling(
+                        state, ["ODP-OBL-001", "1950", "1" * 40, "Done tooling attempt"]
+                    )
+            elif command == "supersede":
+                with (
+                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                    mock.patch.object(
+                        ai_status,
+                        "archive_task_snapshot",
+                        side_effect=AssertionError("supersede must fail closed before archiving"),
+                    ),
+                ):
+                    ai_status.command_supersede(state, ["ODP-OBL-001", "Supersede attempt", "ODP-OBL-002"])
+            else:
+                raise AssertionError(f"Unknown command: {command}")
+            append_log.assert_not_called()
+
+    def test_batch_clearing_helpers_are_removed(self) -> None:
+        self.assertFalse(hasattr(ai_status, "mark_blockers_resolved"))
+        self.assertFalse(hasattr(ai_status, "mark_handoffs_done"))
+        self.assertFalse(hasattr(ai_status, "mark_handoffs_done_for_actor"))
+
+    def test_transitions_fail_closed_without_mutation_for_independent_obligations(self) -> None:
+        consent_msg = "等待客戶書面同意後才可繼續"
+        scenarios = [
+            (
+                "dual_blocker_b_open_a_resolved",
+                dict(
+                    status="blocked",
+                    waiting_for="Human/Ops",
+                    blockers=[
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "owner": "Codex",
+                            "waiting_for": "Human/Ops",
+                            "message": consent_msg,
+                            "status": "open",
+                            "created_at": "2026-12-20T05:00:00Z",
+                            "event_schema_version": 1,
+                            "event_id": "b" * 32,
+                            "event_version": 1,
+                        },
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "owner": "Codex",
+                            "waiting_for": "Human/Ops",
+                            "message": "Review churn A",
+                            "status": "resolved",
+                            "created_at": "2026-12-20T05:00:00Z",
+                            "resolved_at": "2026-12-20T05:05:00Z",
+                            "event_schema_version": 1,
+                            "event_id": "a" * 32,
+                            "event_version": 2,
+                        },
+                    ],
+                ),
+            ),
+            (
+                "single_client_consent_blocker",
+                dict(
+                    status="blocked",
+                    waiting_for="Human/Ops",
+                    blockers=[
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "owner": "Codex",
+                            "waiting_for": "Human/Ops",
+                            "message": consent_msg,
+                            "status": "open",
+                            "created_at": "2026-12-20T05:10:00Z",
+                            "event_schema_version": 1,
+                            "event_id": "c" * 32,
+                            "event_version": 1,
+                        }
+                    ],
+                ),
+            ),
+            (
+                "blockerless_human_ops_handoff_review",
+                dict(
+                    status="review",
+                    blockers=[],
+                    handoffs=[
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "from": "Codex",
+                            "to": "Human/Ops",
+                            "message": consent_msg,
+                            "status": "pending",
+                            "created_at": "2026-12-20T05:20:00Z",
+                            "event_schema_version": 1,
+                            "event_id": "d" * 32,
+                            "event_version": 2,
+                        }
+                    ],
+                ),
+            ),
+            (
+                "blockerless_orchestrator_handoff_in_progress",
+                dict(
+                    status="in_progress",
+                    blockers=[],
+                    handoffs=[
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "from": "Claude",
+                            "to": "Orchestrator",
+                            "message": "Decision pending",
+                            "status": "pending",
+                            "created_at": "2026-12-20T05:25:00Z",
+                            "event_schema_version": 1,
+                            "event_id": "e" * 32,
+                            "event_version": 2,
+                        }
+                    ],
+                ),
+            ),
+            (
+                "blockerless_orchestrator_handoff_review_approved",
+                dict(
+                    status="review_approved",
+                    blockers=[],
+                    handoffs=[
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "from": "Claude",
+                            "to": "Orchestrator",
+                            "message": "Decision pending on approved head",
+                            "status": "pending",
+                            "created_at": "2026-12-20T05:26:00Z",
+                            "event_schema_version": 1,
+                            "event_id": "f" * 32,
+                            "event_version": 2,
+                        }
+                    ],
+                ),
+            ),
+            (
+                "pending_human_continuation_approval",
+                dict(
+                    status="review",
+                    blockers=[],
+                    task_overrides={
+                        "human_continuation_approval": {
+                            "approval_id": "apr-1",
+                            "status": "issued",
+                            "task_id": "ODP-OBL-001",
+                            "issued_by": "Human/Ops",
+                        }
+                    },
+                ),
+            ),
+            (
+                "static_human_gate",
+                dict(
+                    status="review_approved",
+                    blockers=[],
+                    task_overrides={"requires_human_approval": True},
+                ),
+            ),
+        ]
+        commands = [
+            ("reopen_finding", "Codex"),
+            ("reopen_finding", "Claude"),
+            ("reopen_recovery", "Codex"),
+            ("reopen_recovery", "Claude"),
+            ("re_review", "Codex"),
+            ("re_review", "Claude"),
+            ("start", "Codex"),
+            ("handoff", "Codex"),
+            ("submit_review", "Codex"),
+            ("approve", "Claude"),
+            ("done", "Codex"),
+            ("done_tooling", "Codex"),
+            ("supersede", "Codex"),
+            ("supersede", "Claude"),
+        ]
+        for label, state_kwargs in scenarios:
+            for command, actor in commands:
+                if command == "done" and state_kwargs.get("status") != "review_approved":
+                    continue
+                if command == "done_tooling" and state_kwargs.get("status") not in {
+                    "in_progress",
+                    "review",
+                    "review_approved",
+                }:
+                    continue
+                if command == "approve" and state_kwargs.get("status") != "review":
+                    continue
+                with self.subTest(scenario=label, command=command, actor=actor):
+                    state = self._base_state(**state_kwargs)
+                    snapshot = copy.deepcopy(state)
+                    with self.assertRaises(SystemExit):
+                        self._invoke_transition(command, actor, state)
+                    self.assertEqual(state, snapshot)
+
+    def test_normal_reopen_and_re_review_settle_only_participant_worker_handoffs(self) -> None:
+        handoffs = [
+            {
+                "task_id": "ODP-OBL-001",
+                "from": "Codex",
+                "to": "Claude",
+                "message": "Review handoff",
+                "status": "pending",
+                "created_at": "2026-12-20T06:00:00Z",
+            },
+            {
+                "task_id": "ODP-OBL-001",
+                "from": "Claude",
+                "to": "Codex",
+                "message": "Owner handoff",
+                "status": "pending",
+                "created_at": "2026-12-20T06:00:01Z",
+            },
+            {
+                "task_id": "ODP-OBL-001",
+                "from": "Codex",
+                "to": "Gemini",
+                "message": "Third-party worker handoff",
+                "status": "pending",
+                "created_at": "2026-12-20T06:00:02Z",
+            },
+            {
+                "task_id": "ODP-OBL-001",
+                "from": "Codex",
+                "to": "Claude",
+                "message": "Superseded handoff",
+                "status": ai_status.HANDOFF_SUPERSEDED,
+                "created_at": "2026-12-20T05:59:00Z",
+            },
+        ]
+        for command, actor in (
+            ("reopen", "Codex"),
+            ("reopen", "Claude"),
+            ("re_review", "Codex"),
+            ("re_review", "Claude"),
+        ):
+            with self.subTest(command=command, actor=actor):
+                state = self._base_state(status="review", handoffs=handoffs)
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": actor}, clear=False),
+                    mock.patch.object(ai_status, "append_log"),
+                ):
+                    if command == "reopen":
+                        ai_status.command_reopen(
+                            state, ["ODP-OBL-001", "Normal reopen", "--reason=control_plane_recovery"]
+                        )
+                    else:
+                        ai_status.command_re_review(state, ["ODP-OBL-001", "Normal re-review"])
+                by_msg = {h["message"]: h["status"] for h in state["handoffs"]}
+                self.assertEqual(by_msg["Review handoff"], "done")
+                self.assertEqual(by_msg["Owner handoff"], "done")
+                self.assertEqual(by_msg["Third-party worker handoff"], "pending")
+                self.assertEqual(by_msg["Superseded handoff"], ai_status.HANDOFF_SUPERSEDED)
+
+        # Supersede still closes worker-only blockers, while refusing non-worker blockers above.
+        worker_state = self._base_state(
+            status="blocked",
+            waiting_for="Gemini",
+            blockers=[
+                {
+                    "task_id": "ODP-OBL-001",
+                    "owner": "Codex",
+                    "waiting_for": "Gemini",
+                    "message": "Worker dependency",
+                    "status": "open",
+                    "created_at": "2026-12-20T06:00:00Z",
+                }
+            ],
+        )
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+            mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+            mock.patch.object(ai_status, "archive_task_snapshot", return_value={"task_id": "ODP-OBL-001"}),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_supersede(worker_state, ["ODP-OBL-001", "Replaced by ODP-OBL-002", "ODP-OBL-002"])
+        self.assertEqual(worker_state["blockers"], [])
 
 
 if __name__ == "__main__":

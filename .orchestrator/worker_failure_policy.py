@@ -3327,6 +3327,12 @@ def persist_task_reassignment(
         for blocker in status.get("blockers", []) or []:
             if blocker.get("task_id") != task_id or blocker.get("status") == "resolved":
                 continue
+            blocker_wait = str(blocker.get("waiting_for") or "").strip()
+            if (
+                runtime_ai_status._waiting_for_is_non_worker(blocker_wait)
+                or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker)
+            ):
+                continue
             blocker["status"] = "resolved"
             blocker["resolved_at"] = timestamp
             blocker["resolution_ref"] = f"scheduler_reassignment:{task_id}"

@@ -4815,6 +4815,7 @@ def blocked_task_auto_recovery_eligible(
         return False
     if (
         runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+        or task.get("human_continuation_approval") is not None
         or task_is_human_gate(task)
         or is_human_gate_agent(task.get("waiting_for"))
         or str(task.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
@@ -4822,6 +4823,13 @@ def blocked_task_auto_recovery_eligible(
         or bool(task.get("non_dispatchable"))
     ):
         return False
+    for handoff in status_snapshot.get("handoffs") or []:
+        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != str(task.get("id") or "").strip():
+            continue
+        if str(handoff.get("status") or "").strip().lower() in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}:
+            continue
+        if runtime_ai_status.canonical_agent_name(handoff.get("to")) in runtime_ai_status.NON_WORKER_ACTORS:
+            return False
     declared_dependencies = [str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()]
     identities = _recovery_identities(config)
     if task.get("waiting_for") and str(task["waiting_for"]).strip().casefold() not in identities:

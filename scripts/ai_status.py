@@ -1772,6 +1772,74 @@ def continuation_decision_covers_event(
     return False
 
 
+def _waiting_for_is_non_worker(waiting_for: str) -> bool:
+    if not waiting_for:
+        return False
+    canonical_wait = canonical_agent_name(waiting_for)
+    known_names = set(KNOWN_AGENTS) | registered_agent_names()
+    return (
+        canonical_wait in NON_WORKER_ACTORS
+        or waiting_for.casefold() in {"human/ops", "human", "ops"}
+        or canonical_wait not in known_names
+    )
+
+
+def task_unresolved_board_obligation_reason(
+    task: dict[str, Any] | None,
+    *,
+    state: dict[str, Any] | None = None,
+    allow_historical_resolved_waiting_for: bool = False,
+    allow_worker_blockers: bool = False,
+) -> str | None:
+    """Return why a task carries an unresolved gate, continuation, blocker, wait, or handoff.
+
+    Shared by the task-review-gate hold check and mutating lifecycle commands
+    so no transition clears or bypasses an independent obligation before the
+    authorized actor resolves it.
+    """
+    if not isinstance(task, dict):
+        return None
+    task_status = str(task.get("status") or "").strip().lower()
+    if task_status in {"done", "archived", "cancelled"}:
+        return None
+    static_gate = task_unresolved_human_or_independent_gate_reason(task)
+    if static_gate:
+        return static_gate
+    if task.get("human_continuation_approval") is not None:
+        return "pending human continuation approval"
+    task_id = str(task.get("id") or "").strip()
+    if isinstance(state, dict) and task_id:
+        for blocker in state.get("blockers") or []:
+            if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+                continue
+            if str(blocker.get("status") or "").strip().lower() == "resolved":
+                continue
+            blocker_wait = str(blocker.get("waiting_for") or "").strip()
+            if (
+                allow_worker_blockers
+                and blocker_wait
+                and not _waiting_for_is_non_worker(blocker_wait)
+                and not task_unresolved_human_or_independent_gate_reason(blocker)
+            ):
+                continue
+            return f"open blocker waiting for {blocker.get('waiting_for') or 'decision'}"
+        for handoff in state.get("handoffs") or []:
+            if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+                continue
+            if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
+                continue
+            target = canonical_agent_name(handoff.get("to"))
+            if target in NON_WORKER_ACTORS:
+                return f"pending handoff to {target}"
+    waiting_for = str(task.get("waiting_for") or "").strip()
+    if waiting_for and _waiting_for_is_non_worker(waiting_for):
+        if not (allow_historical_resolved_waiting_for and task_status == "in_progress"):
+            return f"waiting for {canonical_agent_name(waiting_for) or waiting_for}"
+    if task_status == "blocked" and not allow_worker_blockers:
+        return f"task is currently blocked (waiting for {waiting_for or 'unspecified'})"
+    return None
+
+
 def task_review_gate_obligation_hold_reason(
     task: dict[str, Any] | None,
     *,
@@ -1783,37 +1851,10 @@ def task_review_gate_obligation_hold_reason(
     task_status = str(task.get("status") or "").strip().lower()
     if task_status in {"done", "archived", "cancelled"}:
         return None
-    static_gate = task_unresolved_human_or_independent_gate_reason(task)
-    if static_gate:
-        return static_gate
-    if task.get("human_continuation_approval") is not None:
-        return "pending human continuation approval"
-    waiting_for = str(task.get("waiting_for") or "").strip()
-    if waiting_for:
-        canonical_wait = canonical_agent_name(waiting_for)
-        known_names = set(KNOWN_AGENTS) | registered_agent_names()
-        if (
-            canonical_wait in NON_WORKER_ACTORS
-            or waiting_for.casefold() in {"human/ops", "human", "ops"}
-            or canonical_wait not in known_names
-        ):
-            return f"waiting for {canonical_wait or waiting_for}"
+    board_hold = task_unresolved_board_obligation_reason(task, state=state)
+    if board_hold:
+        return board_hold
     task_id = str(task.get("id") or "").strip()
-    if isinstance(state, dict) and task_id:
-        for blocker in state.get("blockers") or []:
-            if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
-                continue
-            if str(blocker.get("status") or "").strip().lower() == "resolved":
-                continue
-            return f"open blocker waiting for {blocker.get('waiting_for') or 'decision'}"
-        for handoff in state.get("handoffs") or []:
-            if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
-                continue
-            if str(handoff.get("status") or "").strip().lower() == "done":
-                continue
-            target = canonical_agent_name(handoff.get("to"))
-            if target in NON_WORKER_ACTORS:
-                return f"pending handoff to {target}"
 
     note_history = [entry for entry in (task.get("note_history") or []) if isinstance(entry, dict)]
     coverage = task_orchestrator_decision_coverage(task, task_id)
@@ -7414,25 +7455,69 @@ def sync_all(state: dict[str, Any]) -> None:
     sync_docs_site(state)
 
 
-def mark_blockers_resolved(state: dict[str, Any], task_id: str) -> None:
-    for blocker in state.get("blockers", []):
-        if blocker["task_id"] == task_id and blocker["status"] == "open":
-            blocker["status"] = "resolved"
-            blocker["resolved_at"] = iso_now()
+def settle_transition_worker_handoffs(
+    state: dict[str, Any],
+    task_id: str,
+    *,
+    participants: set[str] | frozenset[str],
+    timestamp: str | None = None,
+    include_other_workers: bool = False,
+) -> None:
+    """Settle only active worker handoffs provably belonging to this transition.
+
+    Never closes non-worker handoffs (Human/Ops, Orchestrator, etc.),
+    superseded handoffs, or unrelated third-party worker handoffs unless the
+    caller is archiving a task via ``supersede`` after the obligation guard has
+    already rejected every non-worker obligation.
+    """
+    canonical_participants = {
+        name
+        for raw in participants
+        for name in (canonical_agent_name(raw),)
+        if name and name not in NON_WORKER_ACTORS
+    }
+    resolved_at = timestamp or iso_now()
+    for handoff in state.get("handoffs", []) or []:
+        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+            continue
+        handoff_status = str(handoff.get("status") or "").strip().lower()
+        if handoff_status in {"done", HANDOFF_SUPERSEDED}:
+            continue
+        if _is_preserved_non_worker_handoff(handoff):
+            continue
+        target = canonical_agent_name(handoff.get("to"))
+        if target in NON_WORKER_ACTORS:
+            continue
+        if not include_other_workers and target not in canonical_participants:
+            continue
+        handoff["status"] = "done"
+        handoff["resolved_at"] = resolved_at
 
 
-def mark_handoffs_done(state: dict[str, Any], task_id: str) -> None:
-    for handoff in state.get("handoffs", []):
-        if handoff["task_id"] == task_id and handoff["status"] != "done":
-            handoff["status"] = "done"
-            handoff["resolved_at"] = iso_now()
+def resolve_worker_only_blockers(
+    state: dict[str, Any],
+    task_id: str,
+    *,
+    timestamp: str | None = None,
+) -> None:
+    """Resolve only open worker-targeted blockers without independent gates.
 
-
-def mark_handoffs_done_for_actor(state: dict[str, Any], task_id: str, actor: str) -> None:
-    for handoff in state.get("handoffs", []):
-        if handoff["task_id"] == task_id and handoff.get("to") == actor and handoff["status"] != "done":
-            handoff["status"] = "done"
-            handoff["resolved_at"] = iso_now()
+    Used exclusively by ``command_supersede`` after the board obligation guard
+    has already passed with ``allow_worker_blockers=True``.
+    """
+    resolved_at = timestamp or iso_now()
+    for blocker in state.get("blockers", []) or []:
+        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+            continue
+        if str(blocker.get("status") or "").strip().lower() == "resolved":
+            continue
+        blocker_wait = str(blocker.get("waiting_for") or "").strip()
+        if not blocker_wait or _waiting_for_is_non_worker(blocker_wait):
+            continue
+        if task_unresolved_human_or_independent_gate_reason(blocker):
+            continue
+        blocker["status"] = "resolved"
+        blocker["resolved_at"] = resolved_at
 
 
 # Replaced by an assignment while its holder, or a merge_group recovery, still
@@ -9657,12 +9742,17 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if not task_actor_may_execute(task, actor):
         raise SystemExit(f"Only the owner ({task.get('owner')}) can start {task_id}")
+    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot start {task_id}: unresolved obligation ({obligation_reason}). "
+            "Resolve the obligation via its authorized actor before starting."
+        )
     timestamp = iso_now()
     task["status"] = "in_progress"
     task["last_update"] = timestamp
     task["next"] = message
-    mark_handoffs_done_for_actor(state, task_id, actor)
-    mark_blockers_resolved(state, task_id)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     append_log({"ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message})
 
 
@@ -9723,7 +9813,7 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
         task.pop("merge_route", None)
     task["last_update"] = timestamp
     task["next"] = message
-    mark_handoffs_done_for_actor(state, task_id, actor)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     append_log(task_command_event(task, timestamp=timestamp, actor=actor, kind="progress", message=message))
 
 
@@ -10383,12 +10473,17 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
         reviewer=reviewer,
         message=message,
     )
+    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot reopen {task_id}: unresolved obligation ({obligation_reason}). "
+            "Resolve the obligation via its authorized actor before reopening."
+        )
 
     timestamp = iso_now()
     task["status"] = "in_progress"
     task["last_update"] = timestamp
     task["next"] = message
-    task.pop("waiting_for", None)
     task.pop("approved_head", None)
     task.pop("pre_review", None)
     task.pop("merge_route", None)
@@ -10396,8 +10491,9 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     task["last_reopened_reason"] = reason
     task["last_reopen_category"] = category
     task["last_reopened_at"] = timestamp
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
+    settle_transition_worker_handoffs(
+        state, task_id, participants={owner, reviewer}, timestamp=timestamp
+    )
 
     event = task_command_event(
         task, timestamp=timestamp, actor=actor, kind="reopen", message=message,
@@ -10813,6 +10909,14 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
     reviewer = canonical_agent_name(task.get("reviewer"))
     if not reviewer:
         raise SystemExit(f"{task_id} has no assigned reviewer")
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task, state=state, allow_historical_resolved_waiting_for=True
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot submit {task_id} for review: {obligation_reason}. "
+            "Resolve the obligation via its authorized actor before submitting for review."
+        )
 
     submission = review_submission_for_task(task, pr_number, actor=actor)
     # Who submitted is recorded here, at the one moment it is certain. It is the
@@ -10920,8 +11024,7 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
         task.pop("merge_route", None)
     task.pop("handoff_seal", None)
     task.pop("helper_execution_lease", None)
-    mark_handoffs_done_for_actor(state, task_id, actor)
-    mark_blockers_resolved(state, task_id)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     if not merge_group_recovery_publication:
         state.setdefault("handoffs", []).append(
             {
@@ -11051,6 +11154,12 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
             "Run delivery_toolchain/git/task_finalize.sh, then "
             f"AI_NAME={actor} ./scripts/ai-status.sh submit_review {task_id} <pr-number> <message>."
         )
+    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot hand off {task_id} for review: unresolved obligation ({obligation_reason}). "
+            "Resolve the obligation via its authorized actor before handing off."
+        )
     timestamp = iso_now()
     task["status"] = "review"
     task["last_update"] = timestamp
@@ -11058,8 +11167,7 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
     task.pop("approved_head", None)
     task.pop("pre_review", None)
     task.pop("helper_execution_lease", None)
-    mark_handoffs_done_for_actor(state, task_id, actor)
-    mark_blockers_resolved(state, task_id)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     state.setdefault("handoffs", []).append(
         {
             "task_id": task_id,
@@ -11086,6 +11194,12 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
     reviewer = canonical_agent_name(task.get("reviewer"))
     if actor not in {owner, reviewer}:
         raise SystemExit(f"Only the owner ({owner}) or reviewer ({reviewer}) can request re-review for {task_id}")
+    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot request re-review for {task_id}: unresolved obligation ({obligation_reason}). "
+            "Resolve the obligation via its authorized actor before requesting re-review."
+        )
     timestamp = iso_now()
     task["status"] = "review"
     task["last_update"] = timestamp
@@ -11093,9 +11207,9 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
     task.pop("approved_head", None)
     task.pop("pre_review", None)
     task.pop("merge_route", None)
-    task.pop("waiting_for", None)
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
+    settle_transition_worker_handoffs(
+        state, task_id, participants={owner, reviewer}, timestamp=timestamp
+    )
     if owner and reviewer and owner != reviewer:
         state.setdefault("handoffs", []).append(
             {
@@ -11127,7 +11241,7 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("helper_execution_lease", None)
-    mark_handoffs_done_for_actor(state, task_id, actor)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     event = task_command_event(
         task,
         timestamp=timestamp,
@@ -11602,6 +11716,13 @@ def command_done_tooling(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Cannot finalize tooling task {task_id} from {task.get('status')}")
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", expected_head):
         raise SystemExit("Tooling closeout requires the exact immutable source SHA")
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task, state=state, allow_historical_resolved_waiting_for=True
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot finalize {task_id} to done: unresolved obligation ({obligation_reason})."
+        )
 
     # This validator is shared with merged recovery, but performs no review
     # transition: owner, branch/base, source/merge ancestry, identity and CI.
@@ -11636,6 +11757,13 @@ def command_done_tooling(state: dict[str, Any], args: list[str]) -> None:
     if scope["scope"] != "development_tooling":
         raise SystemExit("Product or mixed delivery requires the assigned product reviewer and normal done flow")
     guard_cross_repo_delivery_gate(state, task)
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task, state=state, allow_historical_resolved_waiting_for=True
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot finalize {task_id} to done: unresolved obligation ({obligation_reason})."
+        )
 
     timestamp = iso_now()
     delivery = {
@@ -11661,8 +11789,12 @@ def command_done_tooling(state: dict[str, Any], args: list[str]) -> None:
     }
     task.update(status="done", terminal_outcome="completed", last_update=timestamp, next=message, delivery=delivery)
     task.pop("waiting_for", None)
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
+    settle_transition_worker_handoffs(
+        state,
+        task_id,
+        participants={canonical_agent_name(task.get("owner")), canonical_agent_name(task.get("reviewer"))},
+        timestamp=timestamp,
+    )
     archive_terminal_task_from_state(state, task, archived_at=timestamp)
     append_log({"ts": timestamp, "agent": actor, "type": "done_tooling", "task_id": task_id,
                 "message": message, "delivery": delivery})
@@ -11698,6 +11830,13 @@ def command_done(state: dict[str, Any], args: list[str]) -> None:
     # delivery. Evaluate all explicitly declared child/consumer PRs before any
     # closeout metadata or terminal mutation is recorded.
     guard_cross_repo_delivery_gate(state, task)
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task, state=state, allow_historical_resolved_waiting_for=True
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot finalize {task_id} to done: unresolved obligation ({obligation_reason})."
+        )
     timestamp = iso_now()
     delivery = collect_done_delivery_metadata(task, actor, approved_head=approved_head)
     # The task branch is ephemeral and GitHub may delete its remote ref as soon
@@ -11739,8 +11878,12 @@ def command_done(state: dict[str, Any], args: list[str]) -> None:
     task["next"] = message
     task["delivery"] = delivery
     task.pop("waiting_for", None)
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
+    settle_transition_worker_handoffs(
+        state,
+        task_id,
+        participants={canonical_agent_name(task.get("owner")), canonical_agent_name(task.get("reviewer"))},
+        timestamp=timestamp,
+    )
     archive_terminal_task_from_state(state, task, archived_at=timestamp)
     append_log(
         {
@@ -11770,6 +11913,16 @@ def command_supersede(state: dict[str, Any], args: list[str]) -> None:
     # Supersede also archives a terminal record, so it cannot erase a declared
     # required-delivery obligation.
     guard_cross_repo_delivery_gate(state, task)
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task,
+        state=state,
+        allow_historical_resolved_waiting_for=True,
+        allow_worker_blockers=True,
+    )
+    if obligation_reason:
+        raise SystemExit(
+            f"Cannot supersede {task_id}: unresolved obligation ({obligation_reason})."
+        )
     timestamp = iso_now()
     task["status"] = "done"
     task["terminal_outcome"] = TASK_TERMINAL_SUPERSEDED
@@ -11778,8 +11931,14 @@ def command_supersede(state: dict[str, Any], args: list[str]) -> None:
     if replacement_task_id:
         task["superseded_by"] = replacement_task_id
     task.pop("waiting_for", None)
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done(state, task_id)
+    resolve_worker_only_blockers(state, task_id, timestamp=timestamp)
+    settle_transition_worker_handoffs(
+        state,
+        task_id,
+        participants={owner, reviewer},
+        timestamp=timestamp,
+        include_other_workers=True,
+    )
     archive_terminal_task_from_state(state, task, archived_at=timestamp)
     append_log(
         {
@@ -11870,7 +12029,9 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
     # The same gate that refuses submission refuses the signature: a human or
     # independent gate raised while the task sat in review is not cleared by an
     # automated reviewer approving the head.
-    gate_reason = task_unresolved_human_or_independent_gate_reason(task)
+    gate_reason = task_unresolved_board_obligation_reason(
+        task, state=state, allow_historical_resolved_waiting_for=True
+    )
     if gate_reason:
         raise SystemExit(f"Cannot approve task {task_id}: {gate_reason}. No approval was recorded.")
 
@@ -11971,7 +12132,6 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
     task["status"] = "review_approved"
     task["last_update"] = timestamp
     task["next"] = message
-    task.pop("waiting_for", None)
     task.pop("last_reopened_by", None)
     task["approved_head"] = approved_sha
     # B21: `approved_head` is the *live* freeze and every return-to-review pops it.
@@ -11991,8 +12151,7 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
     if review_file:
         task["review_file"] = review_file
 
-    mark_blockers_resolved(state, task_id)
-    mark_handoffs_done_for_actor(state, task_id, actor)
+    settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     ensure_review_finalize_handoff(
         state,
         task,
