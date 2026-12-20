@@ -19659,6 +19659,570 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
                 self.assertIsNotNone(err, f"expected refusal for {label}")
                 self.assertRegex(err or "", pattern)
 
+    def test_consecutive_orchestrator_decisions_without_tick_and_independent_waits(self) -> None:
+        t1 = "2026-12-20T01:00:00Z"
+        t2 = "2026-12-20T01:01:00Z"
+        t3 = "2026-12-20T01:02:00Z"
+        t4 = "2026-12-20T01:03:00Z"
+
+        def _handed_state(
+            *,
+            status: str = "blocked",
+            waiting_for: str = "Orchestrator",
+            extra_notes: int = 1,
+            extra_blockers: list[dict[str, Any]] | None = None,
+            extra_handoffs: list[dict[str, Any]] | None = None,
+            task_overrides: dict[str, Any] | None = None,
+        ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+            reopen_v1 = {
+                "event_schema_version": 1,
+                "event_id": "1" * 32,
+                "event_version": 1,
+                "task_id": "ODP-OBL-001",
+                "count": 1,
+                "at": t1,
+                "by": "Claude",
+                "owner": "Codex",
+                "message": "Round 1 finding",
+                "reason": "review_finding",
+                "category": "substantive_review",
+                "is_churn": True,
+            }
+            notes: list[dict[str, Any]] = []
+            for idx in range(extra_notes):
+                ver = idx + 2
+                notes.append(
+                    {
+                        "event_schema_version": 1,
+                        "event_id": f"{ver}" * 32,
+                        "event_version": ver,
+                        "ts": t2,
+                        "agent": "Codex",
+                        "type": "note",
+                        "task_id": "ODP-OBL-001",
+                        "message": f"Owner note v{ver}",
+                    }
+                )
+            de = {
+                "event_schema_version": 1,
+                "event_id": "1" * 32,
+                "event_version": 1,
+                "task_id": "ODP-OBL-001",
+                "kind": "reopen",
+                "at": t1,
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "review_reopen_count": 1,
+                "task_event_version": 1 + extra_notes,
+            }
+            blockers = [
+                {
+                    "task_id": "ODP-OBL-001",
+                    "owner": "Codex",
+                    "waiting_for": "Orchestrator",
+                    "message": "Handed v1 to Orchestrator",
+                    "status": "open",
+                    "created_at": t1,
+                    "event_schema_version": 1,
+                    "event_id": "1" * 32,
+                    "event_version": 1,
+                }
+            ]
+            if extra_blockers:
+                blockers.extend(copy.deepcopy(extra_blockers))
+            handoffs = [
+                {
+                    "task_id": "ODP-OBL-001",
+                    "from": "Codex",
+                    "to": "Orchestrator",
+                    "message": "Handed v1 to Orchestrator",
+                    "status": "pending",
+                    "created_at": t1,
+                    "event_schema_version": 1,
+                    "event_id": "1" * 32,
+                    "event_version": 1,
+                }
+            ]
+            if extra_handoffs:
+                handoffs.extend(copy.deepcopy(extra_handoffs))
+            ov: dict[str, Any] = {
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "review_reopen_count": 1,
+                "review_reopen_history": [reopen_v1],
+                "note_history": notes,
+                "task_event_version": 1 + extra_notes,
+                "review_churn_decision_event": de,
+            }
+            if task_overrides:
+                ov.update(task_overrides)
+            state = self._base_state(
+                status=status,
+                waiting_for=waiting_for,
+                blockers=blockers,
+                handoffs=handoffs,
+                task_overrides=ov,
+            )
+            state["tasks"][0].pop("approved_head", None)
+            state["tasks"][0].pop("merge_route", None)
+            return state, state["tasks"][0], notes
+
+        def _decide(state: dict[str, Any], eid: str, ever: int, msg: str, ts: str) -> None:
+            with (
+                mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}, clear=False),
+                mock.patch.object(ai_status, "iso_now", return_value=ts),
+                mock.patch.object(ai_status, "append_log"),
+            ):
+                ai_status.command_note(
+                    state,
+                    ["ODP-OBL-001", msg, f"--event-id={eid}", f"--event-version={ever}"],
+                )
+
+        # 1. Two-event chain: decide v1 (retains wait), decide v2 without tick (releases & recovers).
+        state, task, notes = _handed_state(extra_notes=1)
+        _decide(state, "1" * 32, 1, "Decide v1", t3)
+        self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
+        self.assertTrue(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+        self.assertEqual(state["blockers"][0]["status"], "resolved")
+        self.assertEqual(state["handoffs"][0]["status"], "done")
+        # Re-deciding v1 while v2 is still undecided keeps blocked.
+        _decide(state, "1" * 32, 1, "Re-decide v1", t3)
+        self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
+        self.assertTrue(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+        # Deciding v2 releases the retained wait and restores in_progress.
+        _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide v2", t4)
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+        self.assertFalse(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+        self.assertEqual(task["review_churn_decision_event"]["wait_released_at"], t4)
+        self.assertEqual(
+            task["review_churn_decision_event"]["wait_released_by_event_id"],
+            task["note_history"][-1]["event_id"],
+        )
+
+        # 2. Three-event chain (v1, v2, v3): only deciding v3 releases the wait.
+        state, task, notes = _handed_state(extra_notes=2)
+        _decide(state, "1" * 32, 1, "Decide v1", t3)
+        self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
+        _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide v2", t3)
+        self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
+        self.assertTrue(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+        _decide(state, notes[1]["event_id"], notes[1]["event_version"], "Decide v3", t4)
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+        self.assertFalse(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+
+        # 3. Independent waits preserved on v2 settlement.
+        indep_cases = (
+            (
+                "open_human_blocker",
+                dict(
+                    extra_blockers=[
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "owner": "Codex",
+                            "waiting_for": "Human/Ops",
+                            "kind": "deployment",
+                            "message": "Manual deploy approval",
+                            "status": "open",
+                            "created_at": t2,
+                        }
+                    ]
+                ),
+                ("blocked", "Human/Ops"),
+            ),
+            (
+                "pending_human_handoff",
+                dict(
+                    extra_handoffs=[
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "from": "Codex",
+                            "to": "Human/Ops",
+                            "message": "Need manual decision",
+                            "status": "pending",
+                            "created_at": t2,
+                        }
+                    ]
+                ),
+                ("blocked", "Human/Ops"),
+            ),
+            (
+                "open_orchestrator_blocker",
+                dict(
+                    extra_blockers=[
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "owner": "Codex",
+                            "waiting_for": "Orchestrator",
+                            "message": "Separate Orchestrator gate",
+                            "status": "open",
+                            "created_at": t2,
+                        }
+                    ]
+                ),
+                ("blocked", "Orchestrator"),
+            ),
+            (
+                "static_deployment_gate",
+                dict(task_overrides={"deployment_gate": True}),
+                ("blocked", None),
+            ),
+            (
+                "review_status_preserved",
+                dict(status="review"),
+                ("review", None),
+            ),
+            (
+                "review_approved_status_preserved",
+                dict(status="review_approved"),
+                ("review_approved", None),
+            ),
+        )
+        for label, kwargs, expected in indep_cases:
+            with self.subTest(independent_wait=label):
+                state, task, notes = _handed_state(extra_notes=1, **kwargs)
+                _decide(state, "1" * 32, 1, "Decide v1", t3)
+                _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide v2", t4)
+                self.assertEqual((task["status"], task.get("waiting_for")), expected)
+
+        # 4. After wait was already released, a later independent blocked/Orchestrator wait is NOT released.
+        state, task, notes = _handed_state(extra_notes=1)
+        _decide(state, "1" * 32, 1, "Decide v1", t3)
+        _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide v2", t3)
+        self.assertEqual(task["status"], "in_progress")
+        self.assertFalse(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+        # Owner writes a new note v5 and task is independently blocked on Orchestrator.
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value=t4),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_note(state, ["ODP-OBL-001", "Later note"])
+        later_note = task["note_history"][-1]
+        task["status"] = "blocked"
+        task["waiting_for"] = "Orchestrator"
+        _decide(state, later_note["event_id"], later_note["event_version"], "Decide later note", t4)
+        self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
+
+        # 5. Pre-fix settled record without wait_retained_for_undecided:
+        #    deciding earlier v2 (< settled_ver=3) releases; deciding later v4 (> settled_ver=3) fails closed.
+        state, task, notes = _handed_state(extra_notes=1)
+        task["note_history"].append(
+            {
+                "event_schema_version": 1,
+                "event_id": "a" * 32,
+                "event_version": 3,
+                "ts": t3,
+                "agent": "Orchestrator",
+                "type": "note",
+                "task_id": "ODP-OBL-001",
+                "message": "Pre-fix decision on v1",
+                "decided_event": {
+                    "event_schema_version": 1,
+                    "event_id": "1" * 32,
+                    "event_version": 1,
+                    "task_id": "ODP-OBL-001",
+                },
+            }
+        )
+        task["review_churn_decision_event"].update(
+            {
+                "settled_at": t3,
+                "settled_by": "Orchestrator",
+                "settled_by_event_id": "a" * 32,
+                "settled_by_event_version": 3,
+            }
+        )
+        task["task_event_version"] = 3
+        state["blockers"][0]["status"] = "resolved"
+        state["handoffs"][0]["status"] = "done"
+        _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide pre-fix v2", t4)
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+
+        state, task, _ = _handed_state(extra_notes=0)
+        task["note_history"].extend(
+            [
+                {
+                    "event_schema_version": 1,
+                    "event_id": "a" * 32,
+                    "event_version": 3,
+                    "ts": t3,
+                    "agent": "Orchestrator",
+                    "type": "note",
+                    "task_id": "ODP-OBL-001",
+                    "message": "Pre-fix decision on v1",
+                    "decided_event": {
+                        "event_schema_version": 1,
+                        "event_id": "1" * 32,
+                        "event_version": 1,
+                        "task_id": "ODP-OBL-001",
+                    },
+                },
+                {
+                    "event_schema_version": 1,
+                    "event_id": "4" * 32,
+                    "event_version": 4,
+                    "ts": t3,
+                    "agent": "Codex",
+                    "type": "note",
+                    "task_id": "ODP-OBL-001",
+                    "message": "Post-settlement note v4",
+                },
+            ]
+        )
+        task["task_event_version"] = 4
+        task["review_churn_decision_event"].update(
+            {
+                "settled_at": t3,
+                "settled_by": "Orchestrator",
+                "settled_by_event_id": "a" * 32,
+                "settled_by_event_version": 3,
+            }
+        )
+        state["blockers"][0]["status"] = "resolved"
+        state["handoffs"][0]["status"] = "done"
+        _decide(state, "4" * 32, 4, "Decide post-settlement v4", t4)
+        self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
+
+        # 6. Manual command_blocker clears wait_retained_for_undecided.
+        state, task, notes = _handed_state(extra_notes=1)
+        _decide(state, "1" * 32, 1, "Decide v1", t3)
+        self.assertTrue(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value=t4),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_blocker(state, ["ODP-OBL-001", "Manual wait", "Human/Ops"])
+        self.assertFalse(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+
+    def test_preupgrade_consumed_same_second_threshold_coverage_and_negatives(self) -> None:
+        t1 = "2026-12-20T01:00:00Z"
+        t2 = "2026-12-20T02:00:00Z"
+
+        def _state_with_receipt(
+            *,
+            task_overrides: dict[str, Any] | None = None,
+            receipt_overrides: dict[str, Any] | None = None,
+            drop_receipt_keys: tuple[str, ...] = (),
+            registry: dict[str, Any] | None = None,
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            reopens = [
+                {
+                    "event_schema_version": 1,
+                    "event_id": "1" * 32,
+                    "event_version": 1,
+                    "task_id": "ODP-OBL-001",
+                    "count": 1,
+                    "at": t1,
+                    "by": "Claude",
+                    "owner": "Codex",
+                    "message": "Round 1",
+                    "reason": "review_finding",
+                    "category": "substantive_review",
+                    "is_churn": True,
+                },
+                {
+                    "event_schema_version": 1,
+                    "event_id": "2" * 32,
+                    "event_version": 2,
+                    "task_id": "ODP-OBL-001",
+                    "count": 2,
+                    "at": t2,
+                    "by": "Claude",
+                    "owner": "Codex",
+                    "message": "Round 2",
+                    "reason": "review_finding",
+                    "category": "substantive_review",
+                    "is_churn": True,
+                },
+            ]
+            receipt: dict[str, Any] = {
+                "approval_id": "apr-preupgrade-r2-consumed",
+                "approval_type": "human_ops_continuation",
+                "blocker_authority_digest": "a" * 64,
+                "blocker_provenance_id": None,
+                "status": "consumed",
+                "task_id": "ODP-OBL-001",
+                "task_scope": "ODP-OBL-001",
+                "scope": {"task_id": "ODP-OBL-001"},
+                "reason": "Pre-upgrade same-second round 2 continuation",
+                "issued_by": "Human/Ops",
+                "issued_at": t2,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "nonce": "nonce-preupgrade-r2-same-sec",
+                "review_reopen_count": 2,
+                "review_churn_escalated_at_count": 2,
+                "consumed_at": t2,
+                "consumed_by": "Orchestrator",
+                "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
+            }
+            if receipt_overrides:
+                receipt.update(receipt_overrides)
+            for key in drop_receipt_keys:
+                receipt.pop(key, None)
+            ov: dict[str, Any] = {
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "review_reopen_count": 2,
+                "review_churn_escalated_at_count": 2,
+                "review_churn_escalated_at": t2,
+                "review_churn_reassigned_at_count": 2,
+                "review_churn_continuation_consumed_at": t2,
+                "human_continuation_approval_history": [receipt],
+                "review_reopen_history": reopens,
+                "task_event_version": 2,
+            }
+            if task_overrides:
+                ov.update(task_overrides)
+            state = self._base_state(status="todo", waiting_for="", task_overrides=ov)
+            state["tasks"][0].pop("waiting_for", None)
+            state["tasks"][0].pop("approved_head", None)
+            state["tasks"][0].pop("merge_route", None)
+            state["human_continuation_approval_nonce_registry"] = (
+                registry
+                if registry is not None
+                else {
+                    "nonce-preupgrade-r2-same-sec": {
+                        "task_id": "ODP-OBL-001",
+                        "approval_id": "apr-preupgrade-r2-consumed",
+                        "issued_at": t2,
+                    }
+                }
+            )
+            return state, state["tasks"][0]
+
+        # Positive: covers rounds 1 and 2, leaves zero undecided events.
+        state, task = _state_with_receipt()
+        cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
+        self.assertEqual(ai_status.task_undecided_decision_events(task, state=state), [])
+        self.assertTrue(
+            ai_status.continuation_decision_covers_event(
+                cov, event_kind="reopen", event_id="1" * 32, event_version=1,
+                is_churn_reopen=True, reopen_count=1, event_at=t1,
+            )
+        )
+        self.assertTrue(
+            ai_status.continuation_decision_covers_event(
+                cov, event_kind="reopen", event_id="2" * 32, event_version=2,
+                is_churn_reopen=True, reopen_count=2, event_at=t2,
+            )
+        )
+        # Same-second round-3 churn reopen, note, and recovery reopen are NOT covered.
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov, event_kind="reopen", event_id="3" * 32, event_version=3,
+                is_churn_reopen=True, reopen_count=3, event_at=t2,
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov, event_kind="note", event_id="2" * 32, event_version=2,
+                is_churn_reopen=False, reopen_count=2, event_at=t2,
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov, event_kind="reopen", event_id="4" * 32, event_version=3,
+                is_churn_reopen=False, reopen_count=2, event_at=t2,
+            )
+        )
+
+        # Fail-closed negatives: missing any verifiable invariant must NOT cover same-second v2.
+        neg_cases = (
+            ("missing_digest", {}, {}, ("blocker_authority_digest",), None),
+            ("invalid_digest_hex", {}, {"blocker_authority_digest": "z" * 64}, (), None),
+            ("missing_consumed_at", {}, {"consumed_at": None}, (), None),
+            ("non_orchestrator_consumer", {}, {"consumed_by": "Codex"}, (), None),
+            ("unadvanced_checkpoint", {"review_churn_reassigned_at_count": 1}, {}, (), None),
+            ("mismatched_reopen_count", {}, {"review_reopen_count": 1}, (), None),
+            ("missing_escalated_at", {"review_churn_escalated_at": ""}, {}, (), None),
+            ("later_escalated_at", {"review_churn_escalated_at": "2026-12-20T02:00:01Z"}, {}, (), None),
+            (
+                "mismatched_nonce_registry_task",
+                {},
+                {},
+                (),
+                {
+                    "nonce-preupgrade-r2-same-sec": {
+                        "task_id": "OTHER",
+                        "approval_id": "apr-preupgrade-r2-consumed",
+                        "issued_at": t2,
+                    }
+                },
+            ),
+            (
+                "mismatched_nonce_registry_approval",
+                {},
+                {},
+                (),
+                {
+                    "nonce-preupgrade-r2-same-sec": {
+                        "task_id": "ODP-OBL-001",
+                        "approval_id": "wrong-id",
+                        "issued_at": t2,
+                    }
+                },
+            ),
+            (
+                "duplicate_same_count_reopen_at_t2",
+                {
+                    "task_event_version": 3,
+                    "review_reopen_history": [
+                        {
+                            "event_schema_version": 1, "event_id": "1" * 32, "event_version": 1,
+                            "task_id": "ODP-OBL-001", "count": 1, "at": t1, "by": "Claude",
+                            "owner": "Codex", "message": "R1", "reason": "review_finding",
+                            "category": "substantive_review", "is_churn": True,
+                        },
+                        {
+                            "event_schema_version": 1, "event_id": "2" * 32, "event_version": 2,
+                            "task_id": "ODP-OBL-001", "count": 2, "at": t2, "by": "Claude",
+                            "owner": "Codex", "message": "R2a", "reason": "review_finding",
+                            "category": "substantive_review", "is_churn": True,
+                        },
+                        {
+                            "event_schema_version": 1, "event_id": "9" * 32, "event_version": 3,
+                            "task_id": "ODP-OBL-001", "count": 2, "at": t2, "by": "Claude",
+                            "owner": "Codex", "message": "R2b", "reason": "review_finding",
+                            "category": "substantive_review", "is_churn": True,
+                        },
+                    ],
+                },
+                {},
+                (),
+                None,
+            ),
+            # Multi-escalation isolation: round-2 receipt must NOT borrow round-4 escalated_at.
+            (
+                "no_cross_round_escalated_at_borrow",
+                {
+                    "review_churn_escalated_at_count": 4,
+                    "review_churn_escalated_at": "2026-12-20T04:00:00Z",
+                },
+                {},
+                (),
+                None,
+            ),
+        )
+        for label, t_ov, r_ov, drop, reg in neg_cases:
+            with self.subTest(case=label):
+                nstate, ntask = _state_with_receipt(
+                    task_overrides=t_ov,
+                    receipt_overrides=r_ov,
+                    drop_receipt_keys=drop,
+                    registry=reg,
+                )
+                ncov = ai_status.task_continuation_decision_coverage(ntask, "ODP-OBL-001", state=nstate)
+                self.assertFalse(
+                    ai_status.continuation_decision_covers_event(
+                        ncov, event_kind="reopen", event_id="2" * 32, event_version=2,
+                        is_churn_reopen=True, reopen_count=2, event_at=t2,
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19394,6 +19394,407 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertIsNone(saved.get("helper_execution_lease"))
             self.assertEqual(saved["owner"], "Antigravity")
 
+    def test_consecutive_orchestrator_decisions_without_tick_recover_once(self) -> None:
+        """PR #1950 round-23 #1: deciding v1 then v2 with zero ticks between recovers once."""
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack, Path(directory), status="review", owner="Antigravity", reviewer="Claude"
+            )
+            reopened = self._native(
+                "Claude", "reopen", "EVENT-1", "Round 1 substantive finding", "--reason=review_finding"
+            )
+            v1 = reopened["tasks"][0]["review_reopen_history"][-1]
+            self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, state, reopened))
+            handed = json.loads(path.read_text())
+            self.assertEqual(
+                (handed["tasks"][0]["status"], handed["tasks"][0]["waiting_for"]),
+                ("blocked", "Orchestrator"),
+            )
+
+            # Owner writes v2 note while blocked waiting on Orchestrator.
+            noted = self._native("Antigravity", "note", "EVENT-1", "Owner follow-up v2")
+            v2 = noted["tasks"][0]["note_history"][-1]
+            self.assertEqual((noted["tasks"][0]["status"], noted["tasks"][0]["waiting_for"]), ("blocked", "Orchestrator"))
+
+            # Decide v1, then IMMEDIATELY decide v2 with ZERO supervisor ticks in between.
+            after_v1 = self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Decision on v1",
+                f"--event-id={v1['event_id']}",
+                f"--event-version={v1['event_version']}",
+            )
+            t1 = after_v1["tasks"][0]
+            self.assertEqual((t1["status"], t1.get("waiting_for")), ("blocked", "Orchestrator"))
+            self.assertTrue(t1["review_churn_decision_event"]["wait_retained_for_undecided"])
+            for role, agent in (("owner", "Antigravity"), ("helper", "Pi"), ("reviewer", "Claude")):
+                self.assertFalse(supervisor.agent_can_take_task(config, agent, t1, role=role, status=after_v1))
+
+            after_v2 = self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Decision on v2",
+                f"--event-id={v2['event_id']}",
+                f"--event-version={v2['event_version']}",
+            )
+            t2 = after_v2["tasks"][0]
+            self.assertEqual(t2["status"], "in_progress")
+            self.assertNotIn("waiting_for", t2)
+            self.assertFalse(t2["review_churn_decision_event"]["wait_retained_for_undecided"])
+            self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, after_v2))
+            self.assertEqual(
+                self._tick(config, state, times=3),
+                [("antigravity", "owned_in_progress_dispatch")],
+            )
+
+        # Independent waits remain blocked with zero dispatch after consecutive v1 -> v2 decisions.
+        for label, extra_task, extra_blocker in (
+            (
+                "open_human_blocker",
+                {},
+                {
+                    "task_id": "EVENT-1",
+                    "owner": "Antigravity",
+                    "waiting_for": "Human/Ops",
+                    "kind": "deployment",
+                    "message": "Manual deploy approval",
+                    "status": "open",
+                    "created_at": "2026-12-20T01:00:00Z",
+                },
+            ),
+            (
+                "open_orchestrator_blocker",
+                {},
+                {
+                    "task_id": "EVENT-1",
+                    "owner": "Antigravity",
+                    "waiting_for": "Orchestrator",
+                    "message": "Separate Orchestrator gate",
+                    "status": "open",
+                    "created_at": "2026-12-20T01:00:00Z",
+                },
+            ),
+            ("deployment_gate", {"deployment_gate": True}, None),
+        ):
+            with (
+                self.subTest(independent_wait=label),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(
+                    stack, Path(directory), status="review", owner="Antigravity", reviewer="Claude"
+                )
+                reopened = self._native(
+                    "Claude", "reopen", "EVENT-1", "Round 1 finding", "--reason=review_finding"
+                )
+                v1 = reopened["tasks"][0]["review_reopen_history"][-1]
+                supervisor.reassign_tasks_after_review_churn(config, state, reopened)
+                if extra_blocker is not None or extra_task:
+                    board = json.loads(path.read_text())
+                    if extra_blocker is not None:
+                        board.setdefault("blockers", []).append(extra_blocker)
+                    if extra_task:
+                        board["tasks"][0].update(extra_task)
+                    path.write_text(json.dumps(board))
+                noted = self._native("Antigravity", "note", "EVENT-1", "Owner follow-up v2")
+                v2 = noted["tasks"][0]["note_history"][-1]
+                self._native(
+                    "Orchestrator", "note", "EVENT-1", "Decide v1",
+                    f"--event-id={v1['event_id']}", f"--event-version={v1['event_version']}",
+                )
+                after_v2 = self._native(
+                    "Orchestrator", "note", "EVENT-1", "Decide v2",
+                    f"--event-id={v2['event_id']}", f"--event-version={v2['event_version']}",
+                )
+                self.assertEqual(after_v2["tasks"][0]["status"], "blocked")
+                self.assertEqual(self._tick(config, state, times=2), [])
+
+    def test_preupgrade_consumed_same_second_threshold_stays_settled_after_upgrade(self) -> None:
+        """PR #1950 round-23 #2: verbatim origin/dev consumed same-second threshold stays settled."""
+        # Generated verbatim in isolation from commit 1e1a353a11ed363c81ba49dbb0f7ba8f0b1ea69b:
+        #   scripts/ai_status.py blob 82174d989578ab0bdfa56d93b1022f3de8e8d255
+        #   .orchestrator/supervisor.py blob 23c7da7eedcb40bc4dfd198460e247e254c5ed2d
+        #   .orchestrator/worker_failure_policy.py blob 9174ecd3715043202d77288eadb9007639342459
+        # Sequence: command_reopen R1 (t1) -> command_reopen R2 (t2) -> threshold escalation (t2)
+        #   -> command_approve_continuation (t2) -> consume_human_continuation_approvals (t2).
+        t2 = "2026-12-20T02:00:00Z"
+        pinned_task = {
+            "id": "EVENT-1",
+            "title": "Pre-upgrade same-second threshold test",
+            "phase": "Supervisor",
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            "status": "todo",
+            "depends_on": [],
+            "artifacts": [],
+            "acceptance": [],
+            "next": "Human/Ops continuation approval consumed for review-churn recovery; owner returned to the normal dispatch path.",
+            "last_update": t2,
+            "review_submission": {
+                "pr_number": 1950,
+                "pr_url": "https://example.invalid/pr/1950",
+                "branch": "task/EVENT-1",
+                "remote_sha": "a" * 40,
+                "base_branch": "dev",
+                "verified_at": "2026-12-20T00:30:00Z",
+                "submitted_by": "Antigravity",
+            },
+            "last_reopened_by": "Claude",
+            "last_reopened_reason": "review_finding",
+            "last_reopen_category": "substantive_review",
+            "last_reopened_at": t2,
+            "task_event_version": 2,
+            "last_task_event": {
+                "reason": "review_finding",
+                "category": "substantive_review",
+                "review_churn": True,
+                "event_schema_version": 1,
+                "event_id": "85df1d197bf6488790b2f283ffeda7ac",
+                "event_version": 2,
+                "ts": t2,
+                "agent": "Claude",
+                "type": "reopen",
+                "task_id": "EVENT-1",
+                "message": "Round 2 substantive finding",
+                "review_reopen_count": 2,
+            },
+            "review_reopen_count": 2,
+            "last_review_reopen_at": t2,
+            "review_reopen_history": [
+                {
+                    "event_schema_version": 1,
+                    "event_id": "55f4264c382c480c8af5600935350e17",
+                    "event_version": 1,
+                    "count": 1,
+                    "at": "2026-12-20T01:00:00Z",
+                    "by": "Claude",
+                    "owner": "Antigravity",
+                    "message": "Round 1 substantive finding",
+                    "reason": "review_finding",
+                    "category": "substantive_review",
+                    "is_churn": True,
+                },
+                {
+                    "event_schema_version": 1,
+                    "event_id": "85df1d197bf6488790b2f283ffeda7ac",
+                    "event_version": 2,
+                    "count": 2,
+                    "at": t2,
+                    "by": "Claude",
+                    "owner": "Antigravity",
+                    "message": "Round 2 substantive finding",
+                    "reason": "review_finding",
+                    "category": "substantive_review",
+                    "is_churn": True,
+                },
+            ],
+            "review_churn_escalated_at_count": 2,
+            "review_churn_escalated_at": t2,
+            "review_churn_epoch_failed_owners": ["Antigravity"],
+            "human_continuation_approval_history": [
+                {
+                    "approval_id": "ae1a81661cfe4c33b15c060a83374038",
+                    "approval_type": "human_ops_continuation",
+                    "blocker_authority_digest": "d107d2f718e5b2c3431cf02674902403cf69d3f6f07e9b5538a7dc64a50957c9",
+                    "blocker_provenance_id": None,
+                    "status": "consumed",
+                    "task_id": "EVENT-1",
+                    "task_scope": "EVENT-1",
+                    "scope": {"task_id": "EVENT-1"},
+                    "reason": "Pre-upgrade same-second round 2 continuation",
+                    "issued_by": "Human/Ops",
+                    "issued_at": t2,
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "nonce": "nonce-origin-dev-same-sec-r2-consumed",
+                    "review_reopen_count": 2,
+                    "review_churn_escalated_at_count": 2,
+                    "consumed_at": t2,
+                    "consumed_by": "Orchestrator",
+                    "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
+                }
+            ],
+            "review_churn_reassigned_at_count": 2,
+            "review_churn_continuation_consumed_at": t2,
+            "review_churn_continuation_consumed_by": "Human/Ops",
+        }
+        pinned_nonce_registry = {
+            "nonce-origin-dev-same-sec-r2-consumed": {
+                "task_id": "EVENT-1",
+                "approval_id": "ae1a81661cfe4c33b15c060a83374038",
+                "issued_at": t2,
+            }
+        }
+        pinned_handoffs = [
+            {
+                "event_schema_version": 1,
+                "event_id": "55f4264c382c480c8af5600935350e17",
+                "event_version": 1,
+                "task_id": "EVENT-1",
+                "from": "Claude",
+                "to": "Antigravity",
+                "message": "Round 1 substantive finding",
+                "status": "done",
+                "created_at": "2026-12-20T01:00:00Z",
+                "resolved_at": t2,
+            },
+            {
+                "event_schema_version": 1,
+                "event_id": "85df1d197bf6488790b2f283ffeda7ac",
+                "event_version": 2,
+                "task_id": "EVENT-1",
+                "from": "Claude",
+                "to": "Antigravity",
+                "message": "Round 2 substantive finding",
+                "status": "pending",
+                "created_at": t2,
+            },
+        ]
+
+        def _seed_board(path: Path, *, task_ov: dict[str, Any] | None = None, blockers: list[dict[str, Any]] | None = None, registry: dict[str, Any] | None = None) -> dict[str, Any]:
+            board = json.loads(path.read_text())
+            task = json.loads(json.dumps(pinned_task))
+            if task_ov:
+                task.update(task_ov)
+            board["tasks"] = [task]
+            board["handoffs"] = json.loads(json.dumps(pinned_handoffs))
+            board["blockers"] = json.loads(json.dumps(blockers or []))
+            board["human_continuation_approval_nonce_registry"] = json.loads(
+                json.dumps(pinned_nonce_registry if registry is None else registry)
+            )
+            path.write_text(json.dumps(board))
+            return board
+
+        # Happy path: stays settled after upgrade, zero re-block, dispatches once.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(stack, Path(directory))
+            board = _seed_board(path)
+            task = board["tasks"][0]
+            self.assertNotIn("task_event_version", task["human_continuation_approval_history"][0])
+            self.assertNotIn("covered_reopen_refs", task["human_continuation_approval_history"][0])
+            self.assertEqual(ai_status.task_undecided_decision_events(task, state=board), [])
+            self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, board))
+            self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "todo")
+            self.assertEqual(
+                self._tick(config, state, times=2),
+                [("antigravity", "owned_ready_dispatch")],
+            )
+
+        # Subsequent same-second events (round-3 reopen, owner note, recovery reopen) are NOT covered.
+        for label, actor, args in (
+            ("same_sec_r3_reopen", "Claude", ("reopen", "EVENT-1", "Same-second round 3", "--reason=review_finding")),
+            ("same_sec_note", "Antigravity", ("note", "EVENT-1", "Same-second note")),
+            ("same_sec_recovery_reopen", "Claude", ("reopen", "EVENT-1", "Same-second recovery", "--reason=control_plane_recovery")),
+        ):
+            with (
+                self.subTest(subsequent=label),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(stack, Path(directory))
+                _seed_board(path)
+                if args[0] == "reopen":
+                    b = json.loads(path.read_text())
+                    b["tasks"][0]["status"] = "review"
+                    path.write_text(json.dumps(b))
+                with mock.patch.object(ai_status, "iso_now", return_value=t2):
+                    after = self._native(actor, *args)
+                for role, agent in (("owner", "Antigravity"), ("helper", "Pi"), ("reviewer", "Claude")):
+                    self.assertFalse(
+                        supervisor.agent_can_take_task(config, agent, after["tasks"][0], role=role, status=after)
+                    )
+                self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, state, after))
+                handed = json.loads(path.read_text())
+                self.assertEqual((handed["tasks"][0]["status"], handed["tasks"][0]["waiting_for"]), ("blocked", "Orchestrator"))
+                self.assertEqual(self._tick(config, state, times=1), [])
+
+        # Independent waits still block dispatch.
+        for label, task_ov, blockers in (
+            ("deployment_gate", {"deployment_gate": True}, []),
+            (
+                "open_human_deployment_blocker",
+                {},
+                [
+                    {
+                        "task_id": "EVENT-1",
+                        "owner": "Antigravity",
+                        "waiting_for": "Human/Ops",
+                        "kind": "deployment",
+                        "message": "Manual deployment wait",
+                        "status": "open",
+                        "created_at": t2,
+                    }
+                ],
+            ),
+        ):
+            with (
+                self.subTest(independent_wait=label),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(stack, Path(directory))
+                board = _seed_board(path, task_ov=task_ov, blockers=blockers)
+                self.assertTrue(supervisor.task_has_unresolved_decision_obligation(config, board["tasks"][0], status=board))
+                self.assertEqual(self._tick(config, state, times=2), [])
+
+        # Replay refusal: re-attaching the consumed receipt or reusing its nonce fails closed.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(stack, Path(directory))
+            board = _seed_board(
+                path,
+                task_ov={
+                    "status": "blocked",
+                    "waiting_for": "Human/Ops",
+                    "human_continuation_approval": {
+                        **json.loads(json.dumps(pinned_task["human_continuation_approval_history"][0])),
+                        "status": "issued",
+                        "consumed_at": None,
+                        "consumed_by": None,
+                        "consumption_reason": None,
+                    },
+                },
+            )
+            with self.assertRaises(SystemExit):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Replay consumed nonce",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-origin-dev-same-sec-r2-consumed",
+                )
+            with mock.patch.object(supervisor, "utc_now", return_value=t2):
+                self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+            self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "blocked")
+            self.assertEqual(self._tick(config, state, times=2), [])
+
+        # Corrupted / insufficient-evidence variants fail closed.
+        for label, mutate_fn in (
+            ("missing_digest", lambda t, r: t["human_continuation_approval_history"][0].pop("blocker_authority_digest", None)),
+            ("unadvanced_checkpoint", lambda t, r: t.__setitem__("review_churn_reassigned_at_count", 1)),
+            (
+                "corrupted_nonce_registry",
+                lambda t, r: r.__setitem__(
+                    "nonce-origin-dev-same-sec-r2-consumed",
+                    {"task_id": "OTHER", "approval_id": "bad", "issued_at": t2},
+                ),
+            ),
+        ):
+            with (
+                self.subTest(corrupted=label),
+                tempfile.TemporaryDirectory() as directory,
+                contextlib.ExitStack() as stack,
+            ):
+                config, path, state = self._enter_event_harness(stack, Path(directory))
+                board = _seed_board(path)
+                mutate_fn(board["tasks"][0], board["human_continuation_approval_nonce_registry"])
+                path.write_text(json.dumps(board))
+                self.assertTrue(
+                    supervisor.task_has_unresolved_decision_obligation(config, board["tasks"][0], status=board)
+                )
+                self.assertEqual(self._tick(config, state, times=1), [])
+
     def test_historical_resolved_waiting_for_dispatches_reviewer_and_approves_end_to_end(self) -> None:
         """Finding ① E2E: legacy resolved blocker + historical waiting_for submits, dispatches reviewer, and approves."""
         fixed_ts = "2026-12-20T07:45:00Z"

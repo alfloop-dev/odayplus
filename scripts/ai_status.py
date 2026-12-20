@@ -821,13 +821,15 @@ def _approval_review_churn_wait_bound(
     approval_escalated_count = (
         _continuation_nonnegative_int(raw_escalated) if raw_escalated is not None else 0
     )
+    task_escalated_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
+    can_borrow_task_escalated_at = (
+        task_escalated_count == approval_escalated_count
+        if approval_escalated_count > 0
+        else (task_escalated_count == 0 and "review_churn_escalated_at" in approval)
+    )
     escalated_at = str(
         approval.get("review_churn_escalated_at")
-        or (
-            task.get("review_churn_escalated_at")
-            if approval_escalated_count > 0 or "review_churn_escalated_at" in approval
-            else ""
-        )
+        or (task.get("review_churn_escalated_at") if can_borrow_task_escalated_at else "")
         or ""
     ).strip()
     if approval_escalated_count > 0 or escalated_at:
@@ -2210,6 +2212,13 @@ def _legacy_open_human_blockers_partition(
     return eligible, ineligible
 
 
+def _is_valid_sha256_hex(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip()
+    return len(candidate) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in candidate)
+
+
 def _continuation_provable_reopen_refs(
     task: dict[str, Any],
     task_id: str,
@@ -2382,7 +2391,7 @@ def continuation_consumption_coverage_updates(
         issued_at = str(approval.get("issued_at") or "").strip()
         strict_before_issued = (
             approval_ver is None
-            and not str(approval.get("blocker_authority_digest") or "").strip()
+            and not _is_valid_sha256_hex(approval.get("blocker_authority_digest"))
         )
         provable_reopens = _continuation_provable_reopen_refs(
             task,
@@ -2491,6 +2500,103 @@ def resolve_continuation_covered_blockers(
     return resolved_count
 
 
+def _preupgrade_consumed_same_round_reopen_refs(
+    task: dict[str, Any],
+    task_id: str,
+    approval: dict[str, Any],
+    *,
+    wait_bound: ReviewChurnWaitBound | None,
+    bound_blocker: dict[str, Any] | None,
+    has_bound_blocker_ref: bool,
+    issued_at: str,
+    consumed_at: Any,
+) -> list[tuple[str, int]]:
+    """Verify a pre-upgrade consumed receipt against exact same-round v1 reopen evidence.
+
+    Allows same-second pre-upgrade receipts (emitted before task_event_version /
+    covered_reopen_refs existed) to keep their round settled after upgrade only
+    when every verifiable same-round identity, authority, timing, consumer,
+    checkpoint, and unique substantive-reopen-count invariant holds.
+    """
+    if wait_bound is None or wait_bound.mode not in {"threshold", "no_alt"}:
+        return []
+    if not _is_valid_sha256_hex(approval.get("blocker_authority_digest")):
+        return []
+    consumed_at_str = str(consumed_at or "").strip()
+    if not consumed_at_str:
+        return []
+    issued_dt = parse_timestamp(issued_at)
+    consumed_dt = parse_timestamp(consumed_at_str)
+    if issued_dt is None or consumed_dt is None:
+        return []
+    if canonical_agent_name(approval.get("consumed_by")) != "Orchestrator":
+        return []
+    if not str(approval.get("approval_id") or "").strip():
+        return []
+    if not _continuation_approval_nonce_is_valid(approval.get("nonce")):
+        return []
+    if wait_bound.mode == "threshold":
+        target_count = wait_bound.escalated_count
+        bound_at = wait_bound.escalated_at
+    else:
+        target_count = wait_bound.no_alt_count
+        bound_at = wait_bound.no_alt_at
+    if target_count <= 0:
+        return []
+    bound_dt = parse_timestamp(bound_at) if bound_at else None
+    if bound_dt is None:
+        return []
+    if not (bound_dt.astimezone(UTC) <= issued_dt.astimezone(UTC) <= consumed_dt.astimezone(UTC)):
+        return []
+    if (
+        "review_reopen_count" not in approval
+        or isinstance(approval.get("review_reopen_count"), bool)
+        or _continuation_nonnegative_int(approval.get("review_reopen_count")) != target_count
+    ):
+        return []
+    if _continuation_nonnegative_int(task.get("review_churn_reassigned_at_count")) < target_count:
+        return []
+
+    provable = _continuation_provable_reopen_refs(
+        task,
+        task_id,
+        task_event_version=None,
+        wait_bound=wait_bound,
+        bound_blocker=bound_blocker,
+        has_bound_blocker_ref=has_bound_blocker_ref,
+        issued_at=issued_at,
+        strict_before_issued=False,
+    )
+    if not provable:
+        return []
+
+    ref_to_count: dict[tuple[str, int], int] = {}
+    for entry in task.get("review_reopen_history") or []:
+        if not isinstance(entry, dict) or not _is_substantive_reopen_entry(entry):
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is None or ref[2] <= 0:
+            continue
+        entry_count = _continuation_nonnegative_int(entry.get("count"))
+        if entry_count > 0:
+            ref_to_count[(ref[1], ref[2])] = entry_count
+
+    matched_refs: list[tuple[str, int]] = []
+    seen_counts: set[int] = set()
+    for entry in provable:
+        key = (entry["event_id"], entry["event_version"])
+        entry_count = ref_to_count.get(key)
+        if entry_count is None:
+            return []
+        if entry_count in seen_counts:
+            return []
+        seen_counts.add(entry_count)
+        matched_refs.append(key)
+    if target_count not in seen_counts:
+        return []
+    return matched_refs
+
+
 class ContinuationDecisionCoverage(NamedTuple):
     covered_reopen_v1_refs: frozenset[tuple[str, int]]
     legacy_reopen_epochs: tuple[tuple[int, int | None, str, str], ...]
@@ -2533,8 +2639,25 @@ def task_continuation_decision_coverage(
                 continue
             if consumed_at and not _timestamp_strictly_later(expires_at, consumed_at):
                 continue
-        if "nonce" in approval and not _continuation_approval_nonce_is_valid(approval.get("nonce")):
-            continue
+        approval_id = str(approval.get("approval_id") or "").strip()
+        if "nonce" in approval:
+            raw_nonce = approval.get("nonce")
+            if not _continuation_approval_nonce_is_valid(raw_nonce):
+                continue
+            nonce_str = str(raw_nonce).strip()
+            registry = (
+                state.get("human_continuation_approval_nonce_registry")
+                if isinstance(state, dict)
+                else None
+            )
+            if isinstance(registry, dict) and nonce_str in registry:
+                reg_entry = registry[nonce_str]
+                if not isinstance(reg_entry, dict):
+                    continue
+                if str(reg_entry.get("task_id") or "").strip() != task_id:
+                    continue
+                if approval_id and str(reg_entry.get("approval_id") or "").strip() != approval_id:
+                    continue
         issued_ver: int | None = None
         if "task_event_version" in approval:
             raw_issued_ver = approval.get("task_event_version")
@@ -2557,9 +2680,21 @@ def task_continuation_decision_coverage(
             if has_bound_blocker_ref and len(raw_blocker_refs) == 1
             else None
         )
+        raw_approval_esc = approval.get("review_churn_escalated_at_count")
+        approval_esc_count = (
+            _continuation_nonnegative_int(raw_approval_esc)
+            if not isinstance(raw_approval_esc, bool)
+            else 0
+        )
+        task_esc_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
+        can_borrow_task_escalated_at = (
+            task_esc_count == approval_esc_count
+            if approval_esc_count > 0
+            else (task_esc_count == 0)
+        )
         escalated_at = str(
             approval.get("review_churn_escalated_at")
-            or task.get("review_churn_escalated_at")
+            or (task.get("review_churn_escalated_at") if can_borrow_task_escalated_at else "")
             or ""
         ).strip()
         wait_bound = _approval_review_churn_wait_bound(
@@ -2581,7 +2716,7 @@ def task_continuation_decision_coverage(
                     issued_at=issued_at,
                     strict_before_issued=(
                         issued_ver is None
-                        and not str(approval.get("blocker_authority_digest") or "").strip()
+                        and not _is_valid_sha256_hex(approval.get("blocker_authority_digest"))
                     ),
                 )
             }
@@ -2603,6 +2738,18 @@ def task_continuation_decision_coverage(
                 or str(bound_blocker.get("kind") or "").strip().casefold() != "review_churn"
             ):
                 continue
+            if issued_ver is None:
+                for ev_ref in _preupgrade_consumed_same_round_reopen_refs(
+                    task,
+                    task_id,
+                    approval,
+                    wait_bound=wait_bound,
+                    bound_blocker=bound_blocker,
+                    has_bound_blocker_ref=has_bound_blocker_ref,
+                    issued_at=issued_at,
+                    consumed_at=consumed_at,
+                ):
+                    covered_reopen_v1_refs.add(ev_ref)
             if wait_bound is not None and wait_bound.mode == "no_alt":
                 legacy_reopen_epochs.append(
                     (wait_bound.no_alt_count, issued_ver, issued_at, wait_bound.no_alt_at)
@@ -11120,56 +11267,93 @@ def _settle_orchestrator_decision_wait(
     """
     if actor != "Orchestrator":
         return False
+    if bound_ref is None:
+        return False
     task_id = str(task.get("id") or "").strip()
     decision_event = task.get("review_churn_decision_event")
-    if not isinstance(decision_event, dict) or decision_event.get("settled_by_event_id"):
+    if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
         return False
     decision_ref = _normalized_task_event_ref(task_id, decision_event)
     if decision_ref is None:
         return False
-    if bound_ref is None or bound_ref != decision_ref:
-        return False
 
     was_waiting_orch = canonical_agent_name(task.get("waiting_for")) == "Orchestrator"
-    matching_blockers = [
-        blocker
-        for blocker in (state.get("blockers") or [])
-        if isinstance(blocker, dict)
-        and str(blocker.get("task_id") or "").strip() == task_id
-        and str(blocker.get("status") or "").strip().lower() != "resolved"
-        and canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
-        and not str(blocker.get("kind") or "").strip()
-        and not task_unresolved_human_or_independent_gate_reason(blocker)
-        and _record_matches_task_event_ref(blocker, decision_ref)
-    ]
-    matching_handoffs = [
-        handoff
-        for handoff in (state.get("handoffs") or [])
-        if isinstance(handoff, dict)
-        and str(handoff.get("task_id") or "").strip() == task_id
-        and str(handoff.get("status") or "").strip().lower() != "done"
-        and canonical_agent_name(handoff.get("to")) == "Orchestrator"
-        and _record_matches_task_event_ref(handoff, decision_ref)
-    ]
-    if not (was_waiting_orch or matching_blockers or matching_handoffs):
-        return False
+    already_settled = bool(decision_event.get("settled_by_event_id"))
 
-    resolution_ref = f"orchestrator_decision_note:{event['event_id']}:v{event['event_version']}"
-    for blocker in matching_blockers:
-        blocker["status"] = "resolved"
-        blocker["resolved_at"] = timestamp
-        blocker["resolved_by"] = actor
-        blocker["resolution_ref"] = resolution_ref
-    for handoff in matching_handoffs:
-        handoff["status"] = "done"
-        handoff["resolved_at"] = timestamp
-        handoff["resolved_by"] = actor
-        handoff["resolution_ref"] = resolution_ref
+    if not already_settled:
+        if bound_ref != decision_ref:
+            return False
+        matching_blockers = [
+            blocker
+            for blocker in (state.get("blockers") or [])
+            if isinstance(blocker, dict)
+            and str(blocker.get("task_id") or "").strip() == task_id
+            and str(blocker.get("status") or "").strip().lower() != "resolved"
+            and canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
+            and not str(blocker.get("kind") or "").strip()
+            and not task_unresolved_human_or_independent_gate_reason(blocker)
+            and _record_matches_task_event_ref(blocker, decision_ref)
+        ]
+        matching_handoffs = [
+            handoff
+            for handoff in (state.get("handoffs") or [])
+            if isinstance(handoff, dict)
+            and str(handoff.get("task_id") or "").strip() == task_id
+            and str(handoff.get("status") or "").strip().lower() != "done"
+            and canonical_agent_name(handoff.get("to")) == "Orchestrator"
+            and _record_matches_task_event_ref(handoff, decision_ref)
+        ]
+        if not (was_waiting_orch or matching_blockers or matching_handoffs):
+            return False
 
-    decision_event["settled_at"] = timestamp
-    decision_event["settled_by"] = actor
-    decision_event["settled_by_event_id"] = event["event_id"]
-    decision_event["settled_by_event_version"] = event["event_version"]
+        resolution_ref = f"orchestrator_decision_note:{event['event_id']}:v{event['event_version']}"
+        for blocker in matching_blockers:
+            blocker["status"] = "resolved"
+            blocker["resolved_at"] = timestamp
+            blocker["resolved_by"] = actor
+            blocker["resolution_ref"] = resolution_ref
+        for handoff in matching_handoffs:
+            handoff["status"] = "done"
+            handoff["resolved_at"] = timestamp
+            handoff["resolved_by"] = actor
+            handoff["resolution_ref"] = resolution_ref
+
+        decision_event["settled_at"] = timestamp
+        decision_event["settled_by"] = actor
+        decision_event["settled_by_event_id"] = event["event_id"]
+        decision_event["settled_by_event_version"] = event["event_version"]
+    else:
+        if not was_waiting_orch or canonical_agent_name(decision_event.get("settled_by")) != "Orchestrator":
+            return False
+        if "wait_retained_for_undecided" in decision_event:
+            if decision_event.get("wait_retained_for_undecided") is not True:
+                return False
+        else:
+            # Pre-fix settled record without explicit ownership flag: allow
+            # release only for an event that was already queued before the
+            # prior settlement and was not previously decided by Orchestrator.
+            settled_ver = decision_event.get("settled_by_event_version")
+            if (
+                bound_ref == decision_ref
+                or bound_ref[2] <= 0
+                or type(settled_ver) is not int
+                or not (0 < bound_ref[2] < settled_ver)
+            ):
+                return False
+            for entry in task.get("note_history") or []:
+                if not isinstance(entry, dict):
+                    continue
+                if canonical_agent_name(entry.get("agent")) != "Orchestrator":
+                    continue
+                entry_ver = entry.get("event_version")
+                if (
+                    entry.get("event_schema_version") == 1
+                    and type(entry_ver) is int
+                    and 0 < entry_ver <= settled_ver
+                    and "decided_event" in entry
+                    and _normalized_task_event_ref(task_id, entry.get("decided_event")) == bound_ref
+                ):
+                    return False
 
     remaining_open_blockers = [
         blocker
@@ -11194,6 +11378,9 @@ def _settle_orchestrator_decision_wait(
         canonical_agent_name(handoff.get("to")) == "Orchestrator"
         for handoff in remaining_non_worker_handoffs
     )
+    if already_settled and (remaining_orch_blocker or remaining_orch_handoff):
+        return False
+
     has_static_gate = bool(task_unresolved_human_or_independent_gate_reason(task))
     has_continuation = task.get("human_continuation_approval") is not None
     undecided_v1, has_undecided_legacy = _task_undecided_events(state, task, task_id)
@@ -11202,12 +11389,21 @@ def _settle_orchestrator_decision_wait(
     if was_waiting_orch and not remaining_orch_blocker and not remaining_orch_handoff:
         if has_other_undecided:
             task["waiting_for"] = "Orchestrator"
-        elif remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
-            task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
-        elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
-            task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
+            decision_event["wait_retained_for_undecided"] = True
         else:
-            task.pop("waiting_for", None)
+            decision_event["wait_retained_for_undecided"] = False
+            if already_settled:
+                decision_event["wait_released_at"] = timestamp
+                decision_event["wait_released_by_event_id"] = event["event_id"]
+                decision_event["wait_released_by_event_version"] = event["event_version"]
+            if remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
+                task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
+            elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
+                task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
+            else:
+                task.pop("waiting_for", None)
+    elif not already_settled:
+        decision_event["wait_retained_for_undecided"] = False
 
     if str(task.get("status") or "").strip().lower() == "blocked" and was_waiting_orch:
         if (
@@ -12191,6 +12387,9 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("helper_execution_lease", None)
+    decision_event = task.get("review_churn_decision_event")
+    if isinstance(decision_event, dict) and decision_event.get("wait_retained_for_undecided"):
+        decision_event["wait_retained_for_undecided"] = False
     settle_transition_worker_handoffs(state, task_id, participants={actor}, timestamp=timestamp)
     event = task_command_event(
         task,
