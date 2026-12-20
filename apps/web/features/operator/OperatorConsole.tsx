@@ -1440,9 +1440,8 @@ export function OperatorConsole({
                     const nav = button.parentElement!;
                     const box = button.getBoundingClientRect();
                     const clip = nav.getBoundingClientRect();
-                    const left = box.left < clip.left ? box.left - clip.left
-                      : box.right > clip.right ? box.right - clip.right : 0;
-                    nav.scrollBy({ left, behavior: "instant" });
+                    nav.scrollLeft += Math.min(0, box.left - clip.left)
+                      + Math.max(0, box.right - clip.right);
                   }}
                   title={isLocked ? `${activeRole.label} locked` : workspace.description}
                   type="button"
