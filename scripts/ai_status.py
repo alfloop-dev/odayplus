@@ -3061,8 +3061,8 @@ _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS = (
 
 def _load_logs_fail_closed() -> list[dict[str, Any]]:
     try:
-        return load_logs()
-    except (OSError, UnicodeDecodeError, ValueError):
+        return load_logs(strict=True, include_archives=True)
+    except (OSError, UnicodeDecodeError, ValueError, EOFError):
         return []
 
 
@@ -3088,7 +3088,7 @@ def _handoff_is_legacy_review_submission_handoff(
     handoffs: list[Any] | None,
     logs: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Return True only when an unstamped handoff is uniquely proven by `review_submission` logs."""
+    """Bind an unstamped delivery to its verified submission and unique native writer event."""
     if not isinstance(handoffs, list):
         return False
     if any(field in handoff for field in _REVIEW_HANDOFF_STAMP_FIELDS):
@@ -3111,7 +3111,7 @@ def _handoff_is_legacy_review_submission_handoff(
     if not task_id:
         return False
     effective_logs = logs if logs is not None else _load_logs_fail_closed()
-    sent = _matching_review_submission_events(task_id, handoff, effective_logs)
+    sent = _matching_review_handoff_events(task, handoff, effective_logs)
     if len(sent) != 1:
         return False
     identity = ("task_id", "from", "to", "created_at", "message")
@@ -3905,7 +3905,7 @@ def load_state() -> dict[str, Any]:
     return state
 
 
-def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
+def load_logs(*, strict: bool = False, include_archives: bool = False) -> list[dict[str, Any]]:
     if not LOG_FILE.exists():
         if strict:
             raise ValueError(
@@ -3940,6 +3940,24 @@ def load_logs(*, strict: bool = False) -> list[dict[str, Any]]:
                 f"non-object entry in canonical activity log line {line_no}."
             )
         logs.append(parsed)
+    if include_archives:
+        # Rotation copies the whole active log before retaining its tail. Merge
+        # only a physical suffix/prefix overlap, not equal events within a file:
+        # two native writes with identical payloads must remain ambiguous.
+        history: list[dict[str, Any]] = []
+        for archive in sorted((LOG_FILE.parent / "archive" / "logs").glob(f"{LOG_FILE.name}-*.gz")):
+            with gzip.open(archive, "rt", encoding="utf-8") as handle:
+                archived = [json.loads(line) for line in handle if line.strip()]
+            if any(not isinstance(entry, dict) for entry in archived):
+                raise ValueError(f"non-object entry in activity archive {archive.name}")
+            overlap = min(len(history), len(archived))
+            while overlap and history[-overlap:] != archived[:overlap]:
+                overlap -= 1
+            history.extend(archived[overlap:])
+        overlap = min(len(history), len(logs))
+        while overlap and history[-overlap:] != logs[:overlap]:
+            overlap -= 1
+        return [*history, *logs[overlap:]]
     return logs
 
 
@@ -10634,6 +10652,84 @@ def _matching_review_submission_events(
     ]
 
 
+def _matching_review_handoff_events(
+    task: dict[str, Any], handoff: dict[str, Any], logs: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Prove native submit_review, handoff and re_review deliveries separately.
+
+    Pre-stamp writers did not put PR/role fields on handoff or re_review events.
+    Their original verified submission binds the candidate; the exact assign
+    serialization binds the roles at delivery. Current seats or message intent
+    cannot supply missing historical authority. Role/branch changes break that
+    chain until a fresh verified submission records the new binding.
+    """
+    task_id = str(task.get("id") or "")
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict) or handoff.get("reason"):
+        return []
+    sender, target = handoff.get("from"), handoff.get("to")
+    created = parse_timestamp(handoff.get("created_at"))
+    if created is None:
+        return []
+    matches = _matching_review_submission_events(task_id, handoff, logs)
+    owner = reviewer = None
+    anchor: dict[str, Any] | None = None
+    previous_ts: datetime | None = None
+    seen_submissions: set[str] = set()
+    for entry in logs:
+        if not isinstance(entry, dict) or entry.get("task_id") != task_id:
+            continue
+        timestamp = parse_timestamp(entry.get("ts"))
+        if timestamp is None or (previous_ts is not None and timestamp < previous_ts):
+            return []
+        previous_ts = timestamp
+        kind = entry.get("type")
+        if kind == "assign":
+            # This is the native writer's wire format, not prose classification.
+            assigned = re.fullmatch(
+                rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)",
+                str(entry.get("message") or ""),
+            )
+            roles = assigned.groups() if assigned else (None, None)
+            if roles != (owner, reviewer):
+                anchor = None
+            owner, reviewer = roles
+        elif kind in ROLE_TRANSFER_LOG_TYPES or kind in {ASSIGNMENT_REPAIR_LOG_TYPE, "branch_retargeted"}:
+            # A legacy event without a complete role snapshot is not a new grant.
+            anchor = None
+            owner = reviewer = None
+        elif kind == "review_submission":
+            source = entry.get("submission")
+            fingerprint = json.dumps(entry, sort_keys=True)
+            duplicate = fingerprint in seen_submissions
+            seen_submissions.add(fingerprint)
+            anchor = None
+            if (
+                not duplicate
+                and isinstance(source, dict)
+                and not entry.get("merge_group_recovery_publication")
+                and all(source.get(field) == submission.get(field) for field in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS)
+                and entry.get("agent") == source.get("submitted_by")
+                and reviewer == target
+                and isinstance(entry.get("message"), str)
+                and entry["message"].startswith(f"Submitted PR #{source.get('pr_number')} to {target}: ")
+            ):
+                anchor = source
+        elif kind in {"handoff", "re_review"} and timestamp == created:
+            if anchor is None or (owner, reviewer) != (sender, target):
+                continue
+            actor = entry.get("agent")
+            if kind == "handoff":
+                delivered = actor == sender and entry.get("message") == f"Handoff to {target}: {handoff.get('message')}"
+            else:
+                # re_review always sends owner -> reviewer, even when the
+                # reviewer (not the sender) invoked the native command.
+                delivered = actor in {owner, reviewer} and entry.get("message") == handoff.get("message")
+            if delivered:
+                matches.append(anchor)
+    return matches
+
+
 def _role_transfer_named_by(message: str, sender: str, target: str) -> str:
     """The role a scheduler reassignment message says it moved from `sender` to `target`, or ""."""
     old, new = re.escape(sender), re.escape(target)
@@ -10721,7 +10817,7 @@ def former_review_handoff_gap(
         return "the task has no review submission it could belong to"
     if handoff.get("reason"):
         return f"it is a {handoff['reason']} handoff, not one a review submission sent"
-    sent = _matching_review_submission_events(task["id"], handoff, logs)
+    sent = _matching_review_handoff_events(task, handoff, logs)
     if len(sent) != 1:
         return f"the activity log holds {len(sent)} review submissions that could have sent it, not exactly one"
     identity = ("task_id", "from", "to", "created_at", "message")
@@ -10847,7 +10943,7 @@ def retire_superseded_assignment_handoffs(
 
     def recorded_source(handoff: dict[str, Any], target: str, recorded: dict[str, Any]) -> tuple[str, str]:
         """The role `handoff` was sent for and the record that says so, or two empty strings."""
-        if _matching_review_submission_events(task_id, handoff, logs):
+        if _matching_review_handoff_events(task, handoff, logs):
             return "reviewer", FORMER_REVIEW_HANDOFF_SOURCE
         if handoff.get("reason") == MERGE_GROUP_FAILURE_HANDOFF_REASON and (
             target == previous_reviewer or recorded.get("role") == "reviewer"

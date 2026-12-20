@@ -286,6 +286,71 @@ def bound_source(head: str, *authors: str, submitted_by: str | None = None) -> d
     }
 
 
+# Frozen native-writer receipts generated with scripts/ai_status.py at
+# ee8c9d1bd7cea3350153d0996cc42dd15fe42986 (not a moving git ref at test time).
+# Only remote PR/source/CI probes were stubbed. assign -> submit_review ->
+# approve -> re_review (both actors) / handoff ran against an isolated board.
+# Common fields are factored here without changing any persisted output shape.
+LEGACY_REVIEW_SUBMISSION = {
+    "pr_number": 1953, "pr_url": "https://example.invalid/pr/1953",
+    "branch": "task/EVENT-1", "base_branch": "dev", "remote_sha": "a" * 40,
+    "source_base": "b" * 40, "source_head": "a" * 40,
+    "source_authors": ["Antigravity"], "verified_at": "2026-12-20T12:00:01Z",
+    "submitted_by": "Antigravity",
+}
+LEGACY_REVIEW_TASK = {
+    "id": "EVENT-1", "title": "Legacy human review", "summary_zh": None,
+    "phase": "Unassigned", "owner": "Antigravity", "reviewer": "Human/Ops",
+    "status": "review", "depends_on": [], "artifacts": [], "acceptance": [],
+    "next": "Candidate ready", "last_update": "2026-12-20T12:00:01Z", "priority": "P2",
+    "review_submission": LEGACY_REVIEW_SUBMISSION,
+    "branch": "task/EVENT-1", "pr_number": 1953, "pr_url": "https://example.invalid/pr/1953",
+}
+LEGACY_REVIEW_SUBMIT_HANDOFF = {
+    "task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
+    "message": "Candidate ready", "status": "pending", "created_at": "2026-12-20T12:00:01Z",
+}
+LEGACY_REVIEW_SUBMIT_LOGS = [
+    {"ts": "2026-12-20T12:00:00Z", "agent": "Orchestrator", "type": "assign",
+     "task_id": "EVENT-1", "message": "Assigned EVENT-1 to Antigravity with reviewer Human/Ops"},
+    {"ts": "2026-12-20T12:00:01Z", "agent": "Antigravity", "type": "review_submission",
+     "task_id": "EVENT-1", "message": "Submitted PR #1953 to Human/Ops: Candidate ready",
+     "submission": LEGACY_REVIEW_SUBMISSION},
+]
+LEGACY_REVIEW_REDELIVERY_HANDOFFS = [
+    {**LEGACY_REVIEW_SUBMIT_HANDOFF, "status": "done", "resolved_at": "2026-12-20T12:00:02Z"},
+    {"task_id": "EVENT-1", "from": "Human/Ops", "to": "Antigravity",
+     "message": "Approved same head", "status": "done", "created_at": "2026-12-20T12:00:02Z",
+     "resolved_at": "2026-12-20T12:00:03Z"},
+    {"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
+     "message": "Inspect same head again", "status": "pending", "created_at": "2026-12-20T12:00:03Z"},
+]
+LEGACY_REVIEW_APPROVE_EVENT = {
+    "ts": "2026-12-20T12:00:02Z", "agent": "Human/Ops", "type": "review_approved",
+    "task_id": "EVENT-1", "message": "Approved same head",
+}
+
+
+def legacy_review_receipt(mode: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return the frozen output, shared by command and native Supervisor regressions."""
+    task = copy.deepcopy(LEGACY_REVIEW_TASK)
+    if mode == "submit_review":
+        handoffs = [copy.deepcopy(LEGACY_REVIEW_SUBMIT_HANDOFF)]
+        logs = copy.deepcopy(LEGACY_REVIEW_SUBMIT_LOGS)
+    else:
+        task.update(next="Inspect same head again", last_update="2026-12-20T12:00:03Z",
+                    last_approved_head="a" * 40, last_approved_by="Human/Ops")
+        handoffs = copy.deepcopy(LEGACY_REVIEW_REDELIVERY_HANDOFFS)
+        event = {
+            "ts": "2026-12-20T12:00:03Z", "task_id": "EVENT-1",
+            "agent": "Human/Ops" if mode == "re_review_reviewer" else "Antigravity",
+            "type": "handoff" if mode == "handoff" else "re_review",
+            "message": "Handoff to Human/Ops: Inspect same head again" if mode == "handoff" else "Inspect same head again",
+        }
+        logs = copy.deepcopy([*LEGACY_REVIEW_SUBMIT_LOGS, LEGACY_REVIEW_APPROVE_EVENT, event])
+    return {"tasks": [task], "handoffs": handoffs, "blockers": []}, logs
+
+
 class ReviewApprovedWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.state = {
@@ -2933,6 +2998,91 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         task, state=state, ignore_designated_review_handoff_for="Human/Ops"
                     )
                 )
+
+    def test_native_legacy_review_deliveries_and_rotated_evidence(self) -> None:
+        for mode in ("submit_review", "re_review_owner", "re_review_reviewer", "handoff"):
+            for archive_mode in ("active", "archived", "overlapping_tail"):
+                for action in ("approve", "reopen", "submit_review", "handoff", "re_review"):
+                    with self.subTest(mode=mode, archive=archive_mode, action=action), tempfile.TemporaryDirectory() as directory:
+                        board, logs = legacy_review_receipt(mode)
+                        board["agents"] = copy.deepcopy(self.state["agents"])
+                        task = board["tasks"][0]
+                        log_file = Path(directory) / "ai-activity-log.jsonl"
+                        log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                        with contextlib.ExitStack() as stack:
+                            stack.enter_context(mock.patch.object(ai_status, "LOG_FILE", log_file))
+                            stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40))
+                            stack.enter_context(mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None))
+                            stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
+                            stack.enter_context(mock.patch.object(ai_status, "review_submission_for_task", return_value=copy.deepcopy(task["review_submission"])))
+                            stack.enter_context(mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)))
+                            if archive_mode != "active":
+                                stack.enter_context(mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1))
+                                stack.enter_context(mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0 if archive_mode == "archived" else 2))
+                                self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
+                                # Do not rotate subsequent command writes over the receipt.
+                                stack.enter_context(mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 0))
+                            stack.enter_context(mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}))
+                            ai_status.command_pre_review(board, ["EVENT-1", "a" * 40, "Inspect candidate"])
+                            self.assertEqual(task["status"], "review")
+                            if action == "approve":
+                                ai_status.command_approve(board, ["EVENT-1", "Approved"])
+                                self.assertEqual(task["approved_head"], "a" * 40)
+                            elif action == "reopen":
+                                ai_status.command_reopen(board, ["EVENT-1", "Finding", "--reason=review_finding"])
+                                self.assertEqual(task["review_reopen_count"], 1)
+                            else:
+                                with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
+                                    if action == "submit_review":
+                                        ai_status.command_submit_review(board, ["EVENT-1", "1953", "Same candidate"])
+                                    elif action == "handoff":
+                                        ai_status.command_handoff(board, ["EVENT-1", "Human/Ops", "Same candidate"])
+                                    else:
+                                        ai_status.command_re_review(board, ["EVENT-1", "Same candidate"])
+                                self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
+                            ai_status.normalize_handoffs(board)
+                            self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
+
+    def test_legacy_redelivery_requires_unique_candidate_roles_and_event_order(self) -> None:
+        for mode in ("re_review_owner", "re_review_reviewer", "handoff"):
+            for defect in ("missing_assignment", "missing_submission", "missing_delivery", "duplicate_delivery",
+                           "duplicate_submission", "duplicate_handoff", "wrong_actor", "wrong_role", "wrong_sha",
+                           "wrong_pr", "wrong_branch", "wrong_task", "out_of_order", "partial_stamp", "independent_wait"):
+                with self.subTest(mode=mode, defect=defect):
+                    board, logs = legacy_review_receipt(mode)
+                    task = board["tasks"][0]
+                    if defect == "missing_assignment":
+                        logs.pop(0)
+                    elif defect == "missing_submission":
+                        logs.pop(1)
+                    elif defect == "missing_delivery":
+                        logs.pop()
+                    elif defect == "duplicate_delivery":
+                        logs.append(copy.deepcopy(logs[-1]))
+                    elif defect == "duplicate_submission":
+                        logs.insert(2, copy.deepcopy(logs[1]))
+                    elif defect == "duplicate_handoff":
+                        board["handoffs"].append(copy.deepcopy(board["handoffs"][-1]))
+                    elif defect == "wrong_actor":
+                        logs[-1]["agent"] = "Claude"
+                    elif defect == "wrong_role":
+                        logs[0]["message"] = "Assigned EVENT-1 to Claude with reviewer Human/Ops"
+                    elif defect in {"wrong_sha", "wrong_pr", "wrong_branch"}:
+                        field, value = {"wrong_sha": ("remote_sha", "c" * 40), "wrong_pr": ("pr_number", 999),
+                                        "wrong_branch": ("branch", "task/OTHER")}[defect]
+                        logs[1]["submission"][field] = value
+                    elif defect == "wrong_task":
+                        logs[-1]["task_id"] = "OTHER"
+                    elif defect == "out_of_order":
+                        logs[1], logs[-1] = logs[-1], logs[1]
+                    elif defect == "partial_stamp":
+                        board["handoffs"][-1]["pr_number"] = 1953
+                    else:
+                        board["handoffs"].append({"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
+                                                  "status": "pending", "message": "Separate approval"})
+                    self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(
+                        task, state=board, logs=logs, ignore_designated_review_handoff_for="Human/Ops"
+                    ))
 
     def test_supersede_closes_legacy_blocker_and_resolves_blocker_entries(self) -> None:
         self.state["tasks"][0]["status"] = "blocked"
