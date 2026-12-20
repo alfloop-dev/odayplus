@@ -428,6 +428,10 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                 "submitted_by": self.OWNER, "source_authors": [self.OWNER],
                 "submitted_at": "2026-12-14T13:00:00Z", "verified_at": "2026-12-14T13:00:00Z",
             }
+            # A real submit_review also binds these task-level fields. Keep
+            # the notification fixture on that same published candidate.
+            task.update(branch=task["review_submission"]["branch"], pr_number=99,
+                        pr_url=task["review_submission"]["pr_url"])
             state["handoffs"].append({
                 "task_id": task["id"], "from": self.OWNER, "to": self.OLD, "message": "Please review",
                 "status": "pending", "created_at": "2026-12-14T13:00:00Z",
