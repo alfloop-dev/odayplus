@@ -22,7 +22,6 @@ import { EvidencePanel } from "../EvidencePanel";
 import type { CanonicalIntakeReadContext } from "../canonicalIntakeReadClient";
 import { CanonicalIntakeCommandProvider } from "../useCanonicalIntakeCommand";
 import { CanonicalIntakeCommandStatus } from "../CanonicalIntakeCasePicker";
-import { isSnapshotStale } from "../intakeFreshness";
 
 const nav = vi.hoisted(() => {
   const state = { search: "", pathname: "/operator", pushCalls: [] as string[], replaceCalls: [] as string[], listeners: new Set<() => void>() };
@@ -415,11 +414,6 @@ describe("IntakeProcessingDetail production composition", () => {
     expect(screen.getByTestId("intake-audit-references")).toHaveTextContent("Correlation UNAVAILABLE");
     expect(screen.getByTestId("audit-references-unavailable")).toHaveTextContent("UNAVAILABLE");
     expect(screen.getByTestId("receipt-unavailable-state")).toHaveTextContent("UNAVAILABLE");
-  });
-
-  it("marks stale snapshots without inventing timestamps", () => {
-    expect(isSnapshotStale("2000-01-01T00:00:00Z")).toBe(true);
-    expect(isSnapshotStale(null)).toBe(false);
   });
 
   it("uses independent authoritative resource versions and never the intake version", () => {

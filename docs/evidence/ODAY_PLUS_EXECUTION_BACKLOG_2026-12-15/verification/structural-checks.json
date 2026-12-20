@@ -1,0 +1,72 @@
+{
+  "base_sha": "33a04ad810d378e46829439f298e2305e70a0de0",
+  "document_date": "2026-12-15",
+  "code_diff_sha256": "4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73",
+  "work_item_count": 36,
+  "source_subtask_count": 16,
+  "unique_ids": true,
+  "all_local_paths_links_valid": true,
+  "dependency_graph": "acyclic",
+  "readme_json_card_content": "matched",
+  "checks": [
+    {
+      "name": "diff-check",
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "name": "boundaries",
+      "command": [
+        "python3",
+        "delivery_toolchain/governance/check_code_boundaries.py"
+      ],
+      "exit_code": 0,
+      "stdout": "Code boundary checks passed for 1760 files.\n- archived: 14\n- development_delivery_tooling: 83\n- development_platform_system: 67\n- evidence_artifact: 42\n- product_operations_tooling: 61\n- product_system: 746\n- verification: 747\n",
+      "stderr": ""
+    },
+    {
+      "name": "ruff",
+      "command": [
+        "/workspace/scratch/f8a25c82770d/backend-venv/bin/python",
+        "-m",
+        "ruff",
+        "check",
+        "modules/heatzone/application/absorption_inputs.py",
+        "modules/opsboard/application/network_scoring.py",
+        "modules/site_economics/domain/format_conversion.py",
+        "tests/domain/test_canonical_measurement_nullable.py"
+      ],
+      "exit_code": 0,
+      "stdout": "All checks passed!\n",
+      "stderr": ""
+    },
+    {
+      "name": "full-index-cleanup-diff-hash",
+      "command": [
+        "git",
+        "diff",
+        "--binary",
+        "--full-index",
+        "33a04ad810",
+        "67694885da755795916a0c4408356b97f628f7b9",
+        "--",
+        "apps/web",
+        "modules/heatzone/application/absorption_inputs.py",
+        "modules/opsboard/application/network_scoring.py",
+        "modules/site_economics/domain/format_conversion.py",
+        "tests/domain/test_canonical_measurement_nullable.py"
+      ],
+      "exit_code": 0,
+      "stdout": "SHA-256: 4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73\nBytes: 70060",
+      "stderr": "",
+      "executed_by": "PR #1963 複查方，完整 clone，2026-12-15"
+    }
+  ],
+  "problems": []
+}

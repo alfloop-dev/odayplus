@@ -172,7 +172,7 @@ def test_shared_canary_actual_ready_dispatch(scenario, general_guard, tmp_path):
         patches.enter_context(mock.patch.object(supervisor, "provider_auth_identity_hash", side_effect=lambda _config, provider: identity.get(provider)))
         patches.enter_context(mock.patch.object(supervisor, "write_activity_log"))
         assert supervisor.clear_provider_dispatch_pause(config, state, "codex")
-        for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks", "reassign_tasks_after_review_churn", "normalize_task_assignment_integrity", "normalize_mainline_task_assignment", "reassign_unavailable_reviewers"):
+        for name in ("repair_open_task_metadata", "repair_unsubmitted_review_tasks", "reassign_tasks_after_review_churn", "normalize_task_assignment_integrity", "normalize_mainline_task_assignment"):
             patches.enter_context(mock.patch.object(supervisor, name, return_value=False))
         patches.enter_context(mock.patch.object(dispatch_engine, "task_reality_reconcile_is_due", return_value=False))
         patches.enter_context(mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None))

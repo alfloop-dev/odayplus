@@ -1,0 +1,79 @@
+{
+  "base": "33a04ad810d378e46829439f298e2305e70a0de0",
+  "scope": "apps/web",
+  "diff_sha256": "1239442330a2d290dc8f94c14fb36fce2454d9df9efbcac21f7d9ccea69091fd",
+  "added_lines": 0,
+  "deleted_lines": 1722,
+  "changed_paths": [
+    {
+      "path": "apps/web/features/operator/adapters.ts",
+      "added": 0,
+      "deleted": 133
+    },
+    {
+      "path": "apps/web/features/operator/index.ts",
+      "added": 0,
+      "deleted": 3
+    },
+    {
+      "path": "apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx",
+      "added": 0,
+      "deleted": 6
+    },
+    {
+      "path": "apps/web/features/operator/network/intake/index.ts",
+      "added": 0,
+      "deleted": 1
+    },
+    {
+      "path": "apps/web/features/operator/network/intake/intakeFreshness.ts",
+      "added": 0,
+      "deleted": 7
+    },
+    {
+      "path": "apps/web/features/operator/policy.ts",
+      "added": 0,
+      "deleted": 172
+    },
+    {
+      "path": "apps/web/features/operator/state.ts",
+      "added": 0,
+      "deleted": 580
+    },
+    {
+      "path": "apps/web/src/components/ClientApprovalForm.tsx",
+      "added": 0,
+      "deleted": 188
+    },
+    {
+      "path": "apps/web/src/components/ClientCreateCaseButton.tsx",
+      "added": 0,
+      "deleted": 421
+    },
+    {
+      "path": "apps/web/src/components/ClientRetryButton.tsx",
+      "added": 0,
+      "deleted": 35
+    },
+    {
+      "path": "apps/web/src/components/DataSourceBadge.tsx",
+      "added": 0,
+      "deleted": 41
+    },
+    {
+      "path": "apps/web/src/components/OfflineIndicator.tsx",
+      "added": 0,
+      "deleted": 44
+    },
+    {
+      "path": "apps/web/src/components/__tests__/DataSourceBadge.test.tsx",
+      "added": 0,
+      "deleted": 26
+    },
+    {
+      "path": "apps/web/src/lib/feature-flags/FeatureFlagGuard.tsx",
+      "added": 0,
+      "deleted": 65
+    }
+  ]
+}
