@@ -1189,6 +1189,100 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
 
         self.assertEqual(task["status"], "review")
         self.assertEqual(task["review_submission"]["pr_number"], 1305)
+        self.assertNotIn("waiting_for", task)
+        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=self.state))
+
+        # Native approve completes the full submit -> review -> approve cycle.
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False),
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=source_sha),
+            mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
+            mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_approve(self.state, ["REG-002", "Approved after resolved blocker"])
+        self.assertEqual(task["status"], "review_approved")
+        self.assertEqual(task["approved_head"], source_sha)
+        self.assertNotIn("waiting_for", task)
+        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=self.state))
+
+    def test_r2_preexisting_review_with_historical_resolved_waiting_for_approves_and_preserves_independent_wait(self) -> None:
+        source_sha = "1111111122222222333333334444444455555555"
+        task = self.state["tasks"][0]
+        task["status"] = "review"
+        task["waiting_for"] = "Human/Ops"
+        task["review_submission"] = {
+            "pr_number": 1305,
+            "pr_url": "https://github.com/example/repo/pull/1305",
+            "branch": "task/REG-002",
+            "remote_sha": source_sha,
+            "base_branch": "dev",
+            "verified_at": "2026-09-13T06:05:00Z",
+            "submitted_by": "Codex",
+        }
+        self.state["blockers"] = [
+            {
+                "task_id": "REG-002",
+                "status": "resolved",
+                "resolved_at": "2026-09-13T06:00:00Z",
+            }
+        ]
+        self.assertTrue(ai_status.waiting_for_is_historical_resolved_pointer(task, self.state))
+        self.assertIsNone(ai_status.task_unresolved_board_obligation_reason(task, state=self.state))
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False),
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=source_sha),
+            mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
+            mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_approve(self.state, ["REG-002", "Approved historical review wait"])
+        self.assertEqual(task["status"], "review_approved")
+        self.assertNotIn("waiting_for", task)
+
+        # Negative cases: bare waiting_for without matching resolved blocker,
+        # resolved blocker for another actor, or simultaneous independent wait all fail closed.
+        for label, status_val, blockers, handoffs in (
+            ("bare_in_progress_wait", "in_progress", [], []),
+            (
+                "mismatched_resolved_worker_blocker",
+                "in_progress",
+                [{"task_id": "REG-002", "waiting_for": "Claude", "status": "resolved", "resolved_at": "2026-09-13T06:00:00Z"}],
+                [],
+            ),
+            (
+                "resolved_plus_open_independent_blocker",
+                "in_progress",
+                [
+                    {"task_id": "REG-002", "status": "resolved", "resolved_at": "2026-09-13T06:00:00Z"},
+                    {"task_id": "REG-002", "waiting_for": "Human/Ops", "status": "open", "message": "Client consent"},
+                ],
+                [],
+            ),
+            (
+                "resolved_plus_pending_non_worker_handoff",
+                "review",
+                [{"task_id": "REG-002", "status": "resolved", "resolved_at": "2026-09-13T06:00:00Z"}],
+                [{"task_id": "REG-002", "from": "Codex", "to": "Orchestrator", "status": "pending"}],
+            ),
+        ):
+            with self.subTest(case=label):
+                case_state = json.loads(json.dumps(self.state))
+                case_task = case_state["tasks"][0]
+                case_task["status"] = status_val
+                case_task["waiting_for"] = "Human/Ops"
+                case_state["blockers"] = blockers
+                case_state["handoffs"] = handoffs
+                self.assertFalse(ai_status.waiting_for_is_historical_resolved_pointer(case_task, case_state))
+                self.assertIsNotNone(ai_status.task_unresolved_board_obligation_reason(case_task, state=case_state))
+                with mock.patch.dict(os.environ, {"AI_NAME": "Codex" if status_val == "in_progress" else "Claude"}, clear=False):
+                    with self.assertRaises(SystemExit):
+                        if status_val == "in_progress":
+                            ai_status.command_submit_review(case_state, ["REG-002", "1305", "Should fail"])
+                        else:
+                            ai_status.command_approve(case_state, ["REG-002", "Should fail"])
+                self.assertEqual(case_task["waiting_for"], "Human/Ops")
+                self.assertEqual(case_state["blockers"], blockers)
 
     def test_r2_explicitly_blocked_still_prevents_submission(self) -> None:
         """R2 regression: a task in explicit 'blocked' status must still be rejected."""
@@ -1973,7 +2067,34 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                     mock_save.assert_not_called()
                     mock_log.assert_not_called()
 
-        # Historical waiting_for on in_progress (without active gates) must succeed
+        # Bare waiting_for on in_progress without a matching resolved blocker must fail closed.
+        bare_task = {
+            "id": "ODP-CLEAN-SUBMIT-001",
+            "status": "in_progress",
+            "waiting_for": "Human/Ops",
+            "owner": "Antigravity2",
+            "reviewer": "Codex2",
+            "branch": "task/ODP-CLEAN-SUBMIT-001",
+        }
+        bare_state = {
+            "tasks": [bare_task],
+            "blockers": [],
+            "handoffs": [],
+        }
+        with (
+            mock.patch.object(ai_status, "load_state", return_value=bare_state),
+            mock.patch.object(ai_status, "repository_local_path", return_value=ai_status.ROOT),
+            mock.patch.object(ai_status, "save_state") as mock_save,
+            mock.patch.object(ai_status, "append_log") as mock_log,
+        ):
+            os.environ["AI_NAME"] = "Antigravity2"
+            with self.assertRaisesRegex(SystemExit, r"waiting for Human/Ops"):
+                ai_status.command_submit_review(bare_state, ["ODP-CLEAN-SUBMIT-001", "100", "ready for review"])
+            self.assertEqual(bare_task["status"], "in_progress")
+            mock_save.assert_not_called()
+            mock_log.assert_not_called()
+
+        # Historical waiting_for on in_progress backed by a resolved blocker record must succeed.
         clean_task = {
             "id": "ODP-CLEAN-SUBMIT-001",
             "status": "in_progress",
@@ -1984,7 +2105,14 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         }
         state = {
             "tasks": [clean_task],
-            "blockers": [],
+            "blockers": [
+                {
+                    "task_id": "ODP-CLEAN-SUBMIT-001",
+                    "waiting_for": "Human/Ops",
+                    "status": "resolved",
+                    "resolved_at": "2026-09-13T06:00:00Z",
+                }
+            ],
             "handoffs": [],
         }
         pr_mock = {
@@ -15042,20 +15170,65 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                 )
                 blk_a = dict(state["blockers"][-1])
             with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False):
-                ai_status.command_approve_continuation(
-                    state,
-                    [
-                        "ODP-CONT-COV-001",
-                        "Allow blocker A only",
-                        "2099-01-01T00:00:00Z",
-                        "nonce-cov-1",
-                        f"--event-id={blk_a['event_id']}",
-                        f"--event-version={blk_a['event_version']}",
-                    ],
-                )
-        approval = task["human_continuation_approval"]
-        self.assertEqual(approval["covered_reopen_refs"], [])
-        self.assertIsNone(ai_status.continuation_approval_validation_error(task, approval, state=state))
+                with self.assertRaisesRegex(SystemExit, "verifiable review_churn"):
+                    ai_status.command_approve_continuation(
+                        state,
+                        [
+                            "ODP-CONT-COV-001",
+                            "Generic permit must refuse unclassified blocker A",
+                            "2099-01-01T00:00:00Z",
+                            "nonce-cov-generic-refused",
+                        ],
+                    )
+                with self.assertRaisesRegex(SystemExit, "verifiable review_churn"):
+                    ai_status.command_approve_continuation(
+                        state,
+                        [
+                            "ODP-CONT-COV-001",
+                            "Targeted permit must refuse unclassified blocker A",
+                            "2099-01-01T00:00:00Z",
+                            "nonce-cov-target-refused",
+                            f"--event-id={blk_a['event_id']}",
+                            f"--event-version={blk_a['event_version']}",
+                        ],
+                    )
+        self.assertNotIn("human_continuation_approval", task)
+        approval = {
+            "approval_id": "apr-tampered-unclassified",
+            "approval_type": "human_ops_continuation",
+            "status": "issued",
+            "task_id": "ODP-CONT-COV-001",
+            "task_scope": "ODP-CONT-COV-001",
+            "scope": {"task_id": "ODP-CONT-COV-001"},
+            "reason": "Tampered approval targeting unclassified blocker A",
+            "issued_by": "Human/Ops",
+            "issued_at": fixed_ts,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "nonce": "nonce-cov-1",
+            "review_reopen_count": task["review_reopen_count"],
+            "review_churn_escalated_at_count": 4,
+            "task_event_version": task["task_event_version"],
+            "covered_blocker_refs": [
+                {
+                    "event_schema_version": 1,
+                    "event_id": blk_a["event_id"],
+                    "event_version": blk_a["event_version"],
+                }
+            ],
+            "covered_reopen_refs": [],
+            "consumed_at": None,
+            "consumed_by": None,
+            "consumption_reason": None,
+        }
+        self.assertIn(
+            "verifiable review_churn",
+            ai_status.continuation_approval_validation_error(task, approval, state=state) or "",
+        )
+        self.assertEqual(
+            ai_status.resolve_continuation_covered_blockers(state, task, approval, now=fixed_ts),
+            0,
+        )
+        self.assertEqual(state["blockers"][-1]["status"], "open")
 
         # Tampered covered_reopen_refs pointing at note B, prior reopen_ev, or reopen B are all rejected.
         for bad_ref in (
@@ -15067,7 +15240,7 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                 tampered = dict(approval, covered_reopen_refs=[bad_ref])
                 self.assertIn(
                     "covered_reopen_refs",
-                    ai_status.continuation_approval_validation_error(task, tampered, state=state) or "",
+                    ai_status.continuation_approval_validation_error(task, tampered) or "",
                 )
 
         # Even once consumed, ordinary blocker A never covers note B, prior reopen_ev, or reopen B.
@@ -15364,7 +15537,8 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             "task_id": "ODP-CONT-MULTI-001",
             "owner": "Claude",
             "waiting_for": "Human/Ops",
-            "message": "等待客戶書面同意",
+            "kind": "review_churn",
+            "message": "Review churn wait 1",
             "status": "open",
             "created_at": fixed_ts,
         }
@@ -15372,14 +15546,24 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             "task_id": "ODP-CONT-MULTI-001",
             "owner": "Claude",
             "waiting_for": "Human/Ops",
+            "kind": "review_churn",
             "message": wait_text,
+            "status": "open",
+            "created_at": fixed_ts,
+        }
+        legacy_consent = {
+            "task_id": "ODP-CONT-MULTI-001",
+            "owner": "Claude",
+            "waiting_for": "Human/Ops",
+            "message": "等待客戶書面同意",
             "status": "open",
             "created_at": fixed_ts,
         }
         fp_b1 = ai_status._blocker_identity_ref("ODP-CONT-MULTI-001", legacy_b1)["legacy_blocker_fingerprint"]
         fp_b2 = ai_status._blocker_identity_ref("ODP-CONT-MULTI-001", legacy_b2)["legacy_blocker_fingerprint"]
+        fp_consent = ai_status._blocker_identity_ref("ODP-CONT-MULTI-001", legacy_consent)["legacy_blocker_fingerprint"]
         state = self._state(task)
-        state["blockers"] = [legacy_b1, legacy_b2]
+        state["blockers"] = [legacy_consent, legacy_b1, legacy_b2]
 
         with (
             mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
@@ -15391,6 +15575,17 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                 ai_status.command_approve_continuation(
                     state,
                     ["ODP-CONT-MULTI-001", "Ambiguous permit", "2099-01-01T00:00:00Z", "nonce-fp-ambig"],
+                )
+            with self.assertRaisesRegex(SystemExit, "verifiable review_churn"):
+                ai_status.command_approve_continuation(
+                    state,
+                    [
+                        "ODP-CONT-MULTI-001",
+                        "Cannot bind unclassified client consent",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-fp-consent-refused",
+                        f"--blocker-fingerprint={fp_consent}",
+                    ],
                 )
             ai_status.command_approve_continuation(
                 state,
@@ -15405,7 +15600,7 @@ class HumanContinuationApprovalTests(unittest.TestCase):
 
         approval = task["human_continuation_approval"]
         self.assertEqual(approval["covered_blocker_refs"], [{"legacy_blocker_fingerprint": fp_b2}])
-        self.assertIsNone(ai_status.continuation_approval_validation_error(task, approval))
+        self.assertIsNone(ai_status.continuation_approval_validation_error(task, approval, state=state))
 
         # Tampered multi-ref list is rejected by both validation and resolution.
         multi_approval = dict(
@@ -15417,11 +15612,89 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         )
         self.assertIn("multiple blockers", ai_status.continuation_approval_validation_error(task, multi_approval) or "")
         self.assertEqual(ai_status.resolve_continuation_covered_blockers(state, task, multi_approval, now=fixed_ts), 0)
-        self.assertEqual([b["status"] for b in state["blockers"]], ["open", "open"])
+        self.assertEqual([b["status"] for b in state["blockers"]], ["open", "open", "open"])
 
-        # Valid single-ref permit resolves ONLY B2.
+        # Valid single-ref permit resolves ONLY B2, leaving unclassified consent and B1 open.
         self.assertEqual(ai_status.resolve_continuation_covered_blockers(state, task, approval, now=fixed_ts), 1)
-        self.assertEqual([b["status"] for b in state["blockers"]], ["open", "resolved"])
+        self.assertEqual([b["status"] for b in state["blockers"]], ["open", "open", "resolved"])
+
+    def test_prose_only_and_consumed_churn_markers_cannot_issue_continuation(self) -> None:
+        fixed_ts = "2026-12-20T07:45:00Z"
+        # Prose mentioning "review churn" alone without structured escalation fails closed.
+        prose_only = self._task(
+            id="ODP-CONT-PROSE-001",
+            review_reopen_count=2,
+            review_churn_escalated_at=None,
+            review_churn_escalated_at_count=0,
+            review_churn_reassigned_at_count=2,
+            next="Review churn mentioned in prose only; waiting for client written consent.",
+        )
+        self.assertIn(
+            "not escalated by review churn",
+            ai_status.continuation_approval_gate_error(prose_only, state=self._state(prose_only)) or "",
+        )
+        # Already-consumed escalation leaving only an unclassified Human/Ops blocker fails closed.
+        consumed_task = self._task(
+            id="ODP-CONT-CONSUMED-001",
+            review_reopen_count=4,
+            review_churn_escalated_at="2026-12-20T05:00:00Z",
+            review_churn_escalated_at_count=4,
+            review_churn_reassigned_at_count=4,
+            review_churn_continuation_consumed_at="2026-12-20T05:05:00Z",
+            task_event_version=2,
+            next="等待客戶書面同意",
+        )
+        consumed_state = self._state(consumed_task)
+        consumed_state["blockers"] = [
+            {
+                "task_id": "ODP-CONT-CONSUMED-001",
+                "owner": "Codex2",
+                "waiting_for": "Human/Ops",
+                "message": "等待客戶書面同意",
+                "status": "open",
+                "created_at": fixed_ts,
+                "event_schema_version": 1,
+                "event_id": "f" * 32,
+                "event_version": 2,
+            },
+            {
+                "task_id": "ODP-CONT-CONSUMED-001",
+                "owner": "Codex2",
+                "waiting_for": "Human/Ops",
+                "kind": "review_churn",
+                "message": "Escalated after review churn",
+                "status": "resolved",
+                "created_at": "2026-12-20T05:00:00Z",
+                "resolved_at": "2026-12-20T05:05:00Z",
+                "event_schema_version": 1,
+                "event_id": "e" * 32,
+                "event_version": 1,
+            },
+        ]
+        self.assertIn(
+            "already been consumed",
+            ai_status.continuation_approval_gate_error(consumed_task, state=consumed_state) or "",
+        )
+        with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False):
+            with self.assertRaisesRegex(SystemExit, "already been consumed"):
+                ai_status.command_approve_continuation(
+                    consumed_state,
+                    ["ODP-CONT-CONSUMED-001", "Try generic continuation", "2099-01-01T00:00:00Z", "nonce-consumed-gen"],
+                )
+            with self.assertRaisesRegex(SystemExit, "already been consumed"):
+                ai_status.command_approve_continuation(
+                    consumed_state,
+                    [
+                        "ODP-CONT-CONSUMED-001",
+                        "Try targeted continuation",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-consumed-tgt",
+                        f"--event-id={'f' * 32}",
+                        "--event-version=2",
+                    ],
+                )
+        self.assertNotIn("human_continuation_approval", consumed_task)
+        self.assertEqual(consumed_state["blockers"][0]["status"], "open")
 
     def test_staging_foundation_fixture_code_identifiers_do_not_trigger_hard_gate(self) -> None:
         """A1 fixture: ODP-STAGING-FOUNDATION-IAC-REMEDIATION-001 at 2026-09-17T23:27:08Z.
@@ -17903,6 +18176,124 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
         ):
             ai_status.command_supersede(worker_state, ["ODP-OBL-001", "Replaced by ODP-OBL-002", "ODP-OBL-002"])
         self.assertEqual(worker_state["blockers"], [])
+
+    def test_start_recovers_ordinary_worker_blocker_and_preserves_independent_obligations(self) -> None:
+        fixed_ts = "2026-12-20T07:50:00Z"
+        state = self._base_state(status="in_progress")
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value=fixed_ts),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_blocker(state, ["ODP-OBL-001", "Waiting for helper fixture cleanup", "Claude"])
+        self.assertEqual(state["tasks"][0]["status"], "blocked")
+        self.assertEqual(state["tasks"][0]["waiting_for"], "Claude")
+        self.assertEqual(len(state["blockers"]), 1)
+
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T07:55:00Z"),
+            mock.patch.object(ai_status, "append_log"),
+        ):
+            ai_status.command_start(state, ["ODP-OBL-001", "Fixture ready; resume implementation"])
+        self.assertEqual(state["tasks"][0]["status"], "in_progress")
+        self.assertNotIn("waiting_for", state["tasks"][0])
+        self.assertEqual(state["blockers"][0]["status"], "resolved")
+        self.assertEqual(state["blockers"][0]["resolved_at"], "2026-12-20T07:55:00Z")
+        self.assertEqual(state["blockers"][0]["resolution_ref"], "start:Codex")
+
+        # Worker blocker + independent obligation or unspecified blocked card must fail closed without mutation.
+        worker_blk = {
+            "task_id": "ODP-OBL-001",
+            "owner": "Codex",
+            "waiting_for": "Claude",
+            "message": "Ordinary worker wait",
+            "status": "open",
+            "created_at": fixed_ts,
+        }
+        negative_cases = (
+            (
+                "worker_plus_human_blocker",
+                dict(
+                    status="blocked",
+                    waiting_for="Claude",
+                    blockers=[
+                        worker_blk,
+                        {"task_id": "ODP-OBL-001", "owner": "Codex", "waiting_for": "Human/Ops", "message": "Consent", "status": "open"},
+                    ],
+                ),
+            ),
+            (
+                "worker_plus_orchestrator_blocker",
+                dict(
+                    status="blocked",
+                    waiting_for="Claude",
+                    blockers=[
+                        worker_blk,
+                        {"task_id": "ODP-OBL-001", "owner": "Codex", "waiting_for": "Orchestrator", "message": "Decision", "status": "open"},
+                    ],
+                ),
+            ),
+            (
+                "worker_plus_pending_orchestrator_handoff",
+                dict(
+                    status="blocked",
+                    waiting_for="Claude",
+                    blockers=[worker_blk],
+                    handoffs=[{"task_id": "ODP-OBL-001", "from": "Codex", "to": "Orchestrator", "status": "pending"}],
+                ),
+            ),
+            (
+                "worker_deployment_kind_blocker",
+                dict(
+                    status="blocked",
+                    waiting_for="Claude",
+                    blockers=[dict(worker_blk, kind="deployment")],
+                ),
+            ),
+            (
+                "worker_cross_repo_delivery_kind_blocker",
+                dict(
+                    status="blocked",
+                    waiting_for="Claude",
+                    blockers=[dict(worker_blk, kind="cross_repo_delivery")],
+                ),
+            ),
+            (
+                "worker_blocker_with_static_human_gate",
+                dict(
+                    status="blocked",
+                    waiting_for="Claude",
+                    requires_human_approval=True,
+                    blockers=[worker_blk],
+                ),
+            ),
+            (
+                "blocked_unspecified_without_worker_blocker",
+                dict(
+                    status="blocked",
+                    waiting_for="",
+                    blockers=[],
+                ),
+            ),
+        )
+        for label, kwargs in negative_cases:
+            with self.subTest(case=label):
+                task_extra = {}
+                if "requires_human_approval" in kwargs:
+                    kwargs = dict(kwargs)
+                    task_extra["requires_human_approval"] = kwargs.pop("requires_human_approval")
+                neg_state = self._base_state(**kwargs)
+                neg_state["tasks"][0].update(task_extra)
+                before = json.dumps(neg_state, sort_keys=True)
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False),
+                    mock.patch.object(ai_status, "append_log") as append_log,
+                ):
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_start(neg_state, ["ODP-OBL-001", "Must not clear"])
+                self.assertEqual(json.dumps(neg_state, sort_keys=True), before)
+                append_log.assert_not_called()
 
 
 if __name__ == "__main__":

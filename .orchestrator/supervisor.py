@@ -4410,9 +4410,9 @@ def consume_human_continuation_approvals(
         )
         if validation_error or nonce_reused:
             rejection_reason = (
-                validation_error
-                if validation_error
-                else "continuation approval nonce has already been used"
+                "continuation approval nonce has already been used"
+                if nonce_reused
+                else validation_error
             )
             if (
                 validation_error

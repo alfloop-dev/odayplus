@@ -2499,7 +2499,16 @@ def task_has_unresolved_decision_obligation(
         # non-worker waiters (e.g. Orchestrator), and any active board obligation
         # still fail closed here.
         if waiting_is_human or waiting_is_non_worker:
-            if not (allow_bare_owner_notification and task_status == "blocked" and waiting_is_human):
+            board = _board_snapshot_for_task_gates(config, task=task, status=status)
+            if board is _UNREADABLE_BOARD:
+                return True
+            is_historical_resolved = (
+                isinstance(board, dict)
+                and runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, board)
+            )
+            if not is_historical_resolved and not (
+                allow_bare_owner_notification and task_status == "blocked" and waiting_is_human
+            ):
                 return True
     if any(
         _task_active_board_obligations(

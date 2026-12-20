@@ -654,7 +654,102 @@ def blocked_task_prose_context(task: dict[str, Any]) -> str:
     return context
 
 
-def continuation_approval_gate_error(task: dict[str, Any]) -> str | None:
+def _review_churn_escalation_is_active(
+    task: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Return whether a task has an active, unconsumed review-churn escalation."""
+    task_id = str(task.get("id") or "").strip()
+    escalated_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
+    escalated_at = str(task.get("review_churn_escalated_at") or "").strip()
+    reassigned_count = _continuation_nonnegative_int(task.get("review_churn_reassigned_at_count"))
+    last_reassigned_at = str(task.get("review_churn_last_reassigned_at") or "").strip()
+    consumed_at_raw = str(task.get("review_churn_continuation_consumed_at") or "").strip()
+    owner = canonical_agent_name(task.get("owner"))
+    previous_owner = canonical_agent_name(task.get("review_churn_previous_owner"))
+
+    has_open_review_churn_blocker = (
+        isinstance(state, dict)
+        and bool(task_id)
+        and any(
+            _is_continuation_eligible_blocker(task_id, blocker)
+            for blocker in (state.get("blockers") or [])
+        )
+    )
+    has_threshold_marker = escalated_count > 0 or bool(escalated_at)
+    has_no_alt_marker = (
+        reassigned_count > 0
+        and bool(last_reassigned_at)
+        and bool(owner)
+        and bool(previous_owner)
+        and previous_owner.casefold() == owner.casefold()
+    )
+    if not (has_threshold_marker or has_no_alt_marker or has_open_review_churn_blocker):
+        return False, "task was not escalated by review churn"
+    if has_open_review_churn_blocker:
+        return True, None
+
+    consumed_dt = parse_timestamp(consumed_at_raw) if consumed_at_raw else None
+    escalated_dt = parse_timestamp(escalated_at) if escalated_at else None
+    blocked_dt = parse_timestamp(last_reassigned_at) if last_reassigned_at else None
+
+    threshold_consumed = False
+    if has_threshold_marker:
+        if escalated_count > 0 and reassigned_count >= escalated_count:
+            threshold_consumed = True
+        elif (
+            escalated_dt is not None
+            and consumed_dt is not None
+            and consumed_dt.astimezone(UTC) >= escalated_dt.astimezone(UTC)
+            and (escalated_count == 0 or reassigned_count >= escalated_count)
+        ):
+            threshold_consumed = True
+        else:
+            for entry in task.get("human_continuation_approval_history") or []:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("status") or "").strip().lower() != "consumed":
+                    continue
+                entry_esc_count = _continuation_nonnegative_int(
+                    entry.get("review_churn_escalated_at_count")
+                )
+                entry_consumed_raw = str(entry.get("consumed_at") or "").strip()
+                entry_consumed_dt = (
+                    parse_timestamp(entry_consumed_raw) if entry_consumed_raw else None
+                )
+                if escalated_count > 0 and entry_esc_count == escalated_count:
+                    if (
+                        escalated_dt is None
+                        or entry_consumed_dt is None
+                        or entry_consumed_dt.astimezone(UTC) >= escalated_dt.astimezone(UTC)
+                    ):
+                        threshold_consumed = True
+                        break
+                elif (
+                    escalated_count == 0
+                    and escalated_dt is not None
+                    and entry_consumed_dt is not None
+                    and entry_consumed_dt.astimezone(UTC) >= escalated_dt.astimezone(UTC)
+                ):
+                    threshold_consumed = True
+                    break
+
+    threshold_active = has_threshold_marker and not threshold_consumed
+    no_alt_active = has_no_alt_marker and (
+        consumed_dt is None
+        or (blocked_dt is not None and consumed_dt.astimezone(UTC) < blocked_dt.astimezone(UTC))
+    )
+    if threshold_active or no_alt_active:
+        return True, None
+    return False, "review-churn escalation has already been consumed"
+
+
+def continuation_approval_gate_error(
+    task: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+) -> str | None:
     """Return why a task is not eligible for Human/Ops continuation.
 
     Continuation approval is deliberately narrower than a generic human gate:
@@ -693,23 +788,9 @@ def continuation_approval_gate_error(task: dict[str, Any]) -> str | None:
         if provenance_error:
             return provenance_error
     blocker_context = blocked_task_prose_context(task)
-    try:
-        churn_reassigned_count = max(0, int(task.get("review_churn_reassigned_at_count", 0) or 0))
-    except (TypeError, ValueError):
-        churn_reassigned_count = 0
-    try:
-        churn_escalated_count = max(
-            0, int(task.get("review_churn_escalated_at_count", 0) or 0)
-        )
-    except (TypeError, ValueError):
-        churn_escalated_count = 0
-    if not (
-        task.get("review_churn_escalated_at")
-        or churn_escalated_count
-        or churn_reassigned_count
-        or "review churn" in blocker_context
-    ):
-        return "task was not escalated by review churn"
+    is_active, active_error = _review_churn_escalation_is_active(task, state=state)
+    if not is_active:
+        return active_error
 
     hard_gate_markers = (
         "credential",
@@ -881,7 +962,7 @@ def continuation_approval_validation_error(
     state: dict[str, Any] | None = None,
 ) -> str | None:
     """Validate the immutable facts Supervisor needs before consuming approval."""
-    gate_error = continuation_approval_gate_error(task)
+    gate_error = continuation_approval_gate_error(task, state=state)
     if gate_error:
         return gate_error
     if not isinstance(approval, dict):
@@ -955,6 +1036,31 @@ def continuation_approval_validation_error(
                 raw_approval_version = approval.get("task_event_version")
                 if type(raw_approval_version) is int and entry["event_version"] > raw_approval_version:
                     return "approval covered_blocker_refs event_version exceeds task_event_version"
+    if isinstance(state, dict):
+        open_human_blockers = [
+            blocker
+            for blocker in (state.get("blockers") or [])
+            if isinstance(blocker, dict)
+            and str(blocker.get("task_id") or "").strip() == task_id
+            and str(blocker.get("status") or "").strip().lower() != "resolved"
+            and str(blocker.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
+        ]
+        if "covered_blocker_refs" in approval:
+            raw_covered = approval.get("covered_blocker_refs")
+            if isinstance(raw_covered, list) and len(raw_covered) == 1:
+                bound_blocker = _find_blocker_by_identity_ref(state, task_id, raw_covered[0])
+                if bound_blocker is None or not _is_continuation_eligible_blocker(
+                    task_id, bound_blocker
+                ):
+                    return "approval covered_blocker_refs does not match an open verifiable review_churn blocker"
+            elif isinstance(raw_covered, list) and len(raw_covered) == 0:
+                if open_human_blockers:
+                    return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
+        elif open_human_blockers and not any(
+            _is_continuation_eligible_blocker(task_id, blocker)
+            for blocker in open_human_blockers
+        ):
+            return "task has no open verifiable review_churn blocker for continuation"
     if "covered_reopen_refs" in approval:
         raw_reopens = approval.get("covered_reopen_refs")
         if not isinstance(raw_reopens, list):
@@ -1427,7 +1533,7 @@ def _is_continuation_eligible_blocker(task_id: str, blocker: Any) -> bool:
     if task_unresolved_human_or_independent_gate_reason(blocker):
         return False
     kind = str(blocker.get("kind") or "").strip().casefold()
-    return not kind or kind == "review_churn"
+    return kind == "review_churn"
 
 
 def _find_blocker_by_identity_ref(
@@ -1784,12 +1890,86 @@ def _waiting_for_is_non_worker(waiting_for: str) -> bool:
     )
 
 
+def _blocker_is_ordinary_worker_blocker(
+    blocker: Any,
+    *,
+    allow_dependency_kind: bool = False,
+) -> bool:
+    """Return True only for an open blocker waiting on a registered worker without independent gates."""
+    if not isinstance(blocker, dict):
+        return False
+    if str(blocker.get("status") or "").strip().lower() == "resolved":
+        return False
+    if task_unresolved_human_or_independent_gate_reason(blocker):
+        return False
+    kind = str(blocker.get("kind") or "").strip().casefold()
+    if kind and not (allow_dependency_kind and kind == "dependency"):
+        return False
+    blocker_wait = str(blocker.get("waiting_for") or "").strip()
+    return bool(blocker_wait) and not _waiting_for_is_non_worker(blocker_wait)
+
+
+def waiting_for_is_historical_resolved_pointer(
+    task: dict[str, Any] | None,
+    state: dict[str, Any] | None,
+) -> bool:
+    """Return True only when ``task['waiting_for']`` is strictly a stale historical pointer.
+
+    Requires readable board state, a non-blocked active review lifecycle status,
+    zero active gates/continuation approvals/open blockers/pending non-worker
+    handoffs, and at least one matching resolved blocker record for the task.
+    """
+    if not isinstance(task, dict) or not isinstance(state, dict):
+        return False
+    task_status = str(task.get("status") or "").strip().lower()
+    if task_status not in {"in_progress", "review", "review_approved"}:
+        return False
+    waiting_for = str(task.get("waiting_for") or "").strip()
+    task_id = str(task.get("id") or "").strip()
+    if not waiting_for or not task_id:
+        return False
+    if task_unresolved_human_or_independent_gate_reason(task):
+        return False
+    if task.get("human_continuation_approval") is not None:
+        return False
+
+    canonical_wait = canonical_agent_name(waiting_for)
+    folded_wait = waiting_for.casefold()
+    has_matching_resolved_blocker = False
+    for blocker in state.get("blockers") or []:
+        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+            continue
+        if str(blocker.get("status") or "").strip().lower() != "resolved":
+            return False
+        blocker_wait = str(blocker.get("waiting_for") or "").strip()
+        if not blocker_wait:
+            if str(blocker.get("resolved_at") or "").strip():
+                has_matching_resolved_blocker = True
+        elif (
+            canonical_agent_name(blocker_wait) == canonical_wait
+            or blocker_wait.casefold() == folded_wait
+        ):
+            has_matching_resolved_blocker = True
+    if not has_matching_resolved_blocker:
+        return False
+
+    for handoff in state.get("handoffs") or []:
+        if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
+            continue
+        if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
+            continue
+        target = canonical_agent_name(handoff.get("to"))
+        if target in NON_WORKER_ACTORS:
+            return False
+    return True
+
+
 def task_unresolved_board_obligation_reason(
     task: dict[str, Any] | None,
     *,
     state: dict[str, Any] | None = None,
-    allow_historical_resolved_waiting_for: bool = False,
     allow_worker_blockers: bool = False,
+    allow_dependency_blockers: bool = False,
 ) -> str | None:
     """Return why a task carries an unresolved gate, continuation, blocker, wait, or handoff.
 
@@ -1808,19 +1988,17 @@ def task_unresolved_board_obligation_reason(
     if task.get("human_continuation_approval") is not None:
         return "pending human continuation approval"
     task_id = str(task.get("id") or "").strip()
+    has_open_ordinary_worker_blocker = False
     if isinstance(state, dict) and task_id:
         for blocker in state.get("blockers") or []:
             if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
                 continue
             if str(blocker.get("status") or "").strip().lower() == "resolved":
                 continue
-            blocker_wait = str(blocker.get("waiting_for") or "").strip()
-            if (
-                allow_worker_blockers
-                and blocker_wait
-                and not _waiting_for_is_non_worker(blocker_wait)
-                and not task_unresolved_human_or_independent_gate_reason(blocker)
+            if allow_worker_blockers and _blocker_is_ordinary_worker_blocker(
+                blocker, allow_dependency_kind=allow_dependency_blockers
             ):
+                has_open_ordinary_worker_blocker = True
                 continue
             return f"open blocker waiting for {blocker.get('waiting_for') or 'decision'}"
         for handoff in state.get("handoffs") or []:
@@ -1833,10 +2011,13 @@ def task_unresolved_board_obligation_reason(
                 return f"pending handoff to {target}"
     waiting_for = str(task.get("waiting_for") or "").strip()
     if waiting_for and _waiting_for_is_non_worker(waiting_for):
-        if not (allow_historical_resolved_waiting_for and task_status == "in_progress"):
+        if not waiting_for_is_historical_resolved_pointer(task, state):
             return f"waiting for {canonical_agent_name(waiting_for) or waiting_for}"
-    if task_status == "blocked" and not allow_worker_blockers:
-        return f"task is currently blocked (waiting for {waiting_for or 'unspecified'})"
+    if task_status == "blocked":
+        if not allow_worker_blockers:
+            return f"task is currently blocked (waiting for {waiting_for or 'unspecified'})"
+        if not waiting_for and not has_open_ordinary_worker_blocker:
+            return "task is currently blocked (waiting for unspecified)"
     return None
 
 
@@ -7499,25 +7680,27 @@ def resolve_worker_only_blockers(
     task_id: str,
     *,
     timestamp: str | None = None,
+    allow_dependency_kind: bool = False,
+    resolution_ref: str | None = None,
 ) -> None:
     """Resolve only open worker-targeted blockers without independent gates.
 
-    Used exclusively by ``command_supersede`` after the board obligation guard
-    has already passed with ``allow_worker_blockers=True``.
+    Used by ``command_start`` (ordinary worker blockers only) and
+    ``command_supersede`` (ordinary and dependency worker blockers) after the
+    shared board obligation guard has already passed.
     """
     resolved_at = timestamp or iso_now()
     for blocker in state.get("blockers", []) or []:
         if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
             continue
-        if str(blocker.get("status") or "").strip().lower() == "resolved":
-            continue
-        blocker_wait = str(blocker.get("waiting_for") or "").strip()
-        if not blocker_wait or _waiting_for_is_non_worker(blocker_wait):
-            continue
-        if task_unresolved_human_or_independent_gate_reason(blocker):
+        if not _blocker_is_ordinary_worker_blocker(
+            blocker, allow_dependency_kind=allow_dependency_kind
+        ):
             continue
         blocker["status"] = "resolved"
         blocker["resolved_at"] = resolved_at
+        if resolution_ref:
+            blocker["resolution_ref"] = resolution_ref
 
 
 # Replaced by an assignment while its holder, or a merge_group recovery, still
@@ -9742,13 +9925,19 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if not task_actor_may_execute(task, actor):
         raise SystemExit(f"Only the owner ({task.get('owner')}) can start {task_id}")
-    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
+    obligation_reason = task_unresolved_board_obligation_reason(
+        task, state=state, allow_worker_blockers=True
+    )
     if obligation_reason:
         raise SystemExit(
             f"Cannot start {task_id}: unresolved obligation ({obligation_reason}). "
             "Resolve the obligation via its authorized actor before starting."
         )
     timestamp = iso_now()
+    resolve_worker_only_blockers(
+        state, task_id, timestamp=timestamp, resolution_ref=f"start:{actor}"
+    )
+    task.pop("waiting_for", None)
     task["status"] = "in_progress"
     task["last_update"] = timestamp
     task["next"] = message
@@ -9926,7 +10115,20 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
-    gate_error = continuation_approval_gate_error(task)
+    if str(task.get("status") or "").strip().lower() != "blocked":
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: task is not blocked. No approval was recorded."
+        )
+    if str(task.get("waiting_for") or "").strip().casefold() not in {"human/ops", "human", "ops"}:
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: task is not waiting for Human/Ops. No approval was recorded."
+        )
+    explicit_nonce = str(positional[3]).strip() if len(positional) == 4 else ""
+    if explicit_nonce and not _continuation_approval_nonce_is_valid(explicit_nonce):
+        raise SystemExit("Continuation approval nonce is missing or malformed")
+    if explicit_nonce and _continuation_approval_nonce_in_use(state, explicit_nonce):
+        raise SystemExit("Continuation approval nonce has already been used; choose a new nonce")
+    gate_error = continuation_approval_gate_error(task, state=state)
     if gate_error:
         raise SystemExit(
             f"Cannot issue continuation approval for {task_id}: {gate_error}. No approval was recorded."
@@ -9949,10 +10151,21 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
             "Continuation approval expires-at must be a future timezone-aware timestamp"
         )
 
-    eligible_open = [
+    open_human_blockers = [
         blocker
         for blocker in (state.get("blockers") or [])
+        if isinstance(blocker, dict)
+        and str(blocker.get("task_id") or "").strip() == task_id
+        and str(blocker.get("status") or "").strip().lower() != "resolved"
+        and str(blocker.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
+    ]
+    eligible_open = [
+        blocker
+        for blocker in open_human_blockers
         if _is_continuation_eligible_blocker(task_id, blocker)
+    ]
+    unverified_open = [
+        blocker for blocker in open_human_blockers if blocker not in eligible_open
     ]
     selected_blocker: dict[str, Any] | None = None
     if target_v1 is not None:
@@ -9970,7 +10183,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         ]
         if len(matches) != 1:
             raise SystemExit(
-                f"Cannot issue continuation approval for {task_id}: target blocker {target_event_id}:v{target_version} must match exactly one open eligible Human/Ops blocker. No approval was recorded."
+                f"Cannot issue continuation approval for {task_id}: target blocker {target_event_id}:v{target_version} must match exactly one open verifiable review_churn Human/Ops blocker; escalate ambiguous or independent waits to Supervisor. No approval was recorded."
             )
         selected_blocker = matches[0]
         covered_blocker_refs = [_blocker_identity_ref(task_id, selected_blocker)]
@@ -9982,11 +10195,15 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         ]
         if len(matches) != 1:
             raise SystemExit(
-                f"Cannot issue continuation approval for {task_id}: target blocker fingerprint must match exactly one open eligible Human/Ops blocker. No approval was recorded."
+                f"Cannot issue continuation approval for {task_id}: target blocker fingerprint must match exactly one open verifiable review_churn Human/Ops blocker; escalate ambiguous or independent waits to Supervisor. No approval was recorded."
             )
         selected_blocker = matches[0]
         covered_blocker_refs = [_blocker_identity_ref(task_id, selected_blocker)]
     elif len(eligible_open) == 0:
+        if unverified_open:
+            raise SystemExit(
+                f"Cannot issue continuation approval for {task_id}: {len(unverified_open)} open Human/Ops blocker(s) lack verifiable review_churn event linkage; escalate to Supervisor. No approval was recorded."
+            )
         covered_blocker_refs = []
     elif len(eligible_open) == 1:
         selected_blocker = eligible_open[0]
@@ -10479,9 +10696,12 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
             f"Cannot reopen {task_id}: unresolved obligation ({obligation_reason}). "
             "Resolve the obligation via its authorized actor before reopening."
         )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
 
     timestamp = iso_now()
     task["status"] = "in_progress"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("approved_head", None)
@@ -10909,14 +11129,13 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
     reviewer = canonical_agent_name(task.get("reviewer"))
     if not reviewer:
         raise SystemExit(f"{task_id} has no assigned reviewer")
-    obligation_reason = task_unresolved_board_obligation_reason(
-        task, state=state, allow_historical_resolved_waiting_for=True
-    )
+    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
     if obligation_reason:
         raise SystemExit(
             f"Cannot submit {task_id} for review: {obligation_reason}. "
             "Resolve the obligation via its authorized actor before submitting for review."
         )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
 
     submission = review_submission_for_task(task, pr_number, actor=actor)
     # Who submitted is recorded here, at the one moment it is certain. It is the
@@ -11012,6 +11231,8 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
 
     timestamp = iso_now()
     task["status"] = "review"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
     task["review_submission"] = submission
@@ -11160,8 +11381,11 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
             f"Cannot hand off {task_id} for review: unresolved obligation ({obligation_reason}). "
             "Resolve the obligation via its authorized actor before handing off."
         )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
     timestamp = iso_now()
     task["status"] = "review"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("approved_head", None)
@@ -11200,8 +11424,11 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
             f"Cannot request re-review for {task_id}: unresolved obligation ({obligation_reason}). "
             "Resolve the obligation via its authorized actor before requesting re-review."
         )
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
     timestamp = iso_now()
     task["status"] = "review"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("approved_head", None)
@@ -11716,9 +11943,7 @@ def command_done_tooling(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Cannot finalize tooling task {task_id} from {task.get('status')}")
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", expected_head):
         raise SystemExit("Tooling closeout requires the exact immutable source SHA")
-    obligation_reason = task_unresolved_board_obligation_reason(
-        task, state=state, allow_historical_resolved_waiting_for=True
-    )
+    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
     if obligation_reason:
         raise SystemExit(
             f"Cannot finalize {task_id} to done: unresolved obligation ({obligation_reason})."
@@ -11757,9 +11982,7 @@ def command_done_tooling(state: dict[str, Any], args: list[str]) -> None:
     if scope["scope"] != "development_tooling":
         raise SystemExit("Product or mixed delivery requires the assigned product reviewer and normal done flow")
     guard_cross_repo_delivery_gate(state, task)
-    obligation_reason = task_unresolved_board_obligation_reason(
-        task, state=state, allow_historical_resolved_waiting_for=True
-    )
+    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
     if obligation_reason:
         raise SystemExit(
             f"Cannot finalize {task_id} to done: unresolved obligation ({obligation_reason})."
@@ -11830,9 +12053,7 @@ def command_done(state: dict[str, Any], args: list[str]) -> None:
     # delivery. Evaluate all explicitly declared child/consumer PRs before any
     # closeout metadata or terminal mutation is recorded.
     guard_cross_repo_delivery_gate(state, task)
-    obligation_reason = task_unresolved_board_obligation_reason(
-        task, state=state, allow_historical_resolved_waiting_for=True
-    )
+    obligation_reason = task_unresolved_board_obligation_reason(task, state=state)
     if obligation_reason:
         raise SystemExit(
             f"Cannot finalize {task_id} to done: unresolved obligation ({obligation_reason})."
@@ -11916,8 +12137,8 @@ def command_supersede(state: dict[str, Any], args: list[str]) -> None:
     obligation_reason = task_unresolved_board_obligation_reason(
         task,
         state=state,
-        allow_historical_resolved_waiting_for=True,
         allow_worker_blockers=True,
+        allow_dependency_blockers=True,
     )
     if obligation_reason:
         raise SystemExit(
@@ -11931,7 +12152,9 @@ def command_supersede(state: dict[str, Any], args: list[str]) -> None:
     if replacement_task_id:
         task["superseded_by"] = replacement_task_id
     task.pop("waiting_for", None)
-    resolve_worker_only_blockers(state, task_id, timestamp=timestamp)
+    resolve_worker_only_blockers(
+        state, task_id, timestamp=timestamp, allow_dependency_kind=True
+    )
     settle_transition_worker_handoffs(
         state,
         task_id,
@@ -12029,11 +12252,10 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
     # The same gate that refuses submission refuses the signature: a human or
     # independent gate raised while the task sat in review is not cleared by an
     # automated reviewer approving the head.
-    gate_reason = task_unresolved_board_obligation_reason(
-        task, state=state, allow_historical_resolved_waiting_for=True
-    )
+    gate_reason = task_unresolved_board_obligation_reason(task, state=state)
     if gate_reason:
         raise SystemExit(f"Cannot approve task {task_id}: {gate_reason}. No approval was recorded.")
+    clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(task, state)
 
     # B20: the approved head is the whole basis of the post-review freeze.
     # command_done and both supervisor dispatch gates are guarded by
@@ -12117,6 +12339,8 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
                              "If CI finished, re-check the result before approve or reopen.")
         timestamp = iso_now()
         task["pre_review"] = {"binding": binding, "message": message, "at": timestamp}
+        if clear_historical_waiting_for:
+            task.pop("waiting_for", None)
         task["last_update"] = timestamp
         append_log({"ts": timestamp, "agent": actor, "type": "pre_review", "task_id": task_id,
                     "head": approved_sha, "message": message})
@@ -12130,6 +12354,8 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
 
     timestamp = iso_now()
     task["status"] = "review_approved"
+    if clear_historical_waiting_for:
+        task.pop("waiting_for", None)
     task["last_update"] = timestamp
     task["next"] = message
     task.pop("last_reopened_by", None)
