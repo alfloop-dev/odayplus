@@ -2757,18 +2757,27 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                     self.assertEqual(by_to["Claude"], "done")
 
     def test_native_retarget_unapproved_legacy_review_and_first_request_before_submission(self) -> None:
-        for initial in ("legacy_review", "no_candidate"):
+        for initial in ("legacy_review", "legacy_request", "no_candidate"):
             for independent in (False, True):
                 for missing_evidence in (False, True):
                     with self.subTest(initial=initial, independent=independent, missing=missing_evidence), tempfile.TemporaryDirectory() as directory:
                         board, logs = legacy_review_receipt("submit_review")
                         board["agents"] = copy.deepcopy(self.state["agents"])
                         task = board["tasks"][0]
-                        if initial == "no_candidate":
+                        if initial in {"no_candidate", "legacy_request"}:
                             task.pop("review_submission")
-                            task.update(status="in_progress")
+                            task.update(status="in_progress" if initial == "no_candidate" else "review")
                             board["handoffs"] = []
                             logs = logs[:1]
+                            if initial == "legacy_request":
+                                # Pre-stamp native re_review output: no PR was
+                                # ever published; exact roles/event still matter.
+                                board["handoffs"] = [{"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
+                                                      "status": "pending", "message": "Request before publication",
+                                                      "created_at": "2026-12-20T12:00:01Z"}]
+                                if not missing_evidence:
+                                    logs.append({"task_id": "EVENT-1", "agent": "Antigravity", "type": "re_review",
+                                                 "ts": "2026-12-20T12:00:01Z", "message": "Request before publication"})
                         elif missing_evidence:
                             logs = logs[:1]
                         log_file = Path(directory) / "ai-activity-log.jsonl"
@@ -2781,7 +2790,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         ):
                             if initial == "no_candidate":
                                 ai_status.command_re_review(board, ["EVENT-1", "Review requested before publication"])
-                            else:
+                            elif initial == "legacy_review":
                                 ai_status.command_retarget_branch(board, ["EVENT-1", "task/EVENT-1-new", "Use replacement"])
                             if independent:
                                 board["handoffs"].append({"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
@@ -2789,7 +2798,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             fresh = {**LEGACY_REVIEW_SUBMISSION, "remote_sha": "c" * 40, "source_head": "c" * 40,
                                      "branch": task["branch"], "pr_number": 1954, "pr_url": "https://example.invalid/pr/1954"}
                             with mock.patch.object(ai_status, "review_submission_for_task", return_value=fresh) as verify:
-                                if independent or (initial == "legacy_review" and missing_evidence):
+                                if independent or (initial in {"legacy_review", "legacy_request"} and missing_evidence):
                                     before = copy.deepcopy(board)
                                     with self.assertRaises(SystemExit):
                                         ai_status.command_submit_review(board, ["EVENT-1", "1954", "Published candidate"])
@@ -2807,7 +2816,9 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             with self.subTest(independent=independent), tempfile.TemporaryDirectory() as directory:
                 board = copy.deepcopy(self.state)
                 task = board["tasks"][0]
-                task.update(owner="Human/Ops", reviewer="Claude")
+                task.update(owner="Human/Ops", reviewer="Claude", branch="task/REG-002", pr_number=123,
+                            pr_url="https://example.invalid/pr/123")
+                task["review_submission"]["pr_url"] = task["pr_url"]
                 task["review_submission"]["submitted_by"] = "Human/Ops"
                 task["review_submission"]["source_authors"] = ["Human/Ops"]
                 board["handoffs"] = []
@@ -2822,6 +2833,16 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                     ai_status.command_approve(board, ["REG-002", "Independent reviewer approved"])
                     formal = board["handoffs"][-1]
                     self.assertEqual(formal["to"], "Human/Ops")
+                    for field in ("remote_sha", "pr_number", "branch", "base_branch", "submitted_by", "source_authors"):
+                        altered = copy.deepcopy(board)
+                        altered["handoffs"][-1]["review_candidate"][field] = "unrelated"
+                        self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(altered["tasks"][0], state=altered))
+                    if not independent:
+                        rereview = copy.deepcopy(board)
+                        with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}):
+                            ai_status.command_re_review(rereview, ["REG-002", "Review same candidate again"])
+                        self.assertEqual(rereview["handoffs"][0]["status"], "done")
+                        self.assertEqual(rereview["tasks"][0]["status"], "review")
                     if independent:
                         board["handoffs"].append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
                                                   "status": "pending", "message": "Separate operations approval"})
@@ -18174,6 +18195,53 @@ class TaskPrLookupScopeTests(unittest.TestCase):
                     ),
                     (None, "unknown"),
                 )
+
+    def test_ci_cache_is_scoped_to_resolved_repository_pr_and_full_candidate(self) -> None:
+        for change in ("pr", "sha", "branch", "base", "repository_slug", "repository_root"):
+            with self.subTest(change=change):
+                task = {"id": "CI-CANDIDATE", "pr_number": 6, "branch": "task/CI-CANDIDATE",
+                        "review_submission": {"pr_number": 6, "remote_sha": "a" * 40,
+                                              "branch": "task/CI-CANDIDATE", "base_branch": "dev"}}
+                binding = self._Binding("o/first", Path("/isolated/first"))
+                def response(state, task=task):
+                    sub = task["review_submission"]
+                    return {"state": "OPEN", "headRefOid": sub["remote_sha"], "headRefName": sub["branch"],
+                            "baseRefName": sub["base_branch"], "statusCheckRollup": [
+                                {"__typename": "StatusContext", "context": "ci", "state": state}]}
+                ai_status.clear_ai_status_caches()
+                with (
+                    mock.patch.object(ai_status, "status_runtime_config", return_value={}),
+                    mock.patch.object(ai_status, "resolve_task_repository", return_value=binding),
+                    mock.patch.object(ai_status, "run_gh_json_command", return_value=response("PENDING")) as gh,
+                ):
+                    def probe(task=task):
+                        sub = task["review_submission"]
+                        return ai_status.task_pr_ci_status(task["id"], task=task, expected_head=sub["remote_sha"],
+                                                           expected_branch=sub["branch"], expected_base=sub["base_branch"])
+                    self.assertEqual(probe(), ("OPEN", "pending"))
+                    self.assertEqual(probe(), ("OPEN", "pending"))
+                    self.assertEqual(gh.call_count, 1)
+                    if change == "pr":
+                        task["pr_number"] = task["review_submission"]["pr_number"] = 7
+                    elif change == "sha":
+                        task["review_submission"]["remote_sha"] = "c" * 40
+                    elif change == "branch":
+                        task["branch"] = task["review_submission"]["branch"] = "task/replacement"
+                    elif change == "base":
+                        task["review_submission"]["base_branch"] = "release"
+                    elif change == "repository_slug":
+                        binding.slug = "o/second"
+                    else:
+                        binding.root = Path("/isolated/second")
+                    gh.return_value = response("SUCCESS")
+                    self.assertEqual(probe(), ("OPEN", "success"))
+                    self.assertEqual(probe(), ("OPEN", "success"))
+                    self.assertEqual(gh.call_count, 2)
+                    args = gh.call_args.args[0]
+                    self.assertIn(str(task["pr_number"]), args)
+                    self.assertEqual(args[-2:], ["--repo", binding.slug])
+                    self.assertEqual(gh.call_args.kwargs["cwd"], binding.root)
+                ai_status.clear_ai_status_caches()
 
     def test_ci_status_asks_the_task_repository_by_pr_number_first(self) -> None:
         calls: list[list[str]] = []

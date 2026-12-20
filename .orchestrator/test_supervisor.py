@@ -8209,7 +8209,7 @@ class OrphanedQueueEventTests(unittest.TestCase):
             "owner": "Claude",
             "reviewer": "Codex",
             "status": "blocked",
-            "waiting_for": "Human/Ops",
+            "waiting_for": "Codex",
             "task_class": "implementation",
             "depends_on": [],
             **fields,
@@ -8303,7 +8303,7 @@ class OrphanedQueueEventTests(unittest.TestCase):
         for status in ("blocked", "todo", "in_progress"):
             with self.subTest(status=status):
                 (self.root / "activity-log.jsonl").write_text("", encoding="utf-8")
-                fields = {"waiting_for": "Human/Ops"} if status == "blocked" else {"waiting_for": None}
+                fields = {"waiting_for": "Codex"} if status == "blocked" else {"waiting_for": None}
                 event = self._queue_aged_resume(status=status, **fields)
                 board_before = (self.root / "ai-status.json").read_bytes()
                 state = self._load_state()
@@ -8358,6 +8358,7 @@ class OrphanedQueueEventTests(unittest.TestCase):
             "owner_and_reviewer_swapped": {"owner": "Codex", "reviewer": "Claude"},
             "human_gate_class": {"task_class": "human_gate"},
             "human_required_roles": {"human_required_roles": ["owner"]},
+            "current_human_wait": {"waiting_for": "Human/Ops"},
             "pending_human_gate": {"gate_status": "pending_human_approval"},
             "non_dispatchable": {"non_dispatchable": True},
             "human_owner": {"owner": "Human/Ops"},
@@ -8456,6 +8457,7 @@ class OrphanedQueueEventTests(unittest.TestCase):
             "deleted": (),
             "owner_moved": (self._resume_task(owner="Codex2"),),
             "dependency_added": (self._resume_task(depends_on=["T-UPSTREAM"]), upstream),
+            "current_human_wait": (self._resume_task(waiting_for="Human/Ops"),),
             "pending_human_gate": (self._resume_task(gate_status="pending_human_approval"),),
             "non_dispatchable": (self._resume_task(non_dispatchable=True),),
             "terminal": (self._resume_task(status="done"),),
@@ -13723,6 +13725,44 @@ class WorkerReassignmentTests(unittest.TestCase):
                     ]
                     self.assertEqual(len(waits), 2)
 
+    def test_native_consumed_permit_does_not_authorize_new_wait_or_owner_notification(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack, Path(directory), status="blocked", waiting_for="Human/Ops", review_reopen_count=6,
+                review_churn_escalated_at_count=6, review_churn_escalated_at="2026-08-30T00:00:00Z",
+                review_reopen_history=[{"event_schema_version": 1, "event_id": "f" * 32, "event_version": 3,
+                                       "count": 6, "at": "2026-08-29T00:00:00Z", "by": "Claude",
+                                       "owner": "Antigravity", "is_churn": True, "message": "Original finding"}],
+                task_event_version=3,
+            )
+            config["paths"]["state_file"] = str(Path(directory) / "state.json")
+            self._native("Human/Ops", "approve_continuation", "EVENT-1", "One continuation",
+                         "2099-01-01T00:00:00Z", "native-notification-single-use")
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+            board = self._native("Antigravity", "blocker", "EVENT-1", "New independent approval", "Human/Ops")
+            task = board["tasks"][0]
+            self.assertEqual(task["human_continuation_approval_history"][-1]["status"], "consumed")
+            for actor, role in (("Antigravity", "owner"), ("Antigravity", "helper"),
+                                ("Codex", "helper"), ("Codex", "owner"), ("Claude", "reviewer")):
+                self.assertFalse(supervisor.agent_can_take_task(config, actor, task, role=role, status=board))
+            self.assertEqual(self._tick(config, state), [])
+            self.assertTrue(github_bus.queue_resume_for_task(config, task))
+            events = supervisor.load_event_queue(config)
+            self.assertEqual(len(events), 1)
+            self.assertIsNotNone(supervisor.owner_notification_block_reason(config, events[0], {"EVENT-1": task}))
+            with mock.patch.object(supervisor, "start_worker_for_request") as start:
+                supervisor.process_queue(config, state, provider_report={})
+                start.assert_not_called()
+            record = state["queue"]["events"][events[0]["event_id"]]
+            self.assertEqual((record["status"], record.get("attempt_count", 0)), ("completed", 0))
+            self.assertEqual(state["workers"], {})
+            self.assertEqual(json.loads(path.read_text())["blockers"], board["blockers"])
+            self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+            with self.assertRaises(SystemExit):
+                self._native("Human/Ops", "approve_continuation", "EVENT-1", "Cannot reuse old authorization",
+                             "2099-01-01T00:00:00Z", "native-notification-single-use")
+
     def test_note_after_consumed_continuation_survives_progress_and_log_rotation(self) -> None:
         for rotate in (False, True):
             with (
@@ -14733,9 +14773,9 @@ class WorkerReassignmentTests(unittest.TestCase):
             ]
             path.write_text(json.dumps(board))
 
-            def _real_sync_pipeline(_cfg: dict[str, Any]) -> bool:
-                real_sync_all(ai_status.load_state())
-                return True
+            def _real_sync_pipeline(_cfg: dict[str, Any], *, review_gate_task_id=None) -> bool:
+                args = ["--review-gate-task", review_gate_task_id] if review_gate_task_id else []
+                return ai_status.main(["ai_status.py", "sync", *args]) == 0
 
             stack.enter_context(mock.patch.object(ai_status, "sync_all", side_effect=real_sync_all))
             stack.enter_context(mock.patch.object(ai_status, "write_current_work"))
@@ -14894,9 +14934,9 @@ class WorkerReassignmentTests(unittest.TestCase):
                 review_churn_reassigned_at_count=2,
             )
 
-            def _real_sync_pipeline(_cfg: dict[str, Any]) -> bool:
-                real_sync_all(ai_status.load_state())
-                return True
+            def _real_sync_pipeline(_cfg: dict[str, Any], *, review_gate_task_id=None) -> bool:
+                args = ["--review-gate-task", review_gate_task_id] if review_gate_task_id else []
+                return ai_status.main(["ai_status.py", "sync", *args]) == 0
 
             stack.enter_context(mock.patch.object(ai_status, "sync_all", side_effect=real_sync_all))
             stack.enter_context(mock.patch.object(ai_status, "write_current_work"))
@@ -21806,7 +21846,7 @@ class WorkerReassignmentTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", ci_status)))
                     # Exercise the mandatory CI-repair refusal, not a failed CAS.
                     syncs = []
-                    def sync(_cfg, *, review_gate_task_id=None):
+                    def sync(_cfg, *, review_gate_task_id=None, syncs=syncs):
                         syncs.append(review_gate_task_id)
                         args = ["--review-gate-task", review_gate_task_id] if review_gate_task_id else []
                         return ai_status.main(["ai_status.py", "sync", *args]) == 0
@@ -21823,6 +21863,29 @@ class WorkerReassignmentTests(unittest.TestCase):
                     self.assertEqual(held["handoffs"], board["handoffs"])
                     if ci_status == "pending":
                         self.assertIn("EVENT-1", syncs)
+
+    def test_finalize_ci_repair_transaction_failure_still_stops_tick(self) -> None:
+        for ci in ("failure", "pending"):
+            with self.subTest(ci=ci), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                submission = {"pr_number": 1950, "branch": "task/EVENT-1", "base_branch": "dev", "remote_sha": "a" * 40}
+                config, path, state = self._enter_event_harness(
+                    stack, Path(directory), status="review_approved", approved_head="a" * 40,
+                    pr_number=1950, review_submission=submission, ci_pending_since_ts=1,
+                    ci_pending_candidate={"repository": "o/r", "pr_number": 1950, "head": "a" * 40,
+                                          "branch": "task/EVENT-1", "base": "dev"},
+                )
+                config["ready_dispatcher"]["helper_execution_lease"] = {"enabled": False}
+                board = json.loads(path.read_text())
+                board["tasks"].append({"id": "READY-2", "status": "todo", "owner": "Claude", "reviewer": "Codex"})
+                path.write_text(json.dumps(board))
+                stack.enter_context(mock.patch.object(ai_status, "resolve_task_checkout_sha", return_value="a" * 40))
+                stack.enter_context(mock.patch.object(ai_status, "task_repository_slug_safe", return_value="o/r"))
+                stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", ci)))
+                stack.enter_context(mock.patch.object(supervisor, "reassert_approved_review_gate_if_due", return_value=False))
+                commit = stack.enter_context(mock.patch.object(supervisor, "commit_canonical_task_transition", return_value=False))
+                self.assertEqual(self._tick(config, state, times=1), [])
+                commit.assert_called_once()
+                self.assertEqual(json.loads(path.read_text()), board)
 
     def test_real_ci_probe_candidate_replacement_isolated_across_ticks(self) -> None:
         """Only GitHub responses are faked: A's cached probe must not time/repair B."""
@@ -21859,7 +21922,8 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self._native("Human/Ops", "approve", "EVENT-1", "Approved A")
                 ai_status.clear_ai_status_caches()
                 replaced = {}
-                def query(_args, **_kwargs):
+                def query(_args, *, replaced=replaced, gh=gh, remote=remote, checkout=checkout,
+                          receipt=receipt, response=response, **_kwargs):
                     if not replaced:
                         # Return A after the real writer committed and approved B.
                         gh.side_effect = None
@@ -27707,16 +27771,25 @@ class ReviewHeadFreezeTests(unittest.TestCase):
         self.assertFalse(dispatched)
         self.assertIn("ci_pending_since_ts", task)
         self.assertNotIn("ci_pending_timeout", [e["type"] for e in logged])
+        candidate = deepcopy(task["ci_pending_candidate"])
+
+        # Unbound legacy timestamps do not prove this candidate timed out.
+        task = _task(ci_pending_since_ts=1)
+        _, logged, queue = self._run_finalize_dispatch_capturing_signals(config, task, head=approved, ci="pending")
+        queue.assert_not_called()
+        self.assertEqual(task["status"], "review_approved")
+        self.assertGreater(task["ci_pending_since_ts"], 1)
+        self.assertNotIn("ci_repair_requeued", [e["type"] for e in logged])
 
         # Still inside the 30-minute window: still no escalation.
-        task = _task(ci_pending_since_ts=datetime.now(UTC).timestamp() - 60)
+        task = _task(ci_pending_candidate=candidate, ci_pending_since_ts=datetime.now(UTC).timestamp() - 60)
         _, logged, _ = self._run_finalize_dispatch_capturing_signals(
             config, task, head=approved, ci="pending"
         )
         self.assertNotIn("ci_pending_timeout", [e["type"] for e in logged])
 
         # Past 1800s: requeue the owner exactly once for a CI refresh.
-        task = _task(ci_pending_since_ts=datetime.now(UTC).timestamp() - 2000)
+        task = _task(ci_pending_candidate=candidate, ci_pending_since_ts=datetime.now(UTC).timestamp() - 2000)
         dispatched, logged, mock_queue = self._run_finalize_dispatch_capturing_signals(
             config, task, head=approved, ci="pending"
         )

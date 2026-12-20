@@ -3101,14 +3101,13 @@ def _handoff_is_legacy_review_submission_handoff(
     if not isinstance(handoff.get("message"), str):
         return False
     submission = task.get("review_submission")
-    if not isinstance(submission, dict):
-        return False
-    raw_branch = submission.get("branch")
-    raw_base = submission.get("base_branch")
-    if not isinstance(raw_branch, str) or not raw_branch.strip():
-        return False
-    if not isinstance(raw_base, str) or not raw_base.strip():
-        return False
+    if isinstance(submission, dict):
+        raw_branch = submission.get("branch")
+        raw_base = submission.get("base_branch")
+        if not isinstance(raw_branch, str) or not raw_branch.strip():
+            return False
+        if not isinstance(raw_base, str) or not raw_base.strip():
+            return False
     task_id = str(task.get("id") or "").strip()
     if not task_id:
         return False
@@ -3123,6 +3122,12 @@ def _handoff_is_legacy_review_submission_handoff(
         for other in handoffs
     )
     if alike != 1:
+        return False
+    if submission is None:
+        # A proven native re_review request before any verified publication is
+        # not an independent sign-off. It conveys no candidate/approval at all.
+        return sent == [{}]
+    if not isinstance(submission, dict):
         return False
     for field in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS:
         if sent[0].get(field) != submission.get(field):
@@ -3159,11 +3164,11 @@ def _handoff_is_designated_reviewer_submission_handoff(
     if canonical_agent_name(handoff.get("to")) != reviewer:
         return False
     submission = task.get("review_submission")
-    if not isinstance(submission, dict):
+    if submission is not None and not isinstance(submission, dict):
         return False
-    submitted_sha = str(submission.get("remote_sha") or "").strip()
-    pr_number = submission.get("pr_number")
-    if (
+    submitted_sha = str((submission or {}).get("remote_sha") or "").strip()
+    pr_number = (submission or {}).get("pr_number")
+    if submission is not None and (
         not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", submitted_sha)
         or isinstance(pr_number, bool)
         or not isinstance(pr_number, int)
@@ -3171,7 +3176,7 @@ def _handoff_is_designated_reviewer_submission_handoff(
     ):
         return False
     owner = canonical_agent_name(task.get("owner"))
-    submitted_by = canonical_agent_name(submission.get("submitted_by"))
+    submitted_by = canonical_agent_name((submission or {}).get("submitted_by"))
     allowed_senders = {agent for agent in (owner, submitted_by) if agent}
     handoff_from = canonical_agent_name(handoff.get("from"))
     if not handoff_from or handoff_from not in allowed_senders or handoff_from == reviewer:
@@ -3188,7 +3193,8 @@ def _handoff_is_designated_reviewer_submission_handoff(
     if any(field in handoff for field in _REVIEW_HANDOFF_STAMP_FIELDS):
         handoff_pr = handoff.get("pr_number")
         return (
-            handoff.get("handoff_kind") == "review_submission"
+            submission is not None
+            and handoff.get("handoff_kind") == "review_submission"
             and str(handoff.get("submission_sha") or "").strip() == submitted_sha
             and not isinstance(handoff_pr, bool)
             and handoff_pr == pr_number
@@ -3266,9 +3272,14 @@ def _handoff_is_review_finalize_handoff(
     head = task.get("approved_head") if require_active_approval else task.get("last_approved_head")
     reviewer = canonical_agent_name(task.get("reviewer"))
     owner = canonical_agent_name(task.get("owner"))
+    pr_number = submission.get("pr_number")
     return bool(
         head and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", str(head))
-        and head == task.get("last_approved_head") == submission.get("remote_sha")
+        and head == task.get("last_approved_head") == submission.get("remote_sha") == submission.get("source_head")
+        and isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0
+        and all(isinstance(submission.get(key), str) and submission[key].strip()
+                for key in ("branch", "base_branch", "pr_url", "source_base", "submitted_by"))
+        and submission.get("source_authors")
         and reviewer and reviewer != owner
         and reviewer == canonical_agent_name(task.get("last_approved_by"))
         and handoff.get("task_id") == task.get("id")
@@ -3282,7 +3293,7 @@ def _handoff_is_review_finalize_handoff(
         and handoff.get("review_candidate") == {
             key: submission.get(key) for key in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS
         }
-        and all(task.get(key) == submission.get(key) for key in ("branch", "pr_number", "pr_url") if key in task)
+        and all(task.get(key) == submission.get(key) for key in ("branch", "pr_number", "pr_url"))
     )
 
 
@@ -10725,7 +10736,7 @@ def _matching_review_handoff_events(
     """
     task_id = str(task.get("id") or "")
     submission = task.get("review_submission")
-    if not isinstance(submission, dict) or handoff.get("reason"):
+    if (submission is not None and not isinstance(submission, dict)) or handoff.get("reason"):
         return []
     sender, target = handoff.get("from"), handoff.get("to")
     created = parse_timestamp(handoff.get("created_at"))
@@ -10769,7 +10780,7 @@ def _matching_review_handoff_events(
             anchor = None
             if (
                 not duplicate
-                and isinstance(source, dict)
+                and isinstance(source, dict) and isinstance(submission, dict)
                 and not entry.get("merge_group_recovery_publication")
                 and all(source.get(field) == submission.get(field) for field in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS)
                 and entry.get("agent") == source.get("submitted_by")
@@ -10779,7 +10790,8 @@ def _matching_review_handoff_events(
             ):
                 anchor = source
         elif kind in {"handoff", "re_review"} and timestamp == created:
-            if anchor is None or (owner, reviewer) != (sender, target):
+            unpublished_request = kind == "re_review" and submission is None and not seen_submissions
+            if (anchor is None and not unpublished_request) or (owner, reviewer) != (sender, target):
                 continue
             actor = entry.get("agent")
             if kind == "handoff":
@@ -10789,7 +10801,7 @@ def _matching_review_handoff_events(
                 # reviewer (not the sender) invoked the native command.
                 delivered = actor in {owner, reviewer} and entry.get("message") == handoff.get("message")
             if delivered:
-                matches.append(anchor)
+                matches.append({} if unpublished_request else anchor)
     return matches
 
 

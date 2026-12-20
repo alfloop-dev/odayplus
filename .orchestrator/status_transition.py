@@ -879,6 +879,7 @@ def requeue_task_for_ci_repair(
     message: str,
     clear_approval: bool,
     requeued_head: str | None = None,
+    requeued_candidate: dict[str, Any] | None = None,
     now_ts: float | None = None,
     allow_conflicted_review: bool = False,
     allow_failed_ci_review: bool = False,
@@ -931,6 +932,8 @@ def requeue_task_for_ci_repair(
     )
     if requeued_head is not None:
         task["ci_repair_requeued_head"] = requeued_head
+    if requeued_candidate is not None:
+        task["ci_repair_requeued_candidate"] = dict(requeued_candidate)
     stale_route = None
     if clear_approval:
         task.pop("approved_head", None)

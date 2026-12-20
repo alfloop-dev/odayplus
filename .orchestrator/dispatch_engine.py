@@ -4059,7 +4059,7 @@ def dispatch_ready_tasks(
                                     )
                                 except (TypeError, ValueError):
                                     retry_due = True
-                                if task.get("ci_repair_requeued_head") != approved_key or retry_due:
+                                if task.get("ci_repair_requeued_candidate") != candidate or retry_due:
                                     msg = (
                                         f"CI status for task {task_id} has been pending for over 30 minutes; "
                                         "owner requeued to refresh CI automatically."
@@ -4071,6 +4071,7 @@ def dispatch_ready_tasks(
                                         message=msg,
                                         clear_approval=False,
                                         requeued_head=approved_key,
+                                        requeued_candidate=candidate,
                                         now_ts=now_ts,
                                     ):
                                         return changed
