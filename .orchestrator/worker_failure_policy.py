@@ -3677,6 +3677,7 @@ def _task_active_board_obligations(
     status: dict[str, Any] | None = None,
     allow_worker_dependency_blocker: bool = False,
     ignore_orchestrator_event_ref: tuple[str, str, int] | None = None,
+    ignore_designated_review_handoff_for: str | None = None,
 ) -> tuple[bool, bool]:
     if not isinstance(task, dict):
         return False, False
@@ -3709,8 +3710,16 @@ def _task_active_board_obligations(
         for blocker in (board.get("blockers") or [])
         if isinstance(blocker, dict)
     )
+    designated_review_handoffs = (
+        runtime_ai_status._designated_reviewer_submission_handoffs(
+            task, board, acting_reviewer=ignore_designated_review_handoff_for
+        )
+        if ignore_designated_review_handoff_for
+        else []
+    )
     has_pending_non_worker_handoff = any(
         str(handoff.get("task_id") or "").strip() == task_id
+        and handoff not in designated_review_handoffs
         and str(handoff.get("status") or "").strip().lower()
         not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
         and not (
@@ -3963,6 +3972,9 @@ def reassign_tasks_after_review_churn(
                     task,
                     status=status,
                     ignore_orchestrator_event_ref=event_ref_key,
+                    # The normal review delivery is not an independent wait:
+                    # preserve it while handing the new note to Orchestrator.
+                    ignore_designated_review_handoff_for=reviewer if is_review_state else None,
                 )
             ):
                 break

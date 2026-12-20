@@ -10672,6 +10672,10 @@ def _matching_review_handoff_events(
     if created is None:
         return []
     matches = _matching_review_submission_events(task_id, handoff, logs)
+    if matches:
+        # submit_review itself records both the recipient and full candidate;
+        # unlike the other old writers it needs no reconstructed role snapshot.
+        return matches
     owner = reviewer = None
     anchor: dict[str, Any] | None = None
     previous_ts: datetime | None = None
@@ -14038,6 +14042,14 @@ def _record_review(state: dict[str, Any], args: list[str], *, preliminary_head: 
 
 
 def command_sync(state: dict[str, Any], _args: list[str]) -> None:
+    if _args:
+        if len(_args) != 2 or _args[0] != "--review-gate-task":
+            raise SystemExit("Usage: sync [--review-gate-task <task-id>]")
+        task = get_task(state, _args[1])
+        if task is None:
+            raise SystemExit(f"Unknown task: {_args[1]}")
+        task["review_gate_reasserted_at_ts"] = datetime.now(UTC).timestamp()
+        task["review_gate_reasserted_at"] = iso_now()
     # A child PR can change on GitHub without changing the board. Refreshing
     # declarations is therefore the explicit polling path; a blocked -> ready
     # transition records a supervisor wake for the owner finalize lane.
@@ -16610,6 +16622,9 @@ def emit_status_checks_for_changed_tasks(state_before: dict[str, Any], state_aft
         )
         else None
     )
+
+    if command == "sync" and len(args) == 2 and args[0] == "--review-gate-task":
+        target_task_id = args[1]
 
     previous_active_state = _ACTIVE_STATUS_BOARD_STATE
     _ACTIVE_STATUS_BOARD_STATE = state_after

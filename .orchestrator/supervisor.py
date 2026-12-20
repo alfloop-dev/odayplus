@@ -400,8 +400,8 @@ def write_status_snapshot_if_current(config: dict[str, Any], status: dict[str, A
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
-def sync_status_pipeline(config: dict[str, Any]) -> bool:
-    return status_transition.sync_status_pipeline(config)
+def sync_status_pipeline(config: dict[str, Any], *, review_gate_task_id: str | None = None) -> bool:
+    return status_transition.sync_status_pipeline(config, review_gate_task_id=review_gate_task_id)
 
 
 def sync_dispatched_task_status(config: dict[str, Any], event: dict[str, Any]) -> bool:

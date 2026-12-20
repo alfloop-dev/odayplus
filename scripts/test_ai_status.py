@@ -3023,7 +3023,14 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                 # Do not rotate subsequent command writes over the receipt.
                                 stack.enter_context(mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 0))
                             stack.enter_context(mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}))
-                            ai_status.command_pre_review(board, ["EVENT-1", "a" * 40, "Inspect candidate"])
+                            with mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "pending")):
+                                if mode == "submit_review":
+                                    ai_status.command_pre_review(board, ["EVENT-1", "a" * 40, "Inspect candidate"])
+                                else:
+                                    # A previously signed same head still requires fresh green CI;
+                                    # source recognition must not weaken the pre-review policy.
+                                    with self.assertRaisesRegex(SystemExit, "Pre-review requires"):
+                                        ai_status.command_pre_review(board, ["EVENT-1", "a" * 40, "Inspect candidate"])
                             self.assertEqual(task["status"], "review")
                             if action == "approve":
                                 ai_status.command_approve(board, ["EVENT-1", "Approved"])
@@ -3041,7 +3048,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                         ai_status.command_re_review(board, ["EVENT-1", "Same candidate"])
                                 self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
                             ai_status.normalize_handoffs(board)
-                            self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
+                            self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 0 if action == "reopen" else 1)
 
     def test_legacy_redelivery_requires_unique_candidate_roles_and_event_order(self) -> None:
         for mode in ("re_review_owner", "re_review_reviewer", "handoff"):

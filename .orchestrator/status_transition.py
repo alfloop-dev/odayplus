@@ -134,14 +134,14 @@ def write_status_snapshot_if_current(config: dict[str, Any], status: dict[str, A
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
-def sync_status_pipeline(config: dict[str, Any]) -> bool:
+def sync_status_pipeline(config: dict[str, Any], *, review_gate_task_id: str | None = None) -> bool:
     sv = _supervisor_module()
     external_sync = getattr(sv, "sync_status_pipeline", None)
     if callable(external_sync):
         external_module = getattr(external_sync, "__module__", "")
         external_name = getattr(external_sync, "__name__", "")
         if not (external_module == "supervisor" and external_name == "sync_status_pipeline"):
-            return bool(external_sync(config))
+            return bool(external_sync(config, review_gate_task_id=review_gate_task_id)) if review_gate_task_id else bool(external_sync(config))
 
     launcher, launcher_error = _resolve_status_launcher(config)
     if launcher_error:
@@ -157,7 +157,7 @@ def sync_status_pipeline(config: dict[str, Any]) -> bool:
     timeout_seconds = float(config.get("supervisor", {}).get("external_command_timeout_seconds", 30))
     try:
         result = subprocess.run(
-            [str(launcher), "sync"],
+            [str(launcher), "sync", *(["--review-gate-task", review_gate_task_id] if review_gate_task_id else [])],
             cwd=str(sv.config_path(config, "status_file").parent),
             capture_output=True,
             text=True,
@@ -481,20 +481,26 @@ def reassert_approved_review_gate_if_due(
     if last_ts and current_ts - last_ts < interval:
         return False
 
-    board = status
-    if board is None:
-        status_file_raw = str((config.get("paths") or {}).get("status_file") or "").strip()
-        if status_file_raw:
-            status_path = Path(status_file_raw)
-            if status_path.exists():
-                try:
-                    board = sv.load_status(config)
-                except Exception:
-                    return False
-
-    runtime_ai_status.emit_task_review_status_check(task, "review_approved", state=board)
-    task["review_gate_reasserted_at_ts"] = current_ts
-    task["review_gate_reasserted_at"] = sv.utc_now()
+    task_id = str(task.get("id") or "").strip()
+    if not task_id or not (config.get("paths") or {}).get("status_file"):
+        return False
+    # CI probes run outside the canonical lock. Never publish from their old
+    # snapshot: the existing sync transaction reloads after locking, emits from
+    # that complete board, and durably records outbox/halt results and cadence.
+    if not sync_status_pipeline(config, review_gate_task_id=task_id):
+        return False
+    try:
+        latest = sv.load_status(config)
+        latest_task = _task_index_from_status(config, latest).get(task_id)
+        if latest_task is None:
+            return False
+        if status is not None:
+            sync_status_snapshot_dict(config, status, latest)
+        else:
+            task.clear()
+            task.update(latest_task)
+    except Exception:
+        return False
     return True
 
 
