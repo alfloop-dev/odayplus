@@ -21892,14 +21892,19 @@ class WorkerReassignmentTests(unittest.TestCase):
         from test_ai_status import legacy_finalize_receipt
 
         real_advance = dispatch_engine.advance_approved_prs_to_merge
-        for history, fault in ((history, fault) for history in ("direct", "rerecorded", "restored", "restored_delayed",
-                                                               "started_restore", "started_restore_delayed")
+        histories = ["direct", "rerecorded", "restored", "restored_delayed", "started_restore", "started_restore_delayed", *(
+            dict(restored_approval=True, restore_via_start=start, delayed_restore_sync=delayed,
+                 settlement_crosses_second=True, extra_progress=True, restore_rounds=2)
+            for start in (False, True) for delayed in (False, True)
+        )]
+        for history, fault in ((history, fault) for history in histories
                                for fault in (None, "missing_approval", "duplicate_handoff", "independent_handoff", "independent_blocker")):
             with self.subTest(history=history, fault=fault), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
-                receipt, logs = legacy_finalize_receipt(rerecord_roles=history == "rerecorded",
-                                                       restored_approval=history in {"restored", "restored_delayed", "started_restore", "started_restore_delayed"},
-                                                       restore_via_start=history in {"started_restore", "started_restore_delayed"},
-                                                       delayed_restore_sync=history in {"restored_delayed", "started_restore_delayed"})
+                receipt, logs = legacy_finalize_receipt(**history) if isinstance(history, dict) else legacy_finalize_receipt(
+                    rerecord_roles=history == "rerecorded",
+                    restored_approval=history in {"restored", "restored_delayed", "started_restore", "started_restore_delayed"},
+                    restore_via_start=history in {"started_restore", "started_restore_delayed"},
+                    delayed_restore_sync=history in {"restored_delayed", "started_restore_delayed"})
                 config, path, state = self._enter_event_harness(stack, Path(directory), **receipt["tasks"][0])
                 board = json.loads(path.read_text())
                 board["handoffs"] = receipt["handoffs"]

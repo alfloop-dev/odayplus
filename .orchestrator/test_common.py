@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
@@ -162,6 +163,36 @@ class ConfigContractTests(unittest.TestCase):
                 bad = self._write(root, "bad.json", {"worker_reassignment": {"review_churn": churn}})
                 with self.assertRaises(common.ConfigError):
                     common.load_config(bad)
+
+    def test_retired_churn_human_escalation_is_dropped_from_each_config_layer(self) -> None:
+        for base_value in (None, 0, 9):
+            for overlay_value in (None, 0, 17):
+                with self.subTest(base=base_value, overlay=overlay_value), tempfile.TemporaryDirectory() as tmpdir:
+                    root = Path(tmpdir)
+                    base_churn = {"enabled": True, "eligible_statuses": ["in_progress"]}
+                    overlay_churn = {"enabled": False}
+                    for churn, value in ((base_churn, base_value), (overlay_churn, overlay_value)):
+                        if value is not None:
+                            churn["escalate_to_human_after_reopens"] = value
+                    payload = {"worker_reassignment": {"review_churn": base_churn}}
+                    override = {"worker_reassignment": {"review_churn": overlay_churn}}
+                    original = copy.deepcopy((payload, override))
+                    base = self._write(root, "config.json", payload)
+                    overlay = self._write(root, "config.local.json", override)
+                    before = (base.read_bytes(), overlay.read_bytes())
+                    loaded = common.load_config(base, overlay_paths=(overlay,))
+                    self.assertEqual(loaded["worker_reassignment"]["review_churn"],
+                                     {"enabled": False, "eligible_statuses": ["in_progress"]})
+                    self.assertEqual((base.read_bytes(), overlay.read_bytes()), before)
+                    self.assertEqual((payload, override), original)
+                    for document in (payload, override):
+                        if "escalate_to_human_after_reopens" in document["worker_reassignment"]["review_churn"]:
+                            with self.assertRaisesRegex(common.ConfigError, "escalate_to_human_after_reopens"):
+                                common.validate_config(document, source=base)
+                    overlay_churn["unknown_churn_rule"] = True
+                    self._write(root, "config.local.json", override)
+                    with self.assertRaisesRegex(common.ConfigError, "unknown_churn_rule"):
+                        common.load_config(base, overlay_paths=(overlay,))
 
     def test_json_comments_are_rejected_in_runtime_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

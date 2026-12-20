@@ -10775,13 +10775,15 @@ def _matching_review_handoff_events(
     previous_ts: datetime | None = None
     seen_submissions: set[str] = set()
     had_verified_candidate = bool(task.get("last_approved_head") or task.get("approved_head"))
-    for entry in logs:
-        if not isinstance(entry, dict) or entry.get("task_id") != task_id:
-            continue
+    entries = [entry for entry in logs if isinstance(entry, dict) and entry.get("task_id") == task_id]
+    used_deliveries: list[dict[str, Any]] = []
+    returned_delivery: dict[str, Any] | None = None
+    for position, entry in enumerate(entries):
         timestamp = parse_timestamp(entry.get("ts"))
         if timestamp is None or (previous_ts is not None and timestamp < previous_ts):
             return []
         previous_ts = timestamp
+        next_timestamp = parse_timestamp(entries[position + 1].get("ts")) if position + 1 < len(entries) else None
         kind = entry.get("type")
         if finalize and kind in {
             "branch_retargeted", "review_submission", "reopen", "re_review", "handoff", "done",
@@ -10789,13 +10791,15 @@ def _matching_review_handoff_events(
         }:
             matches.clear()
             approval, approval_count = None, 0
-            delivery = downgrade = None
+            delivery = downgrade = returned_delivery = None
         if finalize and kind in {"progress", "start"}:
-            # Both native commands settle the earlier owner delivery while
-            # retaining the same candidate's durable reviewer signature.
+            # Only the first owner command after an approval/restore actually
+            # downgrades it and settles that delivery. Later ordinary progress
+            # must not replace the transaction that performed the settlement.
             matches.clear()
-            downgrade = entry if approval and entry.get("agent") == owner else None
-            restore_delivery_count = 0
+            if downgrade is None and delivery is not None and approval and entry.get("agent") == owner:
+                downgrade = entry
+                restore_delivery_count = 0
         if kind in {"review_submission", "pre_review", "review_approved"}:
             had_verified_candidate = True
         if kind == "assign":
@@ -10822,7 +10826,7 @@ def _matching_review_handoff_events(
             if finalize and (not assigned or assigned_roles != (owner, reviewer)):
                 matches.clear()
                 approval, approval_count = None, 0
-                delivery = downgrade = None
+                delivery = downgrade = returned_delivery = None
             owner, reviewer = assigned_roles
         elif kind == "branch_retargeted":
             anchor = None
@@ -10855,6 +10859,7 @@ def _matching_review_handoff_events(
                     and all(not review_independence_block_reason(author, reviewer)
                             for author in [anchor.get("submitted_by"), *(anchor.get("source_authors") or [])])):
                 approval = (anchor, reviewer)
+                returned_delivery = None
                 delivery, downgrade = entry, None
                 if timestamp == created and entry.get("message") == handoff.get("message"):
                     matches.append(anchor)
@@ -10878,7 +10883,9 @@ def _matching_review_handoff_events(
                 and (other.get("from"), other.get("to")) == (reviewer, owner)
                 and other.get("status") == "done"
                 and other.get("message") == delivery.get("message")
-                and other.get("resolved_at") == downgrade.get("ts")
+                and not other.get("reason")
+                and (settled := parse_timestamp(other.get("resolved_at"))) is not None
+                and parse_timestamp(downgrade.get("ts")) <= settled <= timestamp
                 and (prior_created := parse_timestamp(other.get("created_at"))) is not None
                 and parse_timestamp(delivery.get("ts")) <= prior_created <= parse_timestamp(downgrade.get("ts"))
                 and (delivery.get("type") != "review_approved" or other.get("created_at") == delivery.get("ts"))
@@ -10888,8 +10895,13 @@ def _matching_review_handoff_events(
                 if isinstance(other, dict) and other.get("task_id") == task_id
                 and (other.get("from"), other.get("to")) == (reviewer, owner)
                 and other.get("message") == entry.get("message")
+                and not other.get("reason")
                 and (return_created := parse_timestamp(other.get("created_at"))) is not None
                 and return_created >= timestamp
+                # Sync completes this transaction before the next command can
+                # run. Bound each return, so identical later restore messages
+                # cannot be counted in or substituted for an earlier cycle.
+                and (next_timestamp is None or return_created <= next_timestamp)
             ]
             if (restore_delivery_count == 1 and anchor is not None
                     and approval == (anchor, task.get("last_approved_by"))
@@ -10897,7 +10909,12 @@ def _matching_review_handoff_events(
                     and reviewer == task.get("last_approved_by")
                     and entry.get("agent") == owner
                     and entry.get("approved_head") == anchor.get("remote_sha")
-                    and len(prior) == len(returned) == 1):
+                    and len(prior) == len(returned) == 1
+                    and not any(other is prior[0] for other in used_deliveries)
+                    and prior[0] is not returned[0]
+                    and (returned_delivery is None or prior[0] is returned_delivery)):
+                used_deliveries.append(prior[0])
+                returned_delivery = returned[0]
                 delivery, downgrade = entry, None
                 matches.clear()
                 if returned[0] == handoff:

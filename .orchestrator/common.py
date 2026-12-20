@@ -245,7 +245,7 @@ def retire_config_keys(config: Any) -> Any:
             **reassignment,
             "review_churn": {
                 key: value for key, value in reassignment["review_churn"].items()
-                if key not in {"reassign_after_reopens", "require_different_account_pool"}
+                if key not in {"reassign_after_reopens", "require_different_account_pool", "escalate_to_human_after_reopens"}
             },
         }
     return retired

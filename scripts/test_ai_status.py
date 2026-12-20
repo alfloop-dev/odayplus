@@ -406,6 +406,7 @@ def legacy_review_receipt(mode: str, evolution: str | None = None) -> tuple[dict
 def legacy_finalize_receipt(
     *, rerecord_roles: bool = False, optional_pin_correction: bool = False, restored_approval: bool = False,
     restore_via_start: bool = False, delayed_restore_sync: bool = False,
+    settlement_crosses_second: bool = False, extra_progress: bool = False, restore_rounds: int = 1,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Frozen submit_review -> approve output from dev 0679807da153803da6d0dfcbea967cd03761f1e3.
 
@@ -477,27 +478,38 @@ def legacy_finalize_receipt(
         # later, without changing task.last_update or the restore event's ts.
         # Restore is the owner's action, NOT a second reviewer signature.
         assert not rerecord_roles and not optional_pin_correction
-        progress = {
-            "event_schema_version": 1, "event_id": "7667ef5bea4b498f913c2ef97a22763c",
-            "event_version": 1, "ts": "2026-12-20T12:00:03Z", "agent": "Human/Ops",
-            "type": "progress", "task_id": "REG-002", "message": "Spurious downgrade",
-        }
-        restored = {"ts": "2026-12-20T12:00:04Z", "agent": "Human/Ops", "type": "restore_approved",
-                    "task_id": "REG-002", "message": "Restore unchanged approved candidate", "approved_head": sha}
-        if restore_via_start:
-            # start is not versioned by the old native writer.
-            progress = {key: value for key, value in progress.items()
-                        if key not in {"event_schema_version", "event_id", "event_version"}}
-            progress["type"] = "start"
-        else:
-            task.update(task_event_version=1, last_task_event=copy.deepcopy(progress))
-        task.update(next=restored["message"], last_update=restored["ts"],
-                    review_notes_zh=["Independent reviewer approved"])
-        handoffs[-1].update(status="done", resolved_at=progress["ts"])
-        handoffs.append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
-                         "message": restored["message"], "status": "pending",
-                         "created_at": "2026-12-20T12:00:05Z" if delayed_restore_sync else restored["ts"]})
-        logs.extend([progress, restored])
+        # f74424c9's commands capture event time before the settlement helper
+        # reads its own clock. An ordinary in_progress update settles nothing;
+        # repeated restores return distinct deliveries, even with equal words.
+        def clock(second: int) -> str:
+            return f"2026-12-20T12:00:{second:02d}Z"
+
+        version = 0
+        for cycle in range(restore_rounds):
+            second = 3 + cycle * 10
+            progress = {"ts": clock(second), "agent": "Human/Ops", "type": "start" if restore_via_start else "progress",
+                        "task_id": "REG-002", "message": "Spurious downgrade"}
+            if not restore_via_start:
+                version += 1
+                progress.update(event_schema_version=1, event_id=f"progress-{version}", event_version=version)
+                task.update(task_event_version=version, last_task_event=copy.deepcopy(progress))
+            logs.append(progress)
+            handoffs[-1].update(status="done", resolved_at=clock(second + int(settlement_crosses_second)))
+            if extra_progress:
+                version += 1
+                ordinary = {"event_schema_version": 1, "event_id": f"progress-{version}", "event_version": version,
+                            "ts": clock(second + 2), "agent": "Human/Ops", "type": "progress",
+                            "task_id": "REG-002", "message": "Ordinary progress"}
+                logs.append(ordinary)
+                task.update(task_event_version=version, last_task_event=copy.deepcopy(ordinary))
+            restored = {"ts": clock(second + (3 if extra_progress else 1)), "agent": "Human/Ops", "type": "restore_approved",
+                        "task_id": "REG-002", "message": "Restore unchanged approved candidate", "approved_head": sha}
+            task.update(next=restored["message"], last_update=restored["ts"],
+                        review_notes_zh=["Independent reviewer approved"])
+            handoffs.append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
+                             "message": restored["message"], "status": "pending",
+                             "created_at": clock(second + (3 if extra_progress else 1) + int(delayed_restore_sync))})
+            logs.append(restored)
     return {"agents": [], "tasks": [task], "handoffs": handoffs, "blockers": []}, logs
 
 
@@ -2910,12 +2922,13 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                         self.assertEqual(board["handoffs"][0]["status"], ai_status.HANDOFF_SUPERSEDED)
 
     def test_human_owner_formal_finalize_handoff_merge_gate_and_done(self) -> None:
-        for legacy, independent in ((False, False), (False, True), (True, False), (True, True),
-                                    ("rerecorded", False), ("rerecorded", True),
-                                    ("pin_corrected", False), ("pin_corrected", True),
-                                    *((history, independent)
-                                      for history in ("restored", "restored_delayed", "started_restore", "started_restore_delayed")
-                                      for independent in (False, True))):
+        histories = [False, True, "rerecorded", "pin_corrected", *(
+            dict(restored_approval=True, restore_via_start=start, delayed_restore_sync=delayed,
+                 settlement_crosses_second=crossed, extra_progress=extra, restore_rounds=rounds)
+            for start in (False, True) for delayed in (False, True) for crossed in (False, True)
+            for extra in (False, True) for rounds in (1, 2)
+        )]
+        for legacy, independent in ((history, independent) for history in histories for independent in (False, True)):
             with self.subTest(legacy=legacy, independent=independent), tempfile.TemporaryDirectory() as directory:
                 board = copy.deepcopy(self.state)
                 task = board["tasks"][0]
@@ -2928,11 +2941,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 board["handoffs"] = []
                 sha = task["review_submission"]["remote_sha"]
                 if legacy:
-                    board, logs = legacy_finalize_receipt(rerecord_roles=legacy == "rerecorded",
-                                                          optional_pin_correction=legacy == "pin_corrected",
-                                                          restored_approval=legacy in {"restored", "restored_delayed", "started_restore", "started_restore_delayed"},
-                                                          restore_via_start=legacy in {"started_restore", "started_restore_delayed"},
-                                                          delayed_restore_sync=legacy in {"restored_delayed", "started_restore_delayed"})
+                    board, logs = legacy_finalize_receipt(**legacy) if isinstance(legacy, dict) else legacy_finalize_receipt(
+                        rerecord_roles=legacy == "rerecorded", optional_pin_correction=legacy == "pin_corrected")
                     board["agents"] = copy.deepcopy(self.state["agents"])
                     task = board["tasks"][0]
                     (Path(directory) / "ai-activity-log.jsonl").write_text("".join(json.dumps(e) + "\n" for e in logs))
@@ -3225,7 +3235,9 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 elif case == "unsettled_delivery":
                     board["handoffs"][-2]["status"] = "pending"
                 elif case == "wrong_settlement":
-                    board["handoffs"][-2]["resolved_at"] = "2026-12-20T12:00:04Z"
+                    # Settlement belongs between downgrade and restore, not
+                    # necessarily in the downgrade event's second.
+                    board["handoffs"][-2]["resolved_at"] = "2026-12-20T12:00:06Z"
                 elif case == "wrong_prior_message":
                     board["handoffs"][-2]["message"] = "Other operations approval"
                 elif case == "wrong_prior_sender":
@@ -3325,6 +3337,55 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             ai_status.command_done(board, [task["id"], "Must not finalize"])
                         collect.assert_not_called()
                         self.assertEqual(board, before)
+
+    def test_legacy_restore_cycles_cannot_borrow_other_transaction_receipts(self) -> None:
+        cases = ("missing_first_return", "missing_last_return", "cross_cycle_return", "late_first_settlement",
+                 "early_second_settlement", "missing_first_downgrade", "missing_second_downgrade",
+                 "duplicate_first_return", "wrong_first_sha", "wrong_second_actor")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                board, logs = legacy_finalize_receipt(restored_approval=True, settlement_crosses_second=True,
+                                                     extra_progress=True, restore_rounds=2, delayed_restore_sync=True)
+                task = board["tasks"][0]
+                if case == "missing_first_return":
+                    board["handoffs"].pop(2)
+                elif case == "missing_last_return":
+                    board["handoffs"].pop()
+                    # An unrelated pending human obligation cannot be replaced
+                    # by borrowing the already settled first restore receipt.
+                    board["handoffs"].append({"task_id": task["id"], "from": "Claude", "to": "Human/Ops",
+                                              "status": "pending", "message": "Separate operations decision"})
+                elif case == "cross_cycle_return":
+                    board["handoffs"][2]["created_at"] = board["handoffs"][3]["created_at"]
+                elif case == "late_first_settlement":
+                    board["handoffs"][1]["resolved_at"] = "2026-12-20T12:00:14Z"
+                elif case == "early_second_settlement":
+                    board["handoffs"][2]["resolved_at"] = "2026-12-20T12:00:12Z"
+                elif case in {"missing_first_downgrade", "missing_second_downgrade"}:
+                    logs.pop(3 if case == "missing_first_downgrade" else 6)
+                elif case == "duplicate_first_return":
+                    board["handoffs"].append(copy.deepcopy(board["handoffs"][2]))
+                elif case == "wrong_first_sha":
+                    logs[5]["approved_head"] = "c" * 40
+                else:
+                    logs[-1]["agent"] = "Claude"
+                log_file = Path(directory) / "activity.jsonl"
+                log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                with (
+                    mock.patch.object(ai_status, "LOG_FILE", log_file),
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=task["approved_head"]),
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
+                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                ):
+                    before = copy.deepcopy(board)
+                    self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_re_review(board, [task["id"], "Do not reuse a prior round"])
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_done(board, [task["id"], "Do not bypass evidence"])
+                    self.assertEqual(board, before)
+                    collect.assert_not_called()
 
     def test_legacy_finalize_provenance_survives_native_log_rotation(self) -> None:
         for keep_lines in (0, 1, 2):
