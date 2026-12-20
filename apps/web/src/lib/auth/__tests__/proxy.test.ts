@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { downloadCanonicalEvidence } from "../../../../features/operator/governance/canonicalEvidenceApi";
+import { GET as getVersionedApiRoute } from "../../../app/api/v1/[...path]/route";
 import { resolveGoogleMetadataIdentityToken } from "../cloudRunIdentity";
 import { localJwtExpiresAt, mintLocalJwt } from "../localAuth";
 import { buildUpstreamHeaders, proxyApiRequest } from "../proxy";
@@ -647,4 +648,444 @@ it("preserves actual Survey attachment no-sniff and bytes through the authentica
   for (const name of ["set-cookie", "authorization", "x-internal-debug"]) expect(result.headers.get(name)).toBeNull();
   const actual = new Uint8Array(await result.arrayBuffer());
   expect(actual).toEqual(bytes); expect(createHash("sha256").update(actual).digest("hex")).toBe(digest);
+});
+
+describe("formal GET /api/v1/platform/release-identity route through authenticated proxy", () => {
+  const API_BASE_URL = "https://api.internal.example";
+  const API_AUDIENCE = "https://api.internal.example";
+  const SERVICE_TOKEN = "header.payload.signature";
+  const RELEASE_IDENTITY_PATH = "/api/v1/platform/release-identity";
+  const API_SHA = "1111111111111111111111111111111111111111";
+  const WEB_SHA = "2222222222222222222222222222222222222222";
+  const API_DIGEST = `sha256:${"a".repeat(64)}`;
+  const WEB_DIGEST = `sha256:${"b".repeat(64)}`;
+  const IDENTITY_FIELDS = [
+    "release_sha",
+    "manifest_digest",
+    "release_profile",
+    "web_release_sha",
+    "web_manifest_digest",
+    "web_release_profile",
+  ] as const;
+
+  function stubReleaseIdentityEnv(overrides: {
+    ODAY_RELEASE_SHA?: string;
+    ODP_RELEASE_COMMIT_SHA?: string;
+    ODP_RELEASE_PROFILE?: string;
+    ODP_RELEASE_MANIFEST_DIGEST?: string;
+  } = {}): void {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("ODP_WEB_SESSION_SECRET", SECRET);
+    vi.stubEnv("ODP_API_BASE_URL", API_BASE_URL);
+    vi.stubEnv("ODP_API_SERVICE_AUDIENCE", API_AUDIENCE);
+    vi.stubEnv("GCE_METADATA_HOST", undefined);
+    vi.stubEnv("ODP_E2E_MODE", undefined);
+    vi.stubEnv("NEXT_PUBLIC_ODP_E2E_MODE", undefined);
+    vi.stubEnv("ODAY_RELEASE_SHA", overrides.ODAY_RELEASE_SHA);
+    vi.stubEnv("ODP_RELEASE_COMMIT_SHA", overrides.ODP_RELEASE_COMMIT_SHA);
+    vi.stubEnv("ODP_RELEASE_PROFILE", overrides.ODP_RELEASE_PROFILE);
+    vi.stubEnv("ODP_RELEASE_MANIFEST_DIGEST", overrides.ODP_RELEASE_MANIFEST_DIGEST);
+  }
+
+  function releaseIdentityContext(): { params: Promise<{ path: string[] }> } {
+    return {
+      params: Promise.resolve({ path: ["platform", "release-identity"] }),
+    };
+  }
+
+  function releaseIdentityRequest(
+    cookie?: string,
+    headers?: HeadersInit,
+  ): NextRequest {
+    const request = new NextRequest(
+      `https://web.example${RELEASE_IDENTITY_PATH}`,
+      { method: "GET", headers },
+    );
+    if (cookie) {
+      request.cookies.set(webSessionCookieName, cookie);
+    }
+    return request;
+  }
+
+  function apiReleaseIdentityPayload(
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      status: "ok",
+      service: "oday-api",
+      api_version: "0.1.0",
+      release_sha: API_SHA,
+      time: "2026-12-20T20:00:00+00:00",
+      correlation_id: "corr-release-id-1",
+      release_profile: "dev-admin",
+      release_profile_valid: true,
+      manifest_digest: API_DIGEST,
+      ...overrides,
+    };
+  }
+
+  function stubExternalTransport(
+    upstreamHandler: (url: URL, init?: RequestInit) => Promise<Response>,
+  ) {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = input instanceof URL ? input : new URL(String(input));
+        if (fetchMock.mock.calls.length === 1) {
+          expect(url.hostname).toBe("metadata.google.internal");
+          expect(url.pathname).toBe(
+            "/computeMetadata/v1/instance/service-accounts/default/identity",
+          );
+          expect(url.searchParams.get("audience")).toBe(API_AUDIENCE);
+          expect(url.searchParams.get("format")).toBe("full");
+          expect(new Headers(init?.headers).get("metadata-flavor")).toBe(
+            "Google",
+          );
+          return new Response(SERVICE_TOKEN, { status: 200 });
+        }
+        expect(String(url)).toBe(`${API_BASE_URL}${RELEASE_IDENTITY_PATH}`);
+        expect(init?.method).toBe("GET");
+        expect(init?.cache).toBe("no-store");
+        const headers = new Headers(init?.headers);
+        expect(headers.get("authorization")).toBe("Bearer real-access-token");
+        expect(headers.get("x-serverless-authorization")).toBe(
+          `Bearer ${SERVICE_TOKEN}`,
+        );
+        expect(headers.get("x-subject-id")).toBeNull();
+        expect(headers.get("x-tenant-id")).toBeNull();
+        expect(headers.get("x-roles")).toBeNull();
+        return upstreamHandler(url, init);
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("preserves no-store, API original identity, and Web own identity on authenticated success", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: API_SHA,
+      ODP_RELEASE_PROFILE: "dev-admin",
+      ODP_RELEASE_MANIFEST_DIGEST: API_DIGEST,
+    });
+    const cookie = await productionSessionCookie();
+    const expectedPayload = apiReleaseIdentityPayload();
+    const fetchMock = stubExternalTransport(
+      async () =>
+        new Response(JSON.stringify(expectedPayload), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "cache-control": "public, max-age=3600",
+            "x-correlation-id": "corr-release-id-1",
+            "content-length": "999",
+            "content-encoding": "gzip",
+            "x-internal-debug": "private-detail",
+            "set-cookie": "upstream=secret",
+          },
+        }),
+    );
+
+    const response = await getVersionedApiRoute(
+      releaseIdentityRequest(cookie, {
+        authorization: "Bearer forged-browser-token",
+        "x-subject-id": "forged-subject",
+        "x-tenant-id": "forged-tenant",
+        "x-roles": "admin",
+        "x-serverless-authorization": "Bearer forged-service-token",
+      }),
+      releaseIdentityContext(),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("x-correlation-id")).toBe("corr-release-id-1");
+    expect(response.headers.get("content-length")).toBeNull();
+    expect(response.headers.get("content-encoding")).toBeNull();
+    expect(response.headers.get("x-internal-debug")).toBeNull();
+    expect(response.headers.get("set-cookie")).toBeNull();
+    await expect(response.json()).resolves.toEqual({
+      ...expectedPayload,
+      web_release_sha: API_SHA,
+      web_release_profile: "dev-admin",
+      web_manifest_digest: API_DIGEST,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps mismatched API and Web identity distinct and overrides forged upstream web_* fields", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: WEB_SHA,
+      ODP_RELEASE_PROFILE: "full",
+      ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+    });
+    const cookie = await productionSessionCookie();
+    const fetchMock = stubExternalTransport(
+      async () =>
+        new Response(
+          JSON.stringify(
+            apiReleaseIdentityPayload({
+              release_sha: API_SHA,
+              release_profile: "dev-admin",
+              manifest_digest: API_DIGEST,
+              web_release_sha: API_SHA,
+              web_release_profile: "dev-admin",
+              web_manifest_digest: API_DIGEST,
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    );
+
+    const response = await getVersionedApiRoute(
+      releaseIdentityRequest(cookie),
+      releaseIdentityContext(),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      release_sha: API_SHA,
+      release_profile: "dev-admin",
+      release_profile_valid: true,
+      manifest_digest: API_DIGEST,
+      web_release_sha: WEB_SHA,
+      web_release_profile: "full",
+      web_manifest_digest: WEB_DIGEST,
+    });
+    expect(body.release_sha).not.toBe(body.web_release_sha);
+    expect(body.manifest_digest).not.toBe(body.web_manifest_digest);
+    expect(body.release_profile).not.toBe(body.web_release_profile);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("never backfills missing Web release identity env vars from API identity", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: undefined,
+      ODP_RELEASE_COMMIT_SHA: undefined,
+      ODP_RELEASE_PROFILE: undefined,
+      ODP_RELEASE_MANIFEST_DIGEST: undefined,
+    });
+    const cookie = await productionSessionCookie();
+    const fetchMock = stubExternalTransport(
+      async () =>
+        new Response(
+          JSON.stringify(
+            apiReleaseIdentityPayload({
+              release_sha: API_SHA,
+              release_profile: "dev-admin",
+              manifest_digest: API_DIGEST,
+              web_release_sha: API_SHA,
+              web_release_profile: "dev-admin",
+              web_manifest_digest: API_DIGEST,
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    );
+
+    const response = await getVersionedApiRoute(
+      releaseIdentityRequest(cookie),
+      releaseIdentityContext(),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.json()).resolves.toMatchObject({
+      release_sha: API_SHA,
+      release_profile: "dev-admin",
+      release_profile_valid: true,
+      manifest_digest: API_DIGEST,
+      web_release_sha: "",
+      web_release_profile: "full",
+      web_manifest_digest: "",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("never backfills missing API release identity fields from Web env", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: WEB_SHA,
+      ODP_RELEASE_PROFILE: "dev-admin",
+      ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+    });
+    const cookie = await productionSessionCookie();
+    const payload = apiReleaseIdentityPayload({
+      release_sha: "",
+      release_profile: "",
+      release_profile_valid: false,
+    });
+    delete payload.manifest_digest;
+    const fetchMock = stubExternalTransport(
+      async () =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const response = await getVersionedApiRoute(
+      releaseIdentityRequest(cookie),
+      releaseIdentityContext(),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body.release_sha).toBe("");
+    expect(body.release_profile).toBe("");
+    expect(body.release_profile_valid).toBe(false);
+    expect("manifest_digest" in body).toBe(false);
+    expect(body.web_release_sha).toBe(WEB_SHA);
+    expect(body.web_release_profile).toBe("dev-admin");
+    expect(body.web_manifest_digest).toBe(WEB_DIGEST);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves HTTP 504 WEB_API_UPSTREAM_TIMEOUT and emits no identity on upstream timeout", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: WEB_SHA,
+      ODP_RELEASE_PROFILE: "dev-admin",
+      ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+    });
+    const cookie = await productionSessionCookie();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const timeoutSpy = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation((ms: number) => {
+        const controller = new AbortController();
+        setTimeout(() => {
+          controller.abort(
+            new DOMException(
+              "The operation was aborted due to timeout",
+              "TimeoutError",
+            ),
+          );
+        }, ms);
+        return controller.signal;
+      });
+    try {
+      let upstreamSignal: AbortSignal | undefined;
+      let markUpstreamStarted!: () => void;
+      const upstreamStarted = new Promise<void>((resolve) => {
+        markUpstreamStarted = resolve;
+      });
+      const fetchMock = stubExternalTransport(async (_url, init) => {
+        upstreamSignal = init?.signal ?? undefined;
+        markUpstreamStarted();
+        expect(upstreamSignal).toBeInstanceOf(AbortSignal);
+        return new Promise<Response>((_resolve, reject) => {
+          upstreamSignal?.addEventListener(
+            "abort",
+            () => reject(upstreamSignal?.reason),
+            { once: true },
+          );
+        });
+      });
+
+      const responsePromise = getVersionedApiRoute(
+        releaseIdentityRequest(cookie),
+        releaseIdentityContext(),
+      );
+      let settledEarly: Response | undefined;
+      const onSettled = responsePromise.then((res) => {
+        settledEarly = res;
+      });
+      await Promise.race([upstreamStarted, onSettled]);
+      if (settledEarly && !upstreamSignal) {
+        throw new Error(
+          `Expected upstream fetch to start, got early HTTP ${settledEarly.status}: ${await settledEarly.clone().text()}`,
+        );
+      }
+      expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+      expect(upstreamSignal).toBeInstanceOf(AbortSignal);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(upstreamSignal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const response = await responsePromise;
+      expect(upstreamSignal?.aborted).toBe(true);
+      expect(response.status).toBe(504);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(body).toMatchObject({
+        error: {
+          code: "WEB_API_UPSTREAM_TIMEOUT",
+          retryable: true,
+        },
+      });
+      for (const field of IDENTITY_FIELDS) {
+        expect(field in body).toBe(false);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each([401, 403, 404, 500, 503])(
+    "fails closed on upstream HTTP %i without fabricating identity or switching sources",
+    async (status) => {
+      stubReleaseIdentityEnv({
+        ODAY_RELEASE_SHA: WEB_SHA,
+        ODP_RELEASE_PROFILE: "dev-admin",
+        ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+      });
+      const cookie = await productionSessionCookie();
+      const fetchMock = stubExternalTransport(
+        async () =>
+          new Response(JSON.stringify({ error: { code: "UPSTREAM_FAILURE" } }), {
+            status,
+            headers: { "content-type": "application/json" },
+          }),
+      );
+
+      const response = await getVersionedApiRoute(
+        releaseIdentityRequest(cookie),
+        releaseIdentityContext(),
+      );
+
+      expect(response.status).toBe(status);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(body).toEqual({ error: { code: "UPSTREAM_FAILURE" } });
+      for (const field of IDENTITY_FIELDS) {
+        expect(field in body).toBe(false);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("fails closed without a session in production before contacting any upstream", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: WEB_SHA,
+      ODP_RELEASE_PROFILE: "dev-admin",
+      ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+    });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await getVersionedApiRoute(
+      releaseIdentityRequest(),
+      releaseIdentityContext(),
+    );
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      error: { code: "WEB_SESSION_REQUIRED" },
+    });
+    for (const field of IDENTITY_FIELDS) {
+      expect(field in body).toBe(false);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
