@@ -30,6 +30,7 @@ from uuid import NAMESPACE_DNS, UUID, uuid4, uuid5
 import pytest
 
 from delivery_toolchain.release import release_manifest
+from modules.netplan.application.production import NETPLAN_PRODUCTION_SOLVER_VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "delivery_toolchain/e2e/live_business_journeys.py"
@@ -336,7 +337,7 @@ class BusinessWeb:
                 "result": {
                     "solver_status": "optimal",
                     "infeasible": False,
-                    "solver_version": "netplan-ortools-cp-sat-v2",
+                    "solver_version": NETPLAN_PRODUCTION_SOLVER_VERSION,
                     "modelled_constraint_classes": ["CAPITAL"],
                     "unmodelled_constraint_classes": ["LEASE"],
                 },
@@ -348,7 +349,7 @@ class BusinessWeb:
                         "authoritative": {
                             "library": "ortools",
                             "solver": "CP-SAT",
-                            "contract_version": "netplan-ortools-cp-sat-v2",
+                            "contract_version": NETPLAN_PRODUCTION_SOLVER_VERSION,
                             "status": "optimal",
                         }
                     },
@@ -1038,7 +1039,7 @@ class BusinessWeb:
                         "authoritative": {
                             "library": "ortools",
                             "solver": "CP-SAT",
-                            "contract_version": "netplan-ortools-cp-sat-v2",
+                            "contract_version": NETPLAN_PRODUCTION_SOLVER_VERSION,
                             "status": "optimal",
                         }
                     },
@@ -1053,7 +1054,7 @@ class BusinessWeb:
                               "is_stale": False,
                               "result": {"solver_status": "optimal",
                                          "infeasible": False,
-                                         "solver_version": "netplan-ortools-cp-sat-v2",
+                                         "solver_version": NETPLAN_PRODUCTION_SOLVER_VERSION,
                                          "modelled_constraint_classes": ["CAPITAL"],
                                          "unmodelled_constraint_classes": ["LEASE"]},
                               "execution_metadata": exec_meta},
@@ -1078,13 +1079,13 @@ class BusinessWeb:
                         "completedAt": NOW,
                         "modelVersion": self.scenario["model_version"],
                         "featureVersion": self.scenario["feature_version"],
-                        "solverVersion": "netplan-ortools-cp-sat-v2",
+                        "solverVersion": NETPLAN_PRODUCTION_SOLVER_VERSION,
                     },
                     "netPlanScenarios": [{"id": self.scenario["scenario_id"],
                                           "modelledConstraintClasses": ["CAPITAL"],
                                           "unmodelledConstraintClasses": ["LEASE"],
                                           "solverStatus": "optimal",
-                                          "solverVersion": "netplan-ortools-cp-sat-v2",
+                                          "solverVersion": NETPLAN_PRODUCTION_SOLVER_VERSION,
                                           "isStale": False,
                                           "isInfeasible": False,
                                           "leaseDataProvenance": None}],
@@ -1101,7 +1102,7 @@ class BusinessWeb:
                 metadata={
                     "scenarioId": self.scenario["scenario_id"],
                     "solverStatus": "optimal",
-                    "solverVersion": "netplan-ortools-cp-sat-v2",
+                    "solverVersion": NETPLAN_PRODUCTION_SOLVER_VERSION,
                 },
             )
             return Resp(
@@ -1124,7 +1125,7 @@ class BusinessWeb:
                             "metadata": {
                                 "scenarioId": self.scenario["scenario_id"],
                                 "solverStatus": "optimal",
-                                "solverVersion": "netplan-ortools-cp-sat-v2",
+                                "solverVersion": NETPLAN_PRODUCTION_SOLVER_VERSION,
                                 "alternativeCount": 1,
                             },
                         }
@@ -3931,6 +3932,13 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
         assert len(actual) == 1
         assert result["captured"]["approval_id"] == actual[0].approval_id
         assert result["after"]["state"]["approvals"][0] == actual[0].to_dict()
+        assert (
+            result["captured"]["solve_solver_version"]
+            == result["captured"]["solve_authoritative_contract_version"]
+            == result["after"]["state"]["solve.result.solver_version"]
+            == web.actual_result["solver_version"]
+            == NETPLAN_PRODUCTION_SOLVER_VERSION
+        )
         assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["expansion"], result) == []
         assert len(web.observed_times) >= 3 and len(set(web.observed_times)) == len(web.observed_times)
         assert result["negative_probes"]["wrong_role_denied"] is True
@@ -5173,3 +5181,63 @@ def test_simulated_runner_refuses_mismatched_version_or_tenant_readback(
         for slot, entry in row["actor"]["invitation_provenance"].items():
             assert entry["status"] == "UNVERIFIED", (jid, slot)
             assert entry["responsible_owner"] == bj.SIMULATED_ACCEPTANCE_OWNER
+
+
+def test_netplan_runner_constant_matches_production_solver_version() -> None:
+    assert bj.NETPLAN_PRODUCTION_SOLVER_VERSION == NETPLAN_PRODUCTION_SOLVER_VERSION
+
+
+@pytest.mark.parametrize(
+    ("solve_version", "should_pass"),
+    [
+        ("netplan-ortools-mip-v1", False),
+        ("netplan-ortools-cp-sat-v2", False),
+        (NETPLAN_PRODUCTION_SOLVER_VERSION, True),
+    ],
+)
+def test_expansion_enforces_trusted_production_solver_version_with_consistent_outputs(
+    solve_version: str,
+    should_pass: bool,
+) -> None:
+    class ConsistentVersionWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "POST"
+                and path == "/api/v1/operator/network-rebalance/stores/RB-801/netplan/solve"
+                and resp.status == 200
+            ):
+                self.scenario["solve"]["result"]["solver_version"] = solve_version
+                self.scenario["solve"]["execution_metadata"]["engines"]["authoritative"][
+                    "contract_version"
+                ] = solve_version
+                resp.payload["store"]["netPlanJob"]["solverVersion"] = solve_version
+                resp.payload["store"]["netPlanScenarios"][0]["solverVersion"] = solve_version
+                resp.payload["auditEvent"]["metadata"]["solverVersion"] = solve_version
+            return resp
+
+    web = ConsistentVersionWeb()
+    assert web.scenario["solver_version"] == "netplan-ortools-mip-v1"
+    web.scenario["solve"]["result"]["solver_version"] = solve_version
+    web.scenario["solve"]["execution_metadata"]["engines"]["authoritative"][
+        "contract_version"
+    ] = solve_version
+    ui = OfflineUi()
+    receipt, _, _ = run(web, ui=ui)
+    expansion = receipt["journeys"]["expansion"]
+    report = gate_report(receipt)
+    if should_pass:
+        assert expansion["status"] == "PASSED"
+        assert failing_checks(receipt) == set()
+        assert report["full_acceptance"]["status"] == "PASSED"
+        assert report["release_profile"]["full_product_acceptance_claimed"] is True
+    else:
+        assert expansion["status"] == "FAILED"
+        assert ui.calls == []
+        assert not any(
+            method == "POST" and "/netplan/" in path and path.endswith(("/submit", "/decide"))
+            for method, path, _ in web.calls
+        )
+        assert "business_journey:expansion" in failing_checks(receipt)
+        assert report["full_acceptance"]["status"] == "BLOCKED"
+        assert report["release_profile"]["full_product_acceptance_claimed"] is False

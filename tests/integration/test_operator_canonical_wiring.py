@@ -28,6 +28,7 @@ from modules.netplan import (
     NetPlanProductionExecutor,
     NetPlanService,
 )
+from modules.netplan.application.production import NETPLAN_PRODUCTION_SOLVER_VERSION
 from modules.opsboard.application.network_listings import NetworkListingService
 from modules.opsboard.application.network_scoring import NetworkScoringService
 from modules.opsboard.application.operator_live_repository import (
@@ -528,6 +529,10 @@ def test_rebalance_invokes_avm_and_netplan_oss_and_persists_results(
         assert completed.json()["store"]["avm"]["reportId"].startswith("avm-report-")
         assert solved.status_code == 200, solved.text
         assert solved.json()["store"]["netPlanJob"]["id"] == scenario_id
+        assert (
+            solved.json()["store"]["netPlanJob"]["solverVersion"]
+            == NETPLAN_PRODUCTION_SOLVER_VERSION
+        )
         solved_scenarios = solved.json()["store"]["netPlanScenarios"]
         assert len(solved_scenarios) > 0
         assert "isStale" in solved_scenarios[0]
@@ -542,8 +547,9 @@ def test_rebalance_invokes_avm_and_netplan_oss_and_persists_results(
         assert "LEASE" in solved_scenarios[0]["unmodelled_constraint_classes"]
         durable_solve = harness.netplan("tenant-a").get_solve(scenario_id)
         assert durable_solve is not None
-        assert durable_solve.result.solver_version == "netplan-ortools-cp-sat-v2"
+        assert durable_solve.result.solver_version == NETPLAN_PRODUCTION_SOLVER_VERSION
         assert durable_solve.result.selected_actions
+        solved_selection = tuple(durable_solve.result.selected_actions)
         assert set(durable_solve.execution_metadata["engines"]) == {
             "authoritative",
             "frontier",
@@ -559,7 +565,10 @@ def test_rebalance_invokes_avm_and_netplan_oss_and_persists_results(
     reopened = CanonicalHarness(database_path)
     try:
         assert reopened.avm("tenant-a").latest_report(avm_case_id) is not None
-        assert reopened.netplan("tenant-a").get_solve(scenario_id) is not None
+        reopened_solve = reopened.netplan("tenant-a").get_solve(scenario_id)
+        assert reopened_solve is not None
+        assert reopened_solve.result.solver_version == NETPLAN_PRODUCTION_SOLVER_VERSION
+        assert tuple(reopened_solve.result.selected_actions) == solved_selection
         assert reopened.netplan("tenant-b").get_solve(scenario_id) is None
     finally:
         reopened.close()

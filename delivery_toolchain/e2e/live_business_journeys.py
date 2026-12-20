@@ -341,7 +341,7 @@ OPERATIONS_CORE_KEYS: tuple[str, ...] = (
 )
 DURABLE_AUDIT_SOURCES = frozenset({"platform", "durable-readback"})
 NETPLAN_FEASIBLE_SOLVER_STATUSES = frozenset({"optimal", "feasible"})
-NETPLAN_PRODUCTION_SOLVER_VERSION = "netplan-ortools-cp-sat-v2"
+NETPLAN_PRODUCTION_SOLVER_VERSION = "netplan-ortools-cp-sat-v3"
 NETPLAN_PRODUCTION_EXECUTION_MODE = "production_oss"
 ADLIFT_MODEL_VERSION = "adlift-statsmodels-matched-did-v2"
 ADLIFT_FEATURE_VERSION = "matched-control-view-v1"

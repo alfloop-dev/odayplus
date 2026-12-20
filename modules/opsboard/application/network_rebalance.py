@@ -46,6 +46,7 @@ from shared.governance.netplan_disclosure import (
     evaluate_disclosure,
 )
 from solver.netplan import ConstraintClass
+from solver.netplan.optimizer import _action_signature_for_actions, _is_multiperiod_domain
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1420,15 +1421,6 @@ class NetworkRebalanceService:
         # against each other.
         return tuple(sorted(normalised, key=repr))
 
-    @staticmethod
-    def _action_signature(actions: Sequence[Any]) -> tuple[tuple[str, str], ...]:
-        """The (entity, action) pairs, in the spelling the NetPlan receipt uses."""
-        return tuple(
-            sorted(
-                (str(action.entity_id), str(action.action.value)) for action in actions
-            )
-        )
-
     @classmethod
     def _reconcile_row_candidate(
         cls,
@@ -1677,7 +1669,9 @@ class NetworkRebalanceService:
             modelled_classes=expected_row_modelled,
             unmodelled_classes=expected_row_unmodelled,
             actions=candidate_actions,
-            action_signature=self._action_signature(candidate_actions),
+            action_signature=_action_signature_for_actions(
+                candidate_actions, is_multiperiod=_is_multiperiod_domain(canonical_scenario.options_by_entity)
+            ),
         )
 
     def _canonical_netplan_service(self) -> NetPlanService:
