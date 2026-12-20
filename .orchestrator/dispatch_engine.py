@@ -1280,8 +1280,12 @@ def advance_approved_prs_to_merge(
             # The commit reloaded canonical status into `status` in place. A
             # task that has since left the list or its approved state is no
             # longer this route's to admit, whatever its stale copy still says.
-            return any(t is task for t in status.get(tasks_path, [])) and (
-                str(task.get("status") or "").lower() in finalize_statuses
+            return (
+                any(t is task for t in status.get(tasks_path, []))
+                and str(task.get("status") or "").lower() in finalize_statuses
+                and not _supervisor_module().task_has_unresolved_decision_obligation(
+                    config, task, status=status, include_static_gates=False
+                )
             )
         try:
             fresh = load_status(config)
@@ -1308,6 +1312,10 @@ def advance_approved_prs_to_merge(
         if not str(task.get("approved_head") or "").strip():
             continue
         if not _task_dependencies_done(config, status, task):
+            continue
+        if _supervisor_module().task_has_unresolved_decision_obligation(
+            config, task, status=status, include_static_gates=False
+        ):
             continue
         try:
             pr_status, ci_status = runtime_ai_status.task_pr_ci_status(task_id, task=task)

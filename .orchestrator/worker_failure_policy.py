@@ -2456,6 +2456,64 @@ def agent_dispatch_disabled(config: dict[str, Any], agent_name: str | None) -> b
     return False
 
 @_entrypoint
+def task_has_unresolved_decision_obligation(
+    config: dict[str, Any],
+    task: dict[str, Any] | None,
+    *,
+    status: dict[str, Any] | None = None,
+    allow_bare_owner_notification: bool = False,
+    allow_worker_dependency_blocker: bool = False,
+    include_static_gates: bool = True,
+) -> bool:
+    """Return True when a task has an unresolved gate, board wait, or undecided event.
+
+    Shared by worker eligibility and post-approval merge advancement so no PR
+    is dispatched or admitted to merge before a pending decision is resolved.
+    """
+    if not isinstance(task, dict):
+        return False
+    task_status = str(task.get("status") or "").strip().lower()
+    if task_status in {"done", "archived", "cancelled"}:
+        return False
+    if include_static_gates and (
+        task_is_human_gate(task)
+        or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
+        or bool(task.get("non_dispatchable"))
+    ):
+        return True
+    if task.get("human_continuation_approval") is not None:
+        return True
+    waiting_for = str(task.get("waiting_for") or "").strip()
+    if waiting_for:
+        known_names = {item.casefold() for item in known_agent_display_names(config)}
+        waiting_is_human = is_human_gate_agent(waiting_for)
+        waiting_is_non_worker = (
+            waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+            or waiting_for.casefold() not in known_names
+        )
+        # On blocked cards, an ordinary OpsBus question (bare waiting_for=Human/Ops
+        # with no open board blocker, pending handoff, continuation permit,
+        # structural human gate, or unconsumed review-churn escalation) must remain
+        # reachable by owner_notification_block_reason (github_retry / PR #1666)
+        # for the current owner only. Other lanes, helpers, reviewers, non-human
+        # non-worker waiters (e.g. Orchestrator), and any active board obligation
+        # still fail closed here.
+        if waiting_is_human or waiting_is_non_worker:
+            if not (allow_bare_owner_notification and task_status == "blocked" and waiting_is_human):
+                return True
+    if any(
+        _task_active_board_obligations(
+            config,
+            task,
+            status=status,
+            allow_worker_dependency_blocker=allow_worker_dependency_blocker,
+        )
+    ):
+        return True
+    return _undecided_task_event(config, task, status=status) is not None
+
+
+@_entrypoint
 def agent_can_take_task(
     config: dict[str, Any],
     agent_name: str | None,
@@ -2487,55 +2545,20 @@ def agent_can_take_task(
         # rather than guessed at.
         return not role_provider_block_reason(config, name, role=role, task_class=None)
     # This is the shared eligibility predicate for owned dispatch, helper
-    # claims, and quota failover. A non-dispatchable or human-gate task must
-    # never become executable merely because an automated lane is idle.
-    if (
-        task_is_human_gate(task)
-        or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
-        or bool(task.get("non_dispatchable"))
+    # claims, and quota failover. A non-dispatchable or human-gate task, or any
+    # unresolved board wait or undecided event, must never become executable
+    # merely because an automated lane is idle.
+    if task_has_unresolved_decision_obligation(
+        config,
+        task,
+        status=status,
+        allow_bare_owner_notification=(
+            role == ROLE_OWNER
+            and bool(normalize_agent_id(str(task.get("owner") or "")))
+            and normalized == normalize_agent_id(str(task.get("owner") or ""))
+        ),
+        allow_worker_dependency_blocker=(str(task.get("status") or "").strip().lower() == "blocked"),
     ):
-        return False
-    task_status = str(task.get("status") or "").strip().lower()
-    if task_status not in {"done", "archived", "cancelled"}:
-        if task.get("human_continuation_approval") is not None:
-            return False
-        waiting_for = str(task.get("waiting_for") or "").strip()
-        if waiting_for:
-            waiting_is_human = is_human_gate_agent(waiting_for)
-            waiting_is_non_worker = (
-                waiting_for in runtime_ai_status.NON_WORKER_ACTORS
-                or waiting_for.casefold() not in known_names
-            )
-            # On blocked cards, an ordinary OpsBus question (bare waiting_for=Human/Ops
-            # with no open board blocker, pending handoff, continuation permit,
-            # structural human gate, or unconsumed review-churn escalation) must remain
-            # reachable by owner_notification_block_reason (github_retry / PR #1666)
-            # for the current owner only. Other lanes, helpers, reviewers, non-human
-            # non-worker waiters (e.g. Orchestrator), and any active board obligation
-            # still fail closed here.
-            if waiting_is_human or waiting_is_non_worker:
-                owner_id = normalize_agent_id(str(task.get("owner") or ""))
-                bare_owner_notification = (
-                    task_status == "blocked"
-                    and waiting_is_human
-                    and role == ROLE_OWNER
-                    and bool(owner_id)
-                    and normalized == owner_id
-                )
-                if not bare_owner_notification:
-                    return False
-        if any(
-            _task_active_board_obligations(
-                config,
-                task,
-                status=status,
-                allow_worker_dependency_blocker=(task_status == "blocked"),
-            )
-        ):
-            return False
-    # A note or reopen nobody has ruled on stops every lane alike, including
-    # while its handover is deferred by a concurrent board write.
-    if _undecided_task_event(config, task, status=status) is not None:
         return False
     # An owner rejected in this review epoch does not get the card back on its
     # own, as a helper or as a failover target. Naming it as owner again is a
@@ -3568,6 +3591,15 @@ def _legacy_event_id(task_id: str, kind: str, payload: dict[str, Any]) -> str:
         separators=(",", ":"),
     )
     return f"legacy:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
+
+
+def _nonnegative_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _dict_entries(value: Any) -> list[dict[str, Any]]:

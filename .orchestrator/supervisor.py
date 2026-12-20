@@ -251,6 +251,7 @@ _FAILURE_HELPER_FUNCTIONS = [
 "_settle_fenced_sibling_worker",
 "agent_auto_dispatch_block_reason",
 "agent_can_take_task",
+"task_has_unresolved_decision_obligation",
 "agent_dispatch_disabled",
 "agent_dispatch_paused",
 "agent_open_task_counts",
@@ -4357,23 +4358,7 @@ def _continuation_approval_nonce_reused(
 
 
 def _expire_continuation_approval(task: dict[str, Any], *, now: str) -> dict[str, Any]:
-    approval = task["human_continuation_approval"]
-    expired = dict(approval)
-    expired.update(
-        {
-            "status": "expired",
-            "expired_at": now,
-            "consumed_at": None,
-            "consumed_by": None,
-            "consumption_reason": "approval expired before Supervisor consumption",
-        }
-    )
-    history = task.get("human_continuation_approval_history")
-    history = list(history) if isinstance(history, list) else []
-    history.append(expired)
-    task["human_continuation_approval_history"] = history
-    task.pop("human_continuation_approval", None)
-    return expired
+    return runtime_ai_status.retire_expired_continuation_approval(task, now=now)
 
 
 def consume_human_continuation_approvals(
@@ -4423,14 +4408,33 @@ def consume_human_continuation_approvals(
             tasks_path=tasks_path,
         )
         if validation_error or nonce_reused:
-            # Do not mutate a malformed, unauthorized, or replayed record. The
-            # task remains blocked, so a later cycle cannot turn bad state into
-            # an execution capability.
             rejection_reason = (
                 validation_error
                 if validation_error
                 else "continuation approval nonce has already been used"
             )
+            if (
+                validation_error
+                and not nonce_reused
+                and runtime_ai_status.continuation_approval_is_version_superseded(
+                    task,
+                    approval,
+                    now=now_dt,
+                )
+            ):
+                rejected = runtime_ai_status.retire_superseded_continuation_approval(
+                    task,
+                    now=now,
+                    reason=rejection_reason,
+                    rejected_by="Orchestrator",
+                    superseded_by_task_event_version=task.get("task_event_version"),
+                )
+                audit_events.append(("rejected", rejected))
+                changed = True
+                continue
+            # Do not mutate a malformed, unauthorized, or replayed record. The
+            # task remains blocked, so a later cycle cannot turn bad state into
+            # an execution capability.
             approval_id = str(approval.get("approval_id") or "").strip()
             task_id = str(task.get("id") or approval.get("task_id") or "").strip()
             dedup_key = f"{approval_id}:{task_id}:{rejection_reason}"
@@ -4534,7 +4538,11 @@ def consume_human_continuation_approvals(
                 "task_id": approval.get("task_id"),
                 "approval_id": approval.get("approval_id"),
                 "task_scope": approval.get("task_scope"),
-                "reason": approval.get("reason"),
+                "reason": (
+                    approval.get("rejection_reason") or approval.get("reason")
+                    if event_type == "rejected"
+                    else approval.get("reason")
+                ),
                 "issued_by": approval.get("issued_by"),
                 "issued_at": approval.get("issued_at"),
                 "expires_at": approval.get("expires_at"),
@@ -4559,7 +4567,23 @@ def consume_human_continuation_approvals(
                         ),
                     }
                     if event_type == "consumed"
-                    else {"expired_at": approval.get("expired_at")}
+                    else (
+                        {
+                            "rejected_at": approval.get("rejected_at"),
+                            "rejected_by": approval.get("rejected_by"),
+                            **(
+                                {
+                                    "superseded_by_task_event_version": approval[
+                                        "superseded_by_task_event_version"
+                                    ],
+                                }
+                                if "superseded_by_task_event_version" in approval
+                                else {}
+                            ),
+                        }
+                        if event_type == "rejected"
+                        else {"expired_at": approval.get("expired_at")}
+                    )
                 ),
             },
         )

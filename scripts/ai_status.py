@@ -758,6 +758,121 @@ def continuation_approval_is_expired(
     return expires_at.astimezone(UTC) <= current.astimezone(UTC)
 
 
+def continuation_approval_is_version_superseded(
+    task: dict[str, Any],
+    approval: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True only for a well-formed issued approval older than task_event_version.
+
+    Expired approvals are retired as ``expired`` rather than ``rejected``, and
+    malformed, tampered, wrong-scope, wrong-issuer, or future-version records
+    return False so they remain fail-closed.
+    """
+    if not isinstance(task, dict) or not isinstance(approval, dict):
+        return False
+    if str(approval.get("status") or "").strip().lower() != "issued":
+        return False
+    task_id = str(task.get("id") or "").strip()
+    if not task_id:
+        return False
+    if str(approval.get("task_id") or "").strip() != task_id:
+        return False
+    if str(approval.get("task_scope") or "").strip() != task_id:
+        return False
+    scope = approval.get("scope")
+    scoped_task_id = scope.get("task_id") if isinstance(scope, dict) else scope
+    if str(scoped_task_id or "").strip() != task_id:
+        return False
+    if canonical_agent_name(approval.get("issued_by")) != "Human/Ops":
+        return False
+    if not str(approval.get("approval_id") or "").strip():
+        return False
+    if not _continuation_approval_nonce_is_valid(approval.get("nonce")):
+        return False
+    reason = str(approval.get("reason") or "").strip()
+    if not reason or len(reason) > CONTINUATION_APPROVAL_MAX_REASON_LENGTH:
+        return False
+    issued_at = parse_timestamp(approval.get("issued_at"))
+    expires_at = parse_timestamp(approval.get("expires_at"))
+    if issued_at is None or expires_at is None:
+        return False
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    current = current.astimezone(UTC)
+    if issued_at.astimezone(UTC) > current:
+        return False
+    if expires_at.astimezone(UTC) <= issued_at.astimezone(UTC):
+        return False
+    if expires_at.astimezone(UTC) <= current:
+        return False
+    if "task_event_version" not in approval:
+        return False
+    raw_approval_version = approval.get("task_event_version")
+    if type(raw_approval_version) is not int or raw_approval_version < 0:
+        return False
+    task_event_version, version_error = _continuation_task_event_version(task)
+    if version_error:
+        return False
+    return raw_approval_version < task_event_version
+
+
+def retire_expired_continuation_approval(
+    task: dict[str, Any],
+    *,
+    now: str,
+) -> dict[str, Any]:
+    approval = task["human_continuation_approval"]
+    expired = dict(approval)
+    expired.update(
+        {
+            "status": "expired",
+            "expired_at": now,
+            "consumed_at": None,
+            "consumed_by": None,
+            "consumption_reason": "approval expired before Supervisor consumption",
+        }
+    )
+    history = task.get("human_continuation_approval_history")
+    history = list(history) if isinstance(history, list) else []
+    history.append(expired)
+    task["human_continuation_approval_history"] = history
+    task.pop("human_continuation_approval", None)
+    return expired
+
+
+def retire_superseded_continuation_approval(
+    task: dict[str, Any],
+    *,
+    now: str,
+    reason: str,
+    rejected_by: str,
+    superseded_by_task_event_version: int | None = None,
+) -> dict[str, Any]:
+    approval = task["human_continuation_approval"]
+    rejected = dict(approval)
+    updates: dict[str, Any] = {
+        "status": "rejected",
+        "rejected_at": now,
+        "rejected_by": rejected_by,
+        "rejection_reason": reason,
+        "consumed_at": None,
+        "consumed_by": None,
+        "consumption_reason": reason,
+    }
+    if type(superseded_by_task_event_version) is int and superseded_by_task_event_version >= 0:
+        updates["superseded_by_task_event_version"] = superseded_by_task_event_version
+    rejected.update(updates)
+    history = task.get("human_continuation_approval_history")
+    history = list(history) if isinstance(history, list) else []
+    history.append(rejected)
+    task["human_continuation_approval_history"] = history
+    task.pop("human_continuation_approval", None)
+    return rejected
+
+
 def continuation_approval_validation_error(
     task: dict[str, Any],
     approval: dict[str, Any],
@@ -6612,6 +6727,43 @@ def merge_group_recovery_publication_pending(task: dict[str, Any], handoffs: Any
     )
 
 
+def _is_preserved_non_worker_handoff(handoff: Any) -> bool:
+    if not isinstance(handoff, dict):
+        return False
+    if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
+        return False
+    return canonical_agent_name(handoff.get("to")) in NON_WORKER_ACTORS
+
+
+def _normalize_review_approved_handoffs(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    pending: list[dict[str, Any]],
+) -> None:
+    owner = canonical_agent_name(task.get("owner"))
+    owner_handoffs = [
+        handoff
+        for handoff in pending
+        if canonical_agent_name(handoff.get("to")) == owner
+        and handoff.get("status") != HANDOFF_SUPERSEDED
+    ]
+    preserved_non_worker = [
+        handoff for handoff in pending if _is_preserved_non_worker_handoff(handoff)
+    ]
+    for handoff in pending:
+        if handoff not in owner_handoffs and handoff not in preserved_non_worker:
+            handoff["status"] = "done"
+            handoff["resolved_at"] = iso_now()
+    if not owner_handoffs:
+        ensure_review_finalize_handoff(
+            state,
+            task,
+            from_agent=canonical_agent_name(task.get("reviewer")),
+            timestamp=iso_now(),
+            message=task.get("next"),
+        )
+
+
 def normalize_handoffs(state: dict[str, Any]) -> None:
     task_map = {task["id"]: task for task in state["tasks"]}
     pending_by_task: dict[str, list[dict[str, Any]]] = {}
@@ -6641,33 +6793,24 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
                 if merge_group_recovery_publication_pending(task, pending):
                     continue
                 for handoff in pending:
+                    if task_status != "done" and _is_preserved_non_worker_handoff(handoff):
+                        continue
                     handoff["status"] = "done"
                     handoff["resolved_at"] = iso_now()
                 continue
             if task_status == "review_approved":
-                owner = canonical_agent_name(task.get("owner"))
-                owner_handoffs = [
-                    handoff
-                    for handoff in pending
-                    if handoff.get("to") == owner and handoff.get("status") != HANDOFF_SUPERSEDED
-                ]
-                for handoff in pending:
-                    if handoff not in owner_handoffs:
-                        handoff["status"] = "done"
-                        handoff["resolved_at"] = iso_now()
-                if not owner_handoffs:
-                    ensure_review_finalize_handoff(
-                        state,
-                        task,
-                        from_agent=canonical_agent_name(task.get("reviewer")),
-                        timestamp=iso_now(),
-                        message=task.get("next"),
-                    )
+                _normalize_review_approved_handoffs(state, task, pending)
                 continue
 
         # A superseded handoff neither outranks the current one nor is closed by
-        # it: `assign` settles it once its holder is gone.
-        current = [handoff for handoff in pending if handoff.get("status") != HANDOFF_SUPERSEDED]
+        # it: `assign` settles it once its holder is gone. Pending non-worker
+        # decision handoffs (Orchestrator / Human/Ops) are likewise preserved.
+        current = [
+            handoff
+            for handoff in pending
+            if handoff.get("status") != HANDOFF_SUPERSEDED
+            and not _is_preserved_non_worker_handoff(handoff)
+        ]
         for handoff in current[:-1]:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
@@ -6676,25 +6819,12 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
         if task.get("status") != "review_approved":
             continue
         task_id = task.get("id")
-        owner = canonical_agent_name(task.get("owner"))
         pending = [
             handoff
             for handoff in state.get("handoffs", [])
             if handoff.get("task_id") == task_id and handoff.get("status") != "done"
         ]
-        owner_handoffs = [handoff for handoff in pending if handoff.get("to") == owner]
-        for handoff in pending:
-            if handoff not in owner_handoffs:
-                handoff["status"] = "done"
-                handoff["resolved_at"] = iso_now()
-        if not owner_handoffs:
-            ensure_review_finalize_handoff(
-                state,
-                task,
-                from_agent=canonical_agent_name(task.get("reviewer")),
-                timestamp=iso_now(),
-                message=task.get("next"),
-            )
+        _normalize_review_approved_handoffs(state, task, pending)
 
 
 _ALLOWED_OPTIONAL_PIN_CORRECTION_LOG_TYPES = frozenset(
@@ -8722,14 +8852,19 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         )
 
     existing = task.get("human_continuation_approval")
-    if isinstance(existing, dict) and str(existing.get("status") or "").lower() not in {
-        "consumed",
-        "expired",
-        "rejected",
-    }:
-        raise SystemExit(
-            f"Task {task_id} already has an active continuation approval; consume or expire it before issuing another"
-        )
+    retire_existing_kind: str | None = None
+    if isinstance(existing, dict):
+        existing_status = str(existing.get("status") or "").strip().lower()
+        if existing_status in {"consumed", "expired", "rejected"}:
+            retire_existing_kind = "terminal"
+        elif continuation_approval_is_expired(existing, now=now):
+            retire_existing_kind = "expired"
+        elif continuation_approval_is_version_superseded(task, existing, now=now):
+            retire_existing_kind = "version_superseded"
+        else:
+            raise SystemExit(
+                f"Task {task_id} already has an active continuation approval; consume or expire it before issuing another"
+            )
 
     nonce = str(args[3]).strip() if len(args) == 4 else ""
     if nonce and not _continuation_approval_nonce_is_valid(nonce):
@@ -8746,6 +8881,70 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         raise SystemExit("Continuation approval nonce has already been used; choose a new nonce")
 
     timestamp = iso_now()
+    if retire_existing_kind == "terminal" and isinstance(existing, dict):
+        history = task.get("human_continuation_approval_history")
+        history = list(history) if isinstance(history, list) else []
+        history.append(dict(existing))
+        task["human_continuation_approval_history"] = history
+        task.pop("human_continuation_approval", None)
+    elif retire_existing_kind == "expired":
+        expired_existing = retire_expired_continuation_approval(task, now=timestamp)
+        append_log(
+            {
+                "ts": timestamp,
+                "agent": actor,
+                "type": "human_continuation_approval_expired",
+                "task_id": task_id,
+                "approval_id": expired_existing.get("approval_id"),
+                "task_scope": expired_existing.get("task_scope"),
+                "reason": expired_existing.get("reason"),
+                "issued_by": expired_existing.get("issued_by"),
+                "issued_at": expired_existing.get("issued_at"),
+                "expires_at": expired_existing.get("expires_at"),
+                "nonce": expired_existing.get("nonce"),
+                **(
+                    {"task_event_version": expired_existing["task_event_version"]}
+                    if "task_event_version" in expired_existing
+                    else {}
+                ),
+                "expired_at": timestamp,
+            }
+        )
+    elif retire_existing_kind == "version_superseded" and isinstance(existing, dict):
+        rejection_reason = (
+            continuation_approval_validation_error(task, existing, now=now)
+            or "approval task_event_version does not match the task"
+        )
+        rejected_existing = retire_superseded_continuation_approval(
+            task,
+            now=timestamp,
+            reason=rejection_reason,
+            rejected_by=actor,
+            superseded_by_task_event_version=task_event_version,
+        )
+        append_log(
+            {
+                "ts": timestamp,
+                "agent": actor,
+                "type": "human_continuation_approval_rejected",
+                "task_id": task_id,
+                "approval_id": rejected_existing.get("approval_id"),
+                "task_scope": rejected_existing.get("task_scope"),
+                "reason": rejection_reason,
+                "issued_by": rejected_existing.get("issued_by"),
+                "issued_at": rejected_existing.get("issued_at"),
+                "expires_at": rejected_existing.get("expires_at"),
+                "nonce": rejected_existing.get("nonce"),
+                **(
+                    {"task_event_version": rejected_existing["task_event_version"]}
+                    if "task_event_version" in rejected_existing
+                    else {}
+                ),
+                "rejected_at": timestamp,
+                "rejected_by": actor,
+                "superseded_by_task_event_version": task_event_version,
+            }
+        )
     approval = {
         "approval_id": uuid.uuid4().hex,
         "approval_type": "human_ops_continuation",

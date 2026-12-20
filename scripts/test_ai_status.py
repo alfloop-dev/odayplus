@@ -2412,6 +2412,48 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
         self.assertEqual(pending[0]["to"], "Codex")
         self.assertEqual(pending[0]["from"], "Claude")
 
+    def test_normalize_handoffs_preserves_pending_non_worker_handoffs(self) -> None:
+        # 1. review_approved preserves both Orchestrator handoff and owner finalize handoff, closes stale reviewer handoff.
+        self.state["tasks"][0]["status"] = "review_approved"
+        self.state["handoffs"] = [
+            {"task_id": "REG-002", "from": "Codex", "to": "Claude", "status": "pending", "message": "stale review"},
+            {"task_id": "REG-002", "from": "Claude", "to": "Codex", "status": "pending", "message": "owner finalize"},
+            {"task_id": "REG-002", "from": "Codex", "to": "Orchestrator", "status": "pending", "message": "decision wait"},
+        ]
+        ai_status.normalize_handoffs(self.state)
+        self.assertEqual(
+            [(h["to"], h["status"]) for h in self.state["handoffs"]],
+            [("Claude", "done"), ("Codex", "pending"), ("Orchestrator", "pending")],
+        )
+
+        # 2. review_approved with missing owner handoff adds it while keeping pending Orchestrator handoff.
+        self.state["handoffs"] = [
+            {"task_id": "REG-002", "from": "Codex", "to": "Orchestrator", "status": "pending", "message": "decision wait"},
+        ]
+        ai_status.normalize_handoffs(self.state)
+        self.assertEqual(
+            [(h["to"], h["status"]) for h in self.state["handoffs"]],
+            [("Orchestrator", "pending"), ("Codex", "pending")],
+        )
+
+        # 3. blocked keeps pending Orchestrator handoff and closes stale worker handoff.
+        self.state["tasks"][0]["status"] = "blocked"
+        self.state["tasks"][0]["waiting_for"] = "Orchestrator"
+        self.state["handoffs"] = [
+            {"task_id": "REG-002", "from": "Codex", "to": "Claude", "status": "pending", "message": "stale review"},
+            {"task_id": "REG-002", "from": "Codex", "to": "Orchestrator", "status": "pending", "message": "decision wait"},
+        ]
+        ai_status.normalize_handoffs(self.state)
+        self.assertEqual(
+            [(h["to"], h["status"]) for h in self.state["handoffs"]],
+            [("Claude", "done"), ("Orchestrator", "pending")],
+        )
+
+        # 4. done closes all handoffs including non-worker handoffs.
+        self.state["tasks"][0]["status"] = "done"
+        ai_status.normalize_handoffs(self.state)
+        self.assertTrue(all(h["status"] == "done" for h in self.state["handoffs"]))
+
     def test_supersede_closes_legacy_blocker_and_resolves_blocker_entries(self) -> None:
         self.state["tasks"][0]["status"] = "blocked"
         self.state["tasks"][0]["waiting_for"] = "Gemini"
@@ -14405,6 +14447,89 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             ai_status.continuation_approval_validation_error(
                 task, dict(legacy_approval, nonce="bad nonce")
             )
+        )
+
+    def test_version_superseded_and_expired_approvals_retire_on_reissue_keeping_nonce_history(self) -> None:
+        for label, note_text in (
+            ("same_text_note", "Escalated to Human/Ops after repeated review churn."),
+            ("distinct_text_note", "New wait note after Human/Ops issued v7 approval"),
+        ):
+            with self.subTest(case=label):
+                task = self._task(task_event_version=7)
+                state = self._state(task)
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                    mock.patch.object(ai_status, "append_log") as append_log,
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    ai_status.command_approve_continuation(
+                        state,
+                        ["ODP-CONTINUATION-001", "v7 pass", "2099-01-01T00:00:00Z", f"nonce-old-{label}"],
+                    )
+                    # Current-version active approval cannot be replaced.
+                    with self.assertRaisesRegex(SystemExit, "already has an active continuation approval"):
+                        ai_status.command_approve_continuation(
+                            state,
+                            ["ODP-CONTINUATION-001", "duplicate", "2099-01-01T00:00:00Z", f"nonce-dup-{label}"],
+                        )
+                    # Advance event version via native note.
+                    with mock.patch.dict(os.environ, {"AI_NAME": "Claude2"}, clear=False):
+                        ai_status.command_note(state, ["ODP-CONTINUATION-001", note_text])
+                    self.assertEqual(task["task_event_version"], 8)
+
+                    # Reusing the old nonce fails before retiring the old approval.
+                    with self.assertRaisesRegex(SystemExit, "already been used"):
+                        ai_status.command_approve_continuation(
+                            state,
+                            ["ODP-CONTINUATION-001", "replay nonce", "2099-01-01T00:00:00Z", f"nonce-old-{label}"],
+                        )
+                    self.assertEqual(task["human_continuation_approval"]["nonce"], f"nonce-old-{label}")
+
+                    # Fresh nonce retires old approval as rejected and issues v8 approval immediately.
+                    append_log.reset_mock()
+                    ai_status.command_approve_continuation(
+                        state,
+                        ["ODP-CONTINUATION-001", "v8 pass", "2099-01-01T00:00:00Z", f"nonce-new-{label}"],
+                    )
+
+                old = task["human_continuation_approval_history"][-1]
+                new = task["human_continuation_approval"]
+                self.assertEqual(old["status"], "rejected")
+                self.assertEqual(old["nonce"], f"nonce-old-{label}")
+                self.assertEqual(old["task_event_version"], 7)
+                self.assertEqual(old["superseded_by_task_event_version"], 8)
+                self.assertEqual(new["status"], "issued")
+                self.assertEqual(new["nonce"], f"nonce-new-{label}")
+                self.assertEqual(new["task_event_version"], 8)
+                self.assertIn(f"nonce-old-{label}", state["human_continuation_approval_nonce_registry"])
+                self.assertIn(f"nonce-new-{label}", state["human_continuation_approval_nonce_registry"])
+                self.assertEqual(
+                    [call.args[0]["type"] for call in append_log.call_args_list],
+                    ["human_continuation_approval_rejected", "human_continuation_approval_issued"],
+                )
+
+        # An expired approval retires as expired on re-issue (never rejected).
+        expired_task = self._task(task_event_version=7)
+        expired_state = self._state(expired_task)
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+            mock.patch.object(ai_status, "append_log") as append_log,
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            ai_status.command_approve_continuation(
+                expired_state,
+                ["ODP-CONTINUATION-001", "old pass", "2099-01-01T00:00:00Z", "nonce-exp-old"],
+            )
+            expired_task["human_continuation_approval"]["expires_at"] = "2020-01-01T00:00:00Z"
+            expired_task["task_event_version"] = 8
+            ai_status.command_approve_continuation(
+                expired_state,
+                ["ODP-CONTINUATION-001", "new pass", "2099-01-01T00:00:00Z", "nonce-exp-new"],
+            )
+        self.assertEqual(expired_task["human_continuation_approval_history"][-1]["status"], "expired")
+        self.assertEqual(
+            [call.args[0]["type"] for call in append_log.call_args_list][-2:],
+            ["human_continuation_approval_expired", "human_continuation_approval_issued"],
         )
 
     def test_staging_foundation_fixture_code_identifiers_do_not_trigger_hard_gate(self) -> None:
