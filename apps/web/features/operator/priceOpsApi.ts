@@ -37,21 +37,21 @@ function simulation(value: PriceSimulation): boolean {
     band => !!band && [band.p10, band.p50, band.p90].every(Number.isFinite) && band.p10 <= band.p50 && band.p50 <= band.p90,
   );
 }
-async function request<T>(planId: string, suffix: string, body?: unknown, intent?: PriceIntent): Promise<T | null> {
+async function request<T>(planId: string, suffix: string, body?: unknown, intent?: PriceIntent, roleId?: string | null): Promise<T | null> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20_000);
   try {
     const response = await fetch(`/api/v1/priceops/plans/${encodeURIComponent(planId)}${suffix}`, {
       method: body === undefined ? "GET" : "POST", signal: controller.signal, cache: "no-store",
-      headers: { "Content-Type": "application/json", ...operatorSecurityHeaders(),
+      headers: { "Content-Type": "application/json", ...operatorSecurityHeaders(roleId),
         ...(intent ? { "Idempotency-Key": intent.key, "X-Correlation-Id": intent.correlationId } : {}) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     return response.ok ? await response.json() as T : null;
   } catch { return null; } finally { clearTimeout(timeout); }
 }
-export async function fetchPriceComparison(planId: string, itemId: string): Promise<PriceComparison | null> {
-  const value = await request<PriceComparison>(planId, "/comparison");
+export async function fetchPriceComparison(planId: string, itemId: string, roleId?: string | null): Promise<PriceComparison | null> {
+  const value = await request<PriceComparison>(planId, "/comparison", undefined, undefined, roleId);
   if (!value || value.plan_id !== planId || !Array.isArray(value.items) ||
       !value.items.some(item => item.item_id === itemId) ||
       !value.items.every(item => simulation(item.baseline_simulation) && simulation(item.candidate_simulation)) ||
@@ -61,10 +61,10 @@ export async function fetchPriceComparison(planId: string, itemId: string): Prom
       (!Array.isArray(value.approval_actor_blockers) || value.approval_actor_blockers.some(reason => typeof reason !== "string"))) return null;
   return value;
 }
-export async function simulatePriceScenario(planId: string, itemId: string, candidatePrice: number, intent: PriceIntent): Promise<PriceScenario | null> {
+export async function simulatePriceScenario(planId: string, itemId: string, candidatePrice: number, intent: PriceIntent, roleId?: string | null): Promise<PriceScenario | null> {
   const value = await request<PriceScenario>(planId, "/simulate-scenario", {
     candidate_prices: { [itemId]: candidatePrice }, reason: "Operator candidate scenario simulation",
-  }, intent);
+  }, intent, roleId);
   const item = value?.items?.find(item => item.item_id === itemId);
   if (!value || value.plan_id !== planId || !nonempty(value.scenario_id) || !nonempty(value.audit_event_id) ||
       value.correlation_id !== intent.correlationId || typeof value.is_feasible !== "boolean" ||
@@ -74,11 +74,11 @@ export async function simulatePriceScenario(planId: string, itemId: string, cand
   return value;
 }
 export async function writePriceDecision(params: {
-  planId: string; actor: string; decision: PriceDecision; reason: string; scenarioId: string; intent: PriceIntent;
+  planId: string; actor: string; decision: PriceDecision; reason: string; scenarioId: string; intent: PriceIntent; roleId?: string | null;
 }): Promise<PriceWriteback | null> {
   const value = await request<PriceWriteback>(params.planId, "/decision-writeback", {
     actor: params.actor, decision: params.decision, reason: params.reason, selected_scenario_id: params.scenarioId,
-  }, params.intent);
+  }, params.intent, params.roleId);
   if (!value || value.plan_id !== params.planId || value.actor !== params.actor || value.decision !== params.decision ||
       value.reason !== params.reason || value.selected_scenario_id !== params.scenarioId ||
       value.idempotency_key !== params.intent.key || value.correlation_id !== params.intent.correlationId ||

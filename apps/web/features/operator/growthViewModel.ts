@@ -457,9 +457,9 @@ type GrowthTransportResult =
 
 async function growthRequest(
   path: string,
-  options: RequestInit & { correlationId?: string; timeoutMs?: number } = {},
+  options: RequestInit & { correlationId?: string; timeoutMs?: number; roleId?: string | null } = {},
 ): Promise<GrowthTransportResult> {
-  const { correlationId, timeoutMs, ...fetchOptions } = options;
+  const { correlationId, timeoutMs, roleId, ...fetchOptions } = options;
   const controller = timeoutMs ? new AbortController() : undefined;
   let timedOut = false;
   let response: Response | undefined;
@@ -473,7 +473,7 @@ async function growthRequest(
       headers: {
         "Content-Type": "application/json",
         "X-Correlation-Id": correlationId ?? newCorrelationId(),
-        ...operatorSecurityHeaders(),
+        ...operatorSecurityHeaders(roleId),
         ...(fetchOptions.headers ?? {}),
       },
     });
@@ -500,7 +500,7 @@ async function growthRequest(
 /** Write contract: anything but a parsed 2xx body is an unconfirmed result (null). */
 async function apiFetch<T>(
   path: string,
-  options: RequestInit & { correlationId?: string; timeoutMs?: number } = {},
+  options: RequestInit & { correlationId?: string; timeoutMs?: number; roleId?: string | null } = {},
 ): Promise<T | null> {
   const result = await growthRequest(path, options);
   if (result.kind !== "reply" || !result.response.ok || !result.parsed) return null;
@@ -523,6 +523,7 @@ export async function createGrowthDraft(params: {
   rationale?: string;
   rollbackPlan?: string;
   idempotencyKey?: string;
+  roleId?: string | null;
 }): Promise<{ id: string; status: string; kind: string; correlationId: string } | null> {
   const idempotencyKey = params.idempotencyKey ?? newIdempotencyKey();
   const correlationId = newCorrelationId();
@@ -535,6 +536,7 @@ export async function createGrowthDraft(params: {
     method: "POST",
     timeoutMs: 20_000,
     correlationId,
+    roleId: params.roleId,
     headers: {
       "Idempotency-Key": idempotencyKey,
     },
@@ -604,10 +606,12 @@ export async function checkGrowthConflicts(params: {
   channel: string;
   budget: number;
   excludeActionId?: string;
+  roleId?: string | null;
 }): Promise<ConflictResult | null> {
   return apiFetch<ConflictResult>("/conflicts/check", {
     method: "POST",
     correlationId: newCorrelationId(),
+    roleId: params.roleId,
     body: JSON.stringify({
       kind: params.kind,
       store: params.store,
@@ -623,6 +627,7 @@ export async function checkGrowthConflicts(params: {
 export async function submitGrowthForApproval(params: {
   actionId: string;
   idempotencyKey?: string;
+  roleId?: string | null;
 }): Promise<{ actionId: string; status: string; approval: GrowthApproval; correlationId: string } | null> {
   const correlationId = newCorrelationId();
   const result = await apiFetch<{
@@ -634,6 +639,7 @@ export async function submitGrowthForApproval(params: {
     method: "POST",
     timeoutMs: 20_000,
     correlationId,
+    roleId: params.roleId,
     headers: { "Idempotency-Key": params.idempotencyKey ?? newIdempotencyKey() },
     body: JSON.stringify({}),
   });
@@ -652,6 +658,7 @@ export async function resolveGrowthApproval(params: {
   idempotencyKey?: string;
   decision: "approved" | "rejected";
   reason?: string;
+  roleId?: string | null;
 }): Promise<{ approvalId: string; growthStatus: string; correlationId: string } | null> {
   const correlationId = newCorrelationId();
   const result = await apiFetch<{
@@ -663,6 +670,7 @@ export async function resolveGrowthApproval(params: {
     method: "POST",
     timeoutMs: 20_000,
     correlationId,
+    roleId: params.roleId,
     headers: { "Idempotency-Key": params.idempotencyKey ?? newIdempotencyKey() },
     body: JSON.stringify({ decision: params.decision, reason: params.reason ?? "" }),
   });
@@ -679,6 +687,7 @@ export async function transitionGrowthAction(params: {
   actionId: string;
   idempotencyKey?: string;
   targetStatus: GrowthStatus;
+  roleId?: string | null;
 }): Promise<{ actionId: string; status: GrowthStatus; correlationId: string } | null> {
   const correlationId = newCorrelationId();
   const result = await apiFetch<{
@@ -689,6 +698,7 @@ export async function transitionGrowthAction(params: {
     method: "POST",
     timeoutMs: 20_000,
     correlationId,
+    roleId: params.roleId,
     headers: { "Idempotency-Key": params.idempotencyKey ?? newIdempotencyKey() },
     body: JSON.stringify({ targetStatus: params.targetStatus }),
   });
@@ -709,6 +719,7 @@ export async function writeGrowthOutcome(params: {
   evidenceLevel?: EvidenceLevel | null;
   rationale?: string;
   idempotencyKey?: string;
+  roleId?: string | null;
 }): Promise<{ actionId: string; outcome: string; correlationId: string } | null> {
   const idempotencyKey = params.idempotencyKey ?? newIdempotencyKey();
   const correlationId = newCorrelationId();
@@ -719,6 +730,7 @@ export async function writeGrowthOutcome(params: {
   }>(`/actions/${params.actionId}/outcome`, {
     method: "POST",
     correlationId,
+    roleId: params.roleId,
     headers: {
       "Idempotency-Key": idempotencyKey,
     },
@@ -1013,9 +1025,11 @@ async function readGrowth<T>(
   path: string,
   correlationId: string,
   parse: (body: unknown) => T | null,
+  roleId?: string | null,
 ): Promise<GrowthRead<T>> {
   const result = await growthRequest(path, {
     correlationId,
+    roleId,
     headers: { "X-Correlation-Id": correlationId },
   });
   if (result.kind === "failed") {
@@ -1109,6 +1123,7 @@ export async function fetchGrowthApiData(params: {
   segmentId?: string;
 } = {}, options: {
   allowFixtureFallback?: boolean;
+  roleId?: string | null;
 } = {}): Promise<GrowthApiData> {
   const allowFixtureFallback =
     options.allowFixtureFallback ?? operatorFixturesAllowed();
@@ -1120,11 +1135,11 @@ export async function fetchGrowthApiData(params: {
   try {
     const [freshnessRes, segmentsRes, recommendationsReply, actionsReply] = await Promise.all([
       readGrowth("growth freshness", "/freshness", correlationId,
-        (body) => (isFreshnessBody(body) ? body : null)),
-      readGrowth("growth segments", "/segments", correlationId, parseList<GrowthSegment>(isSegmentRow)),
+        (body) => (isFreshnessBody(body) ? body : null), options.roleId),
+      readGrowth("growth segments", "/segments", correlationId, parseList<GrowthSegment>(isSegmentRow), options.roleId),
       readGrowth("growth recommendations", `/recommendations${segmentQuery}`, correlationId,
-        parseList(isRecommendationRow, normalizePriceRecommendation)),
-      readGrowth("growth actions", `/actions${segmentQuery}`, correlationId, parseList<GrowthItem>(isActionRow)),
+        parseList(isRecommendationRow, normalizePriceRecommendation), options.roleId),
+      readGrowth("growth actions", `/actions${segmentQuery}`, correlationId, parseList<GrowthItem>(isActionRow), options.roleId),
     ]);
     const visibleSegmentIds = new Set(segmentsRes.ok ? segmentsRes.body.items.map((segment) => segment.id) : []);
     const recommendationsRes = withinVisibleSegments(recommendationsReply, visibleSegmentIds, "growth recommendations", correlationId);
