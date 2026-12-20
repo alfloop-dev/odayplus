@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
@@ -182,6 +183,115 @@ def test_inventory_distinguishes_empty_ineligible_and_missing_labels(inventory_s
         assert item.eligible_row_count == item.labeled_row_count + item.eligible_unlabeled_row_count
     assert excluded.ineligible_row_count == excluded.unknown_eligibility_row_count == 1
     assert len(client.stats_calls) == 3
+
+
+@pytest.mark.parametrize("inventory_source", tuple(MODEL_SPECS), indirect=True)
+def test_inventory_preserves_labeled_statistics_with_one_relation_scan(
+    inventory_source, record_property,
+) -> None:
+    spec, client, seed = inventory_source
+    seed(
+        *[{spec.temporal_column: _at(ORIGIN + timedelta(days=i // 2), 0)} for i in range(11)],
+        *[{spec.label_column: None} for _ in range(3)],
+        {"is_training_eligible": False},
+        {"is_training_eligible": False, spec.label_column: None},
+        {"is_training_eligible": None},
+        {"is_training_eligible": None, spec.label_column: None},
+        {"view_name": "other_view"},
+        {"view_version": "other-version"},
+    )
+    inventory = PostgresModelReadySource(client).inventory(spec)
+    assert len(client.stats_calls) == 1
+    sql, params = client.stats_calls[0]
+    assert params == (spec.relation.split(".")[1], spec.expected_view_version)
+    assert inventory.ready
+    assert inventory.total_row_count == 18
+    assert inventory.eligible_row_count == 14
+    assert inventory.eligible_unlabeled_row_count == 3
+    assert inventory.ineligible_row_count == inventory.unknown_eligibility_row_count == 2
+    assert inventory.labeled_row_count == 11
+    assert (inventory.train_row_count, inventory.validation_row_count, inventory.test_row_count) == (7, 2, 2)
+    assert inventory.tenant_count == (2 if "tenant_id" in spec.required_columns else 0)
+    assert inventory.source_snapshot_count == 12
+    assert inventory.temporal_min == _at(ORIGIN, 0).isoformat()
+    assert inventory.temporal_max == _at(ORIGIN + timedelta(days=5), 0).isoformat()
+
+    # Pre-change SQL is a test-only compatibility/plan oracle, never a second
+    # product query path. EXPLAIN ANALYZE uses only this scratch database.
+    tenant = "tenant_id" if "tenant_id" in spec.required_columns else "NULL::text AS tenant_id"
+    legacy_sql = (
+        f"WITH eligible AS ("
+        f"SELECT {spec.temporal_column} AS observed_at, {tenant}, "
+        f"source_snapshot_ids, ntile(5) OVER (ORDER BY {spec.temporal_column}, entity_id) AS temporal_fifth "
+        f"FROM {spec.relation} WHERE view_name = ? AND view_version = ? "
+        f"AND is_training_eligible = true AND {spec.label_column} IS NOT NULL"
+        f"), source_ids AS (SELECT DISTINCT unnest(source_snapshot_ids) AS source_snapshot_id FROM eligible) "
+        f"SELECT (SELECT count(*) FROM {spec.relation} WHERE view_name = ? AND view_version = ? "
+        f"AND is_training_eligible = true) AS eligible_count, count(*) AS labeled_count, "
+        f"count(*) FILTER (WHERE temporal_fifth <= 3) AS train_count, "
+        f"count(*) FILTER (WHERE temporal_fifth = 4) AS validation_count, "
+        f"count(*) FILTER (WHERE temporal_fifth = 5) AS test_count, "
+        f"count(DISTINCT tenant_id) AS tenant_count, "
+        f"(SELECT count(*) FROM source_ids) AS source_snapshot_count, "
+        f"min(observed_at) AS temporal_min, max(observed_at) AS temporal_max FROM eligible"
+    )
+    legacy_params = (*params, *params)
+    legacy = client.query_one(legacy_sql, legacy_params)
+    assert legacy == {
+        "eligible_count": inventory.eligible_row_count,
+        "labeled_count": inventory.labeled_row_count,
+        "train_count": inventory.train_row_count,
+        "validation_count": inventory.validation_row_count,
+        "test_count": inventory.test_row_count,
+        "tenant_count": inventory.tenant_count,
+        "source_snapshot_count": inventory.source_snapshot_count,
+        "temporal_min": _at(ORIGIN, 0),
+        "temporal_max": _at(ORIGIN + timedelta(days=5), 0),
+    }
+
+    def nodes(plan):
+        yield plan
+        for child in plan.get("Plans", []):
+            yield from nodes(child)
+
+    evidence = {}
+    for name, statement, bindings, expected_scans in (
+        ("legacy", legacy_sql, legacy_params, 2), ("scoped", sql, params, 1),
+    ):
+        explained = client.query_one(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) " + statement, bindings,
+        )["QUERY PLAN"][0]
+        scans = [node for node in nodes(explained["Plan"])
+                 if node.get("Relation Name") == spec.relation.split(".")[1]]
+        assert len(scans) == expected_scans
+        assert all(node["Actual Loops"] == 1 for node in scans)
+        evidence[name] = {"relation_scans": len(scans), "explain": explained}
+    record_property("inventory_query_plans", json.dumps(evidence))
+
+
+@pytest.mark.parametrize(("change", "reason"), (
+    ("DROP TABLE model_ready.view_contracts", "MODEL_READY_CONTRACT_REGISTRY_MISSING"),
+    ("DELETE FROM model_ready.view_contracts", "MODEL_READY_CONTRACT_NOT_REGISTERED"),
+    ("UPDATE model_ready.view_contracts SET view_version = 'other'", "MODEL_READY_CONTRACT_VERSION_MISMATCH"),
+    ("UPDATE model_ready.view_contracts SET installer_sha256 = NULL", "MODEL_READY_CONTRACT_INSTALLER_SHA_MISSING"),
+    ("UPDATE model_ready.view_contracts SET contract_state = 'BLOCKED'", "MODEL_READY_CONTRACT_BLOCKED"),
+    ("UPDATE model_ready.view_contracts SET training_enabled = false", "MODEL_READY_CONTRACT_BLOCKED"),
+    ("UPDATE model_ready.view_contracts SET blocked_reason = 'UPSTREAM_NOT_ADMITTED'", "UPSTREAM_NOT_ADMITTED"),
+    ("DROP TABLE {relation}", "MODEL_READY_RELATION_MISSING"),
+    ("ALTER TABLE {relation} DROP COLUMN {label}", "MODEL_READY_COLUMNS_MISSING"),
+))
+def test_inventory_unqueried_denominator_is_unknown_not_zero(inventory_source, change, reason) -> None:
+    spec, client, seed = inventory_source
+    seed({})
+    client.execute(change.format(relation=spec.relation, label=spec.label_column))
+    inventory = PostgresModelReadySource(client).inventory(spec)
+    assert inventory.blocked_reason == reason
+    assert not inventory.ready
+    assert inventory.eligible_row_count == inventory.labeled_row_count == 0  # Legacy contract.
+    for field in ("total_row_count", "ineligible_row_count", "unknown_eligibility_row_count",
+                  "eligible_unlabeled_row_count"):
+        assert inventory.to_dict()[field] is None
+    assert client.stats_calls == []
 
 
 def _install_minimal_authoritative_schema(connection) -> None:
@@ -3218,6 +3328,10 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
             future_inventory = source.inventory(spec)
             assert future_inventory.eligible_row_count == 0
             assert future_inventory.labeled_row_count == 0
+            assert future_inventory.total_row_count == len(future)
+            assert future_inventory.ineligible_row_count == len(future)
+            assert future_inventory.unknown_eligibility_row_count == 0
+            assert future_inventory.eligible_unlabeled_row_count == 0
             assert future_inventory.ready is False
             assert_target_refused("PRIOR_FEATURE_NOT_MATURE")
 
@@ -3260,6 +3374,10 @@ def test_postgresql_forecast_view_admits_only_eof_proven_target_and_prior_partit
                 healthy_inventory = source.inventory(spec)
                 assert healthy_inventory.ready is True
                 assert healthy_inventory.eligible_row_count == 1
+                assert healthy_inventory.total_row_count == len(future) + 29
+                assert healthy_inventory.ineligible_row_count == len(future) + 28
+                assert healthy_inventory.unknown_eligibility_row_count == 0
+                assert healthy_inventory.eligible_unlabeled_row_count == 0
                 multi_bounds = DataBounds(
                     _at(healthy_first_day, 0),
                     _at(FORECAST_TARGET_DAY + timedelta(days=1), 0),
