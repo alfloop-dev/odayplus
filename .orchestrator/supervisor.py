@@ -4401,6 +4401,7 @@ def consume_human_continuation_approvals(
             task,
             approval,
             now=now_dt,
+            state=status,
         )
         nonce_reused = _continuation_approval_nonce_reused(
             status,
@@ -4522,7 +4523,23 @@ def consume_human_continuation_approvals(
 
         # The existing review-churn policy uses this checkpoint to avoid
         # re-escalating the same reopen epoch on every ready-dispatch tick.
-        task["review_churn_reassigned_at_count"] = max(reassigned_count, reopen_count)
+        # Do not advance past undecided reviewer reopens beyond the escalation epoch.
+        try:
+            escalated_count = max(
+                0,
+                int(
+                    consumed.get("review_churn_escalated_at_count")
+                    or task.get("review_churn_escalated_at_count")
+                    or 0
+                ),
+            )
+        except (TypeError, ValueError):
+            escalated_count = 0
+        if has_remaining_undecided:
+            checkpoint_target = escalated_count if escalated_count > 0 else reassigned_count
+        else:
+            checkpoint_target = escalated_count if escalated_count > 0 else reopen_count
+        task["review_churn_reassigned_at_count"] = max(reassigned_count, checkpoint_target)
         task["review_churn_continuation_consumed_at"] = now
         task["review_churn_continuation_consumed_by"] = consumed.get("issued_by")
         task.pop("helper_execution_lease", None)

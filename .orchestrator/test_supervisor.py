@@ -17029,6 +17029,327 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertTrue(dispatch_engine.advance_approved_prs_to_merge(config, resumed, {"review_approved"}))
                 route_mock.assert_called_once()
 
+    def test_continuation_for_blocker_a_preserves_independent_reviewer_reopen_b(self) -> None:
+        """Consuming a continuation for independent blocker A never clears reviewer reopen B."""
+        fixed_ts = "2026-12-20T06:00:00Z"
+        client_consent_msg = "等待客戶書面同意後才可繼續"
+        churn_msg = "Escalated to Human/Ops after review churn; wait for manual decision."
+
+        # Main E2E scenario: legacy escalated card -> reviewer reopen B (count=5, v1)
+        # -> owner blocker A (v2) -> Human/Ops approves A explicitly.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+                review_reopen_count=4,
+                review_churn_escalated_at=fixed_ts,
+                review_churn_escalated_at_count=4,
+                task_event_version=0,
+            )
+            stack.enter_context(mock.patch.object(ai_status, "iso_now", return_value=fixed_ts))
+
+            board_reopen = self._native(
+                "Claude", "reopen", "EVENT-1", client_consent_msg, "--reason=review_finding"
+            )
+            reopen_b = dict(board_reopen["tasks"][0]["review_reopen_history"][-1])
+            self.assertEqual(reopen_b["count"], 5)
+
+            board_blk = self._native("Antigravity", "blocker", "EVENT-1", churn_msg, "Human/Ops")
+            blk_a = dict(board_blk["blockers"][-1])
+            self.assertGreater(blk_a["event_version"], reopen_b["event_version"])
+
+            # Issue for A, expire, reject expired nonce replay, reissue with fresh nonce.
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                issued_exp = self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Allow blocker A only (expired)",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-reopen-b-expired",
+                    f"--event-id={blk_a['event_id']}",
+                    f"--event-version={blk_a['event_version']}",
+                )
+            exp_approval = issued_exp["tasks"][0]["human_continuation_approval"]
+            self.assertEqual(
+                exp_approval["covered_blocker_refs"],
+                [
+                    {
+                        "event_schema_version": 1,
+                        "event_id": blk_a["event_id"],
+                        "event_version": blk_a["event_version"],
+                    }
+                ],
+            )
+            self.assertEqual(exp_approval["covered_reopen_refs"], [])
+            issued_exp["tasks"][0]["human_continuation_approval"]["expires_at"] = "2020-01-01T00:00:00Z"
+            path.write_text(json.dumps(issued_exp))
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            with self.assertRaisesRegex(SystemExit, "already been used"):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Replay expired nonce",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-reopen-b-expired",
+                    f"--event-id={blk_a['event_id']}",
+                    f"--event-version={blk_a['event_version']}",
+                )
+
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                issued = self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Allow blocker A only",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-reopen-b-valid",
+                    f"--event-id={blk_a['event_id']}",
+                    f"--event-version={blk_a['event_version']}",
+                )
+            valid_approval = deepcopy(issued["tasks"][0]["human_continuation_approval"])
+            self.assertEqual(valid_approval["covered_reopen_refs"], [])
+
+            # Tampered covered_reopen_refs naming B fails closed without resolving A or mutating card.
+            tampered_board = deepcopy(issued)
+            tampered_approval = deepcopy(valid_approval)
+            tampered_approval["covered_reopen_refs"] = [
+                {
+                    "event_schema_version": 1,
+                    "event_id": reopen_b["event_id"],
+                    "event_version": reopen_b["event_version"],
+                }
+            ]
+            tampered_board["tasks"][0]["human_continuation_approval"] = tampered_approval
+            path.write_text(json.dumps(tampered_board))
+            self.assertIn(
+                "covered_reopen_refs",
+                ai_status.continuation_approval_validation_error(
+                    tampered_board["tasks"][0], tampered_approval, state=tampered_board
+                )
+                or "",
+            )
+            self.assertFalse(supervisor.consume_human_continuation_approvals(config, state))
+            still_open = json.loads(path.read_text())
+            self.assertEqual([b["status"] for b in still_open["blockers"]], ["open"])
+            self.assertEqual(still_open["tasks"][0]["status"], "blocked")
+            self.assertEqual(still_open["tasks"][0]["waiting_for"], "Human/Ops")
+
+            # Restore untampered approval and consume: ONLY A resolves, B remains undecided,
+            # checkpoint stays at 4 (not 5), card stays blocked waiting for Orchestrator.
+            path.write_text(json.dumps(issued))
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            after = json.loads(path.read_text())
+            after_task = after["tasks"][0]
+            self.assertEqual([b["status"] for b in after["blockers"]], ["resolved"])
+            self.assertEqual(after_task["status"], "blocked")
+            self.assertEqual(after_task["waiting_for"], "Orchestrator")
+            self.assertEqual(after_task["review_churn_reassigned_at_count"], 4)
+            for role, agent in (
+                ("owner", "Antigravity"),
+                ("helper", "Codex"),
+                ("reviewer", "Claude"),
+                ("helper", "Antigravity"),
+                ("owner", "Codex"),
+            ):
+                self.assertFalse(supervisor.agent_can_take_task(config, agent, after_task, role=role, status=after))
+
+            # Tick hands over B once; repeated ticks are idempotent with zero dispatch.
+            self.assertEqual(self._tick(config, state, times=3), [])
+            handed = json.loads(path.read_text())
+            self.assertEqual(handed["tasks"][0]["review_churn_decision_event"]["event_id"], reopen_b["event_id"])
+            self.assertEqual(handed["tasks"][0]["review_churn_decision_event"]["event_version"], reopen_b["event_version"])
+            self.assertEqual(sum(h["to"] == "Orchestrator" for h in handed["handoffs"]), 1)
+
+            # Consumed nonce cannot be reused on this card or another Human/Ops wait.
+            self.assertTrue(ai_status._continuation_approval_nonce_in_use(handed, "nonce-reopen-b-valid"))
+            with self.assertRaisesRegex(SystemExit, "not waiting for Human/Ops"):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Reuse consumed nonce",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-reopen-b-valid",
+                )
+            with tempfile.TemporaryDirectory() as replay_dir, contextlib.ExitStack() as replay_stack:
+                _r_cfg, replay_path, _r_state = self._enter_event_harness(
+                    replay_stack,
+                    Path(replay_dir),
+                    status="blocked",
+                    owner="Antigravity",
+                    reviewer="Claude",
+                    waiting_for="Human/Ops",
+                    review_reopen_count=4,
+                    review_churn_escalated_at=fixed_ts,
+                    review_churn_escalated_at_count=4,
+                    task_event_version=1,
+                )
+                replay_board = json.loads(replay_path.read_text())
+                replay_board["human_continuation_approval_nonce_registry"] = dict(
+                    handed["human_continuation_approval_nonce_registry"]
+                )
+                replay_path.write_text(json.dumps(replay_board))
+                with self.assertRaisesRegex(SystemExit, "already been used"):
+                    self._native(
+                        "Human/Ops",
+                        "approve_continuation",
+                        "EVENT-1",
+                        "Replay consumed nonce on another Human/Ops wait",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-reopen-b-valid",
+                    )
+
+            # Flagless Orchestrator note does NOT settle B.
+            self._native("Orchestrator", "note", "EVENT-1", "Ordinary note while reopen B waits")
+            self.assertNotIn("decided_event", json.loads(path.read_text())["tasks"][0]["note_history"][-1])
+            self.assertEqual(self._tick(config, state, times=2), [])
+            self.assertEqual(json.loads(path.read_text())["tasks"][0]["status"], "blocked")
+
+            # Explicit decision for B settles B and dispatches owner exactly once.
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Client written consent verified; resume",
+                f"--event-id={reopen_b['event_id']}",
+                f"--event-version={reopen_b['event_version']}",
+            )
+            self.assertEqual(self._tick(config, state, times=3), [("antigravity", "owned_in_progress_dispatch")])
+            final = json.loads(path.read_text())
+            self.assertEqual(final["tasks"][0]["status"], "in_progress")
+            self.assertNotIn("waiting_for", final["tasks"][0])
+            self.assertEqual(final["tasks"][0]["branch"], "task/EVENT-1")
+            self.assertEqual(final["tasks"][0]["artifacts"], ["existing.py"])
+            self.assertEqual(final["tasks"][0]["reviewer"], "Claude")
+
+        # Subtest (a): approving sole open owner blocker A without --event-id when B has count=4 <= 4
+        # still yields covered_reopen_refs == [] and keeps B undecided until Orchestrator decides it.
+        with (
+            self.subTest(case="sole_owner_blocker_count_within_escalated_count"),
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.ExitStack() as stack,
+        ):
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+                review_reopen_count=3,
+                review_churn_escalated_at=fixed_ts,
+                review_churn_escalated_at_count=4,
+                task_event_version=0,
+            )
+            stack.enter_context(mock.patch.object(ai_status, "iso_now", return_value=fixed_ts))
+            board_reopen = self._native(
+                "Claude", "reopen", "EVENT-1", client_consent_msg, "--reason=review_finding"
+            )
+            reopen_b = dict(board_reopen["tasks"][0]["review_reopen_history"][-1])
+            self.assertEqual(reopen_b["count"], 4)
+            self._native("Antigravity", "blocker", "EVENT-1", churn_msg, "Human/Ops")
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                issued = self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Allow sole owner blocker A",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-sole-owner-a",
+                )
+            self.assertEqual(issued["tasks"][0]["human_continuation_approval"]["covered_reopen_refs"], [])
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            after = json.loads(path.read_text())
+            self.assertEqual([b["status"] for b in after["blockers"]], ["resolved"])
+            self.assertEqual(after["tasks"][0]["status"], "blocked")
+            self.assertEqual(after["tasks"][0]["waiting_for"], "Orchestrator")
+            self.assertEqual(self._tick(config, state, times=2), [])
+            self._native(
+                "Orchestrator",
+                "note",
+                "EVENT-1",
+                "Reopen B adjudicated",
+                f"--event-id={reopen_b['event_id']}",
+                f"--event-version={reopen_b['event_version']}",
+            )
+            self.assertEqual(self._tick(config, state, times=2), [("antigravity", "owned_in_progress_dispatch")])
+
+        # Subtest (b): valid legacy kind=review_churn escalation approval resolves the blocker
+        # and covers its prior escalated churn reopen cleanly to todo, dispatching once.
+        with (
+            self.subTest(case="valid_legacy_kind_review_churn_escalation"),
+            tempfile.TemporaryDirectory() as directory,
+            contextlib.ExitStack() as stack,
+        ):
+            prior_reopen = {
+                "event_schema_version": 1,
+                "event_id": "9" * 32,
+                "event_version": 1,
+                "count": 4,
+                "at": fixed_ts,
+                "by": "Claude",
+                "owner": "Antigravity",
+                "is_churn": True,
+                "reason": "review_finding",
+                "message": "Prior escalated churn finding",
+            }
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+                next=churn_msg,
+                review_reopen_count=4,
+                review_churn_escalated_at=fixed_ts,
+                review_churn_escalated_at_count=4,
+                review_reopen_history=[prior_reopen],
+                task_event_version=1,
+            )
+            stack.enter_context(mock.patch.object(ai_status, "iso_now", return_value=fixed_ts))
+            board = json.loads(path.read_text())
+            board["blockers"] = [
+                {
+                    "task_id": "EVENT-1",
+                    "owner": "Antigravity",
+                    "waiting_for": "Human/Ops",
+                    "kind": "review_churn",
+                    "message": churn_msg,
+                    "status": "open",
+                    "created_at": fixed_ts,
+                    "event_schema_version": 1,
+                    "event_id": "a" * 32,
+                    "event_version": 1,
+                }
+            ]
+            path.write_text(json.dumps(board))
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                issued = self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Allow legacy review_churn escalation",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-legacy-churn-ok",
+                )
+            self.assertEqual(
+                issued["tasks"][0]["human_continuation_approval"]["covered_reopen_refs"],
+                [{"event_schema_version": 1, "event_id": prior_reopen["event_id"], "event_version": 1}],
+            )
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            after = json.loads(path.read_text())
+            self.assertEqual(after["blockers"][0]["status"], "resolved")
+            self.assertEqual(after["tasks"][0]["status"], "todo")
+            self.assertNotIn("waiting_for", after["tasks"][0])
+            self.assertEqual(self._tick(config, state, times=2), [("antigravity", "owned_ready_dispatch")])
+
     def test_reassign_tasks_after_review_churn_ignores_non_eligible_and_blocked_statuses(self) -> None:
         for task_status, include_blocked_in_eligible in (
             ("review", False),

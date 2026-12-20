@@ -14992,6 +14992,7 @@ class HumanContinuationApprovalTests(unittest.TestCase):
 
     def test_continuation_decision_coverage_never_swallows_notes_and_validates_reopen_refs(self) -> None:
         fixed_ts = "2026-12-20T05:30:00Z"
+        post_escalation_ts = "2026-12-20T05:31:00Z"
         reopen_ev = {
             "event_schema_version": 1,
             "event_id": "1" * 32,
@@ -15004,6 +15005,8 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             "reason": "review_finding",
             "message": "Churn finding",
         }
+        # Part 1: ordinary owner blocker A (no kind) has no verifiable linkage to
+        # either prior reopen_ev or a newer reviewer reopen B.
         task = self._task(
             id="ODP-CONT-COV-001",
             status="blocked",
@@ -15026,6 +15029,13 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False):
                 ai_status.command_note(state, ["ODP-CONT-COV-001", "等待客戶書面同意"])
                 note_b = dict(task["note_history"][-1])
+            with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=False):
+                ai_status.command_reopen(
+                    state,
+                    ["ODP-CONT-COV-001", "等待客戶書面同意", "--reason=review_finding"],
+                )
+                reopen_b = dict(task["review_reopen_history"][-1])
+            with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False):
                 ai_status.command_blocker(
                     state,
                     ["ODP-CONT-COV-001", "Escalated to Human/Ops after review churn", "Human/Ops"],
@@ -15044,25 +15054,23 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                     ],
                 )
         approval = task["human_continuation_approval"]
-        self.assertEqual(
-            approval["covered_reopen_refs"],
-            [{"event_schema_version": 1, "event_id": reopen_ev["event_id"], "event_version": 1}],
-        )
-        self.assertIsNone(ai_status.continuation_approval_validation_error(task, approval))
+        self.assertEqual(approval["covered_reopen_refs"], [])
+        self.assertIsNone(ai_status.continuation_approval_validation_error(task, approval, state=state))
 
-        # Tampered covered_reopen_refs pointing at a note is rejected.
-        tampered = dict(
-            approval,
-            covered_reopen_refs=[
-                {"event_schema_version": 1, "event_id": note_b["event_id"], "event_version": note_b["event_version"]}
-            ],
-        )
-        self.assertIn(
-            "covered_reopen_refs",
-            ai_status.continuation_approval_validation_error(task, tampered) or "",
-        )
+        # Tampered covered_reopen_refs pointing at note B, prior reopen_ev, or reopen B are all rejected.
+        for bad_ref in (
+            {"event_schema_version": 1, "event_id": note_b["event_id"], "event_version": note_b["event_version"]},
+            {"event_schema_version": 1, "event_id": reopen_ev["event_id"], "event_version": reopen_ev["event_version"]},
+            {"event_schema_version": 1, "event_id": reopen_b["event_id"], "event_version": reopen_b["event_version"]},
+        ):
+            with self.subTest(bad_ref=bad_ref["event_id"]):
+                tampered = dict(approval, covered_reopen_refs=[bad_ref])
+                self.assertIn(
+                    "covered_reopen_refs",
+                    ai_status.continuation_approval_validation_error(task, tampered, state=state) or "",
+                )
 
-        # Even once consumed, note B stays uncovered; only the bound churn reopen is covered.
+        # Even once consumed, ordinary blocker A never covers note B, prior reopen_ev, or reopen B.
         consumed = dict(
             approval,
             status="consumed",
@@ -15072,8 +15080,8 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         )
         task["human_continuation_approval_history"] = [consumed]
         task.pop("human_continuation_approval", None)
-        cov = ai_status.task_continuation_decision_coverage(task, "ODP-CONT-COV-001")
-        self.assertTrue(
+        cov = ai_status.task_continuation_decision_coverage(task, "ODP-CONT-COV-001", state=state)
+        self.assertFalse(
             ai_status.continuation_decision_covers_event(
                 cov,
                 event_kind="reopen",
@@ -15081,6 +15089,17 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                 event_version=1,
                 is_churn_reopen=True,
                 reopen_count=4,
+                event_at=fixed_ts,
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id=reopen_b["event_id"],
+                event_version=reopen_b["event_version"],
+                is_churn_reopen=True,
+                reopen_count=reopen_b["count"],
                 event_at=fixed_ts,
             )
         )
@@ -15096,46 +15115,198 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         )
         undecided_v1, _ = ai_status._task_undecided_events(state, task, "ODP-CONT-COV-001")
         self.assertIn(("ODP-CONT-COV-001", note_b["event_id"], note_b["event_version"]), undecided_v1)
+        self.assertIn(("ODP-CONT-COV-001", reopen_b["event_id"], reopen_b["event_version"]), undecided_v1)
 
-        # Pre-upgrade legacy consumed approval without covered_reopen_refs covers prior churn reopen, never note B.
-        task["human_continuation_approval_history"] = [
-            {
-                "approval_id": "apr-legacy-hist",
-                "status": "consumed",
-                "task_id": "ODP-CONT-COV-001",
-                "task_scope": "ODP-CONT-COV-001",
-                "scope": {"task_id": "ODP-CONT-COV-001"},
-                "issued_by": "Human/Ops",
-                "issued_at": "2026-12-20T05:31:00Z",
-                "consumed_at": "2026-12-20T05:31:00Z",
-                "expires_at": "2099-01-01T00:00:00Z",
-                "nonce": "nonce-legacy-hist-cov",
-                "review_reopen_count": 4,
-                "review_churn_escalated_at_count": 4,
-            }
-        ]
-        legacy_cov = ai_status.task_continuation_decision_coverage(task, "ODP-CONT-COV-001")
-        self.assertTrue(
-            ai_status.continuation_decision_covers_event(
-                legacy_cov,
-                event_kind="reopen",
-                event_id=reopen_ev["event_id"],
-                event_version=1,
-                is_churn_reopen=True,
-                reopen_count=4,
-                event_at=fixed_ts,
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                legacy_cov,
-                event_kind="note",
-                event_id=note_b["event_id"],
-                event_version=note_b["event_version"],
-                is_churn_reopen=False,
-                event_at=fixed_ts,
-            )
-        )
+        # Part 2: legacy review-churn escalation (explicit kind=review_churn blocker AND
+        # blocker-less task-level escalation) covers ONLY the escalated churn reopen,
+        # never note B and never a post-escalation reopen B.
+        for label, with_churn_blocker in (("kind_review_churn_blocker", True), ("blockerless_escalation", False)):
+            with self.subTest(case=label):
+                post_reopen = {
+                    "event_schema_version": 1,
+                    "event_id": "2" * 32,
+                    "event_version": 2,
+                    "count": 4,
+                    "at": post_escalation_ts,
+                    "by": "Codex",
+                    "owner": "Claude",
+                    "is_churn": True,
+                    "reason": "review_finding",
+                    "message": "Post-escalation finding",
+                }
+                esc_task = self._task(
+                    id="ODP-CONT-COV-002",
+                    status="blocked",
+                    owner="Claude",
+                    reviewer="Codex",
+                    waiting_for="Human/Ops",
+                    review_reopen_count=4,
+                    review_churn_escalated_at=fixed_ts,
+                    review_churn_escalated_at_count=4,
+                    review_reopen_history=[reopen_ev, post_reopen],
+                    task_event_version=2,
+                    note_history=[
+                        {
+                            "event_schema_version": 1,
+                            "event_id": "3" * 32,
+                            "event_version": 2,
+                            "ts": fixed_ts,
+                            "agent": "Claude",
+                            "type": "note",
+                            "task_id": "ODP-CONT-COV-002",
+                            "message": "等待客戶書面同意",
+                        }
+                    ],
+                )
+                esc_state = self._state(esc_task)
+                if with_churn_blocker:
+                    esc_state["blockers"] = [
+                        {
+                            "task_id": "ODP-CONT-COV-002",
+                            "owner": "Claude",
+                            "waiting_for": "Human/Ops",
+                            "kind": "review_churn",
+                            "message": "Escalated to Human/Ops after review churn",
+                            "status": "open",
+                            "created_at": fixed_ts,
+                            "event_schema_version": 1,
+                            "event_id": "4" * 32,
+                            "event_version": 1,
+                        }
+                    ]
+                with (
+                    mock.patch.object(ai_status, "iso_now", return_value=post_escalation_ts),
+                    mock.patch.object(ai_status, "append_log"),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                ):
+                    ai_status.command_approve_continuation(
+                        esc_state,
+                        [
+                            "ODP-CONT-COV-002",
+                            "Allow escalated churn epoch only",
+                            "2099-01-01T00:00:00Z",
+                            f"nonce-esc-{label}",
+                        ],
+                    )
+                esc_approval = esc_task["human_continuation_approval"]
+                self.assertEqual(
+                    esc_approval["covered_reopen_refs"],
+                    [{"event_schema_version": 1, "event_id": reopen_ev["event_id"], "event_version": 1}],
+                )
+                self.assertIsNone(
+                    ai_status.continuation_approval_validation_error(esc_task, esc_approval, state=esc_state)
+                )
+                tampered_post = dict(
+                    esc_approval,
+                    covered_reopen_refs=[
+                        {"event_schema_version": 1, "event_id": post_reopen["event_id"], "event_version": 2}
+                    ],
+                )
+                self.assertIn(
+                    "covered_reopen_refs",
+                    ai_status.continuation_approval_validation_error(esc_task, tampered_post, state=esc_state) or "",
+                )
+                esc_task["human_continuation_approval_history"] = [
+                    dict(
+                        esc_approval,
+                        status="consumed",
+                        consumed_at=post_escalation_ts,
+                        consumed_by="Orchestrator",
+                        consumed_task_event_version=esc_approval["task_event_version"],
+                    )
+                ]
+                esc_task.pop("human_continuation_approval", None)
+                esc_cov = ai_status.task_continuation_decision_coverage(
+                    esc_task, "ODP-CONT-COV-002", state=esc_state
+                )
+                self.assertTrue(
+                    ai_status.continuation_decision_covers_event(
+                        esc_cov,
+                        event_kind="reopen",
+                        event_id=reopen_ev["event_id"],
+                        event_version=1,
+                        is_churn_reopen=True,
+                        reopen_count=4,
+                        event_at=fixed_ts,
+                    )
+                )
+                self.assertFalse(
+                    ai_status.continuation_decision_covers_event(
+                        esc_cov,
+                        event_kind="reopen",
+                        event_id=post_reopen["event_id"],
+                        event_version=2,
+                        is_churn_reopen=True,
+                        reopen_count=4,
+                        event_at=post_escalation_ts,
+                    )
+                )
+                self.assertFalse(
+                    ai_status.continuation_decision_covers_event(
+                        esc_cov,
+                        event_kind="note",
+                        event_id="3" * 32,
+                        event_version=2,
+                        is_churn_reopen=False,
+                        event_at=fixed_ts,
+                    )
+                )
+
+                # Pre-upgrade legacy consumed approval without covered_reopen_refs covers prior
+                # escalated churn reopen, never note B or post-escalation reopen B.
+                esc_task["human_continuation_approval_history"] = [
+                    {
+                        "approval_id": f"apr-legacy-hist-{label}",
+                        "status": "consumed",
+                        "task_id": "ODP-CONT-COV-002",
+                        "task_scope": "ODP-CONT-COV-002",
+                        "scope": {"task_id": "ODP-CONT-COV-002"},
+                        "issued_by": "Human/Ops",
+                        "issued_at": "2026-12-20T05:32:00Z",
+                        "consumed_at": "2026-12-20T05:32:00Z",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "nonce": f"nonce-legacy-hist-{label}",
+                        "review_reopen_count": 4,
+                        "review_churn_escalated_at_count": 4,
+                        "review_churn_escalated_at": fixed_ts,
+                    }
+                ]
+                legacy_cov = ai_status.task_continuation_decision_coverage(
+                    esc_task, "ODP-CONT-COV-002", state=esc_state
+                )
+                self.assertTrue(
+                    ai_status.continuation_decision_covers_event(
+                        legacy_cov,
+                        event_kind="reopen",
+                        event_id=reopen_ev["event_id"],
+                        event_version=1,
+                        is_churn_reopen=True,
+                        reopen_count=4,
+                        event_at=fixed_ts,
+                    )
+                )
+                self.assertFalse(
+                    ai_status.continuation_decision_covers_event(
+                        legacy_cov,
+                        event_kind="reopen",
+                        event_id=post_reopen["event_id"],
+                        event_version=2,
+                        is_churn_reopen=True,
+                        reopen_count=4,
+                        event_at=post_escalation_ts,
+                    )
+                )
+                self.assertFalse(
+                    ai_status.continuation_decision_covers_event(
+                        legacy_cov,
+                        event_kind="note",
+                        event_id="3" * 32,
+                        event_version=2,
+                        is_churn_reopen=False,
+                        event_at=fixed_ts,
+                    )
+                )
 
     def test_command_note_legacy_event_id_binding(self) -> None:
         fixed_ts = "2026-12-20T05:10:00Z"

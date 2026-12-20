@@ -878,6 +878,7 @@ def continuation_approval_validation_error(
     approval: dict[str, Any],
     *,
     now: datetime | None = None,
+    state: dict[str, Any] | None = None,
 ) -> str | None:
     """Validate the immutable facts Supervisor needs before consuming approval."""
     gate_error = continuation_approval_gate_error(task)
@@ -962,22 +963,29 @@ def continuation_approval_validation_error(
         approval_version = raw_approval_version if type(raw_approval_version) is int and raw_approval_version >= 0 else None
         raw_escalated = approval.get("review_churn_escalated_at_count")
         approval_escalated_count = _continuation_nonnegative_int(raw_escalated) if raw_escalated is not None else 0
-        valid_churn_reopens: set[tuple[str, int]] = set()
-        for entry in task.get("review_reopen_history") or []:
-            if not isinstance(entry, dict):
-                continue
-            is_churn = (
-                entry.get("is_churn") is True
-                or str(entry.get("reason") or "").strip().lower() == "review_finding"
+        raw_blocker_refs = approval.get("covered_blocker_refs")
+        has_bound_blocker_ref = isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 0
+        bound_blocker = (
+            _find_blocker_by_identity_ref(state, task_id, raw_blocker_refs[0])
+            if has_bound_blocker_ref and len(raw_blocker_refs) == 1
+            else None
+        )
+        valid_churn_reopens = {
+            (entry["event_id"], entry["event_version"])
+            for entry in _continuation_provable_reopen_refs(
+                task,
+                task_id,
+                task_event_version=approval_version,
+                escalated_count=approval_escalated_count,
+                escalated_at=str(
+                    approval.get("review_churn_escalated_at")
+                    or task.get("review_churn_escalated_at")
+                    or ""
+                ).strip(),
+                bound_blocker=bound_blocker,
+                has_bound_blocker_ref=has_bound_blocker_ref,
             )
-            if not is_churn:
-                continue
-            entry_count = _continuation_nonnegative_int(entry.get("count"))
-            if approval_escalated_count > 0 and entry_count > approval_escalated_count:
-                continue
-            ref = _normalized_task_event_ref(task_id, entry)
-            if ref is not None and ref[2] > 0:
-                valid_churn_reopens.add((ref[1], ref[2]))
+        }
         for entry in raw_reopens:
             if not isinstance(entry, dict):
                 return "approval covered_reopen_refs entry is malformed"
@@ -1233,7 +1241,11 @@ def _task_undecided_events(
     task_id: str,
 ) -> tuple[list[tuple[str, str, int]], bool]:
     coverage = task_orchestrator_decision_coverage(task, task_id)
-    continuation_coverage = task_continuation_decision_coverage(task, task_id) if task_id else ContinuationDecisionCoverage(frozenset(), ())
+    continuation_coverage = (
+        task_continuation_decision_coverage(task, task_id, state=state)
+        if task_id
+        else ContinuationDecisionCoverage(frozenset(), ())
+    )
     decision_event = task.get("review_churn_decision_event")
     if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
         decision_event = {}
@@ -1418,6 +1430,123 @@ def _is_continuation_eligible_blocker(task_id: str, blocker: Any) -> bool:
     return not kind or kind == "review_churn"
 
 
+def _find_blocker_by_identity_ref(
+    state: dict[str, Any] | None,
+    task_id: str,
+    ref: Any,
+) -> dict[str, Any] | None:
+    """Return the unique blocker for ``task_id`` matching a single identity ref."""
+    if not isinstance(state, dict) or not task_id or not isinstance(ref, dict):
+        return None
+    is_v1 = (
+        ref.get("event_schema_version") == 1
+        and bool(str(ref.get("event_id") or "").strip())
+        and type(ref.get("event_version")) is int
+        and ref["event_version"] > 0
+    )
+    legacy_fp = ref.get("legacy_blocker_fingerprint")
+    is_legacy = isinstance(legacy_fp, str) and bool(legacy_fp.strip())
+    if is_v1 == is_legacy:
+        return None
+    target_v1 = (str(ref["event_id"]).strip(), ref["event_version"]) if is_v1 else None
+    target_fp = legacy_fp.strip() if is_legacy else None
+    matches: list[dict[str, Any]] = []
+    for blocker in state.get("blockers") or []:
+        if not isinstance(blocker, dict) or str(blocker.get("task_id") or "").strip() != task_id:
+            continue
+        identity = _blocker_identity_ref(task_id, blocker)
+        if target_v1 is not None:
+            if (
+                identity.get("event_schema_version") == 1
+                and identity.get("event_id") == target_v1[0]
+                and identity.get("event_version") == target_v1[1]
+            ):
+                matches.append(blocker)
+        elif identity.get("legacy_blocker_fingerprint") == target_fp:
+            matches.append(blocker)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _continuation_provable_reopen_refs(
+    task: dict[str, Any],
+    task_id: str,
+    *,
+    task_event_version: int | None,
+    escalated_count: int,
+    escalated_at: str = "",
+    bound_blocker: dict[str, Any] | None = None,
+    has_bound_blocker_ref: bool = False,
+) -> list[dict[str, Any]]:
+    """Return substantive v1 reopens provably linked to a review-churn continuation.
+
+    Ordinary owner-created blockers (empty/other ``kind``) or unverifiable
+    blocker references have no verifiable linkage to any reviewer reopen and
+    therefore cover none. Never falls back to ``task["review_reopen_count"]``.
+    """
+    if not task_id or escalated_count <= 0:
+        return []
+    if has_bound_blocker_ref:
+        if not isinstance(bound_blocker, dict):
+            return []
+        if str(bound_blocker.get("kind") or "").strip().casefold() != "review_churn":
+            return []
+    if escalated_at and parse_timestamp(escalated_at) is None:
+        return []
+    blocker_created_at = ""
+    blocker_v1_ver: int | None = None
+    if isinstance(bound_blocker, dict):
+        blocker_created_at = str(bound_blocker.get("created_at") or "").strip()
+        if blocker_created_at and parse_timestamp(blocker_created_at) is None:
+            return []
+        if (
+            bound_blocker.get("event_schema_version") == 1
+            and type(bound_blocker.get("event_version")) is int
+            and bound_blocker["event_version"] > 0
+        ):
+            blocker_v1_ver = bound_blocker["event_version"]
+
+    covered: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for entry in task.get("review_reopen_history") or []:
+        if not isinstance(entry, dict):
+            continue
+        is_churn = (
+            entry.get("is_churn") is True
+            or str(entry.get("reason") or "").strip().lower() == "review_finding"
+        )
+        if not is_churn:
+            continue
+        entry_count = _continuation_nonnegative_int(entry.get("count"))
+        if entry_count <= 0 or entry_count > escalated_count:
+            continue
+        ref = _normalized_task_event_ref(task_id, entry)
+        if ref is None or ref[2] <= 0:
+            continue
+        if task_event_version is not None and ref[2] > task_event_version:
+            continue
+        if blocker_v1_ver is not None and ref[2] > blocker_v1_ver:
+            continue
+        entry_at = str(entry.get("at") or entry.get("ts") or entry.get("created_at") or "").strip()
+        if escalated_at:
+            if parse_timestamp(entry_at) is None or _timestamp_strictly_later(entry_at, escalated_at):
+                continue
+        if blocker_created_at:
+            if parse_timestamp(entry_at) is None or _timestamp_strictly_later(entry_at, blocker_created_at):
+                continue
+        key = (ref[1], ref[2])
+        if key in seen:
+            continue
+        seen.add(key)
+        covered.append(
+            {
+                "event_schema_version": 1,
+                "event_id": ref[1],
+                "event_version": ref[2],
+            }
+        )
+    return covered
+
+
 def resolve_continuation_covered_blockers(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -1495,15 +1624,17 @@ def resolve_continuation_covered_blockers(
 
 class ContinuationDecisionCoverage(NamedTuple):
     covered_reopen_v1_refs: frozenset[tuple[str, int]]
-    legacy_reopen_epochs: tuple[tuple[int, int | None, str], ...]
+    legacy_reopen_epochs: tuple[tuple[int, int | None, str, str], ...]
 
 
 def task_continuation_decision_coverage(
     task: dict[str, Any],
     task_id: str,
+    *,
+    state: dict[str, Any] | None = None,
 ) -> ContinuationDecisionCoverage:
     covered_reopen_v1_refs: set[tuple[str, int]] = set()
-    legacy_reopen_epochs: list[tuple[int, int | None, str]] = []
+    legacy_reopen_epochs: list[tuple[int, int | None, str, str]] = []
     for approval in task.get("human_continuation_approval_history") or []:
         if not isinstance(approval, dict):
             continue
@@ -1548,10 +1679,39 @@ def task_continuation_decision_coverage(
             if type(current_ver) is int and current_ver >= 0 and raw_issued_ver > current_ver:
                 continue
             issued_ver = raw_issued_ver
+        raw_blocker_refs = approval.get("covered_blocker_refs")
+        has_bound_blocker_ref = isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 0
+        if isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 1:
+            continue
+        bound_blocker = (
+            _find_blocker_by_identity_ref(state, task_id, raw_blocker_refs[0])
+            if has_bound_blocker_ref and len(raw_blocker_refs) == 1
+            else None
+        )
+        escalated_at = str(
+            approval.get("review_churn_escalated_at")
+            or task.get("review_churn_escalated_at")
+            or ""
+        ).strip()
         if "covered_reopen_refs" in approval:
             raw_reopens = approval.get("covered_reopen_refs")
             if not isinstance(raw_reopens, list):
                 continue
+            approval_escalated_count = _continuation_nonnegative_int(
+                approval.get("review_churn_escalated_at_count")
+            )
+            provable_reopens = {
+                (entry["event_id"], entry["event_version"])
+                for entry in _continuation_provable_reopen_refs(
+                    task,
+                    task_id,
+                    task_event_version=issued_ver,
+                    escalated_count=approval_escalated_count,
+                    escalated_at=escalated_at,
+                    bound_blocker=bound_blocker,
+                    has_bound_blocker_ref=has_bound_blocker_ref,
+                )
+            }
             for entry in raw_reopens:
                 if not isinstance(entry, dict):
                     continue
@@ -1561,13 +1721,22 @@ def task_continuation_decision_coverage(
                     continue
                 if issued_ver is not None and ev_ver > issued_ver:
                     continue
+                if (ev_id, ev_ver) not in provable_reopens:
+                    continue
                 covered_reopen_v1_refs.add((ev_id, ev_ver))
         else:
-            escalated_count = max(
-                _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count")),
-                _continuation_nonnegative_int(approval.get("review_reopen_count")),
+            if has_bound_blocker_ref and (
+                not isinstance(bound_blocker, dict)
+                or str(bound_blocker.get("kind") or "").strip().casefold() != "review_churn"
+            ):
+                continue
+            raw_esc = _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count"))
+            escalated_count = (
+                raw_esc
+                if raw_esc > 0
+                else _continuation_nonnegative_int(approval.get("review_reopen_count"))
             )
-            legacy_reopen_epochs.append((escalated_count, issued_ver, issued_at))
+            legacy_reopen_epochs.append((escalated_count, issued_ver, issued_at, escalated_at))
     return ContinuationDecisionCoverage(
         covered_reopen_v1_refs=frozenset(covered_reopen_v1_refs),
         legacy_reopen_epochs=tuple(legacy_reopen_epochs),
@@ -1588,8 +1757,12 @@ def continuation_decision_covers_event(
         return False
     if event_version > 0 and event_id and (event_id, event_version) in coverage.covered_reopen_v1_refs:
         return True
-    for escalated_count, issued_ver, issued_at in coverage.legacy_reopen_epochs:
+    for escalated_count, issued_ver, issued_at, escalated_at in coverage.legacy_reopen_epochs:
         if escalated_count <= 0 or reopen_count <= 0 or reopen_count > escalated_count:
+            continue
+        if escalated_at and (
+            parse_timestamp(event_at) is None or _timestamp_strictly_later(event_at, escalated_at)
+        ):
             continue
         if issued_ver is not None and event_version > 0:
             if event_version <= issued_ver and not _timestamp_strictly_later(event_at, issued_at):
@@ -9691,6 +9864,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         for blocker in (state.get("blockers") or [])
         if _is_continuation_eligible_blocker(task_id, blocker)
     ]
+    selected_blocker: dict[str, Any] | None = None
     if target_v1 is not None:
         target_event_id, target_version = target_v1
         if target_version > task_event_version:
@@ -9708,7 +9882,8 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
             raise SystemExit(
                 f"Cannot issue continuation approval for {task_id}: target blocker {target_event_id}:v{target_version} must match exactly one open eligible Human/Ops blocker. No approval was recorded."
             )
-        covered_blocker_refs = [_blocker_identity_ref(task_id, matches[0])]
+        selected_blocker = matches[0]
+        covered_blocker_refs = [_blocker_identity_ref(task_id, selected_blocker)]
     elif target_fingerprint is not None:
         matches = [
             blocker
@@ -9719,11 +9894,13 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
             raise SystemExit(
                 f"Cannot issue continuation approval for {task_id}: target blocker fingerprint must match exactly one open eligible Human/Ops blocker. No approval was recorded."
             )
-        covered_blocker_refs = [_blocker_identity_ref(task_id, matches[0])]
+        selected_blocker = matches[0]
+        covered_blocker_refs = [_blocker_identity_ref(task_id, selected_blocker)]
     elif len(eligible_open) == 0:
         covered_blocker_refs = []
     elif len(eligible_open) == 1:
-        sole_ref = _blocker_identity_ref(task_id, eligible_open[0])
+        selected_blocker = eligible_open[0]
+        sole_ref = _blocker_identity_ref(task_id, selected_blocker)
         if (
             sole_ref.get("event_schema_version") == 1
             and sole_ref["event_version"] > task_event_version
@@ -9798,7 +9975,7 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         )
     elif retire_existing_kind == "version_superseded" and isinstance(existing, dict):
         rejection_reason = (
-            continuation_approval_validation_error(task, existing, now=now)
+            continuation_approval_validation_error(task, existing, now=now, state=state)
             or "approval task_event_version does not match the task"
         )
         rejected_existing = retire_superseded_continuation_approval(
@@ -9831,38 +10008,16 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
                 "superseded_by_task_event_version": task_event_version,
             }
         )
-    escalated_count = max(
-        _continuation_nonnegative_int(task.get("review_churn_escalated_at_count")),
-        _continuation_nonnegative_int(task.get("review_reopen_count")),
+    escalated_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
+    covered_reopen_refs = _continuation_provable_reopen_refs(
+        task,
+        task_id,
+        task_event_version=task_event_version,
+        escalated_count=escalated_count,
+        escalated_at=str(task.get("review_churn_escalated_at") or "").strip(),
+        bound_blocker=selected_blocker,
+        has_bound_blocker_ref=bool(covered_blocker_refs),
     )
-    covered_reopen_refs: list[dict[str, Any]] = []
-    seen_reopen_refs: set[tuple[str, int]] = set()
-    for entry in task.get("review_reopen_history") or []:
-        if not isinstance(entry, dict):
-            continue
-        is_churn = (
-            entry.get("is_churn") is True
-            or str(entry.get("reason") or "").strip().lower() == "review_finding"
-        )
-        if not is_churn:
-            continue
-        entry_count = _continuation_nonnegative_int(entry.get("count"))
-        if escalated_count > 0 and entry_count > escalated_count:
-            continue
-        ref = _normalized_task_event_ref(task_id, entry)
-        if ref is None or ref[2] <= 0 or ref[2] > task_event_version:
-            continue
-        key = (ref[1], ref[2])
-        if key in seen_reopen_refs:
-            continue
-        seen_reopen_refs.add(key)
-        covered_reopen_refs.append(
-            {
-                "event_schema_version": 1,
-                "event_id": ref[1],
-                "event_version": ref[2],
-            }
-        )
     approval = {
         "approval_id": uuid.uuid4().hex,
         "approval_type": "human_ops_continuation",

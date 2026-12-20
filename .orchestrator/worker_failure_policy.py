@@ -3891,7 +3891,9 @@ def _undecided_task_event(
         events.append(legacy)
     if not events:
         return None
-    continuation_coverage = runtime_ai_status.task_continuation_decision_coverage(task, task_id)
+    continuation_coverage = runtime_ai_status.task_continuation_decision_coverage(
+        task, task_id, state=board
+    )
 
     def decided(event: _TaskEvent) -> bool:
         if event.kind == "reopen":
