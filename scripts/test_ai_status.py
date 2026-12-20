@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import copy
 import io
 import json
 import os
@@ -12562,6 +12563,134 @@ class StatusCheckEmissionTests(unittest.TestCase):
         self.assertEqual(after["tasks"][1]["review_gate_sha"], "b" * 40)
 
 
+    def test_review_approved_same_status_wait_holds_gate_halts_merge_and_recovers(self) -> None:
+        sha = "a" * 40
+        for mode in ("queued", "armed"):
+            with self.subTest(mode=mode):
+                task = {
+                    "id": "ODP-GATE-HOLD-1",
+                    "status": "review_approved",
+                    "owner": "Antigravity",
+                    "reviewer": "Codex",
+                    "approved_head": sha,
+                    "pr_number": 1950,
+                    "review_gate_sha": sha,
+                    "review_gate_state": "success",
+                    "review_gate_target": {
+                        "repo_slug": "owner/repo",
+                        "sha": sha,
+                        "context": "task-review-gate",
+                    },
+                    "merge_route": {"head": sha, "route": mode, "pr_number": 1950, "attempts": 1},
+                    "task_event_version": 1,
+                    "note_history": [
+                        {
+                            "event_schema_version": 1,
+                            "event_id": "1" * 32,
+                            "event_version": 1,
+                            "ts": "2026-12-20T00:00:00Z",
+                            "agent": "Orchestrator",
+                            "type": "note",
+                            "task_id": "ODP-GATE-HOLD-1",
+                            "message": "Approved",
+                        }
+                    ],
+                }
+                before = {"tasks": [copy.deepcopy(task)], "blockers": [], "handoffs": []}
+                after = {"tasks": [copy.deepcopy(task)], "blockers": [], "handoffs": []}
+                after["tasks"][0]["task_event_version"] = 2
+                after["tasks"][0]["note_history"].append(
+                    {
+                        "event_schema_version": 1,
+                        "event_id": "2" * 32,
+                        "event_version": 2,
+                        "ts": "2026-12-20T00:01:00Z",
+                        "agent": "Codex",
+                        "type": "note",
+                        "task_id": "ODP-GATE-HOLD-1",
+                        "message": "Hold merge pending verification",
+                    }
+                )
+                pr_node = {
+                    "id": "PR_1950",
+                    "state": "OPEN",
+                    "merged": False,
+                    "isInMergeQueue": mode == "queued",
+                    "mergeQueueEntry": {"id": "MQE_1"} if mode == "queued" else None,
+                    "autoMergeRequest": {"enabledAt": "2026-12-20T00:00:00Z"} if mode == "armed" else None,
+                }
+                with (
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="owner/repo"),
+                    mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(True, "")) as post,
+                    mock.patch.object(ai_status, "fetch_pr_scheduled_merge_state", return_value=(pr_node, "")),
+                    mock.patch.object(ai_status, "dequeue_pr_from_merge_queue", return_value=(True, "")) as dequeue,
+                    mock.patch.object(ai_status, "disable_pr_auto_merge", return_value=(True, "")) as disable,
+                    mock.patch.object(ai_status, "append_log"),
+                ):
+                    ai_status.emit_status_checks_for_changed_tasks(
+                        before, after, "note", ["ODP-GATE-HOLD-1", "Hold merge pending verification"]
+                    )
+                t = after["tasks"][0]
+                self.assertEqual(post.call_args.args[0]["state"], "pending")
+                self.assertEqual(t["review_gate_state"], "pending")
+                self.assertEqual(t["approved_head"], sha)
+                self.assertNotIn("merge_route", t)
+                if mode == "queued":
+                    dequeue.assert_called_once_with("PR_1950")
+                    disable.assert_not_called()
+                else:
+                    disable.assert_called_once_with("PR_1950")
+                    dequeue.assert_not_called()
+
+                # Replaying a queued success payload while held MUST downgrade to pending.
+                t["status_check_outbox"] = [
+                    {
+                        "repo_slug": "owner/repo",
+                        "sha": sha,
+                        "state": "success",
+                        "context": "task-review-gate",
+                        "description": "Approved by assigned reviewer Codex",
+                        "attempt_count": 1,
+                    }
+                ]
+                with (
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="owner/repo"),
+                    mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(False, "503")) as retry_post,
+                ):
+                    delivered, retained = ai_status.reconcile_status_check_outbox(after, refresh_review_gates=True)
+                self.assertEqual((delivered, retained), (0, 1))
+                self.assertEqual(retry_post.call_args.args[0]["state"], "pending")
+                self.assertEqual(t["status_check_outbox"][0]["state"], "pending")
+
+                # Clearing the hold via Orchestrator decision re-emits success for exact approved_head.
+                before_clear = copy.deepcopy(after)
+                after["tasks"][0]["task_event_version"] = 3
+                after["tasks"][0]["note_history"].append(
+                    {
+                        "event_schema_version": 1,
+                        "event_id": "3" * 32,
+                        "event_version": 3,
+                        "ts": "2026-12-20T00:02:00Z",
+                        "agent": "Orchestrator",
+                        "type": "note",
+                        "task_id": "ODP-GATE-HOLD-1",
+                        "message": "Decision cleared",
+                    }
+                )
+                with (
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="owner/repo"),
+                    mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(True, "")) as post_clear,
+                ):
+                    ai_status.emit_status_checks_for_changed_tasks(
+                        before_clear, after, "note", ["ODP-GATE-HOLD-1", "Decision cleared"]
+                    )
+                self.assertEqual(post_clear.call_args.args[0]["state"], "success")
+                self.assertEqual(post_clear.call_args.args[0]["sha"], sha)
+                self.assertEqual(after["tasks"][0]["review_gate_state"], "success")
+
     def test_remote_lookup_errors_cannot_be_reused_as_absence(self) -> None:
         task_id = "ODP-ERROR-CACHE-001"
         old_sha, recovered_sha = "a" * 40, "b" * 40
@@ -14531,6 +14660,92 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             [call.args[0]["type"] for call in append_log.call_args_list][-2:],
             ["human_continuation_approval_expired", "human_continuation_approval_issued"],
         )
+
+    def test_same_second_same_text_blocker_and_covered_blocker_resolution(self) -> None:
+        fixed_ts = "2026-12-20T03:00:00Z"
+        wait_text = "Escalated to Human/Ops after review churn; wait for manual decision."
+        task = self._task(
+            owner="Claude",
+            task_event_version=5,
+            review_churn_escalated_at=fixed_ts,
+            review_churn_escalated_at_count=4,
+            next=wait_text,
+        )
+        state = self._state(task)
+        state["blockers"] = [
+            {
+                "task_id": "ODP-CONTINUATION-001",
+                "owner": "Claude",
+                "waiting_for": "Human/Ops",
+                "message": wait_text,
+                "kind": "review_churn",
+                "status": "open",
+                "created_at": fixed_ts,
+                "event_schema_version": 1,
+                "event_id": "a" * 32,
+                "event_version": 5,
+            }
+        ]
+        with (
+            mock.patch.object(ai_status, "iso_now", return_value=fixed_ts),
+            mock.patch.object(ai_status, "append_log") as append_log,
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False):
+                ai_status.command_approve_continuation(
+                    state,
+                    [
+                        "ODP-CONTINUATION-001",
+                        "Allow one continuation for v5",
+                        "2099-01-01T00:00:00Z",
+                        "nonce-blocker-v5",
+                    ],
+                )
+            old_approval = dict(task["human_continuation_approval"])
+            self.assertEqual(len(old_approval["covered_blocker_refs"]), 1)
+
+            # Same second, identical text: native blocker bumps version and mints distinct v1 event identity.
+            with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=False):
+                ai_status.command_blocker(state, ["ODP-CONTINUATION-001", wait_text, "Human/Ops"])
+
+        self.assertEqual(task["task_event_version"], 6)
+        self.assertEqual(len(state["blockers"]), 2)
+        first_blocker, second_blocker = state["blockers"]
+        self.assertEqual(second_blocker["event_schema_version"], 1)
+        self.assertEqual(second_blocker["event_version"], 6)
+        self.assertNotEqual(second_blocker["event_id"], first_blocker["event_id"])
+        self.assertEqual(append_log.call_args.args[0]["type"], "blocker")
+        self.assertEqual(append_log.call_args.args[0]["event_version"], 6)
+
+        # Old approval cannot validate the new v6 wait even with identical text and timestamp.
+        self.assertIn(
+            "task_event_version",
+            ai_status.continuation_approval_validation_error(task, old_approval) or "",
+        )
+        self.assertTrue(ai_status.continuation_approval_is_version_superseded(task, old_approval))
+
+        # Exact covered-blocker resolution closes ONLY the covered v5 blocker, never the new v6 blocker
+        # even though both carry "review churn" text.
+        resolved = ai_status.resolve_continuation_covered_blockers(
+            state, task, old_approval, now="2026-12-20T03:00:01Z"
+        )
+        self.assertEqual(resolved, 1)
+        self.assertEqual(first_blocker["status"], "resolved")
+        self.assertEqual(second_blocker["status"], "open")
+
+        # Legacy approval without covered_blocker_refs never batch-closes prose-only blockers.
+        legacy_approval = {
+            "approval_id": "legacy-1",
+            "task_event_version": 6,
+        }
+        second_blocker["status"] = "open"
+        self.assertEqual(
+            ai_status.resolve_continuation_covered_blockers(
+                state, task, legacy_approval, now="2026-12-20T03:00:02Z"
+            ),
+            0,
+        )
+        self.assertEqual(second_blocker["status"], "open")
 
     def test_staging_foundation_fixture_code_identifiers_do_not_trigger_hard_gate(self) -> None:
         """A1 fixture: ODP-STAGING-FOUNDATION-IAC-REMEDIATION-001 at 2026-09-17T23:27:08Z.
