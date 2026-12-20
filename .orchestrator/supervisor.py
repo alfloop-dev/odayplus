@@ -4459,6 +4459,12 @@ def consume_human_continuation_approvals(
             continue
 
         task_id = str(task.get("id") or "").strip()
+        # Capture the active wait before appending the consumed record to
+        # history so legacy approvals omitting wait-binding fields still
+        # advance the exact validated wait epoch.
+        consumed_wait, _ = runtime_ai_status._resolve_active_review_churn_wait(
+            task, state=status
+        )
         consumed = dict(approval)
         consumed_updates: dict[str, Any] = {
             "status": "consumed",
@@ -4522,24 +4528,19 @@ def consume_human_continuation_approvals(
         # remaining undecided events so the consumed legacy escalation itself
         # is not mistaken for an unhandled reopen, while never advancing past
         # undecided reviewer reopens beyond that epoch.
-        try:
-            escalated_count = max(
-                0,
-                int(
-                    consumed.get("review_churn_escalated_at_count")
-                    or task.get("review_churn_escalated_at_count")
-                    or 0
-                ),
-            )
-        except (TypeError, ValueError):
-            escalated_count = 0
-        if escalated_count > 0:
-            task["review_churn_reassigned_at_count"] = max(reassigned_count, escalated_count)
+        consumed_epoch_count = 0
+        if consumed_wait is not None:
+            if consumed_wait.mode == "threshold":
+                consumed_epoch_count = consumed_wait.escalated_count
+            elif consumed_wait.mode == "no_alt":
+                consumed_epoch_count = consumed_wait.no_alt_count
+        if consumed_epoch_count > 0:
+            task["review_churn_reassigned_at_count"] = max(reassigned_count, consumed_epoch_count)
         undecided_v1, has_undecided_legacy = runtime_ai_status._task_undecided_events(
             status, task, task_id
         )
         has_remaining_undecided = bool(undecided_v1) or has_undecided_legacy
-        if not has_remaining_undecided and escalated_count == 0:
+        if not has_remaining_undecided and consumed_epoch_count == 0:
             task["review_churn_reassigned_at_count"] = max(reassigned_count, reopen_count)
         task["review_churn_continuation_consumed_at"] = now
         task["review_churn_continuation_consumed_by"] = consumed.get("issued_by")

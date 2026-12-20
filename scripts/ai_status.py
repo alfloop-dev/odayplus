@@ -654,6 +654,26 @@ def blocked_task_prose_context(task: dict[str, Any]) -> str:
     return context
 
 
+_NO_ALT_APPROVAL_FIELDS = (
+    "review_churn_reassigned_at_count",
+    "review_churn_last_reassigned_at",
+    "review_churn_previous_owner",
+)
+
+
+class ReviewChurnWaitBound(NamedTuple):
+    mode: str  # "threshold" | "no_alt" | "blocker"
+    escalated_count: int = 0
+    escalated_at: str = ""
+    no_alt_count: int = 0
+    no_alt_at: str = ""
+    no_alt_owner: str = ""
+
+
+def _approval_has_no_alt_binding(approval: dict[str, Any]) -> bool:
+    return any(field in approval for field in _NO_ALT_APPROVAL_FIELDS)
+
+
 def _continuation_no_alt_wait_bound(
     task: dict[str, Any],
     *,
@@ -663,7 +683,10 @@ def _continuation_no_alt_wait_bound(
     src = source if isinstance(source, dict) else task
     if not isinstance(src, dict):
         return None
-    reassigned_count = _continuation_nonnegative_int(src.get("review_churn_reassigned_at_count"))
+    raw_count = src.get("review_churn_reassigned_at_count")
+    if isinstance(raw_count, bool):
+        return None
+    reassigned_count = _continuation_nonnegative_int(raw_count)
     last_reassigned_at = str(src.get("review_churn_last_reassigned_at") or "").strip()
     previous_owner = canonical_agent_name(src.get("review_churn_previous_owner"))
     if reassigned_count <= 0 or parse_timestamp(last_reassigned_at) is None or not previous_owner:
@@ -675,12 +698,75 @@ def _continuation_no_alt_wait_bound(
     return (reassigned_count, last_reassigned_at, previous_owner)
 
 
-def _review_churn_escalation_is_active(
+def _approval_review_churn_wait_bound(
+    task: dict[str, Any],
+    approval: dict[str, Any],
+    *,
+    has_bound_blocker_ref: bool = False,
+) -> ReviewChurnWaitBound | None:
+    """Return the review-churn wait bound carried by ``approval``."""
+    if not isinstance(approval, dict):
+        return None
+    if _approval_has_no_alt_binding(approval):
+        no_alt_bound = _continuation_no_alt_wait_bound(task, source=approval)
+        if no_alt_bound is None:
+            return None
+        return ReviewChurnWaitBound(
+            mode="no_alt",
+            no_alt_count=no_alt_bound[0],
+            no_alt_at=no_alt_bound[1],
+            no_alt_owner=no_alt_bound[2],
+        )
+    raw_escalated = approval.get("review_churn_escalated_at_count")
+    if isinstance(raw_escalated, bool):
+        return None
+    approval_escalated_count = (
+        _continuation_nonnegative_int(raw_escalated) if raw_escalated is not None else 0
+    )
+    escalated_at = str(
+        approval.get("review_churn_escalated_at")
+        or (
+            task.get("review_churn_escalated_at")
+            if approval_escalated_count > 0 or "review_churn_escalated_at" in approval
+            else ""
+        )
+        or ""
+    ).strip()
+    if approval_escalated_count > 0 or escalated_at:
+        return ReviewChurnWaitBound(
+            mode="threshold",
+            escalated_count=approval_escalated_count,
+            escalated_at=escalated_at,
+        )
+    task_escalated_at = str(task.get("review_churn_escalated_at") or "").strip()
+    if (
+        task_escalated_at
+        and _continuation_nonnegative_int(task.get("review_churn_escalated_at_count")) == 0
+    ):
+        return ReviewChurnWaitBound(
+            mode="threshold",
+            escalated_count=0,
+            escalated_at=task_escalated_at,
+        )
+    no_alt_bound = _continuation_no_alt_wait_bound(task)
+    if no_alt_bound is not None:
+        return ReviewChurnWaitBound(
+            mode="no_alt",
+            no_alt_count=no_alt_bound[0],
+            no_alt_at=no_alt_bound[1],
+            no_alt_owner=no_alt_bound[2],
+        )
+    if has_bound_blocker_ref:
+        return ReviewChurnWaitBound(mode="blocker")
+    return None
+
+
+def _resolve_active_review_churn_wait(
     task: dict[str, Any],
     *,
     state: dict[str, Any] | None = None,
-) -> tuple[bool, str | None]:
-    """Return whether a task has an active, unconsumed review-churn escalation."""
+) -> tuple[ReviewChurnWaitBound | None, str | None]:
+    """Return the active, unconsumed review-churn wait bound for ``task``."""
     task_id = str(task.get("id") or "").strip()
     escalated_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
     escalated_at = str(task.get("review_churn_escalated_at") or "").strip()
@@ -707,9 +793,7 @@ def _review_churn_escalation_is_active(
         and previous_owner.casefold() == owner.casefold()
     )
     if not (has_threshold_marker or has_no_alt_marker or has_open_review_churn_blocker):
-        return False, "task was not escalated by review churn"
-    if has_open_review_churn_blocker:
-        return True, None
+        return None, "task was not escalated by review churn"
 
     consumed_dt = parse_timestamp(consumed_at_raw) if consumed_at_raw else None
     escalated_dt = parse_timestamp(escalated_at) if escalated_at else None
@@ -731,6 +815,8 @@ def _review_churn_escalation_is_active(
                 if not isinstance(entry, dict):
                     continue
                 if str(entry.get("status") or "").strip().lower() != "consumed":
+                    continue
+                if _approval_has_no_alt_binding(entry):
                     continue
                 entry_esc_count = _continuation_nonnegative_int(
                     entry.get("review_churn_escalated_at_count")
@@ -803,9 +889,62 @@ def _review_churn_escalation_is_active(
 
     threshold_active = has_threshold_marker and not threshold_consumed
     no_alt_active = has_no_alt_marker and blocked_dt is not None and not no_alt_consumed
-    if threshold_active or no_alt_active:
-        return True, None
-    return False, "review-churn escalation has already been consumed"
+    if threshold_active and no_alt_active:
+        if (
+            escalated_count == 0
+            and escalated_dt is not None
+            and blocked_dt is not None
+            and blocked_dt.astimezone(UTC) > escalated_dt.astimezone(UTC)
+        ):
+            return (
+                ReviewChurnWaitBound(
+                    mode="no_alt",
+                    no_alt_count=reassigned_count,
+                    no_alt_at=last_reassigned_at,
+                    no_alt_owner=previous_owner,
+                ),
+                None,
+            )
+        return (
+            ReviewChurnWaitBound(
+                mode="threshold",
+                escalated_count=escalated_count,
+                escalated_at=escalated_at,
+            ),
+            None,
+        )
+    if threshold_active:
+        return (
+            ReviewChurnWaitBound(
+                mode="threshold",
+                escalated_count=escalated_count,
+                escalated_at=escalated_at,
+            ),
+            None,
+        )
+    if no_alt_active:
+        return (
+            ReviewChurnWaitBound(
+                mode="no_alt",
+                no_alt_count=reassigned_count,
+                no_alt_at=last_reassigned_at,
+                no_alt_owner=previous_owner,
+            ),
+            None,
+        )
+    if has_open_review_churn_blocker:
+        return ReviewChurnWaitBound(mode="blocker"), None
+    return None, "review-churn escalation has already been consumed"
+
+
+def _review_churn_escalation_is_active(
+    task: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Return whether a task has an active, unconsumed review-churn escalation."""
+    wait_bound, error = _resolve_active_review_churn_wait(task, state=state)
+    return wait_bound is not None, error
 
 
 def continuation_approval_gate_error(
@@ -1053,6 +1192,8 @@ def continuation_approval_validation_error(
     for epoch_field in ("review_reopen_count", "review_churn_escalated_at_count"):
         if epoch_field not in approval:
             continue
+        if isinstance(approval.get(epoch_field), bool):
+            return f"approval {epoch_field} is malformed"
         try:
             approval_epoch = max(0, int(approval.get(epoch_field) or 0))
             task_epoch = max(0, int(task.get(epoch_field) or 0))
@@ -1150,36 +1291,45 @@ def continuation_approval_validation_error(
             for blocker in open_human_blockers
         ):
             return "task has no open verifiable review_churn blocker for continuation"
+    active_wait, active_error = _resolve_active_review_churn_wait(task, state=state)
+    if active_wait is None:
+        return active_error
+    has_no_alt_fields = _approval_has_no_alt_binding(approval)
+    raw_blocker_refs = approval.get("covered_blocker_refs")
+    has_bound_blocker_ref = isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 0
+    if active_wait.mode == "no_alt":
+        if has_no_alt_fields:
+            approval_wait = _approval_review_churn_wait_bound(
+                task, approval, has_bound_blocker_ref=has_bound_blocker_ref
+            )
+            if approval_wait != active_wait:
+                return "approval review-churn wait binding does not match active candidate-exhaustion wait"
+        elif (
+            _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count")) > 0
+            or bool(str(approval.get("review_churn_escalated_at") or "").strip())
+        ):
+            return "approval binds settled threshold escalation instead of active candidate-exhaustion wait"
+        effective_wait = active_wait
+    elif active_wait.mode == "threshold":
+        if has_no_alt_fields:
+            return "approval binds candidate-exhaustion wait instead of active threshold escalation"
+        effective_wait = active_wait
+    else:
+        if has_no_alt_fields:
+            return "approval binds candidate-exhaustion wait instead of active review-churn blocker"
+        effective_wait = active_wait
     if "covered_reopen_refs" in approval:
         raw_reopens = approval.get("covered_reopen_refs")
         if not isinstance(raw_reopens, list):
             return "approval covered_reopen_refs is malformed"
         raw_approval_version = approval.get("task_event_version")
         approval_version = raw_approval_version if type(raw_approval_version) is int and raw_approval_version >= 0 else None
-        raw_escalated = approval.get("review_churn_escalated_at_count")
-        approval_escalated_count = _continuation_nonnegative_int(raw_escalated) if raw_escalated is not None else 0
-        raw_blocker_refs = approval.get("covered_blocker_refs")
-        has_bound_blocker_ref = isinstance(raw_blocker_refs, list) and len(raw_blocker_refs) > 0
         bound_blocker = (
             _find_blocker_by_identity_ref(state, task_id, raw_blocker_refs[0])
             if has_bound_blocker_ref and len(raw_blocker_refs) == 1
             else None
         )
-        escalated_at = str(
-            approval.get("review_churn_escalated_at")
-            or task.get("review_churn_escalated_at")
-            or ""
-        ).strip()
-        no_alt_bound = (
-            (
-                _continuation_no_alt_wait_bound(task, source=approval)
-                if "review_churn_reassigned_at_count" in approval
-                else _continuation_no_alt_wait_bound(task)
-            )
-            if approval_escalated_count == 0
-            else None
-        )
-        if approval_escalated_count == 0 and not escalated_at and not has_bound_blocker_ref and not raw_reopens:
+        if effective_wait.mode == "no_alt" and not has_bound_blocker_ref and not raw_reopens:
             return "approval covered_reopen_refs must bind verifiable same-round review_reopen_history evidence"
         valid_churn_reopens = {
             (entry["event_id"], entry["event_version"])
@@ -1187,13 +1337,9 @@ def continuation_approval_validation_error(
                 task,
                 task_id,
                 task_event_version=approval_version,
-                escalated_count=approval_escalated_count,
-                escalated_at=escalated_at,
+                wait_bound=effective_wait,
                 bound_blocker=bound_blocker,
                 has_bound_blocker_ref=has_bound_blocker_ref,
-                no_alt_count=no_alt_bound[0] if no_alt_bound else 0,
-                no_alt_at=no_alt_bound[1] if no_alt_bound else "",
-                no_alt_owner=no_alt_bound[2] if no_alt_bound else "",
             )
         }
         for entry in raw_reopens:
@@ -1924,39 +2070,37 @@ def _continuation_provable_reopen_refs(
     task_id: str,
     *,
     task_event_version: int | None,
-    escalated_count: int,
-    escalated_at: str = "",
+    wait_bound: ReviewChurnWaitBound | None,
     bound_blocker: dict[str, Any] | None = None,
     has_bound_blocker_ref: bool = False,
-    no_alt_count: int = 0,
-    no_alt_at: str = "",
-    no_alt_owner: str = "",
 ) -> list[dict[str, Any]]:
     """Return substantive v1 reopens provably linked to a review-churn continuation.
 
-    Supports either threshold escalation (``escalated_count > 0``) or legacy
-    candidate exhaustion (``no_alt_count > 0`` with a parseable
-    ``no_alt_at`` timestamp and an exact same-round substantive v1 reopen for
-    ``no_alt_owner``). Ordinary owner-created blockers (empty/other ``kind``)
-    or unverifiable blocker references have no verifiable linkage to any
-    reviewer reopen and therefore cover none. Never falls back to
+    Supports either threshold escalation (``wait_bound.mode == "threshold"``)
+    or legacy candidate exhaustion (``wait_bound.mode == "no_alt"`` with a
+    parseable ``no_alt_at`` timestamp and an exact same-round substantive v1
+    reopen for ``no_alt_owner``). Ordinary owner-created blockers (empty/other
+    ``kind``) or unverifiable blocker references have no verifiable linkage to
+    any reviewer reopen and therefore cover none. Never falls back to
     ``task["review_reopen_count"]``.
     """
-    if not task_id:
+    if not task_id or wait_bound is None:
         return []
-    if escalated_count > 0:
-        bound_count = escalated_count
-        bound_at = escalated_at
+    if wait_bound.mode == "threshold":
+        if wait_bound.escalated_count <= 0:
+            return []
+        bound_count = wait_bound.escalated_count
+        bound_at = wait_bound.escalated_at
         require_exact_round = False
         expected_owner = ""
-    elif no_alt_count > 0:
-        if parse_timestamp(no_alt_at) is None:
+    elif wait_bound.mode == "no_alt":
+        if wait_bound.no_alt_count <= 0 or parse_timestamp(wait_bound.no_alt_at) is None:
             return []
-        expected_owner = canonical_agent_name(no_alt_owner)
+        expected_owner = canonical_agent_name(wait_bound.no_alt_owner)
         if not expected_owner:
             return []
-        bound_count = no_alt_count
-        bound_at = no_alt_at
+        bound_count = wait_bound.no_alt_count
+        bound_at = wait_bound.no_alt_at
         require_exact_round = True
     else:
         return []
@@ -2171,35 +2315,22 @@ def task_continuation_decision_coverage(
             or task.get("review_churn_escalated_at")
             or ""
         ).strip()
+        wait_bound = _approval_review_churn_wait_bound(
+            task, approval, has_bound_blocker_ref=has_bound_blocker_ref
+        )
         if "covered_reopen_refs" in approval:
             raw_reopens = approval.get("covered_reopen_refs")
             if not isinstance(raw_reopens, list):
                 continue
-            approval_escalated_count = _continuation_nonnegative_int(
-                approval.get("review_churn_escalated_at_count")
-            )
-            no_alt_bound = (
-                (
-                    _continuation_no_alt_wait_bound(task, source=approval)
-                    if "review_churn_reassigned_at_count" in approval
-                    else _continuation_no_alt_wait_bound(task)
-                )
-                if approval_escalated_count == 0
-                else None
-            )
             provable_reopens = {
                 (entry["event_id"], entry["event_version"])
                 for entry in _continuation_provable_reopen_refs(
                     task,
                     task_id,
                     task_event_version=issued_ver,
-                    escalated_count=approval_escalated_count,
-                    escalated_at=escalated_at,
+                    wait_bound=wait_bound,
                     bound_blocker=bound_blocker,
                     has_bound_blocker_ref=has_bound_blocker_ref,
-                    no_alt_count=no_alt_bound[0] if no_alt_bound else 0,
-                    no_alt_at=no_alt_bound[1] if no_alt_bound else "",
-                    no_alt_owner=no_alt_bound[2] if no_alt_bound else "",
                 )
             }
             for entry in raw_reopens:
@@ -2220,13 +2351,18 @@ def task_continuation_decision_coverage(
                 or str(bound_blocker.get("kind") or "").strip().casefold() != "review_churn"
             ):
                 continue
-            raw_esc = _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count"))
-            escalated_count = (
-                raw_esc
-                if raw_esc > 0
-                else _continuation_nonnegative_int(approval.get("review_reopen_count"))
-            )
-            legacy_reopen_epochs.append((escalated_count, issued_ver, issued_at, escalated_at))
+            if wait_bound is not None and wait_bound.mode == "no_alt":
+                legacy_reopen_epochs.append(
+                    (wait_bound.no_alt_count, issued_ver, issued_at, wait_bound.no_alt_at)
+                )
+            else:
+                raw_esc = _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count"))
+                escalated_count = (
+                    raw_esc
+                    if raw_esc > 0
+                    else _continuation_nonnegative_int(approval.get("review_reopen_count"))
+                )
+                legacy_reopen_epochs.append((escalated_count, issued_ver, issued_at, escalated_at))
     return ContinuationDecisionCoverage(
         covered_reopen_v1_refs=frozenset(covered_reopen_v1_refs),
         legacy_reopen_epochs=tuple(legacy_reopen_epochs),
@@ -10552,30 +10688,26 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
                 f"Task {task_id} already has an active continuation approval; consume or expire it before issuing another"
             )
 
-    escalated_count = _continuation_nonnegative_int(task.get("review_churn_escalated_at_count"))
-    escalated_at = str(task.get("review_churn_escalated_at") or "").strip()
-    has_threshold_marker = escalated_count > 0 or bool(escalated_at)
+    active_wait, wait_error = _resolve_active_review_churn_wait(task, state=state)
+    if active_wait is None:
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: {wait_error}. No approval was recorded."
+        )
     has_bound_blocker = bool(covered_blocker_refs)
-    no_alt_bound = _continuation_no_alt_wait_bound(task) if escalated_count <= 0 else None
     covered_reopen_refs = _continuation_provable_reopen_refs(
         task,
         task_id,
         task_event_version=task_event_version,
-        escalated_count=escalated_count,
-        escalated_at=escalated_at,
+        wait_bound=active_wait,
         bound_blocker=selected_blocker,
         has_bound_blocker_ref=has_bound_blocker,
-        no_alt_count=no_alt_bound[0] if no_alt_bound else 0,
-        no_alt_at=no_alt_bound[1] if no_alt_bound else "",
-        no_alt_owner=no_alt_bound[2] if no_alt_bound else "",
     )
-    if not has_threshold_marker and not has_bound_blocker:
-        if no_alt_bound is None or not covered_reopen_refs:
-            raise SystemExit(
-                f"Cannot issue continuation approval for {task_id}: candidate-exhaustion wait lacks "
-                "verifiable same-round v1 review_reopen_history evidence (cannot infer from prose or bare count). "
-                "No approval was recorded."
-            )
+    if active_wait.mode == "no_alt" and not has_bound_blocker and not covered_reopen_refs:
+        raise SystemExit(
+            f"Cannot issue continuation approval for {task_id}: candidate-exhaustion wait lacks "
+            "verifiable same-round v1 review_reopen_history evidence (cannot infer from prose or bare count). "
+            "No approval was recorded."
+        )
 
     nonce = str(positional[3]).strip() if len(positional) == 4 else ""
     if nonce and not _continuation_approval_nonce_is_valid(nonce):
@@ -10676,11 +10808,11 @@ def command_approve_continuation(state: dict[str, Any], args: list[str]) -> None
         ),
         **(
             {
-                "review_churn_reassigned_at_count": no_alt_bound[0],
-                "review_churn_last_reassigned_at": no_alt_bound[1],
-                "review_churn_previous_owner": no_alt_bound[2],
+                "review_churn_reassigned_at_count": active_wait.no_alt_count,
+                "review_churn_last_reassigned_at": active_wait.no_alt_at,
+                "review_churn_previous_owner": active_wait.no_alt_owner,
             }
-            if not has_threshold_marker and no_alt_bound is not None
+            if active_wait.mode == "no_alt"
             else {}
         ),
         "task_event_version": task_event_version,

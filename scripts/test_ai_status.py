@@ -18751,6 +18751,202 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
                 self.assertNotIn(nonce, neg_state.get("human_continuation_approval_nonce_registry") or {})
                 append_log.assert_not_called()
 
+    def test_overlapping_settled_threshold_and_active_no_alt_wait_binds_current_round(self) -> None:
+        v1_reopens = [
+            {
+                "event_schema_version": 1,
+                "event_id": f"{idx}" * 32,
+                "event_version": idx,
+                "task_id": "ODP-OBL-001",
+                "count": idx,
+                "at": f"2026-12-20T0{idx}:00:00Z",
+                "by": "Claude",
+                "owner": "Codex",
+                "message": f"Round {idx}",
+                "reason": "review_finding",
+                "category": "substantive_review",
+                "is_churn": True,
+            }
+            for idx in range(1, 5)
+        ]
+        consumed_threshold = {
+            "approval_id": "apr-threshold-r2",
+            "approval_type": "human_ops_continuation",
+            "status": "consumed",
+            "task_id": "ODP-OBL-001",
+            "task_scope": "ODP-OBL-001",
+            "scope": {"task_id": "ODP-OBL-001"},
+            "reason": "Authorized round 2 threshold escalation",
+            "issued_by": "Human/Ops",
+            "issued_at": "2026-12-20T02:06:00Z",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "nonce": "nonce-threshold-r2",
+            "review_reopen_count": 2,
+            "review_churn_escalated_at_count": 2,
+            "task_event_version": 2,
+            "covered_blocker_refs": [],
+            "covered_reopen_refs": [
+                {"event_schema_version": 1, "event_id": "1" * 32, "event_version": 1},
+                {"event_schema_version": 1, "event_id": "2" * 32, "event_version": 2},
+            ],
+            "consumed_at": "2026-12-20T02:10:00Z",
+            "consumed_by": "Orchestrator",
+            "consumed_task_event_version": 2,
+        }
+
+        def _overlap_state(**overrides: Any) -> dict[str, Any]:
+            extra_blockers = overrides.pop("blockers", [])
+            task_overrides = {
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 2,
+                "review_churn_escalated_at": "2026-12-20T02:05:00Z",
+                "review_churn_continuation_consumed_at": "2026-12-20T02:10:00Z",
+                "human_continuation_approval_history": [copy.deepcopy(consumed_threshold)],
+                "review_churn_reassigned_at_count": 4,
+                "review_churn_previous_owner": "Codex",
+                "review_churn_last_reassigned_at": "2026-12-20T04:05:00Z",
+                "review_churn_epoch_failed_owners": ["Gemini", "Codex"],
+                "next": "Review churn fail-closed: no viable alternative owner available after 4 reviewer reopens.",
+                "task_event_version": 4,
+                "review_reopen_history": copy.deepcopy(v1_reopens),
+                **overrides,
+            }
+            state = self._base_state(
+                status="blocked",
+                waiting_for="Human/Ops",
+                blockers=extra_blockers,
+                task_overrides=task_overrides,
+            )
+            state["tasks"][0].pop("approved_head", None)
+            state["tasks"][0].pop("merge_route", None)
+            return state
+
+        state = _overlap_state()
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+            mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T04:10:00Z"),
+            mock.patch.object(ai_status, "append_log"),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            ai_status.command_approve_continuation(
+                state,
+                ["ODP-OBL-001", "Authorize round 4 no-alt wait", "2099-01-01T00:00:00Z", "nonce-overlap-r4"],
+            )
+            issued = json.loads(out.getvalue())
+        task = state["tasks"][0]
+        self.assertEqual(
+            issued["covered_reopen_refs"],
+            [
+                {"event_schema_version": 1, "event_id": f"{idx}" * 32, "event_version": idx}
+                for idx in range(1, 5)
+            ],
+        )
+        self.assertEqual(issued["review_churn_escalated_at_count"], 2)
+        self.assertEqual(issued["review_churn_reassigned_at_count"], 4)
+        self.assertEqual(issued["review_churn_last_reassigned_at"], "2026-12-20T04:05:00Z")
+        self.assertEqual(issued["review_churn_previous_owner"], "Codex")
+        self.assertIsNone(ai_status.continuation_approval_validation_error(task, issued, state=state))
+
+        # Omitting no-alt binding fields (falling back to stale round-2 threshold) must be rejected.
+        stale_only = {
+            k: v
+            for k, v in issued.items()
+            if k not in ai_status._NO_ALT_APPROVAL_FIELDS
+        }
+        self.assertIn(
+            "settled threshold",
+            ai_status.continuation_approval_validation_error(task, stale_only, state=state) or "",
+        )
+        # Partial no-alt binding or bool review_churn_escalated_at_count must be rejected.
+        partial_no_alt = {k: v for k, v in issued.items() if k != "review_churn_last_reassigned_at"}
+        self.assertIn(
+            "does not match active candidate-exhaustion wait",
+            ai_status.continuation_approval_validation_error(task, partial_no_alt, state=state) or "",
+        )
+        self.assertIn(
+            "malformed",
+            ai_status.continuation_approval_validation_error(
+                task, dict(issued, review_churn_escalated_at_count=True), state=state
+            )
+            or "",
+        )
+
+        # Consumed coverage covers rounds 1-4 (never round 5 or notes).
+        consumed = dict(
+            issued,
+            status="consumed",
+            consumed_at="2026-12-20T04:11:00Z",
+            consumed_by="Orchestrator",
+            consumed_task_event_version=4,
+        )
+        task["human_continuation_approval_history"].append(consumed)
+        task.pop("human_continuation_approval", None)
+        cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
+        for idx in range(1, 5):
+            self.assertTrue(
+                ai_status.continuation_decision_covers_event(
+                    cov,
+                    event_kind="reopen",
+                    event_id=f"{idx}" * 32,
+                    event_version=idx,
+                    is_churn_reopen=True,
+                    reopen_count=idx,
+                    event_at=f"2026-12-20T0{idx}:00:00Z",
+                )
+            )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id="5" * 32,
+                event_version=5,
+                is_churn_reopen=True,
+                reopen_count=5,
+                event_at="2026-12-20T05:00:00Z",
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="note",
+                event_id="4" * 32,
+                event_version=4,
+                is_churn_reopen=True,
+                reopen_count=4,
+                event_at="2026-12-20T04:00:00Z",
+            )
+        )
+
+        # Insufficient round-4 evidence must refuse issuance even with stale round-2 threshold + rounds 1-2.
+        for label, overrides in (
+            ("missing_round_4", dict(review_reopen_history=copy.deepcopy(v1_reopens[:3]))),
+            (
+                "mismatched_round_4_owner",
+                dict(
+                    review_reopen_history=copy.deepcopy(v1_reopens[:3])
+                    + [dict(v1_reopens[3], owner="Gemini")]
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                neg_state = _overlap_state(**overrides)
+                before = copy.deepcopy(neg_state)
+                nonce = f"nonce-overlap-refuse-{label}"
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+                    mock.patch.object(ai_status, "append_log") as append_log,
+                ):
+                    with self.assertRaisesRegex(SystemExit, "same-round v1 review_reopen_history"):
+                        ai_status.command_approve_continuation(
+                            neg_state,
+                            ["ODP-OBL-001", f"Refuse {label}", "2099-01-01T00:00:00Z", nonce],
+                        )
+                self.assertEqual(neg_state, before)
+                self.assertNotIn(nonce, neg_state.get("human_continuation_approval_nonce_registry") or {})
+                append_log.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
