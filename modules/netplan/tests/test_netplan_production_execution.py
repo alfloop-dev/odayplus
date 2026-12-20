@@ -4501,6 +4501,115 @@ def test_cross_resource_period_caps_preserve_joint_trajectory_conflict(monkeypat
                 ]
 
 
+def test_cross_resource_period_caps_without_action_counts_diagnose_exit_continuity_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    service = NetPlanService(repository=InMemoryNetPlanRepository())
+    rows = [
+        {
+            "store_id": "STR-A",
+            "period_key": pk,
+            "baseline_gross_margin": 100.0,
+            "keep_risk": 0.0,
+            "exit_cost": exit_cost,
+            "labour_headcount": {
+                "KEEP": labour,
+                "IMPROVE": labour,
+                "MOVE": labour,
+                "EXIT": labour,
+            },
+            "source_snapshot_ids": [f"sim-{pk}"],
+        }
+        for pk, exit_cost, labour in (("2026Q4", 1.0, 0), ("2027Q1", 0.0, 1))
+    ]
+    for raised in (None, "q4_budget", "q1_labour"):
+        constraints = NetPlanConstraints(
+            max_budget=100.0,
+            enforce_multiperiod_sequencing=True,
+            max_budget_by_period={"2026Q4": 1.0 if raised == "q4_budget" else 0.0},
+            max_labour_headcount_by_period={"2027Q1": 1.0 if raised == "q1_labour" else 0.0},
+        )
+        assert constraints.min_action_counts == {}
+        assert constraints.max_action_counts == {}
+        scenario = service.create_scenario(
+            tenant_id="sim-joint-no-counts",
+            scenario_name=f"joint-no-counts-{raised}",
+            planning_horizon="2026-10-01..2027-03-31",
+            constraints=constraints,
+            existing_stores=rows,
+            correlation_id=f"sim-joint-no-counts-{raised}",
+        )
+        cp = service.solve(scenario.scenario_id, alternative_limit=2).result
+        mip = planning.solve_network_plan(
+            options_by_entity=scenario.options_by_entity,
+            constraints=constraints,
+            alternative_limit=2,
+        )
+        for result in (cp, mip):
+            assert (
+                validate_network_plan_solve_result(
+                    options_by_entity=scenario.options_by_entity,
+                    constraints=constraints,
+                    solve_result=result,
+                    alternative_limit=None,
+                    expected_solver_version=result.solver_version,
+                )
+                == ()
+            )
+            if raised is None:
+                assert result.infeasible is True
+                text = " | ".join(str(d) for d in result.diagnostics)
+                assert "max_budget_by_period.2026Q4" in text
+                assert "max_labour_headcount_by_period.2027Q1" in text
+                assert "exit" in text.lower()
+                assert "combined_constraints" not in text
+                assert "min_action_counts" not in text
+                assert "action requirements ()" not in text
+            elif raised == "q4_budget":
+                assert result.solver_status == "optimal"
+                assert [(a.period_key, a.action) for a in result.selected_actions] == [
+                    ("2026Q4", NetworkAction.EXIT),
+                ]
+            else:
+                assert result.solver_status == "optimal"
+                assert [(a.period_key, a.action) for a in result.selected_actions] == [
+                    ("2026Q4", NetworkAction.KEEP),
+                    ("2027Q1", NetworkAction.KEEP),
+                ]
+
+
+def test_single_binding_cap_without_action_counts_does_not_blame_dominated_option_cap() -> None:
+    options = {
+        "STR-A": (
+            ActionOption(
+                "STR-A",
+                NetworkAction.KEEP,
+                expected_gross_margin=100.0,
+                budget_cost=20.0,
+                risk_score=0.0,
+                labour_headcount=0,
+                source_snapshot_ids=("sim-a",),
+            ),
+            ActionOption(
+                "STR-A",
+                NetworkAction.IMPROVE,
+                expected_gross_margin=120.0,
+                budget_cost=30.0,
+                risk_score=0.0,
+                labour_headcount=5,
+                source_snapshot_ids=("sim-a",),
+            ),
+        )
+    }
+    constraints = NetPlanConstraints(max_budget=10.0, max_labour_headcount=1)
+    diagnostics = optimizer.diagnose_infeasible(options, constraints)
+    codes = {d.violated_constraint for d in diagnostics}
+    assert "max_budget" in codes
+    assert "joint_resource_caps" not in codes
+    assert all("max_labour_headcount" not in str(d) for d in diagnostics)
+
+
 def _compare_raw_management_actions(scenario, result, actions):
     baseline = ManagementBaselineInput(
         baseline_id=scenario.scenario_id, baseline_name=scenario.scenario_name,

@@ -5181,3 +5181,63 @@ def test_simulated_runner_refuses_mismatched_version_or_tenant_readback(
         for slot, entry in row["actor"]["invitation_provenance"].items():
             assert entry["status"] == "UNVERIFIED", (jid, slot)
             assert entry["responsible_owner"] == bj.SIMULATED_ACCEPTANCE_OWNER
+
+
+def test_netplan_runner_constant_matches_production_solver_version() -> None:
+    assert bj.NETPLAN_PRODUCTION_SOLVER_VERSION == NETPLAN_PRODUCTION_SOLVER_VERSION
+
+
+@pytest.mark.parametrize(
+    ("solve_version", "should_pass"),
+    [
+        ("netplan-ortools-mip-v1", False),
+        ("netplan-ortools-cp-sat-v2", False),
+        (NETPLAN_PRODUCTION_SOLVER_VERSION, True),
+    ],
+)
+def test_expansion_enforces_trusted_production_solver_version_with_consistent_outputs(
+    solve_version: str,
+    should_pass: bool,
+) -> None:
+    class ConsistentVersionWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "POST"
+                and path == "/api/v1/operator/network-rebalance/stores/RB-801/netplan/solve"
+                and resp.status == 200
+            ):
+                self.scenario["solve"]["result"]["solver_version"] = solve_version
+                self.scenario["solve"]["execution_metadata"]["engines"]["authoritative"][
+                    "contract_version"
+                ] = solve_version
+                resp.payload["store"]["netPlanJob"]["solverVersion"] = solve_version
+                resp.payload["store"]["netPlanScenarios"][0]["solverVersion"] = solve_version
+                resp.payload["auditEvent"]["metadata"]["solverVersion"] = solve_version
+            return resp
+
+    web = ConsistentVersionWeb()
+    assert web.scenario["solver_version"] == "netplan-ortools-mip-v1"
+    web.scenario["solve"]["result"]["solver_version"] = solve_version
+    web.scenario["solve"]["execution_metadata"]["engines"]["authoritative"][
+        "contract_version"
+    ] = solve_version
+    ui = OfflineUi()
+    receipt, _, _ = run(web, ui=ui)
+    expansion = receipt["journeys"]["expansion"]
+    report = gate_report(receipt)
+    if should_pass:
+        assert expansion["status"] == "PASSED"
+        assert failing_checks(receipt) == set()
+        assert report["full_acceptance"]["status"] == "PASSED"
+        assert report["release_profile"]["full_product_acceptance_claimed"] is True
+    else:
+        assert expansion["status"] == "FAILED"
+        assert ui.calls == []
+        assert not any(
+            method == "POST" and "/netplan/" in path and path.endswith(("/submit", "/decide"))
+            for method, path, _ in web.calls
+        )
+        assert "business_journey:expansion" in failing_checks(receipt)
+        assert report["full_acceptance"]["status"] == "BLOCKED"
+        assert report["release_profile"]["full_product_acceptance_claimed"] is False

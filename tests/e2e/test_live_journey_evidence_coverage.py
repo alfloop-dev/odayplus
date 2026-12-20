@@ -2672,6 +2672,7 @@ def test_resealed_growth_adlift_version_and_store_scope_tamper_is_blocked(target
 
 
 def test_expansion_split_scenario_and_production_solver_versions_pass_full_gate() -> None:
+    assert fixtures.bj.NETPLAN_PRODUCTION_SOLVER_VERSION == NETPLAN_PRODUCTION_SOLVER_VERSION
     web = fixtures.BusinessWeb()
     assert web.scenario["solver_version"] == "netplan-ortools-mip-v1"
     ui = fixtures.OfflineUi()
@@ -2689,6 +2690,37 @@ def test_expansion_split_scenario_and_production_solver_versions_pass_full_gate(
     report = fixtures.gate_report(receipt)
     assert report["full_acceptance"]["status"] == "PASSED"
     assert report["release_profile"]["full_product_acceptance_claimed"] is True
+
+
+@pytest.mark.parametrize(
+    "forged_version",
+    ["netplan-ortools-mip-v1", "netplan-ortools-cp-sat-v2"],
+)
+def test_expansion_forged_consistent_wrong_solver_version_receipt_blocked(
+    forged_version: str,
+) -> None:
+    receipt, _, _ = fixtures.run(fixtures.BusinessWeb(), ui=fixtures.OfflineUi())
+    assert fixtures.failing_checks(receipt) == set()
+    expansion = receipt["journeys"]["expansion"]
+    assert expansion["captured"]["scenario_solver_version"] == "netplan-ortools-mip-v1"
+    expansion["captured"]["solve_solver_version"] = forged_version
+    expansion["captured"]["solve_authoritative_contract_version"] = forged_version
+    expansion["after"]["state"]["solve.result.solver_version"] = forged_version
+    expansion["after"]["state"][
+        "solve.execution_metadata.engines.authoritative.contract_version"
+    ] = forged_version
+    expansion["captured"]["approver_readback"]["identity"] = deepcopy(expansion["after"])
+    fixtures.reseal(receipt)
+    assert (
+        fixtures.bj.journey_receipt_problems(
+            fixtures.bj.JOURNEYS_BY_ID["expansion"], expansion
+        )
+        != []
+    )
+    assert fixtures.failing_checks(receipt) == {"business_journey:expansion"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
 
 
 @pytest.mark.parametrize(
@@ -2994,7 +3026,11 @@ def test_expansion_missing_or_non_production_execution_metadata_blocks_before_ui
     receipt, web, _ = fixtures.run(NonProdSolveWeb(), ui=ui)
     expansion = receipt["journeys"]["expansion"]
     assert expansion["status"] == "FAILED"
-    expected_check = "write:solve:fresh_projection"
+    expected_check = (
+        "write:solve:fresh_projection"
+        if fault == "remove_exec_meta_on_solved_get"
+        else "write:solve:projection_validity"
+    )
     assert expansion["first_failure"]["check"] == expected_check
     assert ui.calls == []
     assert not any(

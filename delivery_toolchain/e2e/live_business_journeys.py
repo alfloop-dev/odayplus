@@ -341,6 +341,7 @@ OPERATIONS_CORE_KEYS: tuple[str, ...] = (
 )
 DURABLE_AUDIT_SOURCES = frozenset({"platform", "durable-readback"})
 NETPLAN_FEASIBLE_SOLVER_STATUSES = frozenset({"optimal", "feasible"})
+NETPLAN_PRODUCTION_SOLVER_VERSION = "netplan-ortools-cp-sat-v3"
 NETPLAN_PRODUCTION_EXECUTION_MODE = "production_oss"
 ADLIFT_MODEL_VERSION = "adlift-statsmodels-matched-did-v2"
 ADLIFT_FEATURE_VERSION = "matched-control-view-v1"
@@ -2754,12 +2755,16 @@ def _netplan_solve_result_and_engine_ok(
     expected_modelled_classes: Any,
     expected_unmodelled_classes: Any,
     expected_execution_mode: Any = NETPLAN_PRODUCTION_EXECUTION_MODE,
-    expected_authoritative_contract_version: Any = None,
+    expected_authoritative_contract_version: Any = NETPLAN_PRODUCTION_SOLVER_VERSION,
     expected_authoritative_status: Any = None,
 ) -> bool:
     """Validate NetPlan solve.result and authoritative production engine metadata."""
     exp_status = _normalized_netplan_solver_status(expected_solver_status)
-    if exp_status is None or not _nonempty_str(expected_solver_version):
+    if (
+        exp_status is None
+        or not _nonempty_str(expected_solver_version)
+        or expected_solver_version != NETPLAN_PRODUCTION_SOLVER_VERSION
+    ):
         return False
     if not _nonempty_str(expected_model_version) or not _nonempty_str(expected_feature_version):
         return False
@@ -2774,7 +2779,11 @@ def _netplan_solve_result_and_engine_ok(
     if result.get("infeasible") is not False:
         return False
     result_version = result.get("solver_version")
-    if not _nonempty_str(result_version) or result_version != expected_solver_version:
+    if (
+        not _nonempty_str(result_version)
+        or result_version != expected_solver_version
+        or result_version != NETPLAN_PRODUCTION_SOLVER_VERSION
+    ):
         return False
     if _nonempty_string_list(result.get("modelled_constraint_classes")) != expected_modelled_classes:
         return False
@@ -2809,7 +2818,11 @@ def _netplan_solve_result_and_engine_ok(
     if not isinstance(auth_engine, dict):
         return False
     contract_version = auth_engine.get("contract_version")
-    if not _nonempty_str(contract_version) or contract_version != expected_solver_version:
+    if (
+        not _nonempty_str(contract_version)
+        or contract_version != expected_solver_version
+        or contract_version != NETPLAN_PRODUCTION_SOLVER_VERSION
+    ):
         return False
     if (
         expected_authoritative_contract_version is not None
@@ -6647,9 +6660,9 @@ class JourneyRunner:
                     proj_problems.append(
                         f"store.netPlanJob.featureVersion={job_obj.get('featureVersion')!r}"
                     )
-                if not _nonempty_str(job_solver_version):
+                if not _nonempty_str(job_solver_version) or job_solver_version != NETPLAN_PRODUCTION_SOLVER_VERSION:
                     proj_problems.append(
-                        f"store.netPlanJob.solverVersion={job_solver_version!r}"
+                        f"store.netPlanJob.solverVersion={job_solver_version!r} (expected {NETPLAN_PRODUCTION_SOLVER_VERSION!r})"
                     )
                 if proj_row.get("isStale") is not False:
                     proj_problems.append(f"isStale={proj_row.get('isStale')!r}")
@@ -6717,7 +6730,10 @@ class JourneyRunner:
                                 f"auditEvent.metadata.solverStatus={wf_meta.get('solverStatus')!r} "
                                 f"(expected {job_status!r})"
                             )
-                        if wf_meta.get("solverVersion") != job_solver_version:
+                        if (
+                            wf_meta.get("solverVersion") != job_solver_version
+                            or wf_meta.get("solverVersion") != NETPLAN_PRODUCTION_SOLVER_VERSION
+                        ):
                             wf_problems.append(
                                 f"auditEvent.metadata.solverVersion={wf_meta.get('solverVersion')!r} "
                                 f"(expected {job_solver_version!r})"
@@ -6792,7 +6808,7 @@ class JourneyRunner:
                         expected_modelled_classes=self.captured.get("solve_modelled_classes"),
                         expected_unmodelled_classes=self.captured.get("solve_unmodelled_classes"),
                         expected_execution_mode=NETPLAN_PRODUCTION_EXECUTION_MODE,
-                        expected_authoritative_contract_version=self.captured.get("solve_solver_version"),
+                        expected_authoritative_contract_version=NETPLAN_PRODUCTION_SOLVER_VERSION,
                         expected_authoritative_status=self.captured.get("solve_solver_status"),
                     )
                     and _netplan_solve_timestamp_fresh(
@@ -9725,11 +9741,9 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and _nonempty_str(captures.get("scenario_model_version"))
                 and _nonempty_str(captures.get("scenario_feature_version"))
                 and _nonempty_str(captures.get("scenario_solver_version"))
-                and _nonempty_str(captures.get("solve_solver_version"))
+                and captures.get("solve_solver_version") == NETPLAN_PRODUCTION_SOLVER_VERSION
                 and captures.get("solve_execution_mode") == NETPLAN_PRODUCTION_EXECUTION_MODE
-                and _nonempty_str(captures.get("solve_authoritative_contract_version"))
-                and captures.get("solve_authoritative_contract_version")
-                == captures.get("solve_solver_version")
+                and captures.get("solve_authoritative_contract_version") == NETPLAN_PRODUCTION_SOLVER_VERSION
                 and isinstance(captures.get("solve_authoritative_status"), str)
                 and captures["solve_authoritative_status"] == captures.get("solve_solver_status")
                 and captures["solve_authoritative_status"] in NETPLAN_FEASIBLE_SOLVER_STATUSES

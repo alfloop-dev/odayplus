@@ -2400,6 +2400,7 @@ def diagnose_infeasible(
                 suggested_action="reduce scenario size to obtain exhaustive required-action diagnostics",
             )
         )
+    has_action_policy = bool(constraints.min_action_counts or constraints.max_action_counts)
     if floors.site_conflict_only:
         contested_entities = sorted(
             {
@@ -2420,12 +2421,18 @@ def diagnose_infeasible(
                     affected_stores=affected_conflict_entities,
                     required_relaxation=(
                         "relax min_action_counts or avoid concurrent physical site occupancy across OPEN/MOVE/operating stores"
+                        if has_action_policy
+                        else "avoid concurrent physical site occupancy across OPEN/MOVE/operating stores"
                     ),
                     business_impact=(
                         "required action counts can only be met by double-occupying a physical site"
+                        if has_action_policy
+                        else "every complete trajectory double-occupies a physical site"
                     ),
                     suggested_action=(
                         "add another candidate site, remap MOVE destination, or relax min_action_counts"
+                        if has_action_policy
+                        else "add another candidate site or remap MOVE destination"
                     ),
                 )
             )
@@ -2445,14 +2452,21 @@ def diagnose_infeasible(
                     required_relaxation=(
                         f"relax min_action_counts or avoid reusing terminated store lease(s) "
                         f"({sites_label}) in {periods_label}"
+                        if has_action_policy
+                        else f"avoid reusing terminated store lease(s) ({sites_label}) in {periods_label}"
                     ),
                     business_impact=(
                         f"required action counts force reusing store lease(s) ({sites_label}) in "
+                        f"{periods_label} after prior EXIT/MOVE termination"
+                        if has_action_policy
+                        else f"every complete trajectory reuses store lease(s) ({sites_label}) in "
                         f"{periods_label} after prior EXIT/MOVE termination"
                     ),
                     suggested_action=(
                         "relax min_action_counts, avoid terminating the lease early, or remove "
                         "post-termination actions on the terminated lease"
+                        if has_action_policy
+                        else "avoid terminating the lease early or remove post-termination actions on the terminated lease"
                     ),
                 )
             )
@@ -2560,34 +2574,6 @@ def diagnose_infeasible(
                     )
                 )
 
-    diagnosed_resource_caps = {diagnosis.violated_constraint for diagnosis in diagnostics}
-    if "DIAG_BUDGET_EXCEEDED_BY_LEASE_PENALTY" in diagnosed_resource_caps:
-        # The existing budget owner distinguishes base CapEx from a measured
-        # lease surcharge. Do not relabel that same proven overrun as CapEx.
-        diagnosed_resource_caps.add("max_budget")
-    if floors.joint_resource_conflicts and not set(floors.joint_resource_conflicts).issubset(diagnosed_resource_caps):
-        conflicts = ", ".join(floors.joint_resource_conflicts)
-        policy_parts = [
-            f"min_action_counts.{action.value}={minimum}"
-            for action, minimum in sorted(constraints.min_action_counts.items(), key=lambda item: item[0].value)
-        ] + [
-            f"max_action_counts.{action.value}={maximum}"
-            for action, maximum in sorted(constraints.max_action_counts.items(), key=lambda item: item[0].value)
-        ]
-        families = {label.split(".", 1)[0] for label in floors.joint_resource_conflicts}
-        diagnostics.append(
-            InfeasibilityDiagnosis(
-                violated_constraint=next(iter(families)) if len(families) == 1 else "joint_resource_caps",
-                affected_stores=tuple(sorted(options_by_entity)),
-                required_relaxation=f"relax resource caps ({conflicts}) or action requirements ({', '.join(policy_parts)})",
-                business_impact=(
-                    f"every complete trajectory satisfying {', '.join(policy_parts)} violates at least one of "
-                    f"{conflicts}; different trajectories may violate different caps, with no jointly feasible portfolio"
-                ),
-                suggested_action="inspect these resource/period conflicts together; this is not a minimal conflict core or a sufficient relaxation",
-            )
-        )
-
     for attribute, cap, label in (
         ("construction_days", constraints.max_construction_days, "max_construction_days"),
         ("equipment_units", constraints.max_equipment_units, "max_equipment_units"),
@@ -2630,6 +2616,61 @@ def diagnose_infeasible(
                     suggested_action=f"raise {label} or choose lower-consumption actions",
                 )
             )
+
+    diagnosed_resource_caps = {diagnosis.violated_constraint for diagnosis in diagnostics}
+    if "DIAG_BUDGET_EXCEEDED_BY_LEASE_PENALTY" in diagnosed_resource_caps:
+        # The existing budget owner distinguishes base CapEx from a measured
+        # lease surcharge. Do not relabel that same proven overrun as CapEx.
+        diagnosed_resource_caps.add("max_budget")
+    if floors.joint_resource_conflicts and not set(floors.joint_resource_conflicts).issubset(diagnosed_resource_caps):
+        conflicts = ", ".join(floors.joint_resource_conflicts)
+        policy_parts = [
+            f"min_action_counts.{action.value}={minimum}"
+            for action, minimum in sorted(constraints.min_action_counts.items(), key=lambda item: item[0].value)
+        ] + [
+            f"max_action_counts.{action.value}={maximum}"
+            for action, maximum in sorted(constraints.max_action_counts.items(), key=lambda item: item[0].value)
+        ]
+        families = {label.split(".", 1)[0] for label in floors.joint_resource_conflicts}
+        if policy_parts:
+            required_relaxation = (
+                f"relax resource caps ({conflicts}) or action requirements ({', '.join(policy_parts)})"
+            )
+            business_impact = (
+                f"every complete trajectory satisfying {', '.join(policy_parts)} violates at least one of "
+                f"{conflicts}; different trajectories may violate different caps, with no jointly feasible portfolio"
+            )
+            suggested_action = (
+                "inspect these resource/period conflicts together; this is not a minimal conflict core or a sufficient relaxation"
+            )
+        elif is_multiperiod:
+            required_relaxation = f"relax at least one of the conflicting resource caps ({conflicts})"
+            business_impact = (
+                f"every complete state/EXIT-continuous trajectory violates at least one of {conflicts}; "
+                "different trajectories may violate different period/resource caps, with no jointly feasible portfolio"
+            )
+            suggested_action = (
+                "inspect these period/resource caps and EXIT/state continuity trajectories together; "
+                "this is not a minimal conflict core or a sufficient relaxation"
+            )
+        else:
+            required_relaxation = f"relax at least one of the conflicting resource caps ({conflicts})"
+            business_impact = (
+                f"every complete portfolio violates at least one of {conflicts}; "
+                "different choices may violate different resource caps, with no jointly feasible portfolio"
+            )
+            suggested_action = (
+                "inspect these resource cap conflicts together; this is not a minimal conflict core or a sufficient relaxation"
+            )
+        diagnostics.append(
+            InfeasibilityDiagnosis(
+                violated_constraint=next(iter(families)) if len(families) == 1 else "joint_resource_caps",
+                affected_stores=tuple(sorted(options_by_entity)),
+                required_relaxation=required_relaxation,
+                business_impact=business_impact,
+                suggested_action=suggested_action,
+            )
+        )
 
     if constraints.min_coverage_delta is not None and not any(
         option.coverage_delta is None
@@ -4334,8 +4375,6 @@ def _required_action_policy_floors(
     *,
     full_options_by_entity: dict[str, tuple[ActionOption, ...]] | None = None,
 ) -> _RequiredActionPolicyFloors:
-    if not constraints.min_action_counts and not constraints.max_action_counts:
-        return _RequiredActionPolicyFloors()
     if any(not options for options in options_by_entity.values()):
         return _RequiredActionPolicyFloors()
     full_map = full_options_by_entity if full_options_by_entity is not None else options_by_entity
@@ -4416,7 +4455,7 @@ def _required_action_policy_floors(
     min_period_budget: dict[str, Decimal] = {}
     min_resource: dict[str, Decimal] = {}
     min_period_resource: dict[tuple[str, str], Decimal] = {}
-    joint_resource_conflicts: set[str] = set()
+    observed_conflict_sets: set[frozenset[str]] = set()
     found_resource_feasible = False
     found_ignoring_conflicts = False
     conflict_entities: set[str] = set()
@@ -4555,18 +4594,32 @@ def _required_action_policy_floors(
                     portfolio_conflicts.add(f"{cap_label}.{pk}")
         # Missing inputs are not evidence of resource infeasibility. The input
         # boundary rejects them; do not manufacture a diagnosis here.
-        if missing_resource or not portfolio_conflicts:
+        if missing_resource:
             found_resource_feasible = True
-        joint_resource_conflicts.update(portfolio_conflicts)
+        elif not portfolio_conflicts:
+            # A conflict-free, policy-satisfying complete portfolio proves all
+            # global/period budget and resource floors are simultaneously feasible.
+            return _RequiredActionPolicyFloors()
+        else:
+            observed_conflict_sets.add(frozenset(portfolio_conflicts))
+    if found_resource_feasible or not observed_conflict_sets:
+        joint_conflicts: tuple[str, ...] = ()
+    else:
+        minimal_conflict_sets = [
+            conflict_set
+            for conflict_set in observed_conflict_sets
+            if not any(other < conflict_set for other in observed_conflict_sets)
+        ]
+        joint_conflicts = tuple(
+            sorted(cap for conflict_set in minimal_conflict_sets for cap in conflict_set)
+        )
     return _RequiredActionPolicyFloors(
         min_effective_budget=best_effective,
         min_base_budget=best_base,
         min_period_budget=min_period_budget,
         min_resource=min_resource,
         min_period_resource=min_period_resource,
-        joint_resource_conflicts=(
-            tuple(sorted(joint_resource_conflicts)) if not found_resource_feasible else ()
-        ),
+        joint_resource_conflicts=joint_conflicts,
         site_conflict_only=(
             found_ignoring_conflicts and best_effective is None and bool(conflict_entities)
         ),
