@@ -210,7 +210,7 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
         self.assertEqual(self.state["queue"]["events"]["evt-1"], before)
 
     def _reset_resume_with_no_run_left(self) -> None:
-        self.task.update(status="blocked", waiting_for="Human/Ops")
+        self.task.update(status="blocked", waiting_for="Codex")
         self._write_board()
         event = {**self.event, "reason": "github_retry"}
         runtime_state.replace_event_queue(self.config, original_events=[self.event], retained_events=[event])
@@ -302,7 +302,9 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
             "owner": "Claude",
             "reviewer": "Codex",
             "status": "blocked",
-            "waiting_for": "Human/Ops",
+            # Custody-only positives use a worker wait, never a current human
+            # obligation. Human/Ops waits are refused in the negative tests.
+            "waiting_for": "Codex",
             "task_class": "implementation",
             "depends_on": [],
             **task_updates,
@@ -940,7 +942,7 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
             if task_status == "in_progress":
                 self.task.pop("waiting_for", None)
             else:
-                self.task["waiting_for"] = "Human/Ops"
+                self.task["waiting_for"] = "Codex"
             self._write_board()
             worker["last_heartbeat_at"] = heartbeat
             with (
@@ -957,7 +959,7 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
             terminate_pid.assert_not_called()
 
         self.task["status"] = "blocked"
-        self.task["waiting_for"] = "Human/Ops"
+        self.task["waiting_for"] = "Codex"
         self._write_board()
         self.assertIsNone(supervisor.worker_failure_policy._execution_authority_refusal(self.config, worker))
         self.assertFalse(supervisor.supersede_worker_without_execution_authority(self.config, self.state, worker))
@@ -1265,7 +1267,7 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
             supervisor.worker_failure_policy._execution_authority_refusal(self.config, post_worker)
         )
 
-    def test_consumed_churn_epoch_and_completed_rotation_keep_ordinary_blocked_notification_through_poll(
+    def test_consumed_churn_epoch_and_rotation_refuse_new_human_wait_then_allow_worker_notification(
         self,
     ) -> None:
         # Fields exactly as the original consumer and the rotation policy leave them:
@@ -1304,6 +1306,10 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
             ("completed_rotation", completed_rotation),
         ):
             with self.subTest(case=case_name):
+                self._assert_blocked_notification_refused_before_launch({
+                    "id": "T-CUSTODY", "owner": "Claude", "reviewer": "Codex", "status": "blocked",
+                    "waiting_for": "Human/Ops", "task_class": "implementation", **deepcopy(task_updates),
+                })
                 worker, record, event_id, launched, provider_report = self._deliver_blocked_owner_notification(
                     **json.loads(json.dumps(task_updates))
                 )
@@ -1411,10 +1417,11 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         event_id = str(events[0]["event_id"])
         self.assertEqual(events[0]["reason"], "github_retry")
-        self.assertIn(
-            "Human gate",
-            str(supervisor.owner_notification_block_reason(self.config, events[0], {"T-CUSTODY": self.task})),
+        self.assertIsNotNone(
+            supervisor.owner_notification_block_reason(self.config, events[0], {"T-CUSTODY": self.task})
         )
+        for actor, role in (("Claude", "owner"), ("Claude", "helper"), ("Codex", "helper"), ("Codex", "owner")):
+            self.assertFalse(supervisor.agent_can_take_task(self.config, actor, self.task, role=role))
         with (
             mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
             mock.patch.object(supervisor, "build_adapter") as adapter_mock,
@@ -1520,8 +1527,12 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
             supervisor._parse_iso_utc(blocked_at),
         )
 
-        # A later ordinary question on the consumed epoch still wakes the owner
-        # through real poll custody, without changing any churn counter/history.
+        # A new human wait is not covered by the consumed permit. No adapter
+        # may start; the ordinary worker-wait positive below retains custody.
+        self._assert_blocked_notification_refused_before_launch({
+            **deepcopy(resumed), "status": "blocked", "waiting_for": "Human/Ops",
+            "next": "Independent question after consumed continuation",
+        })
         churn_fields = {
             key: value
             for key, value in resumed.items()
@@ -1529,7 +1540,7 @@ class QueueCustodySupervisorOwnerTests(unittest.TestCase):
         }
         worker, record, event_id, launched, provider_report = self._deliver_blocked_owner_notification(
             **json.loads(json.dumps(churn_fields)),
-            next="Waiting for Human/Ops answer on fixture question after consumed continuation.",
+            next="Worker notification after consumed continuation.",
         )
         for task_status, heartbeat in (
             ("blocked", None),
@@ -15356,8 +15367,8 @@ class WorkerReassignmentTests(unittest.TestCase):
                     f"{label}: {lane}/{role} must not take task",
                 )
 
-        # 1. Blocked bare notification: reachable by owner_notification_block_reason
-        #    for the current owner only; zero dev dispatches and zero churn writes.
+        # 1. A current bare Human/Ops wait blocks every lane, including owner
+        #    notifications, even after the prior round was adjudicated.
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             config, path, state = self._enter_event_harness(
                 stack,
@@ -15400,7 +15411,7 @@ class WorkerReassignmentTests(unittest.TestCase):
             )
             board = json.loads(path.read_text())
             task = board["tasks"][0]
-            self.assertTrue(
+            self.assertFalse(
                 supervisor.agent_can_take_task(config, "Antigravity", task, role="owner", status=board)
             )
             for lane, role in (
@@ -15417,8 +15428,8 @@ class WorkerReassignmentTests(unittest.TestCase):
                     f"bare notification must not admit {lane}/{role}",
                 )
             retry = _retry_event(task, "github-resume:bare-notification")
-            self.assertIsNone(supervisor.owner_notification_block_reason(config, retry, {"EVENT-1": task}))
-            self.assertIsNone(supervisor.stale_dispatch_skip_message(config, retry, {"EVENT-1": task}))
+            self.assertIsNotNone(supervisor.owner_notification_block_reason(config, retry, {"EVENT-1": task}))
+            self.assertIsNotNone(supervisor.stale_dispatch_skip_message(config, retry, {"EVENT-1": task}))
             self.assertEqual(self._tick(config, state), [])
             before_text = path.read_text()
             self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, board))
@@ -21787,7 +21798,7 @@ class WorkerReassignmentTests(unittest.TestCase):
                         "task_class": "implementation", "branch": "task/READY-2", "priority": "P2",
                     })
                     if obligation == "blocker":
-                        board["blockers"].append({"task_id": "EVENT-1", "waiting_for": "Human/Ops", "status": "open"})
+                        board["blockers"].append({"task_id": "EVENT-1", "owner": "Antigravity", "waiting_for": "Human/Ops", "status": "open"})
                     else:
                         board["handoffs"].append({"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops", "status": "pending"})
                     path.write_text(json.dumps(board))
@@ -22087,7 +22098,7 @@ class WorkerReassignmentTests(unittest.TestCase):
 
                     def query_ci(*_args, replaced=replaced, ci=ci, remote=remote, checkout=checkout,
                                  receipt=receipt, replacement=replacement, **_kwargs):
-                        if _kwargs.get("expected_head"):
+                        if _kwargs.get("max_age_seconds") == 0:
                             return "OPEN", "success"
                         if not replaced:
                             # These native transactions commit a new revision

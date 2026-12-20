@@ -2462,7 +2462,6 @@ def _task_has_active_non_worker_waiting_for(
     status: dict[str, Any] | None = None,
     known_workers: set[str] | None = None,
     allow_orchestrator: bool = False,
-    allow_bare_owner_notification: bool = False,
 ) -> bool:
     waiting_for = str(task.get("waiting_for") or "").strip()
     if not waiting_for:
@@ -2502,8 +2501,6 @@ def _task_has_active_non_worker_waiting_for(
     )
     if is_historical_resolved:
         return False
-    if allow_bare_owner_notification and task_status == "blocked" and waiting_is_human:
-        return False
     return True
 
 
@@ -2513,7 +2510,6 @@ def task_has_unresolved_decision_obligation(
     task: dict[str, Any] | None,
     *,
     status: dict[str, Any] | None = None,
-    allow_bare_owner_notification: bool = False,
     allow_worker_dependency_blocker: bool = False,
     include_static_gates: bool = True,
 ) -> bool:
@@ -2539,7 +2535,6 @@ def task_has_unresolved_decision_obligation(
         config,
         task,
         status=status,
-        allow_bare_owner_notification=allow_bare_owner_notification,
     ):
         return True
     if any(
@@ -2601,11 +2596,6 @@ def agent_can_take_task(
         config,
         task,
         status=status,
-        allow_bare_owner_notification=(
-            role == ROLE_OWNER
-            and bool(normalize_agent_id(str(task.get("owner") or "")))
-            and normalized == normalize_agent_id(str(task.get("owner") or ""))
-        ),
         allow_worker_dependency_blocker=(str(task.get("status") or "").strip().lower() == "blocked"),
     ):
         return False
@@ -3720,6 +3710,7 @@ def _task_active_board_obligations(
     has_pending_non_worker_handoff = any(
         str(handoff.get("task_id") or "").strip() == task_id
         and handoff not in designated_review_handoffs
+        and not runtime_ai_status._handoff_is_review_finalize_handoff(task, handoff)
         and str(handoff.get("status") or "").strip().lower()
         not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
         and not (

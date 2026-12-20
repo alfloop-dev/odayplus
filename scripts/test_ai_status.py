@@ -2756,6 +2756,96 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                     self.assertEqual(by_to["Pi"], "pending")
                     self.assertEqual(by_to["Claude"], "done")
 
+    def test_native_retarget_unapproved_legacy_review_and_first_request_before_submission(self) -> None:
+        for initial in ("legacy_review", "no_candidate"):
+            for independent in (False, True):
+                for missing_evidence in (False, True):
+                    with self.subTest(initial=initial, independent=independent, missing=missing_evidence), tempfile.TemporaryDirectory() as directory:
+                        board, logs = legacy_review_receipt("submit_review")
+                        board["agents"] = copy.deepcopy(self.state["agents"])
+                        task = board["tasks"][0]
+                        if initial == "no_candidate":
+                            task.pop("review_submission")
+                            task.update(status="in_progress")
+                            board["handoffs"] = []
+                            logs = logs[:1]
+                        elif missing_evidence:
+                            logs = logs[:1]
+                        log_file = Path(directory) / "ai-activity-log.jsonl"
+                        log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                        with (
+                            mock.patch.object(ai_status, "LOG_FILE", log_file),
+                            mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}),
+                            mock.patch.object(ai_status, "run_git_command", return_value="c" * 40 + "\trefs/heads/task/EVENT-1-new"),
+                            mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)),
+                        ):
+                            if initial == "no_candidate":
+                                ai_status.command_re_review(board, ["EVENT-1", "Review requested before publication"])
+                            else:
+                                ai_status.command_retarget_branch(board, ["EVENT-1", "task/EVENT-1-new", "Use replacement"])
+                            if independent:
+                                board["handoffs"].append({"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
+                                                          "status": "pending", "message": "Independent approval"})
+                            fresh = {**LEGACY_REVIEW_SUBMISSION, "remote_sha": "c" * 40, "source_head": "c" * 40,
+                                     "branch": task["branch"], "pr_number": 1954, "pr_url": "https://example.invalid/pr/1954"}
+                            with mock.patch.object(ai_status, "review_submission_for_task", return_value=fresh) as verify:
+                                if independent or (initial == "legacy_review" and missing_evidence):
+                                    before = copy.deepcopy(board)
+                                    with self.assertRaises(SystemExit):
+                                        ai_status.command_submit_review(board, ["EVENT-1", "1954", "Published candidate"])
+                                    self.assertEqual(board, before)
+                                    verify.assert_not_called()
+                                else:
+                                    ai_status.command_submit_review(board, ["EVENT-1", "1954", "Published candidate"])
+                                    self.assertEqual(task["review_submission"]["remote_sha"], "c" * 40)
+                                    self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
+                                    if initial == "legacy_review":
+                                        self.assertEqual(board["handoffs"][0]["status"], ai_status.HANDOFF_SUPERSEDED)
+
+    def test_human_owner_formal_finalize_handoff_merge_gate_and_done(self) -> None:
+        for independent in (False, True):
+            with self.subTest(independent=independent), tempfile.TemporaryDirectory() as directory:
+                board = copy.deepcopy(self.state)
+                task = board["tasks"][0]
+                task.update(owner="Human/Ops", reviewer="Claude")
+                task["review_submission"]["submitted_by"] = "Human/Ops"
+                task["review_submission"]["source_authors"] = ["Human/Ops"]
+                board["handoffs"] = []
+                sha = task["review_submission"]["remote_sha"]
+                with (
+                    mock.patch.object(ai_status, "LOG_FILE", Path(directory) / "ai-activity-log.jsonl"),
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                    mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
+                    mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+                    mock.patch.dict(os.environ, {"AI_NAME": "Claude"}),
+                ):
+                    ai_status.command_approve(board, ["REG-002", "Independent reviewer approved"])
+                    formal = board["handoffs"][-1]
+                    self.assertEqual(formal["to"], "Human/Ops")
+                    if independent:
+                        board["handoffs"].append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
+                                                  "status": "pending", "message": "Separate operations approval"})
+                    hold = ai_status.task_review_gate_obligation_hold_reason(task, state=board)
+                    self.assertEqual(bool(hold), independent)
+                    delivery = {"verified_head": sha, "pull_request": {"state": "MERGED", "head_sha": sha,
+                                                                                     "merge_commit": "d" * 40}}
+                    with (
+                        mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                        mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value=delivery) as collect,
+                        mock.patch.object(ai_status, "archive_terminal_task_from_state"),
+                        mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                    ):
+                        if independent:
+                            before = copy.deepcopy(board)
+                            with self.assertRaises(SystemExit):
+                                ai_status.command_done(board, ["REG-002", "Merged and finalized"])
+                            self.assertEqual(board, before)
+                            collect.assert_not_called()
+                        else:
+                            ai_status.command_done(board, ["REG-002", "Merged and finalized"])
+                            self.assertEqual(task["status"], "done")
+                            self.assertEqual(formal["status"], "done")
+
     def test_designated_human_ops_reviewer_submission_handoff_scope(self) -> None:
         sha = "a" * 40
         task = {
@@ -3128,7 +3218,9 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
                             mock.patch.object(ai_status, "review_submission_for_task", return_value=copy.deepcopy(submission)),
                             mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)),
-                            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                            # The frozen owner-transfer receipt names Pi. Declare
+                            # that fixture identity; never borrow a worker env.
+                            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops", "AI_STATUS_EXTRA_AGENTS": "Pi"}),
                         ):
                             # A fresh submission after retarget supplies candidate
                             # identity even without the retarget audit event; the

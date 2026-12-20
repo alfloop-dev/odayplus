@@ -4638,7 +4638,6 @@ def normalize_mainline_task_assignment(
         config,
         task,
         status=status_snapshot,
-        allow_bare_owner_notification=True,
         allow_worker_dependency_blocker=(task_status == "blocked"),
     )
     if has_unresolved_decision:

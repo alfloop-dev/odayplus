@@ -3026,6 +3026,8 @@ def waiting_for_is_historical_resolved_pointer(
             continue
         if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
             continue
+        if _handoff_is_review_finalize_handoff(task, handoff):
+            continue
         if ignore_designated_review_handoff_for:
             if resolved_logs is None and _needs_legacy_review_handoff_logs(
                 task, handoff, acting_reviewer=ignore_designated_review_handoff_for
@@ -3246,6 +3248,44 @@ def _review_submission_handoff_provenance(task: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _handoff_is_review_finalize_handoff(
+    task: dict[str, Any], handoff: Any, *, require_active_approval: bool = True
+) -> bool:
+    """The independent approval's exact-candidate return to its owner, not another wait.
+
+    Transitions may settle that same delivery after changing lifecycle status;
+    this does not grant execution or release any other obligation.
+    """
+    if not isinstance(handoff, dict):
+        return False
+    if require_active_approval and task.get("status") != "review_approved":
+        return False
+    submission = task.get("review_submission")
+    if not isinstance(submission, dict):
+        return False
+    head = task.get("approved_head") if require_active_approval else task.get("last_approved_head")
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    owner = canonical_agent_name(task.get("owner"))
+    return bool(
+        head and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", str(head))
+        and head == task.get("last_approved_head") == submission.get("remote_sha")
+        and reviewer and reviewer != owner
+        and reviewer == canonical_agent_name(task.get("last_approved_by"))
+        and handoff.get("task_id") == task.get("id")
+        and handoff.get("status") == "pending"
+        and handoff.get("handoff_kind") == "review_finalize"
+        and canonical_agent_name(handoff.get("from")) == reviewer
+        and canonical_agent_name(handoff.get("to")) == owner
+        and not handoff.get("reason") and not handoff.get("event_id")
+        and handoff.get("event_version") is None and handoff.get("event_schema_version") is None
+        and not task_unresolved_human_or_independent_gate_reason(handoff)
+        and handoff.get("review_candidate") == {
+            key: submission.get(key) for key in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS
+        }
+        and all(task.get(key) == submission.get(key) for key in ("branch", "pr_number", "pr_url") if key in task)
+    )
+
+
 def task_unresolved_board_obligation_reason(
     task: dict[str, Any] | None,
     *,
@@ -3290,6 +3330,8 @@ def task_unresolved_board_obligation_reason(
             if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
                 continue
             if str(handoff.get("status") or "").strip().lower() in {"done", HANDOFF_SUPERSEDED}:
+                continue
+            if _handoff_is_review_finalize_handoff(task, handoff):
                 continue
             if ignore_designated_review_handoff_for:
                 if resolved_logs is None and _needs_legacy_review_handoff_logs(
@@ -6914,6 +6956,10 @@ def ensure_review_finalize_handoff(
             if handoff.get("task_id") == task.get("id")
             and handoff.get("to") == owner
             and handoff.get("status") not in {"done", HANDOFF_SUPERSEDED}
+            and (
+                owner not in NON_WORKER_ACTORS
+                or _handoff_is_review_finalize_handoff(task, handoff)
+            )
         ),
         None,
     )
@@ -6930,6 +6976,11 @@ def ensure_review_finalize_handoff(
             "message": message or "Review approved. Owner must finalize this task to move it from review_approved to done.",
             "status": "pending",
             "created_at": timestamp,
+            "handoff_kind": "review_finalize",
+            "review_candidate": {
+                key: (task.get("review_submission") or {}).get(key)
+                for key in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS
+            },
         }
     )
 
@@ -8959,12 +9010,9 @@ def settle_transition_worker_handoffs(
     worker handoffs unless the caller is archiving a task via ``supersede``
     after the obligation guard has already rejected every non-worker obligation.
     """
-    canonical_participants = {
-        name
-        for raw in participants
-        for name in (canonical_agent_name(raw),)
-        if name and name not in NON_WORKER_ACTORS
-    }
+    all_participants = {canonical_agent_name(raw) for raw in participants} - {""}
+    canonical_participants = all_participants - NON_WORKER_ACTORS
+    task = get_task(state, task_id)
     resolved_at = timestamp or iso_now()
     for handoff in state.get("handoffs", []) or []:
         if not isinstance(handoff, dict) or str(handoff.get("task_id") or "").strip() != task_id:
@@ -8973,6 +9021,13 @@ def settle_transition_worker_handoffs(
             continue
         handoff_status = str(handoff.get("status") or "").strip().lower()
         if handoff_status in {"done", HANDOFF_SUPERSEDED}:
+            continue
+        if (
+            task is not None
+            and canonical_agent_name(handoff.get("to")) in all_participants
+            and _handoff_is_review_finalize_handoff(task, handoff, require_active_approval=False)
+        ):
+            handoff.update(status="done", resolved_at=resolved_at)
             continue
         if _is_preserved_non_worker_handoff(handoff):
             continue
@@ -12946,10 +13001,24 @@ def command_retarget_branch(state: dict[str, Any], args: list[str]) -> None:
             "Push it first; retargeting onto an unpublished name only moves the problem."
         )
 
+    # Capture deliveries while their old candidate is still verifiable. Only
+    # that submission's native review handoffs are superseded by this branch
+    # change; independent obligations (and missing evidence) stay pending.
+    replaced_review_handoffs = _designated_reviewer_submission_handoffs(
+        task, state, acting_reviewer=reviewer
+    ) if reviewer else []
+    replaced_review_handoffs.extend(
+        h for h in state.get("handoffs", []) if _handoff_is_review_finalize_handoff(task, h)
+    )
     # Capture legacy SHA-only grants before clearing approval during retarget.
     retain_review_gate_targets(task)
     timestamp = iso_now()
+    for handoff in replaced_review_handoffs:
+        handoff.update(status=HANDOFF_SUPERSEDED, superseded_at=timestamp,
+                       superseded_from_branch=previous, superseded_by_branch=branch)
     task["branch"] = branch
+    for field in ("ci_pending_candidate", "ci_pending_since_ts", "ci_pending_since"):
+        task.pop(field, None)
     task["last_update"] = timestamp
     task["next"] = reason
     cleared_approval = False
@@ -13083,7 +13152,12 @@ def command_re_review(state: dict[str, Any], args: list[str]) -> None:
     settle_transition_worker_handoffs(
         state, task_id, participants={owner, reviewer}, timestamp=timestamp
     )
-    if owner and reviewer and owner != reviewer:
+    # A request made before first publication has no deliverable candidate.
+    # Record the request, but only verified submissions can create a review
+    # delivery (especially to a non-worker reviewer).
+    provenance = _review_submission_handoff_provenance(task)
+    submission = task.get("review_submission") or {}
+    if owner and reviewer and owner != reviewer and provenance and submission.get("branch") == task.get("branch"):
         for handoff in designated_review_handoffs:
             handoff["status"] = "done"
             handoff["resolved_at"] = timestamp
