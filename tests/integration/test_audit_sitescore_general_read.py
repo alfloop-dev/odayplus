@@ -838,3 +838,152 @@ def test_ledger_observer_coverage_is_zero_oracle_and_full_clearance_observes_res
         {**valid, "complete": 1},
     ):
         assert ledger_observer_coverage_complete(bad) is False, bad
+
+
+def test_ledger_observer_coverage_shares_single_owner_and_hides_restricted_indeterminate(
+    case, tmp_path
+):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from modules.opsboard.audit.application import evidence_general_read as egr
+    from shared.audit import policy as audit_policy
+    from shared.audit.integrity import canonical_json, sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    assert egr.REQUIRED_FULL_LEDGER_CLASSIFICATION is audit_policy.REQUIRED_FULL_LEDGER_CLASSIFICATION
+    assert egr.CANDIDATE_SCOPE_AXES is audit_policy.LEDGER_CANDIDATE_SCOPE_AXES
+    assert egr.LEDGER_OBSERVER_COVERAGE_KEYS is audit_policy.LEDGER_OBSERVER_COVERAGE_KEYS
+    assert egr.ledger_observer_coverage is audit_policy.ledger_observer_coverage
+    assert egr.ledger_observer_coverage_complete is audit_policy.ledger_observer_coverage_complete
+    assert egr.ledger_observer_coverage_problems is audit_policy.ledger_observer_coverage_problems
+
+    # Shared contract validator accepts valid complete/incomplete payloads and rejects contradictions.
+    valid_complete = {
+        "effective_classification": "HIGHLY_RESTRICTED",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": True,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": True,
+    }
+    valid_incomplete = {
+        "effective_classification": "CONFIDENTIAL",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": False,
+        "candidate_scope": "restricted",
+        "restricted_candidate_axes": ["brand_ids", "store_ids"],
+        "covers_all_candidates": False,
+        "complete": False,
+    }
+    assert audit_policy.ledger_observer_coverage_contract_problems(valid_complete) == []
+    assert audit_policy.ledger_observer_coverage_contract_problems(valid_incomplete) == []
+    for bad in (
+        None,
+        {},
+        {**valid_complete, "extra": True},
+        {**valid_incomplete, "covers_all_classifications": True},
+        {**valid_incomplete, "complete": True},
+        {**valid_incomplete, "candidate_scope": "tenant_wide"},
+        {**valid_incomplete, "restricted_candidate_axes": ["store_ids", "brand_ids"]},
+        {**valid_incomplete, "restricted_candidate_axes": ["store_ids", "store_ids"]},
+        {**valid_incomplete, "covers_all_candidates": True},
+        {**valid_complete, "covers_all_classifications": 1},
+        {**valid_complete, "covers_all_candidates": 1},
+        {**valid_complete, "complete": 1},
+        {**valid_complete, "effective_classification": "CONFIDENTIAL"},
+        {**valid_complete, "restricted_candidate_axes": ["store_ids"]},
+        {**valid_complete, "candidate_scope": "restricted"},
+        {**valid_complete, "required_classification": "CONFIDENTIAL"},
+    ):
+        assert audit_policy.ledger_observer_coverage_contract_problems(bad), bad
+
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    _service, delivery, actor, _request, _sink = parts
+    now = datetime.now(UTC)
+
+    observers = [actor]
+    for axis in ("assigned_area_ids", "brand_ids", "heat_zone_ids", "region_ids", "store_ids"):
+        observers.append(
+            replace(
+                actor,
+                scope=replace(
+                    actor.scope,
+                    clearance=DataClassification.HIGHLY_RESTRICTED,
+                    **{axis: frozenset({"not-this-axis-value"})},
+                ),
+            )
+        )
+    before_views = [
+        reader.tenant_retained_ledger(obs, correlation_id="corr-hidden-indeterminate")
+        for obs in observers
+    ]
+    for view in before_views:
+        assert view["observer_coverage"]["complete"] is False
+
+    # Inject restricted/sensitive and highly_restricted indeterminate records:
+    # 1. conflicting identity_boundary vs legacy export_governance.identity_boundary
+    # 2. malformed blank tenant boundary
+    for idx, (classification, sensitive, bundle_body) in enumerate(
+        (
+            (
+                "restricted",
+                True,
+                {
+                    "identity_boundary": {
+                        "tenant_id": "other-owned-tenant",
+                        "subject_id": "governance.lead",
+                    },
+                    "export_governance": {
+                        "identity_boundary": "http-principal:"
+                        + canonical_json(
+                            {"subject_id": "governance.lead", "tenant_id": actor.tenant_id}
+                        )
+                    },
+                },
+            ),
+            (
+                "highly_restricted",
+                True,
+                {"identity_boundary": {"tenant_id": "   ", "subject_id": "governance.lead"}},
+            ),
+        )
+    ):
+        checksum = sha256_hex({"kind": f"hidden-indeterminate-{idx}"})
+        delivery.evidence_store.save(
+            RetainedEvidence(
+                export_id=f"evd-indet-hidden-{idx}-{uuid4().hex[:8]}",
+                program_id=record.program_id,
+                purpose="hidden restricted indeterminate export",
+                requested_by="governance.lead",
+                audit_event_id="",
+                bundle_checksum=checksum,
+                data_classification=classification,
+                sensitive=sensitive,
+                export_scope="decision_log",
+                retention_class="confidential_5y",
+                retain_until=now + timedelta(days=365),
+                generated_at=now,
+                period_start=now - timedelta(days=1),
+                period_end=now,
+                correlation_id="corr-hidden-indeterminate",
+                bundle={**bundle_body, "bundle_checksum": checksum},
+            )
+        )
+
+    # Under-authorized observers must not detect hidden indeterminate records via 503.
+    after_views = [
+        reader.tenant_retained_ledger(obs, correlation_id="corr-hidden-indeterminate")
+        for obs in observers
+    ]
+    assert after_views == before_views
+
+    # Fully authorized HIGHLY_RESTRICTED tenant-wide observer must still fail closed.
+    full_actor = replace(
+        actor, scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        reader.tenant_retained_ledger(full_actor, correlation_id="corr-hidden-indeterminate")

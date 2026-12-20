@@ -106,7 +106,18 @@ from uuid import UUID, uuid4
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from shared.auth.identity import DataClassification  # noqa: E402
+from shared.audit.policy import (  # noqa: E402
+    LEDGER_OBSERVER_COVERAGE_KEYS as LEDGER_OBSERVER_COVERAGE_KEYS,
+)
+from shared.audit.policy import (  # noqa: E402
+    REQUIRED_FULL_LEDGER_CLASSIFICATION as REQUIRED_FULL_LEDGER_CLASSIFICATION,
+)
+from shared.audit.policy import (  # noqa: E402
+    ledger_observer_coverage_complete as _ledger_observer_coverage_complete,
+)
+from shared.audit.policy import (  # noqa: E402
+    ledger_observer_coverage_problems as _ledger_observer_coverage_problems,
+)
 from shared.identity.invitation_provenance import (  # noqa: E402
     verify_business_invitation_provenance as _verify_business_invitation_provenance,
 )
@@ -3011,56 +3022,6 @@ CANONICAL_EVIDENCE_EXPORT_FIELDS: frozenset[str] = frozenset(
         "expected_document_sha256",
     }
 )
-REQUIRED_FULL_LEDGER_CLASSIFICATION = DataClassification.HIGHLY_RESTRICTED
-LEDGER_OBSERVER_COVERAGE_KEYS: frozenset[str] = frozenset(
-    {
-        "effective_classification",
-        "required_classification",
-        "covers_all_classifications",
-        "candidate_scope",
-        "restricted_candidate_axes",
-        "covers_all_candidates",
-        "complete",
-    }
-)
-
-
-def _ledger_observer_coverage_problems(coverage: Any, *, label: str = "ledger") -> list[str]:
-    """Mirror ``evidence_general_read.ledger_observer_coverage_problems`` without heavy imports."""
-    if not isinstance(coverage, Mapping):
-        return [f"{label}:observer_coverage_missing"]
-    if set(coverage.keys()) != LEDGER_OBSERVER_COVERAGE_KEYS:
-        return [f"{label}:observer_coverage_keys_invalid"]
-    problems: list[str] = []
-    effective = coverage.get("effective_classification")
-    if (
-        not isinstance(effective, str)
-        or effective not in DataClassification.__members__
-        or DataClassification[effective] < REQUIRED_FULL_LEDGER_CLASSIFICATION
-    ):
-        problems.append(f"{label}:observer_classification_insufficient")
-    if coverage.get("required_classification") != REQUIRED_FULL_LEDGER_CLASSIFICATION.name:
-        problems.append(f"{label}:observer_required_classification_invalid")
-    covers_class = coverage.get("covers_all_classifications")
-    if type(covers_class) is not bool or covers_class is not True:
-        problems.append(f"{label}:observer_classification_coverage_incomplete")
-    if coverage.get("candidate_scope") != "tenant_wide":
-        problems.append(f"{label}:observer_candidate_scope_restricted")
-    restricted_axes = coverage.get("restricted_candidate_axes")
-    if not isinstance(restricted_axes, list) or restricted_axes != []:
-        problems.append(f"{label}:observer_candidate_axes_restricted")
-    covers_candidates = coverage.get("covers_all_candidates")
-    if type(covers_candidates) is not bool or covers_candidates is not True:
-        problems.append(f"{label}:observer_candidate_coverage_incomplete")
-    complete = coverage.get("complete")
-    if type(complete) is not bool or complete is not True:
-        problems.append(f"{label}:observer_coverage_incomplete")
-    return problems
-
-
-def _ledger_observer_coverage_complete(coverage: Any) -> bool:
-    """Return True iff ``coverage`` strictly proves full ledger visibility."""
-    return not _ledger_observer_coverage_problems(coverage)
 OPERATOR_EVIDENCE_EXPORT_FIELDS: frozenset[str] = frozenset(
     {
         "dateFrom",

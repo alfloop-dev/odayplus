@@ -7,7 +7,6 @@ current hold/purge state and the external original-snapshot ACK stay distinct.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -25,6 +24,16 @@ from modules.opsboard.audit.application.sitescore_evidence import (
 from shared.audit.durable_delivery import DurableAuditDelivery
 from shared.audit.events import AuditEvent
 from shared.audit.integrity import sha256_hex
+from shared.audit.policy import (
+    LEDGER_CANDIDATE_SCOPE_AXES as CANDIDATE_SCOPE_AXES,
+)
+from shared.audit.policy import (
+    LEDGER_OBSERVER_COVERAGE_KEYS,
+    REQUIRED_FULL_LEDGER_CLASSIFICATION,
+    ledger_observer_coverage,
+    ledger_observer_coverage_complete,
+    ledger_observer_coverage_problems,
+)
 from shared.audit.retained_delivery import JOB_TYPE, verified_retained_receipt
 from shared.auth import Action, DataClassification, Principal, rbac_allows
 from shared.workflow.sitescore import SiteScoreDecision
@@ -34,91 +43,15 @@ def _missing(name: str) -> SiteScoreEvidenceUnavailable:
     return SiteScoreEvidenceUnavailable("CANONICAL_EVIDENCE_INPUT_REQUIRED:" + name)
 
 
-REQUIRED_FULL_LEDGER_CLASSIFICATION = DataClassification.HIGHLY_RESTRICTED
-CANDIDATE_SCOPE_AXES: tuple[str, ...] = (
-    "assigned_area_ids",
-    "brand_ids",
-    "heat_zone_ids",
-    "region_ids",
-    "store_ids",
-)
-LEDGER_OBSERVER_COVERAGE_KEYS: frozenset[str] = frozenset(
-    {
-        "effective_classification",
-        "required_classification",
-        "covers_all_classifications",
-        "candidate_scope",
-        "restricted_candidate_axes",
-        "covers_all_candidates",
-        "complete",
-    }
-)
-
-
-def ledger_observer_coverage(principal: Principal) -> dict[str, Any]:
-    """Describe ledger observer coverage solely from ``principal.scope``.
-
-    Never inspects persisted records, so the completeness signal cannot act as
-    an existence oracle for hidden retained exports.
-    """
-    effective_clearance = (
-        principal.scope.clearance
-        if isinstance(principal.scope.clearance, DataClassification)
-        else DataClassification.PUBLIC
-    )
-    covers_all_classifications = effective_clearance >= REQUIRED_FULL_LEDGER_CLASSIFICATION
-    restricted_axes = sorted(
-        axis for axis in CANDIDATE_SCOPE_AXES if bool(getattr(principal.scope, axis, ()))
-    )
-    covers_all_candidates = not restricted_axes
-    return {
-        "effective_classification": effective_clearance.name,
-        "required_classification": REQUIRED_FULL_LEDGER_CLASSIFICATION.name,
-        "covers_all_classifications": covers_all_classifications,
-        "candidate_scope": "tenant_wide" if covers_all_candidates else "restricted",
-        "restricted_candidate_axes": restricted_axes,
-        "covers_all_candidates": covers_all_candidates,
-        "complete": covers_all_classifications and covers_all_candidates,
-    }
-
-
-def ledger_observer_coverage_problems(coverage: Any, *, label: str = "ledger") -> list[str]:
-    """Validate that a ledger ``observer_coverage`` block proves full coverage."""
-    if not isinstance(coverage, Mapping):
-        return [f"{label}:observer_coverage_missing"]
-    keys = set(coverage.keys())
-    if keys != LEDGER_OBSERVER_COVERAGE_KEYS:
-        return [f"{label}:observer_coverage_keys_invalid"]
-    problems: list[str] = []
-    effective = coverage.get("effective_classification")
-    if (
-        not isinstance(effective, str)
-        or effective not in DataClassification.__members__
-        or DataClassification[effective] < REQUIRED_FULL_LEDGER_CLASSIFICATION
-    ):
-        problems.append(f"{label}:observer_classification_insufficient")
-    if coverage.get("required_classification") != REQUIRED_FULL_LEDGER_CLASSIFICATION.name:
-        problems.append(f"{label}:observer_required_classification_invalid")
-    covers_class = coverage.get("covers_all_classifications")
-    if type(covers_class) is not bool or covers_class is not True:
-        problems.append(f"{label}:observer_classification_coverage_incomplete")
-    if coverage.get("candidate_scope") != "tenant_wide":
-        problems.append(f"{label}:observer_candidate_scope_restricted")
-    restricted_axes = coverage.get("restricted_candidate_axes")
-    if not isinstance(restricted_axes, list) or restricted_axes != []:
-        problems.append(f"{label}:observer_candidate_axes_restricted")
-    covers_candidates = coverage.get("covers_all_candidates")
-    if type(covers_candidates) is not bool or covers_candidates is not True:
-        problems.append(f"{label}:observer_candidate_coverage_incomplete")
-    complete = coverage.get("complete")
-    if type(complete) is not bool or complete is not True:
-        problems.append(f"{label}:observer_coverage_incomplete")
-    return problems
-
-
-def ledger_observer_coverage_complete(coverage: Any) -> bool:
-    """Return True iff ``coverage`` strictly proves full ledger visibility."""
-    return not ledger_observer_coverage_problems(coverage)
+__all__ = [
+    "CANDIDATE_SCOPE_AXES",
+    "GeneralSiteScoreRetainedReader",
+    "LEDGER_OBSERVER_COVERAGE_KEYS",
+    "REQUIRED_FULL_LEDGER_CLASSIFICATION",
+    "ledger_observer_coverage",
+    "ledger_observer_coverage_complete",
+    "ledger_observer_coverage_problems",
+]
 
 
 class GeneralSiteScoreRetainedReader:
@@ -465,15 +398,9 @@ class GeneralSiteScoreRetainedReader:
             return "foreign", False
         return "indeterminate", tenant_id in observed_tenants
 
-    def _record_visible_in_ledger(
-        self,
-        record,
-        *,
-        principal: Principal,
-        tenant_id: str,
-        covers_all_candidates: bool | None = None,
-    ) -> bool:
-        """Check per-record classification clearance and candidate ABAC scope."""
+    @staticmethod
+    def _record_classification_visible(record, *, principal: Principal) -> bool:
+        """Check per-record classification clearance before inspecting ownership."""
         raw_class = (
             record.data_classification.strip().upper()
             if isinstance(record.data_classification, str)
@@ -484,9 +411,17 @@ class GeneralSiteScoreRetainedReader:
         )
         if record.sensitive and record_class < DataClassification.RESTRICTED:
             record_class = DataClassification.RESTRICTED
-        if not principal.scope.permits_classification(record_class):
-            return False
+        return principal.scope.permits_classification(record_class)
 
+    def _record_candidate_visible(
+        self,
+        record,
+        *,
+        principal: Principal,
+        tenant_id: str,
+        covers_all_candidates: bool | None = None,
+    ) -> bool:
+        """Check per-record candidate ABAC scope."""
         unrestricted_candidates = (
             not any(getattr(principal.scope, axis, ()) for axis in CANDIDATE_SCOPE_AXES)
             if covers_all_candidates is None
@@ -552,6 +487,24 @@ class GeneralSiteScoreRetainedReader:
 
         return unrestricted_candidates
 
+    def _record_visible_in_ledger(
+        self,
+        record,
+        *,
+        principal: Principal,
+        tenant_id: str,
+        covers_all_candidates: bool | None = None,
+    ) -> bool:
+        """Check per-record classification clearance and candidate ABAC scope."""
+        return self._record_classification_visible(
+            record, principal=principal
+        ) and self._record_candidate_visible(
+            record,
+            principal=principal,
+            tenant_id=tenant_id,
+            covers_all_candidates=covers_all_candidates,
+        )
+
     def _belongs_to_tenant(self, record, *, tenant_id: str) -> bool:
         """Determine whether a persisted retained export belongs to ``tenant_id``.
 
@@ -599,11 +552,13 @@ class GeneralSiteScoreRetainedReader:
                 ) from exc
             scoped_records = []
             for record in records:
+                if not self._record_classification_visible(record, principal=principal):
+                    continue
                 classification, _touches_tenant = self._classify_record_tenant(
                     record, tenant_id=tenant_id
                 )
                 if classification == "tenant":
-                    if self._record_visible_in_ledger(
+                    if self._record_candidate_visible(
                         record,
                         principal=principal,
                         tenant_id=tenant_id,
@@ -611,9 +566,15 @@ class GeneralSiteScoreRetainedReader:
                     ):
                         scoped_records.append(record)
                 elif classification == "indeterminate":
-                    raise SiteScoreEvidenceUnavailable(
-                        "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
-                    )
+                    if coverage["covers_all_candidates"] or self._record_candidate_visible(
+                        record,
+                        principal=principal,
+                        tenant_id=tenant_id,
+                        covers_all_candidates=False,
+                    ):
+                        raise SiteScoreEvidenceUnavailable(
+                            "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+                        )
         digest = sha256_hex(
             [
                 {

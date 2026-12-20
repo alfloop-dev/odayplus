@@ -43,12 +43,13 @@ from shared.audit.persistence import (
     GovernedEvidenceOperation,
     RetainedEvidence,
 )
+from shared.audit.policy import ledger_observer_coverage_contract_problems
 from shared.auth import Principal, Role
 
 try:
     from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
     from fastapi.responses import JSONResponse, Response
-    from pydantic import BaseModel, ConfigDict, Field
+    from pydantic import BaseModel, ConfigDict, Field, model_validator
 except ModuleNotFoundError:  # pragma: no cover - optional API dependency
     APIRouter = None  # type: ignore[assignment]
 else:
@@ -114,6 +115,15 @@ else:
         ]
         covers_all_candidates: bool
         complete: bool
+
+        @model_validator(mode="after")
+        def _validate_shared_coverage_contract(self) -> LedgerObserverCoverage:
+            problems = ledger_observer_coverage_contract_problems(
+                self.model_dump(), label="http-ledger"
+            )
+            if problems:
+                raise ValueError("; ".join(problems))
+            return self
 
     class CanonicalEvidenceLedgerResponse(BaseModel):
         model_config = ConfigDict(extra="forbid")

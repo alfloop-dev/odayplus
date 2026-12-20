@@ -6042,9 +6042,16 @@ def test_canonical_offline_restricted_or_candidate_hidden_export_on_refusal_neve
 
 def test_ledger_observer_coverage_helper_parity() -> None:
     from modules.opsboard.audit.application import evidence_general_read as egr
+    from shared.audit import policy as audit_policy
 
-    assert bj.REQUIRED_FULL_LEDGER_CLASSIFICATION == egr.REQUIRED_FULL_LEDGER_CLASSIFICATION
-    assert bj.LEDGER_OBSERVER_COVERAGE_KEYS == egr.LEDGER_OBSERVER_COVERAGE_KEYS
+    assert bj.REQUIRED_FULL_LEDGER_CLASSIFICATION is audit_policy.REQUIRED_FULL_LEDGER_CLASSIFICATION
+    assert egr.REQUIRED_FULL_LEDGER_CLASSIFICATION is audit_policy.REQUIRED_FULL_LEDGER_CLASSIFICATION
+    assert bj.LEDGER_OBSERVER_COVERAGE_KEYS is audit_policy.LEDGER_OBSERVER_COVERAGE_KEYS
+    assert egr.LEDGER_OBSERVER_COVERAGE_KEYS is audit_policy.LEDGER_OBSERVER_COVERAGE_KEYS
+    assert bj._ledger_observer_coverage_problems is audit_policy.ledger_observer_coverage_problems
+    assert egr.ledger_observer_coverage_problems is audit_policy.ledger_observer_coverage_problems
+    assert bj._ledger_observer_coverage_complete is audit_policy.ledger_observer_coverage_complete
+    assert egr.ledger_observer_coverage_complete is audit_policy.ledger_observer_coverage_complete
     valid = {
         "effective_classification": "HIGHLY_RESTRICTED",
         "required_classification": "HIGHLY_RESTRICTED",
@@ -6079,6 +6086,188 @@ def test_ledger_observer_coverage_helper_parity() -> None:
         assert bj._ledger_observer_coverage_problems(sample) == egr.ledger_observer_coverage_problems(
             sample
         ), sample
+
+
+@pytest.mark.parametrize("probe", ["canonical_403", "cross_404"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "confidential_under_authorized",
+        "candidate_restricted_under_authorized",
+        "full_authorized_indeterminate_refused",
+    ],
+)
+def test_canonical_offline_restricted_indeterminate_zero_oracle_and_full_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: str,
+    mode: str,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.audit.integrity import canonical_json, sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        boundary = env_parts["boundary"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        observer_auth = f"Bearer {token_for('governance.auditor')}"
+        injected = False
+        checked = False
+        refusal_corr = ""
+        export_id = f"evd-indet-cov-{probe}-{mode}"
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected, checked, refusal_corr
+            bare = urllib.parse.urlsplit(path).path
+            is_target_refusal = (
+                (
+                    probe == "canonical_403"
+                    and method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "cross_404"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 404
+                    and body.get("decisionId") == foreign_decision_obj.decision_id
+                )
+            )
+            if is_target_refusal and not injected:
+                injected = True
+                refusal_corr = headers["x-correlation-id"]
+                mapping = boundary._config.principal_mappings[account_id("governance.auditor")]
+                prev_scope = dict(mapping["scope"])
+                before_resp = None
+                if mode == "confidential_under_authorized":
+                    mapping["scope"] = {"tenant_id": TENANT, "clearance": "CONFIDENTIAL"}
+                elif mode == "candidate_restricted_under_authorized":
+                    mapping["scope"] = {
+                        "tenant_id": TENANT,
+                        "clearance": "HIGHLY_RESTRICTED",
+                        "store_ids": ["not-this-candidate"],
+                    }
+                try:
+                    if mode != "full_authorized_indeterminate_refused":
+                        before_resp = client.get(
+                            "/api/v1/audit/evidence/ledger",
+                            params={"correlation_id": refusal_corr},
+                            headers={"authorization": observer_auth},
+                        )
+                        assert before_resp.status_code == 200
+                        assert before_resp.json()["observer_coverage"]["complete"] is False
+                finally:
+                    mapping["scope"] = prev_scope
+
+                now = datetime.now(UTC)
+                checksum = sha256_hex({"export_id": export_id, "corr": refusal_corr})
+                evidence_store.save(
+                    RetainedEvidence(
+                        export_id=export_id,
+                        program_id=decision_obj.decision_id,
+                        purpose="injected restricted indeterminate export",
+                        requested_by="other.privileged.subject",
+                        audit_event_id="",
+                        bundle_checksum=checksum,
+                        data_classification="restricted",
+                        sensitive=True,
+                        export_scope="decision_log",
+                        retention_class="confidential_5y",
+                        retain_until=now + timedelta(days=365),
+                        generated_at=now,
+                        period_start=now - timedelta(days=1),
+                        period_end=now,
+                        correlation_id=refusal_corr,
+                        bundle={
+                            "identity_boundary": {
+                                "tenant_id": FOREIGN_TENANT,
+                                "subject_id": "other.privileged.subject",
+                            },
+                            "export_governance": {
+                                "identity_boundary": "http-principal:"
+                                + canonical_json(
+                                    {
+                                        "subject_id": "other.privileged.subject",
+                                        "tenant_id": TENANT,
+                                    }
+                                )
+                            },
+                            "bundle_checksum": checksum,
+                        },
+                    )
+                )
+
+                # Store baseline for the ledger call hook below.
+                if before_resp is not None:
+                    env_parts["_indet_before"] = before_resp.json()
+                return None
+
+            if (
+                injected
+                and not checked
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/ledger"
+                and headers.get("authorization") == observer_auth
+                and urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get(
+                    "correlation_id", [""]
+                )[0]
+                == refusal_corr
+            ):
+                checked = True
+                if mode == "full_authorized_indeterminate_refused":
+                    assert real.status_code == 503
+                    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in real.text
+                    assert export_id not in real.text
+                    assert FOREIGN_TENANT not in real.text
+                    return None
+                mapping = boundary._config.principal_mappings[account_id("governance.auditor")]
+                prev_scope = dict(mapping["scope"])
+                if mode == "confidential_under_authorized":
+                    mapping["scope"] = {"tenant_id": TENANT, "clearance": "CONFIDENTIAL"}
+                else:
+                    mapping["scope"] = {
+                        "tenant_id": TENANT,
+                        "clearance": "HIGHLY_RESTRICTED",
+                        "store_ids": ["not-this-candidate"],
+                    }
+                try:
+                    resp = client.get(path, headers={"authorization": observer_auth})
+                finally:
+                    mapping["scope"] = prev_scope
+                assert resp.status_code == 200
+                assert resp.json() == env_parts["_indet_before"]
+                assert resp.json()["observer_coverage"]["complete"] is False
+                return Resp(resp.status_code, resp.json())
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        assert checked is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (probe, mode, entry["first_failure"])
+        if probe == "cross_404":
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+            assert entry["negative_probes"]["cross_tenant_export_denied"] is False
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+            assert entry["negative_probes"]["decision_role_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+    finally:
+        env_parts["engine"].close()
 
 
 @pytest.mark.parametrize("case_mode", ["ledger_read_exception_503", "foreign_boundary_with_home_intent"])

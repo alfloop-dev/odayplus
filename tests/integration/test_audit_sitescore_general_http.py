@@ -790,3 +790,158 @@ def test_canonical_evidence_ledger_http_rejects_foreign_boundary_overrides_and_r
             m.setattr(target_obj, attr, _boom)
             err = client.get("/audit/evidence/ledger")
             assert err.status_code == 503, attr
+
+
+def test_canonical_evidence_ledger_http_hides_restricted_indeterminate_and_validates_contract(
+    case, tmp_path, monkeypatch
+):
+    from uuid import uuid4
+
+    from pydantic import ValidationError
+
+    from apps.api.app.routes.audit import LedgerObserverCoverage
+    from shared.audit.integrity import canonical_json
+    from shared.audit.persistence import RetainedEvidence
+
+    valid_complete = {
+        "effective_classification": "HIGHLY_RESTRICTED",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": True,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": True,
+    }
+    valid_incomplete = {
+        "effective_classification": "CONFIDENTIAL",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": False,
+        "candidate_scope": "restricted",
+        "restricted_candidate_axes": ["store_ids"],
+        "covers_all_candidates": False,
+        "complete": False,
+    }
+    assert LedgerObserverCoverage.model_validate(valid_complete).complete is True
+    assert LedgerObserverCoverage.model_validate(valid_incomplete).complete is False
+    for bad in (
+        {**valid_incomplete, "covers_all_classifications": True},
+        {**valid_incomplete, "complete": True},
+        {**valid_incomplete, "candidate_scope": "tenant_wide"},
+        {**valid_complete, "restricted_candidate_axes": ["store_ids"]},
+        {**valid_complete, "covers_all_candidates": False},
+    ):
+        with pytest.raises(ValidationError):
+            LedgerObserverCoverage.model_validate(bad)
+
+    client, parts, body, mapping = client_parts(case, tmp_path, monkeypatch)
+    _service, delivery, actor, _selection, _sink = parts
+    created = client.post(
+        "/audit/evidence/export",
+        json=body,
+        headers={"x-correlation-id": "corr-http-indet-base"},
+    )
+    assert created.status_code == 201
+    home_record = delivery.evidence_store.get(created.json()["export_id"])
+
+    # Capture zero-oracle baseline for CONFIDENTIAL and candidate-restricted HIGHLY_RESTRICTED observers.
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "CONFIDENTIAL",
+    }
+    before_conf = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-restricted-indet"}
+    )
+    assert before_conf.status_code == 200
+    assert before_conf.json()["observer_coverage"]["complete"] is False
+
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+        "store_ids": ["not-this-candidate"],
+    }
+    before_scoped = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-restricted-indet"}
+    )
+    assert before_scoped.status_code == 200
+    assert before_scoped.json()["observer_coverage"]["complete"] is False
+
+    now = datetime.now(UTC)
+    conflict_id = f"evd-http-restr-indet-{uuid4().hex[:8]}"
+    blank_id = f"evd-http-blank-indet-{uuid4().hex[:8]}"
+    for export_id, bundle_body in (
+        (
+            conflict_id,
+            {
+                "identity_boundary": {
+                    "tenant_id": "other-owned-tenant",
+                    "subject_id": "other.privileged.subject",
+                },
+                "export_governance": {
+                    "identity_boundary": "http-principal:"
+                    + canonical_json(
+                        {"subject_id": "other.privileged.subject", "tenant_id": actor.tenant_id}
+                    )
+                },
+            },
+        ),
+        (
+            blank_id,
+            {"identity_boundary": {"tenant_id": "   ", "subject_id": "other.privileged.subject"}},
+        ),
+    ):
+        checksum = sha256_hex({"export_id": export_id})
+        delivery.evidence_store.save(
+            RetainedEvidence(
+                export_id=export_id,
+                program_id=home_record.program_id,
+                purpose="restricted indeterminate retained export",
+                requested_by="other.privileged.subject",
+                audit_event_id="",
+                bundle_checksum=checksum,
+                data_classification="restricted",
+                sensitive=True,
+                export_scope="decision_log",
+                retention_class="confidential_5y",
+                retain_until=now + timedelta(days=365),
+                generated_at=now,
+                period_start=now - timedelta(days=1),
+                period_end=now,
+                correlation_id="corr-http-restricted-indet",
+                bundle={**bundle_body, "bundle_checksum": checksum},
+            )
+        )
+
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "CONFIDENTIAL",
+    }
+    after_conf = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-restricted-indet"}
+    )
+    assert after_conf.status_code == 200
+    assert after_conf.json() == before_conf.json()
+
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+        "store_ids": ["not-this-candidate"],
+    }
+    after_scoped = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-restricted-indet"}
+    )
+    assert after_scoped.status_code == 200
+    assert after_scoped.json() == before_scoped.json()
+
+    # Full HIGHLY_RESTRICTED tenant-wide observer still gets 503 with zero ID/tenant leakage.
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+    }
+    full_resp = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-restricted-indet"}
+    )
+    assert full_resp.status_code == 503
+    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in full_resp.text
+    assert "other-owned-tenant" not in full_resp.text
+    assert conflict_id not in full_resp.text
+    assert blank_id not in full_resp.text
