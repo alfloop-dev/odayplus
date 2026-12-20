@@ -7,6 +7,7 @@ import { localJwtExpiresAt, mintLocalJwt } from "../localAuth";
 import { buildUpstreamHeaders, proxyApiRequest } from "../proxy";
 import {
   readWebSession,
+  sealLegacyWebSession,
   sealWebSessionReference,
   webSessionCookieName,
 } from "../session";
@@ -1126,21 +1127,17 @@ describe("formal GET /api/v1/platform/release-identity route through authenticat
         releaseIdentityRequest(cookie),
         releaseIdentityContext(),
       );
-      responsePromise.catch(() => undefined);
       let settledEarly: Response | undefined;
-      const onSettled = responsePromise.then(
-        (res) => {
-          settledEarly = res;
-        },
-        () => undefined,
-      );
+      const onSettled = responsePromise.then((res) => {
+        settledEarly = res;
+      });
       await Promise.race([upstreamHeadersSent, onSettled]);
       if (settledEarly && !upstreamSignal) {
         throw new Error(
           `Expected upstream fetch to send headers, got early HTTP ${settledEarly.status}: ${await settledEarly.clone().text()}`,
         );
       }
-      expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+      expect(timeoutSpy.mock.calls).toEqual([[3_000], [10_000]]);
       expect(upstreamSignal).toBeInstanceOf(AbortSignal);
       await vi.advanceTimersByTimeAsync(9_999);
       expect(upstreamSignal?.aborted).toBe(false);
@@ -1168,6 +1165,197 @@ describe("formal GET /api/v1/platform/release-identity route through authenticat
       vi.useRealTimers();
       vi.restoreAllMocks();
     }
+  });
+
+  it("returns HTTP 502 WEB_API_UPSTREAM_UNAVAILABLE when response body errors before timeout after 200 headers", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: WEB_SHA,
+      ODP_RELEASE_PROFILE: "dev-admin",
+      ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+    });
+    const cookie = await productionSessionCookie();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const fetchMock = stubExternalTransport(async (_url, init) => {
+        const signal = init?.signal ?? undefined;
+        expect(signal).toBeInstanceOf(AbortSignal);
+        const bodyStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(new TypeError("upstream connection reset"));
+          },
+        });
+        return new Response(bodyStream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
+
+      const response = await getVersionedApiRoute(
+        releaseIdentityRequest(cookie),
+        releaseIdentityContext(),
+      );
+
+      expect(timeoutSpy.mock.calls).toEqual([[3_000], [10_000]]);
+      expect(response.status).toBe(502);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(Object.keys(body)).toEqual(["error"]);
+      expect(body).toEqual({
+        error: {
+          code: "WEB_API_UPSTREAM_UNAVAILABLE",
+          summary: "The upstream API is unavailable.",
+          retryable: false,
+        },
+      });
+      for (const field of IDENTITY_FIELDS) {
+        expect(field in body).toBe(false);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each(["{truncated", "null", "[]"])(
+    "returns HTTP 502 WEB_API_UPSTREAM_UNAVAILABLE for invalid or non-object JSON payload %j",
+    async (rawBody) => {
+      stubReleaseIdentityEnv({
+        ODAY_RELEASE_SHA: WEB_SHA,
+        ODP_RELEASE_PROFILE: "dev-admin",
+        ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+      });
+      const cookie = await productionSessionCookie();
+      const fetchMock = stubExternalTransport(
+        async () =>
+          new Response(rawBody, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      );
+
+      const response = await getVersionedApiRoute(
+        releaseIdentityRequest(cookie),
+        releaseIdentityContext(),
+      );
+
+      expect(response.status).toBe(502);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(Object.keys(body)).toEqual(["error"]);
+      expect(body).toMatchObject({
+        error: {
+          code: "WEB_API_UPSTREAM_UNAVAILABLE",
+        },
+      });
+      for (const field of IDENTITY_FIELDS) {
+        expect(field in body).toBe(false);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("preserves legacy session cookie upgrade on transformed 200 release-identity response", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: WEB_SHA,
+      ODP_RELEASE_PROFILE: "dev-admin",
+      ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+    });
+    testSessionStore.oidcAccounts.set("legacy-user", {
+      accountId: "account-123",
+      subject: "user-123",
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const legacyCookie = await sealLegacyWebSession(
+      {
+        kind: "web-session",
+        provider: "oidc",
+        issuedAt: now,
+        expiresAt: now + 600,
+        subject: "legacy-user",
+        accessToken: "real-access-token",
+      },
+      SECRET,
+    );
+    const fetchMock = stubExternalTransport(
+      async () =>
+        new Response(JSON.stringify(apiReleaseIdentityPayload()), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const response = await getVersionedApiRoute(
+      releaseIdentityRequest(legacyCookie),
+      releaseIdentityContext(),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("set-cookie")).toContain(
+      `${webSessionCookieName}=`,
+    );
+    await expect(response.json()).resolves.toMatchObject({
+      release_sha: API_SHA,
+      release_profile: "dev-admin",
+      manifest_digest: API_DIGEST,
+      web_release_sha: WEB_SHA,
+      web_release_profile: "dev-admin",
+      web_manifest_digest: WEB_DIGEST,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps streaming other /api/v1 routes without intercepting the response body", async () => {
+    stubReleaseIdentityEnv({
+      ODAY_RELEASE_SHA: WEB_SHA,
+      ODP_RELEASE_PROFILE: "dev-admin",
+      ODP_RELEASE_MANIFEST_DIGEST: WEB_DIGEST,
+    });
+    const cookie = await productionSessionCookie();
+    const encoder = new TextEncoder();
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    let streamClosed = false;
+    const streamPath = "/api/v1/operator/stream-check";
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL): Promise<Response> => {
+        const url = input instanceof URL ? input : new URL(String(input));
+        if (fetchMock.mock.calls.length === 1) {
+          expect(url.hostname).toBe("metadata.google.internal");
+          return new Response(SERVICE_TOKEN, { status: 200 });
+        }
+        expect(String(url)).toBe(`${API_BASE_URL}${streamPath}`);
+        const bodyStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            controller.enqueue(encoder.encode("chunk-1:"));
+          },
+        });
+        return new Response(bodyStream, {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        });
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const request = new NextRequest(`https://web.example${streamPath}`, {
+      method: "GET",
+    });
+    request.cookies.set(webSessionCookieName, cookie);
+    const response = await getVersionedApiRoute(request, {
+      params: Promise.resolve({ path: ["operator", "stream-check"] }),
+    });
+
+    expect(streamClosed).toBe(false);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+
+    streamController.enqueue(encoder.encode("chunk-2"));
+    streamController.close();
+    streamClosed = true;
+
+    await expect(response.text()).resolves.toBe("chunk-1:chunk-2");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it.each([401, 403, 404, 500, 503])(
