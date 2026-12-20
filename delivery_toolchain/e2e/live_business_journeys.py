@@ -7569,7 +7569,14 @@ class JourneyRunner:
         }
         if ev_resp.failed or ev_resp.status != 200:
             return proof, [f"{label}:foreign_audit_events_unreadable(status={ev_resp.status})"]
+        raw_events = ev_resp.payload.get("events")
+        if not _object_rows(raw_events):
+            return proof, [f"{label}:foreign_audit_events_malformed"]
         reasons: list[str] = []
+        if _payload_tenant_mismatch(ev_resp.payload, self.scope.foreign_tenant_id):
+            reasons.append(f"{label}:foreign_audit_tenant_mismatch")
+        if any(row.get("correlation_id") != correlation_id for row in raw_events):
+            reasons.append(f"{label}:foreign_audit_correlation_mismatch")
         if any(
             _canonical_uuid(_as_dict(ev.get("metadata")).get("tenant_id"))
             != self.scope.foreign_tenant_id
@@ -7759,6 +7766,20 @@ class JourneyRunner:
         )
         reasons.extend(canonical_ledger_reasons)
         reasons.extend(legacy_ledger_reasons)
+        canonical_foreign_audit, canonical_foreign_audit_reasons = (
+            self._verify_foreign_tenant_no_export_audit(
+                canonical_corr,
+                label="canonical-foreign-audit",
+            )
+        )
+        legacy_foreign_audit, legacy_foreign_audit_reasons = (
+            self._verify_foreign_tenant_no_export_audit(
+                legacy_corr,
+                label="operator-foreign-audit",
+            )
+        )
+        reasons.extend(canonical_foreign_audit_reasons)
+        reasons.extend(legacy_foreign_audit_reasons)
         snap, _ = self.send(self.spec.readback, actor="primary", label="decision-export-denied-snapshot")
         exports_resp, _ = self.send(
             grant_step(self.spec, "exporter"),
@@ -7819,21 +7840,33 @@ class JourneyRunner:
             reasons.append(f"exporter_operator_packages_changed(status={op_packages_resp.status})")
         self.result.captured["decision_role_export_denied"] = {
             "canonical": (
-                {**canonical_audit, "status": canonical_resp.status, "ledger": canonical_ledger}
+                {
+                    **canonical_audit,
+                    "status": canonical_resp.status,
+                    "ledger": canonical_ledger,
+                    "foreign_audit": canonical_foreign_audit,
+                }
                 if canonical_audit is not None
                 else {
                     "correlation_id": canonical_corr,
                     "status": canonical_resp.status,
                     "ledger": canonical_ledger,
+                    "foreign_audit": canonical_foreign_audit,
                 }
             ),
             "legacy": (
-                {**legacy_audit, "status": legacy_resp.status, "ledger": legacy_ledger}
+                {
+                    **legacy_audit,
+                    "status": legacy_resp.status,
+                    "ledger": legacy_ledger,
+                    "foreign_audit": legacy_foreign_audit,
+                }
                 if legacy_audit is not None
                 else {
                     "correlation_id": legacy_corr,
                     "status": legacy_resp.status,
                     "ledger": legacy_ledger,
+                    "foreign_audit": legacy_foreign_audit,
                 }
             ),
             "exporter_exports_status": exports_resp.status,
@@ -7860,6 +7893,8 @@ class JourneyRunner:
             and not legacy_audit_reasons
             and not canonical_ledger_reasons
             and not legacy_ledger_reasons
+            and not canonical_foreign_audit_reasons
+            and not legacy_foreign_audit_reasons
             and snap_unchanged
             and exporter_exports_unchanged
             and exporter_op_packages_unchanged
@@ -12342,6 +12377,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         ):
             proof = _as_dict(refusal_decision.get(kind))
             proof_ledger = _as_dict(proof.get("ledger"))
+            proof_foreign_audit = _as_dict(proof.get("foreign_audit"))
             corr_val = correlation_ids.get(corr_key)
             decision_refusal_ok = decision_refusal_ok and (
                 _nonempty_str(corr_val)
@@ -12370,6 +12406,14 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 and type(proof_ledger.get("tenant_retained_count")) is int
                 and proof_ledger.get("tenant_retained_count") == before_home_retained_count
                 and proof_ledger.get("tenant_retained_digest") == before_home_retained_digest
+                and proof_foreign_audit.get("status") == 200
+                and scope_foreign_tenant is not None
+                and proof_foreign_audit.get("tenant_id") == scope_foreign_tenant
+                and proof_foreign_audit.get("correlation_id") == corr_val
+                and type(proof_foreign_audit.get("export_audit_event_count")) is int
+                and proof_foreign_audit.get("export_audit_event_count") == 0
+                and type(proof_foreign_audit.get("foreign_allow_event_count")) is int
+                and proof_foreign_audit.get("foreign_allow_event_count") == 0
             )
         if not decision_refusal_ok:
             problems.append("decision role export refusal audit/source proof missing or invalid")

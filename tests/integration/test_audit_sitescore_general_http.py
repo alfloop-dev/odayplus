@@ -486,6 +486,7 @@ def test_canonical_evidence_ledger_http_rejects_foreign_boundary_overrides_and_r
     now = datetime.now(UTC)
     foreign_export_id = f"evd-http-foreign-{uuid4().hex[:8]}"
     foreign_checksum = sha256_hex({"export_id": foreign_export_id})
+    # 1. Unambiguous explicit foreign boundary with colliding home delivery intent -> 200, 0 matches.
     foreign_record = delivery.evidence_store.save(
         RetainedEvidence(
             export_id=foreign_export_id,
@@ -507,12 +508,6 @@ def test_canonical_evidence_ledger_http_rejects_foreign_boundary_overrides_and_r
                 "identity_boundary": {
                     "tenant_id": "other-owned-tenant",
                     "subject_id": actor.subject_id,
-                },
-                "export_governance": {
-                    "identity_boundary": "http-principal:"
-                    + canonical_json(
-                        {"subject_id": actor.subject_id, "tenant_id": actor.tenant_id}
-                    )
                 },
                 "bundle_checksum": foreign_checksum,
             },
@@ -536,6 +531,49 @@ def test_canonical_evidence_ledger_http_rejects_foreign_boundary_overrides_and_r
     assert resp.json()["tenant_retained_count"] == 1
     assert resp.json()["correlation_match_count"] == 0
     assert resp.json()["correlation_export_ids"] == []
+
+    # 2. Contradictory explicit identity_boundary vs legacy export_governance.identity_boundary -> 503.
+    conflict_export_id = f"evd-http-conflict-{uuid4().hex[:8]}"
+    conflict_checksum = sha256_hex({"export_id": conflict_export_id})
+    delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=conflict_export_id,
+            program_id=home_record.program_id,
+            purpose="conflicting boundary attempt",
+            requested_by=actor.subject_id,
+            audit_event_id=home_record.audit_event_id,
+            bundle_checksum=conflict_checksum,
+            data_classification="confidential",
+            sensitive=False,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-ledger-conflicting-boundary",
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": "other-owned-tenant",
+                    "subject_id": actor.subject_id,
+                },
+                "export_governance": {
+                    "identity_boundary": "http-principal:"
+                    + canonical_json(
+                        {"subject_id": actor.subject_id, "tenant_id": actor.tenant_id}
+                    )
+                },
+                "bundle_checksum": conflict_checksum,
+            },
+        )
+    )
+    conflict_resp = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-ledger-conflicting-boundary"}
+    )
+    assert conflict_resp.status_code == 503
+    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in conflict_resp.text
+    assert "other-owned-tenant" not in conflict_resp.text
+    assert conflict_export_id not in conflict_resp.text
 
     def _boom(*args, **kwargs):
         raise RuntimeError("durable read unavailable")

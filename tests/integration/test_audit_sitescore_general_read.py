@@ -225,32 +225,33 @@ def test_belongs_to_tenant_never_overrides_explicit_foreign_boundary_or_conflict
     from datetime import UTC, datetime, timedelta
     from uuid import uuid4
 
-    from shared.audit.events import AuditEvent
     from shared.audit.integrity import canonical_json, sha256_hex
     from shared.audit.persistence import RetainedEvidence
 
-    parts, record, _receipt, reader = delivered(case, tmp_path)
-    _service, delivery, actor, _request, _sink = parts
-    now = datetime.now(UTC)
-    foreign_tenant = "other-owned-tenant"
+    def _http_boundary(tid: str, subject_id: str) -> str:
+        return "http-principal:" + canonical_json({"subject_id": subject_id, "tenant_id": tid})
 
     def _save(
+        delivery,
         *,
+        default_program_id: str,
+        default_subject_id: str,
         bundle: dict,
         program_id: str | None = None,
         audit_event_id: str = "",
         requested_by: str | None = None,
         corr: str | None = None,
     ) -> RetainedEvidence:
+        now = datetime.now(UTC)
         export_id = f"evd-bnd-{uuid4().hex[:8]}"
         checksum = sha256_hex({"export_id": export_id})
         payload = {**bundle, "bundle_checksum": checksum}
         return delivery.evidence_store.save(
             RetainedEvidence(
                 export_id=export_id,
-                program_id=record.program_id if program_id is None else program_id,
+                program_id=default_program_id if program_id is None else program_id,
                 purpose="tenant boundary test",
-                requested_by=actor.subject_id if requested_by is None else requested_by,
+                requested_by=default_subject_id if requested_by is None else requested_by,
                 audit_event_id=audit_event_id,
                 bundle_checksum=checksum,
                 data_classification="confidential",
@@ -266,28 +267,17 @@ def test_belongs_to_tenant_never_overrides_explicit_foreign_boundary_or_conflict
             )
         )
 
-    def _http_boundary(tid: str, subject_id: str | None = None) -> str:
-        return "http-principal:" + canonical_json(
-            {"subject_id": subject_id or actor.subject_id, "tenant_id": tid}
-        )
+    foreign_tenant = "other-owned-tenant"
 
-    foreign_event = delivery.audit_log.record(
-        AuditEvent(
-            event_type="audit.evidence_export.v1",
-            actor=actor.subject_id,
-            action="export",
-            resource="audit-evidence/foreign-audit-conflict",
-            outcome="success",
-            correlation_id="corr-foreign-audit-conflict",
-            metadata={"tenant_id": foreign_tenant},
-        )
-    )
+    # Part A: Unambiguous explicit foreign boundaries remain classified as foreign
+    # (never overridden by home secondary records) and ledger returns 200 with zero matches.
+    parts, record, _receipt, reader = delivered(case, tmp_path / "unambiguous-foreign")
+    _service, delivery, actor, _request, _sink = parts
 
-    rejected_records: list[tuple[str, RetainedEvidence]] = []
-
-    # 1. Explicit foreign identity_boundary + colliding home delivery intent, program_id,
-    #    audit_event_id, and requested_by == actor.subject_id.
     foreign_with_intent = _save(
+        delivery,
+        default_program_id=record.program_id,
+        default_subject_id=actor.subject_id,
         bundle={
             "identity_boundary": {"tenant_id": foreign_tenant, "subject_id": actor.subject_id}
         },
@@ -305,12 +295,15 @@ def test_belongs_to_tenant_never_overrides_explicit_foreign_boundary_or_conflict
             "record_hash": foreign_with_intent.record_hash,
         },
     )
-    rejected_records.append(("foreign_boundary_with_home_intent_and_ids", foreign_with_intent))
 
-    # 2. Explicit foreign export_governance.identity_boundary + home intent / ids.
     legacy_foreign = _save(
+        delivery,
+        default_program_id=record.program_id,
+        default_subject_id=actor.subject_id,
         bundle={
-            "export_governance": {"identity_boundary": _http_boundary(foreign_tenant)}
+            "export_governance": {
+                "identity_boundary": _http_boundary(foreign_tenant, actor.subject_id)
+            }
         },
         program_id=record.program_id,
         audit_event_id=record.audit_event_id,
@@ -326,107 +319,45 @@ def test_belongs_to_tenant_never_overrides_explicit_foreign_boundary_or_conflict
             "record_hash": legacy_foreign.record_hash,
         },
     )
-    rejected_records.append(("legacy_foreign_boundary_with_home_intent", legacy_foreign))
 
-    # 3. Conflicting identity_boundary vs export_governance.identity_boundary (both directions).
-    rejected_records.append(
-        (
-            "boundary_foreign_legacy_home",
-            _save(
-                bundle={
-                    "identity_boundary": {"tenant_id": foreign_tenant, "subject_id": actor.subject_id},
-                    "export_governance": {"identity_boundary": _http_boundary(actor.tenant_id)},
-                }
-            ),
-        )
-    )
-    rejected_records.append(
-        (
-            "boundary_home_legacy_foreign",
-            _save(
-                bundle={
-                    "identity_boundary": {"tenant_id": actor.tenant_id, "subject_id": actor.subject_id},
-                    "export_governance": {"identity_boundary": _http_boundary(foreign_tenant)},
-                }
-            ),
-        )
-    )
-
-    # 4. Home identity_boundary + foreign persisted audit event.
-    rejected_records.append(
-        (
-            "home_boundary_foreign_audit_event",
-            _save(
-                bundle={
-                    "identity_boundary": {"tenant_id": actor.tenant_id, "subject_id": actor.subject_id}
-                },
-                audit_event_id=foreign_event.event_id,
-            ),
-        )
-    )
-
-    # 5. Home identity_boundary + foreign delivery intent.
-    home_with_foreign_intent = _save(
+    # Unrelated indeterminate record between two other tenants does not break actor's ledger
+    # unless explicitly queried with its correlation_id.
+    unrelated_indeterminate = _save(
+        delivery,
+        default_program_id="other-tenant-decision",
+        default_subject_id="other.subject",
         bundle={
-            "identity_boundary": {"tenant_id": actor.tenant_id, "subject_id": actor.subject_id}
-        }
-    )
-    delivery.store.put(
-        "audit.retained_evidence_delivery",
-        home_with_foreign_intent.export_id,
-        {
-            "tenant_id": foreign_tenant,
-            "export_id": home_with_foreign_intent.export_id,
-            "bundle_checksum": home_with_foreign_intent.bundle_checksum,
-            "record_hash": home_with_foreign_intent.record_hash,
+            "identity_boundary": {"tenant_id": "other-tenant-a", "subject_id": "other.subject"},
+            "export_governance": {
+                "identity_boundary": _http_boundary("other-tenant-b", "other.subject")
+            },
         },
-    )
-    rejected_records.append(("home_boundary_foreign_intent", home_with_foreign_intent))
-
-    # 6. No explicit boundary + foreign audit event + home program_id + same subject_id.
-    rejected_records.append(
-        (
-            "bare_foreign_audit_home_program_same_subject",
-            _save(
-                bundle={},
-                program_id=record.program_id,
-                audit_event_id=foreign_event.event_id,
-                requested_by=actor.subject_id,
-            ),
-        )
+        corr="corr-unrelated-other-tenants",
     )
 
-    # 7. Bare record with no explicit boundary and no audit/intent/decision, same subject_id.
-    rejected_records.append(
-        (
-            "bare_same_subject_only",
-            _save(
-                bundle={},
-                program_id="nonexistent-decision-id",
-                audit_event_id="",
-                requested_by=actor.subject_id,
-            ),
-        )
-    )
-
-    # 8. Malformed identity_boundary + home program_id.
-    rejected_records.append(
-        (
-            "malformed_blank_tenant_boundary",
-            _save(
-                bundle={"identity_boundary": {"tenant_id": "   ", "subject_id": actor.subject_id}},
-                program_id=record.program_id,
-            ),
-        )
-    )
-
-    for label, candidate in rejected_records:
+    for label, candidate in (
+        ("foreign_boundary_with_home_intent_and_ids", foreign_with_intent),
+        ("legacy_foreign_boundary_with_home_intent", legacy_foreign),
+    ):
+        assert reader._classify_record_tenant(candidate, tenant_id=actor.tenant_id) == (
+            "foreign",
+            False,
+        ), label
         assert reader._belongs_to_tenant(candidate, tenant_id=actor.tenant_id) is False, label
 
+    assert reader._classify_record_tenant(unrelated_indeterminate, tenant_id=actor.tenant_id) == (
+        "indeterminate",
+        False,
+    )
     ledger = reader.tenant_retained_ledger(actor, correlation_id=foreign_with_intent.correlation_id)
     assert ledger["tenant_retained_count"] == 1
     assert ledger["correlation_match_count"] == 0
     assert ledger["correlation_export_ids"] == []
+
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        reader.tenant_retained_ledger(actor, correlation_id="corr-unrelated-other-tenants")
 
     # Positive regression: legitimately purged home-tenant record stays in tenant ledger.
     purged = governance(delivery, record, "purge")
@@ -436,6 +367,183 @@ def test_belongs_to_tenant_never_overrides_explicit_foreign_boundary_or_conflict
     assert purged_ledger["tenant_retained_count"] == 1
     assert purged_ledger["correlation_match_count"] == 1
     assert purged_ledger["correlation_export_ids"] == [purged.export_id]
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "boundary_foreign_legacy_home",
+        "boundary_home_legacy_foreign",
+        "home_boundary_foreign_audit_event",
+        "home_boundary_foreign_intent",
+        "bare_foreign_audit_home_program_same_subject",
+        "bare_same_subject_only",
+        "malformed_blank_tenant_boundary",
+    ],
+)
+def test_indeterminate_or_conflicting_record_fails_ledger_closed(case, tmp_path, case_name):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from shared.audit.events import AuditEvent
+    from shared.audit.integrity import canonical_json, sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    def _http_boundary(tid: str, subject_id: str) -> str:
+        return "http-principal:" + canonical_json({"subject_id": subject_id, "tenant_id": tid})
+
+    def _save(
+        delivery,
+        *,
+        default_program_id: str,
+        default_subject_id: str,
+        bundle: dict,
+        program_id: str | None = None,
+        audit_event_id: str = "",
+        requested_by: str | None = None,
+    ) -> RetainedEvidence:
+        now = datetime.now(UTC)
+        export_id = f"evd-bnd-{uuid4().hex[:8]}"
+        checksum = sha256_hex({"export_id": export_id})
+        payload = {**bundle, "bundle_checksum": checksum}
+        return delivery.evidence_store.save(
+            RetainedEvidence(
+                export_id=export_id,
+                program_id=default_program_id if program_id is None else program_id,
+                purpose="tenant boundary test",
+                requested_by=default_subject_id if requested_by is None else requested_by,
+                audit_event_id=audit_event_id,
+                bundle_checksum=checksum,
+                data_classification="confidential",
+                sensitive=False,
+                export_scope="decision_log",
+                retention_class="confidential_5y",
+                retain_until=now + timedelta(days=2557),
+                generated_at=now,
+                period_start=now - timedelta(days=1),
+                period_end=now,
+                correlation_id=f"corr-{export_id}",
+                bundle=payload,
+            )
+        )
+
+    foreign_tenant = "other-owned-tenant"
+    c_parts, c_record, _c_receipt, c_reader = delivered(case, tmp_path / case_name)
+    _c_service, c_delivery, c_actor, _c_request, _c_sink = c_parts
+    foreign_event = c_delivery.audit_log.record(
+        AuditEvent(
+            event_type="audit.evidence_export.v1",
+            actor=c_actor.subject_id,
+            action="export",
+            resource=f"audit-evidence/foreign-audit-{case_name}",
+            outcome="success",
+            correlation_id=f"corr-foreign-audit-{case_name}",
+            metadata={"tenant_id": foreign_tenant},
+        )
+    )
+    if case_name == "boundary_foreign_legacy_home":
+        candidate = _save(
+            c_delivery,
+            default_program_id=c_record.program_id,
+            default_subject_id=c_actor.subject_id,
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": foreign_tenant,
+                    "subject_id": c_actor.subject_id,
+                },
+                "export_governance": {
+                    "identity_boundary": _http_boundary(c_actor.tenant_id, c_actor.subject_id)
+                },
+            },
+        )
+    elif case_name == "boundary_home_legacy_foreign":
+        candidate = _save(
+            c_delivery,
+            default_program_id=c_record.program_id,
+            default_subject_id=c_actor.subject_id,
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": c_actor.tenant_id,
+                    "subject_id": c_actor.subject_id,
+                },
+                "export_governance": {
+                    "identity_boundary": _http_boundary(foreign_tenant, c_actor.subject_id)
+                },
+            },
+        )
+    elif case_name == "home_boundary_foreign_audit_event":
+        candidate = _save(
+            c_delivery,
+            default_program_id=c_record.program_id,
+            default_subject_id=c_actor.subject_id,
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": c_actor.tenant_id,
+                    "subject_id": c_actor.subject_id,
+                }
+            },
+            audit_event_id=foreign_event.event_id,
+        )
+    elif case_name == "home_boundary_foreign_intent":
+        candidate = _save(
+            c_delivery,
+            default_program_id=c_record.program_id,
+            default_subject_id=c_actor.subject_id,
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": c_actor.tenant_id,
+                    "subject_id": c_actor.subject_id,
+                }
+            },
+        )
+        c_delivery.store.put(
+            "audit.retained_evidence_delivery",
+            candidate.export_id,
+            {
+                "tenant_id": foreign_tenant,
+                "export_id": candidate.export_id,
+                "bundle_checksum": candidate.bundle_checksum,
+                "record_hash": candidate.record_hash,
+            },
+        )
+    elif case_name == "bare_foreign_audit_home_program_same_subject":
+        candidate = _save(
+            c_delivery,
+            default_program_id=c_record.program_id,
+            default_subject_id=c_actor.subject_id,
+            bundle={},
+            program_id=c_record.program_id,
+            audit_event_id=foreign_event.event_id,
+            requested_by=c_actor.subject_id,
+        )
+    elif case_name == "bare_same_subject_only":
+        candidate = _save(
+            c_delivery,
+            default_program_id=c_record.program_id,
+            default_subject_id=c_actor.subject_id,
+            bundle={},
+            program_id="nonexistent-decision-id",
+            audit_event_id="",
+            requested_by=c_actor.subject_id,
+        )
+    else:
+        candidate = _save(
+            c_delivery,
+            default_program_id=c_record.program_id,
+            default_subject_id=c_actor.subject_id,
+            bundle={"identity_boundary": {"tenant_id": "   ", "subject_id": c_actor.subject_id}},
+            program_id=c_record.program_id,
+        )
+
+    classification, _touches = c_reader._classify_record_tenant(
+        candidate, tenant_id=c_actor.tenant_id
+    )
+    assert classification == "indeterminate", case_name
+    assert c_reader._belongs_to_tenant(candidate, tenant_id=c_actor.tenant_id) is False, case_name
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        c_reader.tenant_retained_ledger(c_actor, correlation_id=candidate.correlation_id)
 
 
 @pytest.mark.parametrize("target", ["evidence_store", "audit_log", "delivery_store", "decisions"])

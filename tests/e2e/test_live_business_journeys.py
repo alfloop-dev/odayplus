@@ -5600,6 +5600,10 @@ def test_canonical_offline_foreign_tenant_side_effect_fails_cross_tenant_probe(
         ("decision_role", "operator_packages_missing_key"),
         ("decision_role", "home_ledger_403"),
         ("decision_role", "home_ledger_500"),
+        ("decision_role", "foreign_audit_403"),
+        ("decision_role", "foreign_audit_500"),
+        ("decision_role", "foreign_audit_missing_key"),
+        ("decision_role", "foreign_audit_wrong_corr"),
         ("cross_tenant", "exporter_exports_403"),
         ("cross_tenant", "operator_packages_403"),
         ("cross_tenant", "foreign_operator_packages_403"),
@@ -5673,6 +5677,28 @@ def test_canonical_offline_unreadable_history_ledger_or_foreign_evidence_fails(
                 return Resp(500, {"detail": "unavailable"})
             if fault == "foreign_audit_403" and bare == "/api/v1/audit/events" and auth == foreign_auth:
                 return Resp(403, {"detail": "forbidden"})
+            if fault == "foreign_audit_500" and bare == "/api/v1/audit/events" and auth == foreign_auth:
+                return Resp(500, {"detail": "unavailable"})
+            if fault == "foreign_audit_missing_key" and bare == "/api/v1/audit/events" and auth == foreign_auth:
+                return Resp(200, {})
+            if fault == "foreign_audit_wrong_corr" and bare == "/api/v1/audit/events" and auth == foreign_auth:
+                return Resp(
+                    200,
+                    {
+                        "events": [
+                            {
+                                "event_id": "evt-wrong-corr",
+                                "event_type": "audit.evidence_export.v1",
+                                "actor": account_id("foreign.auditor"),
+                                "action": "export",
+                                "resource": "audit-evidence/evd-wrong-corr",
+                                "outcome": "success",
+                                "correlation_id": "corr-mismatched-foreign",
+                                "metadata": {"tenant_id": FOREIGN_TENANT},
+                            }
+                        ]
+                    },
+                )
             if fault == "foreign_exports_403" and bare == "/api/v1/audit/evidence/exports" and auth == foreign_auth:
                 return Resp(403, {"detail": "forbidden"})
             if fault == "foreign_sources_500" and bare == "/api/v1/audit/evidence/sources" and auth == foreign_auth:
@@ -5793,6 +5819,218 @@ def test_canonical_offline_ledger_read_exception_and_foreign_boundary_conflict(
             assert blockers(receipt, "governance") == {
                 "negative:cross_tenant_export_denied": "tenant-isolation"
             }
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    "probe,direction",
+    [
+        ("cross_404", "foreign_boundary_legacy_home"),
+        ("cross_404", "home_boundary_legacy_foreign"),
+        ("canonical_403", "foreign_boundary_legacy_home"),
+        ("legacy_403", "home_boundary_legacy_foreign"),
+    ],
+)
+def test_canonical_offline_conflicting_bundle_and_legacy_tenant_fails_refusal_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: str,
+    direction: str,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.audit.integrity import canonical_json, sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        injected = False
+        export_id = f"evd-conflict-{probe}-{direction}"
+
+        if direction == "foreign_boundary_legacy_home":
+            explicit_tenant, legacy_tenant = FOREIGN_TENANT, TENANT
+        else:
+            explicit_tenant, legacy_tenant = TENANT, FOREIGN_TENANT
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected
+            bare = urllib.parse.urlsplit(path).path
+            should_inject = (
+                (
+                    probe == "cross_404"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 404
+                    and body.get("decisionId") == foreign_decision_obj.decision_id
+                )
+                or (
+                    probe == "canonical_403"
+                    and method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "legacy_403"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 403
+                )
+            )
+            if should_inject and not injected:
+                injected = True
+                refusal_corr = headers["x-correlation-id"]
+                now = datetime.now(UTC)
+                subject_id = account_id(
+                    "governance.auditor" if probe == "cross_404" else "governance.lead"
+                )
+                checksum = sha256_hex({"export_id": export_id, "corr": refusal_corr})
+                evidence_store.save(
+                    RetainedEvidence(
+                        export_id=export_id,
+                        program_id=decision_obj.decision_id,
+                        purpose="injected conflicting bundle and legacy tenant boundary",
+                        requested_by=subject_id,
+                        audit_event_id="",
+                        bundle_checksum=checksum,
+                        data_classification="confidential",
+                        sensitive=False,
+                        export_scope="decision_log",
+                        retention_class="confidential_5y",
+                        retain_until=now + timedelta(days=365),
+                        generated_at=now,
+                        period_start=now - timedelta(days=1),
+                        period_end=now,
+                        correlation_id=refusal_corr,
+                        bundle={
+                            "identity_boundary": {
+                                "tenant_id": explicit_tenant,
+                                "subject_id": subject_id,
+                            },
+                            "export_governance": {
+                                "identity_boundary": "http-principal:"
+                                + canonical_json(
+                                    {"subject_id": subject_id, "tenant_id": legacy_tenant}
+                                )
+                            },
+                            "bundle_checksum": checksum,
+                        },
+                    )
+                )
+                for observer in ("governance.auditor", "foreign.auditor"):
+                    ledger_resp = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": refusal_corr},
+                        headers={"authorization": f"Bearer {token_for(observer)}"},
+                    )
+                    assert ledger_resp.status_code == 503, (
+                        observer,
+                        ledger_resp.status_code,
+                        ledger_resp.text,
+                    )
+                    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in ledger_resp.text
+                    assert export_id not in ledger_resp.text
+                    other_tenant = FOREIGN_TENANT if observer == "governance.auditor" else TENANT
+                    assert other_tenant not in ledger_resp.text
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (probe, direction, entry["first_failure"])
+        if probe == "cross_404":
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+            assert entry["negative_probes"]["cross_tenant_export_denied"] is False
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+            assert entry["negative_probes"]["decision_role_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize("refusal_route", ["canonical_403", "legacy_403"])
+def test_canonical_offline_foreign_export_audit_on_decision_refusal_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal_route: str,
+) -> None:
+    from shared.audit import AuditEvent
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        audit = env_parts["audit"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        injected = False
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected
+            bare = urllib.parse.urlsplit(path).path
+            should_inject = (
+                (
+                    refusal_route == "canonical_403"
+                    and method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                )
+                or (
+                    refusal_route == "legacy_403"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 403
+                )
+            )
+            if should_inject and not injected:
+                injected = True
+                refusal_corr = headers["x-correlation-id"]
+                audit.record(
+                    AuditEvent(
+                        event_type="audit.evidence_export.v1",
+                        actor=account_id("foreign.auditor"),
+                        action="export",
+                        resource=f"audit-evidence/evd-foreign-{refusal_route}",
+                        outcome="success",
+                        correlation_id=refusal_corr,
+                        metadata={"tenant_id": FOREIGN_TENANT},
+                    )
+                )
+                home_audit = client.get(
+                    "/api/v1/audit/events",
+                    params={"correlation_id": refusal_corr},
+                    headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+                )
+                assert home_audit.status_code == 200
+                assert not any(
+                    ev["event_type"] == "audit.evidence_export.v1"
+                    for ev in home_audit.json()["events"]
+                )
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (refusal_route, entry["first_failure"])
+        assert blockers(receipt, "governance") == {
+            "negative:decision_role_export_denied": "authorization"
+        }
+        assert entry["negative_probes"]["decision_role_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
     finally:
         env_parts["engine"].close()
 
@@ -5978,6 +6216,9 @@ def test_governance_cross_tenant_export_allowed_or_side_effect_fails_probe() -> 
         ("decision_role", "sources_500"),
         ("decision_role", "exporter_exports_403"),
         ("decision_role", "ledger_403"),
+        ("decision_role", "foreign_export_audit_canonical"),
+        ("decision_role", "foreign_export_audit_legacy"),
+        ("decision_role", "foreign_audit_403"),
         ("cross_tenant", "retained_export_foreign"),
         ("cross_tenant", "retained_export_foreign_tenant"),
         ("cross_tenant", "foreign_export_audit_event"),
@@ -6057,6 +6298,14 @@ def test_governance_export_refusal_side_effect_audit_and_missing_evidence_fail(
                     and probe == "cross_tenant"
                     and self.after_cross_probe
                     and bare == "/api/v1/audit/evidence/ledger"
+                    and actor == "foreign.auditor"
+                ):
+                    return Resp(403, {"detail": "forbidden"})
+                if (
+                    fault == "foreign_audit_403"
+                    and probe == "decision_role"
+                    and self.after_decision_probe
+                    and bare == "/api/v1/audit/events"
                     and actor == "foreign.auditor"
                 ):
                     return Resp(403, {"detail": "forbidden"})
@@ -6148,6 +6397,32 @@ def test_governance_export_refusal_side_effect_audit_and_missing_evidence_fail(
                             "outcome": "success",
                             "correlation_id": corr,
                             "metadata": {"tenant_id": TENANT},
+                        }
+                    )
+                elif fault == "foreign_export_audit_canonical" and is_canonical_decision_403:
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-canonical-foreign-export",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("foreign.auditor"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED-CANONICAL-FOREIGN",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": FOREIGN_TENANT},
+                        }
+                    )
+                elif fault == "foreign_export_audit_legacy" and is_legacy_decision_403:
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-legacy-foreign-export",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("foreign.auditor"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED-LEGACY-FOREIGN",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": FOREIGN_TENANT},
                         }
                     )
                 elif fault == "missing_authz_audit_canonical" and is_canonical_decision_403:

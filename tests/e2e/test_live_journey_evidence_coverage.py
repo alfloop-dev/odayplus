@@ -8949,6 +8949,16 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "decision_refusal_ledger_match_nonzero",
         "decision_refusal_ledger_digest_changed",
         "decision_refusal_ledger_status_403",
+        "decision_refusal_canonical_foreign_audit_missing",
+        "decision_refusal_legacy_foreign_audit_missing",
+        "decision_refusal_canonical_foreign_audit_export_nonzero",
+        "decision_refusal_legacy_foreign_audit_export_nonzero",
+        "decision_refusal_canonical_foreign_audit_allow_nonzero",
+        "decision_refusal_canonical_foreign_audit_status_403",
+        "decision_refusal_legacy_foreign_audit_status_500",
+        "decision_refusal_canonical_foreign_audit_wrong_corr",
+        "decision_refusal_legacy_foreign_audit_wrong_corr",
+        "decision_refusal_canonical_foreign_audit_wrong_tenant",
         "decision_refusal_exporter_exports_status_403",
         "decision_refusal_operator_packages_status_403",
         "cross_refusal_proof_missing",
@@ -9015,6 +9025,26 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["decision_role_export_denied"]["legacy"]["ledger"]["tenant_retained_digest"] = "0" * 64
     elif fault == "decision_refusal_ledger_status_403":
         gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["status"] = 403
+    elif fault == "decision_refusal_canonical_foreign_audit_missing":
+        gov["captured"]["decision_role_export_denied"]["canonical"].pop("foreign_audit")
+    elif fault == "decision_refusal_legacy_foreign_audit_missing":
+        gov["captured"]["decision_role_export_denied"]["legacy"].pop("foreign_audit")
+    elif fault == "decision_refusal_canonical_foreign_audit_export_nonzero":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["export_audit_event_count"] = 1
+    elif fault == "decision_refusal_legacy_foreign_audit_export_nonzero":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["foreign_audit"]["export_audit_event_count"] = 1
+    elif fault == "decision_refusal_canonical_foreign_audit_allow_nonzero":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["foreign_allow_event_count"] = 1
+    elif fault == "decision_refusal_canonical_foreign_audit_status_403":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["status"] = 403
+    elif fault == "decision_refusal_legacy_foreign_audit_status_500":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["foreign_audit"]["status"] = 500
+    elif fault == "decision_refusal_canonical_foreign_audit_wrong_corr":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["correlation_id"] = "corr-wrong"
+    elif fault == "decision_refusal_legacy_foreign_audit_wrong_corr":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["foreign_audit"]["correlation_id"] = "corr-wrong"
+    elif fault == "decision_refusal_canonical_foreign_audit_wrong_tenant":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["tenant_id"] = gov["scope"]["tenant_id"]
     elif fault == "decision_refusal_exporter_exports_status_403":
         gov["captured"]["decision_role_export_denied"]["exporter_exports_status"] = 403
     elif fault == "decision_refusal_operator_packages_status_403":

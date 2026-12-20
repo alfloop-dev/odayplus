@@ -203,76 +203,13 @@ class GeneralSiteScoreRetainedReader:
                 "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
             ) from exc
 
-    def _belongs_to_tenant(self, record, *, tenant_id: str) -> bool:
-        """Determine whether a persisted retained export belongs to ``tenant_id``.
-
-        Explicit bundle tenant boundaries are authoritative: secondary sources
-        may reject a conflicting record, but can never override an explicit
-        foreign or malformed boundary. Any durable read failure fails closed via
-        ``SiteScoreEvidenceUnavailable`` instead of returning ``False``/zero.
-        """
-        boundary_tenant, legacy_tenant, has_invalid_boundary = self._extract_bundle_tenants(
-            record.bundle
-        )
-        if has_invalid_boundary:
-            return False
-
-        explicit_tenants = {t for t in (boundary_tenant, legacy_tenant) if t is not None}
-        if explicit_tenants and explicit_tenants != {tenant_id}:
-            return False
-
+    def _observe_secondary_tenants(self, record, *, tenant_id: str) -> tuple[set[str], bool]:
+        """Inspect secondary durable sources for tenant attribution and conflicts."""
         has_audit_id = isinstance(record.audit_event_id, str) and bool(record.audit_event_id.strip())
         has_program_id = isinstance(record.program_id, str) and bool(record.program_id.strip())
-
-        if explicit_tenants == {tenant_id}:
-            if has_audit_id:
-                try:
-                    event = self.service.delivery.audit_log.get_event(
-                        record.audit_event_id, tenant_id=tenant_id
-                    )
-                except Exception as exc:
-                    raise SiteScoreEvidenceUnavailable(
-                        "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
-                    ) from exc
-                if event is None:
-                    row_tenant = self._audit_event_tenant_row(record.audit_event_id)
-                    if row_tenant is not None and row_tenant != tenant_id:
-                        return False
-
-            try:
-                intent = self.service.delivery.store.get(
-                    "audit.retained_evidence_delivery", record.export_id
-                )
-            except Exception as exc:
-                raise SiteScoreEvidenceUnavailable(
-                    "CANONICAL_EVIDENCE_LEDGER_DELIVERY_UNAVAILABLE"
-                ) from exc
-            if intent is not None:
-                if not isinstance(intent, dict):
-                    return False
-                raw_intent_tid = intent.get("tenant_id")
-                if (
-                    isinstance(raw_intent_tid, str)
-                    and raw_intent_tid.strip()
-                    and raw_intent_tid.strip() != tenant_id
-                ):
-                    return False
-
-            if has_program_id:
-                try:
-                    decision = self.service.admission.source_owner.decisions.get_decision(
-                        record.program_id
-                    )
-                except Exception as exc:
-                    raise SiteScoreEvidenceUnavailable(
-                        "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
-                    ) from exc
-                if isinstance(decision, SiteScoreDecision) and decision.tenant_id != tenant_id:
-                    return False
-
-            return True
-
         observed_tenants: set[str] = set()
+        has_invalid = False
+
         if has_audit_id:
             try:
                 event = self.service.delivery.audit_log.get_event(
@@ -296,6 +233,9 @@ class GeneralSiteScoreRetainedReader:
                     )
                 ):
                     observed_tenants.add(tenant_id)
+                else:
+                    has_invalid = True
+                    observed_tenants.add(tenant_id)
             else:
                 row_tenant = self._audit_event_tenant_row(record.audit_event_id)
                 if row_tenant is not None and row_tenant != tenant_id:
@@ -309,7 +249,10 @@ class GeneralSiteScoreRetainedReader:
             raise SiteScoreEvidenceUnavailable(
                 "CANONICAL_EVIDENCE_LEDGER_DELIVERY_UNAVAILABLE"
             ) from exc
-        if isinstance(intent, dict):
+        if intent is not None and not isinstance(intent, dict):
+            has_invalid = True
+            observed_tenants.add(tenant_id)
+        elif isinstance(intent, dict):
             raw_intent_tid = intent.get("tenant_id")
             intent_tid = (
                 raw_intent_tid.strip()
@@ -318,13 +261,16 @@ class GeneralSiteScoreRetainedReader:
             )
             if intent_tid is not None and intent_tid != tenant_id:
                 observed_tenants.add(intent_tid)
-            elif (
-                intent_tid == tenant_id
-                and intent.get("export_id") == record.export_id
-                and intent.get("bundle_checksum") == record.bundle_checksum
-                and intent.get("record_hash") == record.record_hash
-            ):
-                observed_tenants.add(tenant_id)
+            elif intent_tid == tenant_id:
+                if (
+                    intent.get("export_id") == record.export_id
+                    and intent.get("bundle_checksum") == record.bundle_checksum
+                    and intent.get("record_hash") == record.record_hash
+                ):
+                    observed_tenants.add(tenant_id)
+                else:
+                    has_invalid = True
+                    observed_tenants.add(tenant_id)
 
         if has_program_id:
             try:
@@ -342,7 +288,102 @@ class GeneralSiteScoreRetainedReader:
             ):
                 observed_tenants.add(decision.tenant_id.strip())
 
-        return observed_tenants == {tenant_id}
+        return observed_tenants, has_invalid
+
+    def _classify_record_tenant(self, record, *, tenant_id: str) -> tuple[str, bool]:
+        """Classify a persisted retained export as tenant, foreign, or indeterminate.
+
+        Returns ``(classification, touches_tenant)`` where ``touches_tenant`` is
+        True when an indeterminate record references ``tenant_id`` through any
+        explicit boundary or secondary durable source.
+        """
+        boundary_tenant, legacy_tenant, has_invalid_boundary = self._extract_bundle_tenants(
+            record.bundle
+        )
+        explicit_tenants = {t for t in (boundary_tenant, legacy_tenant) if t is not None}
+        if has_invalid_boundary or len(explicit_tenants) > 1:
+            observed, has_invalid_secondary = self._observe_secondary_tenants(
+                record, tenant_id=tenant_id
+            )
+            touches = tenant_id in explicit_tenants or tenant_id in observed or has_invalid_secondary
+            return "indeterminate", touches
+
+        has_audit_id = isinstance(record.audit_event_id, str) and bool(record.audit_event_id.strip())
+        has_program_id = isinstance(record.program_id, str) and bool(record.program_id.strip())
+
+        if len(explicit_tenants) == 1:
+            explicit_tid = next(iter(explicit_tenants))
+            if explicit_tid != tenant_id:
+                return "foreign", False
+
+            if has_audit_id:
+                try:
+                    event = self.service.delivery.audit_log.get_event(
+                        record.audit_event_id, tenant_id=tenant_id
+                    )
+                except Exception as exc:
+                    raise SiteScoreEvidenceUnavailable(
+                        "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+                    ) from exc
+                if event is None:
+                    row_tenant = self._audit_event_tenant_row(record.audit_event_id)
+                    if row_tenant is not None and row_tenant != tenant_id:
+                        return "indeterminate", True
+
+            try:
+                intent = self.service.delivery.store.get(
+                    "audit.retained_evidence_delivery", record.export_id
+                )
+            except Exception as exc:
+                raise SiteScoreEvidenceUnavailable(
+                    "CANONICAL_EVIDENCE_LEDGER_DELIVERY_UNAVAILABLE"
+                ) from exc
+            if intent is not None:
+                if not isinstance(intent, dict):
+                    return "indeterminate", True
+                raw_intent_tid = intent.get("tenant_id")
+                if (
+                    isinstance(raw_intent_tid, str)
+                    and raw_intent_tid.strip()
+                    and raw_intent_tid.strip() != tenant_id
+                ):
+                    return "indeterminate", True
+
+            if has_program_id:
+                try:
+                    decision = self.service.admission.source_owner.decisions.get_decision(
+                        record.program_id
+                    )
+                except Exception as exc:
+                    raise SiteScoreEvidenceUnavailable(
+                        "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
+                    ) from exc
+                if isinstance(decision, SiteScoreDecision) and decision.tenant_id != tenant_id:
+                    return "indeterminate", True
+
+            return "tenant", True
+
+        observed_tenants, has_invalid_secondary = self._observe_secondary_tenants(
+            record, tenant_id=tenant_id
+        )
+        if has_invalid_secondary:
+            return "indeterminate", tenant_id in observed_tenants
+        if observed_tenants == {tenant_id}:
+            return "tenant", True
+        if len(observed_tenants) == 1:
+            return "foreign", False
+        return "indeterminate", tenant_id in observed_tenants
+
+    def _belongs_to_tenant(self, record, *, tenant_id: str) -> bool:
+        """Determine whether a persisted retained export belongs to ``tenant_id``.
+
+        Explicit bundle tenant boundaries are authoritative: secondary sources
+        may reject a conflicting record, but can never override an explicit
+        foreign or malformed boundary. Any durable read failure fails closed via
+        ``SiteScoreEvidenceUnavailable`` instead of returning ``False``/zero.
+        """
+        classification, _touches = self._classify_record_tenant(record, tenant_id=tenant_id)
+        return classification == "tenant"
 
     def tenant_retained_ledger(
         self, principal: Principal, *, correlation_id: str | None = None
@@ -369,11 +410,20 @@ class GeneralSiteScoreRetainedReader:
                 raise SiteScoreEvidenceUnavailable(
                     "CANONICAL_EVIDENCE_LEDGER_STORE_UNAVAILABLE"
                 ) from exc
-            tenant_records = [
-                record
-                for record in records
-                if self._belongs_to_tenant(record, tenant_id=tenant_id)
-            ]
+            tenant_records = []
+            for record in records:
+                classification, touches_tenant = self._classify_record_tenant(
+                    record, tenant_id=tenant_id
+                )
+                if classification == "tenant":
+                    tenant_records.append(record)
+                elif classification == "indeterminate" and (
+                    touches_tenant
+                    or (normalized_corr is not None and record.correlation_id == normalized_corr)
+                ):
+                    raise SiteScoreEvidenceUnavailable(
+                        "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+                    )
         digest = sha256_hex(
             [
                 {
