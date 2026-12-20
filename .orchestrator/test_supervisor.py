@@ -21826,7 +21826,7 @@ class WorkerReassignmentTests(unittest.TestCase):
                         mock.patch.object(
                             ai_status,
                             "post_task_review_status_payload",
-                            side_effect=lambda p: posted.append(p) or (True, ""),
+                            side_effect=lambda p, _posted=posted: _posted.append(p) or (True, ""),
                         )
                     )
                     stack.enter_context(mock.patch.object(ai_status, "halt_scheduled_pr_merge", return_value=False))
