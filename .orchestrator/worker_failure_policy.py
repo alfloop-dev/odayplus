@@ -2167,13 +2167,6 @@ def resolve_task_progress_head(task_id: str | None) -> str | None:
     return str(head).strip() if head else None
 
 
-def _nonnegative_int(value: Any) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
 @_entrypoint
 def task_progress_snapshot(task: dict[str, Any] | None) -> dict[str, Any]:
     """Return durable task progress state; metadata, notes and assignments are not meaningful progress."""

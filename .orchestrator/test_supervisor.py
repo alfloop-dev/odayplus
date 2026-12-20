@@ -1658,6 +1658,25 @@ class StatusWriteConcurrencyTests(unittest.TestCase):
 
 
 class RuntimeConfigTests(unittest.TestCase):
+    def test_provider_report_refreshes_only_after_expiry_or_checkout_change(self) -> None:
+        config = {"paths": {"provider_capabilities": "report.json"}}
+        cached = {"generated_at": supervisor.utc_now(), "workspace": {"root": str(ROOT_DIR)}}
+        with (
+            mock.patch.object(supervisor, "load_json", return_value=cached),
+            mock.patch.object(supervisor, "build_provider_capabilities", return_value={"fresh": True}) as build,
+            mock.patch.object(supervisor, "write_provider_capabilities") as write,
+        ):
+            self.assertEqual(supervisor.load_provider_report(config), cached)
+            build.assert_not_called()
+            cached["workspace"]["root"] = "/other/checkout"
+            self.assertEqual(supervisor.load_provider_report(config), {"fresh": True})
+            cached.update(workspace={"root": str(ROOT_DIR)}, generated_at="2001-01-01T00:00:00Z")
+            self.assertEqual(supervisor.load_provider_report(config), {"fresh": True})
+            config["supervisor"] = {"auto_refresh_provider_capabilities": False}
+            self.assertEqual(supervisor.load_provider_report(config), cached)
+            self.assertEqual(build.call_count, 2)
+            self.assertEqual(write.call_count, 2)
+
     def test_supervisor_pins_ai_status_to_immutable_runtime(self) -> None:
         self.assertEqual(
             Path(supervisor.runtime_ai_status.__file__).resolve(),

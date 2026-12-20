@@ -1052,6 +1052,11 @@
     "supervisor": {
       "type": "object",
       "properties": {
+        "provider_capabilities_refresh_interval_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Reuse provider reports for this many seconds (default 900). Zero disables automatic refresh."
+        },
         "auto_refresh_provider_capabilities": {
           "type": "boolean"
         },
