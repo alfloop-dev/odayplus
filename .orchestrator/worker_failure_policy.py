@@ -3,6 +3,7 @@ from __future__ import annotations
 """Worker failure policy helpers extracted from legacy supervisor."""
 # ruff: noqa: F401,F821,F841,I001
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -51,7 +52,7 @@ def _sync_supervisor_scope() -> None:
     # Keep module-local definitions authoritative and avoid replacing them on sync.
     excluded = {
         "__name__", "__doc__", "__package__", "__loader__", "__spec__", "__file__", "__cached__", "__builtins__",
-        "Any", "NamedTuple", "_supervisor_module", "_sync_supervisor_scope", "_entrypoint", "_sync_scope_guard", "status_transition",
+        "Any", "NamedTuple", "hashlib", "_supervisor_module", "_sync_supervisor_scope", "_entrypoint", "_sync_scope_guard", "status_transition",
         "claude_model_selection_args", "configured_provider_binary", "provider_config_entry", "spawn_background_process",
         "protected_execution_paths", "ProtectedExecutionUnavailable",
         # The role/provider policy is a leaf that both this module and the
@@ -2502,7 +2503,7 @@ def agent_can_take_task(
     ):
         return False
     task_status = str(task.get("status") or "").strip().lower()
-    if task_status in {"todo", "in_progress", "blocked"}:
+    if task_status not in {"done", "archived", "cancelled"}:
         if task.get("human_continuation_approval") is not None:
             return False
         waiting_for = str(task.get("waiting_for") or "").strip()
@@ -3182,16 +3183,20 @@ def _normalized_event_ref(
     task_id: str,
     event_reference: dict[str, Any] | None,
 ) -> tuple[str, str, int] | None:
-    if not isinstance(event_reference, dict):
+    if not task_id or not isinstance(event_reference, dict):
         return None
-    if event_reference.get("event_schema_version") != 1:
-        return None
-    event_id = str(event_reference.get("event_id") or "").strip()
-    version = event_reference.get("event_version")
     ref_task_id = str(event_reference.get("task_id") or task_id).strip()
-    if not task_id or ref_task_id != task_id or not event_id or type(version) is not int or version <= 0:
+    if ref_task_id != task_id:
         return None
-    return (task_id, event_id, version)
+    if event_reference.get("event_schema_version") == 1:
+        event_id = str(event_reference.get("event_id") or "").strip()
+        version = event_reference.get("event_version")
+        if event_id and type(version) is int and version > 0:
+            return (task_id, event_id, version)
+    legacy_id = str(event_reference.get("legacy_event_id") or "").strip()
+    if legacy_id.startswith("legacy:") and len(legacy_id) > len("legacy:"):
+        return (task_id, legacy_id, 0)
+    return None
 
 
 def _record_matches_event_ref(
@@ -3200,13 +3205,26 @@ def _record_matches_event_ref(
 ) -> bool:
     if ref is None or not isinstance(record, dict):
         return False
-    return (
-        record.get("event_schema_version") == 1
-        and str(record.get("task_id") or "").strip() == ref[0]
-        and str(record.get("event_id") or "").strip() == ref[1]
-        and type(record.get("event_version")) is int
-        and record.get("event_version") == ref[2]
-    )
+    if ref[2] > 0:
+        return (
+            record.get("event_schema_version") == 1
+            and str(record.get("task_id") or "").strip() == ref[0]
+            and str(record.get("event_id") or "").strip() == ref[1]
+            and type(record.get("event_version")) is int
+            and record.get("event_version") == ref[2]
+        )
+    if ref[1].startswith("legacy:"):
+        is_v1 = (
+            record.get("event_schema_version") == 1
+            and type(record.get("event_version")) is int
+            and record.get("event_version") > 0
+        )
+        return (
+            not is_v1
+            and str(record.get("task_id") or "").strip() == ref[0]
+            and str(record.get("legacy_event_id") or "").strip() == ref[1]
+        )
+    return False
 
 
 @_entrypoint
@@ -3534,7 +3552,10 @@ class _TaskEvent(NamedTuple):
     """One native note/reopen, identified the way ``task_command_event`` wrote it.
 
     ``version`` is 0 for a record that predates (or does not carry) the event
-    contract. That is unknown history, never an adjudication.
+    contract. That is unknown history, never an adjudication. ``legacy_id``
+    gives such a record a stable identity derived only from immutable native
+    fields so its Orchestrator wait can be restored once without duplicating
+    blockers or handoffs.
     """
 
     kind: str
@@ -3543,6 +3564,23 @@ class _TaskEvent(NamedTuple):
     at: str
     agent: str
     message: str
+    legacy_id: str = ""
+
+
+_CONSUMED_CONTINUATION_NEXT = (
+    "Human/Ops continuation approval consumed for review-churn recovery; "
+    "owner returned to the normal dispatch path."
+)
+
+
+def _legacy_event_id(task_id: str, kind: str, payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        {"task_id": task_id, "kind": kind, **payload},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"legacy:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]}"
 
 
 def _dict_entries(value: Any) -> list[dict[str, Any]]:
@@ -3557,6 +3595,146 @@ def _later_than(candidate: Any, reference: Any) -> bool:
         return left is not None and right is not None and left > right
     except TypeError:
         return False
+
+
+def _same_second(left: Any, right: Any) -> bool:
+    """True when both timestamps parse cleanly and fall in the same instant."""
+    parsed_left = parse_iso_timestamp(str(left or "").strip())
+    parsed_right = parse_iso_timestamp(str(right or "").strip())
+    try:
+        return parsed_left is not None and parsed_right is not None and parsed_left == parsed_right
+    except TypeError:
+        return False
+
+
+def _consumed_continuation_covered_version(
+    task: dict[str, Any],
+    task_id: str,
+    approval: dict[str, Any],
+    notes: list[_TaskEvent],
+) -> int:
+    """Return the highest v1 event version proven covered by ``approval`` in its own second.
+
+    ``ai_status.iso_now()`` keeps whole seconds only, so a note written right
+    before ``approve_continuation`` shares ``issued_at`` with the approval, and a
+    note written right after consumption can also share that second. Only a
+    matching ``blocker_authority_digest`` proves which version existed when
+    Human/Ops signed.
+    """
+    digest = str(approval.get("blocker_authority_digest") or "").strip()
+    issued_at = str(approval.get("issued_at") or "").strip()
+    if not digest or parse_iso_timestamp(issued_at) is None:
+        return 0
+    consumed_at = approval.get("consumed_at")
+    if consumed_at and _later_than(issued_at, consumed_at):
+        return 0
+
+    task_status = str(task.get("status") or "").strip().lower()
+    task_next = str(task.get("next") or "")
+    last_event_raw = task.get("last_task_event")
+    last_event_v1 = (
+        _task_event(task_id, str(last_event_raw.get("type") or ""), last_event_raw)
+        if isinstance(last_event_raw, dict)
+        else None
+    )
+    post_consume_version = 0
+    if (
+        last_event_v1 is not None
+        and last_event_v1.version > 0
+        and last_event_v1.kind == "note"
+        and task_status == "todo"
+        and task_next == str(last_event_raw.get("message") or "")
+        and task_next != _CONSUMED_CONTINUATION_NEXT
+    ):
+        post_consume_version = last_event_v1.version
+
+    candidates_by_version: dict[int, str] = {}
+    for note in notes:
+        if note.version > 0 and note.version != post_consume_version and _same_second(note.at, issued_at):
+            candidates_by_version.setdefault(note.version, note.message)
+    for entry in _dict_entries(task.get("review_reopen_history")):
+        ev = _task_event(task_id, "reopen", entry)
+        if ev.version > 0 and ev.version != post_consume_version and _same_second(ev.at, issued_at):
+            candidates_by_version.setdefault(ev.version, ev.message)
+    if (
+        last_event_v1 is not None
+        and last_event_v1.version > 0
+        and last_event_v1.kind == "progress"
+        and task_next == _CONSUMED_CONTINUATION_NEXT
+        and _same_second(last_event_v1.at, issued_at)
+    ):
+        candidates_by_version.setdefault(last_event_v1.version, str(last_event_raw.get("message") or ""))
+
+    if not candidates_by_version:
+        return 0
+
+    def _unique_values(items: list[Any]) -> list[Any]:
+        seen: list[Any] = []
+        for item in items:
+            if not any(existing == item and type(existing) is type(item) for existing in seen):
+                seen.append(item)
+        return seen
+
+    reopen_counts = _unique_values(
+        [
+            task.get("review_reopen_count"),
+            approval.get("review_reopen_count"),
+            *([None] if "review_reopen_count" in approval and _nonnegative_int(approval.get("review_reopen_count")) == 0 else []),
+        ]
+    )
+    escalated_counts = _unique_values(
+        [
+            task.get("review_churn_escalated_at_count"),
+            approval.get("review_churn_escalated_at_count"),
+            *(
+                [None]
+                if "review_churn_escalated_at_count" in approval
+                and _nonnegative_int(approval.get("review_churn_escalated_at_count")) == 0
+                else []
+            ),
+        ]
+    )
+    submissions: list[Any] = [task.get("review_submission")]
+    if task.get("review_submission") is not None:
+        submissions.append(None)
+    raw_history = task.get("review_reopen_history")
+
+    for cand_version, cand_message in sorted(candidates_by_version.items()):
+        histories: list[Any] = [raw_history]
+        if isinstance(raw_history, list):
+            filtered = [
+                item
+                for item in raw_history
+                if not isinstance(item, dict)
+                or (
+                    not _later_than(item.get("at") or item.get("ts"), issued_at)
+                    and not (
+                        (ev := _task_event(task_id, "reopen", item)).version > 0
+                        and ev.version > cand_version
+                    )
+                )
+            ]
+            if filtered != raw_history:
+                histories.insert(0, filtered)
+        for waiting_for in ("Human/Ops", "Human", "Ops", "human/ops", "human", "ops"):
+            for reopen_count in reopen_counts:
+                for escalated_count in escalated_counts:
+                    for submission in submissions:
+                        for history in histories:
+                            snapshot = dict(task)
+                            snapshot["status"] = "blocked"
+                            snapshot["waiting_for"] = waiting_for
+                            snapshot["next"] = cand_message
+                            snapshot["review_reopen_count"] = reopen_count
+                            snapshot["review_churn_escalated_at_count"] = escalated_count
+                            snapshot["review_submission"] = submission
+                            snapshot["review_reopen_history"] = history
+                            try:
+                                if runtime_ai_status.blocker_authority_digest(snapshot) == digest:
+                                    return cand_version
+                            except Exception:
+                                continue
+    return 0
 
 
 def _task_event(task_id: str, kind: str, entry: dict[str, Any]) -> _TaskEvent:
@@ -3610,13 +3788,50 @@ def _legacy_reopen_event(task: dict[str, Any], task_id: str) -> _TaskEvent | Non
         default=0,
     )
     if reopen_count > max(handled_count, identified_count):
-        finding = next((entry for entry in reversed(history) if _is_substantive_reopen(entry)), {})
-        event = _task_event(task_id, "reopen", finding)
-        return event._replace(
+        indexed_findings = [
+            (idx, entry)
+            for idx, entry in enumerate(history)
+            if _is_substantive_reopen(entry)
+        ]
+        if indexed_findings:
+            finding_idx, finding = indexed_findings[-1]
+            event = _task_event(task_id, "reopen", finding)
+            at = event.at or str(task.get("last_review_reopen_at") or "").strip()
+            legacy_id = _legacy_event_id(
+                task_id,
+                "reopen",
+                {
+                    "reopen_count": reopen_count,
+                    "history_index": finding_idx,
+                    "at": at,
+                    "agent": event.agent,
+                    "owner": str(finding.get("owner") or "").strip(),
+                    "reason": str(finding.get("reason") or "").strip(),
+                    "category": str(finding.get("category") or "").strip(),
+                    "message": event.message,
+                },
+            )
+            return event._replace(
+                event_id="",
+                version=0,
+                at=at,
+                message=event.message or str(task.get("next") or "").strip(),
+                legacy_id=legacy_id,
+            )
+        at = str(task.get("last_review_reopen_at") or "").strip()
+        legacy_id = _legacy_event_id(
+            task_id,
+            "reopen",
+            {"reopen_count": reopen_count, "at": at},
+        )
+        return _TaskEvent(
+            kind="reopen",
             event_id="",
             version=0,
-            at=event.at or str(task.get("last_review_reopen_at") or "").strip(),
-            message=event.message or str(task.get("next") or "").strip(),
+            at=at,
+            agent="",
+            message=str(task.get("next") or "").strip(),
+            legacy_id=legacy_id,
         )
     if not history:
         return None
@@ -3625,6 +3840,21 @@ def _legacy_reopen_event(task: dict[str, Any], task_id: str) -> _TaskEvent | Non
     latest = _task_event(task_id, "recovery reopen", history[-1])
     if latest.version or _is_substantive_reopen(history[-1]):
         return None
+    legacy_id = _legacy_event_id(
+        task_id,
+        "recovery reopen",
+        {
+            "history_index": len(history) - 1,
+            "count": _nonnegative_int(history[-1].get("count")),
+            "at": latest.at,
+            "agent": latest.agent,
+            "owner": str(history[-1].get("owner") or "").strip(),
+            "reason": str(history[-1].get("reason") or "").strip(),
+            "category": str(history[-1].get("category") or "").strip(),
+            "message": latest.message,
+        },
+    )
+    latest = latest._replace(legacy_id=legacy_id)
     if not latest.at:
         return None if _nonnegative_int(history[-1].get("count")) <= handled_count else latest
     return None if any(_later_than(at, latest.at) for at in decision_times) else latest
@@ -3654,8 +3884,21 @@ def _undecided_task_event(
     settings = review_churn_settings(config)
     if not settings.get("enabled", True) or not isinstance(task, dict):
         return None
-    eligible_statuses = {str(value).strip().lower() for value in settings.get("eligible_statuses", [])}
     task_status = str(task.get("status") or "").strip().lower()
+    if task_status in {"done", "archived", "cancelled"}:
+        return None
+    ready_settings = ready_dispatch_settings(config)
+    eligible_statuses = {
+        str(value).strip().lower()
+        for value in (
+            *(settings.get("eligible_statuses") or ()),
+            *(ready_settings.get("review_statuses") or ()),
+            *(ready_settings.get("finalize_statuses") or ()),
+            "review",
+            "review_approved",
+        )
+        if str(value).strip()
+    }
     awaiting_decision = task_status == "blocked" and task.get("waiting_for") in runtime_ai_status.NON_WORKER_ACTORS
     if task_status not in eligible_statuses and not awaiting_decision:
         return None
@@ -3664,7 +3907,23 @@ def _undecided_task_event(
     if not task_id:
         return None
 
-    notes = [_task_event(task_id, "note", entry) for entry in _dict_entries(task.get("note_history"))]
+    notes: list[_TaskEvent] = []
+    for idx, entry in enumerate(_dict_entries(task.get("note_history"))):
+        note_event = _task_event(task_id, "note", entry)
+        if not note_event.version:
+            note_event = note_event._replace(
+                legacy_id=_legacy_event_id(
+                    task_id,
+                    "note",
+                    {
+                        "history_index": idx,
+                        "at": note_event.at,
+                        "agent": note_event.agent,
+                        "message": note_event.message,
+                    },
+                )
+            )
+        notes.append(note_event)
     answers = [event for event in notes if event.agent == "Orchestrator" and event.version]
     events = [event for event in notes if event.agent != "Orchestrator"]
     events += [
@@ -3712,7 +3971,10 @@ def _undecided_task_event(
     if reassigned:
         decided_version = max(decided_version, _nonnegative_int(handed_over.get("event_version")))
     continuations = [
-        approval.get("issued_at")
+        (
+            approval.get("issued_at"),
+            _consumed_continuation_covered_version(task, task_id, approval, notes),
+        )
         for approval in _dict_entries(task.get("human_continuation_approval_history"))
         if str(approval.get("status") or "").strip().lower() == "consumed"
         and str(approval.get("task_id") or "").strip() == task_id
@@ -3720,7 +3982,15 @@ def _undecided_task_event(
     ]
 
     def decided(event: _TaskEvent) -> bool:
-        if any(_later_than(issued_at, event.at) for issued_at in continuations):
+        if any(
+            _later_than(issued_at, event.at)
+            or (
+                event.version > 0
+                and event.version <= covered_version
+                and _same_second(event.at, issued_at)
+            )
+            for issued_at, covered_version in continuations
+        ):
             return True
         if event.version:
             return event.version <= decided_version
@@ -3729,8 +3999,11 @@ def _undecided_task_event(
         # that presented this very round.
         if any(_later_than(answer.at, event.at) for answer in answers):
             return True
+        handed_legacy_id = str(handed_over.get("legacy_event_id") or "").strip()
+        legacy_matches = not (event.legacy_id and handed_legacy_id) or handed_legacy_id == event.legacy_id
         presented = (
             bool(handed_over)
+            and legacy_matches
             and not _later_than(event.at, handed_over.get("at"))
             and _nonnegative_int(handed_over.get("review_reopen_count")) >= substantive_review_reopen_count(task)
         )
@@ -3872,14 +4145,17 @@ def reassign_tasks_after_review_churn(
             ):
                 break
             event = _undecided_task_event(config, task, status=status)
-            event_ref_key = (
-                _normalized_event_ref(
-                    task_id,
-                    {"event_schema_version": 1, "event_id": event.event_id, "event_version": event.version},
-                )
-                if event is not None and event.version
-                else None
-            )
+            if event is not None and event.version:
+                event_ref_payload: dict[str, Any] | None = {
+                    "event_schema_version": 1,
+                    "event_id": event.event_id,
+                    "event_version": event.version,
+                }
+            elif event is not None and event.legacy_id:
+                event_ref_payload = {"legacy_event_id": event.legacy_id}
+            else:
+                event_ref_payload = None
+            event_ref_key = _normalized_event_ref(task_id, event_ref_payload)
             if any(
                 _task_active_board_obligations(
                     config,
@@ -3939,6 +4215,7 @@ def reassign_tasks_after_review_churn(
                 "event_schema_version": 1,
                 "event_id": event.event_id,
                 "event_version": event.version,
+                **({"legacy_event_id": event.legacy_id} if not event.version and event.legacy_id else {}),
             }
             message = (
                 f"Supervisor decision required on {event.kind} "
@@ -3991,7 +4268,7 @@ def reassign_tasks_after_review_churn(
                     "review_churn_epoch_failed_owners": failed_owners,
                     "review_churn_decision_event": decision_event,
                 },
-                event_reference=reference if event.version else None,
+                event_reference=event_ref_payload,
                 status_snapshot=status,
             ):
                 if not same_event_handed_over:
