@@ -508,20 +508,30 @@ def require_approval_document(
         )
     if normalized["decision"].lower() != "approved":
         raise ModelTrainingConfigurationError("approval decision is not approved")
-    if normalized["approver"] == requested_by:
-        raise ModelTrainingConfigurationError("model release self-review is prohibited")
-    _reject_placeholder(normalized["approver"], "approval approver")
-    if normalized["role"] not in {"model-review-board", "model-risk-owner"}:
-        raise ModelTrainingConfigurationError(
-            "approval role must be model-review-board or model-risk-owner"
-        )
-    if normalized["release_type"].lower() not in {
+    release_type = normalized["release_type"].lower()
+    if release_type not in {
         "shadow",
         "canary",
         "full",
         "rollback",
     }:
         raise ModelTrainingConfigurationError("approval release_type is unsupported")
+    _reject_placeholder(normalized["approver"], "approval approver")
+    if release_type == "shadow":
+        allowed_roles = {"model-review-board", "model-risk-owner", "automated-validation-gate"}
+        if normalized["role"] not in allowed_roles:
+            raise ModelTrainingConfigurationError(
+                "approval role must be model-review-board, model-risk-owner, or automated-validation-gate for shadow"
+            )
+        if normalized["role"] != "automated-validation-gate" and normalized["approver"] == requested_by:
+            raise ModelTrainingConfigurationError("model release self-review is prohibited")
+    else:
+        if normalized["approver"] == requested_by:
+            raise ModelTrainingConfigurationError("model release self-review is prohibited")
+        if normalized["role"] not in {"model-review-board", "model-risk-owner"}:
+            raise ModelTrainingConfigurationError(
+                "approval role must be model-review-board or model-risk-owner"
+            )
     try:
         approved_at = datetime.fromisoformat(normalized["approved_at"].replace("Z", "+00:00"))
     except ValueError as exc:

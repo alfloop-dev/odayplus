@@ -4627,6 +4627,40 @@ def test_promotion_approval_is_version_bound_and_prohibits_self_review() -> None
         )
 
 
+def test_shadow_release_allows_automated_validation_gate_while_prod_keeps_strict_review() -> None:
+    shadow = require_approval_document(
+        _approval(
+            release_type="shadow",
+            role="automated-validation-gate",
+            approver="ml-training-operator",
+        ),
+        model_name="forecast_revenue_interval",
+        version="2026.07.24.1",
+        requested_by="ml-training-operator",
+    )
+    assert shadow["role"] == "automated-validation-gate"
+    assert shadow["release_type"] == "shadow"
+
+    # Human-role shadow approvals still prohibit self-review.
+    with pytest.raises(ModelTrainingConfigurationError, match="self-review"):
+        require_approval_document(
+            _approval(release_type="shadow", approver="ml-training-operator"),
+            model_name="forecast_revenue_interval",
+            version="2026.07.24.1",
+            requested_by="ml-training-operator",
+        )
+
+    # Tier 2 Production release types keep strict human approval roles.
+    for prod_type in ("canary", "full", "rollback"):
+        with pytest.raises(ModelTrainingConfigurationError, match="model-review-board or model-risk-owner"):
+            require_approval_document(
+                _approval(release_type=prod_type, role="automated-validation-gate"),
+                model_name="forecast_revenue_interval",
+                version="2026.07.24.1",
+                requested_by="ml-training-operator",
+            )
+
+
 class _RacedReleaseRepository(InMemoryLearningHubRepository):
     """Serves one stale release revision, as if a concurrent release landed
     between the promotion wrapper's revision read and the release guard."""
