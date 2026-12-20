@@ -1099,7 +1099,10 @@ def resolve_continuation_covered_blockers(
         if has_covered_refs:
             identity = _blocker_identity_ref(task_id, blocker)
             if identity.get("event_schema_version") == 1:
-                matched = (identity["event_id"], identity["event_version"]) in covered_v1
+                matched = (
+                    (identity["event_id"], identity["event_version"]) in covered_v1
+                    and (approval_version is None or identity["event_version"] <= approval_version)
+                )
             else:
                 matched = identity.get("legacy_blocker_fingerprint") in covered_legacy
         elif kind == "review_churn":

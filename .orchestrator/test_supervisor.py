@@ -15357,7 +15357,7 @@ class WorkerReassignmentTests(unittest.TestCase):
         source_base = "f" * 40
         real_reconcile = ai_status.reconcile_status_check_outbox
         real_advance = dispatch_engine.advance_approved_prs_to_merge
-        for mode in ("queued", "armed"):
+        for mode in ("unrouted", "queued", "armed"):
             with (
                 self.subTest(mode=mode),
                 tempfile.TemporaryDirectory() as directory,
@@ -15376,13 +15376,19 @@ class WorkerReassignmentTests(unittest.TestCase):
                         "sha": approved_sha,
                         "context": "task-review-gate",
                     },
-                    "merge_route": {
-                        "head": approved_sha,
-                        "route": mode,
-                        "pr_number": 1950,
-                        "at": "2026-12-20T00:00:00Z",
-                        "attempts": 1,
-                    },
+                    **(
+                        {}
+                        if mode == "unrouted"
+                        else {
+                            "merge_route": {
+                                "head": approved_sha,
+                                "route": mode,
+                                "pr_number": 1950,
+                                "at": "2026-12-20T00:00:00Z",
+                                "attempts": 1,
+                            }
+                        }
+                    ),
                     "review_submission": {
                         "pr_number": 1950,
                         "pr_url": "https://example.invalid/pr/1950",
@@ -15446,16 +15452,25 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(held["status"], "review_approved")
                 self.assertEqual(held["approved_head"], approved_sha)
                 self.assertTrue(held["review_gate_refresh_pending"])
-                self.assertIn("merge_halt_outbox", held)
                 self.assertEqual(held["status_check_outbox"][0]["state"], "pending")
-                self.assertIn("merge_route", held)
+                if mode == "unrouted":
+                    self.assertNotIn("merge_route", held)
+                    self.assertNotIn("merge_halt_outbox", held)
+                else:
+                    self.assertIn("merge_halt_outbox", held)
+                    self.assertIn("merge_route", held)
                 self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(config, json.loads(path.read_text()), {"review_approved"}))
                 route_mock.assert_not_called()
                 self.assertEqual(post_mock.call_args.args[0]["state"], "pending")
                 if mode == "queued":
                     dequeue_mock.assert_called_once_with("PR_NODE_1950")
-                else:
+                    disable_mock.assert_not_called()
+                elif mode == "armed":
                     disable_mock.assert_called_once_with("PR_NODE_1950")
+                    dequeue_mock.assert_not_called()
+                else:
+                    dequeue_mock.assert_not_called()
+                    disable_mock.assert_not_called()
 
                 # Step 2: sync handover records Orchestrator wait; remote recovers -> sync drains outboxes as pending
                 # and halts the scheduled merge without ever re-emitting success from approved_head.
@@ -15486,8 +15501,13 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertTrue(all(call.args[0]["state"] == "pending" for call in post_mock.call_args_list))
                 if mode == "queued":
                     dequeue_mock.assert_called_once_with("PR_NODE_1950")
-                else:
+                    disable_mock.assert_not_called()
+                elif mode == "armed":
                     disable_mock.assert_called_once_with("PR_NODE_1950")
+                    dequeue_mock.assert_not_called()
+                else:
+                    dequeue_mock.assert_not_called()
+                    disable_mock.assert_not_called()
                 self.assertFalse(dispatch_engine.advance_approved_prs_to_merge(config, json.loads(path.read_text()), {"review_approved"}))
                 route_mock.assert_not_called()
 
@@ -15505,6 +15525,17 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertEqual(post_mock.call_args.args[0]["sha"], approved_sha)
                 self.assertTrue(dispatch_engine.advance_approved_prs_to_merge(config, resumed_board, {"review_approved"}))
                 route_mock.assert_called_once()
+
+                # Recovery happens once: follow-up sync/churn/dispatch do not re-emit or re-hold.
+                post_mock.reset_mock()
+                self._native("Orchestrator", "sync")
+                post_mock.assert_not_called()
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, json.loads(path.read_text())))
+                self.assertEqual(self._tick(config, state), [])
+                after_followup = json.loads(path.read_text())["tasks"][0]
+                self.assertEqual(after_followup["review_gate_state"], "success")
+                self.assertNotIn("waiting_for", after_followup)
+                self.assertNotIn("merge_halt_outbox", after_followup)
 
     def test_same_second_same_text_blocker_invalidates_continuation_approval(self) -> None:
         """A same-second, same-text native blocker advances event version and invalidates the issued permit."""
@@ -15601,6 +15632,296 @@ class WorkerReassignmentTests(unittest.TestCase):
             new_approval = reissued["tasks"][0]["human_continuation_approval"]
             self.assertEqual(new_approval["task_event_version"], 6)
             self.assertEqual(len(new_approval["covered_blocker_refs"]), 2)
+
+    def test_continuation_consumption_uses_covered_blocker_refs_and_gates_handoff_pending(self) -> None:
+        """Supervisor resolves only approval-bound blockers, rejects expired/reused permits, and gates handoff_pending."""
+        fixed_ts = "2026-12-20T04:00:00Z"
+        wait_text = "Escalated to Human/Ops after review churn; wait for manual decision."
+        non_churn_text = "反覆退修等待人工確認"
+
+        # 1. Native blocker #1 + approve + same-second same-text blocker #2:
+        #    old approval rejected, both open, zero dispatch across all roles,
+        #    expired approval retired as expired and re-issuable with fresh nonce.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+                next=wait_text,
+                review_reopen_count=4,
+                review_churn_escalated_at=fixed_ts,
+                review_churn_escalated_at_count=4,
+                task_event_version=0,
+            )
+            stack.enter_context(mock.patch.object(ai_status, "iso_now", return_value=fixed_ts))
+            self._native("Antigravity", "blocker", "EVENT-1", wait_text, "Human/Ops")
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Allow v1",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-e2e-v1",
+                )
+            self._native("Antigravity", "blocker", "EVENT-1", wait_text, "Human/Ops")
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            board = json.loads(path.read_text())
+            task = board["tasks"][0]
+            self.assertEqual(task["status"], "blocked")
+            self.assertEqual(sum(b["status"] == "open" for b in board["blockers"]), 2)
+            self.assertEqual(task["human_continuation_approval_history"][-1]["status"], "rejected")
+            for role, agent in (
+                ("owner", "Antigravity"),
+                ("helper", "Codex"),
+                ("reviewer", "Claude"),
+                ("helper", "Antigravity"),
+            ):
+                self.assertFalse(supervisor.agent_can_take_task(config, agent, task, role=role, status=board))
+            self.assertEqual(self._tick(config, state), [])
+            with self.assertRaisesRegex(SystemExit, "already been used"):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Reuse nonce",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-e2e-v1",
+                )
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Fresh v2",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-e2e-v2",
+                )
+            board = json.loads(path.read_text())
+            board["tasks"][0]["human_continuation_approval"]["expires_at"] = "2020-01-01T00:00:00Z"
+            path.write_text(json.dumps(board))
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            expired_board = json.loads(path.read_text())
+            self.assertEqual(expired_board["tasks"][0]["human_continuation_approval_history"][-1]["status"], "expired")
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                reissued = self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Reissue after expiry",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-e2e-v2-reissue",
+                )
+            self.assertEqual(reissued["tasks"][0]["human_continuation_approval"]["task_event_version"], 2)
+
+        # 2. Consuming an approval bound ONLY to B1 when uncovered same-second same-text B2
+        #    exists resolves ONLY B1, keeps B2 open, and yields zero dispatch across all roles.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+                next=wait_text,
+                review_reopen_count=4,
+                review_churn_escalated_at=fixed_ts,
+                review_churn_escalated_at_count=4,
+                task_event_version=0,
+            )
+            stack.enter_context(mock.patch.object(ai_status, "iso_now", return_value=fixed_ts))
+            self._native("Antigravity", "blocker", "EVENT-1", wait_text, "Human/Ops")
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Allow B1 only",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-b1-only",
+                )
+            board = json.loads(path.read_text())
+            board["blockers"].append(
+                {
+                    "task_id": "EVENT-1",
+                    "owner": "Antigravity",
+                    "waiting_for": "Human/Ops",
+                    "message": wait_text,
+                    "status": "open",
+                    "created_at": fixed_ts,
+                    "event_schema_version": 1,
+                    "event_id": "b" * 32,
+                    "event_version": 2,
+                }
+            )
+            path.write_text(json.dumps(board))
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            after = json.loads(path.read_text())
+            self.assertEqual([b["status"] for b in after["blockers"]], ["resolved", "open"])
+            after_task = after["tasks"][0]
+            for role, agent in (
+                ("owner", "Antigravity"),
+                ("helper", "Codex"),
+                ("reviewer", "Claude"),
+                ("helper", "Antigravity"),
+            ):
+                self.assertFalse(supervisor.agent_can_take_task(config, agent, after_task, role=role, status=after))
+            self.assertEqual(self._tick(config, state), [])
+
+        # 2b. Legacy approval without covered_blocker_refs never batch-closes prose-only "review churn" blocker.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+                next=wait_text,
+                review_reopen_count=4,
+                review_churn_escalated_at=fixed_ts,
+                review_churn_escalated_at_count=4,
+                task_event_version=1,
+            )
+            board = json.loads(path.read_text())
+            board["blockers"] = [
+                {
+                    "task_id": "EVENT-1",
+                    "owner": "Antigravity",
+                    "waiting_for": "Human/Ops",
+                    "message": wait_text,
+                    "status": "open",
+                    "created_at": fixed_ts,
+                }
+            ]
+            board["tasks"][0]["human_continuation_approval"] = {
+                "approval_id": "apr-legacy-no-refs",
+                "approval_type": "human_ops_continuation",
+                "status": "issued",
+                "task_id": "EVENT-1",
+                "task_scope": "EVENT-1",
+                "scope": {"task_id": "EVENT-1"},
+                "reason": "Legacy continuation without covered_blocker_refs",
+                "issued_by": "Human/Ops",
+                "issued_at": fixed_ts,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "nonce": "nonce-legacy-no-refs",
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 4,
+                "task_event_version": 1,
+                "consumed_at": None,
+                "consumed_by": None,
+                "consumption_reason": None,
+            }
+            path.write_text(json.dumps(board))
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            after = json.loads(path.read_text())
+            self.assertEqual(after["blockers"][0]["status"], "open")
+            self.assertEqual(self._tick(config, state), [])
+
+        # 3. Covered native blocker WITHOUT "review churn" text resolves cleanly via covered_blocker_refs,
+        #    dispatches once, and rejects nonce reuse.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="blocked",
+                owner="Antigravity",
+                reviewer="Claude",
+                waiting_for="Human/Ops",
+                next=non_churn_text,
+                review_reopen_count=4,
+                review_churn_escalated_at=fixed_ts,
+                review_churn_escalated_at_count=4,
+                task_event_version=0,
+            )
+            stack.enter_context(mock.patch.object(ai_status, "iso_now", return_value=fixed_ts))
+            self._native("Antigravity", "blocker", "EVENT-1", non_churn_text, "Human/Ops")
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Allow Chinese blocker",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-non-churn-text",
+                )
+            self.assertTrue(supervisor.consume_human_continuation_approvals(config, state))
+            after = json.loads(path.read_text())
+            self.assertEqual(after["blockers"][0]["status"], "resolved")
+            self.assertEqual(after["tasks"][0]["status"], "todo")
+            queued = self._tick(config, state)
+            self.assertEqual(queued, [("antigravity", "owned_ready_dispatch")])
+            self._native("Antigravity", "blocker", "EVENT-1", non_churn_text, "Human/Ops")
+            with self.assertRaisesRegex(SystemExit, "already been used"):
+                self._native(
+                    "Human/Ops",
+                    "approve_continuation",
+                    "EVENT-1",
+                    "Replay nonce",
+                    "2099-01-01T00:00:00Z",
+                    "nonce-non-churn-text",
+                )
+
+        # 4. Queued handoff_pending wake on an in_progress card with an unresolved decision obligation
+        #    is rejected by stale_dispatch_skip_message -> zero dispatch.
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack,
+                Path(directory),
+                status="in_progress",
+                owner="Antigravity",
+                reviewer="Claude",
+                task_event_version=1,
+                review_reopen_count=1,
+                review_reopen_history=[
+                    {
+                        "event_schema_version": 1,
+                        "event_id": "c" * 32,
+                        "event_version": 1,
+                        "count": 1,
+                        "at": fixed_ts,
+                        "by": "Claude",
+                        "owner": "Antigravity",
+                        "is_churn": True,
+                        "message": "Unresolved finding",
+                    }
+                ],
+            )
+            board = json.loads(path.read_text())
+            handoff = {
+                "task_id": "EVENT-1",
+                "from": "Claude",
+                "to": "Antigravity",
+                "message": "Fix finding",
+                "status": "pending",
+                "created_at": fixed_ts,
+                "event_schema_version": 1,
+                "event_id": "c" * 32,
+                "event_version": 1,
+            }
+            board["handoffs"] = [handoff]
+            path.write_text(json.dumps(board))
+            import watch_events
+
+            index = supervisor.task_index_from_status(config, board)
+            index.pending_handoff_keys = frozenset({watch_events.handoff_key(handoff)})
+            handoff_event = {
+                "event_key": f"handoff:{watch_events.handoff_key(handoff)}",
+                "task_id": "EVENT-1",
+                "target_agent": "antigravity",
+                "target_display_name": "Antigravity",
+                "reason": "handoff_pending",
+                "metadata": {"handoff": handoff, "task": deepcopy(board["tasks"][0])},
+            }
+            skip_msg = supervisor.stale_dispatch_skip_message(config, handoff_event, index)
+            self.assertIsNotNone(skip_msg)
+            self.assertIn("may no longer take this task", skip_msg or "")
+            self.assertEqual(self._tick(config, state), [])
 
     def test_reassign_tasks_after_review_churn_ignores_non_eligible_and_blocked_statuses(self) -> None:
         for task_status, include_blocked_in_eligible in (

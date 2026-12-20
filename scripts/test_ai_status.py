@@ -14831,6 +14831,26 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         )
         self.assertEqual(second_blocker["status"], "open")
 
+        # Tampered covered_blocker_refs naming a newer event_version than the approval cannot close it.
+        tampered_approval = {
+            "approval_id": "tampered-1",
+            "task_event_version": 5,
+            "covered_blocker_refs": [
+                {
+                    "event_schema_version": 1,
+                    "event_id": second_blocker["event_id"],
+                    "event_version": second_blocker["event_version"],
+                }
+            ],
+        }
+        self.assertEqual(
+            ai_status.resolve_continuation_covered_blockers(
+                state, task, tampered_approval, now="2026-12-20T03:00:03Z"
+            ),
+            0,
+        )
+        self.assertEqual(second_blocker["status"], "open")
+
     def test_staging_foundation_fixture_code_identifiers_do_not_trigger_hard_gate(self) -> None:
         """A1 fixture: ODP-STAGING-FOUNDATION-IAC-REMEDIATION-001 at 2026-09-17T23:27:08Z.
 

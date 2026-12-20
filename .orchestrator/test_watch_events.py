@@ -601,10 +601,9 @@ class QueuedNotificationAfterReassignmentTests(unittest.TestCase):
                     self.assertEqual((task["status"], task["waiting_for"], task["owner"]), ("blocked", "Orchestrator", self.OWNER))
                     self.assertEqual(self.agents(self.TASK), [self.OLD])
 
-                # The decision is a native Orchestrator note; the deployed decision
-                # layer then releases the card.
+                # The decision is a native Orchestrator note; the native
+                # transaction settles the Orchestrator wait without direct board edits.
                 self.command("Orchestrator", "note", self.TASK, f"{self.OWNER} fixes the finding")
-                self.edit(release)
                 for _round in range(3):
                     self.tick(runtime)
                 self.assertEqual(self.agents(self.TASK), [self.OLD, self.OWNER])

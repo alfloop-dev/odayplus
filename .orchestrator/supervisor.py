@@ -4501,26 +4501,15 @@ def consume_human_continuation_approvals(
             "owner returned to the normal dispatch path."
         )
 
-        # Churn escalation itself does not create a blocker entry. If an older
-        # record did, resolve only an explicitly review-churn blocker; leave any
-        # other Human/Ops blocker untouched so this transition cannot clear a
-        # separate credential/deployment/production gate.
-        for blocker in status.get("blockers", []) or []:
-            if not isinstance(blocker, dict) or blocker.get("task_id") != task_id:
-                continue
-            if str(blocker.get("status") or "").lower() != "open":
-                continue
-            blocker_waiting_for = str(blocker.get("waiting_for") or "").strip().casefold()
-            blocker_context = " ".join(
-                str(blocker.get(key) or "")
-                for key in ("kind", "message", "reason")
-            ).casefold()
-            if blocker_waiting_for in {"human/ops", "human", "ops"} and (
-                blocker.get("kind") == "review_churn" or "review churn" in blocker_context
-            ):
-                blocker["status"] = "resolved"
-                blocker["resolved_at"] = now
-                blocker["resolution_ref"] = f"human_continuation_approval:{consumed['approval_id']}"
+        # Resolve only open Human/Ops blockers explicitly bound to this
+        # approval's covered_blocker_refs / event version; never batch-close
+        # blockers by matching "review churn" prose or kind alone.
+        runtime_ai_status.resolve_continuation_covered_blockers(
+            status,
+            task,
+            consumed,
+            now=now,
+        )
 
         audit_events.append(("consumed", consumed))
         changed = True
@@ -5825,6 +5814,32 @@ def stale_dispatch_skip_message(
             task_map,
         ):
             stale_reason = "its addressee no longer holds the task in its current status."
+        if not stale_reason:
+            target_agent = str(
+                event.get("target_display_name")
+                or display_name_for(config, str(event.get("target_agent") or ""))
+                or event.get("target_agent")
+                or ""
+            )
+            schema = config.get("schema") or {}
+            owner_field = schema.get("assignee_field", "owner")
+            reviewer_field = schema.get("reviewer_field", "reviewer")
+            norm_target = normalize_agent_id(target_agent)
+            if norm_target == normalize_agent_id(str(task.get(owner_field) or "")):
+                handoff_role: str | None = ROLE_OWNER
+            elif norm_target == normalize_agent_id(str(task.get(reviewer_field) or "")):
+                handoff_role = ROLE_REVIEWER
+            else:
+                claim = task.get("helper_execution_lease") or {}
+                if (
+                    helper_claim_is_live(claim)
+                    and normalize_agent_id(str(claim.get("claimed_by") or "")) == norm_target
+                ):
+                    handoff_role = ROLE_HELPER
+                else:
+                    handoff_role = None
+            if not agent_can_take_task(config, target_agent, task, role=handoff_role):
+                stale_reason = f"{target_agent or 'Target agent'} may no longer take this task."
         if stale_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {stale_reason}"
         return None
