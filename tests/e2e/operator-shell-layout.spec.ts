@@ -86,6 +86,26 @@ async function measureHeader(page: Page): Promise<HeaderGeometry> {
   return (await page.evaluate(measureHeaderInDocument, false)).current;
 }
 
+// Shared measurement for keyboard focus at the page top and after scrolling.
+// Self-contained because Playwright serializes it into the browser.
+function measureWorkspaceFocusInDocument(element: Element) {
+  const box = element.getBoundingClientRect();
+  const scroller = element.closest("nav")!;
+  const navBox = scroller.getBoundingClientRect();
+  const clip = { left: Math.max(0, navBox.left), top: Math.max(0, navBox.top),
+    right: Math.min(innerWidth, navBox.right), bottom: Math.min(innerHeight, navBox.bottom) };
+  const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+  return {
+    text: element.textContent, scrollLeft: scroller.scrollLeft, scrollY: window.scrollY,
+    headerTop: element.closest("header")!.getBoundingClientRect().top,
+    rootPadding: getComputedStyle(document.documentElement).scrollPaddingTop,
+    box: { left: box.left, right: box.right, top: box.top, bottom: box.bottom }, clip,
+    fullyVisible: box.width > 0 && box.height > 0 && box.left >= clip.left - 0.5
+      && box.right <= clip.right + 0.5 && box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5,
+    centerHit: hit === element || element.contains(hit),
+  };
+}
+
 async function openWorkspace(page: Page, workspace: string) {
   await openOperatorWorkspace(page, workspace);
   await expect(page.getByTestId("operator-topbar-inner")).toBeVisible();
@@ -151,20 +171,14 @@ test.describe("Operator shared header layout", () => {
           const position = await page.evaluate(() => new Promise<number>((resolve) => {
             requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.scrollY)));
           }));
-          scrollPositions.push({ key, index, scrollY: position, geometry: await buttons.nth(index).evaluate((button) => {
-            const nav = button.parentElement!;
-            const box = (element: Element) => {
-              const rect = element.getBoundingClientRect();
-              return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right };
-            };
-            return { button: box(button), nav: box(nav), navScrollTop: nav.scrollTop, navScrollLeft: nav.scrollLeft,
-              rootPadding: getComputedStyle(document.documentElement).scrollPaddingTop,
-              margin: getComputedStyle(button).scrollMarginTop };
-          }) });
+          const geometry = await buttons.nth(index).evaluate(measureWorkspaceFocusInDocument);
+          scrollPositions.push({ key, index, scrollY: position, geometry });
           await testInfo.attach(`sticky-workspace-focus-${width}.json`, {
             body: JSON.stringify({ start: scrollY, scrollPositions }, null, 2), contentType: "application/json",
           });
           expect(position, `${key} to ${expected[index].id} must preserve document scroll`).toBe(scrollY);
+          expect(geometry, "scrolled sticky focus must remain visible and hit-testable")
+            .toMatchObject({ fullyVisible: true, centerHit: true, headerTop: 0 });
           expect(page.url()).toBe(entryURL);
           await expect(nav.locator('[aria-current="page"]')).toHaveAccessibleName(expected[0].name);
         }
@@ -185,22 +199,7 @@ test.describe("Operator shared header layout", () => {
       for (const [index, workspace] of expected.entries()) {
         const button = buttons.nth(index);
         await expect(button).toBeFocused();
-        const measure = () => button.evaluate((element) => {
-          const box = element.getBoundingClientRect();
-          const scroller = element.closest("nav")!;
-          const navBox = scroller.getBoundingClientRect();
-          // Intersect the scrolling nav's clip with the viewport in both axes.
-          const clip = { left: Math.max(0, navBox.left), top: Math.max(0, navBox.top),
-            right: Math.min(innerWidth, navBox.right), bottom: Math.min(innerHeight, navBox.bottom) };
-          const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
-          return {
-            text: element.textContent, scrollLeft: scroller.scrollLeft,
-            box: { left: box.left, right: box.right, top: box.top, bottom: box.bottom }, clip,
-            fullyVisible: box.width > 0 && box.height > 0 && box.left >= clip.left - 0.5
-              && box.right <= clip.right + 0.5 && box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5,
-            centerHit: hit === element || element.contains(hit),
-          };
-        });
+        const measure = () => button.evaluate(measureWorkspaceFocusInDocument);
         // Native focus scrolling can settle after the key event. Poll geometry,
         // never scroll it ourselves or classify intentional initial clipping as a defect.
         try {
@@ -428,6 +427,13 @@ test.describe("Operator shared header layout", () => {
       // The deferred Network owner may still show its loading status after
       // the shared header is ready. Keep every geometry/click assertion below.
       await expect(radarTab).toBeVisible({ timeout: 30_000 });
+      // Leaving sticky-header focus must restore the content inset. Keep both
+      // native content focus and anchor scrolling clear of the responsive bar.
+      await page.getByRole("textbox", { name: "Global search" }).focus();
+      expect(await page.evaluate(() => getComputedStyle(document.documentElement).scrollPaddingTop)).toBe("0px");
+      await radarTab.focus();
+      expect(await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)))
+        .toBeGreaterThan(0);
       await radarTab.evaluate((element) => element.scrollIntoView({ block: "start", behavior: "instant" }));
       const scrolled = await radarTab.evaluate((element) => ({
         controlTop: element.getBoundingClientRect().top,
