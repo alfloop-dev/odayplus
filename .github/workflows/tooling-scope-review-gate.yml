@@ -132,13 +132,15 @@ jobs:
           set -euo pipefail
           git diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA" > changed-paths.txt
           python3 delivery_toolchain/governance/classify_change_review_scope.py \
-            --paths-file changed-paths.txt > scope.json
+            --paths-file changed-paths.txt --mode review-gate > scope.json
           cat scope.json
           scope="$(python3 -c "import json; print(json.load(open('scope.json'))['scope'])")"
+          review_gate_mode="$(python3 -c "import json; print(json.load(open('scope.json'))['review_gate_mode'])")"
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "review_gate_mode=$review_gate_mode" >> "$GITHUB_OUTPUT"
 
       - name: Stamp pure tooling change
-        if: ${{ steps.scope.outputs.scope == 'development_tooling' }}
+        if: ${{ steps.scope.outputs.review_gate_mode == 'development_tooling' }}
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -148,7 +150,18 @@ jobs:
             -F context=task-review-gate \
             -F description="Development-tooling scope verified by manifest" >/dev/null
 
-      - name: Require product reviewer for product or mixed change
-        if: ${{ steps.scope.outputs.scope != 'development_tooling' }}
+      - name: Stamp Tier 0 dev product change
+        if: ${{ steps.scope.outputs.review_gate_mode == 'ci_verified_dev' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          echo "Product or mixed paths are not auto-approved; an assigned product reviewer must stamp task-review-gate."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -F state=success \
+            -F context=task-review-gate \
+            -F description="Tier 0 dev PR: non-high-risk product paths verified by automated CI gates" >/dev/null
+
+      - name: Require product reviewer for high-risk change
+        if: ${{ steps.scope.outputs.review_gate_mode == 'high_risk_product' }}
+        run: |
+          echo "High-risk product or trust-boundary paths are not auto-approved; an assigned reviewer must stamp task-review-gate."

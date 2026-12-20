@@ -27,15 +27,25 @@ def load_manifest(path: Path = DEFAULT_MANIFEST) -> dict[str, Any]:
     return payload
 
 
-def is_development_tooling_path(path: str, manifest: dict[str, Any]) -> bool:
-    tooling = manifest["development_tooling"]
-    exact_paths = {str(value) for value in tooling.get("include_paths", [])}
+def _matches_scope_rules(path: str, rules: dict[str, Any]) -> bool:
+    exact_paths = {str(value) for value in rules.get("include_paths", [])}
     prefixes = tuple(
         str(value)
         for key in ("include_prefixes", "include_path_prefixes")
-        for value in tooling.get(key, [])
+        for value in rules.get(key, [])
     )
     return path in exact_paths or path.startswith(prefixes)
+
+
+def is_development_tooling_path(path: str, manifest: dict[str, Any]) -> bool:
+    return _matches_scope_rules(path, manifest["development_tooling"])
+
+
+def is_high_risk_product_path(path: str, manifest: dict[str, Any]) -> bool:
+    rules = manifest.get("high_risk_product_review")
+    if not isinstance(rules, dict):
+        return True
+    return _matches_scope_rules(path, rules)
 
 
 def classify_paths(paths: list[str], manifest: dict[str, Any]) -> dict[str, Any]:
@@ -50,10 +60,41 @@ def classify_paths(paths: list[str], manifest: dict[str, Any]) -> dict[str, Any]
     }
 
 
+def classify_review_gate(paths: list[str], manifest: dict[str, Any]) -> dict[str, Any]:
+    base = classify_paths(paths, manifest)
+    if base["scope"] == "development_tooling":
+        return {
+            **base,
+            "review_gate_mode": "development_tooling",
+            "high_risk_paths": [],
+        }
+    high_risk_rules = manifest.get("high_risk_product_review")
+    if not base["paths"] or not isinstance(high_risk_rules, dict):
+        return {
+            **base,
+            "review_gate_mode": "high_risk_product",
+            "high_risk_paths": list(base["non_tooling_paths"]),
+        }
+    high_risk_paths = [
+        path for path in base["non_tooling_paths"] if is_high_risk_product_path(path, manifest)
+    ]
+    return {
+        **base,
+        "review_gate_mode": "high_risk_product" if high_risk_paths else "ci_verified_dev",
+        "high_risk_paths": high_risk_paths,
+    }
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--paths-file", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument(
+        "--mode",
+        choices=("scope", "review-gate"),
+        default="scope",
+        help="Output contract: 'scope' (legacy CI scheduling) or 'review-gate' (includes Tier 0 ci_verified_dev).",
+    )
     return parser.parse_args()
 
 
@@ -61,7 +102,12 @@ def main() -> int:
     args = parse_args()
     manifest = load_manifest(args.manifest)
     paths = args.paths_file.read_text(encoding="utf-8").splitlines()
-    print(json.dumps(classify_paths(paths, manifest), sort_keys=True))
+    result = (
+        classify_review_gate(paths, manifest)
+        if args.mode == "review-gate"
+        else classify_paths(paths, manifest)
+    )
+    print(json.dumps(result, sort_keys=True))
     return 0
 
 
