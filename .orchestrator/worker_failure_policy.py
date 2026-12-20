@@ -2455,6 +2455,47 @@ def agent_dispatch_disabled(config: dict[str, Any], agent_name: str | None) -> b
         )
     return False
 
+def _task_has_active_non_worker_waiting_for(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    status: dict[str, Any] | None = None,
+    known_workers: set[str] | None = None,
+    allow_orchestrator: bool = False,
+    allow_bare_owner_notification: bool = False,
+) -> bool:
+    waiting_for = str(task.get("waiting_for") or "").strip()
+    if not waiting_for:
+        return False
+    if allow_orchestrator and waiting_for == "Orchestrator":
+        return False
+    workers = (
+        known_workers
+        if known_workers is not None
+        else {item.casefold() for item in known_agent_display_names(config)}
+    )
+    waiting_is_human = is_human_gate_agent(waiting_for)
+    waiting_is_non_worker = (
+        waiting_for in runtime_ai_status.NON_WORKER_ACTORS
+        or waiting_for.casefold() not in workers
+    )
+    if not (waiting_is_human or waiting_is_non_worker):
+        return False
+    board = _board_snapshot_for_task_gates(config, task=task, status=status)
+    if board is _UNREADABLE_BOARD:
+        return True
+    is_historical_resolved = (
+        isinstance(board, dict)
+        and runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, board)
+    )
+    if is_historical_resolved:
+        return False
+    task_status = str(task.get("status") or "").strip().lower()
+    if allow_bare_owner_notification and task_status == "blocked" and waiting_is_human:
+        return False
+    return True
+
+
 @_entrypoint
 def task_has_unresolved_decision_obligation(
     config: dict[str, Any],
@@ -2483,33 +2524,13 @@ def task_has_unresolved_decision_obligation(
         return True
     if task.get("human_continuation_approval") is not None:
         return True
-    waiting_for = str(task.get("waiting_for") or "").strip()
-    if waiting_for:
-        known_names = {item.casefold() for item in known_agent_display_names(config)}
-        waiting_is_human = is_human_gate_agent(waiting_for)
-        waiting_is_non_worker = (
-            waiting_for in runtime_ai_status.NON_WORKER_ACTORS
-            or waiting_for.casefold() not in known_names
-        )
-        # On blocked cards, an ordinary OpsBus question (bare waiting_for=Human/Ops
-        # with no open board blocker, pending handoff, continuation permit,
-        # structural human gate, or unconsumed review-churn escalation) must remain
-        # reachable by owner_notification_block_reason (github_retry / PR #1666)
-        # for the current owner only. Other lanes, helpers, reviewers, non-human
-        # non-worker waiters (e.g. Orchestrator), and any active board obligation
-        # still fail closed here.
-        if waiting_is_human or waiting_is_non_worker:
-            board = _board_snapshot_for_task_gates(config, task=task, status=status)
-            if board is _UNREADABLE_BOARD:
-                return True
-            is_historical_resolved = (
-                isinstance(board, dict)
-                and runtime_ai_status.waiting_for_is_historical_resolved_pointer(task, board)
-            )
-            if not is_historical_resolved and not (
-                allow_bare_owner_notification and task_status == "blocked" and waiting_is_human
-            ):
-                return True
+    if _task_has_active_non_worker_waiting_for(
+        config,
+        task,
+        status=status,
+        allow_bare_owner_notification=allow_bare_owner_notification,
+    ):
+        return True
     if any(
         _task_active_board_obligations(
             config,
@@ -3793,7 +3814,13 @@ def reassign_tasks_after_review_churn(
                 or is_human_gate_agent(owner)
                 or task_is_human_gate(task)
                 or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(task)
-                or (waiting_for and waiting_for != "Orchestrator" and waiting_for.casefold() not in known_workers)
+                or _task_has_active_non_worker_waiting_for(
+                    config,
+                    task,
+                    status=status,
+                    known_workers=known_workers,
+                    allow_orchestrator=True,
+                )
                 or task.get("human_continuation_approval") is not None
             ):
                 break
@@ -3880,6 +3907,12 @@ def reassign_tasks_after_review_churn(
                 "Awaiting Orchestrator decision on the original task; no automatic dispatch is authorized until decided."
             )
             existing_decision_event = task.get("review_churn_decision_event")
+            existing_matches_event = _record_matches_event_ref(existing_decision_event, event_ref_key)
+            existing_from_continuation_only = (
+                existing_matches_event
+                and isinstance(existing_decision_event, dict)
+                and existing_decision_event.get("wait_origin") == "continuation_consume"
+            )
             has_pending_same_handoff = event_ref_key is not None and any(
                 _record_matches_event_ref(handoff, event_ref_key)
                 and str(handoff.get("to") or "").strip() == "Orchestrator"
@@ -3894,7 +3927,7 @@ def reassign_tasks_after_review_churn(
                 for blocker in _dict_entries(status.get("blockers"))
             )
             same_event_handed_over = event_ref_key is not None and (
-                _record_matches_event_ref(existing_decision_event, event_ref_key)
+                (existing_matches_event and not existing_from_continuation_only)
                 or any(
                     _record_matches_event_ref(handoff, event_ref_key)
                     and str(handoff.get("to") or "").strip() == "Orchestrator"
@@ -3911,24 +3944,23 @@ def reassign_tasks_after_review_churn(
                 and same_event_handed_over
                 and has_pending_same_handoff
                 and has_open_same_blocker
-                and _record_matches_event_ref(existing_decision_event, event_ref_key)
+                and existing_matches_event
                 and waiting_for == "Orchestrator"
             ):
                 break
-            decision_event = (
-                dict(existing_decision_event)
-                if same_event_handed_over and _record_matches_event_ref(existing_decision_event, event_ref_key)
-                else {
-                    **reference,
-                    "task_id": task_id,
-                    "kind": event.kind,
-                    "at": utc_now(),
-                    "owner": owner,
-                    "reviewer": reviewer,
-                    "review_reopen_count": reopen_count,
-                    "task_event_version": _nonnegative_int(task.get("task_event_version")),
-                }
-            )
+            if existing_matches_event and isinstance(existing_decision_event, dict):
+                decision_event = dict(existing_decision_event)
+                decision_event.pop("wait_origin", None)
+            else:
+                decision_event = runtime_ai_status.build_orchestrator_decision_event(
+                    task,
+                    event,
+                    at=utc_now(),
+                    task_id=task_id,
+                    owner=owner,
+                    reviewer=reviewer,
+                    reopen_count=reopen_count,
+                )
             handoff_task_updates = (
                 {"review_churn_decision_event": decision_event}
                 if is_review_state

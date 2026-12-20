@@ -2012,6 +2012,46 @@ def task_newest_undecided_decision_event(
     return max(undecided, key=lambda event: event.version) if undecided else None
 
 
+def build_orchestrator_decision_event(
+    task: dict[str, Any],
+    event: TaskDecisionEvent,
+    *,
+    at: str,
+    task_id: str | None = None,
+    owner: str | None = None,
+    reviewer: str | None = None,
+    reopen_count: int | None = None,
+    wait_origin: str | None = None,
+) -> dict[str, Any]:
+    resolved_task_id = str(task_id or task.get("id") or "").strip()
+    resolved_owner = str(owner if owner is not None else (task.get("owner") or "")).strip()
+    resolved_reviewer = str(
+        reviewer if reviewer is not None else (task.get("reviewer") or "")
+    ).strip()
+    resolved_reopen_count = (
+        orchestrator_common.substantive_review_reopen_count(task)
+        if reopen_count is None
+        else max(0, int(reopen_count))
+    )
+    record: dict[str, Any] = {
+        "event_schema_version": 1,
+        "event_id": event.event_id,
+        "event_version": event.version,
+        "task_id": resolved_task_id,
+        "kind": event.kind,
+        "at": at,
+        "owner": resolved_owner,
+        "reviewer": resolved_reviewer,
+        "review_reopen_count": resolved_reopen_count,
+        "task_event_version": _continuation_nonnegative_int(task.get("task_event_version")),
+    }
+    if not event.version and event.legacy_id:
+        record["legacy_event_id"] = event.legacy_id
+    if wait_origin:
+        record["wait_origin"] = wait_origin
+    return record
+
+
 def task_undecided_decision_reason(
     task: dict[str, Any] | None,
     *,

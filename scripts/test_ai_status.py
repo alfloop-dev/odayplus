@@ -20223,6 +20223,135 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
                     )
                 )
 
+    def test_build_orchestrator_decision_event_and_continuation_consume_settle(self) -> None:
+        t1 = "2026-12-20T01:00:00Z"
+        t2 = "2026-12-20T01:01:00Z"
+
+        def _base_state(note_count: int = 1) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+            notes = [
+                {
+                    "event_schema_version": 1,
+                    "event_id": f"{idx + 1}" * 32,
+                    "event_version": idx + 1,
+                    "ts": t1,
+                    "agent": "Claude",
+                    "type": "note",
+                    "task_id": "ODP-OBL-001",
+                    "message": f"Pre-approval note v{idx + 1}",
+                }
+                for idx in range(note_count)
+            ]
+            task: dict[str, Any] = {
+                "id": "ODP-OBL-001",
+                "title": "Test continuation wait ownership",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "status": "blocked",
+                "waiting_for": "Orchestrator",
+                "task_event_version": note_count,
+                "review_reopen_count": 2,
+                "review_churn_reassigned_at_count": 2,
+                "note_history": notes,
+            }
+            newest = ai_status.task_newest_undecided_decision_event(
+                task, state={"tasks": [task], "blockers": [], "handoffs": []}
+            )
+            assert newest is not None
+            task["review_churn_decision_event"] = ai_status.build_orchestrator_decision_event(
+                task,
+                newest,
+                at=t1,
+                wait_origin="continuation_consume",
+            )
+            state: dict[str, Any] = {"tasks": [task], "blockers": [], "handoffs": []}
+            return state, task, notes
+
+        def _decide(state: dict[str, Any], event_id: str, event_version: int, msg: str) -> None:
+            with (
+                mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}, clear=False),
+                mock.patch.object(ai_status, "iso_now", return_value=t2),
+                mock.patch.object(ai_status, "append_log"),
+            ):
+                ai_status.command_note(
+                    state,
+                    [
+                        "ODP-OBL-001",
+                        msg,
+                        f"--event-id={event_id}",
+                        f"--event-version={event_version}",
+                    ],
+                )
+
+        # 1. Single continuation-consume-owned wait settles without blocker/handoff.
+        state, task, notes = _base_state(note_count=1)
+        self.assertEqual(task["review_churn_decision_event"]["wait_origin"], "continuation_consume")
+        _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide v1")
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+        self.assertFalse(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+
+        # 2. Dual notes settle in BOTH orders (v1->v2 and v2->v1) without intermediate ticks.
+        for order in ((0, 1), (1, 0)):
+            with self.subTest(order=order):
+                state, task, notes = _base_state(note_count=2)
+                _decide(state, notes[order[0]]["event_id"], notes[order[0]]["event_version"], "First")
+                self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
+                _decide(state, notes[order[1]]["event_id"], notes[order[1]]["event_version"], "Second")
+                self.assertEqual(task["status"], "in_progress")
+                self.assertNotIn("waiting_for", task)
+
+        # 3. Same-second new note arriving before decision retains wait until both are decided.
+        state, task, notes = _base_state(note_count=1)
+        same_sec_note = {
+            "event_schema_version": 1,
+            "event_id": "9" * 32,
+            "event_version": 2,
+            "ts": t1,
+            "agent": "Claude",
+            "type": "note",
+            "task_id": "ODP-OBL-001",
+            "message": "Same-second note v2",
+        }
+        task["note_history"].append(same_sec_note)
+        task["task_event_version"] = 2
+        _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide v1 only")
+        self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
+        self.assertTrue(task["review_churn_decision_event"]["wait_retained_for_undecided"])
+        _decide(state, same_sec_note["event_id"], same_sec_note["event_version"], "Decide v2")
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+
+        # 4. Independent Human/Ops blocker, manual Orchestrator blocker, and static gate stay held.
+        for label, extra_blocker, extra_task in (
+            (
+                "open_human_blocker",
+                {"task_id": "ODP-OBL-001", "owner": "Codex", "waiting_for": "Human/Ops", "message": "Human gate", "status": "open", "created_at": t1},
+                {},
+            ),
+            (
+                "manual_orch_blocker",
+                {"task_id": "ODP-OBL-001", "owner": "Codex", "waiting_for": "Orchestrator", "message": "Separate manual orch wait", "status": "open", "created_at": t1},
+                {},
+            ),
+            ("static_gate", None, {"requires_human_approval": True}),
+        ):
+            with self.subTest(independent=label):
+                state, task, notes = _base_state(note_count=1)
+                if extra_blocker is not None:
+                    state["blockers"].append(extra_blocker)
+                task.update(extra_task)
+                _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide v1")
+                self.assertEqual(task["status"], "blocked")
+                if extra_blocker is not None:
+                    self.assertTrue(task.get("waiting_for"))
+                    self.assertEqual(state["blockers"][0]["status"], "open")
+
+        # 5. Manual waiting_for=Orchestrator without review_churn_decision_event stays untouched.
+        state, task, notes = _base_state(note_count=1)
+        task.pop("review_churn_decision_event", None)
+        _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide without owner record")
+        self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
+
 
 if __name__ == "__main__":
     unittest.main()

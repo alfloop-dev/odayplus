@@ -4538,16 +4538,21 @@ def consume_human_continuation_approvals(
                 consumed_epoch_count = consumed_wait.no_alt_count
         if consumed_epoch_count > 0:
             task["review_churn_reassigned_at_count"] = max(reassigned_count, consumed_epoch_count)
-        undecided_v1, has_undecided_legacy = runtime_ai_status._task_undecided_events(
-            status, task, task_id
+        remaining_undecided_event = runtime_ai_status.task_newest_undecided_decision_event(
+            task,
+            state=status,
+            include_legacy_reopen=str(task.get("status") or "").strip().lower()
+            not in {"review", "review_approved"},
+            include_unsettled_decision_event=False,
         )
-        has_remaining_undecided = bool(undecided_v1) or has_undecided_legacy
+        has_remaining_undecided = remaining_undecided_event is not None
         if not has_remaining_undecided and consumed_epoch_count == 0:
             task["review_churn_reassigned_at_count"] = max(reassigned_count, reopen_count)
         task["review_churn_continuation_consumed_at"] = now
         task["review_churn_continuation_consumed_by"] = consumed.get("issued_by")
         task.pop("helper_execution_lease", None)
         task["last_update"] = now
+        existing_decision_event = task.get("review_churn_decision_event")
         if (
             remaining_open_blockers
             or remaining_non_worker_handoffs
@@ -4557,12 +4562,29 @@ def consume_human_continuation_approvals(
             task["status"] = "blocked"
             if remaining_open_blockers and str(remaining_open_blockers[-1].get("waiting_for") or "").strip():
                 task["waiting_for"] = str(remaining_open_blockers[-1]["waiting_for"]).strip()
+                if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
+                    existing_decision_event["wait_retained_for_undecided"] = False
             elif remaining_non_worker_handoffs and str(remaining_non_worker_handoffs[-1].get("to") or "").strip():
                 task["waiting_for"] = str(remaining_non_worker_handoffs[-1]["to"]).strip()
+                if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
+                    existing_decision_event["wait_retained_for_undecided"] = False
             elif has_static_gate:
                 task["waiting_for"] = str(task.get("waiting_for") or "Human/Ops").strip() or "Human/Ops"
+                if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
+                    existing_decision_event["wait_retained_for_undecided"] = False
             else:
                 task["waiting_for"] = "Orchestrator"
+                if remaining_undecided_event is not None:
+                    task["review_churn_decision_event"] = (
+                        runtime_ai_status.build_orchestrator_decision_event(
+                            task,
+                            remaining_undecided_event,
+                            at=now,
+                            task_id=task_id,
+                            reopen_count=reopen_count,
+                            wait_origin="continuation_consume",
+                        )
+                    )
             if remaining_open_blockers and str(remaining_open_blockers[-1].get("message") or "").strip():
                 task["next"] = str(remaining_open_blockers[-1]["message"]).strip()
             elif (
@@ -4578,6 +4600,8 @@ def consume_human_continuation_approvals(
         else:
             task["status"] = "todo"
             task.pop("waiting_for", None)
+            if isinstance(existing_decision_event, dict) and existing_decision_event.get("wait_retained_for_undecided"):
+                existing_decision_event["wait_retained_for_undecided"] = False
             task["next"] = (
                 "Human/Ops continuation approval consumed for review-churn recovery; "
                 "owner returned to the normal dispatch path."
