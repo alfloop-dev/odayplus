@@ -126,6 +126,11 @@ class EvidencePackagePayload(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _unavailable_http_exception(exc: GovernanceExportUnavailable) -> HTTPException:
+    code = 410 if "purged_content" in str(exc) else 503
+    return HTTPException(status_code=code, detail=str(exc))
+
+
 def create_governance_sub_router(
     service: GovernanceService,
     *,
@@ -170,21 +175,27 @@ def create_governance_sub_router(
         request: Request,
         x_operator_role: str | None = Header(default=None, alias="X-Operator-Role"),
     ) -> dict[str, Any]:
-        snapshot = snapshot_reader(request) if snapshot_reader is not None else resolve_service(request, service, read_service_resolver or service_resolver).snapshot(
-            role_id=getattr(request.state, "operator_role_id", None) or x_operator_role,
-            correlation_id=request.state.correlation_id,
-            principal=getattr(request.state, "operator_principal", None),
-        )
+        try:
+            snapshot = snapshot_reader(request) if snapshot_reader is not None else resolve_service(request, service, read_service_resolver or service_resolver).snapshot(
+                role_id=getattr(request.state, "operator_role_id", None) or x_operator_role,
+                correlation_id=request.state.correlation_id,
+                principal=getattr(request.state, "operator_principal", None),
+            )
+        except GovernanceExportUnavailable as exc:
+            raise _unavailable_http_exception(exc) from exc
         return {**snapshot, "actionAuthority": action_authority(request)}
 
     @router.get("/evidence-packages", dependencies=read_deps)
     def list_evidence_packages(request: Request) -> dict[str, Any]:
-        snap = snapshot_reader(request) if snapshot_reader is not None else resolve_service(
-            request, service, read_service_resolver or service_resolver
-        ).snapshot(
-            correlation_id=request.state.correlation_id,
-            principal=getattr(request.state, "operator_principal", None),
-        )
+        try:
+            snap = snapshot_reader(request) if snapshot_reader is not None else resolve_service(
+                request, service, read_service_resolver or service_resolver
+            ).snapshot(
+                correlation_id=request.state.correlation_id,
+                principal=getattr(request.state, "operator_principal", None),
+            )
+        except GovernanceExportUnavailable as exc:
+            raise _unavailable_http_exception(exc) from exc
         items = snap["evidencePackages"]
         return {
             "items": items,
@@ -281,7 +292,7 @@ def create_governance_sub_router(
         except GovernanceNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except GovernanceExportUnavailable as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _unavailable_http_exception(exc) from exc
         except GovernancePolicyError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except GovernanceConflict as exc:

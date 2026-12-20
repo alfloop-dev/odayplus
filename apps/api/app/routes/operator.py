@@ -811,7 +811,10 @@ def create_operator_router(
         from apps.api.app.routes.operator_modules.live_service import (
             DurableTenantServiceResolver,
         )
-        from modules.opsboard.application.governance import GovernanceService
+        from modules.opsboard.application.governance import (
+            GovernanceExportUnavailable,
+            GovernanceService,
+        )
         from shared.infrastructure.persistence.operator_domains import (
             DurableOperatorDomainStateRepository,
         )
@@ -1293,6 +1296,9 @@ def create_operator_router(
                 )
             except HTTPException:
                 raise
+            except GovernanceExportUnavailable as exc:
+                code = 410 if "purged_content" in str(exc) else 503
+                raise HTTPException(status_code=code, detail=str(exc)) from exc
             except Exception as exc:
                 raise HTTPException(status_code=503, detail={
                     "code": "OPERATOR_PENDING_OWNER_UNAVAILABLE",

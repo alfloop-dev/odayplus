@@ -2448,3 +2448,308 @@ def test_create_app_wires_real_export_factory_into_operator_governance(
         assert "SQLITE_NOT_PRODUCTION_PERSISTENCE" in blocked.text
     finally:
         bundle.engine.close()
+
+
+@pytest.mark.parametrize(
+    ("failure_mode", "expected_status", "expected_fragment"),
+    [
+        ("record_none", 503, "retained_record_unavailable"),
+        ("record_error", 500, ""),
+        ("event_none", 503, "retained_audit_event_unavailable"),
+        ("event_error", 500, ""),
+        ("event_mismatch", 503, "retained_audit_event_unavailable"),
+    ],
+)
+def test_canonical_governance_export_readback_or_event_failure_rolls_back_and_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+    expected_status: int,
+    expected_fragment: str,
+) -> None:
+    import json
+
+    from shared.audit.retained_delivery import RetainedEvidenceDelivery
+
+    db_path = tmp_path / f"gov-readback-{failure_mode}.sqlite3"
+    worm_dir = tmp_path / f"gov-readback-worm-{failure_mode}"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    app, bundle, sink = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        before = _snapshot_durable_tables(bundle.engine)
+        before_worm = set(sink._root.rglob("*.json"))
+        headers = _canonical_export_headers(tenant, idempotency_key=f"readback-{failure_mode}")
+        payload = _canonical_export_payload(decision, period_start, period_end)
+
+        fault_triggered = 0
+        stage_completed = False
+        readback_started = False
+
+        with monkeypatch.context() as mp:
+            original_stage = RetainedEvidenceDelivery.stage
+            original_get = bundle.evidence_store.get
+            original_get_event = bundle.audit_log.get_event
+
+            def tracked_stage(self: Any, record: Any) -> None:
+                nonlocal stage_completed
+                original_stage(self, record)
+                stage_completed = True
+
+            def wrapped_get(export_id: str) -> Any:
+                nonlocal fault_triggered, readback_started
+                readback_started = True
+                if failure_mode == "record_none":
+                    fault_triggered += 1
+                    return None
+                if failure_mode == "record_error":
+                    fault_triggered += 1
+                    raise RuntimeError("Injected readback failure")
+                return original_get(export_id)
+
+            def wrapped_get_event(event_id: str, *, tenant_id: str) -> Any:
+                nonlocal fault_triggered
+                if readback_started and failure_mode.startswith("event_"):
+                    fault_triggered += 1
+                    if failure_mode == "event_none":
+                        return None
+                    if failure_mode == "event_error":
+                        raise RuntimeError("Injected audit readback failure")
+                    event = original_get_event(event_id, tenant_id=tenant_id)
+                    assert event is not None
+                    return replace(event, resource="audit-evidence/mismatched")
+                return original_get_event(event_id, tenant_id=tenant_id)
+
+            mp.setattr(RetainedEvidenceDelivery, "stage", tracked_stage)
+            mp.setattr(bundle.evidence_store, "get", wrapped_get)
+            mp.setattr(bundle.audit_log, "get_event", wrapped_get_event)
+
+            with TestClient(app, raise_server_exceptions=False) as client:
+                failed = client.post(
+                    f"{BASE}/governance/evidence-package",
+                    headers=headers,
+                    json=payload,
+                )
+
+        assert stage_completed is True
+        assert fault_triggered == 1
+        assert failed.status_code == expected_status, failed.text
+        if expected_fragment:
+            assert expected_fragment in failed.text
+        assert _snapshot_durable_tables(bundle.engine) == before
+        added_worm = set(sink._root.rglob("*.json")) - before_worm
+        assert not any("retained" in str(p) for p in added_worm)
+        for worm_path in added_worm:
+            data = json.loads(worm_path.read_text())
+            assert data.get("event_type") not in {
+                "audit.evidence_export.v1",
+                "audit.evidence.retained_snapshot.v1",
+            }
+            assert data.get("action") != "export"
+
+        with TestClient(app) as client:
+            assert (
+                client.get(
+                    f"{BASE}/governance/snapshot", headers=headers
+                ).json()["evidencePackages"]
+                == []
+            )
+            assert (
+                client.get(
+                    f"{BASE}/governance/evidence-packages", headers=headers
+                ).json()["items"]
+                == []
+            )
+
+            # Retry with the exact same Idempotency-Key succeeds cleanly.
+            retried = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=headers,
+                json=payload,
+            )
+            assert retried.status_code == 200, retried.text
+            retry_body = retried.json()
+            assert retry_body.get("idempotentReplay") is None
+            assert retry_body["export"]["replayed"] is False
+            pkg = retry_body["package"]
+            assert len(bundle.evidence_store.list_all()) == 1
+            export_events = bundle.engine.query(
+                "SELECT event_id FROM durable_audit_events WHERE event_type = ?",
+                ("audit.evidence_export.v1",),
+            )
+            assert len(export_events) == 1
+            snap = client.get(f"{BASE}/governance/snapshot", headers=headers)
+            assert snap.status_code == 200, snap.text
+            assert [row["id"] for row in snap.json()["evidencePackages"]] == [pkg["id"]]
+            hist = client.get(f"{BASE}/governance/evidence-packages", headers=headers)
+            assert hist.status_code == 200, hist.text
+            assert [row["id"] for row in hist.json()["items"]] == [pkg["id"]]
+    finally:
+        bundle.engine.close()
+
+
+def test_canonical_governance_readback_surfaces_unavailable_when_delivered_worm_missing_while_isolating_unauthorized(
+    tmp_path: Path,
+) -> None:
+    from modules.opsboard.audit.application.evidence_general_factory import (
+        GeneralSiteScoreExportFactory,
+    )
+
+    db_path = tmp_path / "gov-worm-missing.sqlite3"
+    worm_dir = tmp_path / "gov-worm-missing-store"
+    seed_bundle, _seed_sink, tenant, decision, period_start, period_end = (
+        _seed_canonical_sitescore_decision(db_path, worm_dir)
+    )
+    seed_bundle.engine.close()
+
+    auth_headers = _canonical_export_headers(tenant, idempotency_key="idem-worm-1")
+
+    # Create and deliver two valid exports.
+    app1, bundle1, _sink1 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app1) as client:
+            first = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=auth_headers,
+                json=_canonical_export_payload(
+                    decision,
+                    period_start,
+                    period_end,
+                    reason="Delivered export one",
+                ),
+            )
+            assert first.status_code == 200, first.text
+            pkg1 = first.json()["package"]
+
+            second = client.post(
+                f"{BASE}/governance/evidence-package",
+                headers=_canonical_export_headers(
+                    tenant,
+                    idempotency_key="idem-worm-2",
+                    correlation_id="gov-export-corr-2",
+                ),
+                json=_canonical_export_payload(
+                    decision,
+                    period_start,
+                    period_end,
+                    reason="Delivered export two",
+                ),
+            )
+            assert second.status_code == 200, second.text
+            pkg2 = second.json()["package"]
+
+        factory = GeneralSiteScoreExportFactory(
+            bundle1,
+            audit_log=bundle1.audit_log,
+            evidence_store=bundle1.evidence_store,
+            queue=bundle1.job_queue,
+        )
+        delivery = factory(tenant).delivery
+        job1 = delivery.queue.get_by_idempotency_key(delivery._key(pkg1["id"]))
+        job2 = delivery.queue.get_by_idempotency_key(delivery._key(pkg2["id"]))
+        assert job1 is not None and job2 is not None
+        receipt1 = delivery.deliver(job1)
+        delivery.deliver(job2)
+    finally:
+        bundle1.engine.close()
+
+    # Restart #1: both delivered exports and linked audit rows read back cleanly.
+    app2, bundle2, _sink2 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        with TestClient(app2) as client:
+            snap_ok = client.get(f"{BASE}/governance/snapshot", headers=auth_headers)
+            assert snap_ok.status_code == 200, snap_ok.text
+            snap_data = snap_ok.json()
+            assert {row["id"] for row in snap_data["evidencePackages"]} == {
+                pkg1["id"],
+                pkg2["id"],
+            }
+            for row in snap_data["evidencePackages"]:
+                assert row["deliveryStatus"] == "delivered"
+                assert row["externalAcknowledged"] is True
+                assert row["downloadReady"] is True
+            linked_audit_ids = {
+                row["id"] for row in snap_data["auditRows"] if row.get("category") == "export"
+            }
+            assert {pkg1["auditEventId"], pkg2["auditEventId"]} <= linked_audit_ids
+
+            hist_ok = client.get(
+                f"{BASE}/governance/evidence-packages", headers=auth_headers
+            )
+            assert hist_ok.status_code == 200, hist_ok.text
+            assert hist_ok.json()["count"] == 2
+    finally:
+        bundle2.engine.close()
+
+    # Remove Export #1's external WORM object while leaving Export #2 intact.
+    missing_path = next(
+        p for p in worm_dir.rglob("*.json") if p.resolve().as_uri() == receipt1["object_uri"]
+    )
+    missing_path.unlink()
+
+    # Restart #2: authorized reads fail loudly with 503 instead of empty 200;
+    # unauthorized/foreign/narrowed callers stay isolated with empty 200.
+    app3, bundle3, _sink3 = _reopen_formal_governance_app(db_path, worm_dir)
+    try:
+        before = _snapshot_durable_tables(bundle3.engine)
+        with TestClient(app3) as client:
+            snap_err = client.get(f"{BASE}/governance/snapshot", headers=auth_headers)
+            assert snap_err.status_code == 503, snap_err.text
+            assert "retained_external_receipt_unavailable" in snap_err.text
+
+            hist_err = client.get(
+                f"{BASE}/governance/evidence-packages", headers=auth_headers
+            )
+            assert hist_err.status_code == 503, hist_err.text
+            assert "retained_external_receipt_unavailable" in hist_err.text
+
+            assert _snapshot_durable_tables(bundle3.engine) == before
+
+            isolated_callers = [
+                _canonical_export_headers(
+                    tenant,
+                    subject_id="independent-exporter",
+                    roles="operations_manager,site_reviewer",
+                    extra={"X-Operator-Role": "ops-lead"},
+                ),
+                _canonical_export_headers(
+                    tenant,
+                    subject_id="independent-exporter",
+                    roles="auditor",
+                    extra={"X-Operator-Role": "pm-audit"},
+                ),
+                _canonical_export_headers(
+                    "foreign-tenant-b",
+                    subject_id="independent-exporter",
+                ),
+                _canonical_export_headers(
+                    tenant,
+                    subject_id="another-exporter",
+                ),
+                _canonical_export_headers(
+                    tenant,
+                    subject_id="independent-exporter",
+                    extra={"X-Heat-Zone-Ids": "foreign-zone"},
+                ),
+            ]
+            for isolated in isolated_callers:
+                s_resp = client.get(f"{BASE}/governance/snapshot", headers=isolated)
+                assert s_resp.status_code == 200, s_resp.text
+                assert s_resp.json()["evidencePackages"] == []
+                assert pkg1["id"] not in s_resp.text
+                assert pkg2["id"] not in s_resp.text
+                assert "retained_external_receipt_unavailable" not in s_resp.text
+
+                h_resp = client.get(
+                    f"{BASE}/governance/evidence-packages", headers=isolated
+                )
+                assert h_resp.status_code == 200, h_resp.text
+                assert h_resp.json()["items"] == []
+                assert pkg1["id"] not in h_resp.text
+                assert pkg2["id"] not in h_resp.text
+                assert "retained_external_receipt_unavailable" not in h_resp.text
+    finally:
+        bundle3.engine.close()

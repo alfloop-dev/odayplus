@@ -159,9 +159,32 @@ def _parse_canonical_window(date_from: str, date_to: str) -> tuple[datetime, dat
     return start, end
 
 
+def _retained_export_audit_matches(record: Any, event: Any, principal: Any) -> bool:
+    """Verify immutable audit-event correlation binding for a retained export."""
+    if record is None or event is None:
+        return False
+    metadata = getattr(event, "metadata", None)
+    if not isinstance(metadata, dict):
+        return False
+    return (
+        event.event_id == record.audit_event_id
+        and event.event_type == "audit.evidence_export.v1"
+        and event.action == "export"
+        and event.actor == principal.subject_id
+        and event.actor == record.requested_by
+        and event.resource == f"audit-evidence/{record.export_id}"
+        and event.correlation_id == record.correlation_id
+        and metadata.get("tenant_id") == principal.tenant_id
+        and metadata.get("decision_id") == record.program_id
+        and metadata.get("bundle_checksum") == record.bundle_checksum
+    )
+
+
 def _extract_retained_metadata(record: Any, event: Any) -> dict[str, Any]:
     """Extract safe canonical metadata from active or purged retained evidence."""
-    meta = dict(getattr(event, "metadata", None) or {}) if event is not None else {}
+    if event is None:
+        raise ValueError("retained export audit event is required")
+    meta = dict(getattr(event, "metadata", None) or {})
     sections: list[str] = []
     decision_version: int | None = None
     source_digest: str | None = meta.get("source_digest") if isinstance(meta.get("source_digest"), str) else None
@@ -449,7 +472,10 @@ class GovernanceService:
             SiteScoreEvidenceDenied,
             SiteScoreEvidenceUnavailable,
         )
+        from shared.audit.integrity import AuditIntegrityError
+        from shared.audit.persistence import EvidenceIntegrityError
         from shared.auth import Action, Principal, rbac_allows
+        from shared.jobs.queue import NonRetryableJobError
 
         if not self._require_canonical or self._canonical_evidence_export_provider is None:
             return [], []
@@ -471,23 +497,44 @@ class GovernanceService:
             return [], []
         try:
             retained_service = self._resolve_canonical_evidence_export()
-            summaries = GeneralSiteScoreRetainedReader(retained_service).history(principal)
-        except (SiteScoreEvidenceDenied, SiteScoreEvidenceUnavailable):
+        except SiteScoreEvidenceDenied:
             return [], []
+        except SiteScoreEvidenceUnavailable as exc:
+            raise GovernanceExportUnavailable(str(exc)) from exc
+
         packages: list[dict[str, Any]] = []
         audit_rows: list[dict[str, Any]] = []
-        for summary in reversed(summaries):
-            record = retained_service.delivery.evidence_store.get(summary["export_id"])
-            if record is None:
-                continue
-            event = retained_service.delivery.audit_log.get_event(
-                record.audit_event_id,
-                tenant_id=principal.tenant_id,
-            )
-            if event is None:
-                continue
-            packages.append(_canonical_evidence_history_row(record, event, summary))
-            audit_rows.append(_canonical_evidence_audit_row(record, event))
+        try:
+            with retained_service.engine.transaction():
+                summaries = GeneralSiteScoreRetainedReader(retained_service).history(principal)
+                for summary in reversed(summaries):
+                    record = retained_service.delivery.evidence_store.get(summary["export_id"])
+                    if record is None:
+                        raise GovernanceExportUnavailable(
+                            "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_record_unavailable"
+                        )
+                    event = retained_service.delivery.audit_log.get_event(
+                        record.audit_event_id,
+                        tenant_id=principal.tenant_id,
+                    )
+                    if not _retained_export_audit_matches(record, event, principal):
+                        raise GovernanceExportUnavailable(
+                            "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_audit_event_unavailable"
+                        )
+                    packages.append(_canonical_evidence_history_row(record, event, summary))
+                    audit_rows.append(_canonical_evidence_audit_row(record, event))
+        except SiteScoreEvidenceDenied:
+            return [], []
+        except SiteScoreEvidenceUnavailable as exc:
+            raise GovernanceExportUnavailable(str(exc)) from exc
+        except NonRetryableJobError as exc:
+            raise GovernanceExportUnavailable(
+                "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_external_receipt_unavailable"
+            ) from exc
+        except (EvidenceIntegrityError, AuditIntegrityError) as exc:
+            raise GovernanceExportUnavailable(
+                "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_integrity_unavailable"
+            ) from exc
         return packages, audit_rows
 
     def snapshot(
@@ -1214,7 +1261,8 @@ class GovernanceService:
             SiteScoreEvidenceUnavailable,
         )
         from shared.api.idempotency import IdempotencyConflictError
-        from shared.audit.persistence import resolve_retention_policy
+        from shared.audit.integrity import AuditIntegrityError
+        from shared.audit.persistence import EvidenceIntegrityError, resolve_retention_policy
         from shared.auth import Action, Principal, rbac_allows
 
         # 1. Governed export provider must be wired.
@@ -1340,43 +1388,56 @@ class GovernanceService:
         except SiteScoreEvidenceUnavailable as exc:
             raise GovernanceExportUnavailable(str(exc)) from exc
 
-        # 6. Execute single atomic retained export (record + audit + intent + job + receipt).
-        try:
-            retained = retained_service.export(
-                principal,
-                selection,
-                idempotency_key=idempotency_key.strip(),
-                correlation_id=correlation_id.strip(),
-                expected_document_sha256=expected_document_sha256,
-            )
-        except IdempotencyConflictError as exc:
-            raise GovernanceConflict("IDEMPOTENCY_CONFLICT") from exc
-        except SiteScoreEvidenceDenied as exc:
-            if str(exc) == "CANONICAL_EVIDENCE_PERIOD_DENIED":
+        # 6. Execute export, readback, event correlation check, and response
+        # assembly inside one transaction so any post-write failure rolls back
+        # every durable write and receipt atomically.
+        with retained_service.engine.transaction():
+            try:
+                retained = retained_service.export(
+                    principal,
+                    selection,
+                    idempotency_key=idempotency_key.strip(),
+                    correlation_id=correlation_id.strip(),
+                    expected_document_sha256=expected_document_sha256,
+                )
+            except IdempotencyConflictError as exc:
+                raise GovernanceConflict("IDEMPOTENCY_CONFLICT") from exc
+            except SiteScoreEvidenceDenied as exc:
+                if str(exc) == "CANONICAL_EVIDENCE_PERIOD_DENIED":
+                    raise GovernancePolicyError(str(exc)) from exc
+                raise GovernanceNotFound("retained evidence source not available") from exc
+            except SiteScoreEvidenceUnavailable as exc:
+                raise GovernanceExportUnavailable(str(exc)) from exc
+            except ValueError as exc:
                 raise GovernancePolicyError(str(exc)) from exc
-            raise GovernanceNotFound("retained evidence source not available") from exc
-        except SiteScoreEvidenceUnavailable as exc:
-            raise GovernanceExportUnavailable(str(exc)) from exc
-        except ValueError as exc:
-            raise GovernancePolicyError(str(exc)) from exc
 
-        # 7. Read back committed facts from the retained store and audit log.
-        record = retained_service.delivery.evidence_store.get(retained["export_id"])
-        if record is None:
-            raise GovernanceExportUnavailable(
-                "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_record_unavailable"
-            )
-        event = retained_service.delivery.audit_log.get_event(
-            record.audit_event_id,
-            tenant_id=principal.tenant_id,
-        )
-        result = {
-            "package": _canonical_export_package_record(record, event, retained, role=role),
-            "export": dict(retained),
-            "correlation_id": record.correlation_id,
-        }
-        if retained["replayed"]:
-            result["idempotentReplay"] = True
+            try:
+                record = retained_service.delivery.evidence_store.get(retained["export_id"])
+                if record is None or record.export_id != retained["export_id"]:
+                    raise GovernanceExportUnavailable(
+                        "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_record_unavailable"
+                    )
+                event = retained_service.delivery.audit_log.get_event(
+                    record.audit_event_id,
+                    tenant_id=principal.tenant_id,
+                )
+            except (EvidenceIntegrityError, AuditIntegrityError) as exc:
+                raise GovernanceExportUnavailable(
+                    "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_integrity_unavailable"
+                ) from exc
+            if not _retained_export_audit_matches(record, event, principal):
+                raise GovernanceExportUnavailable(
+                    "CANONICAL_EVIDENCE_INPUT_REQUIRED:retained_audit_event_unavailable"
+                )
+            result = {
+                "package": _canonical_export_package_record(
+                    record, event, retained, role=role
+                ),
+                "export": dict(retained),
+                "correlation_id": record.correlation_id,
+            }
+            if retained["replayed"]:
+                result["idempotentReplay"] = True
         return result
 
     def export_evidence_package(
