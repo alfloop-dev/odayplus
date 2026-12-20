@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page } from "@playwright/test";
 import { test, loginNativeSession, nativeBrowserInput, submitNativeURL } from "./_intakeScorePg";
 import { openOperatorWorkspace } from "./_operatorPersona";
@@ -8,6 +9,10 @@ import type { OperatorHeatZone } from "../../apps/web/features/operator/types";
  * ODP-UI-AUDIT-20261008, F01-F06 / F10). The header must not change with the
  * mounted workspace or data state, must keep the Package 10 sizes, and must
  * not widen the document at any breakpoint edge.
+ *
+ * ODP-P10-REMOTE-VISUAL-APPROVAL-001-DEV-2 reconnects here for the parent
+ * ODP-P10-REMOTE-VISUAL-APPROVAL-001 remote re-check; these synthetic local
+ * browser results are not remote operations evidence or human visual approval.
  */
 const WORKSPACES = ["today", "store", "growth", "network", "govern"] as const;
 const WIDTHS = [390, 1024, 1240, 1241, 1279, 1280, 1440, 1920] as const;
@@ -81,6 +86,26 @@ async function measureHeader(page: Page): Promise<HeaderGeometry> {
   return (await page.evaluate(measureHeaderInDocument, false)).current;
 }
 
+// Shared measurement for keyboard focus at the page top and after scrolling.
+// Self-contained because Playwright serializes it into the browser.
+function measureWorkspaceFocusInDocument(element: Element) {
+  const box = element.getBoundingClientRect();
+  const scroller = element.closest("nav")!;
+  const navBox = scroller.getBoundingClientRect();
+  const clip = { left: Math.max(0, navBox.left), top: Math.max(0, navBox.top),
+    right: Math.min(innerWidth, navBox.right), bottom: Math.min(innerHeight, navBox.bottom) };
+  const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+  return {
+    text: element.textContent, scrollLeft: scroller.scrollLeft, scrollY: window.scrollY,
+    headerTop: element.closest("header")!.getBoundingClientRect().top,
+    rootPadding: getComputedStyle(document.documentElement).scrollPaddingTop,
+    box: { left: box.left, right: box.right, top: box.top, bottom: box.bottom }, clip,
+    fullyVisible: box.width > 0 && box.height > 0 && box.left >= clip.left - 0.5
+      && box.right <= clip.right + 0.5 && box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5,
+    centerHit: hit === element || element.contains(hit),
+  };
+}
+
 async function openWorkspace(page: Page, workspace: string) {
   await openOperatorWorkspace(page, workspace);
   await expect(page.getByTestId("operator-topbar-inner")).toBeVisible();
@@ -92,7 +117,188 @@ test.describe.configure({ timeout: 120_000 });
 
 test.describe("Operator shared header layout", () => {
   for (const width of [390, 1024, 1440]) {
+    // Keep the canonical case name/count: keyboard and search assertions extend
+    // these existing three-width cases rather than adding a second inventory.
     test(`Today long ingestion identifiers and human titles remain readable at ${width}px`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 900 });
+      // Match the retained shell-today synthetic operations principal instead
+      // of the default multi-role QA principal, which legitimately grants all tabs.
+      await page.setExtraHTTPHeaders({ "x-subject-id": "operator-ops-lead", "x-roles": "operations_manager",
+        "x-operator-role": "ops-lead", "x-tenant-id": "tenant-a" });
+      await openWorkspace(page, "today");
+      await expect(page.getByTestId("operator-envelope-source")).toHaveText("operator-shell-api-envelope", { timeout: 30_000 });
+      const nav = page.getByRole("navigation", { name: "Operator workspaces" });
+      const buttons = nav.getByRole("button");
+      // The existing synthetic ops-lead entry has both allowed and locked tabs.
+      // Do not derive expected grants from aria-disabled (the value under test).
+      const expected = [
+        { id: "today", name: "今日工作 Today", locked: false },
+        { id: "store", name: "門市營運 Store Ops", locked: false },
+        { id: "growth", name: "營收成長 Growth", locked: false },
+        { id: "network", name: "展店與店網 Network", locked: true },
+        { id: "govern", name: "治理稽核 Govern", locked: false },
+      ];
+      await expect(buttons).toHaveCount(expected.length);
+      for (const [index, workspace] of expected.entries()) {
+        await expect(buttons.nth(index)).toHaveAccessibleName(workspace.name);
+        await expect(buttons.nth(index)).toHaveAttribute("aria-disabled", String(workspace.locked));
+      }
+      // Real content supplies vertical scroll space; focus in the sticky nav
+      // must reveal each tab without moving the document at all three widths.
+      await page.setViewportSize({ width, height: 360 });
+      await page.evaluate(() => document.fonts.ready);
+      await page.getByRole("textbox", { name: "Global search" }).evaluate((input) => {
+        (input as HTMLInputElement).focus({ preventScroll: true });
+        window.scrollTo({ top: 200, behavior: "instant" });
+      });
+      const scrollY = await page.evaluate(() => window.scrollY);
+      await testInfo.attach(`sticky-workspace-start-${width}.json`, {
+        body: JSON.stringify(await nav.evaluate((element) => ({ scrollY: window.scrollY,
+          navTop: element.getBoundingClientRect().top,
+          headerTop: element.closest("header")!.getBoundingClientRect().top }))), contentType: "application/json",
+      });
+      expect(scrollY, "test requires a genuinely scrolled document").toBeGreaterThan(0);
+      const entryURL = page.url();
+      const scrollPositions = [];
+      // Reverse through every tab, then forward to search, without activation.
+      for (const [key, indices] of [
+        ["Shift+Tab", [4, 3, 2, 1, 0]], ["Tab", [1, 2, 3, 4]],
+      ] as const) {
+        for (const index of indices) {
+          await page.keyboard.press(key);
+          await expect(buttons.nth(index)).toBeFocused();
+          // Wait for browser rendering/native scrolling, not a fixed sleep.
+          const position = await page.evaluate(() => new Promise<number>((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.scrollY)));
+          }));
+          const geometry = await buttons.nth(index).evaluate(measureWorkspaceFocusInDocument);
+          scrollPositions.push({ key, index, scrollY: position, geometry });
+          await testInfo.attach(`sticky-workspace-focus-${width}.json`, {
+            body: JSON.stringify({ start: scrollY, scrollPositions }, null, 2), contentType: "application/json",
+          });
+          expect(position, `${key} to ${expected[index].id} must preserve document scroll`).toBe(scrollY);
+          expect(geometry, "scrolled sticky focus must remain visible and hit-testable")
+            .toMatchObject({ fullyVisible: true, centerHit: true, headerTop: 0 });
+          expect(page.url()).toBe(entryURL);
+          await expect(nav.locator('[aria-current="page"]')).toHaveAccessibleName(expected[0].name);
+        }
+      }
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+      const initial = await nav.evaluate((element) => ({
+        clientWidth: element.clientWidth, scrollWidth: element.scrollWidth,
+        scrollLeft: element.scrollLeft, overflowX: getComputedStyle(element).overflowX,
+      }));
+      // Enter through the real tab order, not locator.focus(), click() or
+      // scrollIntoView() on a nav button: those can conceal broken keyboard reachability.
+      await page.getByRole("textbox", { name: "Global search" }).focus();
+      for (let index = 0; index < expected.length; index++) await page.keyboard.press("Shift+Tab");
+      expect(page.url(), "focus alone must not select a workspace").toBe(entryURL);
+      await expect(nav.locator('[aria-current="page"]')).toHaveAccessibleName(expected[0].name);
+      const focused = [];
+      for (const [index, workspace] of expected.entries()) {
+        const button = buttons.nth(index);
+        await expect(button).toBeFocused();
+        const measure = () => button.evaluate(measureWorkspaceFocusInDocument);
+        // Native focus scrolling can settle after the key event. Poll geometry,
+        // never scroll it ourselves or classify intentional initial clipping as a defect.
+        try {
+          await expect.poll(measure, { message: `${workspace.id} focused box inside nav/viewport and centre hit` })
+            .toMatchObject({ fullyVisible: true, centerHit: true });
+        } finally {
+          focused.push(await measure());
+          await testInfo.attach(`workspace-focus-${workspace.id}-${width}.json`, {
+            body: JSON.stringify({ initial, focused }, null, 2), contentType: "application/json",
+          });
+          if (index === expected.length - 1) await testInfo.attach(`workspace-focused-last-tab-${width}`, {
+            body: await page.screenshot(), contentType: "image/png",
+          });
+        }
+        const before = page.url();
+        const current = await nav.locator('[aria-current="page"]').textContent();
+        for (const key of ["Enter", "Space"]) {
+          await page.keyboard.press(key);
+          if (workspace.locked) {
+            await expect(page.getByText(`營運主管 暫無 ${workspace.name.split(" ")[0]} 權限`, { exact: true })).toBeVisible();
+            expect(page.url()).toBe(before);
+            await expect(nav.locator('[aria-current="page"]')).toHaveText(current!);
+            expect(await page.evaluate(() => sessionStorage.getItem("oday.operator.workspace")))
+              .toBe(new URL(before).searchParams.get("ws"));
+          } else {
+            await expect(button).toHaveAttribute("aria-current", "page");
+            await expect(page).toHaveURL(new RegExp(`[?&]ws=${workspace.id}(?:&|$)`));
+          }
+          await expect(button).toBeFocused();
+        }
+        if (index < expected.length - 1) {
+          const selectedURL = page.url();
+          const selectedName = await nav.locator('[aria-current="page"]').textContent();
+          await page.keyboard.press("Tab");
+          expect(page.url(), "Tab must move focus without opening a workspace").toBe(selectedURL);
+          await expect(nav.locator('[aria-current="page"]')).toHaveText(selectedName!);
+        }
+      }
+      // Initial clipping on a phone is intentional; the last tab must become
+      // visible and hit-testable after native focus scrolling, and must open.
+      await expect(buttons.last()).toBeFocused();
+      await expect(page.getByTestId("governance-workspace")).toBeVisible();
+      expect((await measureHeader(page)).docScrollWidth).toBeLessThanOrEqual(width);
+      await testInfo.attach(`workspace-keyboard-${width}.json`, {
+        body: JSON.stringify({ initial, focused }, null, 2), contentType: "application/json",
+      });
+      await testInfo.attach(`workspace-last-tab-${width}`, {
+        body: await page.screenshot(), contentType: "image/png",
+      });
+
+      // Search focus and accessible header names use the same real shell.
+      await page.setViewportSize({ width, height: 900 });
+      await openWorkspace(page, "today");
+      await expect(page.getByTestId("operator-envelope-source")).toHaveText("operator-shell-api-envelope", { timeout: 30_000 });
+      const search = page.getByRole("textbox", { name: "Global search" });
+      const frameStyle = () => search.evaluate((input) => {
+        const frame = input.parentElement!;
+        const style = getComputedStyle(frame);
+        return { focusWithin: frame.matches(":focus-within"), borderColor: style.borderTopColor,
+          borderStyle: style.borderTopStyle, borderWidth: style.borderTopWidth, boxShadow: style.boxShadow };
+      });
+      const before = await frameStyle();
+      await search.focus();
+      await expect(search).toBeFocused();
+      const during = await frameStyle();
+      expect(before.focusWithin).toBe(false);
+      expect(during.focusWithin).toBe(true);
+      expect(during.borderStyle).toBe("solid");
+      expect(parseFloat(during.borderWidth)).toBeGreaterThan(0);
+      expect(during.borderColor).not.toBe(before.borderColor);
+      expect(during.boxShadow).not.toBe(before.boxShadow);
+      expect(during.boxShadow).not.toBe("none");
+      await testInfo.attach(`global-search-focused-${width}`, {
+        body: await page.screenshot(), contentType: "image/png",
+      });
+      // Tab enters the shortcut inside the same frame; only leaving the whole
+      // frame should remove focus-within, not merely blurring the input.
+      await page.keyboard.press("Tab");
+      await expect(page.getByTestId("operator-command-trigger")).toBeFocused();
+      expect(await frameStyle()).toEqual(during);
+      await page.keyboard.press("Tab");
+      await expect(page.getByTestId("operator-notification-button")).toBeFocused();
+      expect(await frameStyle()).toEqual(before);
+      const header = page.locator('[data-screen-label="Top Navigation"]');
+      for (const button of await header.getByRole("button").all()) {
+        if (await button.isVisible()) await expect(button).toHaveAccessibleName(/\S/);
+      }
+      // Keep document-wide button-name diagnostics so any out-of-header
+      // finding retains an exact DOM target instead of being attributed to the shell.
+      const names = await new AxeBuilder({ page }).withRules(["button-name"]).analyze();
+      await testInfo.attach(`header-focus-and-button-names-${width}.json`, {
+        body: JSON.stringify({ before, during, after: await frameStyle(), violations: names.violations }, null, 2),
+        contentType: "application/json",
+      });
+      const headerNames = await new AxeBuilder({ page }).include('[data-screen-label="Top Navigation"]')
+        .withRules(["button-name"]).analyze();
+      expect(headerNames.violations).toEqual([]);
+
+      // Retain the original long-identifier/readability assertions.
       // Sanitized identifiers from the predecessor authenticated Today readback.
       // Offline response substitution exercises the actual React/CSS, not live
       // acceptance, business data mutation or a DOM/prototype layout surrogate.
@@ -218,7 +424,16 @@ test.describe("Operator shared header layout", () => {
       await openWorkspace(page, "network");
       await page.evaluate(() => document.fonts.ready);
       const radarTab = page.getByTestId("network-tab-1");
-      await expect(radarTab).toBeVisible();
+      // The deferred Network owner may still show its loading status after
+      // the shared header is ready. Keep every geometry/click assertion below.
+      await expect(radarTab).toBeVisible({ timeout: 30_000 });
+      // Leaving sticky-header focus must restore the content inset. Keep both
+      // native content focus and anchor scrolling clear of the responsive bar.
+      await page.getByRole("textbox", { name: "Global search" }).focus();
+      expect(await page.evaluate(() => getComputedStyle(document.documentElement).scrollPaddingTop)).toBe("0px");
+      await radarTab.focus();
+      expect(await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)))
+        .toBeGreaterThan(0);
       await radarTab.evaluate((element) => element.scrollIntoView({ block: "start", behavior: "instant" }));
       const scrolled = await radarTab.evaluate((element) => ({
         controlTop: element.getBoundingClientRect().top,

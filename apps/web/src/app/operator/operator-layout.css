@@ -4,6 +4,14 @@ html:has([data-testid="operator-console"]) {
   scroll-padding-top: calc(var(--operator-sticky-header-height, var(--operator-header-before-hydration)) + 12px);
 }
 
+/* Header controls are already visible in the sticky bar. Applying the
+ * content inset to native focus scrolling would pull a scrolled document
+ * back towards the top, including when tabbing into the horizontal nav.
+ * Keep the inset for all content focus/anchor targets below the header. */
+html:has([data-screen-label="Top Navigation"] :focus) {
+  scroll-padding-top: 0px;
+}
+
 /* Server-rendered controls can receive native focus before React measures
  * the header. Match its responsive rows until the measured value is ready. */
 @media (max-width: 1240px) {
@@ -55,7 +63,9 @@ body:has(.operatorIntakeDetailOpen) {
   html {
     min-width: 100% !important;
     max-width: 100vw !important;
-    overflow-x: hidden !important;
+    /* Clip page overflow without making body a scroll container that
+     * captures the sticky header and lets it scroll out of the viewport. */
+    overflow-x: clip !important;
   }
 }
 

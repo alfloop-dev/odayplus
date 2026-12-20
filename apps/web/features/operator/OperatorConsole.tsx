@@ -1432,6 +1432,17 @@ export function OperatorConsole({
                   ].join(" ")}
                   key={workspace.id}
                   onClick={() => handleWorkspaceClick(workspaceId)}
+                  onFocus={(event) => {
+                    // Reveal the whole focused tab only within its horizontal
+                    // nav. scrollIntoView also scrolls the document ancestors,
+                    // jumping a scrolled page beneath this sticky header.
+                    const button = event.currentTarget;
+                    const nav = button.parentElement!;
+                    const box = button.getBoundingClientRect();
+                    const clip = nav.getBoundingClientRect();
+                    nav.scrollLeft += Math.min(0, box.left - clip.left)
+                      + Math.max(0, box.right - clip.right);
+                  }}
                   title={isLocked ? `${activeRole.label} locked` : workspace.description}
                   type="button"
                 >
