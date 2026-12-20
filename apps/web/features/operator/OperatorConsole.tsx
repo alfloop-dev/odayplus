@@ -1433,9 +1433,16 @@ export function OperatorConsole({
                   key={workspace.id}
                   onClick={() => handleWorkspaceClick(workspaceId)}
                   onFocus={(event) => {
-                    // Native focus can leave half a tab clipped when its centre
-                    // is already inside the nav. Reveal it without selecting it.
-                    event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+                    // Reveal the whole focused tab only within its horizontal
+                    // nav. scrollIntoView also scrolls the document ancestors,
+                    // jumping a scrolled page beneath this sticky header.
+                    const button = event.currentTarget;
+                    const nav = button.parentElement!;
+                    const box = button.getBoundingClientRect();
+                    const clip = nav.getBoundingClientRect();
+                    const left = box.left < clip.left ? box.left - clip.left
+                      : box.right > clip.right ? box.right - clip.right : 0;
+                    nav.scrollBy({ left, behavior: "instant" });
                   }}
                   title={isLocked ? `${activeRole.label} locked` : workspace.description}
                   type="button"

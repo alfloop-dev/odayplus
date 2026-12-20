@@ -97,7 +97,9 @@ test.describe.configure({ timeout: 120_000 });
 
 test.describe("Operator shared header layout", () => {
   for (const width of [390, 1024, 1440]) {
-    test(`keyboard reaches every workspace without opening locked workspaces at ${width}px`, async ({ page }, testInfo) => {
+    // Keep the canonical case name/count: keyboard and search assertions extend
+    // these existing three-width cases rather than adding a second inventory.
+    test(`Today long ingestion identifiers and human titles remain readable at ${width}px`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: 900 });
       // Match the retained shell-today synthetic operations principal instead
       // of the default multi-role QA principal, which legitimately grants all tabs.
@@ -121,13 +123,60 @@ test.describe("Operator shared header layout", () => {
         await expect(buttons.nth(index)).toHaveAccessibleName(workspace.name);
         await expect(buttons.nth(index)).toHaveAttribute("aria-disabled", String(workspace.locked));
       }
+      // Real content supplies vertical scroll space; focus in the sticky nav
+      // must reveal each tab without moving the document at all three widths.
+      await page.setViewportSize({ width, height: 360 });
+      await page.evaluate(() => document.fonts.ready);
+      await page.getByRole("textbox", { name: "Global search" }).evaluate((input) => {
+        (input as HTMLInputElement).focus({ preventScroll: true });
+        window.scrollTo({ top: 200, behavior: "instant" });
+      });
+      const scrollY = await page.evaluate(() => window.scrollY);
+      await testInfo.attach(`sticky-workspace-start-${width}.json`, {
+        body: JSON.stringify(await nav.evaluate((element) => ({ scrollY: window.scrollY,
+          navTop: element.getBoundingClientRect().top,
+          headerTop: element.closest("header")!.getBoundingClientRect().top }))), contentType: "application/json",
+      });
+      expect(scrollY, "test requires a genuinely scrolled document").toBeGreaterThan(0);
+      const entryURL = page.url();
+      const scrollPositions = [];
+      // Reverse through every tab, then forward to search, without activation.
+      for (const [key, indices] of [
+        ["Shift+Tab", [4, 3, 2, 1, 0]], ["Tab", [1, 2, 3, 4]],
+      ] as const) {
+        for (const index of indices) {
+          await page.keyboard.press(key);
+          await expect(buttons.nth(index)).toBeFocused();
+          // Wait for browser rendering/native scrolling, not a fixed sleep.
+          const position = await page.evaluate(() => new Promise<number>((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.scrollY)));
+          }));
+          scrollPositions.push({ key, index, scrollY: position, geometry: await buttons.nth(index).evaluate((button) => {
+            const nav = button.parentElement!;
+            const box = (element: Element) => {
+              const rect = element.getBoundingClientRect();
+              return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right };
+            };
+            return { button: box(button), nav: box(nav), navScrollTop: nav.scrollTop, navScrollLeft: nav.scrollLeft,
+              rootPadding: getComputedStyle(document.documentElement).scrollPaddingTop,
+              margin: getComputedStyle(button).scrollMarginTop };
+          }) });
+          await testInfo.attach(`sticky-workspace-focus-${width}.json`, {
+            body: JSON.stringify({ start: scrollY, scrollPositions }, null, 2), contentType: "application/json",
+          });
+          expect(position, `${key} to ${expected[index].id} must preserve document scroll`).toBe(scrollY);
+          expect(page.url()).toBe(entryURL);
+          await expect(nav.locator('[aria-current="page"]')).toHaveAccessibleName(expected[0].name);
+        }
+      }
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
       const initial = await nav.evaluate((element) => ({
         clientWidth: element.clientWidth, scrollWidth: element.scrollWidth,
         scrollLeft: element.scrollLeft, overflowX: getComputedStyle(element).overflowX,
       }));
       // Enter through the real tab order, not locator.focus(), click() or
       // scrollIntoView() on a nav button: those can conceal broken keyboard reachability.
-      const entryURL = page.url();
       await page.getByRole("textbox", { name: "Global search" }).focus();
       for (let index = 0; index < expected.length; index++) await page.keyboard.press("Shift+Tab");
       expect(page.url(), "focus alone must not select a workspace").toBe(entryURL);
@@ -201,9 +250,8 @@ test.describe("Operator shared header layout", () => {
       await testInfo.attach(`workspace-last-tab-${width}`, {
         body: await page.screenshot(), contentType: "image/png",
       });
-    });
 
-    test(`Global search focus changes its visible frame and header buttons are named at ${width}px`, async ({ page }, testInfo) => {
+      // Search focus and accessible header names use the same real shell.
       await page.setViewportSize({ width, height: 900 });
       await openWorkspace(page, "today");
       await expect(page.getByTestId("operator-envelope-source")).toHaveText("operator-shell-api-envelope", { timeout: 30_000 });
@@ -250,9 +298,8 @@ test.describe("Operator shared header layout", () => {
       const headerNames = await new AxeBuilder({ page }).include('[data-screen-label="Top Navigation"]')
         .withRules(["button-name"]).analyze();
       expect(headerNames.violations).toEqual([]);
-    });
 
-    test(`Today long ingestion identifiers and human titles remain readable at ${width}px`, async ({ page }, testInfo) => {
+      // Retain the original long-identifier/readability assertions.
       // Sanitized identifiers from the predecessor authenticated Today readback.
       // Offline response substitution exercises the actual React/CSS, not live
       // acceptance, business data mutation or a DOM/prototype layout surrogate.
