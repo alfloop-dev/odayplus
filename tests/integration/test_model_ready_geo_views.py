@@ -100,6 +100,90 @@ class _PsycopgInstallationClient:
         )
 
 
+@pytest.fixture
+def inventory_source(intake_blank_db, request):
+    """Isolated relation/contract inputs for the existing inventory, never DEV data."""
+    spec = MODEL_SPECS[getattr(request, "param", "forecastops")]
+
+    class RecordingClient(_PsycopgInstallationClient):
+        def __init__(self, connection):
+            super().__init__(connection)
+            self.stats_calls = []
+
+        def query_one(self, sql, params=()):
+            if sql.startswith("WITH "):
+                self.stats_calls.append((sql, params))
+            return super().query_one(sql, params)
+
+    with intake_blank_db.connect() as connection:
+        client = RecordingClient(connection)
+        client.execute("CREATE SCHEMA model_ready")
+        client.execute(
+            "CREATE TABLE model_ready.view_contracts (relation_name text, view_version text, "
+            "contract_state text, training_enabled boolean, blocked_reason text, installer_sha256 text)"
+        )
+        client.execute(
+            "INSERT INTO model_ready.view_contracts VALUES (?, ?, 'ACTIVE', true, NULL, ?)",
+            (spec.relation, spec.expected_view_version, "a" * 64),
+        )
+        types = {
+            spec.temporal_column: "timestamptz",
+            spec.label_column: "numeric",
+            "is_training_eligible": "boolean",
+            "source_snapshot_ids": "text[]",
+        }
+        columns = ", ".join(f"{name} {types.get(name, 'text')}" for name in spec.required_columns)
+        client.execute(f"CREATE TABLE {spec.relation} ({columns})")
+
+        def seed(*rows):
+            for index, overrides in enumerate(rows):
+                values = {
+                    "view_name": spec.relation.split(".")[1],
+                    "view_version": spec.expected_view_version,
+                    "entity_id": f"entity-{index:03d}",
+                    spec.temporal_column: _at(ORIGIN + timedelta(days=index), 0),
+                    "is_training_eligible": True,
+                    spec.label_column: 100,
+                    "source_snapshot_ids": ["shared", f"snapshot-{index}"],
+                    **({"tenant_id": f"tenant-{index % 2}"} if "tenant_id" in spec.required_columns else {}),
+                    **overrides,
+                }
+                client.execute(
+                    f"INSERT INTO {spec.relation} ({', '.join(values)}) "
+                    f"VALUES ({', '.join('?' for _ in values)})",
+                    tuple(values.values()),
+                )
+
+        yield spec, client, seed
+
+
+@pytest.mark.parametrize("inventory_source", tuple(MODEL_SPECS), indirect=True)
+def test_inventory_distinguishes_empty_ineligible_and_missing_labels(inventory_source) -> None:
+    spec, client, seed = inventory_source
+    source = PostgresModelReadySource(client)
+    # Wrong version and wrong view must not enter even the denominator.
+    seed({"view_version": "other-version"}, {"view_name": "other_view"})
+    empty = source.inventory(spec)
+    seed({"is_training_eligible": False}, {"is_training_eligible": None})
+    excluded = source.inventory(spec)
+    seed({spec.label_column: None})
+    unlabeled = source.inventory(spec)
+
+    assert empty.eligible_row_count == excluded.eligible_row_count == 0
+    assert [item.total_row_count for item in (empty, excluded, unlabeled)] == [0, 2, 3]
+    assert [item.eligible_row_count for item in (empty, excluded, unlabeled)] == [0, 0, 1]
+    assert [item.eligible_unlabeled_row_count for item in (empty, excluded, unlabeled)] == [0, 0, 1]
+    for item in (empty, excluded, unlabeled):
+        assert not item.ready
+        assert item.labeled_row_count == 0
+        assert item.total_row_count == (
+            item.eligible_row_count + item.ineligible_row_count + item.unknown_eligibility_row_count
+        )
+        assert item.eligible_row_count == item.labeled_row_count + item.eligible_unlabeled_row_count
+    assert excluded.ineligible_row_count == excluded.unknown_eligibility_row_count == 1
+    assert len(client.stats_calls) == 3
+
+
 def _install_minimal_authoritative_schema(connection) -> None:
     connection.execute(
         """
