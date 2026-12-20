@@ -13881,6 +13881,7 @@ class ActorCommandMutationGuardTests(unittest.TestCase):
         "start": [TASK_ID, "starting"],
         "progress": [TASK_ID, "still going"],
         "note": [TASK_ID, "a note"],
+        "verify_automated": [TASK_ID, "tier1", "receipts/visual.json", "automated verification passed"],
         "reopen": [TASK_ID, "reopening"],
         "re_review": [TASK_ID, "re-reviewing"],
         "re-review": [TASK_ID, "re-reviewing"],
@@ -16416,6 +16417,131 @@ class RecordedBranchDeliveryCheckoutTests(unittest.TestCase):
                 cwd=ai_status.ROOT,
                 timeout=ai_status.COMMAND_TIMEOUT_SECONDS,
             )
+
+
+class TieredAutomatedVerificationTests(unittest.TestCase):
+    def _passed_record(self, tier: str = "tier1") -> dict[str, str]:
+        return {
+            "status": "passed",
+            "tier": tier,
+            "evidence_ref": "docs/evidence/runtime/staging-visual.json",
+            "verified_by": "Antigravity2",
+            "verified_at": "2026-12-20T14:00:00Z",
+        }
+
+    def test_tier0_and_tier1_with_valid_automated_verification_clear_soft_human_gates(self) -> None:
+        for tier in ("tier0", "tier1"):
+            for gate_attrs in (
+                {"gate_status": "pending_human_signoff"},
+                {"requires_human_approval": True},
+                {"human_gate": True},
+                {"deployment_gate": True},
+                {"external_data_gate": True},
+                {"task_class": "human_gate"},
+                {"non_dispatchable": True},
+            ):
+                with self.subTest(tier=tier, gate_attrs=gate_attrs):
+                    task = {
+                        "id": "ODP-TIER-TEST-001",
+                        "acceptance_tier": tier,
+                        "automated_verification": self._passed_record(tier),
+                        **gate_attrs,
+                    }
+                    self.assertIsNone(
+                        ai_status.task_unresolved_human_or_independent_gate_reason(task)
+                    )
+
+    def test_tier2_or_missing_tier_fails_closed_even_with_automated_verification(self) -> None:
+        for extra in ({}, {"acceptance_tier": "tier2"}, {"acceptance_tier": "unknown"}):
+            with self.subTest(extra=extra):
+                task = {
+                    "id": "ODP-TIER2-TEST-001",
+                    "gate_status": "pending_human_signoff",
+                    "automated_verification": self._passed_record("tier1"),
+                    **extra,
+                }
+                reason = ai_status.task_unresolved_human_or_independent_gate_reason(task)
+                self.assertIsNotNone(reason)
+                self.assertIn("pending_human_signoff", reason)
+
+    def test_non_waivable_hard_gates_always_block_even_for_tier0_and_tier1(self) -> None:
+        for tier in ("tier0", "tier1"):
+            for hard_gate in ("production_gate", "credentials_gate", "credential_gate"):
+                with self.subTest(tier=tier, hard_gate=hard_gate):
+                    task = {
+                        "id": "ODP-HARD-GATE-001",
+                        "acceptance_tier": tier,
+                        "automated_verification": self._passed_record(tier),
+                        hard_gate: True,
+                    }
+                    reason = ai_status.task_unresolved_human_or_independent_gate_reason(task)
+                    self.assertIsNotNone(reason)
+                    self.assertIn(hard_gate, reason)
+
+    def test_command_verify_automated_clears_blocked_human_ops_and_records_audit(self) -> None:
+        task = {
+            "id": "ODP-AUTO-VERIFY-001",
+            "status": "blocked",
+            "waiting_for": "Human/Ops",
+            "gate_status": "pending_human_visual_signoff",
+            "owner": "Antigravity2",
+        }
+        state = {"tasks": [task], "blockers": [], "handoffs": []}
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Antigravity2"}, clear=False),
+            mock.patch.object(ai_status, "append_log") as mock_log,
+        ):
+            ai_status.command_verify_automated(
+                state,
+                [
+                    "ODP-AUTO-VERIFY-001",
+                    "tier1",
+                    "receipts/staging-visual.json",
+                    "18/18 core PNGs verified, 0 overflows, 0 console errors",
+                ],
+            )
+        self.assertEqual(task["acceptance_tier"], "tier1")
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+        self.assertEqual(task["gate_status"], "automated_verified_tier1")
+        self.assertEqual(task["automated_verification"]["status"], "passed")
+        self.assertEqual(task["automated_verification"]["verified_by"], "Antigravity2")
+        self.assertIsNone(ai_status.task_unresolved_human_or_independent_gate_reason(task))
+        mock_log.assert_called_once()
+
+    def test_command_verify_automated_refuses_tier2_hard_gates_and_human_actor(self) -> None:
+        state = {
+            "tasks": [
+                {"id": "ODP-T2", "status": "blocked", "waiting_for": "Human/Ops"},
+                {"id": "ODP-PROD", "status": "blocked", "production_gate": True},
+                {"id": "ODP-CRED", "status": "blocked", "credentials_gate": True},
+            ],
+            "blockers": [],
+            "handoffs": [],
+        }
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Antigravity2"}, clear=False),
+            mock.patch.object(ai_status, "append_log") as mock_log,
+        ):
+            with self.assertRaises(SystemExit) as ctx_tier:
+                ai_status.command_verify_automated(state, ["ODP-T2", "tier2", "ref", "summary"])
+            self.assertIn("only tier0 or tier1", str(ctx_tier.exception))
+            with self.assertRaises(SystemExit) as ctx_prod:
+                ai_status.command_verify_automated(state, ["ODP-PROD", "tier1", "ref", "summary"])
+            self.assertIn("production_gate", str(ctx_prod.exception))
+            with self.assertRaises(SystemExit) as ctx_cred:
+                ai_status.command_verify_automated(state, ["ODP-CRED", "tier0", "ref", "summary"])
+            self.assertIn("credentials_gate", str(ctx_cred.exception))
+            mock_log.assert_not_called()
+
+        with (
+            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}, clear=False),
+            mock.patch.object(ai_status, "append_log") as mock_log,
+        ):
+            with self.assertRaises(SystemExit) as ctx_actor:
+                ai_status.command_verify_automated(state, ["ODP-T2", "tier1", "ref", "summary"])
+            self.assertIn("cannot record automated verification", str(ctx_actor.exception))
+            mock_log.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid5
 
 import pytest
@@ -45,6 +46,7 @@ from models.shared_ml import (
     build_model_registry_evidence,
     compute_content_digest,
 )
+from models.shared_ml.model_ready_receipt import load_model_ready_receipt
 from modules.learninghub import (
     LearningHubService,
     MlflowRegistryAdapter,
@@ -68,7 +70,14 @@ from product_ops.modeling.install_views import (
     ELIGIBILITY_PREREQUISITE_SQL,
     ModelReadyViewInstaller,
 )
-from product_ops.modeling.release import prepare_model_rows
+from product_ops.modeling.model_ready_receipt import build_receipt
+from product_ops.modeling.release import (
+    BoundedModelTrainingRelease,
+    prepare_model_rows,
+)
+from product_ops.modeling.release import (
+    main as release_main,
+)
 from product_ops.modeling.storage import ModelReadyDataError, PostgresModelReadySource
 from shared.auth import Role
 from shared.governance import default_model_performance_drift_policy
@@ -89,6 +98,7 @@ from tests.integration.test_model_ready_geo_views import (
     _PsycopgInstallationClient,
     _seed_point_in_time_history,
 )
+from tests.integration.test_model_ready_geo_views import inventory_source as inventory_source
 
 MODEL_NAME = "forecast_revenue_interval"
 SNAPSHOT_TIME = datetime(2026, 6, 27, 8, 0, tzinfo=UTC)
@@ -595,6 +605,92 @@ def assert_opening_only_cohort_registry_gaps(connection, bundle, db_path: str) -
         json.dumps(gaps, sort_keys=True, indent=2), encoding="utf-8",
     )
     return gaps
+
+
+@pytest.mark.requires_live_env
+@pytest.mark.parametrize("cohort", ("empty", "excluded", "unlabeled", "labeled", "enough", "blocked"))
+def test_inventory_cli_exposes_scoped_counts_without_mutation(
+    inventory_source, cohort, monkeypatch, capsys,
+) -> None:
+    spec, client, seed = inventory_source
+    count = spec.minimum_rows if cohort == "enough" else 1
+    if cohort != "empty":
+        seed(*[{
+            "is_training_eligible": cohort != "excluded",
+            spec.label_column: None if cohort == "unlabeled" else 100,
+        } for _ in range(count)])
+    if cohort == "blocked":
+        client.execute(
+            "UPDATE model_ready.view_contracts SET training_enabled = false, "
+            "blocked_reason = 'UPSTREAM_NOT_ADMITTED'"
+        )
+    # Validation sees test-only settings; the resource builder below is the only
+    # resource boundary, so no network, GCS, training or registry calls occur.
+    for key, value in {
+        "ODAY_DATABASE_URL": "postgresql://inventory-test@inventory.invalid/isolated",
+        "MLFLOW_TRACKING_URI": "https://registry.invalid",
+        "ODP_MODEL_ARTIFACT_ROOT": "gs://inventory-test/isolated",
+        "ODP_RELEASE_COMMIT_SHA": "a" * 40,
+        "ODP_MODEL_TRAINING_ACTOR": "inventory-test",
+    }.items():
+        monkeypatch.setenv(key, value)
+    application = BoundedModelTrainingRelease(
+        source=PostgresModelReadySource(client), service=None, artifact_store=None,
+        git_sha="a" * 40, actor="inventory-test",
+    )
+    closed = []
+    resources = SimpleNamespace(application=application, close=lambda: closed.append(True))
+    code = release_main(["inventory", "--model", spec.key], resource_builder=lambda _: resources)
+    output = capsys.readouterr()
+    assert not output.err
+    result = json.loads(output.out)
+    assert result["dry_run"] is True
+    assert result["status"] == ("ready" if cohort == "enough" else "not-ready")
+    assert code == (0 if cohort == "enough" else 2)
+    assert closed == [True]
+    item, = result["models"]
+    assert item["ready"] is (cohort in ("labeled", "enough"))
+    assert item["trainable"] is (cohort == "enough")
+    assert item["minimum_rows_satisfied"] is (cohort == "enough")
+    assert item["blocked_reason"] == ("UPSTREAM_NOT_ADMITTED" if cohort == "blocked" else None)
+    assert item["total_row_count"] == (None if cohort == "blocked" else 0 if cohort == "empty" else count)
+    assert item["ineligible_row_count"] == (None if cohort == "blocked" else int(cohort == "excluded"))
+    assert item["unknown_eligibility_row_count"] == (None if cohort == "blocked" else 0)
+    assert item["eligible_unlabeled_row_count"] == (None if cohort == "blocked" else int(cohort == "unlabeled"))
+    assert len(client.stats_calls) == (0 if cohort == "blocked" else 1)
+
+
+@pytest.mark.requires_live_env
+def test_installed_inventory_keeps_release_receipt_contract(intake_blank_db, tmp_path) -> None:
+    """Additional inventory fields must not redefine the version-1 receipt."""
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        _seed_point_in_time_history(connection)
+        client = _PsycopgInstallationClient(connection)
+        ModelReadyViewInstaller(client).install()
+        receipt = build_receipt(
+            PostgresModelReadySource(client), inventory_version="SIMULATED-isolated-inventory",
+            observed_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        expected = {}
+        for model_key in ("sitescore", "heatzone"):
+            spec = MODEL_SPECS[model_key]
+            expected[model_key] = client.query_one(
+                f"SELECT count(*) AS eligible, count({spec.label_column}) AS labeled "
+                f"FROM {spec.relation} WHERE view_name = ? AND view_version = ? "
+                f"AND is_training_eligible = true",
+                (spec.relation.split(".")[1], spec.expected_view_version),
+            )
+    for model_key, capability in receipt["capabilities"].items():
+        assert set(capability) == {"relation", "view_version", "observed_count", "eligible_count"}
+        assert capability["view_version"] == MODEL_SPECS[model_key].expected_view_version
+    for model_key in ("sitescore", "heatzone"):
+        # Inventory is unbounded: the three-row training fixture is not its denominator.
+        assert receipt["capabilities"][model_key]["observed_count"] == expected[model_key]["labeled"]
+        assert receipt["capabilities"][model_key]["eligible_count"] == expected[model_key]["eligible"]
+    path = tmp_path / "inventory-receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert load_model_ready_receipt(path) == receipt
 
 
 @pytest.fixture
