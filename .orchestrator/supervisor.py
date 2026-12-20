@@ -4478,6 +4478,14 @@ def consume_human_continuation_approvals(
             and approval["task_event_version"] >= 0
         ):
             consumed_updates["consumed_task_event_version"] = approval["task_event_version"]
+        if (
+            consumed_wait is not None
+            and consumed_wait.mode == "no_alt"
+            and not runtime_ai_status._approval_has_no_alt_binding(approval)
+        ):
+            consumed_updates["review_churn_reassigned_at_count"] = consumed_wait.no_alt_count
+            consumed_updates["review_churn_last_reassigned_at"] = consumed_wait.no_alt_at
+            consumed_updates["review_churn_previous_owner"] = consumed_wait.no_alt_owner
         consumed.update(consumed_updates)
         history = task.get("human_continuation_approval_history")
         history = list(history) if isinstance(history, list) else []

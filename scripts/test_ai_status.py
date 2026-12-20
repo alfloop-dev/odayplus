@@ -18947,6 +18947,364 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
                 self.assertNotIn(nonce, neg_state.get("human_continuation_approval_nonce_registry") or {})
                 append_log.assert_not_called()
 
+    def test_preupgrade_overlapping_receipt_validates_covers_and_fails_closed(self) -> None:
+        v1_reopens = [
+            {
+                "event_schema_version": 1,
+                "event_id": f"{idx}" * 32,
+                "event_version": idx,
+                "task_id": "ODP-OBL-001",
+                "count": idx,
+                "at": f"2026-12-20T0{idx}:00:00Z",
+                "by": "Claude",
+                "owner": "Codex",
+                "message": f"Round {idx}",
+                "reason": "review_finding",
+                "category": "substantive_review",
+                "is_churn": True,
+            }
+            for idx in range(1, 5)
+        ]
+        consumed_threshold = {
+            "approval_id": "apr-threshold-r2",
+            "approval_type": "human_ops_continuation",
+            "status": "consumed",
+            "task_id": "ODP-OBL-001",
+            "task_scope": "ODP-OBL-001",
+            "scope": {"task_id": "ODP-OBL-001"},
+            "reason": "Authorized round 2 threshold escalation",
+            "issued_by": "Human/Ops",
+            "issued_at": "2026-12-20T02:06:00Z",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "nonce": "nonce-pre-threshold-r2",
+            "review_reopen_count": 2,
+            "review_churn_escalated_at_count": 2,
+            "task_event_version": 2,
+            "covered_blocker_refs": [],
+            "covered_reopen_refs": [
+                {"event_schema_version": 1, "event_id": "1" * 32, "event_version": 1},
+                {"event_schema_version": 1, "event_id": "2" * 32, "event_version": 2},
+            ],
+            "consumed_at": "2026-12-20T02:10:00Z",
+            "consumed_by": "Orchestrator",
+            "consumed_task_event_version": 2,
+        }
+
+        def _overlap_state(**overrides: Any) -> dict[str, Any]:
+            extra_blockers = overrides.pop("blockers", [])
+            task_overrides = {
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 2,
+                "review_churn_escalated_at": "2026-12-20T02:05:00Z",
+                "review_churn_continuation_consumed_at": "2026-12-20T02:10:00Z",
+                "human_continuation_approval_history": [copy.deepcopy(consumed_threshold)],
+                "review_churn_reassigned_at_count": 4,
+                "review_churn_previous_owner": "Codex",
+                "review_churn_last_reassigned_at": "2026-12-20T04:05:00Z",
+                "review_churn_epoch_failed_owners": ["Gemini", "Codex"],
+                "next": "Review churn fail-closed: no viable alternative owner available after 4 reviewer reopens.",
+                "task_event_version": 4,
+                "review_reopen_history": copy.deepcopy(v1_reopens),
+                **overrides,
+            }
+            state = self._base_state(
+                status="blocked",
+                waiting_for="Human/Ops",
+                blockers=extra_blockers,
+                task_overrides=task_overrides,
+            )
+            state["tasks"][0].pop("approved_head", None)
+            state["tasks"][0].pop("merge_route", None)
+            return state
+
+        def _preupgrade_receipt(task: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+            # Exact shape emitted by origin/dev:scripts/ai_status.py:8726-8747.
+            receipt: dict[str, Any] = {
+                "approval_id": "apr-preupgrade-r4",
+                "approval_type": "human_ops_continuation",
+                "blocker_authority_digest": ai_status.blocker_authority_digest(task),
+                "blocker_provenance_id": (task.get("blocker_provenance") or {}).get("record_id"),
+                "status": "issued",
+                "task_id": "ODP-OBL-001",
+                "task_scope": "ODP-OBL-001",
+                "scope": {"task_id": "ODP-OBL-001"},
+                "reason": "Pre-upgrade round 4 continuation",
+                "issued_by": "Human/Ops",
+                "issued_at": "2026-12-20T04:10:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "nonce": "nonce-preupgrade-unit-r4",
+                "review_reopen_count": 4,
+                "review_churn_escalated_at_count": 2,
+                "consumed_at": None,
+                "consumed_by": None,
+                "consumption_reason": None,
+            }
+            receipt.update(overrides)
+            return receipt
+
+        # Happy path: pre-upgrade receipt validates, resolves to active no_alt wait,
+        # marks wait consumed even without review_churn_continuation_consumed_at, and
+        # covers rounds 1..4 substantive churn reopens only.
+        state = _overlap_state()
+        task = state["tasks"][0]
+        receipt = _preupgrade_receipt(task)
+        self.assertIsNone(ai_status.continuation_approval_validation_error(task, receipt, state=state))
+        self.assertEqual(
+            ai_status._approval_review_churn_wait_bound(task, receipt),
+            ai_status.ReviewChurnWaitBound(
+                mode="no_alt",
+                no_alt_count=4,
+                no_alt_at="2026-12-20T04:05:00Z",
+                no_alt_owner="Codex",
+            ),
+        )
+
+        raw_consumed = dict(
+            receipt,
+            status="consumed",
+            consumed_at="2026-12-20T04:11:00Z",
+            consumed_by="Orchestrator",
+        )
+        task["human_continuation_approval_history"].append(raw_consumed)
+        task.pop("review_churn_continuation_consumed_at", None)
+        wait_after, err_after = ai_status._resolve_active_review_churn_wait(task, state=state)
+        self.assertIsNone(wait_after)
+        self.assertIn("already been consumed", err_after or "")
+
+        cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
+        for idx in range(1, 5):
+            self.assertTrue(
+                ai_status.continuation_decision_covers_event(
+                    cov,
+                    event_kind="reopen",
+                    event_id=f"{idx}" * 32,
+                    event_version=idx,
+                    is_churn_reopen=True,
+                    reopen_count=idx,
+                    event_at=f"2026-12-20T0{idx}:00:00Z",
+                )
+            )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id="5" * 32,
+                event_version=5,
+                is_churn_reopen=True,
+                reopen_count=5,
+                event_at="2026-12-20T05:00:00Z",
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="note",
+                event_id="4" * 32,
+                event_version=4,
+                is_churn_reopen=True,
+                reopen_count=4,
+                event_at="2026-12-20T04:00:00Z",
+            )
+        )
+        self.assertFalse(
+            ai_status.continuation_decision_covers_event(
+                cov,
+                event_kind="reopen",
+                event_id="4" * 32,
+                event_version=4,
+                is_churn_reopen=False,
+                reopen_count=4,
+                event_at="2026-12-20T04:00:00Z",
+            )
+        )
+
+        # Negative cases: all fail closed.
+        negatives = (
+            (
+                "stale_v2_missing_no_alt",
+                {},
+                {"task_event_version": 4, "covered_reopen_refs": []},
+                "settled threshold",
+            ),
+            (
+                "v2_escalated_zero_missing_no_alt",
+                {
+                    "review_churn_escalated_at_count": 0,
+                    "review_churn_escalated_at": "",
+                    "review_churn_continuation_consumed_at": "",
+                    "human_continuation_approval_history": [],
+                },
+                {"review_churn_escalated_at_count": 0, "task_event_version": 4},
+                "does not match active candidate-exhaustion wait",
+            ),
+            (
+                "missing_review_reopen_count",
+                {},
+                {"__drop__": ("review_reopen_count",)},
+                "missing or malformed",
+            ),
+            (
+                "bool_review_reopen_count",
+                {},
+                {"review_reopen_count": True},
+                "malformed",
+            ),
+            (
+                "wrong_round_2",
+                {},
+                {"review_reopen_count": 2},
+                "does not match the task",
+            ),
+            (
+                "wrong_round_3",
+                {},
+                {"review_reopen_count": 3},
+                "does not match the task",
+            ),
+            (
+                "wrong_escalated_count_1",
+                {},
+                {"review_churn_escalated_at_count": 1},
+                "does not match the task",
+            ),
+            (
+                "wrong_escalated_count_4",
+                {},
+                {"review_churn_escalated_at_count": 4},
+                "does not match the task",
+            ),
+            (
+                "no_alt_round_not_after_threshold",
+                {
+                    "review_reopen_count": 2,
+                    "review_churn_reassigned_at_count": 2,
+                    "review_reopen_history": copy.deepcopy(v1_reopens[:2]),
+                },
+                {"review_reopen_count": 2},
+                "does not follow prior threshold",
+            ),
+            (
+                "issued_before_no_alt_at",
+                {},
+                {"issued_at": "2026-12-20T04:04:59Z"},
+                "predates the active candidate-exhaustion wait",
+            ),
+            (
+                "issued_before_prior_consumption",
+                {},
+                {"issued_at": "2026-12-20T02:06:00Z"},
+                "predates the active candidate-exhaustion wait",
+            ),
+            (
+                "missing_prior_round_2_consumption",
+                {"human_continuation_approval_history": []},
+                {},
+                "already been consumed|lacks verified consumption|settled threshold|review-churn",
+            ),
+            (
+                "missing_round_4_reopen_evidence",
+                {"review_reopen_history": copy.deepcopy(v1_reopens[:3])},
+                {},
+                "same-round v1 review_reopen_history",
+            ),
+            (
+                "mismatched_round_4_owner",
+                {
+                    "review_reopen_history": copy.deepcopy(v1_reopens[:3])
+                    + [dict(v1_reopens[3], owner="Gemini")]
+                },
+                {},
+                "same-round v1 review_reopen_history",
+            ),
+            (
+                "recovery_only_round_4",
+                {
+                    "review_reopen_history": copy.deepcopy(v1_reopens[:3])
+                    + [
+                        dict(
+                            v1_reopens[3],
+                            reason="control_plane_recovery",
+                            category="control_plane_recovery",
+                            is_churn=False,
+                        )
+                    ]
+                },
+                {},
+                "same-round v1 review_reopen_history",
+            ),
+            (
+                "missing_blocker_authority_digest",
+                {},
+                {"__drop__": ("blocker_authority_digest",)},
+                "blocker_authority_digest is missing",
+            ),
+            (
+                "mismatched_blocker_authority_digest",
+                {},
+                {"blocker_authority_digest": "0" * 64},
+                "blocker authority does not match",
+            ),
+            (
+                "wrong_task_id",
+                {},
+                {"task_id": "OTHER-TASK"},
+                "task scope does not match",
+            ),
+            (
+                "wrong_task_scope",
+                {},
+                {"task_scope": "OTHER-TASK"},
+                "task_scope does not match",
+            ),
+            (
+                "wrong_issuer",
+                {},
+                {"issued_by": "Claude"},
+                "issuer is not Human/Ops",
+            ),
+            (
+                "expired_receipt",
+                {},
+                {"expires_at": "2026-12-20T04:15:00Z"},
+                "has expired",
+            ),
+            (
+                "independent_open_human_blocker",
+                {
+                    "blockers": [
+                        {
+                            "task_id": "ODP-OBL-001",
+                            "owner": "Codex",
+                            "waiting_for": "Human/Ops",
+                            "message": "等待客戶書面同意",
+                            "status": "open",
+                        }
+                    ]
+                },
+                {},
+                "verifiable review_churn",
+            ),
+        )
+        for label, task_ov, receipt_ov, pattern in negatives:
+            with self.subTest(case=label):
+                neg_state = _overlap_state(**task_ov)
+                neg_task = neg_state["tasks"][0]
+                drop_keys = receipt_ov.get("__drop__", ())
+                clean_ov = {k: v for k, v in receipt_ov.items() if k != "__drop__"}
+                neg_receipt = _preupgrade_receipt(neg_task, **clean_ov)
+                for key in drop_keys:
+                    neg_receipt.pop(key, None)
+                err = ai_status.continuation_approval_validation_error(
+                    neg_task,
+                    neg_receipt,
+                    state=neg_state,
+                    now=ai_status.parse_timestamp("2026-12-20T04:20:00Z"),
+                )
+                self.assertIsNotNone(err, f"expected refusal for {label}")
+                self.assertRegex(err or "", pattern)
+
 
 if __name__ == "__main__":
     unittest.main()

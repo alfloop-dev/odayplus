@@ -660,6 +660,14 @@ _NO_ALT_APPROVAL_FIELDS = (
     "review_churn_previous_owner",
 )
 
+_V2_CONTINUATION_APPROVAL_FIELDS = (
+    "task_event_version",
+    "covered_blocker_refs",
+    "covered_reopen_refs",
+    "review_churn_escalated_at",
+    *_NO_ALT_APPROVAL_FIELDS,
+)
+
 
 class ReviewChurnWaitBound(NamedTuple):
     mode: str  # "threshold" | "no_alt" | "blocker"
@@ -672,6 +680,156 @@ class ReviewChurnWaitBound(NamedTuple):
 
 def _approval_has_no_alt_binding(approval: dict[str, Any]) -> bool:
     return any(field in approval for field in _NO_ALT_APPROVAL_FIELDS)
+
+
+def _approval_uses_v2_wait_format(approval: dict[str, Any]) -> bool:
+    return any(field in approval for field in _V2_CONTINUATION_APPROVAL_FIELDS)
+
+
+def _prior_threshold_escalation_consumed_at(
+    task: dict[str, Any],
+    escalated_count: int,
+    escalated_at: str,
+    *,
+    exclude_approval_id: str = "",
+) -> datetime | None:
+    """Return earliest verified consumption timestamp for a prior threshold escalation."""
+    task_id = str(task.get("id") or "").strip()
+    if escalated_count <= 0 or not task_id:
+        return None
+    escalated_dt: datetime | None = None
+    if escalated_at:
+        escalated_dt = parse_timestamp(escalated_at)
+        if escalated_dt is None:
+            return None
+        escalated_dt = escalated_dt.astimezone(UTC)
+
+    matched_dts: list[datetime] = []
+    for entry in task.get("human_continuation_approval_history") or []:
+        if not isinstance(entry, dict):
+            continue
+        entry_id = str(entry.get("approval_id") or "").strip()
+        if exclude_approval_id and entry_id == exclude_approval_id:
+            continue
+        if str(entry.get("status") or "").strip().lower() != "consumed":
+            continue
+        if str(entry.get("task_id") or "").strip() != task_id:
+            continue
+        if canonical_agent_name(entry.get("issued_by")) != "Human/Ops":
+            continue
+        if _approval_has_no_alt_binding(entry):
+            continue
+        raw_entry_esc = entry.get("review_churn_escalated_at_count")
+        if isinstance(raw_entry_esc, bool):
+            continue
+        if _continuation_nonnegative_int(raw_entry_esc) != escalated_count:
+            continue
+        if "review_reopen_count" in entry:
+            raw_entry_reopen = entry.get("review_reopen_count")
+            if isinstance(raw_entry_reopen, bool):
+                continue
+            if _continuation_nonnegative_int(raw_entry_reopen) != escalated_count:
+                continue
+        entry_issued_dt = parse_timestamp(entry.get("issued_at"))
+        entry_consumed_dt = parse_timestamp(entry.get("consumed_at"))
+        if entry_issued_dt is None or entry_consumed_dt is None:
+            continue
+        entry_issued_utc = entry_issued_dt.astimezone(UTC)
+        entry_consumed_utc = entry_consumed_dt.astimezone(UTC)
+        if entry_consumed_utc < entry_issued_utc:
+            continue
+        if escalated_dt is not None and entry_consumed_utc < escalated_dt:
+            continue
+        matched_dts.append(entry_consumed_utc)
+    return min(matched_dts) if matched_dts else None
+
+
+def _legacy_overlapping_no_alt_wait_error(
+    task: dict[str, Any],
+    approval: dict[str, Any],
+    no_alt_wait: ReviewChurnWaitBound,
+    *,
+    state: dict[str, Any] | None = None,
+    for_consumption: bool = False,
+) -> str | None:
+    """Validate a pre-upgrade overlapping receipt against the active no-alt wait."""
+    if no_alt_wait.mode != "no_alt":
+        return "approval review-churn wait binding does not match active candidate-exhaustion wait"
+    if _approval_uses_v2_wait_format(approval):
+        return "approval binds settled threshold escalation instead of active candidate-exhaustion wait"
+    task_id = str(task.get("id") or "").strip()
+    if not task_id:
+        return "task has no id"
+    if "review_reopen_count" not in approval or isinstance(approval.get("review_reopen_count"), bool):
+        return "approval review_reopen_count is missing or malformed for candidate-exhaustion wait"
+    approval_reopen_count = _continuation_nonnegative_int(approval.get("review_reopen_count"))
+    if approval_reopen_count <= 0 or approval_reopen_count != no_alt_wait.no_alt_count:
+        return "approval review_reopen_count does not match active candidate-exhaustion round"
+    raw_approval_esc = approval.get("review_churn_escalated_at_count")
+    if isinstance(raw_approval_esc, bool):
+        return "approval review_churn_escalated_at_count is malformed"
+    approval_esc_count = _continuation_nonnegative_int(raw_approval_esc)
+    raw_task_esc = task.get("review_churn_escalated_at_count")
+    if isinstance(raw_task_esc, bool):
+        return "task review_churn_escalated_at_count is malformed"
+    task_esc_count = _continuation_nonnegative_int(raw_task_esc)
+    if approval_esc_count <= 0 or approval_esc_count != task_esc_count:
+        return "approval review_churn_escalated_at_count does not match prior threshold escalation"
+    if no_alt_wait.no_alt_count <= approval_esc_count:
+        return "approval candidate-exhaustion round does not follow prior threshold escalation"
+    no_alt_dt = parse_timestamp(no_alt_wait.no_alt_at)
+    issued_dt = parse_timestamp(approval.get("issued_at"))
+    if no_alt_dt is None or issued_dt is None:
+        return "approval issued_at and wait timestamp must be timezone-aware timestamps"
+    no_alt_utc = no_alt_dt.astimezone(UTC)
+    issued_utc = issued_dt.astimezone(UTC)
+    escalated_at = str(task.get("review_churn_escalated_at") or "").strip()
+    if escalated_at:
+        escalated_dt = parse_timestamp(escalated_at)
+        if escalated_dt is None:
+            return "task review_churn_escalated_at is malformed"
+        if no_alt_utc <= escalated_dt.astimezone(UTC):
+            return "candidate-exhaustion wait does not follow prior threshold escalation"
+    approval_id = str(approval.get("approval_id") or "").strip()
+    prior_consumed_dt = _prior_threshold_escalation_consumed_at(
+        task,
+        approval_esc_count,
+        escalated_at,
+        exclude_approval_id=approval_id,
+    )
+    if prior_consumed_dt is None or prior_consumed_dt > no_alt_utc:
+        return "prior threshold escalation lacks verified consumption before candidate-exhaustion wait"
+    if issued_utc < no_alt_utc or issued_utc < prior_consumed_dt:
+        return "approval issued_at predates the active candidate-exhaustion wait"
+    if not _continuation_provable_reopen_refs(
+        task,
+        task_id,
+        task_event_version=None,
+        wait_bound=no_alt_wait,
+        bound_blocker=None,
+        has_bound_blocker_ref=False,
+    ):
+        return "approval lacks verifiable same-round v1 review_reopen_history evidence"
+    if for_consumption:
+        if "blocker_authority_digest" not in approval:
+            return "approval blocker_authority_digest is missing"
+        if approval.get("blocker_authority_digest") != blocker_authority_digest(task):
+            return "approval blocker authority does not match the task"
+        record_id = (task.get("blocker_provenance") or {}).get("record_id")
+        if approval.get("blocker_provenance_id") != record_id:
+            return "approval blocker provenance does not match the task"
+        if isinstance(state, dict):
+            for blocker in state.get("blockers") or []:
+                if (
+                    isinstance(blocker, dict)
+                    and str(blocker.get("task_id") or "").strip() == task_id
+                    and str(blocker.get("status") or "").strip().lower() != "resolved"
+                    and str(blocker.get("waiting_for") or "").strip().casefold()
+                    in {"human/ops", "human", "ops"}
+                    and not _is_continuation_eligible_blocker(task_id, blocker)
+                ):
+                    return "task has open Human/Ops blockers that are not bound to a verifiable review_churn continuation"
+    return None
 
 
 def _continuation_no_alt_wait_bound(
@@ -733,6 +891,22 @@ def _approval_review_churn_wait_bound(
         or ""
     ).strip()
     if approval_escalated_count > 0 or escalated_at:
+        if not _approval_uses_v2_wait_format(approval):
+            task_no_alt = _continuation_no_alt_wait_bound(task)
+            if task_no_alt is not None:
+                candidate_no_alt = ReviewChurnWaitBound(
+                    mode="no_alt",
+                    no_alt_count=task_no_alt[0],
+                    no_alt_at=task_no_alt[1],
+                    no_alt_owner=task_no_alt[2],
+                )
+                if (
+                    _legacy_overlapping_no_alt_wait_error(
+                        task, approval, candidate_no_alt, for_consumption=False
+                    )
+                    is None
+                ):
+                    return candidate_no_alt
         return ReviewChurnWaitBound(
             mode="threshold",
             escalated_count=approval_escalated_count,
@@ -750,6 +924,12 @@ def _approval_review_churn_wait_bound(
         )
     no_alt_bound = _continuation_no_alt_wait_bound(task)
     if no_alt_bound is not None:
+        if (
+            "review_reopen_count" in approval
+            and not isinstance(approval.get("review_reopen_count"), bool)
+            and no_alt_bound[0] != _continuation_nonnegative_int(approval.get("review_reopen_count"))
+        ):
+            return None
         return ReviewChurnWaitBound(
             mode="no_alt",
             no_alt_count=no_alt_bound[0],
@@ -818,6 +998,9 @@ def _resolve_active_review_churn_wait(
                     continue
                 if _approval_has_no_alt_binding(entry):
                     continue
+                entry_wait = _approval_review_churn_wait_bound(task, entry)
+                if entry_wait is not None and entry_wait.mode == "no_alt":
+                    continue
                 entry_esc_count = _continuation_nonnegative_int(
                     entry.get("review_churn_escalated_at_count")
                 )
@@ -867,6 +1050,15 @@ def _resolve_active_review_churn_wait(
                     entry_has_reassigned
                     and entry_reassigned_count == reassigned_count
                     and entry_last_reassigned_at == last_reassigned_at
+                ):
+                    no_alt_consumed = True
+                    break
+                entry_wait = _approval_review_churn_wait_bound(task, entry)
+                if (
+                    entry_wait is not None
+                    and entry_wait.mode == "no_alt"
+                    and entry_wait.no_alt_count == reassigned_count
+                    and entry_wait.no_alt_at == last_reassigned_at
                 ):
                     no_alt_consumed = True
                     break
@@ -1304,11 +1496,31 @@ def continuation_approval_validation_error(
             )
             if approval_wait != active_wait:
                 return "approval review-churn wait binding does not match active candidate-exhaustion wait"
-        elif (
-            _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count")) > 0
-            or bool(str(approval.get("review_churn_escalated_at") or "").strip())
-        ):
-            return "approval binds settled threshold escalation instead of active candidate-exhaustion wait"
+        elif _approval_uses_v2_wait_format(approval):
+            if (
+                _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count")) > 0
+                or bool(str(approval.get("review_churn_escalated_at") or "").strip())
+            ):
+                return "approval binds settled threshold escalation instead of active candidate-exhaustion wait"
+            return "approval review-churn wait binding does not match active candidate-exhaustion wait"
+        elif _continuation_nonnegative_int(approval.get("review_churn_escalated_at_count")) > 0:
+            legacy_error = _legacy_overlapping_no_alt_wait_error(
+                task,
+                approval,
+                active_wait,
+                state=state,
+                for_consumption=True,
+            )
+            if legacy_error:
+                return legacy_error
+        else:
+            if (
+                "review_reopen_count" not in approval
+                or isinstance(approval.get("review_reopen_count"), bool)
+                or _continuation_nonnegative_int(approval.get("review_reopen_count"))
+                != active_wait.no_alt_count
+            ):
+                return "approval review_reopen_count does not match active candidate-exhaustion round"
         effective_wait = active_wait
     elif active_wait.mode == "threshold":
         if has_no_alt_fields:
