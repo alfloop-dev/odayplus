@@ -21943,6 +21943,73 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertTrue(real_advance(config, json.loads(path.read_text()), {"review_approved"}))
                 route.assert_called_once()
 
+    def test_ci_pending_reassert_discards_probe_after_native_candidate_replacement(self) -> None:
+        """A's pending probe cannot time/requeue a fresh review or approval of B."""
+        from test_ai_status import legacy_review_receipt
+
+        for replacement in ("review", "review_approved"):
+            for elapsed in (False, True):
+                with self.subTest(replacement=replacement, elapsed=elapsed), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                    config, path, state = self._enter_event_harness(stack, Path(directory), reviewer="Human/Ops")
+                    receipt, logs = legacy_review_receipt("submit_review")
+                    board = json.loads(path.read_text())
+                    board["tasks"][0].update(receipt["tasks"][0])
+                    if elapsed:
+                        board["tasks"][0]["ci_pending_since_ts"] = 1
+                        board["tasks"][0]["ci_pending_since"] = "2026-12-01T00:00:00Z"
+                    board["handoffs"] = receipt["handoffs"]
+                    path.write_text(json.dumps(board))
+                    ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs))
+
+                    def canonical_sync(_cfg, *, review_gate_task_id=None):
+                        args = ["--review-gate-task", review_gate_task_id] if review_gate_task_id else []
+                        return ai_status.main(["ai_status.py", "sync", *args]) == 0
+
+                    stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", side_effect=canonical_sync))
+                    remote = stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40))
+                    checkout = stack.enter_context(mock.patch.object(ai_status, "resolve_task_checkout_sha", return_value="a" * 40))
+                    stack.enter_context(mock.patch.object(ai_status, "is_evidence_only_advance", return_value=False))
+                    stack.enter_context(mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None))
+                    stack.enter_context(mock.patch.object(ai_status, "task_repository_slug_safe", return_value="o/r"))
+                    stack.enter_context(mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(True, "")))
+                    ci = stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
+                    stack.enter_context(mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)))
+                    self._native("Human/Ops", "approve", "EVENT-1", "Approved A")
+                    replaced: dict[str, Any] = {}
+
+                    def query_ci(*_args, **_kwargs):
+                        if _kwargs.get("expected_head"):
+                            return "OPEN", "success"
+                        if not replaced:
+                            # These native transactions commit a new revision
+                            # while the old finalize tick is probing approved A.
+                            ci.side_effect = None
+                            self._native("Antigravity", "re_review", "EVENT-1", "Publish B")
+                            remote.return_value = checkout.return_value = "c" * 40
+                            fresh = {**receipt["tasks"][0]["review_submission"], "remote_sha": "c" * 40,
+                                     "source_head": "c" * 40, "pr_number": 1954,
+                                     "pr_url": "https://example.invalid/pr/1954"}
+                            with mock.patch.object(ai_status, "review_submission_for_task", return_value=fresh):
+                                latest = self._native("Antigravity", "submit_review", "EVENT-1", "1954", "B ready")
+                            if replacement == "review_approved":
+                                latest = self._native("Human/Ops", "approve", "EVENT-1", "Approved B")
+                            replaced.update(deepcopy(latest["tasks"][0]))
+                            return "OPEN", "pending"
+                        return "OPEN", "success"
+
+                    ci.side_effect = query_ci
+                    self.assertEqual(self._tick(config, state, times=1), [])
+                    self.assertTrue(replaced)
+                    task = json.loads(path.read_text())["tasks"][0]
+                    self.assertEqual(task["status"], replacement)
+                    self.assertEqual(task["review_submission"]["remote_sha"], "c" * 40)
+                    self.assertEqual(task.get("approved_head"), replaced.get("approved_head"))
+                    self.assertNotIn("ci_repair_requeued_head", task)
+                    self.assertNotIn("ci_repair_last_requeued_ts", task)
+                    if replacement == "review" or not elapsed:
+                        self.assertEqual(task.get("ci_pending_since_ts"), replaced.get("ci_pending_since_ts"))
+                        self.assertEqual(task.get("ci_pending_since"), replaced.get("ci_pending_since"))
+
     def test_designated_human_ops_reviewer_submit_approve_and_independent_wait(self) -> None:
         """PR #1950 round-26 #5: Human/Ops reviewer can approve own review handoff but not bypass independent waits."""
         import dispatch_engine
@@ -22148,10 +22215,15 @@ class WorkerReassignmentTests(unittest.TestCase):
 
         real_sync = ai_status.sync_all
         real_advance = dispatch_engine.advance_approved_prs_to_merge
-        for mode in ("submit_review", "re_review_owner", "re_review_reviewer", "handoff"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+        cases = [(mode, None) for mode in ("submit_review", "re_review_owner", "re_review_reviewer", "handoff")]
+        cases += [(mode, evolution) for evolution in ("reviewer", "owner", "retarget")
+                  for mode in ("re_review_owner", "re_review_reviewer", "handoff")]
+        for mode, evolution in cases:
+            with self.subTest(mode=mode, evolution=evolution), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
                 config, path, state = self._enter_event_harness(stack, Path(directory), reviewer="Human/Ops")
-                receipt, logs = legacy_review_receipt(mode)
+                receipt, logs = legacy_review_receipt(mode, evolution)
+                source_sha = receipt["tasks"][0]["review_submission"]["remote_sha"]
+                owner = receipt["tasks"][0]["owner"]
                 board = json.loads(path.read_text())
                 board["tasks"][0].update(receipt["tasks"][0])
                 board["handoffs"] = receipt["handoffs"]
@@ -22166,8 +22238,8 @@ class WorkerReassignmentTests(unittest.TestCase):
                 for name in ("write_current_work", "write_dashboard_bundle", "sync_docs_site"):
                     stack.enter_context(mock.patch.object(ai_status, name))
                 stack.enter_context(mock.patch.object(supervisor, "sync_status_pipeline", side_effect=canonical_sync))
-                stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40))
-                stack.enter_context(mock.patch.object(ai_status, "resolve_task_checkout_sha", return_value="a" * 40))
+                stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value=source_sha))
+                stack.enter_context(mock.patch.object(ai_status, "resolve_task_checkout_sha", return_value=source_sha))
                 stack.enter_context(mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None))
                 ci = stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "pending")))
                 stack.enter_context(mock.patch.object(ai_status, "post_task_review_status_payload", return_value=(True, "")))
@@ -22177,12 +22249,12 @@ class WorkerReassignmentTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(dispatch_engine, "advance_approved_prs_to_merge", side_effect=real_advance))
 
                 if mode == "submit_review":
-                    self._native("Human/Ops", "pre_review", "EVENT-1", "a" * 40, "Inspect legacy delivery")
+                    self._native("Human/Ops", "pre_review", "EVENT-1", source_sha, "Inspect legacy delivery")
                 else:
                     with self.assertRaisesRegex(SystemExit, "Pre-review requires"):
-                        self._native("Human/Ops", "pre_review", "EVENT-1", "a" * 40, "Inspect legacy delivery")
+                        self._native("Human/Ops", "pre_review", "EVENT-1", source_sha, "Inspect legacy delivery")
                 ci.return_value = ("OPEN", "success")
-                noted = self._native("Antigravity", "note", "EVENT-1", self.WAIT_TEXT)
+                noted = self._native(owner, "note", "EVENT-1", self.WAIT_TEXT)
                 wait_a = noted["tasks"][0]["note_history"][-1]
                 with self.assertRaises(SystemExit):
                     self._native("Human/Ops", "approve", "EVENT-1", "Must preserve independent wait")
@@ -22194,17 +22266,17 @@ class WorkerReassignmentTests(unittest.TestCase):
                 held = json.loads(path.read_text())
                 self.assertEqual(sum(h.get("to") == "Orchestrator" and h["status"] == "pending" for h in held["handoffs"]), 1)
                 self.assertEqual(sum(h.get("to") == "Human/Ops" and h["status"] == "pending" for h in held["handoffs"]), 1)
-                for actor, role in (("Antigravity", "owner"), ("Codex", "helper"), ("Claude", "reviewer")):
+                for actor, role in ((owner, "owner"), ("Codex", "helper"), ("Claude", "reviewer")):
                     self.assertFalse(supervisor.agent_can_take_task(config, actor, held["tasks"][0], role=role, status=held))
                 self._native("Orchestrator", "note", "EVENT-1", "Decided independent wait A",
                              f"--event-id={wait_a['event_id']}", f"--event-version={wait_a['event_version']}")
                 approved = self._native("Human/Ops", "approve", "EVENT-1", "Approved exact legacy head")
-                self.assertEqual(approved["tasks"][0]["approved_head"], "a" * 40)
+                self.assertEqual(approved["tasks"][0]["approved_head"], source_sha)
                 self.assertTrue(all(h["status"] == "done" for h in approved["handoffs"] if h["to"] == "Human/Ops"))
 
                 # A prior decision does not authorize the next native wait,
                 # including while the exact same approved candidate is retained.
-                noted = self._native("Antigravity", "note", "EVENT-1", self.WAIT_TEXT)
+                noted = self._native(owner, "note", "EVENT-1", self.WAIT_TEXT)
                 wait_b = noted["tasks"][0]["note_history"][-1]
                 self.assertEqual(self._tick(config, restarted), [])
                 with contextlib.suppress(SystemExit):
@@ -22218,8 +22290,9 @@ class WorkerReassignmentTests(unittest.TestCase):
                 self.assertTrue(real_advance(config, json.loads(path.read_text()), {"review_approved"}))
                 route.assert_called_once()
                 ci.return_value = ("MERGED", "success")
-                self.assertEqual(self._tick(config, restarted), [("antigravity", "owned_finalize_dispatch")])
-                self.assertEqual(self._tick(config, {"workers": {}, "queue": {"events": {}}}), [("antigravity", "owned_finalize_dispatch")])
+                expected = [(owner.lower(), "owned_finalize_dispatch")]
+                self.assertEqual(self._tick(config, restarted), expected)
+                self.assertEqual(self._tick(config, {"workers": {}, "queue": {"events": {}}}), expected)
 
     def test_historical_resolved_pointer_allows_ci_failure_recovery_and_helper(self) -> None:
         """PR #1950 round-26 #6: closed historical waiting_for='Human/Ops' allows CI recovery & helper."""

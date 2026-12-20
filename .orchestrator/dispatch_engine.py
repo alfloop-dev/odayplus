@@ -4008,6 +4008,13 @@ def dispatch_ready_tasks(
                                 status=status,
                                 now_ts=now_ts,
                             )
+                            if status_dirty:
+                                # The locked sync reloaded this dict in place.
+                                # Re-evaluate its status, PR and approved head:
+                                # this CI probe belongs to the prior snapshot,
+                                # not the newly loaded revision we could commit.
+                                resynced = True
+                                break
                             start_ts = task.get("ci_pending_since_ts")
                             if not start_ts:
                                 task["ci_pending_since_ts"] = now_ts

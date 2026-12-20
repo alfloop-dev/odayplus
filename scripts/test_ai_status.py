@@ -331,8 +331,14 @@ LEGACY_REVIEW_APPROVE_EVENT = {
 }
 
 
-def legacy_review_receipt(mode: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Return the frozen output, shared by command and native Supervisor regressions."""
+def legacy_review_receipt(mode: str, evolution: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return frozen native output, shared by command and Supervisor regressions.
+
+    Evolution receipts were generated with the native writers at
+    207b29bc0ee9045bc1540ede50dc35e36e56294d: assign -> submit_review ->
+    assign (reviewer/owner) or retarget_branch + fresh submit -> approve ->
+    re_review/handoff. Only remote PR/source/CI/Git probes were stubbed.
+    """
     task = copy.deepcopy(LEGACY_REVIEW_TASK)
     if mode == "submit_review":
         handoffs = [copy.deepcopy(LEGACY_REVIEW_SUBMIT_HANDOFF)]
@@ -348,6 +354,52 @@ def legacy_review_receipt(mode: str) -> tuple[dict[str, Any], list[dict[str, Any
             "message": "Handoff to Human/Ops: Inspect same head again" if mode == "handoff" else "Inspect same head again",
         }
         logs = copy.deepcopy([*LEGACY_REVIEW_SUBMIT_LOGS, LEGACY_REVIEW_APPROVE_EVENT, event])
+    if evolution:
+        assert mode != "submit_review" and evolution in {"reviewer", "owner", "retarget"}
+        # Factor persisted common fields, not authority absent from the old
+        # writer. Original submitter/source must survive changes to seats.
+        task["last_update"] = logs[-1]["ts"] = handoffs[-1]["created_at"] = "2026-12-20T12:00:05Z"
+        logs[-2]["ts"] = handoffs[1]["created_at"] = "2026-12-20T12:00:04Z"
+        handoffs[1]["resolved_at"] = "2026-12-20T12:00:05Z"
+        handoffs[0]["resolved_at"] = "2026-12-20T12:00:04Z"
+        if evolution in {"reviewer", "owner"}:
+            logs.insert(2, {
+                "ts": "2026-12-20T12:00:02Z", "agent": "Orchestrator", "type": "assign",
+                "task_id": "EVENT-1", "message": "Assigned EVENT-1 to "
+                + ("Pi" if evolution == "owner" else "Antigravity") + " with reviewer Human/Ops",
+            })
+            if evolution == "reviewer":
+                logs[0]["message"] = "Assigned EVENT-1 to Antigravity with reviewer Claude"
+                logs[1]["message"] = "Submitted PR #1953 to Claude: Candidate ready"
+                handoffs[0]["to"] = "Claude"
+                handoffs[0]["resolved_at"] = "2026-12-20T12:00:05Z"
+                if mode == "handoff":
+                    handoffs[0]["status"] = "pending"
+                    handoffs[0].pop("resolved_at")
+                logs[2]["unproven_handoffs"] = [{
+                    "from": "Antigravity", "to": "Claude", "created_at": "2026-12-20T12:00:01Z",
+                    "reason": "its pr_url does not identify a GitHub repository pull request",
+                }]
+            else:
+                task["owner"] = handoffs[-1]["from"] = handoffs[1]["to"] = "Pi"
+                if mode != "re_review_reviewer":
+                    logs[-1]["agent"] = "Pi"
+        else:
+            fresh = {**task["review_submission"], "branch": "task/EVENT-1-new",
+                     "remote_sha": "c" * 40, "source_head": "c" * 40, "pr_number": 1954,
+                     "pr_url": "https://example.invalid/pr/1954", "verified_at": "2026-12-20T12:00:03Z"}
+            task.update(review_submission=fresh, branch=fresh["branch"], pr_number=1954,
+                        pr_url=fresh["pr_url"], last_approved_head="c" * 40)
+            logs[2:2] = [
+                {"ts": "2026-12-20T12:00:02Z", "agent": "Antigravity", "type": "branch_retargeted",
+                 "task_id": "EVENT-1", "message": "Use published replacement branch",
+                 "previous_branch": "task/EVENT-1", "branch": fresh["branch"], "cleared_approved_head": False},
+                {"ts": "2026-12-20T12:00:03Z", "agent": "Antigravity", "type": "review_submission",
+                 "task_id": "EVENT-1", "message": "Submitted PR #1954 to Human/Ops: Replacement candidate ready",
+                 "submission": copy.deepcopy(fresh)},
+            ]
+            handoffs.insert(1, {**handoffs[0], "message": "Replacement candidate ready",
+                                "created_at": "2026-12-20T12:00:03Z"})
     return {"tasks": [task], "handoffs": handoffs, "blockers": []}, logs
 
 
@@ -3050,11 +3102,63 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             ai_status.normalize_handoffs(board)
                             self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 0 if action == "reopen" else 1)
 
+    def test_native_legacy_role_changes_and_retargeted_candidate(self) -> None:
+        for evolution in ("reviewer", "owner", "retarget"):
+            for mode in ("re_review_owner", "re_review_reviewer", "handoff"):
+                for action in ("approve", "reopen", "submit_review", "independent_wait", "missing_change", "missing_submission"):
+                    with self.subTest(evolution=evolution, mode=mode, action=action), tempfile.TemporaryDirectory() as directory:
+                        board, logs = legacy_review_receipt(mode, evolution)
+                        board["agents"] = copy.deepcopy(self.state["agents"])
+                        task = board["tasks"][0]
+                        submission = copy.deepcopy(task["review_submission"])
+                        sha = submission["remote_sha"]
+                        if action == "independent_wait":
+                            board["handoffs"].append({"task_id": "EVENT-1", "from": task["owner"],
+                                "to": "Human/Ops", "message": "Separate sign-off", "status": "pending"})
+                        elif action == "missing_change":
+                            logs.pop(2)
+                        elif action == "missing_submission":
+                            logs = [e for e in logs if e.get("type") != "review_submission"]
+                        log_file = Path(directory) / "ai-activity-log.jsonl"
+                        log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                        with (
+                            mock.patch.object(ai_status, "LOG_FILE", log_file),
+                            mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
+                            mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
+                            mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
+                            mock.patch.object(ai_status, "review_submission_for_task", return_value=copy.deepcopy(submission)),
+                            mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)),
+                            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                        ):
+                            # A fresh submission after retarget supplies candidate
+                            # identity even without the retarget audit event; the
+                            # original assignment still proves unchanged roles.
+                            held = action in {"independent_wait", "missing_submission"} or (
+                                action == "missing_change" and evolution != "retarget")
+                            if held:
+                                before = copy.deepcopy(board)
+                                with self.assertRaises(SystemExit):
+                                    ai_status.command_approve(board, ["EVENT-1", "Must remain held"])
+                                self.assertEqual(board, before)
+                            elif action == "reopen":
+                                ai_status.command_reopen(board, ["EVENT-1", "Finding", "--reason=review_finding"])
+                                self.assertEqual(task["review_reopen_count"], 1)
+                            elif action == "submit_review":
+                                with mock.patch.dict(os.environ, {"AI_NAME": task["owner"]}):
+                                    ai_status.command_submit_review(board, ["EVENT-1", str(task["pr_number"]), "Same candidate"])
+                                self.assertEqual(len([h for h in board["handoffs"]
+                                    if h["status"] == "pending" and h["to"] == "Human/Ops"]), 1)
+                            else:
+                                ai_status.command_approve(board, ["EVENT-1", "Approved updated roles/candidate"])
+                                self.assertEqual(task["approved_head"], sha)
+                            self.assertEqual(task["review_submission"], submission)
+
     def test_legacy_redelivery_requires_unique_candidate_roles_and_event_order(self) -> None:
         for mode in ("re_review_owner", "re_review_reviewer", "handoff"):
             for defect in ("missing_assignment", "missing_submission", "missing_delivery", "duplicate_delivery",
                            "duplicate_submission", "duplicate_handoff", "wrong_actor", "wrong_role", "wrong_sha",
-                           "wrong_pr", "wrong_branch", "wrong_task", "out_of_order", "partial_stamp", "independent_wait"):
+                           "wrong_pr", "wrong_branch", "wrong_task", "out_of_order", "partial_stamp", "independent_wait",
+                           "retarget_without_submission"):
                 with self.subTest(mode=mode, defect=defect):
                     board, logs = legacy_review_receipt(mode)
                     task = board["tasks"][0]
@@ -3084,6 +3188,9 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         logs[1], logs[-1] = logs[-1], logs[1]
                     elif defect == "partial_stamp":
                         board["handoffs"][-1]["pr_number"] = 1953
+                    elif defect == "retarget_without_submission":
+                        logs.insert(2, {"ts": "2026-12-20T12:00:02Z", "agent": "Antigravity",
+                            "type": "branch_retargeted", "task_id": "EVENT-1", "branch": "task/OTHER"})
                     else:
                         board["handoffs"].append({"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
                                                   "status": "pending", "message": "Separate approval"})

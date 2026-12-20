@@ -10660,8 +10660,9 @@ def _matching_review_handoff_events(
     Pre-stamp writers did not put PR/role fields on handoff or re_review events.
     Their original verified submission binds the candidate; the exact assign
     serialization binds the roles at delivery. Current seats or message intent
-    cannot supply missing historical authority. Role/branch changes break that
-    chain until a fresh verified submission records the new binding.
+    cannot supply missing historical authority. Assignments update delivery
+    roles without rewriting the verified candidate or original submitter. A
+    branch change invalidates that candidate, not the unchanged recorded roles.
     """
     task_id = str(task.get("id") or "")
     submission = task.get("review_submission")
@@ -10694,11 +10695,10 @@ def _matching_review_handoff_events(
                 rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)",
                 str(entry.get("message") or ""),
             )
-            roles = assigned.groups() if assigned else (None, None)
-            if roles != (owner, reviewer):
-                anchor = None
-            owner, reviewer = roles
-        elif kind in ROLE_TRANSFER_LOG_TYPES or kind in {ASSIGNMENT_REPAIR_LOG_TYPE, "branch_retargeted"}:
+            owner, reviewer = assigned.groups() if assigned else (None, None)
+        elif kind == "branch_retargeted":
+            anchor = None
+        elif kind in ROLE_TRANSFER_LOG_TYPES or kind == ASSIGNMENT_REPAIR_LOG_TYPE:
             # A legacy event without a complete role snapshot is not a new grant.
             anchor = None
             owner = reviewer = None
@@ -10714,9 +10714,9 @@ def _matching_review_handoff_events(
                 and not entry.get("merge_group_recovery_publication")
                 and all(source.get(field) == submission.get(field) for field in _LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS)
                 and entry.get("agent") == source.get("submitted_by")
-                and reviewer == target
+                and owner and reviewer
                 and isinstance(entry.get("message"), str)
-                and entry["message"].startswith(f"Submitted PR #{source.get('pr_number')} to {target}: ")
+                and entry["message"].startswith(f"Submitted PR #{source.get('pr_number')} to {reviewer}: ")
             ):
                 anchor = source
         elif kind in {"handoff", "re_review"} and timestamp == created:
