@@ -2820,13 +2820,13 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             pr_url="https://example.invalid/pr/123")
                 task["review_submission"]["pr_url"] = task["pr_url"]
                 task["review_submission"]["submitted_by"] = "Human/Ops"
-                task["review_submission"]["source_authors"] = ["Human/Ops"]
+                # Human/Ops is the finalizer, not a synthetic worker author.
+                # Keep Codex's bound source range and real account independence.
                 board["handoffs"] = []
                 sha = task["review_submission"]["remote_sha"]
                 with (
                     mock.patch.object(ai_status, "LOG_FILE", Path(directory) / "ai-activity-log.jsonl"),
                     mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
-                    mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
                     mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
                     mock.patch.dict(os.environ, {"AI_NAME": "Claude"}),
                 ):
@@ -2848,11 +2848,40 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                                   "status": "pending", "message": "Separate operations approval"})
                     hold = ai_status.task_review_gate_obligation_hold_reason(task, state=board)
                     self.assertEqual(bool(hold), independent)
-                    delivery = {"verified_head": sha, "pull_request": {"state": "MERGED", "head_sha": sha,
-                                                                                     "merge_commit": "d" * 40}}
+                    def git_probe(args, *, sha=sha, **_kwargs):
+                        exact = {
+                            ("rev-parse", "--abbrev-ref", "HEAD"): "task/REG-002",
+                            ("rev-parse", "HEAD"): sha,
+                            ("show", "-s", "--format=%s", sha): "REG-002 deliver source",
+                            ("show", "-s", "--format=%b", sha): "LLM-Agent: Codex\nTask-ID: REG-002\nReviewer: Claude\n",
+                            ("show", "-s", "--format=%an", sha): "Codex",
+                            ("show", "-s", "--format=%ae", sha): "codex@example.invalid",
+                            ("status", "--porcelain", "--untracked-files=all"): "",
+                            ("remote",): "origin",
+                            ("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"): "origin/task/REG-002",
+                            ("rev-list", "--left-right", "--count", "origin/task/REG-002...HEAD"): "0 0",
+                        }
+                        if tuple(args) in exact:
+                            return exact[tuple(args)]
+                        if args[:2] == ["fetch", "origin"]:
+                            return ""
+                        if args[:2] == ["rev-parse", "--verify"]:
+                            return "d" * 40
+                        raise AssertionError(f"unexpected Git probe: {args}")
+                    merged_pr = {"number": 123, "state": "MERGED", "headRefOid": sha,
+                                 "headRefName": "task/REG-002", "baseRefName": "dev",
+                                 "mergedAt": "2026-12-20T12:00:00Z", "mergeCommit": {"oid": "d" * 40},
+                                 "statusCheckRollup": [{"__typename": "CheckRun", "name": "orchestrator",
+                                                        "status": "COMPLETED", "conclusion": "SUCCESS"}]}
                     with (
                         mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                        mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value=delivery) as collect,
+                        mock.patch.object(ai_status, "delivery_merge_target_branch", return_value="dev"),
+                        mock.patch.object(ai_status, "run_git_command", side_effect=git_probe),
+                        mock.patch.object(ai_status, "git_command_succeeds", return_value=True),
+                        mock.patch.object(ai_status, "repository_slug", return_value="example/repo"),
+                        mock.patch.object(ai_status, "git_remote_repository_slug", return_value="example/repo"),
+                        mock.patch.object(ai_status, "pull_request_status_for_branch", return_value=merged_pr),
+                        mock.patch.object(ai_status, "collect_done_delivery_metadata", wraps=ai_status.collect_done_delivery_metadata) as collect,
                         mock.patch.object(ai_status, "archive_terminal_task_from_state"),
                         mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
                     ):
@@ -2864,7 +2893,10 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             collect.assert_not_called()
                         else:
                             ai_status.command_done(board, ["REG-002", "Merged and finalized"])
+                            collect.assert_called_once()
                             self.assertEqual(task["status"], "done")
+                            self.assertEqual(task["delivery"]["verified_head"], sha)
+                            self.assertEqual(task["delivery"]["pr_merge_commit"], "d" * 40)
                             self.assertEqual(formal["status"], "done")
 
     def test_designated_human_ops_reviewer_submission_handoff_scope(self) -> None:
