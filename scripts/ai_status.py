@@ -10749,6 +10749,8 @@ def _matching_review_handoff_events(
     cannot supply missing historical authority. Assignments update delivery
     roles without rewriting the verified candidate or original submitter. A
     branch change invalidates that candidate, not the unchanged recorded roles.
+    A restore delivers an earlier signature: prove that signature independently
+    of the later owner's restore event and its delivery time/message.
     """
     task_id = str(task.get("id") or "")
     submission = task.get("review_submission")
@@ -10765,6 +10767,7 @@ def _matching_review_handoff_events(
         return matches
     owner = reviewer = None
     anchor: dict[str, Any] | None = None
+    approvals: list[tuple[dict[str, Any], str]] = []
     previous_ts: datetime | None = None
     seen_submissions: set[str] = set()
     had_verified_candidate = bool(task.get("last_approved_head") or task.get("approved_head"))
@@ -10780,6 +10783,11 @@ def _matching_review_handoff_events(
             "branch_retargeted", "review_submission", "reopen", "re_review", "handoff", "start", "done",
             *ROLE_TRANSFER_LOG_TYPES, ASSIGNMENT_REPAIR_LOG_TYPE,
         }:
+            matches.clear()
+            approvals.clear()
+        if finalize and kind == "progress":
+            # Progress settles the earlier delivery but preserves the durable
+            # reviewer signature that restore_approved is allowed to re-freeze.
             matches.clear()
         if kind in {"review_submission", "pre_review", "review_approved"}:
             had_verified_candidate = True
@@ -10806,6 +10814,7 @@ def _matching_review_handoff_events(
             # pair does; assigning the old pair back cannot restore it.
             if finalize and (not assigned or assigned_roles != (owner, reviewer)):
                 matches.clear()
+                approvals.clear()
             owner, reviewer = assigned_roles
         elif kind == "branch_retargeted":
             anchor = None
@@ -10831,13 +10840,30 @@ def _matching_review_handoff_events(
             ):
                 anchor = source
         elif finalize and kind == "review_approved":
-            if (timestamp == created and anchor is not None
-                    and (owner, reviewer) == (target, sender)
+            if (anchor is not None and (owner, reviewer) == (target, sender)
                     and entry.get("agent") == reviewer
-                    and entry.get("message") == handoff.get("message")
                     and not review_independence_block_reason(owner, reviewer)
                     and all(not review_independence_block_reason(author, reviewer)
                             for author in [anchor.get("submitted_by"), *(anchor.get("source_authors") or [])])):
+                approvals.append((anchor, reviewer))
+                if timestamp == created and entry.get("message") == handoff.get("message"):
+                    matches.append(anchor)
+                else:
+                    matches.clear()
+            else:
+                matches.clear()
+                approvals.clear()
+        elif finalize and kind == "restore_approved":
+            # The owner restores, but never signs. The unique original
+            # reviewer approval must survive unchanged seats and candidate;
+            # neither the restore actor nor today's roles can replace it.
+            if (timestamp == created and anchor is not None
+                    and approvals == [(anchor, task.get("last_approved_by"))]
+                    and (owner, reviewer) == (target, sender)
+                    and reviewer == task.get("last_approved_by")
+                    and entry.get("agent") == owner
+                    and entry.get("approved_head") == anchor.get("remote_sha")
+                    and entry.get("message") == handoff.get("message")):
                 matches.append(anchor)
             else:
                 matches.clear()
