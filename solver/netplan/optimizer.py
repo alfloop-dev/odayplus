@@ -2382,25 +2382,39 @@ def diagnose_infeasible(
         affected_budget_entities = tuple(
             sorted(option.entity_id for option in cheapest_by_entity)
         )
+    has_action_policy = bool(constraints.min_action_counts or constraints.max_action_counts)
+
+    def _append_search_limit_diagnosis(reason: str) -> None:
+        diagnostics.append(
+            InfeasibilityDiagnosis(
+                violated_constraint="diagnostic_search_limit",
+                affected_stores=tuple(sorted(options_by_entity)),
+                required_relaxation=reason,
+                business_impact=(
+                    "required-action, joint-resource, and destination-conflict diagnosis is incomplete; "
+                    "this is not a proof of a business constraint violation"
+                    if has_action_policy
+                    else "joint-resource and destination-conflict diagnosis is incomplete; "
+                    "this is not a proof of a business constraint violation"
+                ),
+                suggested_action=(
+                    "reduce scenario size to obtain exhaustive required-action and joint-constraint diagnostics"
+                    if has_action_policy
+                    else "reduce scenario size to obtain exhaustive joint-constraint diagnostics"
+                ),
+            )
+        )
+
     try:
         floors = _required_action_policy_floors(
             eval_options_by_entity, constraints, full_options_by_entity=options_by_entity
         )
     except _IndependentSearchLimit as exc:
         floors = _RequiredActionPolicyFloors()
-        diagnostics.append(
-            InfeasibilityDiagnosis(
-                violated_constraint="diagnostic_search_limit",
-                affected_stores=tuple(sorted(options_by_entity)),
-                required_relaxation=str(exc),
-                business_impact=(
-                    "required-action budget and destination-conflict diagnosis is incomplete; "
-                    "this is not a proof of a business constraint violation"
-                ),
-                suggested_action="reduce scenario size to obtain exhaustive required-action diagnostics",
-            )
-        )
-    has_action_policy = bool(constraints.min_action_counts or constraints.max_action_counts)
+        _append_search_limit_diagnosis(str(exc))
+    else:
+        if floors.search_limit_reason is not None:
+            _append_search_limit_diagnosis(floors.search_limit_reason)
     if floors.site_conflict_only:
         contested_entities = sorted(
             {
@@ -2632,7 +2646,7 @@ def diagnose_infeasible(
             for action, maximum in sorted(constraints.max_action_counts.items(), key=lambda item: item[0].value)
         ]
         families = {label.split(".", 1)[0] for label in floors.joint_resource_conflicts}
-        if policy_parts:
+        if policy_parts and not floors.joint_conflicts_independent_of_action_policy:
             required_relaxation = (
                 f"relax resource caps ({conflicts}) or action requirements ({', '.join(policy_parts)})"
             )
@@ -4228,6 +4242,8 @@ class _RequiredActionPolicyFloors:
     # Union of actual violated resource caps across whole policy-compatible
     # portfolios, only published if NONE meets all resource caps together.
     joint_resource_conflicts: tuple[str, ...] = ()
+    joint_conflicts_independent_of_action_policy: bool = False
+    search_limit_reason: str | None = None
     site_conflict_only: bool = False
     site_conflict_entities: tuple[str, ...] = ()
     lease_reuse_conflict_only: bool = False
@@ -4425,43 +4441,26 @@ def _required_action_policy_floors(
 
     entities = sorted(options_by_entity)
     trajectories_by_entity: list[list[tuple[ActionOption, ...]]] = []
-    combinations = 1
-    try:
-        for entity in entities:
-            trajs = _entity_trajectories(
-                options_by_entity[entity],
-                full_options=full_map[entity],
-                max_trajectories=MAX_INDEPENDENT_DECISION_COMBINATIONS,
-                constraints=constraints,
-                is_multiperiod=is_multiperiod,
-            )
-            if not trajs:
-                return _RequiredActionPolicyFloors()
-            combinations *= len(trajs)
-            if combinations > MAX_INDEPENDENT_DECISION_COMBINATIONS:
-                raise _IndependentSearchLimit(
-                    "independent NetPlan search exceeds "
-                    f"{MAX_INDEPENDENT_DECISION_COMBINATIONS} decision combinations; "
-                    "reduce scenario size for exhaustive verification"
-                )
-            trajectories_by_entity.append(trajs)
-    except _IndependentSearchLimit:
-        if constraints.min_action_counts:
-            raise
-        return _RequiredActionPolicyFloors()
+    for entity in entities:
+        trajs = _entity_trajectories(
+            options_by_entity[entity],
+            full_options=full_map[entity],
+            max_trajectories=MAX_INDEPENDENT_DECISION_COMBINATIONS,
+            constraints=constraints,
+            is_multiperiod=is_multiperiod,
+        )
+        if not trajs:
+            return _RequiredActionPolicyFloors()
+        trajectories_by_entity.append(trajs)
 
-    best_effective: Decimal | None = None
-    best_base: Decimal | None = None
-    min_period_budget: dict[str, Decimal] = {}
-    min_resource: dict[str, Decimal] = {}
-    min_period_resource: dict[tuple[str, str], Decimal] = {}
-    observed_conflict_sets: set[frozenset[str]] = set()
-    found_resource_feasible = False
-    found_ignoring_conflicts = False
-    conflict_entities: set[str] = set()
-    lease_reuse_entities: set[str] = set()
-    lease_reuse_sites: set[str] = set()
-    lease_reuse_periods: set[str] = set()
+    combinations = 1
+    exceeds_search_limit = False
+    for trajs in trajectories_by_entity:
+        combinations *= len(trajs)
+        if combinations > MAX_INDEPENDENT_DECISION_COMBINATIONS:
+            exceeds_search_limit = True
+            break
+
     global_res_caps = (
         ("construction_days", constraints.max_construction_days),
         ("equipment_units", constraints.max_equipment_units),
@@ -4498,6 +4497,151 @@ def _required_action_policy_floors(
             lambda opt: float(opt.labour_headcount),
         ),
     )
+    active_resource_caps: list[
+        tuple[str, str | None, str | None, Decimal, Callable[[ActionOption], float]]
+    ] = [
+        (
+            "max_budget",
+            None,
+            None,
+            _decimal_value(constraints.max_budget),
+            lambda opt: _effective_budget_cost(opt, constraints),
+        ),
+    ]
+    for attr, cap in global_res_caps:
+        if cap is not None:
+            active_resource_caps.append(
+                (
+                    f"max_{attr}",
+                    attr,
+                    None,
+                    _decimal_value(cap),
+                    lambda opt, attr=attr: float(getattr(opt, attr)),
+                )
+            )
+    for cap_label, attr_name, cap_map, metric in period_excess_specs:
+        for pk, period_cap in sorted(cap_map.items()):
+            active_resource_caps.append(
+                (
+                    f"{cap_label}.{pk}",
+                    attr_name,
+                    pk,
+                    _decimal_value(period_cap),
+                    metric,
+                )
+            )
+
+    def _resource_usage(
+        options_seq: Sequence[ActionOption],
+        attr_name: str | None,
+        period_key: str | None,
+        metric: Callable[[ActionOption], float],
+    ) -> Decimal | None:
+        scoped = (
+            options_seq
+            if period_key is None
+            else [
+                opt
+                for opt in options_seq
+                if _normalized_period_key(opt.period_key) == period_key
+            ]
+        )
+        if attr_name is not None and any(getattr(opt, attr_name) is None for opt in scoped):
+            return None
+        return _decimal_sum([metric(opt) for opt in scoped])
+
+    def _minimal_conflict_union(conflict_sets: set[frozenset[str]]) -> tuple[str, ...]:
+        minimal_conflict_sets = [
+            conflict_set
+            for conflict_set in conflict_sets
+            if not any(other < conflict_set for other in conflict_sets)
+        ]
+        return tuple(
+            sorted(cap for conflict_set in minimal_conflict_sets for cap in conflict_set)
+        )
+
+    if exceeds_search_limit:
+        limit_msg = (
+            "independent NetPlan search exceeds "
+            f"{MAX_INDEPENDENT_DECISION_COMBINATIONS} decision combinations; "
+            "reduce scenario size for exhaustive verification"
+        )
+        proven_joint_conflicts: set[str] = set()
+        has_missing_resource = False
+        cap_entity_usages: list[list[list[Decimal]]] = []
+        cap_entity_mins: list[list[Decimal]] = []
+        cap_total_mins: list[Decimal] = []
+        individually_exceeded_caps: set[str] = set()
+        for cap_label, attr_name, period_key, cap_dec, metric in active_resource_caps:
+            entity_usages: list[list[Decimal]] = []
+            entity_mins: list[Decimal] = []
+            for trajs in trajectories_by_entity:
+                usages: list[Decimal] = []
+                for traj in trajs:
+                    usage = _resource_usage(traj, attr_name, period_key, metric)
+                    if usage is None:
+                        has_missing_resource = True
+                        break
+                    usages.append(usage)
+                if has_missing_resource:
+                    break
+                entity_usages.append(usages)
+                entity_mins.append(min(usages))
+            if has_missing_resource:
+                break
+            total_min = sum(entity_mins, Decimal("0"))
+            cap_entity_usages.append(entity_usages)
+            cap_entity_mins.append(entity_mins)
+            cap_total_mins.append(total_min)
+            if total_min > cap_dec:
+                individually_exceeded_caps.add(cap_label)
+
+        if not has_missing_resource:
+            for e_idx, trajs in enumerate(trajectories_by_entity):
+                entity_conflict_sets: set[frozenset[str]] = set()
+                has_feasible_traj = False
+                for t_idx in range(len(trajs)):
+                    traj_conflicts: set[str] = set()
+                    for c_idx, (cap_label, _attr_name, _period_key, cap_dec, _metric) in enumerate(
+                        active_resource_caps
+                    ):
+                        lower_bound = cap_entity_usages[c_idx][e_idx][t_idx] + (
+                            cap_total_mins[c_idx] - cap_entity_mins[c_idx][e_idx]
+                        )
+                        if lower_bound > cap_dec:
+                            traj_conflicts.add(cap_label)
+                    if not traj_conflicts:
+                        has_feasible_traj = True
+                        break
+                    entity_conflict_sets.add(frozenset(traj_conflicts))
+                if not has_feasible_traj and entity_conflict_sets:
+                    entity_minimal_caps = _minimal_conflict_union(entity_conflict_sets)
+                    if not set(entity_minimal_caps).issubset(individually_exceeded_caps):
+                        proven_joint_conflicts.update(entity_minimal_caps)
+
+        if proven_joint_conflicts:
+            has_action_policy = bool(
+                constraints.min_action_counts or constraints.max_action_counts
+            )
+            return _RequiredActionPolicyFloors(
+                joint_resource_conflicts=tuple(sorted(proven_joint_conflicts)),
+                joint_conflicts_independent_of_action_policy=True,
+                search_limit_reason=limit_msg if has_action_policy else None,
+            )
+        raise _IndependentSearchLimit(limit_msg)
+
+    best_effective: Decimal | None = None
+    best_base: Decimal | None = None
+    min_period_budget: dict[str, Decimal] = {}
+    min_resource: dict[str, Decimal] = {}
+    min_period_resource: dict[tuple[str, str], Decimal] = {}
+    observed_conflict_sets: set[frozenset[str]] = set()
+    found_resource_feasible = False
+    found_ignoring_conflicts = False
+    conflict_entities: set[str] = set()
+    lease_reuse_entities: set[str] = set()
+    lease_reuse_sites: set[str] = set()
+    lease_reuse_periods: set[str] = set()
     for chosen_trajs in product(*trajectories_by_entity):
         selected = tuple(option for traj in chosen_trajs for option in traj)
         counts = Counter(option.action for option in selected)
@@ -4576,22 +4720,12 @@ def _required_action_policy_floors(
         # joint feasibility and cannot diagnose such a conflict.
         portfolio_conflicts: set[str] = set()
         missing_resource = False
-        if effective > _decimal_value(constraints.max_budget):
-            portfolio_conflicts.add("max_budget")
-        for attr, cap in global_res_caps:
-            if cap is None:
-                continue
-            if any(getattr(opt, attr) is None for opt in selected):
+        for cap_label, attr_name, period_key, cap_dec, metric in active_resource_caps:
+            usage = _resource_usage(selected, attr_name, period_key, metric)
+            if usage is None:
                 missing_resource = True
-            elif _decimal_exceeds_cap([getattr(opt, attr) for opt in selected], cap):
-                portfolio_conflicts.add(f"max_{attr}")
-        for cap_label, attr_name, cap_map, metric in period_excess_specs:
-            for pk, period_cap in cap_map.items():
-                pk_opts = [opt for opt in selected if _normalized_period_key(opt.period_key) == pk]
-                if attr_name is not None and any(getattr(opt, attr_name) is None for opt in pk_opts):
-                    missing_resource = True
-                elif _decimal_exceeds_cap([metric(opt) for opt in pk_opts], period_cap):
-                    portfolio_conflicts.add(f"{cap_label}.{pk}")
+            elif usage > cap_dec:
+                portfolio_conflicts.add(cap_label)
         # Missing inputs are not evidence of resource infeasibility. The input
         # boundary rejects them; do not manufacture a diagnosis here.
         if missing_resource:
@@ -4605,14 +4739,7 @@ def _required_action_policy_floors(
     if found_resource_feasible or not observed_conflict_sets:
         joint_conflicts: tuple[str, ...] = ()
     else:
-        minimal_conflict_sets = [
-            conflict_set
-            for conflict_set in observed_conflict_sets
-            if not any(other < conflict_set for other in observed_conflict_sets)
-        ]
-        joint_conflicts = tuple(
-            sorted(cap for conflict_set in minimal_conflict_sets for cap in conflict_set)
-        )
+        joint_conflicts = _minimal_conflict_union(observed_conflict_sets)
     return _RequiredActionPolicyFloors(
         min_effective_budget=best_effective,
         min_base_budget=best_base,

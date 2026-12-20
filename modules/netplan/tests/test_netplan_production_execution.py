@@ -4579,6 +4579,270 @@ def test_cross_resource_period_caps_without_action_counts_diagnose_exit_continui
                 ]
 
 
+def _five_store_two_period_rows() -> list[dict[str, object]]:
+    return [
+        {
+            "store_id": f"STR-{idx}",
+            "period_key": pk,
+            "baseline_gross_margin": 100.0,
+            "keep_risk": 0.0,
+            "exit_cost": exit_cost,
+            "labour_headcount": {
+                "KEEP": labour,
+                "IMPROVE": labour,
+                "MOVE": labour,
+                "EXIT": labour,
+            },
+            "source_snapshot_ids": [f"sim-{idx}-{pk}"],
+        }
+        for idx in range(5)
+        for pk, exit_cost, labour in (("2026Q4", 1.0, 0), ("2027Q1", 0.0, 1))
+    ]
+
+
+def test_five_store_cross_resource_period_caps_without_action_counts_diagnose_exit_continuity_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    service = NetPlanService(repository=InMemoryNetPlanRepository())
+    rows = _five_store_two_period_rows()
+    for q4_budget, q1_labour in ((0.0, 0.0), (5.0, 0.0), (0.0, 5.0)):
+        constraints = NetPlanConstraints(
+            max_budget=100.0,
+            enforce_multiperiod_sequencing=True,
+            max_budget_by_period={"2026Q4": q4_budget},
+            max_labour_headcount_by_period={"2027Q1": q1_labour},
+        )
+        assert constraints.min_action_counts == {}
+        assert constraints.max_action_counts == {}
+        scenario = service.create_scenario(
+            tenant_id="sim-five-store-joint",
+            scenario_name=f"five-store-{int(q4_budget)}-{int(q1_labour)}",
+            planning_horizon="2026-10-01..2027-03-31",
+            constraints=constraints,
+            existing_stores=rows,
+            correlation_id=f"sim-five-store-{int(q4_budget)}-{int(q1_labour)}",
+        )
+        solve = service.solve(scenario.scenario_id, alternative_limit=2)
+        replay = production.NetPlanProductionExecutor().execute(
+            scenario, alternative_limit=2
+        )
+        expected_hash = compute_solver_problem_hash(
+            scenario.options_by_entity, constraints, 100_000.0, 2
+        )
+        assert solve.problem_hash == expected_hash
+        assert solve.execution_metadata["problem_hash"] == expected_hash
+        cp = solve.result
+        assert cp.solver_version == production.NETPLAN_PRODUCTION_SOLVER_VERSION
+        assert (
+            validate_network_plan_solve_result(
+                options_by_entity=scenario.options_by_entity,
+                constraints=constraints,
+                solve_result=cp,
+                alternative_limit=None,
+                expected_solver_version=production.NETPLAN_PRODUCTION_SOLVER_VERSION,
+            )
+            == ()
+        )
+        assert replay.metadata["problem_hash"] == solve.problem_hash
+        assert replay.result.solver_status == cp.solver_status
+        assert replay.result.objective_value == cp.objective_value
+        assert replay.result.selected_actions == cp.selected_actions
+        assert replay.result.diagnostics == cp.diagnostics
+        if q4_budget == 0.0 and q1_labour == 0.0:
+            assert cp.infeasible is True
+            codes = {d.violated_constraint for d in cp.diagnostics}
+            assert "joint_resource_caps" in codes
+            assert "combined_constraints" not in codes
+            assert "diagnostic_search_limit" not in codes
+            text = " | ".join(str(d) for d in cp.diagnostics)
+            assert "max_budget_by_period.2026Q4" in text
+            assert "max_labour_headcount_by_period.2027Q1" in text
+            assert "exit" in text.lower()
+            assert "combined_constraints" not in text
+            assert "min_action_counts" not in text
+            assert "action requirements ()" not in text
+        elif q4_budget == 5.0:
+            assert cp.solver_status == "optimal"
+            assert cp.budget_usage == pytest.approx(5.0)
+            assert [
+                (a.entity_id, a.period_key, a.action)
+                for a in sorted(cp.selected_actions, key=lambda item: (item.entity_id, item.period_key))
+            ] == [(f"STR-{idx}", "2026Q4", NetworkAction.EXIT) for idx in range(5)]
+        else:
+            assert cp.solver_status == "optimal"
+            assert cp.budget_usage == pytest.approx(0.0)
+            assert cp.objective_value == pytest.approx(1000.0)
+            assert [
+                (a.entity_id, a.period_key, a.action)
+                for a in sorted(cp.selected_actions, key=lambda item: (item.entity_id, item.period_key))
+            ] == [
+                (f"STR-{idx}", pk, NetworkAction.KEEP)
+                for idx in range(5)
+                for pk in ("2026Q4", "2027Q1")
+            ]
+
+
+def test_five_store_cross_store_joint_cap_exceeding_search_limit_reports_diagnostic_search_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    service = NetPlanService(repository=InMemoryNetPlanRepository())
+    constraints = NetPlanConstraints(
+        max_budget=100.0,
+        enforce_multiperiod_sequencing=True,
+        max_budget_by_period={"2026Q4": 2.0},
+        max_labour_headcount_by_period={"2027Q1": 2.0},
+    )
+    assert constraints.min_action_counts == {}
+    assert constraints.max_action_counts == {}
+    scenario = service.create_scenario(
+        tenant_id="sim-five-store-limit",
+        scenario_name="five-store-search-limit",
+        planning_horizon="2026-10-01..2027-03-31",
+        constraints=constraints,
+        existing_stores=_five_store_two_period_rows(),
+        correlation_id="sim-five-store-limit",
+    )
+    solve = service.solve(scenario.scenario_id, alternative_limit=2)
+    cp = solve.result
+    assert cp.solver_version == production.NETPLAN_PRODUCTION_SOLVER_VERSION
+    assert cp.infeasible is True
+    codes = {d.violated_constraint for d in cp.diagnostics}
+    assert "diagnostic_search_limit" in codes
+    assert "combined_constraints" not in codes
+    assert "joint_resource_caps" not in codes
+    assert (
+        validate_network_plan_solve_result(
+            options_by_entity=scenario.options_by_entity,
+            constraints=constraints,
+            solve_result=cp,
+            alternative_limit=None,
+            expected_solver_version=production.NETPLAN_PRODUCTION_SOLVER_VERSION,
+        )
+        == ()
+    )
+
+
+def test_five_store_single_binding_cap_without_action_counts_does_not_blame_dominated_option_cap() -> None:
+    options: dict[str, tuple[ActionOption, ...]] = {
+        "STR-0": (
+            ActionOption(
+                "STR-0",
+                NetworkAction.KEEP,
+                expected_gross_margin=100.0,
+                budget_cost=20.0,
+                risk_score=0.0,
+                period_key="2026Q4",
+                labour_headcount=0,
+                source_snapshot_ids=("sim-0-2026Q4",),
+            ),
+            ActionOption(
+                "STR-0",
+                NetworkAction.IMPROVE,
+                expected_gross_margin=120.0,
+                budget_cost=30.0,
+                risk_score=0.0,
+                period_key="2026Q4",
+                labour_headcount=0,
+                source_snapshot_ids=("sim-0-2026Q4",),
+            ),
+            ActionOption(
+                "STR-0",
+                NetworkAction.MOVE,
+                expected_gross_margin=110.0,
+                budget_cost=30.0,
+                risk_score=0.0,
+                period_key="2026Q4",
+                labour_headcount=0,
+                source_snapshot_ids=("sim-0-2026Q4",),
+            ),
+            ActionOption(
+                "STR-0",
+                NetworkAction.EXIT,
+                expected_gross_margin=0.0,
+                budget_cost=25.0,
+                risk_score=0.0,
+                period_key="2026Q4",
+                labour_headcount=0,
+                source_snapshot_ids=("sim-0-2026Q4",),
+            ),
+            ActionOption(
+                "STR-0",
+                NetworkAction.KEEP,
+                expected_gross_margin=100.0,
+                budget_cost=0.0,
+                risk_score=0.0,
+                period_key="2027Q1",
+                labour_headcount=0,
+                source_snapshot_ids=("sim-0-2027Q1",),
+            ),
+            ActionOption(
+                "STR-0",
+                NetworkAction.IMPROVE,
+                expected_gross_margin=120.0,
+                budget_cost=0.0,
+                risk_score=0.0,
+                period_key="2027Q1",
+                labour_headcount=5,
+                source_snapshot_ids=("sim-0-2027Q1",),
+            ),
+            ActionOption(
+                "STR-0",
+                NetworkAction.MOVE,
+                expected_gross_margin=110.0,
+                budget_cost=0.0,
+                risk_score=0.0,
+                period_key="2027Q1",
+                labour_headcount=5,
+                source_snapshot_ids=("sim-0-2027Q1",),
+            ),
+            ActionOption(
+                "STR-0",
+                NetworkAction.EXIT,
+                expected_gross_margin=0.0,
+                budget_cost=0.0,
+                risk_score=0.0,
+                period_key="2027Q1",
+                labour_headcount=0,
+                source_snapshot_ids=("sim-0-2027Q1",),
+            ),
+        )
+    }
+    for idx in range(1, 5):
+        entity_id = f"STR-{idx}"
+        options[entity_id] = tuple(
+            ActionOption(
+                entity_id,
+                action,
+                expected_gross_margin=100.0 if action is not NetworkAction.EXIT else 0.0,
+                budget_cost=0.0,
+                risk_score=0.0,
+                period_key=pk,
+                labour_headcount=0,
+                source_snapshot_ids=(f"sim-{idx}-{pk}",),
+            )
+            for pk in ("2026Q4", "2027Q1")
+            for action in (
+                NetworkAction.KEEP,
+                NetworkAction.IMPROVE,
+                NetworkAction.MOVE,
+                NetworkAction.EXIT,
+            )
+        )
+    constraints = NetPlanConstraints(
+        max_budget=100.0,
+        enforce_multiperiod_sequencing=True,
+        max_budget_by_period={"2026Q4": 10.0},
+        max_labour_headcount_by_period={"2027Q1": 1.0},
+    )
+    diagnostics = optimizer.diagnose_infeasible(options, constraints)
+    codes = {d.violated_constraint for d in diagnostics}
+    assert "max_budget_by_period.2026Q4" in codes
+    assert "joint_resource_caps" not in codes
+    assert all("max_labour_headcount_by_period.2027Q1" not in str(d) for d in diagnostics)
+
+
 def test_single_binding_cap_without_action_counts_does_not_blame_dominated_option_cap() -> None:
     options = {
         "STR-A": (
