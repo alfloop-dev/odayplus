@@ -6223,7 +6223,7 @@ def test_runner_authorizations_are_what_the_product_records() -> None:
         if "approver" in spec.granted_actors:
             assert spec.readback.path == spec.read.path
             assert spec.readback.authorization == spec.read.authorization
-    assert len(seen) == 6 + 8 + 10  # reads, extra reads, writes
+    assert len(seen) == 6 + 10 + 10  # reads, extra reads, writes
 
 
 def test_policy_probe_authorization_is_what_the_product_records() -> None:
@@ -7541,8 +7541,8 @@ _WRITE_REPLIES = [
     ("governance", "/api/v1/operator/governance/decisions", "idempotentReplay", "write:decision"),
     (
         "governance",
-        "/api/v1/audit/evidence/export",
-        "replayed",
+        "/api/v1/operator/governance/evidence-package",
+        "idempotentReplay",
         "write:export_evidence_package",
     ),
     ("franchise", "/api/v1/operator/shell/franchisee/reports", "idempotentReplay", "write:report"),
@@ -8008,6 +8008,13 @@ def test_resealed_expansion_submitted_approvals_must_be_clean_and_distinct(fault
             "/api/v1/audit/evidence/exports",
             lambda p: bool(p["exports"]),
             lambda p: p["exports"].append(None),
+        ),
+        (
+            "governance",
+            "GET",
+            "/api/v1/operator/governance/evidence-packages",
+            lambda p: bool(p["items"]),
+            lambda p: p["items"].append(None),
         ),
         (
             "intake",
@@ -8943,6 +8950,7 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "decision_refusal_ledger_digest_changed",
         "decision_refusal_ledger_status_403",
         "decision_refusal_exporter_exports_status_403",
+        "decision_refusal_operator_packages_status_403",
         "cross_refusal_proof_missing",
         "cross_refusal_decision_id_altered",
         "cross_refusal_export_audit_nonzero",
@@ -8953,8 +8961,11 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "cross_refusal_foreign_audit_export_nonzero",
         "cross_refusal_foreign_audit_status_403",
         "cross_refusal_foreign_exports_status_403",
+        "cross_refusal_foreign_operator_packages_status_403",
         "exporter_readback_home_ledger_count_mismatch",
         "exporter_readback_foreign_ledger_digest_changed",
+        "operator_packages_status_403",
+        "operator_packages_reason_tampered",
     ],
 )
 def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
@@ -9006,6 +9017,8 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["status"] = 403
     elif fault == "decision_refusal_exporter_exports_status_403":
         gov["captured"]["decision_role_export_denied"]["exporter_exports_status"] = 403
+    elif fault == "decision_refusal_operator_packages_status_403":
+        gov["captured"]["decision_role_export_denied"]["exporter_operator_packages_status"] = 403
     elif fault == "cross_refusal_proof_missing":
         gov["captured"].pop("cross_tenant_export_denied")
     elif fault == "cross_refusal_decision_id_altered":
@@ -9028,10 +9041,16 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["cross_tenant_export_denied"]["foreign_audit"]["status"] = 403
     elif fault == "cross_refusal_foreign_exports_status_403":
         gov["captured"]["cross_tenant_export_denied"]["foreign_exports_status"] = 403
+    elif fault == "cross_refusal_foreign_operator_packages_status_403":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages_status"] = 403
     elif fault == "exporter_readback_home_ledger_count_mismatch":
         gov["captured"]["exporter_readback"]["home_ledger"]["tenant_retained_count"] = 99
     elif fault == "exporter_readback_foreign_ledger_digest_changed":
         gov["captured"]["exporter_readback"]["foreign_ledger"]["tenant_retained_digest"] = "0" * 64
+    elif fault == "operator_packages_status_403":
+        gov["captured"]["exporter_readback"]["operator_packages_status"] = 403
+    elif fault == "operator_packages_reason_tampered":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["reason"] = "tampered"
     else:
         gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "pdf"
     _resealed_refusal(receipt, "governance")
@@ -9073,8 +9092,8 @@ def test_governance_preserves_existing_evidence_export_history_and_refuses_repla
             resp = super().request(method, path, **kwargs)
             if (
                 method == "POST"
-                and path == "/api/v1/audit/evidence/export"
-                and resp.status == 201
+                and path == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
             ):
                 self.evidence_exports = [self.evidence_exports[-1]]
             return resp
