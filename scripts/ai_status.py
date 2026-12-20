@@ -10752,6 +10752,7 @@ def _matching_review_handoff_events(
     anchor: dict[str, Any] | None = None
     previous_ts: datetime | None = None
     seen_submissions: set[str] = set()
+    had_verified_candidate = bool(task.get("last_approved_head") or task.get("approved_head"))
     for entry in logs:
         if not isinstance(entry, dict) or entry.get("task_id") != task_id:
             continue
@@ -10760,6 +10761,8 @@ def _matching_review_handoff_events(
             return []
         previous_ts = timestamp
         kind = entry.get("type")
+        if kind in {"review_submission", "pre_review", "review_approved"}:
+            had_verified_candidate = True
         if kind == "assign":
             # This is the native writer's wire format, not prose classification.
             assigned = re.fullmatch(
@@ -10791,7 +10794,7 @@ def _matching_review_handoff_events(
             ):
                 anchor = source
         elif kind in {"handoff", "re_review"} and timestamp == created:
-            unpublished_request = kind == "re_review" and submission is None and not seen_submissions
+            unpublished_request = kind == "re_review" and submission is None and not had_verified_candidate
             if (anchor is None and not unpublished_request) or (owner, reviewer) != (sender, target):
                 continue
             actor = entry.get("agent")

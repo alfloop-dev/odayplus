@@ -3266,6 +3266,27 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                 self.assertEqual(task["approved_head"], sha)
                             self.assertEqual(task["review_submission"], submission)
 
+    def test_unpublished_request_cannot_cover_a_lost_verified_candidate(self) -> None:
+        for retained_signature in (False, True):
+            with self.subTest(retained_signature=retained_signature), tempfile.TemporaryDirectory() as directory:
+                board, logs = legacy_review_receipt("re_review_owner")
+                task = board["tasks"][0]
+                task.pop("review_submission")
+                # Lost submission evidence is not proof of first publication:
+                # either the native approval event or its retained signature
+                # still proves that a verified candidate existed before it.
+                logs = [entry for entry in logs if entry["type"] != "review_submission"]
+                if retained_signature:
+                    logs = [entry for entry in logs if entry["type"] != "review_approved"]
+                else:
+                    task.pop("last_approved_head", None)
+                    task.pop("last_approved_by", None)
+                log_file = Path(directory) / "ai-activity-log.jsonl"
+                log_file.write_text("".join(json.dumps(entry) + "\n" for entry in logs))
+                with mock.patch.object(ai_status, "LOG_FILE", log_file):
+                    self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(
+                        task, state=board, ignore_designated_review_handoff_for="Human/Ops"))
+
     def test_legacy_redelivery_requires_unique_candidate_roles_and_event_order(self) -> None:
         for mode in ("re_review_owner", "re_review_reviewer", "handoff"):
             for defect in ("missing_assignment", "missing_submission", "missing_delivery", "duplicate_delivery",
