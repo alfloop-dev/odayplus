@@ -144,6 +144,7 @@ def create_operator_router(
     netplan_request_owner: Any | None = None,
     netplan_runtime_mode: str | None = None,
     evidence_store: Any | None = None,
+    canonical_evidence_export_for_tenant: Any | None = None,
     intake_repository: Any | None = None,
     intake_workflow_store: Any | None = None,
     intake_workflow_policy: Any | None = None,
@@ -810,7 +811,10 @@ def create_operator_router(
         from apps.api.app.routes.operator_modules.live_service import (
             DurableTenantServiceResolver,
         )
-        from modules.opsboard.application.governance import GovernanceService
+        from modules.opsboard.application.governance import (
+            GovernanceExportUnavailable,
+            GovernanceService,
+        )
         from shared.infrastructure.persistence.operator_domains import (
             DurableOperatorDomainStateRepository,
         )
@@ -1206,6 +1210,11 @@ def create_operator_router(
                 priceops_repository=priceops_owner,
                 tenant_id=tenant_id,
                 require_canonical=True,
+                canonical_evidence_export_provider=(
+                    (lambda: canonical_evidence_export_for_tenant(tenant_id))
+                    if callable(canonical_evidence_export_for_tenant)
+                    else None
+                ),
             )
 
         def save_governance_growth(
@@ -1222,7 +1231,6 @@ def create_operator_router(
             exporter=lambda service: service.export_state(),
             mutating_methods={
                 "decide",
-                "export_evidence_package",
                 "upsert_approval",
             },
             after_save=save_governance_growth,
@@ -1250,7 +1258,10 @@ def create_operator_router(
             ).snapshot(tenant_id=tenant_id)
 
         def pending_snapshot_for_request(
-            request: Request, native_state: dict[str, Any] | None = None,
+            request: Request,
+            native_state: dict[str, Any] | None = None,
+            *,
+            include_retained_exports: bool = False,
         ) -> dict[str, Any]:
             from modules.opsboard.application.operator_pending_projection import (
                 project_pending_snapshot,
@@ -1258,7 +1269,12 @@ def create_operator_router(
 
             # This cache belongs to the verified request, never a shared service
             # or a mutable actor closure retained across requests.
-            cached = getattr(request.state, "operator_pending_snapshot", None)
+            cache_attr = (
+                "operator_pending_snapshot_with_retained_exports"
+                if include_retained_exports
+                else "operator_pending_snapshot"
+            )
+            cached = getattr(request.state, cache_attr, None)
             if cached is not None:
                 return cached
             try:
@@ -1273,7 +1289,10 @@ def create_operator_router(
                         store_ids=context["store_ids"],
                     )
                 snapshot = governance_read_service(request).snapshot(
-                    role_id=context["role_id"], correlation_id=context["correlation_id"],
+                    role_id=context["role_id"],
+                    correlation_id=context["correlation_id"],
+                    principal=principal if include_retained_exports else None,
+                    include_retained_exports=include_retained_exports,
                 )
                 projected = project_pending_snapshot(
                     snapshot, native_state, principal=principal,
@@ -1286,13 +1305,16 @@ def create_operator_router(
                 )
             except HTTPException:
                 raise
+            except GovernanceExportUnavailable as exc:
+                code = 410 if "purged_content" in str(exc) else 503
+                raise HTTPException(status_code=code, detail=str(exc)) from exc
             except Exception as exc:
                 raise HTTPException(status_code=503, detail={
                     "code": "OPERATOR_PENDING_OWNER_UNAVAILABLE",
                     "state": "unavailable",
                     "message": "Canonical pending review ownership is unavailable",
                 }) from exc
-            request.state.operator_pending_snapshot = projected
+            setattr(request.state, cache_attr, projected)
             return projected
 
         def pending_state_for_request(request: Request, state: dict[str, Any]) -> dict[str, Any]:
@@ -1318,9 +1340,22 @@ def create_operator_router(
                     pass
             return projected
 
-        def pending_governance_snapshot(request: Request) -> dict[str, Any]:
-            return {key: value for key, value in pending_snapshot_for_request(request).items()
-                    if not key.startswith("_")}
+        def pending_governance_snapshot(
+            request: Request,
+            *,
+            include_retained_exports: bool = True,
+        ) -> dict[str, Any]:
+            return {
+                key: value
+                for key, value in pending_snapshot_for_request(
+                    request,
+                    include_retained_exports=include_retained_exports,
+                ).items()
+                if not key.startswith("_")
+            }
+
+        def pending_governance_approval_snapshot(request: Request) -> dict[str, Any]:
+            return pending_governance_snapshot(request, include_retained_exports=False)
 
         def network_read_scope_snapshot(request: Request) -> dict[str, Any]:
             principal = request.state.operator_principal
@@ -1482,6 +1517,7 @@ def create_operator_router(
                 service_resolver=governance_resolver,
                 read_service_resolver=governance_read_service,
                 snapshot_reader=pending_governance_snapshot,
+                approval_snapshot_reader=pending_governance_approval_snapshot,
             )
         )
         from apps.api.app.routes.operator_modules.users_roles import (
