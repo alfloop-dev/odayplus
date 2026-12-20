@@ -3091,7 +3091,7 @@ def _handoff_has_legacy_review_provenance(
     logs: list[dict[str, Any]] | None = None,
     finalize: bool = False,
 ) -> bool:
-    """Bind an unstamped delivery to its verified submission and unique native writer event."""
+    """Bind an unstamped review/finalize delivery to its candidate and unique native writer event."""
     if not isinstance(handoffs, list):
         return False
     if any(field in handoff for field in _REVIEW_HANDOFF_STAMP_FIELDS):
@@ -10741,7 +10741,7 @@ def _matching_review_submission_events(
 def _matching_review_handoff_events(
     task: dict[str, Any], handoff: dict[str, Any], logs: list[dict[str, Any]], *, finalize: bool = False,
 ) -> list[dict[str, Any]]:
-    """Prove native submit_review, handoff and re_review deliveries separately.
+    """Prove native submit_review, handoff, re_review and approval deliveries separately.
 
     Pre-stamp writers did not put PR/role fields on handoff or re_review events.
     Their original verified submission binds the candidate; the exact assign
@@ -10822,6 +10822,8 @@ def _matching_review_handoff_events(
                     and all(not review_independence_block_reason(author, reviewer)
                             for author in [anchor.get("submitted_by"), *(anchor.get("source_authors") or [])])):
                 matches.append(anchor)
+            else:
+                matches.clear()
         elif not finalize and kind in {"handoff", "re_review"} and timestamp == created:
             unpublished_request = kind == "re_review" and submission is None and not had_verified_candidate
             if (anchor is None and not unpublished_request) or (owner, reviewer) != (sender, target):

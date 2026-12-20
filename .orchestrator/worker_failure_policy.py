@@ -3710,7 +3710,7 @@ def _task_active_board_obligations(
     has_pending_non_worker_handoff = any(
         str(handoff.get("task_id") or "").strip() == task_id
         and handoff not in designated_review_handoffs
-        and not runtime_ai_status._handoff_is_review_finalize_handoff(task, handoff)
+        and not runtime_ai_status._handoff_is_review_finalize_handoff(task, handoff, state=board)
         and str(handoff.get("status") or "").strip().lower()
         not in {"done", runtime_ai_status.HANDOFF_SUPERSEDED}
         and not (

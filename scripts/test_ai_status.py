@@ -2878,6 +2878,12 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         ai_status.command_approve(board, ["REG-002", "Independent reviewer approved"])
                     formal = board["handoffs"][-1]
                     self.assertEqual(formal["to"], "Human/Ops")
+                    for _ in range(3):
+                        ai_status.normalize_handoffs(board)
+                        self.assertEqual([h for h in board["handoffs"] if h["status"] == "pending"], [formal])
+                        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
+                    with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
+                        self.assertEqual(ai_status.task_review_status_payload(task, "review_approved", state=board)["state"], "success")
                     for field in ("remote_sha", "pr_number", "branch", "base_branch", "submitted_by", "source_authors"):
                         altered = copy.deepcopy(board)
                         if legacy:
@@ -2946,6 +2952,89 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             self.assertEqual(task["delivery"]["verified_head"], sha)
                             self.assertEqual(task["delivery"]["pr_merge_commit"], "d" * 40)
                             self.assertEqual(formal["status"], "done")
+
+    def test_legacy_finalize_evidence_and_independent_obligations_fail_closed(self) -> None:
+        cases = (
+            "missing_assign", "missing_submission", "missing_approval", "duplicate_approval", "duplicate_handoff",
+            "wrong_approver", "wrong_roles", "wrong_message", "wrong_time", "partial_stamp", "partial_candidate",
+            "event_bound", "source_mismatch", "same_account", "later_re_review", "later_approval", "retargeted",
+            "independent_handoff", "independent_blocker", "explicit_wait",
+        )
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                board, logs = legacy_finalize_receipt()
+                board["agents"] = copy.deepcopy(self.state["agents"])
+                task, formal = board["tasks"][0], board["handoffs"][-1]
+                if case.startswith("missing_"):
+                    logs.pop({"missing_assign": 0, "missing_submission": 1, "missing_approval": 2}[case])
+                elif case == "duplicate_approval":
+                    logs.append(copy.deepcopy(logs[-1]))
+                elif case == "duplicate_handoff":
+                    board["handoffs"].append(copy.deepcopy(formal))
+                elif case == "wrong_approver":
+                    logs[-1]["agent"] = "Codex"
+                elif case == "wrong_roles":
+                    logs[0]["message"] = "Assigned REG-002 to Human/Ops with reviewer Codex"
+                elif case == "wrong_message":
+                    formal["message"] = "Another operation"
+                elif case == "wrong_time":
+                    formal["created_at"] = "2026-12-20T12:00:03Z"
+                elif case == "partial_stamp":
+                    formal["handoff_kind"] = "review_finalize"
+                elif case == "partial_candidate":
+                    formal["review_candidate"] = copy.deepcopy(task["review_submission"])
+                elif case == "event_bound":
+                    formal.update(event_id="separate-event", event_version=1)
+                elif case == "source_mismatch":
+                    logs[1]["submission"]["source_base"] = "c" * 40
+                elif case == "same_account":
+                    task["review_submission"]["source_authors"] = ["Claude2"]
+                    logs[1]["submission"]["source_authors"] = ["Claude2"]
+                elif case in {"later_re_review", "later_approval"}:
+                    logs.append({"task_id": "REG-002", "ts": "2026-12-20T12:00:03Z", "agent": "Claude",
+                                 "type": "re_review" if case == "later_re_review" else "review_approved", "message": "New delivery"})
+                elif case == "retargeted":
+                    task["branch"] = "task/REG-002-new"
+                elif case == "independent_handoff":
+                    board["handoffs"].append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
+                                              "status": "pending", "message": "Separate approval"})
+                elif case == "independent_blocker":
+                    board["blockers"].append({"task_id": "REG-002", "owner": "Human/Ops", "waiting_for": "Human/Ops", "status": "open"})
+                else:
+                    task["waiting_for"] = "Human/Ops"
+                log_file = Path(directory) / "ai-activity-log.jsonl"
+                log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                with (
+                    mock.patch.object(ai_status, "LOG_FILE", log_file),
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=task["approved_head"]),
+                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"),
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
+                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                ):
+                    before = copy.deepcopy(board)
+                    self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
+                    self.assertEqual(ai_status.task_review_status_payload(task, "review_approved", state=board)["state"], "pending")
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_re_review(board, ["REG-002", "Must not clear obligations"])
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_done(board, ["REG-002", "Must not finalize"])
+                    collect.assert_not_called()
+                    self.assertEqual(board, before)
+
+    def test_legacy_finalize_provenance_survives_native_log_rotation(self) -> None:
+        for keep_lines in (0, 1, 2):
+            with self.subTest(keep_lines=keep_lines), tempfile.TemporaryDirectory() as directory:
+                board, logs = legacy_finalize_receipt()
+                log_file = Path(directory) / "ai-activity-log.jsonl"
+                log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                with (
+                    mock.patch.object(ai_status, "LOG_FILE", log_file),
+                    mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+                    mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep_lines),
+                ):
+                    self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
+                    self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board))
 
     def test_designated_human_ops_reviewer_submission_handoff_scope(self) -> None:
         sha = "a" * 40

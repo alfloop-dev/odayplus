@@ -21887,6 +21887,47 @@ class WorkerReassignmentTests(unittest.TestCase):
                 commit.assert_called_once()
                 self.assertEqual(json.loads(path.read_text()), board)
 
+    def test_legacy_human_owner_finalize_shared_obligations_and_merge_routing(self) -> None:
+        import dispatch_engine
+        from test_ai_status import legacy_finalize_receipt
+
+        real_advance = dispatch_engine.advance_approved_prs_to_merge
+        for fault in (None, "missing_approval", "duplicate_handoff", "independent_handoff", "independent_blocker"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                receipt, logs = legacy_finalize_receipt()
+                config, path, state = self._enter_event_harness(stack, Path(directory), **receipt["tasks"][0])
+                board = json.loads(path.read_text())
+                board["handoffs"] = receipt["handoffs"]
+                if fault == "missing_approval":
+                    logs.pop()
+                elif fault == "duplicate_handoff":
+                    board["handoffs"].append(dict(board["handoffs"][-1]))
+                elif fault == "independent_handoff":
+                    board["handoffs"].append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
+                                              "status": "pending", "message": "Separate operations approval"})
+                elif fault == "independent_blocker":
+                    board["blockers"].append({"task_id": "REG-002", "owner": "Human/Ops", "waiting_for": "Human/Ops", "status": "open"})
+                path.write_text(json.dumps(board))
+                ai_status.LOG_FILE.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value=receipt["tasks"][0]["approved_head"]))
+                stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
+                route = stack.enter_context(mock.patch.object(dispatch_engine, "route_approved_pr_to_merge", return_value=("queued", "scheduled")))
+                for _ in range(3):
+                    current = json.loads(path.read_text())
+                    self.assertEqual(supervisor.task_has_unresolved_decision_obligation(
+                        config, current["tasks"][0], status=current, include_static_gates=False), bool(fault))
+                    if fault:
+                        for actor, role in (("Claude", "reviewer"), ("Codex", "helper"), ("Pi", "owner")):
+                            self.assertFalse(supervisor.agent_can_take_task(config, actor, current["tasks"][0], role=role))
+                    self.assertEqual(self._tick(config, state, times=1), [])
+                self.assertEqual(self._tick(config, {"workers": {}, "queue": {"events": {}}}, times=1), [])
+                self.assertEqual(json.loads(path.read_text())["handoffs"], board["handoffs"])
+                real_advance(config, json.loads(path.read_text()), {"review_approved"})
+                if fault:
+                    route.assert_not_called()
+                else:
+                    route.assert_called_once()
+
     def test_real_ci_probe_candidate_replacement_isolated_across_ticks(self) -> None:
         """Only GitHub responses are faked: A's cached probe must not time/repair B."""
         from test_ai_status import legacy_review_receipt
