@@ -42,6 +42,9 @@ REQUIRED_VISUAL_ROUTES = {
     "/operator?ws=govern",
     "/intake/:intakeId",
 }
+DATA_DEPENDENT_VISUAL_ROUTES = {"/intake/:intakeId"}
+VALID_ACCEPTANCE_TIERS = {"tier0", "tier1", "tier2"}
+NON_PRODUCTION_TIERS = {"tier0", "tier1"}
 CANONICAL_LABEL_IMPLEMENTATIONS = {
     # Package 10's combined reference dialog is intentionally implemented as
     # two focused command dialogs in the canonical runtime.
@@ -102,16 +105,21 @@ def evaluate_release_go_decision(text):
     return True, f"decision status '{status_match.group(1).strip()}', final decision '{final}'"
 
 
-def validate_remote_visual_approval(path, *, expected_release_sha):
-    """Check receipt integrity, not capture identity, VDC outcomes or human approval.
+def validate_remote_visual_approval(path, *, expected_release_sha, tier="tier2"):
+    """Check receipt integrity under the caller-declared acceptance tier.
 
-    Each screenshots entry binds route, viewport, release_sha, path and sha256.
-    Paths are relative to the receipt directory and must stay within it. Original
-    PNGs must have distinct decoded pixels, be complete and decodable, and
-    be captured at the declared CSS width
-    (device scale factor 1). Named operating-role/session evidence, VDC-001–005
-    and independent signoff remain manual requirements of original task #1433.
+    The caller's ``tier`` is authoritative; a receipt can never downgrade a
+    ``tier2`` Production check. Under ``tier0``/``tier1`` (non-production),
+    ``status="automated_approved"`` is accepted when accompanied by passing
+    ``automated_checks`` (authenticated non-admin business role, zero console
+    errors, zero horizontal overflow), and data-dependent detail routes listed
+    in ``DATA_DEPENDENT_VISUAL_ROUTES`` may be explicitly recorded in
+    ``na_routes`` with a non-empty reason. Under ``tier2`` (default), all 21
+    distinct route/viewport screenshots and ``status="approved"`` remain
+    mandatory.
     """
+    if tier not in VALID_ACCEPTANCE_TIERS:
+        return [f"invalid acceptance tier {tier!r}; expected one of {sorted(VALID_ACCEPTANCE_TIERS)}"]
     if not path.exists():
         return ["remote visual approval artifact is missing"]
     try:
@@ -123,12 +131,32 @@ def validate_remote_visual_approval(path, *, expected_release_sha):
         return ["remote visual approval artifact must be an object"]
 
     errors = []
+    is_non_prod = tier in NON_PRODUCTION_TIERS
     if not isinstance(expected_release_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", expected_release_sha):
         errors.append("remote visual expected candidate must be a full 40-character SHA")
     if payload.get("release_sha") != expected_release_sha:
         errors.append("remote visual release_sha must match the canonical release candidate")
-    if payload.get("status") != "approved":
-        errors.append("remote visual approval status must be approved")
+    status = payload.get("status")
+    allowed_statuses = {"approved", "automated_approved"} if is_non_prod else {"approved"}
+    if status not in allowed_statuses:
+        if is_non_prod:
+            errors.append("remote visual approval status must be approved or automated_approved")
+        else:
+            errors.append("remote visual approval status must be approved")
+    if status == "automated_approved" and is_non_prod:
+        auto_checks = payload.get("automated_checks")
+        if not isinstance(auto_checks, dict):
+            errors.append("automated_approved receipt must include automated_checks")
+        else:
+            if auto_checks.get("authenticated_business_role") is not True:
+                errors.append("automated_checks.authenticated_business_role must be true")
+            if type(auto_checks.get("console_errors")) is not int or auto_checks["console_errors"] != 0:
+                errors.append("automated_checks.console_errors must be integer 0")
+            if (
+                type(auto_checks.get("horizontal_overflow_count")) is not int
+                or auto_checks["horizontal_overflow_count"] != 0
+            ):
+                errors.append("automated_checks.horizontal_overflow_count must be integer 0")
     if payload.get("authenticated") is not True:
         errors.append("remote visual run must be authenticated")
     if payload.get("canonical_html_sha256") != EXPECTED_HTML_SHA:
@@ -143,6 +171,32 @@ def validate_remote_visual_approval(path, *, expected_release_sha):
     if type(payload.get("production_fixture_count")) is not int or payload["production_fixture_count"] != 0:
         errors.append("remote visual run must prove zero production fixtures")
 
+    exempt_na_routes = set()
+    na_routes = payload.get("na_routes")
+    if na_routes is not None:
+        if not is_non_prod:
+            errors.append("na_routes are not permitted for tier2 production visual approval")
+        elif not isinstance(na_routes, list):
+            errors.append("na_routes must be a list of route/reason objects")
+        else:
+            for index, entry in enumerate(na_routes):
+                label = f"remote visual na_routes[{index}]"
+                if not isinstance(entry, dict):
+                    errors.append(f"{label} must be an object")
+                    continue
+                na_route = entry.get("route")
+                na_reason = entry.get("reason")
+                if not isinstance(na_route, str) or na_route not in DATA_DEPENDENT_VISUAL_ROUTES:
+                    errors.append(
+                        f"{label} route {na_route!r} is not eligible for N/A exemption"
+                    )
+                    continue
+                if not isinstance(na_reason, str) or not na_reason.strip():
+                    errors.append(f"{label} requires a non-empty reason")
+                    continue
+                exempt_na_routes.add(na_route)
+
+    effective_required_routes = REQUIRED_VISUAL_ROUTES - exempt_na_routes
     viewport_values = payload.get("viewports")
     viewports = {
         value for value in viewport_values if type(value) is int
@@ -153,17 +207,19 @@ def validate_remote_visual_approval(path, *, expected_release_sha):
     routes = {
         value for value in route_values if isinstance(value, str)
     } if isinstance(route_values, list) else set()
-    if not REQUIRED_VISUAL_ROUTES.issubset(routes):
+    if not effective_required_routes.issubset(routes):
         errors.append("remote visual run is missing a required route")
 
     required_pairs = {
         (route, viewport)
-        for route in REQUIRED_VISUAL_ROUTES
+        for route in effective_required_routes
         for viewport in REQUIRED_VISUAL_VIEWPORTS
     }
     screenshots = payload.get("screenshots")
     if not isinstance(screenshots, list):
-        return errors + ["remote visual screenshots must contain all 21 route/viewport pairs"]
+        return errors + [
+            f"remote visual screenshots must contain all {len(required_pairs)} route/viewport pairs"
+        ]
     seen_pairs = set()
     seen_paths = set()
     seen_hashes = set()
@@ -237,6 +293,12 @@ def main():
     parser.add_argument("--require-go", action="store_true", help="Enforce go/no-go release authorization presence.")
     parser.add_argument("--report", action="store_true", help="Print verification report.")
     parser.add_argument("--expected-sha", help="Additionally require this SHA to equal the canonical registry candidate (never overrides it).")
+    parser.add_argument(
+        "--tier",
+        choices=("tier0", "tier1", "tier2"),
+        default="tier2",
+        help="Acceptance tier: tier0/tier1 allow automated visual approval without Production GO/NO-GO; tier2 (default) enforces strict Production gates.",
+    )
     args = parser.parse_args()
 
     success = True
@@ -305,22 +367,27 @@ def main():
         )
         success = False
 
-    # 4. Check go/no-go authorization and authenticated remote visual evidence.
+    # 4. Check go/no-go authorization (tier2 only) and authenticated remote visual evidence.
     if args.require_go:
-        if RELEASE_GO_PATH.exists():
-            authorized, reason = evaluate_release_go_decision(
-                RELEASE_GO_PATH.read_text(encoding="utf-8")
-            )
-            if authorized:
-                report_lines.append(f"[PASS] PRODUCT_RELEASE_GO_NO_GO.md authorizes release ({reason}).")
-            else:
-                report_lines.append(
-                    f"[FAIL] PRODUCT_RELEASE_GO_NO_GO.md does not authorize release: {reason}."
+        if args.tier == "tier2":
+            if RELEASE_GO_PATH.exists():
+                authorized, reason = evaluate_release_go_decision(
+                    RELEASE_GO_PATH.read_text(encoding="utf-8")
                 )
+                if authorized:
+                    report_lines.append(f"[PASS] PRODUCT_RELEASE_GO_NO_GO.md authorizes release ({reason}).")
+                else:
+                    report_lines.append(
+                        f"[FAIL] PRODUCT_RELEASE_GO_NO_GO.md does not authorize release: {reason}."
+                    )
+                    success = False
+            else:
+                report_lines.append("[FAIL] --require-go specified but PRODUCT_RELEASE_GO_NO_GO.md is missing.")
                 success = False
         else:
-            report_lines.append("[FAIL] --require-go specified but PRODUCT_RELEASE_GO_NO_GO.md is missing.")
-            success = False
+            report_lines.append(
+                f"[SKIP] Tier {args.tier} non-production check does not require Production GO/NO-GO human signoff."
+            )
         # Use the existing registry/manifest owner; a self-consistent stale
         # receipt (or a caller-supplied SHA) must not choose its own candidate.
         candidate_errors = []
@@ -333,7 +400,9 @@ def main():
         if args.expected_sha is not None and args.expected_sha != candidate_sha:
             candidate_errors.append("--expected-sha must match the canonical release candidate")
         visual_errors = candidate_errors + validate_remote_visual_approval(
-            REMOTE_VISUAL_APPROVAL_PATH, expected_release_sha=candidate_sha
+            REMOTE_VISUAL_APPROVAL_PATH,
+            expected_release_sha=candidate_sha,
+            tier=args.tier,
         )
         if visual_errors:
             report_lines.append("[FAIL] Package 10 authenticated remote visual approval is incomplete:")
