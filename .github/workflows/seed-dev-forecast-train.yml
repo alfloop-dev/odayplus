@@ -13,15 +13,15 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: inventory (read-only), diagnose (read-only), install-views, or train
+        description: inventory, diagnose, state (read-only), install-views, or train
         default: inventory
         type: choice
-        options: [inventory, train, diagnose, install-views]
+        options: [inventory, train, diagnose, install-views, state]
       model:
         description: MODEL_SPECS key (forecastops, sitescore, heatzone, avm, ...); "all" for inventory
         default: all
       versions:
-        description: comma-separated model versions to register (train only)
+        description: comma-separated domain versions to register (train) or verify (state)
         default: ''
       train_start:
         description: training window start (train only)
@@ -46,7 +46,6 @@ jobs:
       MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
       ODP_MLFLOW_CLOUD_RUN_AUDIENCE: ${{ vars.ODP_MLFLOW_CLOUD_RUN_AUDIENCE }}
       ODP_MODEL_ARTIFACT_ROOT: gs://odayplus-runtime-20260825-model-artifacts/dev-model-releases
-      ODP_RELEASE_COMMIT_SHA: ${{ github.sha }}
       ODP_MODEL_TRAINING_ACTOR: github-actions:dev-model-train
       ACTION: ${{ inputs.action || 'inventory' }}
       MODEL: ${{ inputs.model || 'all' }}
@@ -63,7 +62,9 @@ jobs:
           git fetch --depth=1 origin dev
           git checkout FETCH_HEAD -- apps modules shared packages pipelines services models product_ops solver pyproject.toml uv.lock
           git checkout HEAD -- product_ops/data_platform/synthetic_source.py product_ops/data_platform/seed_sample_mongo.py
-          echo "dev code at $(git rev-parse FETCH_HEAD)"
+          product_sha=$(git rev-parse FETCH_HEAD)
+          echo "ODP_RELEASE_COMMIT_SHA=$product_sha" >> "$GITHUB_ENV"
+          echo "dev product code at $product_sha"
 
       - name: Authenticate to GCP (WIF) + ID token for dev MLflow
         id: auth

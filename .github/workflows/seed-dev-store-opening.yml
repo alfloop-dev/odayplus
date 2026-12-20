@@ -4,14 +4,21 @@ name: seed-dev-store-opening
 # through the official StoreOpeningBackfillEngine, so the SiteScore/HeatZone
 # training views (which require core.stores.opened_on) can be inventoried and
 # trained on simulated history (owner decision 2026-12-01,
-# ODP-PRODUCTION-MODEL-REGISTRY-001). Runs on a push of this file; it writes only
-# when MODE below is apply.
+# ODP-PRODUCTION-MODEL-REGISTRY-001). Push previews roll back. A manual
+# dispatch selects apply for the same Dev merchant.
 on:
   push:
     branches: [seed-dev-data-backfill]
     paths:
       - .github/workflows/seed-dev-store-opening.yml
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preview or apply the simulated store opening snapshot in Dev
+        type: choice
+        required: true
+        default: dry-run
+        options: [dry-run, apply]
 
 permissions:
   contents: read
@@ -27,11 +34,22 @@ jobs:
       CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
       DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
       ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
-      MODE: apply  # SiteScore merchant dry-run 280/280 OK
+      # A new content-addressed snapshot must be visible to the engine during
+      # validation. register-dry-run includes that registration in the rollback.
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'apply' && 'apply' || 'register-dry-run' }}
+      EXPECTED_STORE_COUNT: '360'
       MERCHANT_SOURCE_ID: ODP-DEMO-SITESCORE-001
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Load the store opening engine from protected dev
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin refs/heads/dev
+          engine_commit=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          git checkout "$engine_commit" -- apps/data_platform/store_opening.py
+          echo "Store opening engine commit: $engine_commit"
 
       - name: Authenticate to GCP (WIF)
         uses: google-github-actions/auth@v2
