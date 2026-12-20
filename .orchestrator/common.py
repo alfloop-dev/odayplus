@@ -238,7 +238,17 @@ RETIRED_CONFIG_KEYS: frozenset[str] = frozenset({"worker_tree_guard"})
 def retire_config_keys(config: Any) -> Any:
     if not isinstance(config, dict):
         return config
-    return {key: value for key, value in config.items() if key not in RETIRED_CONFIG_KEYS}
+    retired = {key: value for key, value in config.items() if key not in RETIRED_CONFIG_KEYS}
+    reassignment = retired.get("worker_reassignment")
+    if isinstance(reassignment, dict) and isinstance(reassignment.get("review_churn"), dict):
+        retired["worker_reassignment"] = {
+            **reassignment,
+            "review_churn": {
+                key: value for key, value in reassignment["review_churn"].items()
+                if key not in {"reassign_after_reopens", "require_different_account_pool"}
+            },
+        }
+    return retired
 
 
 @lru_cache(maxsize=1)

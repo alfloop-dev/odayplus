@@ -1286,7 +1286,7 @@ def advance_approved_prs_to_merge(
                 any(t is task for t in status.get(tasks_path, []))
                 and str(task.get("status") or "").lower() in finalize_statuses
                 and not _supervisor_module().task_has_unresolved_decision_obligation(
-                    config, task, status=status, include_static_gates=False
+                    config, task, status=status
                 )
             )
         try:
@@ -1316,7 +1316,7 @@ def advance_approved_prs_to_merge(
         if not _task_dependencies_done(config, status, task):
             continue
         if _supervisor_module().task_has_unresolved_decision_obligation(
-            config, task, status=status, include_static_gates=False
+            config, task, status=status
         ):
             continue
         try:

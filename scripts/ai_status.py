@@ -10785,9 +10785,20 @@ def _matching_review_handoff_events(
             had_verified_candidate = True
         if kind == "assign":
             # This is the native writer's wire format, not prose classification.
+            assignment_message = str(entry.get("message") or "")
+            if entry.get("cleared_optional_pin") == "frozen_evidence_base_sha":
+                previous_pin = entry.get("previous_frozen_evidence_base_sha")
+                suffix = f" (cleared erroneous optional pin frozen_evidence_base_sha={previous_pin})"
+                if (
+                    isinstance(previous_pin, str) and previous_pin.strip()
+                    and "frozen_evidence_base_sha" in entry
+                    and entry["frozen_evidence_base_sha"] is None
+                    and assignment_message.endswith(suffix)
+                ):
+                    assignment_message = assignment_message[:-len(suffix)]
             assigned = re.fullmatch(
                 rf"Assigned {re.escape(task_id)} to (\S+) with reviewer (\S+)",
-                str(entry.get("message") or ""),
+                assignment_message,
             )
             assigned_roles = assigned.groups() if assigned else (None, None)
             # Re-recording both existing seats (e.g. a title update) does not
@@ -12843,6 +12854,12 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
     designated_review_handoffs = _designated_reviewer_submission_handoffs(
         task, state, acting_reviewer=reviewer
     )
+    # Prove the old approval's delivery before replacing its candidate. Once
+    # submission is overwritten it is indistinguishable from an external wait.
+    replaced_finalize_handoffs = [
+        handoff for handoff in state.get("handoffs", [])
+        if _handoff_is_review_finalize_handoff(task, handoff, state=state)
+    ]
     clear_historical_waiting_for = waiting_for_is_historical_resolved_pointer(
         task, state, ignore_designated_review_handoff_for=reviewer
     )
@@ -12952,6 +12969,8 @@ def command_submit_review(state: dict[str, Any], args: list[str]) -> None:
             return
 
     timestamp = iso_now()
+    for handoff in replaced_finalize_handoffs:
+        handoff.update(status="done", resolved_at=timestamp)
     task["status"] = "review"
     if clear_historical_waiting_for:
         task.pop("waiting_for", None)
