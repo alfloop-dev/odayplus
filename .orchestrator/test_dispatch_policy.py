@@ -2926,6 +2926,8 @@ def test_review_dispatch_eligible_when_task_review_gate_pending_but_other_ci_gre
         return {
             "state": "OPEN",
             "headRefOid": "7" * 40,
+            "headRefName": "task/TASK-REV-GATE-PENDING-001",
+            "baseRefName": "dev",
             "statusCheckRollup": [
                 {
                     "__typename": "CheckRun",
