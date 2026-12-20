@@ -467,11 +467,12 @@ def _claude_provider_report(
     provider_binary = configured_provider_binary(
         config, provider_id=provider_id, section="runtime", default="claude"
     )
-    provider_auth_ready = claude_auth_ready(provider_binary, env=runtime_env, refresh_if_needed=False)
-    # Auth readiness is read off credential files and never executes the binary,
-    # so on its own it cannot tell a working CLI from a wrapper whose target is
-    # gone. `installed` stays broad here because Claude falls back to inbox
-    # delivery, but the claim that a local CLI worker can run must not.
+    provider_auth_ready = claude_auth_ready(provider_binary, env=runtime_env)
+    # Auth readiness is offline: credential files plus a bounded `auth status`
+    # that fails closed, and a long-lived env token is trusted without running
+    # the binary at all, so on its own it cannot tell a working CLI from a
+    # wrapper whose target is gone. `installed` stays broad here because Claude
+    # falls back to inbox delivery, but the claim that a local CLI worker can run must not.
     probe = cli_probe(provider_binary)
     cli_usable = bool(provider_binary) and not cli_is_dead(probe) and bool(provider_auth_ready)
     provider_home = str((provider_settings.get("runtime", {}) or {}).get("home") or "").strip()
@@ -623,9 +624,6 @@ def provider_capabilities(config: dict[str, Any] | None = None) -> dict[str, Any
     copilot_path, copilot_version = _find_extension("github.copilot-chat")
     claude_local = _claude_local_settings()
     gemini_settings = _gemini_settings(config, "gemini")
-    gemini_env = _gemini_runtime_env(config, "gemini")
-    _gemini_auth_ready(gemini_settings, oauth_creds_path=_gemini_oauth_creds_path(config, "gemini"), env=gemini_env)
-    _gemini_selected_auth_type(gemini_settings, oauth_creds_path=_gemini_oauth_creds_path(config, "gemini"), env=gemini_env)
     custom_agents = _custom_agents_info()
 
     claude_permissions = claude_local.get("permissions", {})

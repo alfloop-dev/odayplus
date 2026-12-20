@@ -162,7 +162,9 @@ function hasObservableEvidenceConsistency(row: Intervention): boolean {
   const e = row.effect, o = row.outcome;
   if (!e || !o || typeof o.has_control_group !== "boolean" || typeof o.randomized !== "boolean") return false;
   const rank = Number(e.evidence_level.charAt(1));
-  const baseRank = !e.observation_mature ? 0 : !o.has_control_group ? 1 : e.pretrend_status !== "PASS" ? 2 : o.randomized ? 4 : 3;
+  // Match InterventionOutcome.has_valid_control_group, not the raw declaration.
+  // parseIntervention validates the count before this consistency check runs.
+  const baseRank = !e.observation_mature ? 0 : !(o.has_control_group && Number(o.control_store_count) > 0) ? 1 : e.pretrend_status !== "PASS" ? 2 : o.randomized ? 4 : 3;
   return rank === baseRank || rank === 5 && (baseRank === 3 || baseRank === 4);
 }
 export function parseIntervention(v: unknown): Intervention | null {

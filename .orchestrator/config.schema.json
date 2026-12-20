@@ -1052,6 +1052,11 @@
     "supervisor": {
       "type": "object",
       "properties": {
+        "provider_capabilities_refresh_interval_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Reuse provider reports for this many seconds (default 900). Zero disables automatic refresh."
+        },
         "auto_refresh_provider_capabilities": {
           "type": "boolean"
         },
@@ -1184,9 +1189,6 @@
     "worker_reassignment": {
       "type": "object",
       "properties": {
-        "after_attempts": {
-          "type": "integer"
-        },
         "eligible_statuses": {
           "type": "array",
           "items": {
@@ -1207,9 +1209,6 @@
               "type": "string"
             }
           }
-        },
-        "reassign_on_terminal_failure": {
-          "type": "boolean"
         },
         "review_churn": {
           "type": "object",
@@ -1255,24 +1254,6 @@
     "worker_retry": {
       "type": "object",
       "properties": {
-        "backoff_schedule_seconds": {
-          "type": "array",
-          "items": {
-            "type": "integer"
-          }
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "fallback_mode": {
-          "type": "string"
-        },
-        "jitter_seconds": {
-          "type": "integer"
-        },
-        "max_attempts": {
-          "type": "integer"
-        },
         "transient_error_patterns": {
           "type": "array",
           "items": {

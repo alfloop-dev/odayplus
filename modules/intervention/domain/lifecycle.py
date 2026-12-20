@@ -38,7 +38,20 @@ from shared.governance.vocabularies import EvidenceLevel
 
 POLICY_VERSION = "intervention-lifecycle-policy-v1"
 FEATURE_VERSION = "intervention-feature-v1"
+CALCULATION_VERSION = "intervention-action-outcome-v1"
 MEASUREMENT_METHOD_DEFAULT = "panel_did"
+BLOCKING_CONFOUNDER_KINDS = frozenset(
+    {
+        "concurrent_promotion",
+        "promotion",
+        "equipment_outage",
+        "outage",
+        "downtime",
+        "overlapping_intervention",
+        "contamination",
+        "road_construction",
+    }
+)
 
 
 class InterventionKind(StrEnum):
@@ -329,6 +342,106 @@ class ObservationWindow:
 
 
 @dataclass(frozen=True)
+class ConfounderEvent:
+    """Confounding event overlapping an intervention observation window.
+
+    Records concurrent promotions, equipment outages, road construction, or
+    overlapping treatments so causal claims can be blocked and audited.
+    """
+
+    event_id: str
+    kind: str
+    store_id: str
+    started_at: datetime
+    ended_at: datetime
+    severity: str = "blocking"
+    source_ref: str = ""
+    description: str = ""
+
+    def overlaps(self, start: datetime, end: datetime) -> bool:
+        return windows_overlap(self.started_at, self.ended_at, start, end)
+
+    @property
+    def is_blocking(self) -> bool:
+        return (
+            self.severity.lower() == "blocking"
+            or self.kind.lower() in BLOCKING_CONFOUNDER_KINDS
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "kind": self.kind,
+            "store_id": self.store_id,
+            "started_at": self.started_at.isoformat(),
+            "ended_at": self.ended_at.isoformat(),
+            "severity": self.severity,
+            "source_ref": self.source_ref,
+            "description": self.description,
+            "is_blocking": self.is_blocking,
+        }
+
+
+@dataclass(frozen=True)
+class ActionExposure:
+    """Exposure metadata linking a PriceOps or AdLift action to its target cohort."""
+
+    source_module: str
+    action_ref: str
+    action_version: str
+    execution_id: str
+    tenant_id: str | None = None
+    treatment_store_ids: tuple[str, ...] = ()
+    exposure_start: datetime | None = None
+    exposure_end: datetime | None = None
+    exposed_units: int = 0
+    ad_spend: float = 0.0
+    dataset_version: str = ""
+    source_snapshot_ids: tuple[str, ...] = ()
+    external_delivery_executed: bool = False
+    exploration_enabled: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_module": self.source_module,
+            "action_ref": self.action_ref,
+            "action_version": self.action_version,
+            "execution_id": self.execution_id,
+            "tenant_id": self.tenant_id,
+            "treatment_store_ids": list(self.treatment_store_ids),
+            "exposure_start": self.exposure_start.isoformat() if self.exposure_start else None,
+            "exposure_end": self.exposure_end.isoformat() if self.exposure_end else None,
+            "exposed_units": self.exposed_units,
+            "ad_spend": self.ad_spend,
+            "dataset_version": self.dataset_version,
+            "source_snapshot_ids": list(self.source_snapshot_ids),
+            "external_delivery_executed": self.external_delivery_executed,
+            "exploration_enabled": self.exploration_enabled,
+        }
+
+
+@dataclass(frozen=True)
+class ControlGroupSpec:
+    """Matched control cohort metadata attached to a measured outcome."""
+
+    control_store_ids: tuple[str, ...] = ()
+    matched_pairs: tuple[tuple[str, str], ...] = ()
+    matching_method: str = ""
+    pretrend_status: PretrendStatus = PretrendStatus.INCONCLUSIVE
+
+    def overlaps_treatment(self, treatment_store_ids: tuple[str, ...]) -> bool:
+        return bool(set(self.control_store_ids) & set(treatment_store_ids))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "control_store_ids": list(self.control_store_ids),
+            "matched_pairs": [list(pair) for pair in self.matched_pairs],
+            "matching_method": self.matching_method,
+            "pretrend_status": self.pretrend_status.value,
+        }
+
+
+@dataclass(frozen=True)
 class InterventionOutcome:
     """Raw measured outcome (ODP-MOD-05 §5.1.4, ODP-ML-05 §15.2)."""
 
@@ -343,6 +456,53 @@ class InterventionOutcome:
     randomized: bool = False
     ad_spend: float = 0.0
     measurement_method: str = MEASUREMENT_METHOD_DEFAULT
+    action_ref: str = ""
+    action_version: str = ""
+    source_module: str = "intervention"
+    tenant_id: str | None = None
+    exposure: ActionExposure | None = None
+    treatment_store_ids: tuple[str, ...] = ()
+    control_store_ids: tuple[str, ...] = ()
+    control_group: ControlGroupSpec | None = None
+    confounders: tuple[ConfounderEvent, ...] = ()
+    source_snapshot_ids: tuple[str, ...] = ()
+    dataset_version: str = ""
+    calculation_version: str = CALCULATION_VERSION
+    report_id: str | None = None
+    report_version: int | None = None
+    evidence_assessable: bool = True
+    insufficiency_reason: str | None = None
+    idempotency_key: str | None = None
+    source_outcome_window: tuple[datetime, datetime] | None = None
+    source_label_maturity_time: datetime | None = None
+    source_record_sha256: str = ""
+
+    def observation_period(self, window: ObservationWindow) -> tuple[datetime, datetime, datetime]:
+        """Preserve the measured period without shortening either maturity gate."""
+        start, end = self.source_outcome_window or (window.opened_at, window.outcome_window_end)
+        maturity = max(window.maturity_time, end, self.source_label_maturity_time or end)
+        return start, end, maturity
+
+    @property
+    def control_disqualification_reasons(self) -> tuple[str, ...]:
+        """One population rule for qualification, evidence, labels and audit."""
+        reasons = []
+        if not self.has_control_group:
+            reasons.append("no_control_group")
+        elif self.control_store_count <= 0 or (
+            self.control_group is not None and not self.control_group.control_store_ids
+        ):
+            reasons.append("empty_control_group")
+        controls = set(self.control_store_ids)
+        if self.control_group is not None:
+            controls.update(self.control_group.control_store_ids)
+        if controls & set(self.treatment_store_ids):
+            reasons.append("control_overlaps_treatment")
+        return tuple(reasons)
+
+    @property
+    def has_valid_control_group(self) -> bool:
+        return not self.control_disqualification_reasons
 
     @property
     def iromi(self) -> float | None:
@@ -365,6 +525,32 @@ class InterventionOutcome:
             "ad_spend": self.ad_spend,
             "iromi": self.iromi,
             "measurement_method": self.measurement_method,
+            "action_ref": self.action_ref,
+            "action_version": self.action_version,
+            "source_module": self.source_module,
+            "tenant_id": self.tenant_id,
+            "exposure": self.exposure.to_dict() if self.exposure else None,
+            "treatment_store_ids": list(self.treatment_store_ids),
+            "control_store_ids": list(self.control_store_ids),
+            "control_group": self.control_group.to_dict() if self.control_group else None,
+            "confounders": [c.to_dict() for c in self.confounders],
+            "source_snapshot_ids": list(self.source_snapshot_ids),
+            "dataset_version": self.dataset_version,
+            "calculation_version": self.calculation_version,
+            "report_id": self.report_id,
+            "report_version": self.report_version,
+            "evidence_assessable": self.evidence_assessable,
+            "insufficiency_reason": self.insufficiency_reason,
+            "idempotency_key": self.idempotency_key,
+            "source_outcome_window": (
+                [time.isoformat() for time in self.source_outcome_window]
+                if self.source_outcome_window else None
+            ),
+            "source_label_maturity_time": (
+                self.source_label_maturity_time.isoformat()
+                if self.source_label_maturity_time else None
+            ),
+            "source_record_sha256": self.source_record_sha256,
         }
 
 
@@ -384,6 +570,20 @@ class EffectEvaluation:
     recommendation: Recommendation
     observation_mature: bool
     limitations: tuple[str, ...] = ()
+    outcome_qualified: bool = False
+    disqualification_reasons: tuple[str, ...] = ()
+    action_ref: str = ""
+    action_version: str = ""
+    source_module: str = "intervention"
+    tenant_id: str | None = None
+    control_store_ids: tuple[str, ...] = ()
+    confounders: tuple[ConfounderEvent, ...] = ()
+    source_snapshot_ids: tuple[str, ...] = ()
+    dataset_version: str = ""
+    calculation_version: str = CALCULATION_VERSION
+    report_id: str | None = None
+    report_version: int | None = None
+    audit_event_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -399,6 +599,20 @@ class EffectEvaluation:
             "recommendation": self.recommendation.value,
             "observation_mature": self.observation_mature,
             "limitations": list(self.limitations),
+            "outcome_qualified": self.outcome_qualified,
+            "disqualification_reasons": list(self.disqualification_reasons),
+            "action_ref": self.action_ref,
+            "action_version": self.action_version,
+            "source_module": self.source_module,
+            "tenant_id": self.tenant_id,
+            "control_store_ids": list(self.control_store_ids),
+            "confounders": [c.to_dict() for c in self.confounders],
+            "source_snapshot_ids": list(self.source_snapshot_ids),
+            "dataset_version": self.dataset_version,
+            "calculation_version": self.calculation_version,
+            "report_id": self.report_id,
+            "report_version": self.report_version,
+            "audit_event_id": self.audit_event_id,
         }
 
 
@@ -462,6 +676,23 @@ class LabelRecord:
     can_claim_causal: bool
     exclude_from_baseline: bool = True
     written_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    action_ref: str = ""
+    action_version: str = ""
+    source_module: str = "intervention"
+    tenant_id: str | None = None
+    control_store_ids: tuple[str, ...] = ()
+    confounders: tuple[ConfounderEvent, ...] = ()
+    source_snapshot_ids: tuple[str, ...] = ()
+    dataset_version: str = ""
+    policy_version: str = POLICY_VERSION
+    calculation_version: str = CALCULATION_VERSION
+    outcome_qualified: bool = False
+    disqualification_reasons: tuple[str, ...] = ()
+    report_id: str | None = None
+    report_version: int | None = None
+    audit_event_id: str = ""
+    correlation_id: str = ""
+    external_delivery_executed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -483,6 +714,23 @@ class LabelRecord:
             "can_claim_causal": self.can_claim_causal,
             "exclude_from_baseline": self.exclude_from_baseline,
             "written_at": self.written_at.isoformat(),
+            "action_ref": self.action_ref,
+            "action_version": self.action_version,
+            "source_module": self.source_module,
+            "tenant_id": self.tenant_id,
+            "control_store_ids": list(self.control_store_ids),
+            "confounders": [c.to_dict() for c in self.confounders],
+            "source_snapshot_ids": list(self.source_snapshot_ids),
+            "dataset_version": self.dataset_version,
+            "policy_version": self.policy_version,
+            "calculation_version": self.calculation_version,
+            "outcome_qualified": self.outcome_qualified,
+            "disqualification_reasons": list(self.disqualification_reasons),
+            "report_id": self.report_id,
+            "report_version": self.report_version,
+            "audit_event_id": self.audit_event_id,
+            "correlation_id": self.correlation_id,
+            "external_delivery_executed": self.external_delivery_executed,
         }
 
 
@@ -583,6 +831,20 @@ class Intervention:
         if self.observation_window is not None:
             return max(self.planned_end, self.observation_window.maturity_time)
         return self.planned_end
+
+    def exposure_period(self) -> tuple[datetime, datetime] | None:
+        """When the executed treatment was actually in force at its store.
+
+        Stopping or rolling back ends an exposure; it does not undo the days
+        already run. A treatment stopped before it started was never exposed.
+        """
+        if self.execution is None or self.observation_window is None:
+            return None
+        start = self.observation_window.opened_at
+        end = max(self.planned_end, self.observation_window.outcome_window_end)
+        if self.status in {InterventionStatus.STOPPED, InterventionStatus.ROLLED_BACK}:
+            end = next((t.at for t in self.history if t.to_status is self.status), end)
+        return (start, end) if start <= end else None
 
     def with_transition(
         self,
@@ -731,26 +993,26 @@ def detect_conflicts(
 def resolve_evidence_level(
     *,
     mature: bool,
-    has_control_group: bool,
-    pretrend_status: PretrendStatus,
-    randomized: bool,
+    outcome: InterventionOutcome,
     replicated: bool = False,
+    has_confounders: bool = False,
+    evidence_assessable: bool = True,
 ) -> EvidenceLevel:
     """Map outcome conditions to an Evidence Level (ODP-ML-05 §5, §8.3).
 
-    - Not mature → L0: before/after over an immature window is anecdotal.
-    - No control group → at most L1 (before/after).
-    - Control but pre-trend not passing → at most L2 (matched descriptive).
-    - Control + passing pre-trend → L3 (DiD validated), or L4 if randomized.
+    - Not mature or unassessable → L0: immature evidence is anecdotal.
+    - No valid control group → at most L1 (before/after).
+    - Control but pre-trend not passing or active confounders → at most L2.
+    - Control + passing pre-trend + no confounders → L3, or L4 if randomized.
     - Replicated / policy-ready can promote L3/L4 to L5.
     """
-    if not mature:
+    if not mature or not evidence_assessable:
         return EvidenceLevel.L0_ANECDOTAL
-    if not has_control_group:
+    if not outcome.has_valid_control_group:
         return EvidenceLevel.L1_BEFORE_AFTER
-    if pretrend_status is not PretrendStatus.PASS:
+    if outcome.pretrend_status is not PretrendStatus.PASS or has_confounders:
         return EvidenceLevel.L2_MATCHED_DESCRIPTIVE
-    base = EvidenceLevel.L4_RANDOMIZED if randomized else EvidenceLevel.L3_DID_VALIDATED
+    base = EvidenceLevel.L4_RANDOMIZED if outcome.randomized else EvidenceLevel.L3_DID_VALIDATED
     if replicated:
         return EvidenceLevel.L5_POLICY_READY
     return base
@@ -771,6 +1033,8 @@ def can_claim_causal(level: EvidenceLevel) -> bool:
 __all__ = [
     "ACTIVE_CONFLICT_STATUSES",
     "ACTIVE_INTERVENTION_STATUSES",
+    "BLOCKING_CONFOUNDER_KINDS",
+    "CALCULATION_VERSION",
     "CAUSAL_CLAIM_MIN_RANK",
     "DEFAULT_WINDOWS",
     "EFFECT_CLAIM_MIN_RANK",
@@ -778,11 +1042,14 @@ __all__ = [
     "MEASUREMENT_METHOD_DEFAULT",
     "POLICY_VERSION",
     "TERMINAL_STATUSES",
+    "ActionExposure",
     "AdjustmentRecord",
     "ApprovalRecord",
     "CloseDisposition",
     "CloseRecord",
     "ConflictResult",
+    "ConfounderEvent",
+    "ControlGroupSpec",
     "EffectEvaluation",
     "EligibilityResult",
     "EvaluationMethod",

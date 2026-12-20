@@ -185,6 +185,7 @@ verification_ownership:
         - .orchestrator/**/conftest.py
         - scripts/orchestrator/test_*.py
         - scripts/test_ai_status.py
+        - scripts/test_review_transfer_pool_recovery.py
         - scripts/test_supervisor_runtime_health.py
         - scripts/test_restart_supervisor.py
         - scripts/test_supervisor_watchdog_install.py

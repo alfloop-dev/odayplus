@@ -736,7 +736,10 @@ def test_scenario_6_tooling_skip_stays_bounded_to_tooling_only_changes() -> None
     )
     assert jobs["product"].get("needs") == ["freeze-policy", "change-scope", *product_lanes]
 
-    assert jobs["orchestrator"].get("if") is None, "orchestrator must never be skipped"
+    # `orchestrator` reports the delivery-tooling shards and, like `product`,
+    # always runs fail-closed; the shards themselves carry no condition.
+    assert jobs["orchestrator"].get("if") == "always()", "orchestrator must never be skipped"
+    assert jobs["orchestrator-shard"].get("if") is None, "orchestrator shards must never be skipped"
     assert jobs["change-scope"].get("if") is None, "the scope classifier must always run"
 
 
@@ -783,9 +786,11 @@ def test_scenario_6_workflow_only_changes_are_tooling_scoped() -> None:
     assert workflow_only["scope"] == "development_tooling"
     assert workflow_only["non_tooling_paths"] == []
 
-    # The orchestrator job is the coverage that does survive such a change.
+    # The orchestrator check is the coverage that does survive such a change:
+    # it always reports, and its shards are never skipped.
     jobs = _load_yaml(CI_WORKFLOW_PATH)["jobs"]
-    assert jobs["orchestrator"].get("if") is None
+    assert jobs["orchestrator"].get("if") == "always()"
+    assert jobs["orchestrator-shard"].get("if") is None
 
 
 def test_scenario_6_scope_classifier_resolves_the_merge_group_diff() -> None:

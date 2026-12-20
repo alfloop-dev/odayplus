@@ -370,3 +370,123 @@ def test_ordinary_unverified_case_never_claims_native_principal_audit_proof(owne
             params={"lifecycle_correlation_id": "ordinary-CID"})
     assert old.status_code == proof.status_code == 200
     assert "lifecycle_audit" not in old.json() and proof.json()["lifecycle_audit"] is None
+
+
+@pytest.mark.parametrize("control_count", [None, 0, -1, 2])
+def test_native_control_evidence_matches_qualification_from_api_to_readback(owned, control_count):
+    """A claimed control flag cannot replace a non-empty control population."""
+    _, client, workflow, _ = owned
+    iid = ready(owned, "outcomes")
+    payload = {**COMMANDS["outcomes"], "evaluation_method": "DID", "randomized": True}
+    if control_count is not None:
+        payload["control_store_count"] = control_count
+    body, hdr = lifecycle_transport(client, iid, "outcomes", payload)
+    response = send(client, iid, "outcomes", body, hdr)
+    assert response.status_code == 200, response.text
+    assert response.json()["outcome"]["control_store_count"] == (control_count or 0)
+
+    body, hdr = lifecycle_transport(
+        client, iid, "evaluate", {**COMMANDS["evaluate"], "replicated": True}
+    )
+    response = send(client, iid, "evaluate", body, hdr)
+    assert response.status_code == 200, response.text
+    receipt = response.json()
+    qualified = control_count is not None and control_count > 0
+    expected_level = "L5" if qualified else "L1"
+    for record in (receipt["effect"], receipt["label"]):
+        assert record["outcome_qualified"] is qualified
+        assert record["can_claim_causal"] is qualified
+        assert record["evidence_level"] == expected_level
+        assert ("empty_control_group" in record["disqualification_reasons"]) is not qualified
+
+    view = read(client, iid, hdr["x-correlation-id"])
+    assert view["effect"] == receipt["effect"]
+    label = client.get(f"/api/v1/interventions/{iid}/label", headers=headers())
+    assert label.status_code == 200, label.text
+    assert label.json() == receipt["label"]
+    event = audit(workflow, iid, hdr["x-correlation-id"])
+    assert event.event_id == view["lifecycle_audit"]["event_id"] == receipt["audit_event_id"]
+    assert event.metadata["outcome_qualified"] is qualified
+    assert event.metadata["can_claim_causal"] is qualified
+    assert event.metadata["evidence_level"] == expected_level
+    readback = workflow.get_action_outcome_readback(iid, tenant_id=TENANT)
+    assert readback.effect.to_dict() == receipt["effect"]
+    assert readback.label.to_dict() == receipt["label"]
+    assert readback.effect.audit_event_id == event.event_id
+    assert workflow.query_action_outcomes(
+        tenant_id=TENANT, audit_event_id=event.event_id, qualified_only=True
+    ) == ([readback] if qualified else [])
+
+
+def test_native_action_outcome_linkage_survives_audit_and_repository_readback(owned):
+    from modules.intervention.domain.lifecycle import CALCULATION_VERSION
+
+    _, client, workflow, _ = owned
+    iid = ready(owned, "outcomes")
+    invoke(
+        client,
+        iid,
+        "outcomes",
+        {
+            "incremental_revenue": 1200,
+            "incremental_gross_margin": 480,
+            "ad_spend": 120,
+            "has_control_group": True,
+            "pretrend_status": "PASS",
+            "treatment_store_count": 1,
+            "control_store_count": 2,
+            "evaluation_method": "DID",
+        },
+    )
+    immature_body, immature_hdr = lifecycle_transport(
+        client, iid, "evaluate", {**COMMANDS["evaluate"], "now": "2025-01-02T00:00:00+00:00"}
+    )
+    immature_resp = send(client, iid, "evaluate", immature_body, immature_hdr)
+    assert immature_resp.status_code == 200, immature_resp.text
+    immature_receipt = immature_resp.json()
+    immature_proof = read(client, iid, immature_hdr["x-correlation-id"])["lifecycle_audit"]
+    assert immature_proof["event_id"] == immature_receipt["audit_event_id"] == immature_receipt["label"]["audit_event_id"]
+    assert immature_receipt["effect"]["outcome_qualified"] is False
+    assert "observation_window_not_mature" in immature_receipt["effect"]["disqualification_reasons"]
+
+    mature_body, mature_hdr = lifecycle_transport(client, iid, "evaluate", COMMANDS["evaluate"])
+    mature_resp = send(client, iid, "evaluate", mature_body, mature_hdr)
+    assert mature_resp.status_code == 200, mature_resp.text
+    mature_receipt = mature_resp.json()
+    mature_proof = read(client, iid, mature_hdr["x-correlation-id"])["lifecycle_audit"]
+    assert mature_proof["event_id"] == mature_receipt["audit_event_id"] == mature_receipt["label"]["audit_event_id"]
+    assert mature_receipt["effect"]["outcome_qualified"] is True
+    assert mature_receipt["effect"]["calculation_version"] == CALCULATION_VERSION
+
+    readback = workflow.get_action_outcome_readback(iid, tenant_id=TENANT)
+    assert readback is not None
+    assert readback.effect is not None
+    assert readback.effect.audit_event_id == mature_proof["event_id"]
+    assert readback.label is not None
+    assert readback.label.audit_event_id == mature_proof["event_id"]
+    assert readback.label.external_delivery_executed is False
+    assert any(
+        e.event_id == mature_proof["event_id"]
+        and e.metadata.get("calculation_version") == CALCULATION_VERSION
+        and e.metadata.get("outcome_qualified") is True
+        for e in readback.audit_events
+    )
+
+    by_audit = workflow.query_action_outcomes(
+        tenant_id=TENANT,
+        calculation_version=CALCULATION_VERSION,
+        audit_event_id=mature_proof["event_id"],
+        qualified_only=True,
+        mature_only=True,
+    )
+    assert len(by_audit) == 1
+    assert by_audit[0].intervention.intervention_id == iid
+
+    # Foreign tenant cannot query via repository readback or HTTP view.
+    assert workflow.query_action_outcomes(tenant_id=FOREIGN, audit_event_id=mature_proof["event_id"]) == []
+    denied = client.get(
+        f"/api/v1/interventions/{iid}",
+        headers=headers(tenant=FOREIGN),
+        params={"lifecycle_correlation_id": mature_hdr["x-correlation-id"]},
+    )
+    assert denied.status_code == 403

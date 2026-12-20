@@ -46,7 +46,7 @@ from shared.governance.netplan_disclosure import (
     evaluate_disclosure,
 )
 from solver.netplan import ConstraintClass
-from solver.netplan.optimizer import _action_signature_for_actions
+from solver.netplan.optimizer import _action_signature_for_actions, _is_multiperiod_domain
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1669,7 +1669,9 @@ class NetworkRebalanceService:
             modelled_classes=expected_row_modelled,
             unmodelled_classes=expected_row_unmodelled,
             actions=candidate_actions,
-            action_signature=_action_signature_for_actions(candidate_actions),
+            action_signature=_action_signature_for_actions(
+                candidate_actions, is_multiperiod=_is_multiperiod_domain(canonical_scenario.options_by_entity)
+            ),
         )
 
     def _canonical_netplan_service(self) -> NetPlanService:

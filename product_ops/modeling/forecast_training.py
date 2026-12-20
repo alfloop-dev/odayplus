@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from statistics import fmean
 from typing import Any
+from uuid import UUID
 
 from modules.forecastops.model_contract import FORECASTOPS_HORIZON_WEEKS
 
@@ -20,6 +21,10 @@ def expand_forecast_horizon_rows(
 ) -> tuple[dict[str, Any], ...]:
     grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
     for row in rows:
+        if "is_training_eligible" in row and row["is_training_eligible"] is not True:
+            raise ForecastHorizonContractError(
+                "forecast horizon rows must be training eligible"
+            )
         tenant_id = str(row.get("tenant_id") or "").strip()
         store_id = str(row.get("store_id") or "").strip()
         if not tenant_id or not store_id:
@@ -32,6 +37,10 @@ def expand_forecast_horizon_rows(
     for (tenant_id, store_id), store_rows in sorted(grouped.items()):
         ordered = sorted(store_rows, key=lambda row: _date(row.get("date")))
         dates = [_date(row.get("date")) for row in ordered]
+        if len(set(dates)) != len(dates):
+            raise ForecastHorizonContractError(
+                "forecast daily rows contain duplicate dates for tenant/store"
+            )
         for origin_index, origin in enumerate(ordered):
             origin_date = dates[origin_index]
             for horizon_weeks in FORECASTOPS_HORIZON_WEEKS:
@@ -119,15 +128,40 @@ def _datetime(value: Any) -> datetime:
 
 
 def _finite_revenue(value: Any) -> float:
-    revenue = float(value)
+    if value is None or isinstance(value, bool):
+        raise ForecastHorizonContractError("forecast horizon revenue must be finite")
+    try:
+        revenue = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ForecastHorizonContractError("forecast horizon revenue must be finite") from exc
     if revenue != revenue or revenue in {float("inf"), float("-inf")}:
         raise ForecastHorizonContractError("forecast horizon revenue must be finite")
     return revenue
 
 
 def _source_ids(value: Any) -> tuple[str, ...]:
-    values = (value,) if isinstance(value, str) else tuple(value or ())
-    return tuple(str(item).strip() for item in values if str(item).strip())
+    if value is None:
+        return ()
+    if isinstance(value, (str, UUID)):
+        normalized = str(value).strip()
+        return (normalized,) if normalized else ()
+    if isinstance(value, (bytes, bytearray, Mapping)) or not isinstance(value, Iterable):
+        raise ForecastHorizonContractError(
+            "forecast horizon labels require source snapshot lineage"
+        )
+    normalized_ids: list[str] = []
+    for item in value:
+        if not isinstance(item, (str, UUID)):
+            raise ForecastHorizonContractError(
+                "forecast horizon labels require source snapshot lineage"
+            )
+        normalized = str(item).strip()
+        if not normalized:
+            raise ForecastHorizonContractError(
+                "forecast horizon labels require source snapshot lineage"
+            )
+        normalized_ids.append(normalized)
+    return tuple(normalized_ids)
 
 
 __all__ = ["ForecastHorizonContractError", "expand_forecast_horizon_rows"]

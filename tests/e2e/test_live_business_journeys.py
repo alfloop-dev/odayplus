@@ -14,6 +14,7 @@ admission, no business write and no worker/provider trigger left the runner.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -24,11 +25,12 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from uuid import NAMESPACE_DNS, UUID, uuid5
+from uuid import NAMESPACE_DNS, UUID, uuid4, uuid5
 
 import pytest
 
 from delivery_toolchain.release import release_manifest
+from modules.netplan.application.production import NETPLAN_PRODUCTION_SOLVER_VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "delivery_toolchain/e2e/live_business_journeys.py"
@@ -69,6 +71,7 @@ class Resp:
     cookies: dict[str, str] = field(default_factory=dict)
     error: str = ""
     location: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def failed(self) -> bool:
@@ -148,6 +151,94 @@ def credential_env(journeys: dict[str, dict[str, str]] | None = None) -> dict[st
     return env
 
 
+def price_result(action: str, plan: dict[str, Any], actor: str, correlation_id: Any) -> dict[str, Any]:
+    """OFFLINE numbers in the native result shapes of modules/priceops/domain/pricing.py."""
+
+    band = {"p10": 90.0, "p50": 100.0, "p90": 110.0}
+    keys = [{"item_id": item["item_id"], "store_id": item["store_id"]} for item in plan["items"]]
+    simulated = {
+        "price": 50.0, "unit_cost": 20.0, "demand": band, "revenue": band, "gross_margin": band,
+        "expected_gross_margin": 100.0, "downside_gross_margin": 90.0,
+        "applicable_min_price": 40.0, "applicable_max_price": 60.0, "is_extrapolated": False,
+    }
+    if action == "simulate":
+        return deepcopy({
+            "plan_id": plan["plan_id"], "items": [{**key, **simulated} for key in keys],
+            "expected_gross_margin": 100.0 * len(keys), "generated_at": NOW,
+        })
+    if action == "optimize":
+        return deepcopy({
+            "plan_id": plan["plan_id"],
+            "items": [{
+                **key, "recommended_price": 52.0, "current_price": 50.0, "price_changed": True,
+                "incremental_gross_margin": 4.0, "expected_demand_change": -1.0,
+                "baseline_simulation": simulated, "recommended_simulation": simulated,
+                "safe_action_set": [50.0, 52.0], "candidates": [], "solver_status": "optimal",
+                "risk_level": "low", "requires_approval": True, "binding_constraints": [],
+                "constraint_violations": [], "infeasible": False, "diagnostics": [],
+                "solver_version": "priceops-optuna-cvxpy-v1",
+            } for key in keys],
+            "total_incremental_gross_margin": 4.0 * len(keys),
+            "hard_constraint_violation_count": 0, "is_constraint_safe": True,
+            "is_feasible": True, "is_approvable": True, "solver_status": "optimal",
+            "requires_approval": True, "solver_version": "priceops-optuna-cvxpy-v1",
+            "solver_metadata": {
+                "exploration_enabled": False, "mode": "production_oss",
+                "solver_version": "priceops-optuna-cvxpy-v1", "status": "optimal",
+                "source_snapshot_ids": sorted(
+                    {snap for item in plan["items"] for snap in item["source_snapshot_ids"]}
+                ),
+            },
+            "optimized_at": NOW,
+        })
+    return {
+        "execution_id": "pricing-execution-1", "plan_id": plan["plan_id"], "executor": actor,
+        "status": "succeeded", "executed_at": NOW, "correlation_id": correlation_id,
+        "treatments": [{
+            "item_id": item["item_id"], "store_id": item["store_id"],
+            "machine_type": "washer_12kg", "from_price": item["current_price"],
+            "to_price": item["recommended_price"],
+            "expected_incremental_gross_margin": item["incremental_gross_margin"],
+        } for item in plan["optimization"]["items"] if item["price_changed"]],
+    }
+
+
+#: What the real route guards record as ``security.authorization``: the RBAC
+#: action and the bare resource type, never the URL. Checked against the real
+#: application by ``test_runner_authorizations_are_what_the_product_records``.
+GUARDS: tuple[tuple[str, str, str, str], ...] = (
+    ("GET", r".*/operator/store-ops/issues/[^/]+", "view", "operator_console"),
+    ("POST", r".*/operator/store-ops/issues/[^/]+/[^/]+", "create", "intervention"),
+    ("GET", r".*/priceops/plans/[^/]+", "view", "priceops"),
+    ("POST", r".*/priceops/plans/[^/]+/submit", "create", "priceops"),
+    ("POST", r".*/priceops/plans/[^/]+/approve", "approve", "priceops"),
+    ("POST", r".*/priceops/plans/[^/]+/(?:simulate|optimize|activate)", "execute", "priceops"),
+    ("GET", r".*/adlift/.+", "view", "adlift"),
+    ("POST", r".*/adlift/incrementality-jobs", "create", "adlift"),
+    ("GET", r".*/netplan/scenarios/[^/]+", "view", "netplan"),
+    ("POST", r".*/netplan/scenarios/[^/]+/submit", "create", "netplan"),
+    ("POST", r".*/netplan/scenarios/[^/]+/decide", "approve", "netplan"),
+    ("GET", r".*/operator/network-rebalance", "view", "listing"),
+    ("POST", r".*/operator/network-rebalance/stores/[^/]+/netplan/solve", "update", "listing"),
+    ("GET", r".*/operator/governance/snapshot", "view", "operator_console"),
+    ("POST", r".*/operator/governance/decisions", "approve", "intervention"),
+    ("GET", r".*/operator/shell/franchisee", "view", "franchisee_portal"),
+    ("POST", r".*/operator/shell/franchisee/reports", "create", "franchisee_portal"),
+    ("GET", r".*/operator/network-listings(?:/intake/[^/]+)?", "view", "listing"),
+    ("POST", r".*/operator/network-listings/intake/[^/]+/decide", "update", "listing"),
+    ("POST", r".*/canonical-intakes", "create", "listing"),
+    ("GET", r".*/canonical-intakes/[^/]+", "view", "intake"),
+)
+
+
+def guard_of(method: str, path: str) -> tuple[str, str]:
+    return next(
+        (action, resource)
+        for verb, pattern, action, resource in GUARDS
+        if verb == method and re.fullmatch(pattern, path)
+    )
+
+
 class BusinessWeb:
     """Stateful double of the deployed Web origin and its ``/api/v1`` BFF."""
 
@@ -167,39 +258,103 @@ class BusinessWeb:
         self.cross_tenant_leak: set[str] = set()
         self.non_durable: set[str] = set()
         self.drop_audit: set[str] = set()
+        self.write_response_audit_only: set[str] = set()
         self.policy_open = False
         self.policy_pending_reads = 0
         self.policy_bodies: list[dict[str, Any]] = []
         self._event = 0
+        #: authorization event id -> the request path it was recorded for.
+        self.authorized_paths: dict[str, str] = {}
 
         self.issue = {
             "id": "SO-ISS-1001",
             "storeId": "ST-0412",
             "tenantId": TENANT,
             "status": "new",
+            "severity": "low",
             "ownerRoleId": "opsLead", "ownerName": "Offline owner",
             "slaDueAt": NOW, "relatedGrowthId": None,
+            "updatedAt": NOW,
+            "evidenceIds": [],
+            "workflowRecords": [],
+            "outcomeReviews": [],
+            "replyReviews": [],
             "history": [{"status": "new", "at": "2026-10-07T09:00:00Z"}],
         }
         self.plan = {
             "plan_id": "PLN-2001",
             "tenant_id": TENANT,
-            "status": "draft",
-            "status_history": ["draft"],
-            "items": [{"sku": "SKU-88", "price": 129}],
+            "status": "optimized",
+            "status_history": [
+                {
+                    "from_status": before,
+                    "to_status": after,
+                    "actor": account_id(ACTORS["growth"]["primary"]),
+                    "reason": reason,
+                    "occurred_at": NOW,
+                    "correlation_id": f"offline-prior-{after}",
+                }
+                for before, after, reason in (
+                    ("candidate", "simulated", "demand and margin simulation"),
+                    ("simulated", "optimized", "constrained price optimization"),
+                )
+            ],
+            "items": [
+                {
+                    "item_id": "ITEM-1",
+                    "store_id": "ST-0412",
+                    "machine_type": "washer_12kg",
+                    "source_snapshot_ids": ["snap-201"],
+                }
+            ],
+            "created_by": account_id("pricing.author"),
+            "approvals": [],
+            "simulation": None,
+            "optimization": None,
+            "execution": None,
         }
+        # An ``optimized`` plan natively holds the optimization that moved it there.
+        self.plan["optimization"] = price_result(
+            "optimize", self.plan, account_id(ACTORS["growth"]["primary"]), None
+        )
         self.scenario: dict[str, Any] = {
             "scenario_id": "NP-SCN-31",
             "tenant_id": TENANT,
+            "correlation_id": "corr-netplan-scenario-31",
             "status": "draft",
-            "status_history": ["draft"],
+            "status_history": [],
             "options_by_entity": {"RB-801": ["C-1", "C-2"]},
             "model_version": "sitescore-2026.09",
             "feature_version": "fs-14",
-            "solver_version": "cp-sat-9.10",
+            "solver_version": "netplan-ortools-mip-v1",
             "approvals": [],
             # OFFLINE stand-in; the actual GET computes policy/solve/ack readiness.
-            "solve": {"problem_hash": "f" * 64},
+            "solve": {
+                "scenario_id": "NP-SCN-31",
+                "model_version": "sitescore-2026.09",
+                "problem_hash": "f" * 64,
+                "is_stale": False,
+                "result": {
+                    "solver_status": "optimal",
+                    "infeasible": False,
+                    "solver_version": NETPLAN_PRODUCTION_SOLVER_VERSION,
+                    "modelled_constraint_classes": ["CAPITAL"],
+                    "unmodelled_constraint_classes": ["LEASE"],
+                },
+                "execution_metadata": {
+                    "mode": "production_oss",
+                    "model_version": "sitescore-2026.09",
+                    "feature_version": "fs-14",
+                    "engines": {
+                        "authoritative": {
+                            "library": "ortools",
+                            "solver": "CP-SAT",
+                            "contract_version": NETPLAN_PRODUCTION_SOLVER_VERSION,
+                            "status": "optimal",
+                        }
+                    },
+                },
+            },
             "approval_disclosure_readiness": {
                 "ready": True, "scenario_id": "NP-SCN-31", "tenant_id": TENANT,
                 "solver_problem_hash": "f" * 64, "selected_candidate_id": "NP-SCN-31",
@@ -209,28 +364,71 @@ class BusinessWeb:
             },
         }
         self.rebalance = {
-            "id": "RB-801", "status": "avmready",
+            "id": "RB-801", "storeId": "RB-801", "status": "avmready",
             "canonicalNetPlanScenarioIds": ["NP-SCN-31"],
             "netPlanScenarios": [], "netPlanJob": None,
         }
         self.listings = [{"id": "L-2024", "tenantId": TENANT,
-                          "sourceId": "broker-desk", "sourceEvidence": []}]
+                          "sourceId": "broker-desk", "status": "new", "snapshotId": "snap-0",
+                          "sourceEvidence": ["snap-0"],
+                          "sourceUrl": "https://broker.example.invalid/listing/2024",
+                          "sourceListingId": "2024", "heatZoneId": "HZ-01",
+                          "address": "Offline road 24",
+                          "rentPerMonth": 52000.0, "areaPing": 20.0, "floor": "1F"}]
         self.governance = {
-            "approvals": [{"id": "GOV-APR-4001", "status": "pending", "kind": "price_exception"}],
+            "approvals": [
+                {
+                    "id": "GOV-APR-4001",
+                    "status": "pending",
+                    "kind": "price_exception",
+                    "entityRef": "ISS-1",
+                }
+            ],
             "decisions": [],
             "auditRows": [],
         }
         self.store = {
             "store": {"id": "ST-0412"},
-            "meta": {"scope": {"storeId": "ST-0412"}},
+            "meta": {
+                "scope": {
+                    "storeId": "ST-0412",
+                    "subjectId": account_id(ACTORS["franchise"]["primary"]),
+                }
+            },
             "reports": [],
         }
         self.report = {
             "report_id": "ALR-76",
+            "report_version": 1,
             "campaign_id": "CMP-3001",
-            "model_version": "adlift-1",
-            "feature_version": "fs-14",
+            "campaign_name": "Q4 Offline Incrementality Campaign",
+            "model_version": "adlift-statsmodels-matched-did-v2",
+            "feature_version": "matched-control-view-v1",
+            "estimator_metadata": {
+                "library": "statsmodels",
+                "library_version": "0.14.0",
+                "estimator": "WLS",
+                "design": "matched_pair_difference_in_differences",
+                "execution_mode": "production_oss",
+                "model_version": "adlift-statsmodels-matched-did-v2",
+            },
             "source_snapshot_ids": ["snap-201"],
+            "treatment_store_ids": ["ST-0412"],
+            "control_store_ids": ["ST-0413"],
+            "matched_controls": [
+                {
+                    "treatment_store_id": "ST-0412",
+                    "control_store_id": "ST-0413",
+                    "match_distance": 0.05,
+                    "treatment_pre_avg": 1000.0,
+                    "control_pre_avg": 995.0,
+                }
+            ],
+            "report_card": {
+                "campaign": "Q4 Offline Incrementality Campaign",
+                "treatmentStores": ["ST-0412"],
+                "controlStores": ["ST-0413"],
+            },
             "generated_at": NOW,
         }
         self.intake = {
@@ -239,10 +437,33 @@ class BusinessWeb:
             "sourceId": "broker-desk",
             "policy": "ASSISTED_ENTRY_ONLY",
             "intakeMethod": "ASSISTED_MANUAL",
+            "originalUrl": "https://broker.example.invalid/listing/6001",
+            "snapshotId": "snap-1",
+            "heatZoneId": "HZ-01",
+            "parsedFields": {
+                "address": {"normalizedValue": "Offline road 1"},
+                "providerListingId": {"normalizedValue": "6001"},
+                "rent": {"normalizedValue": 54000.0},
+                "areaPing": {"normalizedValue": 22.0},
+                "floor": {"normalizedValue": "2F"},
+            },
             "stage": "READY",
             "version": 3,
             "auditEvents": [],
-            "matchResult": {"targetListingId": "L-2024"},
+            # MatchResult.to_dict of modules/external_data assisted_intake.
+            "matchResult": {
+                "outcome": "REVISION",
+                "outcomeLabel": "版本更新",
+                "confidence": 0.92,
+                "targetListingId": "L-2024",
+                "agreeingSignals": [
+                    {"key": "normalizedAddress", "label": "地址", "agrees": True, "detail": "相同"}
+                ],
+                "contradictingSignals": [
+                    {"key": "rent", "label": "租金", "agrees": False, "detail": "不同"}
+                ],
+                "summary": "與既有物件 L-2024 相同，欄位有更新。",
+            },
         }
         # OFFLINE metadata only: shaped like the existing native DTOs. This
         # does not execute a worker, create a SQL graph or qualify live policy.
@@ -255,14 +476,28 @@ class BusinessWeb:
             "transition_id": self.policy_submission["transition_id"] if index == 1 else str(uuid5(NAMESPACE_DNS, f"offline-policy-transition-{index}")),
             "sequence_no": index, "from_state": states[index - 2] if index > 1 else None,
             "to_state": state, "actor_subject_id": account_id(ACTORS["intake"]["primary"]) if index == 1 else None,
-            "service_principal": "native-intake-source-policy" if index > 1 else None,
-            "permission": "intake.quarantine" if index == 4 else "intake.create",
-            "reason_code": "SOURCE_BLOCKED" if index == 4 else None,
+            # The native writers: canonical_intakes_sql.submit, then the start,
+            # identity and source-policy workers.
+            "service_principal": {2: "native-intake-start", 3: "native-intake-identity",
+                                  4: "native-intake-source-policy"}.get(index),
+            "permission": {1: "intake.create", 2: "intake.process",
+                           3: "source_policy.evaluate", 4: "intake.quarantine"}[index],
+            "reason_code": "SOURCE_ACCESS_BLOCKED" if index == 4 else None,
             "expected_version": index - 1 if index > 1 else None, "resulting_version": index,
             "job_id": str(uuid5(NAMESPACE_DNS, f"offline-policy-job-{index}")) if index > 1 else None,
-            "source_policy_version": 7 if index == 4 else None,
+            "source_policy_version": 7 if index >= 3 else None,
             "parser_release_id": None, "source_snapshot_id": None, "match_case_id": None,
-            "correlation_id": self.policy_submission["correlation_id"], "causation_id": None, "occurred_at": NOW,
+            "correlation_id": self.policy_submission["correlation_id"],
+            "causation_id": (
+                None
+                if index == 1
+                else (
+                    self.policy_submission["outbox_event_id"]
+                    if index == 2
+                    else str(uuid5(NAMESPACE_DNS, f"offline-policy-causation-{index}"))
+                )
+            ),
+            "occurred_at": NOW,
         } for index, state in enumerate(states, 1)]
         self.policy_intake = {
             "intake_id": self.policy_submission["intake_id"], "tenant_id": TENANT,
@@ -299,16 +534,37 @@ class BusinessWeb:
     def writes_to(self, fragment: str) -> list[tuple[str, str, str]]:
         return [call for call in self.business_writes if fragment in call[1]]
 
-    def event(self, ctx: Ctx, event_type: str, journey: str, job_id: str | None = None) -> str:
+    def event(
+        self,
+        ctx: Ctx,
+        event_type: str,
+        journey: str,
+        job_id: str | None = None,
+        *,
+        action: str = "",
+        resource: str = "",
+        reason: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
         self._event += 1
         event_id = f"evt-{self._event:04d}"
-        if journey not in self.drop_audit:
+        if journey not in self.drop_audit and journey not in self.write_response_audit_only:
+            event_metadata: dict[str, Any] = {"tenant_id": TENANT}
+            if reason:
+                event_metadata["reason"] = reason
+            if metadata:
+                event_metadata.update(metadata)
             self.audit.append(
                 {
                     "event_id": event_id,
                     "event_type": event_type,
+                    "actor": account_id(ctx.actor),
+                    "action": action,
+                    "resource": resource,
+                    "outcome": "accepted",
                     "correlation_id": ctx.headers.get("x-correlation-id"),
                     "job_id": job_id,
+                    "metadata": event_metadata,
                 }
             )
         return event_id
@@ -372,16 +628,21 @@ class BusinessWeb:
                 result = handler(ctx)
                 if result.status < 400 and bare != "/api/v1/audit/events":
                     self._event += 1
+                    action, resource = guard_of(method, bare)
+                    self.authorized_paths[f"authz-{self._event}"] = bare
                     self.audit.append(
                         {
                             "event_id": f"authz-{self._event}",
                             "event_type": "security.authorization",
                             "outcome": "allow",
                             "actor": account_id(actor),
-                            "action": "view" if method == "GET" else "create",
-                            "resource": bare,
+                            "action": action,
+                            "resource": resource,
                             "correlation_id": headers.get("x-correlation-id"),
-                            "metadata": {"tenant_id": TENANT, "reason": "role permits request"},
+                            "metadata": {
+                                "tenant_id": TENANT,
+                                "reason": f"role permits {action} on {resource}",
+                            },
                         }
                     )
                 return deepcopy(result)
@@ -414,16 +675,94 @@ class BusinessWeb:
             if ctx.match.group(1) != self.issue["id"]:
                 return Resp(404, {})
             action = ctx.match.group(2)
+            workflow_audit_id = f"AUD-OPS-{self._event + 1}"
+            issue_view = deepcopy(self.issue)
+            if action == "transfer":
+                issue_view["ownerRoleId"] = ctx.body.get("targetRoleId") or issue_view["ownerRoleId"]
+                if ctx.body.get("targetOwnerName"):
+                    issue_view["ownerName"] = ctx.body["targetOwnerName"].strip()
+            else:
+                if action == "triage" and ctx.body.get("severity") in {
+                    "low",
+                    "medium",
+                    "high",
+                    "critical",
+                }:
+                    issue_view["severity"] = ctx.body["severity"]
+                issue_view["status"] = f"{action}d" if action.endswith("e") else f"{action}ed"
+                issue_view.setdefault("history", []).append({"status": issue_view["status"], "by": ctx.actor})
+            issue_view["updatedAt"] = NOW
+            envelope_keys = {"issueId", "issueTitle", "storeId", "storeName", "actorRoleId", "actorName", "payload"}
+            submission = {
+                key: (value.strip() if isinstance(value, str) else value)
+                for key, value in ctx.body.items()
+                if key not in envelope_keys
+            }
+            history_key = "outcomeReviews" if action == "outcome" else "workflowRecords"
+            self._event += 1
+            event_id = f"evt-{self._event:04d}"
+            record: dict[str, Any] = {
+                "id": workflow_audit_id,
+                "issueId": issue_view["id"],
+                "storeId": issue_view["storeId"],
+                "actorSubjectId": account_id(ctx.actor),
+                "actorName": ctx.body.get("actorName") or "營運主管",
+                "actorRoleId": ctx.body.get("actorRoleId") or "opsLead",
+                "actorEvidence": "authenticated_principal",
+                "recordedAt": NOW,
+                "correlationId": ctx.headers.get("x-correlation-id"),
+                "workflowAuditId": workflow_audit_id,
+                "auditEventId": event_id,
+                "sourceIssueUpdatedAt": self.issue.get("updatedAt", NOW),
+                "evidenceIds": list(issue_view.get("evidenceIds", [])),
+                "submission": submission,
+            }
+            if action != "outcome":
+                record["action"] = action
+                record.update(bj.STORE_OPS_WORKFLOW_FIXED_FIELDS.get(action, {}))
+            issue_view.setdefault(history_key, []).append(record)
+            review_record_hash = hashlib.sha256(
+                json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            ).hexdigest()
+            audit_meta = {
+                "tenant_id": TENANT,
+                "actor_subject_id": account_id(ctx.actor),
+                "issueId": issue_view["id"],
+                "actionType": action,
+                "workflowAuditId": workflow_audit_id,
+                "reviewRecordHash": review_record_hash,
+            }
             if "operations" not in self.non_durable:
-                if action == "transfer":
-                    self.issue["ownerRoleId"] = ctx.body.get("targetRoleId") or self.issue["ownerRoleId"]
-                    if ctx.body.get("targetOwnerName"):
-                        self.issue["ownerName"] = ctx.body["targetOwnerName"].strip()
-                else:
-                    self.issue["status"] = f"{action}d" if action.endswith("e") else f"{action}ed"
-                    self.issue["history"].append({"status": self.issue["status"], "by": ctx.actor})
-            event_id = self.event(ctx, "operator.store_ops.issue_transition", "operations")
-            return Resp(200, {"issue": self.issue, "auditEvent": {"eventId": event_id}})
+                self.issue = issue_view
+            if "operations" not in self.drop_audit and "operations" not in self.write_response_audit_only:
+                self.audit.append(
+                    {
+                        "event_id": event_id,
+                        "event_type": "operator.store_ops.issue_transition",
+                        "actor": account_id(ctx.actor),
+                        "action": action,
+                        "resource": f"operator/store-ops/issues/{issue_view['id']}",
+                        "outcome": "accepted",
+                        "correlation_id": ctx.headers.get("x-correlation-id"),
+                        "job_id": None,
+                        "metadata": audit_meta,
+                    }
+                )
+            return Resp(
+                200,
+                {
+                    "issue": issue_view,
+                    "auditEvent": {
+                        "id": workflow_audit_id,
+                        "metadata": {
+                            "issueId": issue_view["id"],
+                            "actionType": action,
+                            "workflowAuditId": workflow_audit_id,
+                            "reviewRecordHash": review_record_hash,
+                        },
+                    },
+                },
+            )
 
         self.route("GET", rf"{v1}/operator/store-ops/issues/([^/]+)", read_issue)
         self.route("POST", rf"{v1}/operator/store-ops/issues/([^/]+)/([^/]+)", transition)
@@ -444,19 +783,121 @@ class BusinessWeb:
                 return refused
             if ctx.match.group(1) != self.plan["plan_id"]:
                 return Resp(404, {})
+            price_act = ctx.match.group(2)
+            reason = (
+                ctx.body["reason"].strip()
+                if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
+                else bj.PRICEOPS_DEFAULT_REASONS.get(price_act, "")
+            )
+            approval: dict[str, Any] | None = None
+            if price_act == "approve":
+                # ApprovalRecord.to_dict, the native root of the approve response.
+                approval = {
+                    "decision_id": f"pricing-approval-{len(self.plan['approvals']) + 1}",
+                    "plan_id": self.plan["plan_id"],
+                    "actor_id": account_id(ctx.actor),
+                    "decision": {"approve": "approved", "reject": "rejected"}.get(
+                        ctx.body["decision"], ctx.body["decision"]
+                    ),
+                    "decision_reason": reason,
+                    "approved_at": NOW,
+                    "policy_version": "brand-pricing-policy-v1",
+                }
+            computed: dict[str, Any] | None = None
+            if price_act in bj.PRICEOPS_RESULTS:
+                computed = price_result(
+                    price_act, self.plan, account_id(ctx.actor), ctx.headers.get("x-correlation-id")
+                )
             if "growth" not in self.non_durable:
-                self.plan["status"] = "submitted"
-                self.plan["status_history"].append("submitted")
-            self.event(ctx, bj.PRICEOPS_AUDIT_EVENTS[ctx.match.group(2)], "growth")
-            return Resp(200, self.plan)
+                if approval is not None:
+                    self.plan["approvals"].append(deepcopy(approval))
+                if computed is not None:
+                    self.plan[bj.PRICEOPS_RESULTS[price_act][0]] = deepcopy(computed)
+                prev_status = self.plan["status"]
+                target_status = {
+                    "simulate": "simulated",
+                    "optimize": "optimized",
+                    "submit": "pending_approval",
+                    "activate": "active",
+                }.get(price_act)
+                if price_act == "approve":
+                    decision = str(ctx.body.get("decision") or "").strip().lower()
+                    target_status = "approved_for_pilot" if decision in {"approve", "approved"} else "stop"
+                assert target_status is not None
+                self.plan["status"] = target_status
+                self.plan["status_history"].append(
+                    {
+                        "from_status": prev_status,
+                        "to_status": target_status,
+                        "actor": account_id(ctx.actor),
+                        "reason": reason,
+                        "occurred_at": NOW,
+                        "correlation_id": ctx.headers.get("x-correlation-id"),
+                    }
+                )
+            audit_action = {
+                "submit": "submit",
+                "approve": str(ctx.body.get("decision") or "approve"),
+                "activate": "execute",
+                "simulate": "simulate",
+                "optimize": "run_model",
+            }.get(price_act, price_act)
+            event_id = self.event(
+                ctx,
+                bj.PRICEOPS_AUDIT_EVENTS[price_act],
+                "growth",
+                action=audit_action,
+                resource=f"priceops/plans/{self.plan['plan_id']}",
+                reason=reason,
+                metadata={
+                    "plan_id": self.plan["plan_id"],
+                    **({"decision_id": approval["decision_id"]} if approval else {}),
+                },
+            )
+            # The native replies: ActivationResult, a computed result, an
+            # ApprovalRecord, or (submit) the plan itself.
+            reply = (
+                {"plan": self.plan, "execution": computed}
+                if price_act == "activate"
+                else computed or approval or {
+                    key: value for key, value in self.plan.items()
+                    if key not in {"approvals", "simulation", "optimization", "execution"}
+                }
+            )
+            return Resp(
+                200,
+                {
+                    **deepcopy(reply),
+                    "audit_event_id": event_id,
+                    "correlation_id": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         def adlift_job(ctx: Ctx) -> Resp:
             refused = self.denied(ctx, "growth", {"marketing_manager"})
             if refused:
                 return refused
-            event_id = self.event(ctx, "adlift.incrementality_evaluated", "growth", "ALJ-77")
-            self.report = {**self.report, "report_id": "ALR-77"}
-            return Resp(202, {"job_id": "ALJ-77", "status": "queued", "audit_event_id": event_id})
+            event_id = self.event(
+                ctx,
+                "adlift.incrementality_evaluated.v1",
+                "growth",
+                "ALJ-77",
+                action="run_model",
+                resource="adlift/incrementality-job",
+                reason=ctx.body["reason"].strip()
+                if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
+                else "",
+            )
+            self.report = {**self.report, "report_id": "ALR-77", "report_version": 2}
+            return Resp(
+                202,
+                {
+                    "job_id": "ALJ-77",
+                    "status": "queued",
+                    "audit_event_id": event_id,
+                    "correlation_id": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         def adlift_job_status(ctx: Ctx) -> Resp:
             return Resp(
@@ -483,23 +924,27 @@ class BusinessWeb:
                 return refused
             step = ctx.match.group(2)
             durable = "expansion" not in self.non_durable
+            prev_status = self.scenario["status"]
             if step == "solve" and durable:
                 self.scenario.update(
                     {
                         "status": "solved",
-                        "selected_candidate_id": self.scenario["scenario_id"],
+                        "selected_candidate_id": None,
                         "solve": {
+                            "scenario_id": self.scenario["scenario_id"],
                             "result": {
                                 "objective": 1.25,
                                 "unmodelled_constraint_classes": ["lease_terms"],
                             },
                             "model_version": self.scenario.get("model_version"),
                             "problem_hash": self.scenario["solve"]["problem_hash"],
+                            "is_stale": False,
                         },
                     }
                 )
             elif step == "submit" and durable:
-                self.scenario["status"] = "submitted"
+                self.scenario["status"] = "pending_approval"
+                self.scenario["selected_candidate_id"] = self.scenario["scenario_id"]
             elif step == "decide" and durable:
                 self.scenario["status"] = ctx.body.get("decision")
                 self.scenario["approvals"].append(
@@ -522,18 +967,58 @@ class BusinessWeb:
                     }
                 )
             if durable:
-                self.scenario["status_history"].append(self.scenario["status"])
+                self.scenario["status_history"].append(
+                    {
+                        "from_status": prev_status,
+                        "to_status": self.scenario["status"],
+                        "actor": (
+                            ctx.body.get("actor_id")
+                            if step == "decide"
+                            else account_id(ctx.actor)
+                        ),
+                        "reason": (
+                            ctx.body.get("reason")
+                            if step == "decide"
+                            else str(
+                                ctx.body.get("reason")
+                                or "submitted for network planning approval"
+                            ).strip()
+                        ),
+                        "occurred_at": NOW,
+                        "correlation_id": self.scenario["correlation_id"],
+                    }
+                )
             event_type = {"solve": "netplan.solved", "submit": "netplan.submitted"}.get(
                 step, f"netplan.{ctx.body.get('decision')}"
             )
-            event_id = self.event(ctx, event_type, "expansion")
+            audit_action = {
+                "solve": "run_solver",
+                "submit": "submit",
+                "decide": str(ctx.body.get("decision") or ""),
+            }[step]
+            event_id = self.event(
+                ctx,
+                event_type,
+                "expansion",
+                action=audit_action,
+                resource=f"netplan/scenarios/{self.scenario['scenario_id']}/{step}",
+                reason=str(ctx.body.get("reason") or "submitted for network planning approval").strip(),
+                metadata={"scenario_id": self.scenario["scenario_id"]},
+            )
             # Canonical decide returns ApprovalRecord.to_dict at the root;
             # only GET scenario includes the approvals array.
             if step == "decide":
                 return Resp(200, {**self.scenario["approvals"][-1],
                                   "audit_event_id": event_id,
                                   "correlation_id": ctx.headers.get("x-correlation-id")})
-            return Resp(200, self.scenario)
+            return Resp(
+                200,
+                {
+                    **deepcopy(self.scenario),
+                    "audit_event_id": event_id,
+                    "correlation_id": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         def operator_solve(ctx: Ctx) -> Resp:
             refused = self.denied(ctx, "expansion", {"executive"})
@@ -542,24 +1027,112 @@ class BusinessWeb:
             if ctx.match.group(1) != self.rebalance["id"]:
                 return Resp(404, {})
             if "expansion" not in self.non_durable:
+                prev_status = self.scenario["status"]
+                prev_exec_meta = deepcopy(
+                    self.scenario.get("solve", {}).get("execution_metadata", {})
+                )
+                exec_meta: dict[str, Any] = {
+                    "mode": "production_oss",
+                    "model_version": self.scenario["model_version"],
+                    "feature_version": self.scenario["feature_version"],
+                    "engines": {
+                        "authoritative": {
+                            "library": "ortools",
+                            "solver": "CP-SAT",
+                            "contract_version": NETPLAN_PRODUCTION_SOLVER_VERSION,
+                            "status": "optimal",
+                        }
+                    },
+                }
+                if isinstance(prev_exec_meta, dict) and "lease_admissibility" in prev_exec_meta:
+                    exec_meta["lease_admissibility"] = prev_exec_meta["lease_admissibility"]
                 self.scenario.update({
-                    "status": "solved", "selected_candidate_id": self.scenario["scenario_id"],
-                    "solve": {"solved_at": NOW, "model_version": self.scenario["model_version"],
+                    "status": "solved", "selected_candidate_id": None,
+                    "solve": {"scenario_id": self.scenario["scenario_id"],
+                              "solved_at": NOW, "model_version": self.scenario["model_version"],
                               "problem_hash": self.scenario["solve"]["problem_hash"],
-                              "result": {"unmodelled_constraint_classes": ["LEASE"]}},
+                              "is_stale": False,
+                              "result": {"solver_status": "optimal",
+                                         "infeasible": False,
+                                         "solver_version": NETPLAN_PRODUCTION_SOLVER_VERSION,
+                                         "modelled_constraint_classes": ["CAPITAL"],
+                                         "unmodelled_constraint_classes": ["LEASE"]},
+                              "execution_metadata": exec_meta},
                 })
-                self.scenario["status_history"].append("solved")
+                self.scenario["status_history"].append(
+                    {
+                        "from_status": prev_status,
+                        "to_status": "solved",
+                        "actor": account_id(ctx.actor),
+                        "reason": ctx.body["reason"].strip()
+                        if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
+                        else "",
+                        "occurred_at": NOW,
+                        "correlation_id": self.scenario["correlation_id"],
+                    }
+                )
                 self.rebalance.update({
                     "status": "netplanreview", "selectedScenarioId": None,
-                    "netPlanJob": {"id": self.scenario["scenario_id"], "completedAt": NOW},
+                    "netPlanJob": {
+                        "id": self.scenario["scenario_id"],
+                        "status": "optimal",
+                        "completedAt": NOW,
+                        "modelVersion": self.scenario["model_version"],
+                        "featureVersion": self.scenario["feature_version"],
+                        "solverVersion": NETPLAN_PRODUCTION_SOLVER_VERSION,
+                    },
                     "netPlanScenarios": [{"id": self.scenario["scenario_id"],
                                           "modelledConstraintClasses": ["CAPITAL"],
-                                          "unmodelledConstraintClasses": ["LEASE"]}],
+                                          "unmodelledConstraintClasses": ["LEASE"],
+                                          "solverStatus": "optimal",
+                                          "solverVersion": NETPLAN_PRODUCTION_SOLVER_VERSION,
+                                          "isStale": False,
+                                          "isInfeasible": False,
+                                          "leaseDataProvenance": None}],
                 })
-            event_id = self.event(ctx, "rebalance.netplan.solved", "expansion")
-            return Resp(200, {"store": self.rebalance,
-                              "auditEvent": {"id": None if "expansion" in self.drop_audit else event_id},
-                              "correlationId": ctx.headers.get("x-correlation-id")})
+            event_id = self.event(
+                ctx,
+                "rebalance.netplan.solved",
+                "expansion",
+                action="rebalance.netplan.solved",
+                resource=f"operator/network-rebalance/stores/{self.rebalance['id']}",
+                reason=ctx.body["reason"].strip()
+                if isinstance(ctx.body.get("reason"), str) and ctx.body["reason"].strip()
+                else "",
+                metadata={
+                    "scenarioId": self.scenario["scenario_id"],
+                    "solverStatus": "optimal",
+                    "solverVersion": NETPLAN_PRODUCTION_SOLVER_VERSION,
+                },
+            )
+            return Resp(
+                200,
+                {
+                    "store": self.rebalance,
+                    "auditEvent": (
+                        {"id": None}
+                        if "expansion" in self.drop_audit
+                        else {
+                            "id": event_id,
+                            "occurredAt": NOW,
+                            "actorRoleId": "expansionManager",
+                            "actorName": ctx.actor,
+                            "category": "workflow",
+                            "action": "rebalance.netplan.solved",
+                            "targetType": "rebalanceStore",
+                            "targetId": self.rebalance["id"],
+                            "correlationId": ctx.headers.get("x-correlation-id"),
+                            "metadata": {
+                                "scenarioId": self.scenario["scenario_id"],
+                                "solverStatus": "optimal",
+                                "solverVersion": NETPLAN_PRODUCTION_SOLVER_VERSION,
+                                "alternativeCount": 1,
+                            },
+                        }
+                    ),
+                    "correlationId": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         self.route("GET", rf"{v1}/operator/network-rebalance", lambda ctx: Resp(200, {"stores": [self.rebalance]}))
         self.route("POST", rf"{v1}/operator/network-rebalance/stores/([^/]+)/netplan/solve", operator_solve)
@@ -645,9 +1218,22 @@ class BusinessWeb:
                       "correlationId": ctx.headers.get("x-correlation-id")}
             if "franchise" not in self.non_durable:
                 self.store["reports"].append(report)
+            event_id = self.event(
+                ctx,
+                "operator.shell.franchisee.report",
+                "franchise",
+                action="report",
+                resource=f"operator/shell/franchisee/reports/{report['reportId']}",
+                reason=str(report["message"]).strip(),
+                metadata={
+                    "reportId": report["reportId"],
+                    "storeId": report["storeId"],
+                    "category": report["category"],
+                },
+            )
             audit = (
                 {
-                    "id": "AUD-SHELL-1",
+                    "id": "AUD-SHELL-1" if "franchise" in self.write_response_audit_only else event_id,
                     "metadata": {"correlationId": ctx.headers.get("x-correlation-id")},
                 }
                 if "franchise" not in self.drop_audit
@@ -683,27 +1269,92 @@ class BusinessWeb:
             if ctx.headers["if-match"] != f'W/"{self.intake["version"]}"':
                 return Resp(409, {"detail": "VERSION_CONFLICT"})
             action = ctx.body["action"]
+            # Follows NetworkListingService.decide_intake as mask_intake serves
+            # it; test_intake_double_follows_the_native_decision compares both.
+            before_after: dict[str, Any] = {"stage": {"before": self.intake["stage"]}}
+            from modules.external_data.application.assisted_intake import effective_fields
+
+            facts = effective_fields(self.intake["parsedFields"])
             if "intake" not in self.non_durable:
                 self.intake["version"] += 1
                 self.intake["stage"] = {"quarantine": "QUARANTINED", "reject": "FAILED"}.get(action, "READY")
+                snapshot_id = self.intake.get("snapshotId")
+                # The listing repository stores numbers, whatever the form supplied.
+                facts.update({key: float(facts[key]) for key in ("rent", "areaPing")
+                              if action in {"create", "revise"} and key in facts})
+                match = self.intake.get("matchResult")
+                retarget = {"confidence": None, "agreeingSignals": [], "contradictingSignals": []}
                 if action == "create":
                     target_id = "L-2030"
-                    self.listings.append({"id": target_id, "tenantId": TENANT, "sourceId": self.intake["sourceId"]})
-                    self.intake["matchResult"]["targetListingId"] = target_id
+                    self.listings.append({
+                        "id": target_id, "tenantId": TENANT, "sourceId": self.intake["sourceId"],
+                        "status": "new", "snapshotId": snapshot_id,
+                        "sourceEvidence": [snapshot_id] if snapshot_id else [],
+                        "sourceUrl": self.intake["originalUrl"],
+                        "sourceListingId": facts.get("providerListingId") or "",
+                        "heatZoneId": self.intake.get("heatZoneId"), "address": facts["address"],
+                        "rentPerMonth": facts["rent"], "areaPing": facts["areaPing"],
+                        "floor": facts.get("floor") or "",
+                    })
+                    match = {**(match or {}), **retarget, "targetListingId": target_id,
+                             "outcome": "NEW", "outcomeLabel": "新物件",
+                             "summary": f"已手動建立為新物件 {target_id}。"}
+                    before_after["listings_count"] = {
+                        "before": len(self.listings) - 1, "after": len(self.listings)}
                 elif action in {"revise", "duplicate"}:
+                    # The intake's own snapshot joins the target's evidence;
+                    # only revise edits the facts.
                     target = self.listings[0]
-                    marker = f"EV-{self.intake['id']}-{'DUPLICATE' if action == 'duplicate' else 'REVISION'}"
-                    target["sourceEvidence"].append(marker)
+                    prior = deepcopy(target)
+                    if snapshot_id and snapshot_id not in target["sourceEvidence"]:
+                        target["sourceEvidence"].append(snapshot_id)
                     target["status"] = "watching"
+                    if action == "revise":
+                        # A fact the intake does not have leaves the target's own.
+                        target.update(rentPerMonth=facts.get("rent", target["rentPerMonth"]),
+                                      areaPing=facts.get("areaPing", target["areaPing"]),
+                                      floor=facts.get("floor", target["floor"]))
+                        before_after.update({
+                            change: {"before": prior[name], "after": target[name]}
+                            for change, name in (("target_rent", "rentPerMonth"),
+                                                 ("target_area", "areaPing"), ("target_floor", "floor"))
+                        })
+                        if not match:
+                            match = {"targetListingId": target["id"], "confidence": None}
+                        elif match.get("targetListingId") != target["id"]:
+                            match = {**match, **retarget, "targetListingId": target["id"]}
+                        match["summary"] = f"已手動將版本更新至既有物件 {target['id']}。"
+                    else:
+                        before_after["target_evidence_count"] = {
+                            "before": len(prior["sourceEvidence"]),
+                            "after": len(target["sourceEvidence"])}
+                        match["summary"] = f"已手動標記為重複並合併至 {target['id']}。"
+                    # Sync through the same Listing persistence contract as NetworkListingService.
+                    target["rentPerMonth"] = float(target["rentPerMonth"])
+                    target["areaPing"] = float(target["areaPing"])
+                    _ = target["floor"]
+                else:
+                    match = dict(match) if match else {
+                        "outcome": "QUARANTINED", "outcomeLabel": "已隔離", "confidence": 0.0,
+                        "targetListingId": None, "agreeingSignals": [], "contradictingSignals": []}
+                    if action == "quarantine":
+                        match["outcome"] = "QUARANTINED"
+                    match["summary"] = {"quarantine": "已手動送交隔離。原因：",
+                                        "reject": "已拒絕此送件。原因："}[action] + ctx.body["reason"].strip()
+                self.intake["matchResult"] = match
+            before_after["stage"]["after"] = self.intake["stage"]
             if "intake" not in self.drop_audit:
                 self.intake["auditEvents"].append(
                     {
                         "id": "AUD-INTAKE-1",
+                        "actorName": account_id(ctx.actor),
                         "targetId": self.intake["id"],
                         "action": f"intake.decide.{ctx.body['action']}",
                         "correlationId": ctx.headers.get("x-correlation-id"),
                         "metadata": {"decision": action, "stage": self.intake["stage"],
-                                     "targetListingId": self.intake["matchResult"]["targetListingId"]},
+                                     "reason": str(ctx.body.get("reason") or "").strip(),
+                                     "targetListingId": (self.intake["matchResult"] or {}).get("targetListingId"),
+                                     "beforeAfter": before_after},
                     }
                 )
             return Resp(200, self.intake)
@@ -714,7 +1365,29 @@ class BusinessWeb:
                 return refused
             assert "if-match" not in ctx.headers  # collection admission has no resource version
             self.policy_bodies.append(deepcopy(ctx.body))
-            return Resp(201, self.policy_submission)
+            if (
+                "intake" not in self.drop_audit
+                and "intake_policy" not in self.drop_audit
+                and "intake" not in self.write_response_audit_only
+                and "intake_policy" not in self.write_response_audit_only
+            ):
+                self.audit.append(
+                    {
+                        "event_id": self.policy_submission["audit_event_id"],
+                        "event_type": "intake.submitted",
+                        "actor": account_id(ctx.actor),
+                        "action": "intake.create",
+                        "resource": f"canonical-intakes/{self.policy_submission['intake_id']}",
+                        "outcome": "accepted",
+                        "correlation_id": self.policy_submission["correlation_id"],
+                        "metadata": {
+                            "tenant_id": TENANT,
+                            "intake_id": self.policy_submission["intake_id"],
+                            "reason": str(ctx.body.get("reason") or "").strip(),
+                        },
+                    }
+                )
+            return Resp(201, self.policy_submission, headers={"idempotency-replayed": "false"})
 
         def read_native_intake(ctx: Ctx) -> Resp:
             assert ctx.query == {"include_source": "true", "include_history": "true", "include_evidence": "true"}
@@ -743,7 +1416,7 @@ class BusinessWeb:
 class RuntimeApi:
     """Offline double of the side-effect-free deployed identity endpoint."""
 
-    def __init__(self, *, sha: str = SHA, profile: str = "full", valid: bool = True) -> None:
+    def __init__(self, *, sha: str = SHA, profile: str = "full", valid: Any = True) -> None:
         self.sha = sha
         self.profile = profile
         self.valid = valid
@@ -837,19 +1510,73 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
         "intake": base("intake", {"intake_id": "LI-6001"}, {"intake_id": "LI-9906"}),
     }
     scopes["operations"]["writes"] = {
-        "transition": {"action": "triage", "body": {"note": "Field lead to inspect the chiller"}}
+        "transition": {"action": "triage", "body": {"notes": "Field lead to inspect the chiller"}}
     }
     scopes["growth"]["writes"] = {
-        "price_action": {"action": "submit", "body": {"comment": "Q4 basket price move"}},
+        "price_action": {"action": "submit", "body": {"reason": "Q4 basket price move"}},
         "adlift_job": {
             "action": "incrementality",
             "body": {
-                "campaigns": [{"campaign_id": "CMP-3001", "source_snapshot_ids": ["snap-201"]}]
+                "campaigns": [
+                    {
+                        "campaign_id": "CMP-3001",
+                        "name": "Q4 Offline Incrementality Campaign",
+                        "channel": "paid_search",
+                        "campaign_configuration_revision": 1,
+                        "declared_data_version": "data-2026-10-08",
+                        "source_snapshot_ids": ["snap-201"],
+                        "treatment_store_ids": ["ST-0412"],
+                        "candidate_control_store_ids": ["ST-0413"],
+                        "pre_period_start": "2026-09-01",
+                        "pre_period_end": "2026-09-14",
+                        "campaign_period_start": "2026-09-15",
+                        "campaign_period_end": "2026-09-28",
+                        "ad_spend": 1200.0,
+                        "observations": [
+                            {
+                                "store_id": "ST-0412",
+                                "business_date": "2026-09-01",
+                                "revenue": 1000.0,
+                                "gross_margin": 420.0,
+                                "ad_spend": 0.0,
+                                "source_snapshot_ids": ["snap-201"],
+                            },
+                            {
+                                "store_id": "ST-0413",
+                                "business_date": "2026-09-01",
+                                "revenue": 995.0,
+                                "gross_margin": 415.0,
+                                "ad_spend": 0.0,
+                                "source_snapshot_ids": ["snap-201"],
+                            },
+                            {
+                                "store_id": "ST-0412",
+                                "business_date": "2026-09-15",
+                                "revenue": 1150.0,
+                                "gross_margin": 480.0,
+                                "ad_spend": 120.0,
+                                "source_snapshot_ids": ["snap-201"],
+                            },
+                            {
+                                "store_id": "ST-0413",
+                                "business_date": "2026-09-15",
+                                "revenue": 998.0,
+                                "gross_margin": 417.0,
+                                "ad_spend": 0.0,
+                                "source_snapshot_ids": ["snap-201"],
+                            },
+                        ],
+                    }
+                ],
+                "reason": "Offline Q4 AdLift incrementality run",
             },
         },
     }
     scopes["expansion"]["writes"] = {
-        "solve": {"action": "solve", "body": {}},
+        "solve": {
+            "action": "solve",
+            "body": {"reason": "Offline canonical NetPlan rebalance solve"},
+        },
         "submit": {"action": "submit", "body": {}},
         "decide": {"action": "approved", "body": {
             "decision": "approved", "actor_id": account_id(ACTORS["expansion"]["approver"]),
@@ -942,8 +1669,11 @@ def run(
     selection: list[str] | None = None,
     environ: dict[str, str] | None = None,
     caller_profile: str = "",
+    evidence_class: str = bj.EVIDENCE_LIVE,
+    command: list[str] | None = None,
     api: Any = _DEFAULT,
     ui: Any = _DEFAULT,
+    identity_provenance: Any = None,
 ) -> tuple[dict[str, Any], BusinessWeb, Any]:
     web = web or BusinessWeb()
     api = RuntimeApi() if api is _DEFAULT else api
@@ -962,14 +1692,19 @@ def run(
         web_origin=WEB_ORIGIN,
         api=api,
         environ=credential_env() if environ is None else environ,
-        command=[bj.RUNNER_PATH, *(f"--journey={j}" for j in selection or [])],
+        command=command if command is not None else [
+            bj.RUNNER_PATH, "--evidence-class", evidence_class,
+            *(f"--journey={j}" for j in selection or []),
+        ],
         now=NOW,
+        evidence_class=evidence_class,
         run_id="journey-bbbbbbbbbbbb-1",
         monotonic=clock.monotonic,
         sleep=clock.sleep,
         job_deadline_seconds=60.0,
         poll_interval_seconds=5.0,
         ui_driver=OfflineUi() if ui is _DEFAULT else ui,
+        identity_provenance=identity_provenance,
     )
     return receipt, web, api
 
@@ -1030,12 +1765,61 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
     assert expansion["before"]["record_id"] == expansion["after"]["record_id"] == "NP-SCN-31"
     assert {ref["write"] for ref in expansion["audit_refs"]} == {"solve", "submit", "decide"}
     growth = receipt["journeys"]["growth"]
+    expected_report_sha = bj.outcome_content_digest(web.report)
     assert growth["job_refs"] == [
         {
             "job_id": "ALJ-77",
             "status": "succeeded",
+            "readback": {"job_id": "ALJ-77"},
+            "post_mode": "asynchronous",
+            "post_status": "queued",
+            "result_readback": {"report_id": "ALR-77", "campaign_id": "CMP-3001"},
+            "job_report_count": 1,
+            "job_report_campaign_ids": ["CMP-3001"],
             "result_id": "ALR-77",
             "previous_result_id": "ALR-76",
+            "previous_report_version": 1,
+            "report_version": 2,
+            "report_sha256": expected_report_sha,
+            "campaign_id": "CMP-3001",
+            "model_version": "adlift-statsmodels-matched-did-v2",
+            "feature_version": "matched-control-view-v1",
+            "estimator_execution_mode": "production_oss",
+            "estimator_library": "statsmodels",
+            "estimator_library_version": "0.14.0",
+            "estimator_model_version": "adlift-statsmodels-matched-did-v2",
+            "source_snapshot_ids": ["snap-201"],
+            "treatment_store_ids": ["ST-0412"],
+            "control_store_ids": ["ST-0413"],
+            "matched_controls": [
+                {"treatment_store_id": "ST-0412", "control_store_id": "ST-0413"}
+            ],
+            "report_card_treatment_stores": ["ST-0412"],
+            "report_card_control_stores": ["ST-0413"],
+            "generated_at": NOW,
+            "campaign_configuration_revision": 1,
+            "declared_data_version": "data-2026-10-08",
+            "job_report_provenance": {
+                "report_id": "ALR-77",
+                "report_version": 2,
+                "report_sha256": expected_report_sha,
+                "campaign_id": "CMP-3001",
+                "model_version": "adlift-statsmodels-matched-did-v2",
+                "feature_version": "matched-control-view-v1",
+                "estimator_execution_mode": "production_oss",
+                "estimator_library": "statsmodels",
+                "estimator_library_version": "0.14.0",
+                "estimator_model_version": "adlift-statsmodels-matched-did-v2",
+                "source_snapshot_ids": ["snap-201"],
+                "treatment_store_ids": ["ST-0412"],
+                "control_store_ids": ["ST-0413"],
+                "matched_controls": [
+                    {"treatment_store_id": "ST-0412", "control_store_id": "ST-0413"}
+                ],
+                "report_card_treatment_stores": ["ST-0412"],
+                "report_card_control_stores": ["ST-0413"],
+                "generated_at": NOW,
+            },
         }
     ]
     assert growth["requests"]["worker_or_provider_triggers"] == 1
@@ -1051,6 +1835,58 @@ def test_receipt_binds_release_actor_selector_and_record_identity() -> None:
     assert not web.writes_to("/network-listings/intake/submit")
     assert len(web.writes_to("/canonical-intakes")) == 1
     assert intake["requests"]["worker_or_provider_triggers"] == 1
+
+
+@pytest.mark.parametrize("evidence_class", bj.EVIDENCE_CLASSES)
+def test_evidence_class_must_match_scope_before_any_request(evidence_class: str) -> None:
+    scope = scope_document()
+    scope["evidence_class"] = (
+        bj.EVIDENCE_SIMULATED if evidence_class == bj.EVIDENCE_LIVE else bj.EVIDENCE_LIVE
+    )
+    receipt, web, api = run(scope=scope, evidence_class=evidence_class)
+    assert receipt["evidence_class"] == evidence_class
+    assert receipt["summary"]["status"] == "BLOCKED"
+    assert web.calls == api.calls == []
+    for entry in receipt["journeys"].values():
+        assert entry["first_failure"]["check"] == "scope:authorization"
+        assert "evidence_class" in entry["first_failure"]["detail"]
+        assert entry["requests"]["business_writes"] == 0
+
+
+def test_unknown_evidence_class_refuses_before_network() -> None:
+    receipt, web, api = run(evidence_class="typo")
+    assert receipt["summary"]["status"] == "BLOCKED"
+    assert receipt["evidence_class"] is None
+    assert web.calls == api.calls == []
+    assert all(e["first_failure"]["check"] == "evidence:class"
+               for e in receipt["journeys"].values())
+
+
+def test_runner_digest_identifies_actual_bytes_and_is_checked_after_resealing() -> None:
+    import hashlib
+
+    receipt, _, _ = run()
+    assert receipt["runner"] == {
+        "path": bj.RUNNER_PATH,
+        "source_digest": "sha256:" + hashlib.sha256(RUNNER.read_bytes()).hexdigest(),
+    }
+    receipt["runner"]["source_digest"] = "sha256:" + "0" * 64
+    assert failing_checks(reseal(receipt)) == {"business_journeys:runner"}
+    receipt.pop("runner")
+    assert failing_checks(reseal(receipt)) == {"business_journeys:runner"}
+
+
+def test_first_failure_preserves_order_and_redacts_secret() -> None:
+    result = bj.JourneyResult("operations", "/operator?ws=store")
+    assert result.as_dict(str)["first_failure"] is None
+    result.check(False, "first", "missing private-value", "business-credential")
+    result.check(False, "second", "also missing", "audit")
+    row = result.as_dict(bj._redactor("private-value"))
+    assert row["first_failure"] == {
+        "check": "first", "dependency": "business-credential", "detail": "missing <redacted>"
+    }
+    assert row["first_failure"]["detail"] == row["blockers"][0]["detail"]
+    assert [b["check"] for b in row["blockers"]] == ["first", "second"]
 
 
 def test_receipt_carries_no_password_cookie_or_token() -> None:
@@ -1431,8 +2267,8 @@ def test_write_that_does_not_survive_readback_fails(journey_id: str) -> None:
     expected = {
         "expansion": "write:solve", "intake": "readback:intake_decision_outcome",
         "operations": "readback:transition_outcome", "franchise": "readback:written_record_identity",
-        "governance": "readback:governance_written_decision",
-    }.get(journey_id, "readback:durable_state_change")
+        "governance": "readback:governance_written_decision", "growth": "readback:price_action_outcome",
+    }[journey_id]
     assert expected in blockers(receipt, journey_id)
 
 
@@ -1474,8 +2310,9 @@ def test_missing_disclosure_fails_expansion() -> None:
     ]
     receipt, _, _ = run(web, selection=["expansion"])
     assert receipt["journeys"]["expansion"]["status"] == "FAILED"
+    # The decide reply disclosed both classes, so this GET is another record.
     assert blockers(receipt, "expansion") == {
-        "disclosure:workspace_payload": "disclosure", "readback:outcome_receipt": "durable-readback",
+        "readback:written_record_identity": "durable-readback"
     }
 
 
@@ -1494,6 +2331,10 @@ def test_durable_quarantine_without_retrieval_satisfies_the_policy_probe(policy:
 
     web = BusinessWeb()
     web.policy_intake["source_info"]["recorded_policy_state"] = policy
+    if policy == "POLICY_UNKNOWN":
+        web.policy_intake["processing_history"]["items"][-1]["reason_code"] = (
+            "SOURCE_POLICY_UNKNOWN"
+        )
     web.policy_pending_reads = 2
     scope = scope_document()
     authored = scope["journeys"]["intake"]["writes"]["policy_probe"]["body"]
@@ -1831,6 +2672,63 @@ def test_cli_without_inputs_writes_a_blocked_receipt(clean_env: Any, tmp_path: P
     receipt = json.loads(output.read_text(encoding="utf-8"))
     assert set(receipt["summary"]["statuses"].values()) == {"BLOCKED"}
     assert receipt["command"]["exit_code"] == 1
+
+
+def test_cli_simulated_without_runtime_keeps_all_six_not_run(
+    clean_env: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "simulated.json"
+    code = bj.main(["--evidence-class", "SIMULATED", "--output", str(output)])
+    receipt = json.loads(output.read_text())
+    assert code == receipt["command"]["exit_code"] == 1
+    assert receipt["evidence_class"] == "SIMULATED"
+    assert receipt["runner"] == bj.runner_identity()
+    assert receipt["receipt_digest"] == bj.receipt_digest(receipt)
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+    assert set(receipt["journeys"]) == set(bj.JOURNEY_IDS)
+    for row in receipt["journeys"].values():
+        assert row["status"] == "BLOCKED"
+        assert row["first_failure"]["check"] == "release:manifest_binding"
+        assert row["preflight_passed"] is False
+        assert row["requests"]["business_writes"] == 0
+        assert row["ui_checks"] == row["audit_refs"] == []
+    assert "Business journeys [SIMULATED]: BLOCKED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("option", [["--evidence-class", "SIMULATED"], ["--evidence-class=SIMULATED"]])
+def test_cli_full_manifest_does_not_admit_relabelled_simulated_scope(
+    clean_env: Any, tmp_path: Path, option: list[str],
+) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST))
+    scope = scope_document()
+    scope["evidence_class"] = "SIMULATED"
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope))
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+    output = tmp_path / "simulated.json"
+    argv = [
+        *option, "--release-manifest", str(manifest_path),
+        "--expected-sha", SHA, "--expected-manifest-digest", DIGEST,
+        "--scope", str(scope_path), "--web-url", WEB_ORIGIN,
+        "--api-url", "https://api.invalid", "--output", str(output),
+    ]
+    # _NoNetworkGate raises on ANY request, including anonymous identity reads.
+    assert bj.main(argv) == 1
+    receipt = json.loads(output.read_text())
+    assert receipt["command"]["argv"] == [bj.RUNNER_PATH, *argv]
+    assert receipt["command"]["exit_code"] == 1
+    assert receipt["summary"]["statuses"] == {j: "BLOCKED" for j in bj.JOURNEY_IDS}
+    for row in receipt["journeys"].values():
+        assert row["first_failure"]["check"] == "preflight:simulated_isolation"
+        assert row["requests"]["business_writes"] == row["requests"]["worker_or_provider_triggers"] == 0
+
+
+def test_cli_rejects_abbreviated_evidence_option() -> None:
+    with pytest.raises(SystemExit) as error:
+        bj.parse_args(["--evidence-cl", "SIMULATED"])
+    assert error.value.code == 2
 
 
 def test_cli_dev_admin_manifest_with_caller_full_is_not_admitted(
@@ -2857,7 +3755,7 @@ def test_expansion_approval_without_approved_scenario_cannot_pass() -> None:
             response = super().request(method, path, **kwargs)
             if method == "POST" and path.endswith("/decide") and response.status == 200:
                 self.scenario["status"] = "pending_approval"
-                self.scenario["status_history"][-1] = "pending_approval"
+                self.scenario["status_history"][-1]["to_status"] = "pending_approval"
             return response
     receipt, _, _ = run(web=PendingScenario(), selection=["expansion"])
     assert receipt["journeys"]["expansion"]["status"] == "FAILED"
@@ -2868,7 +3766,8 @@ def test_resealed_expansion_needs_existing_prerequisite_and_terminal_status(faul
     receipt, _, _ = run()
     entry = receipt["journeys"]["expansion"]
     if fault == "status":
-        entry["after"]["state"].update(status="pending_approval", status_history=["draft", "pending_approval"])
+        entry["after"]["state"]["status"] = "pending_approval"
+        entry["after"]["state"]["status_history"] = entry["after"]["state"]["status_history"][:-1]
     elif fault in {"before_proof", "after_proof"}:
         entry["before" if fault == "before_proof" else "after"]["state"].pop("approval_disclosure_readiness")
     elif fault in {"before_observation", "after_observation"}:
@@ -2896,6 +3795,7 @@ def test_denied_role_probe_still_refuses_changed_disclosure_business_binding() -
 # R18-R19/R22: actual producers including successive GET observation times.
 def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from starlette.requests import Request
 
@@ -2906,67 +3806,148 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
     approver = account_id(ACTORS["expansion"]["approver"])
     monkeypatch.setattr(helpers, "APPROVAL_PRINCIPAL", approver)
     monkeypatch.setattr(helpers, "TENANT_ID", TENANT)
-    scenario, repo, service, rebalance = helpers._submitted_canonical_surface("NP-SCN-31")
-    rebalance.submit_review(
-        store_id="STORE-101", reason="Offline producer-shape preparation",
-        actor_role_id="expansionManager", actor_name="Offline planner",
-        idempotency_key="offline-root-submit", correlation_id="offline-root-submit",
-        **{**helpers._ACK_SUBMISSION, "acknowledgement_actor_id": approver},
+    scenario, repo, service, rebalance, engine = helpers._canonical_surface(
+        "NP-SCN-31",
+        helpers._fully_modelled_constraints(),
+        database_path=tmp_path / "netplan.db",
     )
-    audit = InMemoryAuditLog()
+    try:
+        rebalance.solve_netplan(
+            store_id="STORE-101",
+            actor_role_id="expansionManager",
+            actor_name="王若寧",
+            idempotency_key="idem-NP-SCN-31-solve",
+            correlation_id="corr-NP-SCN-31-solve",
+        )
+        rebalance.select_scenario(
+            store_id="STORE-101",
+            scenario_id=scenario.scenario_id,
+            actor_role_id="expansionManager",
+            actor_name="王若寧",
+            idempotency_key="idem-NP-SCN-31-select",
+            correlation_id="corr-NP-SCN-31-select",
+        )
+        actual_solve_init = repo.get_solve(scenario.scenario_id)
+        assert actual_solve_init is not None
+        rebalance.netplan_approval_verifier = helpers._attach_verifier(
+            service, scenario, actual_solve_init, receipt_id=helpers.RECEIPT_ID
+        )
+        rebalance.submit_review(
+            store_id="STORE-101", reason="Offline producer-shape preparation",
+            actor_role_id="expansionManager", actor_name="Offline planner",
+            idempotency_key="offline-root-submit", correlation_id="offline-root-submit",
+            **{**helpers._ACK_SUBMISSION, "acknowledgement_actor_id": approver},
+        )
+        audit = InMemoryAuditLog()
 
-    class RealApprovalProducerWeb(BusinessWeb):
-        def __init__(self) -> None:
-            super().__init__()
-            self.scenario["solve"]["problem_hash"] = repo.get_solve(scenario.scenario_id).problem_hash
-            self.scenario["approval_disclosure_readiness"] = service.inspect_approval_disclosure(scenario.scenario_id)
-            assert self.scenario["approval_disclosure_readiness"]["ready"] is True
-            self.observed_times: list[str] = []
+        class RealApprovalProducerWeb(BusinessWeb):
+            def __init__(self) -> None:
+                super().__init__()
+                actual_solve = repo.get_solve(scenario.scenario_id)
+                assert actual_solve is not None
+                self.actual_result = actual_solve.result.to_dict()
+                self.actual_exec_meta = deepcopy(actual_solve.execution_metadata)
+                self.actual_solve_model_version = actual_solve.model_version
+                self.modelled_classes = list(actual_solve.result.modelled_constraint_classes)
+                self.unmodelled_classes = list(actual_solve.result.unmodelled_constraint_classes)
+                self.scenario["correlation_id"] = scenario.correlation_id
+                self.scenario["model_version"] = scenario.model_version
+                self.scenario["feature_version"] = scenario.feature_version
+                self.scenario["solver_version"] = scenario.solver_version
+                self.scenario["solve"]["model_version"] = actual_solve.model_version
+                self.scenario["solve"]["problem_hash"] = actual_solve.problem_hash
+                self.scenario["solve"]["result"] = deepcopy(self.actual_result)
+                self.scenario["solve"]["execution_metadata"] = deepcopy(self.actual_exec_meta)
+                self.scenario["approval_disclosure_readiness"] = service.inspect_approval_disclosure(scenario.scenario_id)
+                assert self.scenario["approval_disclosure_readiness"]["ready"] is True
+                self.observed_times: list[str] = []
 
-        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
-            response = super().request(method, path, **kwargs)
-            if method == "GET" and path == f"/api/v1/netplan/scenarios/{scenario.scenario_id}" and response.status == 200:
-                # Consecutive actual GET producer calls must change checked_at,
-                # not business identity. BFF/auth/solve shell is still OFFLINE.
-                detail = _scenario_detail(service, scenario.scenario_id, repo.get_scenario(scenario.scenario_id).to_dict())
-                proof = detail["approval_disclosure_readiness"]
-                self.observed_times.append(proof["checked_at"])
-                self.scenario["approval_disclosure_readiness"] = proof
-                response.payload["approval_disclosure_readiness"] = proof
-            if method == "POST" and path.endswith("/decide") and response.status == 200:
-                body = NetPlanDecisionPayload.model_validate(kwargs["body"])
-                request = Request({"type": "http", "method": "POST", "path": path, "headers": []})
-                request.state.correlation_id = kwargs["headers"]["x-correlation-id"]
-                # Execute the actual route's producer, actual NetPlanService and
-                # ApprovalRecord.to_dict, never a fabricated scenario response.
-                payload = _run(
-                    lambda: service.decide(scenario.scenario_id, actor_id=body.actor_id,
-                                           reason=body.reason, decision=body.decision,
-                                           approval_receipt_id=body.approval_receipt_id,
-                                           decided_at=helpers.MOMENT),
-                    audit, request, "netplan.approved.v1", body.actor_id, body.decision,
-                    f"netplan/scenarios/{scenario.scenario_id}/decide", scenario.scenario_id,
-                )
-                assert "approval_id" in payload and "approvals" not in payload
-                self.scenario["approvals"] = [item.to_dict() for item in repo.list_approvals(scenario.scenario_id)]
-                return Resp(200, payload)
-            return response
+            def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+                response = super().request(method, path, **kwargs)
+                if method == "POST" and path.endswith("/netplan/solve") and response.status == 200:
+                    self.scenario["solve"]["model_version"] = self.actual_solve_model_version
+                    self.scenario["solve"]["result"] = deepcopy(self.actual_result)
+                    self.scenario["solve"]["execution_metadata"] = deepcopy(self.actual_exec_meta)
+                    for target_store in (self.rebalance, response.payload.get("store", {})):
+                        if isinstance(target_store.get("netPlanJob"), dict):
+                            target_store["netPlanJob"]["status"] = self.actual_result["solver_status"]
+                            target_store["netPlanJob"]["modelVersion"] = scenario.model_version
+                            target_store["netPlanJob"]["featureVersion"] = scenario.feature_version
+                            target_store["netPlanJob"]["solverVersion"] = self.actual_result[
+                                "solver_version"
+                            ]
+                        for row in target_store.get("netPlanScenarios", []):
+                            row["solverStatus"] = self.actual_result["solver_status"]
+                            row["solverVersion"] = self.actual_result["solver_version"]
+                            row["isInfeasible"] = self.actual_result["infeasible"]
+                            row["modelledConstraintClasses"] = list(self.modelled_classes)
+                            row["unmodelledConstraintClasses"] = list(self.unmodelled_classes)
+                    if isinstance(response.payload.get("auditEvent"), dict):
+                        meta = response.payload["auditEvent"].get("metadata")
+                        if isinstance(meta, dict):
+                            meta["solverStatus"] = self.actual_result["solver_status"]
+                            meta["solverVersion"] = self.actual_result["solver_version"]
+                if method == "GET" and path == f"/api/v1/netplan/scenarios/{scenario.scenario_id}" and response.status == 200:
+                    # Consecutive actual GET producer calls must change checked_at,
+                    # not business identity. BFF/auth/solve shell is still OFFLINE.
+                    detail = _scenario_detail(service, scenario.scenario_id, repo.get_scenario(scenario.scenario_id).to_dict())
+                    proof = detail["approval_disclosure_readiness"]
+                    self.observed_times.append(proof["checked_at"])
+                    self.scenario["approval_disclosure_readiness"] = proof
+                    response.payload["approval_disclosure_readiness"] = proof
+                if method == "POST" and path.endswith("/decide") and response.status == 200:
+                    body = NetPlanDecisionPayload.model_validate(kwargs["body"])
+                    request = Request({"type": "http", "method": "POST", "path": path, "headers": []})
+                    request.state.correlation_id = kwargs["headers"]["x-correlation-id"]
+                    # Execute the actual route's producer, actual NetPlanService and
+                    # ApprovalRecord.to_dict, never a fabricated scenario response.
+                    payload = _run(
+                        lambda: service.decide(scenario.scenario_id, actor_id=body.actor_id,
+                                               reason=body.reason, decision=body.decision,
+                                               approval_receipt_id=body.approval_receipt_id,
+                                               decided_at=helpers.MOMENT),
+                        audit, request, "netplan.approved.v1", body.actor_id, body.decision,
+                        f"netplan/scenarios/{scenario.scenario_id}/decide", scenario.scenario_id,
+                    )
+                    assert "approval_id" in payload and "approvals" not in payload
+                    for event in reversed(self.audit):
+                        if (
+                            event.get("event_type") == "netplan.approved"
+                            and event.get("correlation_id") == kwargs["headers"]["x-correlation-id"]
+                        ):
+                            event["event_id"] = payload["audit_event_id"]
+                            break
+                    self.scenario["approvals"] = [item.to_dict() for item in repo.list_approvals(scenario.scenario_id)]
+                    actual_history = repo.get_scenario(scenario.scenario_id).to_dict()["status_history"]
+                    self.scenario["status_history"][-1] = actual_history[-1]
+                    return Resp(200, payload)
+                return response
 
-    scope = scope_document()
-    scope["journeys"]["expansion"]["approval_ref"] = helpers.RECEIPT_ID
-    receipt, web, _ = run(web=RealApprovalProducerWeb(), scope=scope, selection=["expansion"])
-    result = receipt["journeys"]["expansion"]
-    assert result["status"] == "PASSED"
-    actual = repo.list_approvals(scenario.scenario_id)
-    assert len(actual) == 1
-    assert result["captured"]["approval_id"] == actual[0].approval_id
-    assert result["after"]["state"]["approvals"][0] == actual[0].to_dict()
-    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["expansion"], result) == []
-    assert len(web.observed_times) >= 3 and len(set(web.observed_times)) == len(web.observed_times)
-    assert result["negative_probes"]["wrong_role_denied"] is True
-    for stage in ("before", "after"):
-        assert "checked_at" not in result[stage]["state"]["approval_disclosure_readiness"]
-        assert result["captured"][f"disclosure_checked_at_{stage}"] in web.observed_times
+        scope = scope_document()
+        scope["journeys"]["expansion"]["approval_ref"] = helpers.RECEIPT_ID
+        receipt, web, _ = run(web=RealApprovalProducerWeb(), scope=scope, selection=["expansion"])
+        result = receipt["journeys"]["expansion"]
+        assert result["status"] == "PASSED"
+        actual = repo.list_approvals(scenario.scenario_id)
+        assert len(actual) == 1
+        assert result["captured"]["approval_id"] == actual[0].approval_id
+        assert result["after"]["state"]["approvals"][0] == actual[0].to_dict()
+        assert (
+            result["captured"]["solve_solver_version"]
+            == result["captured"]["solve_authoritative_contract_version"]
+            == result["after"]["state"]["solve.result.solver_version"]
+            == web.actual_result["solver_version"]
+            == NETPLAN_PRODUCTION_SOLVER_VERSION
+        )
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["expansion"], result) == []
+        assert len(web.observed_times) >= 3 and len(set(web.observed_times)) == len(web.observed_times)
+        assert result["negative_probes"]["wrong_role_denied"] is True
+        for stage in ("before", "after"):
+            assert "checked_at" not in result[stage]["state"]["approval_disclosure_readiness"]
+            assert result["captured"][f"disclosure_checked_at_{stage}"] in web.observed_times
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 @pytest.mark.parametrize("action,reason", [("approve", "Offline scoped approval"), ("return", "Offline scoped return justification"), ("reject", "Offline scoped reject justification")])
@@ -3176,11 +4157,23 @@ def test_resealed_receipt_requires_scoped_durable_outcome(journey_id: str, field
     assert f"business_journey:{journey_id}" in failing_checks(reseal(receipt))
 
 
-@pytest.mark.parametrize("body", [{"targetOwnerName": "New offline owner"}, {"targetRoleId": "facilitiesLead"}])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"targetOwnerName": "New offline owner", "reason": "Authorized shift handoff"},
+        {"targetRoleId": "facilitiesLead", "reason": "Authorized shift handoff"},
+    ],
+)
 def test_real_storeops_transfer_is_the_durable_authorized_outcome(body: dict[str, str]) -> None:
     from modules.opsboard.application.store_ops import StoreOpsService
+    from shared.audit import InMemoryAuditLog
 
-    service = StoreOpsService()  # OFFLINE real in-memory domain implementation
+    audit_log = InMemoryAuditLog()
+    primary_actor_id = account_id(ACTORS["operations"]["primary"])
+    service = StoreOpsService(
+        audit_log=audit_log,
+        actor_subject_id=primary_actor_id,
+    )  # OFFLINE real in-memory domain implementation
     original = service.snapshot()["issues"][0]
 
     class RealTransferWeb(BusinessWeb):
@@ -3191,12 +4184,41 @@ def test_real_storeops_transfer_is_the_durable_authorized_outcome(body: dict[str
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
             response = super().request(method, path, **kwargs)
             if method == "POST" and path.endswith("/transfer") and response.status == 200:
+                corr = kwargs["headers"]["x-correlation-id"]
+                self.audit = [
+                    row
+                    for row in self.audit
+                    if not (
+                        row.get("correlation_id") == corr
+                        and row.get("event_type") == "operator.store_ops.issue_transition"
+                    )
+                ]
                 written = service.transition_issue(
                     issue_id=original["id"], action_type="transfer", payload=kwargs["body"],
-                    correlation_id=kwargs["headers"]["x-correlation-id"],
+                    correlation_id=corr,
+                )
+                latest_event = audit_log.list_events()[-1]
+                self.audit.append(
+                    {
+                        "event_id": latest_event.event_id,
+                        "event_type": latest_event.event_type,
+                        "actor": primary_actor_id,
+                        "action": latest_event.action,
+                        "resource": latest_event.resource,
+                        "outcome": latest_event.outcome,
+                        "correlation_id": latest_event.correlation_id,
+                        "metadata": {
+                            **latest_event.metadata,
+                            "tenant_id": TENANT,
+                            "actor_subject_id": primary_actor_id,
+                        },
+                    }
                 )
                 self.issue = {**written["issue"], "tenantId": TENANT}
-                response.payload["issue"] = deepcopy(self.issue)
+                response.payload = {
+                    "issue": deepcopy(self.issue),
+                    "auditEvent": deepcopy(written["auditEvent"]),
+                }
             return response
 
     scope = scope_document()
@@ -3217,11 +4239,17 @@ def test_real_storeops_transfer_is_the_durable_authorized_outcome(body: dict[str
 def test_noop_transfer_blocks_before_writes_and_wrong_owner_is_not_success() -> None:
     scope = scope_document()
     entry = scope["journeys"]["operations"]
-    entry["writes"]["transition"] = {"action": "transfer", "body": {"targetRoleId": "opsLead"}}
+    entry["writes"]["transition"] = {
+        "action": "transfer",
+        "body": {"targetRoleId": "opsLead", "reason": "Authorized shift handoff"},
+    }
     receipt, web, _ = run(scope=scope, selection=["operations"])
     assert receipt["journeys"]["operations"]["status"] == "BLOCKED"
     _zero_writes(receipt, web, "operations")
-    entry["writes"]["transition"]["body"] = {"targetOwnerName": "Authorized offline owner"}
+    entry["writes"]["transition"]["body"] = {
+        "targetOwnerName": "Authorized offline owner",
+        "reason": "Authorized shift handoff",
+    }
 
     class WrongOwner(BusinessWeb):
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
@@ -3235,12 +4263,22 @@ def test_noop_transfer_blocks_before_writes_and_wrong_owner_is_not_success() -> 
 
 
 def test_runner_reads_this_real_shell_report_after_repository_restart() -> None:
-    from modules.opsboard.application.shell import InMemoryShellRepository, ShellService
+    from modules.opsboard.application.shell import (
+        AUDIT_EVENTS,
+        InMemoryShellRepository,
+        ShellService,
+    )
 
     repo = InMemoryShellRepository()
     service = ShellService(repository=repo)  # OFFLINE domain producer/consumer
 
     class RealReportWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            # Real ShellService only returns auditEvent in POST and writes to
+            # operator.shell_audit_events; it does not emit to /api/v1/audit/events.
+            self.write_response_audit_only.add("franchise")
+
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
             response = super().request(method, path, **kwargs)
             if method == "POST" and path.endswith("/franchisee/reports") and response.status < 400:
@@ -3259,8 +4297,19 @@ def test_runner_reads_this_real_shell_report_after_repository_restart() -> None:
 
     receipt, _, _ = run(web=RealReportWeb(), selection=["franchise"])
     result = receipt["journeys"]["franchise"]
-    assert result["status"] == "PASSED"
     assert result["captured"]["report_id"] == result["after"]["state"]["reports"][0]["reportId"]
+    checks = {c["name"]: c["ok"] for c in result["checks"]}
+    assert checks["readback:written_record_identity"] is True
+    assert checks["readback:durable_state_change"] is True
+    # Real ShellService persisted AUD-SHELL-* only in shell_audit_events;
+    # without a durable readback endpoint (/api/v1/audit/events or view),
+    # audit:report must stay FAILED and full gate must stay BLOCKED.
+    assert len(repo.list_records(AUDIT_EVENTS)) == 1
+    assert repo.list_records(AUDIT_EVENTS)[0]["id"].startswith("AUD-SHELL-")
+    assert result["status"] == "FAILED"
+    assert blockers(receipt, "franchise") == {"audit:report": "audit"}
+    assert result["audit_refs"] == []
+    assert failing_checks(receipt) >= {"business_journey:franchise", "business_journeys:command_exit"}
 
 
 def test_franchise_contract_matches_real_shell_service() -> None:
@@ -3268,6 +4317,7 @@ def test_franchise_contract_matches_real_shell_service() -> None:
 
     service = ShellService()  # explicit OFFLINE in-memory implementation
     response = service.get_franchisee_view(subject_id="offline-owner", store_id="ST-0412")
+    assert "auditEvents" not in response
     spec = bj.JOURNEYS_BY_ID["franchise"]
     assert bj.dig(response, spec.record_id_path) == "ST-0412"
     assert bj.dig(response, "meta.scope.storeId") == "ST-0412"
@@ -3290,6 +4340,17 @@ def test_franchise_contract_matches_real_shell_service() -> None:
 
 # ODP-FULL-ACCEPTANCE-CALLER-261021: OFFLINE subprocess controls of the original
 # Bash caller, gate CLI, runtime checks and six-journey verifier. No live proof.
+_DEPLOY_GATE_BASE_RECEIPT: dict[str, Any] | None = None
+
+
+def _base_deploy_gate_receipt() -> dict[str, Any]:
+    global _DEPLOY_GATE_BASE_RECEIPT
+    if _DEPLOY_GATE_BASE_RECEIPT is None:
+        receipt, _, _ = run()  # Existing six-journey OFFLINE producer/HTTP doubles.
+        _DEPLOY_GATE_BASE_RECEIPT = receipt
+    return deepcopy(_DEPLOY_GATE_BASE_RECEIPT)
+
+
 def _run_original_final_deploy_gate(
     tmp_path: Path,
     *,
@@ -3315,20 +4376,20 @@ def _run_original_final_deploy_gate(
         if line.startswith("export ODP_RELEASE_MANIFEST_DIGEST=")
     )
 
-    receipt, _, _ = run()  # Existing six-journey OFFLINE producer/HTTP doubles.
     receipt_path = tmp_path / "offline six journey receipt.json"
-    if receipt_case == "other-sha":
-        receipt["source_sha"] = receipt["release"]["release_sha"] = "c" * 40
-    elif receipt_case == "other-digest":
-        receipt["release"]["manifest_digest"] = "sha256:" + "0" * 64
-    elif receipt_case == "missing-journey":
-        receipt["journeys"].pop("franchise")
-    elif receipt_case == "offline-marker":
-        receipt["offline_fixture"] = True
-    if receipt_case not in {"missing-env", "missing-file"}:
-        receipt_path.write_text(
-            "{malformed" if receipt_case == "malformed" else json.dumps(reseal(receipt))
-        )
+    if receipt_case == "malformed":
+        receipt_path.write_text("{malformed")
+    elif receipt_case not in {"missing-env", "missing-file"}:
+        receipt = _base_deploy_gate_receipt()
+        if receipt_case == "other-sha":
+            receipt["source_sha"] = receipt["release"]["release_sha"] = "c" * 40
+        elif receipt_case == "other-digest":
+            receipt["release"]["manifest_digest"] = "sha256:" + "0" * 64
+        elif receipt_case == "missing-journey":
+            receipt["journeys"].pop("franchise")
+        elif receipt_case == "offline-marker":
+            receipt["offline_fixture"] = True
+        receipt_path.write_text(json.dumps(reseal(receipt)))
 
     # The bridge replaces only network/worker boundaries with existing doubles.
     # It executes the original gate main/evaluator/verifier/exit rule unchanged.
@@ -3344,19 +4405,22 @@ root = Path(os.environ["PYTHONPATH"])
 sys.path.insert(0, str(root))
 import importlib.util
 
-spec = importlib.util.spec_from_file_location(
-    "offline_original_deploy_gate_fixtures", root / "tests/e2e/test_live_business_journeys.py"
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+fixtures = load_mod(
+    "offline_original_deploy_gate_fixtures", root / "tests/e2e/test_live_e2e_gate.py"
 )
-module = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = module
-spec.loader.exec_module(module)
-fixtures = module.fixtures
 gate = fixtures.gate
 profile = os.environ.get("ODP_RELEASE_PROFILE", "full") or "full"
 web = fixtures.passing_web_http()
 routes = fixtures.live_routes()
 if profile in {"core-ops", "dev-admin"}:
-    limited = module._load(
+    limited = load_mod(
         "offline_original_limited_gate_fixtures", root / "tests/e2e/test_live_e2e_gate_dev_admin.py"
     )
     if profile == "core-ops":
@@ -3408,14 +4472,16 @@ ROLLBACK_ARMED=true
 SCHEDULER_ROLLBACK_ARMED=true
 release_recovery_mode() { printf 'rollback'; }
 cleanup() { printf 'cleanup committed=%s\n' "$DEPLOYMENT_COMMITTED" >> "$TEST_EVENTS"; }
-run_locked_python() { "$TEST_PYTHON" -B "$TEST_GATE_DRIVER" "$@"; }
+run_locked_python() { "$TEST_PYTHON" "$TEST_GATE_DRIVER" "$@"; }
 '''
     harness += actual_trap + "\n" + digest_export + "\n" + actual_caller
     harness += '\nprintf "commit reached\\n" >> "$TEST_EVENTS"\n'
+    pycache_dir = tmp_path.parent / "deploy-gate-pycache"
+    pycache_dir.mkdir(parents=True, exist_ok=True)
     environment = {
         "PATH": os.defpath,
         "PYTHONPATH": str(ROOT),
-        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(pycache_dir),
         "TMPDIR": str(tmp_path),
         "TEST_PYTHON": sys.executable,
         "TEST_GATE_DRIVER": str(driver),
@@ -3455,7 +4521,8 @@ run_locked_python() { "$TEST_PYTHON" -B "$TEST_GATE_DRIVER" "$@"; }
         environment["ODP_LIVE_BUSINESS_JOURNEY_RECEIPT"] = str(receipt_path)
     result = subprocess.run(
         ["bash", "-c", harness], cwd=ROOT, env=environment,
-        capture_output=True, text=True, check=False, timeout=60,
+        # Hang guard only: dozens of child processes took about 60s on a busy host.
+        capture_output=True, text=True, check=False, timeout=180,
     )
     cloud = json.loads(Path(environment["RELEASE_CLOUD_STATE"]).read_text())
     observations = json.loads(observed.read_text())
@@ -3534,3 +4601,643 @@ def test_original_deploy_caller_requires_full_verdict_before_commit(
         **observed, "receipt_case": receipt_case, "offline_regression_only": True,
         "runtime_ok": report["ok"], "full_status": full_status, "events": events,
     }, sort_keys=True))
+
+
+# ---------------------------------------------------------------------------
+# SIMULATED business-role invitation, acceptance, principal & store-scope tests
+# ---------------------------------------------------------------------------
+
+from shared.identity import invitation_provenance as inv_prov  # noqa: E402
+
+SIM_ISSUER_ID = "00000000-0000-4000-8000-000000000001"
+SIM_INVITE_TS = "2026-10-08T05:00:00+00:00"
+SIM_ACCEPT_TS = "2026-10-08T05:15:00+00:00"
+SIM_EXPIRES_TS = "2026-10-08T06:00:00+00:00"
+
+SIMULATED_SEVEN_ACTORS: dict[str, tuple[list[str], list[str]]] = {
+    "sim-ops-mgr": (["operations_manager"], []),
+    "sim-pricing-mgr": (["marketing_manager", "pricing_manager"], []),
+    "sim-expansion-user": (["expansion_user"], []),
+    "sim-site-reviewer": (["site_reviewer"], []),
+    "sim-exec-approver": (["executive"], []),
+    "sim-franchisee-s1": (["franchisee"], ["ST-0412"]),
+    "sim-viewer-denied": (["operator_viewer"], []),
+}
+
+
+def _sim_scope_axes(
+    tenant_id: str = TENANT,
+    *,
+    store_ids: list[str] | None = None,
+    clearance: str = "CONFIDENTIAL",
+) -> dict[str, Any]:
+    return {
+        "tenant_id": tenant_id,
+        "brand_ids": [],
+        "region_ids": [],
+        "store_ids": sorted(store_ids or []),
+        "assigned_area_ids": [],
+        "heat_zone_ids": [],
+        "modules": [],
+        "clearance": clearance,
+    }
+
+
+def _make_simulated_actor_bundle(
+    username: str,
+    roles: list[str],
+    *,
+    store_ids: list[str] | None = None,
+    tenant_id: str = TENANT,
+    issuer_id: str = SIM_ISSUER_ID,
+    seed: str = "",
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    acct = account_id(f"sim:{seed}:{username}")
+    inv_id = str(uuid5(NAMESPACE_DNS, f"sim-inv:{seed}:{username}"))
+    issue_event_id = str(uuid5(NAMESPACE_DNS, f"sim-issue:{seed}:{username}"))
+    accept_event_id = str(uuid5(NAMESPACE_DNS, f"sim-accept:{seed}:{username}"))
+    sorted_roles = sorted(roles)
+    op_scope = _sim_scope_axes(tenant_id, store_ids=store_ids)
+    preset_scope = {
+        "kind": "operator-account-v1",
+        "username": username,
+        "display_name": f"SIMULATED {username}",
+        "scope": op_scope,
+        "must_change": True,
+    }
+    record = {
+        "subject_id": acct,
+        "username": username,
+        "email": f"{username}@simulated.invalid",
+        "name": f"SIMULATED {username}",
+        "roles": list(sorted_roles),
+        "scope": op_scope,
+        "status": "active",
+        "updated_by": issuer_id,
+    }
+    events = [
+        {
+            "event_id": issue_event_id,
+            "event_type": "identity.account.invite",
+            "action": "IDENTITY_ACCOUNT_INVITE",
+            "outcome": "success",
+            "actor": issuer_id,
+            "resource": f"identity.invitation:{inv_id}",
+            "correlation_id": f"identity-invitation-{inv_id}",
+            "timestamp": SIM_INVITE_TS,
+            "metadata": {
+                "tenant_id": tenant_id,
+                "invitation_id": inv_id,
+                "preset_roles": list(sorted_roles),
+                "preset_scope": preset_scope,
+                "expires_at": SIM_EXPIRES_TS,
+                "reason": "SIMULATED offline regression onboarding",
+            },
+        },
+        {
+            "event_id": accept_event_id,
+            "event_type": "identity.account.accept",
+            "action": "IDENTITY_ACCOUNT_ACCEPT",
+            "outcome": "success",
+            "actor": acct,
+            "resource": f"identity.invitation:{inv_id}",
+            "correlation_id": f"identity-invitation-{inv_id}",
+            "timestamp": SIM_ACCEPT_TS,
+            "metadata": {
+                "tenant_id": tenant_id,
+                "invitation_id": inv_id,
+                "account_id": acct,
+                "subject_id": acct,
+                "roles": list(sorted_roles),
+                "scope": op_scope,
+                "status": "active",
+                "must_change": True,
+            },
+        },
+    ]
+    principal = {
+        "account_id": acct,
+        "tenant_id": tenant_id,
+        "roles": list(sorted_roles),
+    }
+    return record, events, principal
+
+
+def simulated_six_journey_inputs() -> tuple[dict[str, Any], dict[str, str], bj.IdentityProvenanceReadback]:
+    """Explicitly SIMULATED-marked 6-journey scope, credentials, and authenticated readbacks.
+
+    Includes the 7 approved historical actors from ``SIMULATED_ASSUMPTIONS.md`` plus
+    2 supplemental test-only fixtures (``sim-marketing-mgr``, ``sim-exec-planner``)
+    because ``growth`` requires distinct ``primary``/``marketer`` accounts and
+    ``expansion`` requires distinct ``primary``/``approver`` accounts. The historical
+    ``sim-viewer-denied`` (``operator_viewer``) is also provisioned in ``readback``
+    but is outside every journey's ``spec.actor_roles["denied"]``, so the spec-compliant
+    matrix below assigns spec-matching denied actors from ``SIMULATED_SEVEN_ACTORS``;
+    ``sim-viewer-denied`` gap behavior is verified in its own negative regression test.
+    """
+    extra_actors: dict[str, tuple[list[str], list[str]]] = {
+        **SIMULATED_SEVEN_ACTORS,
+        "sim-marketing-mgr": (["marketing_manager"], []),
+        "sim-exec-planner": (["executive"], ["RB-801"]),
+    }
+    users: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    principals: dict[str, dict[str, Any]] = {}
+    acct_ids: dict[str, str] = {}
+    for uname, (roles, stores) in extra_actors.items():
+        rec, evs, prin = _make_simulated_actor_bundle(
+            uname, roles, store_ids=stores, seed="six-journey"
+        )
+        users.append(rec)
+        events.extend(evs)
+        principals[rec["subject_id"]] = prin
+        acct_ids[uname] = rec["subject_id"]
+
+    journey_actor_map: dict[str, dict[str, str]] = {
+        "operations": {"primary": "sim-ops-mgr", "denied": "sim-pricing-mgr"},
+        "growth": {
+            "primary": "sim-pricing-mgr",
+            "marketer": "sim-marketing-mgr",
+            "denied": "sim-ops-mgr",
+        },
+        "expansion": {
+            "primary": "sim-exec-planner",
+            "approver": "sim-exec-approver",
+            "denied": "sim-pricing-mgr",
+        },
+        "governance": {"primary": "sim-ops-mgr", "denied": "sim-expansion-user"},
+        "franchise": {"primary": "sim-franchisee-s1", "denied": "sim-ops-mgr"},
+        "intake": {"primary": "sim-site-reviewer", "denied": "sim-pricing-mgr"},
+    }
+    scope = scope_document()
+    scope["evidence_class"] = bj.EVIDENCE_SIMULATED
+    env: dict[str, str] = {}
+    for jid, slots in journey_actor_map.items():
+        scope["journeys"][jid]["actors"] = dict(slots)
+        scope["journeys"][jid]["account_ids"] = {
+            slot: acct_ids[uname] for slot, uname in slots.items()
+        }
+        spec = bj.JOURNEYS_BY_ID[jid]
+        for slot, uname in slots.items():
+            prefix = spec.env_prefix(slot)
+            env[f"{prefix}_USERNAME"] = uname
+            env[f"{prefix}_PASSWORD"] = password_for(uname)
+    scope["journeys"]["expansion"]["writes"]["decide"]["body"]["actor_id"] = acct_ids[
+        "sim-exec-approver"
+    ]
+
+    readback = bj.IdentityProvenanceReadback(
+        release_sha=SHA,
+        manifest_digest=DIGEST,
+        evidence_class=bj.EVIDENCE_SIMULATED,
+        tenant_id=TENANT,
+        users=users,
+        audit_events=events,
+        principals=principals,
+    )
+    return scope, env, readback
+
+
+def test_seven_simulated_business_roles_verified_while_pure_admin_predicate_stays_admin_only() -> None:
+    for username, (roles, stores) in SIMULATED_SEVEN_ACTORS.items():
+        record, events, principal = _make_simulated_actor_bundle(
+            username, roles, store_ids=stores, seed="unit-seven"
+        )
+        # Pure-admin predicate must remain strictly pure-admin-only.
+        assert inv_prov.invitation_provenance(
+            record,
+            events,
+            expected_roles=["platform_admin"],
+            expected_scope={
+                "tenant_id": TENANT,
+                "clearance": "CONFIDENTIAL",
+                **{axis: [] for axis in inv_prov.SCOPE_AXES},
+            },
+        ) is None
+
+        res = inv_prov.verify_business_invitation_provenance(
+            record,
+            events,
+            principal=principal,
+            expected_tenant_id=TENANT,
+            foreign_tenant_id=FOREIGN_TENANT,
+            expected_account_id=record["subject_id"],
+            expected_username=username,
+            required_any_roles=roles,
+            required_store_ids=stores,
+            forbidden_store_ids=("ST-0999",),
+            require_explicit_store_scope=("franchisee" in roles),
+        )
+        assert res.ok is True, (username, res.failures)
+        assert res.failures == ()
+        assert res.provenance is not None
+        assert res.provenance["mode"] == "operator-invitation"
+        assert res.provenance["account_id"] == record["subject_id"]
+        assert res.provenance["username"] == username
+        assert res.provenance["tenant_id"] == TENANT
+        assert res.provenance["roles"] == sorted(roles)
+        assert res.provenance["store_ids"] == sorted(stores)
+        assert res.provenance["store_scoped"] is bool(stores)
+        assert res.provenance["invitation_id"] == events[0]["metadata"]["invitation_id"]
+        assert res.provenance["issue_event_id"] == events[0]["event_id"]
+        assert res.provenance["accept_event_id"] == events[1]["event_id"]
+        assert res.provenance["issuer_account_id"] == SIM_ISSUER_ID
+
+
+def test_simulated_six_journeys_verify_spec_actors_with_supplemental_slot_fixtures_and_stay_blocked() -> None:
+    """Verify 6-journey runner wiring with 6 approved actors + 2 supplemental test-only slot fixtures.
+
+    Note: The 7 approved historical actors alone cannot fill distinct ``growth.marketer``
+    and ``expansion.primary`` slots or ``operator_viewer``-as-``denied`` under current
+    ``JOURNEYS_BY_ID`` specs (missing acceptance evidence for ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001).
+    """
+    scope, env, readback = simulated_six_journey_inputs()
+    ui = OfflineUi()
+    receipt, web, api = run(
+        scope=scope,
+        environ=env,
+        evidence_class=bj.EVIDENCE_SIMULATED,
+        ui=ui,
+        identity_provenance=readback,
+    )
+
+    assert web.calls == api.calls == ui.calls == []
+    assert receipt["evidence_class"] == bj.EVIDENCE_SIMULATED
+    assert receipt["summary"]["status"] == bj.STATUS_BLOCKED
+    assert receipt["summary"]["full_acceptance_eligible"] is False
+    assert receipt["command"]["exit_code"] == 1
+    assert failing_checks(receipt)
+
+    for jid in bj.JOURNEY_IDS:
+        row = receipt["journeys"][jid]
+        spec = bj.JOURNEYS_BY_ID[jid]
+        assert row["status"] == bj.STATUS_BLOCKED
+        assert row["preflight_passed"] is False
+        assert row["requests"]["business_writes"] == 0
+        assert row["requests"]["worker_or_provider_triggers"] == 0
+        assert row["requests"]["auth_requests"] == 0
+        assert row["requests"]["reads"] == 0
+        assert blockers(receipt, jid) == {
+            "preflight:simulated_isolation": "release",
+            "preflight:simulated_tenant": "scope-authorization",
+        }
+        checks = {c["name"]: c for c in row["checks"]}
+        assert checks["preflight:business_invitation"]["ok"] is True
+        assert checks["preflight:business_store_scope"]["ok"] is True
+        inv_map = row["actor"]["invitation_provenance"]
+        assert set(inv_map) == set(spec.actors)
+        for slot in spec.actors:
+            assert checks[f"actor:{slot}_invitation_provenance"]["ok"] is True
+            assert checks[f"actor:{slot}_store_scope"]["ok"] is True
+            assert bj._slot_business_roles_authorized(
+                spec, slot, row["actor"]["verified_business_roles"][slot]
+            ) is True
+            entry = inv_map[slot]
+            assert entry["status"] == "VERIFIED"
+            assert entry["evidence_class"] == bj.EVIDENCE_SIMULATED
+            assert entry["tenant_id"] == TENANT
+            assert entry["account_id"] == scope["journeys"][jid]["account_ids"][slot]
+            assert entry["invitation_id"]
+            assert entry["issue_event_id"]
+            assert entry["accept_event_id"]
+            assert entry["issuer_account_id"] == SIM_ISSUER_ID
+        assert not any(
+            "authoritative business roles missing" in problem
+            for problem in bj.journey_receipt_problems(spec, row)
+        )
+    assert receipt["journeys"]["franchise"]["actor"]["invitation_provenance"]["primary"]["store_ids"] == ["ST-0412"]
+    assert receipt["journeys"]["franchise"]["actor"]["invitation_provenance"]["primary"]["store_scoped"] is True
+
+
+def test_simulated_runner_rejects_operator_viewer_denied_slot_outside_journey_spec() -> None:
+    scope, env, readback = simulated_six_journey_inputs()
+    viewer_user = next(u for u in readback.users if u["username"] == "sim-viewer-denied")
+    viewer_id = viewer_user["subject_id"]
+    affected_journeys = ("operations", "growth", "expansion", "intake")
+    for jid in affected_journeys:
+        scope["journeys"][jid]["actors"]["denied"] = "sim-viewer-denied"
+        scope["journeys"][jid]["account_ids"]["denied"] = viewer_id
+        prefix = bj.JOURNEYS_BY_ID[jid].env_prefix("denied")
+        env[f"{prefix}_USERNAME"] = "sim-viewer-denied"
+        env[f"{prefix}_PASSWORD"] = password_for("sim-viewer-denied")
+
+    receipt, web, api = run(
+        scope=scope,
+        environ=env,
+        evidence_class=bj.EVIDENCE_SIMULATED,
+        identity_provenance=readback,
+    )
+    assert web.calls == api.calls == []
+    for jid in affected_journeys:
+        row = receipt["journeys"][jid]
+        spec = bj.JOURNEYS_BY_ID[jid]
+        checks = {c["name"]: c for c in row["checks"]}
+        assert checks["actor:denied_invitation_provenance"]["ok"] is False
+        assert checks["preflight:business_invitation"]["ok"] is False
+        assert "denied" not in row["actor"]["verified_business_roles"]
+        denied_entry = row["actor"]["invitation_provenance"]["denied"]
+        assert denied_entry["status"] == "FAILED"
+        assert "expected_role_missing" in denied_entry["failures"]
+        assert "denied_role_not_in_journey_spec" in denied_entry["failures"]
+        assert "denied_role_not_in_journey_spec" in denied_entry["missing_evidence"]
+        assert denied_entry["responsible_owner"] == bj.SIMULATED_ACCEPTANCE_OWNER
+        assert "authoritative business roles missing for denied" in bj.journey_receipt_problems(spec, row)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_failure"),
+    [
+        ("missing_invite", "invite_event_missing"),
+        ("missing_accept", "accept_event_missing"),
+        ("missing_principal", "principal_readback_missing"),
+        ("duplicate_invite", "duplicate_invite_event"),
+        ("duplicate_accept", "duplicate_accept_event"),
+        ("revoked", "invitation_revoked"),
+        ("fake_bootstrap", "bootstrap_event_forbidden"),
+        ("post_invite_roles_updated", "post_invite_mutation_present"),
+        ("issuer_is_self", "issuer_mismatch"),
+        ("updated_by_mismatch", "issuer_mismatch"),
+        ("must_change_false", "preset_scope_invalid"),
+        ("pure_admin_preset_shape", "preset_scope_invalid"),
+        ("naive_timestamp", "invitation_timestamps_invalid"),
+        ("expired_accept", "invitation_timestamps_invalid"),
+        ("includes_platform_admin", "platform_admin_forbidden"),
+        ("disallowed_role", "disallowed_business_role"),
+        ("principal_role_drift", "principal_roles_mismatch"),
+        ("cross_tenant_record", "cross_tenant_record"),
+        ("cross_tenant_principal", "cross_tenant_principal"),
+        ("franchisee_missing_store", "store_scope_missing"),
+        ("franchisee_wrong_store", "store_scope_mismatch"),
+        ("franchisee_cross_store", "cross_store_scope"),
+    ],
+)
+def test_business_invitation_provenance_fails_closed_on_each_defect(
+    mutation: str, expected_failure: str
+) -> None:
+    is_franchise = mutation.startswith("franchisee_")
+    username = "sim-franchisee-s1" if is_franchise else "sim-ops-mgr"
+    roles = ["franchisee"] if is_franchise else ["operations_manager"]
+    stores = ["ST-0412"] if is_franchise else []
+    record, events, principal = _make_simulated_actor_bundle(
+        username, roles, store_ids=stores, seed=f"neg-{mutation}"
+    )
+
+    if mutation == "missing_invite":
+        events.pop(0)
+    elif mutation == "missing_accept":
+        events.pop(1)
+    elif mutation == "missing_principal":
+        principal = None  # type: ignore[assignment]
+    elif mutation == "duplicate_invite":
+        dup = deepcopy(events[0])
+        dup["event_id"] = str(uuid4())
+        events.append(dup)
+    elif mutation == "duplicate_accept":
+        dup = deepcopy(events[1])
+        dup["event_id"] = str(uuid4())
+        events.append(dup)
+    elif mutation == "revoked":
+        events.append(
+            {
+                "event_id": str(uuid4()),
+                "event_type": "identity.account.invitation_revoked",
+                "metadata": {"invitation_id": events[0]["metadata"]["invitation_id"]},
+            }
+        )
+    elif mutation == "fake_bootstrap":
+        events.append(
+            {
+                "event_id": str(uuid4()),
+                "event_type": "identity.account.bootstrap",
+                "actor": record["subject_id"],
+                "metadata": {"account_id": record["subject_id"]},
+            }
+        )
+    elif mutation == "post_invite_roles_updated":
+        events.append(
+            {
+                "event_id": str(uuid4()),
+                "event_type": "identity.account.roles_updated",
+                "actor": SIM_ISSUER_ID,
+                "metadata": {"account_id": record["subject_id"], "subject_id": record["subject_id"]},
+            }
+        )
+    elif mutation == "issuer_is_self":
+        events[0]["actor"] = record["subject_id"]
+    elif mutation == "updated_by_mismatch":
+        record["updated_by"] = str(uuid4())
+    elif mutation == "must_change_false":
+        events[0]["metadata"]["preset_scope"]["must_change"] = False
+        events[1]["metadata"]["must_change"] = False
+    elif mutation == "pure_admin_preset_shape":
+        events[0]["metadata"]["preset_scope"] = deepcopy(record["scope"])
+    elif mutation == "naive_timestamp":
+        events[0]["timestamp"] = "2026-10-08T05:00:00"
+    elif mutation == "expired_accept":
+        events[1]["timestamp"] = SIM_EXPIRES_TS
+    elif mutation == "includes_platform_admin":
+        record["roles"].append("platform_admin")
+        principal["roles"].append("platform_admin")
+    elif mutation == "disallowed_role":
+        record["roles"] = ["auditor"]
+        principal["roles"] = ["auditor"]
+    elif mutation == "principal_role_drift":
+        principal["roles"] = ["executive"]
+    elif mutation == "cross_tenant_record":
+        record["scope"]["tenant_id"] = FOREIGN_TENANT
+    elif mutation == "cross_tenant_principal":
+        principal["tenant_id"] = FOREIGN_TENANT
+    elif mutation == "franchisee_missing_store":
+        for target in (
+            record["scope"],
+            events[0]["metadata"]["preset_scope"]["scope"],
+            events[1]["metadata"]["scope"],
+        ):
+            target["store_ids"] = []
+    elif mutation == "franchisee_wrong_store":
+        for target in (
+            record["scope"],
+            events[0]["metadata"]["preset_scope"]["scope"],
+            events[1]["metadata"]["scope"],
+        ):
+            target["store_ids"] = ["ST-0500"]
+    elif mutation == "franchisee_cross_store":
+        for target in (
+            record["scope"],
+            events[0]["metadata"]["preset_scope"]["scope"],
+            events[1]["metadata"]["scope"],
+        ):
+            target["store_ids"] = ["ST-0412", "ST-0999"]
+
+    result = inv_prov.verify_business_invitation_provenance(
+        record,
+        events,
+        principal=principal,
+        expected_tenant_id=TENANT,
+        foreign_tenant_id=FOREIGN_TENANT,
+        expected_account_id=record["subject_id"],
+        expected_username=username,
+        required_any_roles=roles,
+        required_store_ids=stores,
+        forbidden_store_ids=("ST-0999",),
+        require_explicit_store_scope=is_franchise,
+    )
+    assert result.ok is False
+    assert result.provenance is None
+    assert expected_failure in result.failures
+
+
+def test_simulated_runner_rejects_duplicate_account_records_and_shared_invitations() -> None:
+    # 1. Duplicate account records for one subject in identity readback.
+    scope, env, readback = simulated_six_journey_inputs()
+    dup_users = list(readback.users) + [deepcopy(readback.users[0])]
+    dup_readback = bj.IdentityProvenanceReadback(
+        release_sha=readback.release_sha,
+        manifest_digest=readback.manifest_digest,
+        evidence_class=readback.evidence_class,
+        tenant_id=readback.tenant_id,
+        users=dup_users,
+        audit_events=readback.audit_events,
+        principals=readback.principals,
+    )
+    receipt, web, api = run(
+        scope=scope, environ=env, evidence_class=bj.EVIDENCE_SIMULATED, identity_provenance=dup_readback
+    )
+    assert web.calls == api.calls == []
+    ops_blockers = blockers(receipt, "operations")
+    assert ops_blockers["actor:primary_invitation_provenance"] == "business-role"
+    assert ops_blockers["actor:primary_store_scope"] == "scope-authorization"
+    assert ops_blockers["preflight:business_invitation"] == "business-role"
+    assert ops_blockers["preflight:business_store_scope"] == "scope-authorization"
+    assert "duplicate_identity_record" in receipt["journeys"]["operations"]["actor"]["invitation_provenance"]["primary"]["failures"]
+
+    # 2. Two different accounts pointing to the same invitation/event across journeys.
+    scope2, env2, readback2 = simulated_six_journey_inputs()
+    ops_accept = next(
+        e
+        for e in readback2.audit_events
+        if e["event_type"] == "identity.account.accept"
+        and e["actor"] == scope2["journeys"]["operations"]["account_ids"]["primary"]
+    )
+    shared_events = deepcopy(list(readback2.audit_events))
+    # Point intake primary's accept+invite to the same invitation_id? That violates
+    # related_accepts == 1. Even if only operations + another journey share an
+    # accept/issue_event_id after tampering, cross-account uniqueness catches it.
+    intake_acct = scope2["journeys"]["intake"]["account_ids"]["primary"]
+    for ev in shared_events:
+        if ev.get("metadata", {}).get("account_id") == intake_acct:
+            ev["event_id"] = ops_accept["event_id"]
+    shared_readback = bj.IdentityProvenanceReadback(
+        release_sha=readback2.release_sha,
+        manifest_digest=readback2.manifest_digest,
+        evidence_class=readback2.evidence_class,
+        tenant_id=readback2.tenant_id,
+        users=readback2.users,
+        audit_events=shared_events,
+        principals=readback2.principals,
+    )
+    receipt2, _, _ = run(
+        scope=scope2, environ=env2, evidence_class=bj.EVIDENCE_SIMULATED, identity_provenance=shared_readback
+    )
+    intake_inv = receipt2["journeys"]["intake"]["actor"]["invitation_provenance"]["primary"]
+    assert intake_inv["status"] == "FAILED"
+    assert "duplicate_invitation_across_accounts" in intake_inv["failures"]
+    assert "preflight:business_invitation" in blockers(receipt2, "intake")
+
+
+@pytest.mark.parametrize(
+    ("bad_field", "bad_value"),
+    [
+        ("release_sha", "0" * 40),
+        ("manifest_digest", "sha256:" + "0" * 64),
+        ("evidence_class", bj.EVIDENCE_LIVE),
+        ("tenant_id", FOREIGN_TENANT),
+    ],
+)
+def test_simulated_runner_refuses_mismatched_version_or_tenant_readback(
+    bad_field: str, bad_value: str
+) -> None:
+    scope, env, readback = simulated_six_journey_inputs()
+    kwargs = {
+        "release_sha": readback.release_sha,
+        "manifest_digest": readback.manifest_digest,
+        "evidence_class": readback.evidence_class,
+        "tenant_id": readback.tenant_id,
+        "users": readback.users,
+        "audit_events": readback.audit_events,
+        "principals": readback.principals,
+    }
+    kwargs[bad_field] = bad_value
+    bad_readback = bj.IdentityProvenanceReadback(**kwargs)  # type: ignore[arg-type]
+
+    receipt, web, api = run(
+        scope=scope, environ=env, evidence_class=bj.EVIDENCE_SIMULATED, identity_provenance=bad_readback
+    )
+    assert web.calls == api.calls == []
+    for jid in bj.JOURNEY_IDS:
+        row = receipt["journeys"][jid]
+        assert "preflight:business_invitation" in blockers(receipt, jid)
+        assert "preflight:business_store_scope" in blockers(receipt, jid)
+        for slot, entry in row["actor"]["invitation_provenance"].items():
+            assert entry["status"] == "UNVERIFIED", (jid, slot)
+            assert entry["responsible_owner"] == bj.SIMULATED_ACCEPTANCE_OWNER
+
+
+def test_netplan_runner_constant_matches_production_solver_version() -> None:
+    assert bj.NETPLAN_PRODUCTION_SOLVER_VERSION == NETPLAN_PRODUCTION_SOLVER_VERSION
+
+
+@pytest.mark.parametrize(
+    ("solve_version", "should_pass"),
+    [
+        ("netplan-ortools-mip-v1", False),
+        ("netplan-ortools-cp-sat-v2", False),
+        (NETPLAN_PRODUCTION_SOLVER_VERSION, True),
+    ],
+)
+def test_expansion_enforces_trusted_production_solver_version_with_consistent_outputs(
+    solve_version: str,
+    should_pass: bool,
+) -> None:
+    class ConsistentVersionWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = deepcopy(super().request(method, path, **kwargs))
+            if (
+                method == "POST"
+                and path == "/api/v1/operator/network-rebalance/stores/RB-801/netplan/solve"
+                and resp.status == 200
+            ):
+                self.scenario["solve"]["result"]["solver_version"] = solve_version
+                self.scenario["solve"]["execution_metadata"]["engines"]["authoritative"][
+                    "contract_version"
+                ] = solve_version
+                resp.payload["store"]["netPlanJob"]["solverVersion"] = solve_version
+                resp.payload["store"]["netPlanScenarios"][0]["solverVersion"] = solve_version
+                resp.payload["auditEvent"]["metadata"]["solverVersion"] = solve_version
+            return resp
+
+    web = ConsistentVersionWeb()
+    assert web.scenario["solver_version"] == "netplan-ortools-mip-v1"
+    web.scenario["solve"]["result"]["solver_version"] = solve_version
+    web.scenario["solve"]["execution_metadata"]["engines"]["authoritative"][
+        "contract_version"
+    ] = solve_version
+    ui = OfflineUi()
+    receipt, _, _ = run(web, ui=ui)
+    expansion = receipt["journeys"]["expansion"]
+    report = gate_report(receipt)
+    if should_pass:
+        assert expansion["status"] == "PASSED"
+        assert failing_checks(receipt) == set()
+        assert report["full_acceptance"]["status"] == "PASSED"
+        assert report["release_profile"]["full_product_acceptance_claimed"] is True
+    else:
+        assert expansion["status"] == "FAILED"
+        assert ui.calls == []
+        assert not any(
+            method == "POST" and "/netplan/" in path and path.endswith(("/submit", "/decide"))
+            for method, path, _ in web.calls
+        )
+        assert "business_journey:expansion" in failing_checks(receipt)
+        assert report["full_acceptance"]["status"] == "BLOCKED"
+        assert report["release_profile"]["full_product_acceptance_claimed"] is False

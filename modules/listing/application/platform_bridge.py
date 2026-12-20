@@ -22,7 +22,7 @@ Architectural Invariants (ODP-LISTING-001):
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -31,8 +31,17 @@ from modules.external_data.application.assisted_intake import (
     normalize_address,
 )
 from modules.external_data.application.market_data_facade import (
+    MarketDataAuthorizationError,
     MarketDataFacade,
     MarketDataNotFoundError,
+    MarketDataValidationError,
+)
+from modules.external_data.infrastructure.data_platform_client import (
+    LISTING_EVIDENCE_CONFLICTS_KEY,
+    WITHDRAWN_LISTING_STATUSES,
+    extract_envelope_tenants,
+    resolve_effective_listing_status,
+    withdrawn_listings,
 )
 from modules.listing.domain.identity_graph import (
     IdentityGraph,
@@ -53,6 +62,9 @@ from shared.auth import Principal
 BRIDGE_CONTRACT = "odayplus.assisted-listing-platform-bridge.v2"
 BRIDGE_VERSION = "2.0.0"
 
+_WITHDRAWN_LISTING_STATUSES = WITHDRAWN_LISTING_STATUSES
+_resolve_effective_listing_status = resolve_effective_listing_status
+
 
 @dataclass(frozen=True)
 class ObservationEnrichment:
@@ -63,6 +75,8 @@ class ObservationEnrichment:
     rent_benchmark: RentBenchmark | None = None
     status_history: ListingStatusHistory | None = None
     observation_document: PropertyObservationDocument | None = None
+    # Listings at the property that any published document withdraws.
+    withdrawn_listings: Mapping[str, ListingStatus] = field(default_factory=dict)
     source_url: str | None = None
     is_evidentiary: bool = True
     reconciled_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -167,63 +181,31 @@ class AssistedListingPlatformBridge:
         if self._facade is None:
             return None
 
-        prop_entity: PropertyEntity | None = None
-        listing_obs: PropertyListingObservation | None = None
-        status_hist: ListingStatusHistory | None = None
-        obs_doc: PropertyObservationDocument | None = None
-
-        # 1. Try querying document by document_id or property_id or listing_id
-        target_listing_query = listing_id or source_listing_id
+        # One resolution shared with the facade's direct reads: identity, status
+        # history and time limits are settled across every related document.
         try:
-            obs_doc = self._facade.get_property_observation_document(
+            evidence = self._facade.get_property_listing_evidence(
+                listing_id=listing_id,
+                source_listing_id=source_listing_id,
                 property_id=property_id,
-                listing_id=target_listing_query,
                 tenant_id=tenant_id,
                 principal=principal,
             )
-            if obs_doc:
-                if obs_doc.properties:
-                    prop_entity = obs_doc.properties[0]
-                if obs_doc.listing_observations:
-                    listing_obs = obs_doc.listing_observations[0]
-                if obs_doc.status_histories:
-                    status_hist = obs_doc.status_histories[0]
         except MarketDataNotFoundError:
-            pass
-
-        # 2. If listing observation not found from doc, try explicit lookup
-        if listing_obs is None and target_listing_query:
-            try:
-                listing_obs = self._facade.get_listing_observation(
-                    target_listing_query,
-                    tenant_id=tenant_id,
-                    principal=principal,
-                )
-            except MarketDataNotFoundError:
-                pass
-
-        # 3. If property entity not found from doc, try explicit lookup
-        target_prop_id = property_id or (listing_obs.property_id if listing_obs else None)
-        if prop_entity is None and target_prop_id:
-            try:
-                prop_entity = self._facade.get_property_entity(
-                    target_prop_id,
-                    tenant_id=tenant_id,
-                    principal=principal,
-                )
-            except MarketDataNotFoundError:
-                pass
-
-        if prop_entity is None and listing_obs is None and obs_doc is None:
             return None
 
+        listing_obs = evidence.listing_observation
         return ObservationEnrichment(
-            property_entity=prop_entity,
+            property_entity=evidence.property_entity,
             listing_observation=listing_obs,
-            status_history=status_hist,
-            observation_document=obs_doc,
+            status_history=evidence.status_history,
+            observation_document=evidence.observation_document,
+            withdrawn_listings=evidence.withdrawn_listings,
             source_url=canonical_url,
-            is_evidentiary=True,
+            is_evidentiary=(
+                listing_obs is None
+                or listing_obs.listing_status not in _WITHDRAWN_LISTING_STATUSES
+            ),
         )
 
     def reconcile_and_bind_identity(
@@ -254,12 +236,142 @@ class AssistedListingPlatformBridge:
             expected_version=expected_version,
         )
 
+    @staticmethod
+    def _require_admissible_evidence(
+        observation: PropertyListingObservation | None,
+        *,
+        property_entity: PropertyEntity | None,
+        benchmark: RentBenchmark | None,
+        status_history: ListingStatusHistory | None,
+        tenant_ids: Collection[str],
+        document: PropertyObservationDocument | None = None,
+        held_listing_id: str | None = None,
+        withdrawn: Mapping[str, ListingStatus] | None = None,
+    ) -> ListingStatus | None:
+        """Hold evidence to one rule wherever it enters an odayplus record.
+
+        Parts may have been read separately, so each must belong to the tenant
+        of the record, or to one tenant if the record states none, and be about
+        the listing observed; that listing must be neither contradicted nor
+        withdrawn, also not by the document it came with. Evidence observing no
+        listing is held to the same for the one the record already holds. Returns
+        the effective status of the listing observed.
+        """
+        listing_id = observation.listing_obs_id if observation is not None else held_listing_id
+        details: dict[str, Any] = {
+            "contract_id": "emgi.property-observation.v1",
+            "listing_obs_id": listing_id,
+        }
+        stated_tenants = extract_envelope_tenants(
+            (observation, property_entity, benchmark, status_history, document)
+        )
+        if stated_tenants and len(stated_tenants.union(tenant_ids)) > 1:
+            raise MarketDataAuthorizationError(
+                "Evidence belongs to another tenant than the record or evidence it would join",
+                code="cross_tenant_access_denied",
+                details={**details, "integrity_violations": ["tenant_id:conflict"]},
+            )
+        if listing_id is None:
+            return None
+
+        accounts = [observation] if observation is not None else []
+        histories = [status_history] if status_history is not None else []
+        if document is not None:
+            accounts += [
+                obs for obs in document.listing_observations if obs.listing_obs_id == listing_id
+            ]
+            histories += document.status_histories
+
+        violations: list[str] = []
+        if property_entity is not None and any(
+            account.property_id != property_entity.property_id for account in accounts
+        ):
+            violations.append("properties.property_id:mismatch")
+        if observation is not None and status_history is not None:
+            for name in ("listing_obs_id", "property_id"):
+                if getattr(status_history, name) != getattr(observation, name):
+                    violations.append(f"status_histories.{name}:mismatch")
+        if violations:
+            raise MarketDataValidationError(
+                "Evidence describes another property or listing than the observation",
+                details={**details, "integrity_violations": violations},
+            )
+
+        conflicts = [
+            conflict
+            for account in accounts
+            for conflict in (account.metadata or {}).get(LISTING_EVIDENCE_CONFLICTS_KEY) or ()
+        ]
+        if conflicts:
+            raise MarketDataValidationError(
+                "Cannot use a listing with conflicting documents as evidence",
+                details={**details, "integrity_violations": list(dict.fromkeys(conflicts))},
+            )
+        status = {**(withdrawn or {}), **withdrawn_listings(accounts, histories)}.get(listing_id)
+        if status is not None:
+            raise MarketDataValidationError(
+                "Cannot use a withdrawn or inactive listing observation as evidence",
+                details={
+                    **details,
+                    "effective_status": status.value,
+                    "integrity_violations": ["listing_status:withdrawn_or_inactive"],
+                },
+            )
+        if observation is None:
+            return None
+        return _resolve_effective_listing_status(observation, status_history)
+
     def enrich_candidate_site(
         self,
         draft: CandidateSiteDraft,
         enrichment: ObservationEnrichment,
     ) -> CandidateSiteDraft:
-        """Enrich a candidate site draft with platform observation metadata and rent benchmarks."""
+        """Enrich a candidate site draft with platform observation metadata and rent benchmarks.
+
+        Evidence may arrive in steps, so it must also fit what the draft holds
+        from earlier ones: the same property, the same tenant, and a listing that
+        is still offered. The draft is left untouched when the evidence may not be
+        used for it.
+        """
+        held_metadata = getattr(draft, "observation_metadata", None) or {}
+        self._require_admissible_evidence(
+            enrichment.listing_observation,
+            property_entity=enrichment.property_entity,
+            benchmark=enrichment.rent_benchmark,
+            status_history=enrichment.status_history,
+            # A draft that states no tenant contradicts none.
+            tenant_ids=extract_envelope_tenants(
+                (getattr(draft, "listing", None), getattr(draft, "address", None), held_metadata)
+            ),
+            document=enrichment.observation_document,
+            held_listing_id=draft.listing_observation_id,
+            withdrawn=enrichment.withdrawn_listings,
+        )
+        # A listing held without its property cannot vouch for a property read alone.
+        held_property_id = draft.property_entity_id
+        unplaced_listing = draft.listing_observation_id and not enrichment.listing_obs_id
+        if enrichment.property_id and (
+            enrichment.property_id != held_property_id
+            if held_property_id
+            else unplaced_listing
+        ):
+            raise MarketDataValidationError(
+                "Evidence describes another property than the one the draft is about",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "listing_obs_id": enrichment.listing_obs_id or draft.listing_observation_id,
+                    "integrity_violations": ["properties.property_id:mismatch"],
+                },
+            )
+        if not enrichment.is_evidentiary:
+            raise MarketDataValidationError(
+                "Cannot enrich candidate site from a non-evidentiary listing observation",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "listing_obs_id": enrichment.listing_obs_id,
+                    "integrity_violations": ["listing_status:withdrawn_or_inactive"],
+                },
+            )
         if enrichment.property_id:
             draft.property_entity_id = enrichment.property_id
         if enrichment.listing_obs_id:
@@ -281,6 +393,9 @@ class AssistedListingPlatformBridge:
             "is_evidentiary": enrichment.is_evidentiary,
             "reconciled_at": enrichment.reconciled_at.isoformat(),
         }
+        # Whose evidence the draft now holds, so that later evidence is held to it.
+        for tenant_id in extract_envelope_tenants((held_metadata, enrichment)):
+            draft.observation_metadata["tenant_id"] = tenant_id
         return draft
 
     def create_evidentiary_intake_payload(
@@ -289,6 +404,7 @@ class AssistedListingPlatformBridge:
         *,
         property_entity: PropertyEntity | None = None,
         benchmark: RentBenchmark | None = None,
+        status_history: ListingStatusHistory | None = None,
         source_id: str = "platform.property_observation",
         tenant_id: str = "tenant-default",
     ) -> dict[str, Any]:
@@ -296,7 +412,43 @@ class AssistedListingPlatformBridge:
 
         Maintains Single Listing Authority: this produces an evidentiary intake record
         subject to normal odayplus intake validation, review, and promotion.
+        Evidence stating a tenant can only become an intake record of that tenant,
+        and its address and status only come from the property and listing observed.
         """
+        violations: list[str] = []
+        for req_field in ("listing_obs_id", "property_id", "channel"):
+            val = getattr(observation, req_field, None)
+            if not isinstance(val, str):
+                violations.append(f"listing_observations.{req_field}:type")
+            elif not val.strip():
+                violations.append(f"listing_observations.{req_field}:minLength")
+        for opt_field in (
+            "target_floor",
+            "source_listing_id",
+            "source_entity_id",
+            "raw_observation_id",
+        ):
+            val = getattr(observation, opt_field, None)
+            if val is not None and not isinstance(val, str):
+                violations.append(f"listing_observations.{opt_field}:type")
+        if violations:
+            raise MarketDataValidationError(
+                "PropertyListingObservation failed intake payload field validation",
+                details={
+                    "contract_id": "emgi.property-observation.v1",
+                    "integrity_violations": violations,
+                },
+            )
+
+        effective_status = self._require_admissible_evidence(
+            observation,
+            property_entity=property_entity,
+            benchmark=benchmark,
+            status_history=status_history,
+            tenant_ids=(tenant_id,),
+        )
+        assert effective_status is not None
+
         raw_address = (
             property_entity.normalized_address
             if property_entity
@@ -321,7 +473,7 @@ class AssistedListingPlatformBridge:
             "rent_amount": rent_amount,
             "area_ping": area_ping,
             "floor": floor,
-            "listing_status": "active" if observation.listing_status == ListingStatus.ACTIVE else str(observation.listing_status.value).lower(),
+            "listing_status": "active" if effective_status == ListingStatus.ACTIVE else str(effective_status.value).lower(),
             "currency": "TWD",
             "is_evidentiary": True,
             "platform_property_id": observation.property_id,

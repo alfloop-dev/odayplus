@@ -171,7 +171,27 @@ jobs:
           scope="$(python3 -c "import json; print(json.load(open('scope.json'))['scope'])")"
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
 
-  orchestrator:
+  # The delivery-tooling suite, split by test file into parallel runners. The
+  # single required check stays `orchestrator`: the aggregate job below reports
+  # these shards, so branch protection and automatic-dev-release keep their
+  # names. Each test file has exactly one shard: the files measured as the
+  # largest run alone, and `rest` runs every other selected path with those
+  # files ignored, so together they select exactly what the former single
+  # `pytest -m "not requires_live_env" .orchestrator delivery_toolchain scripts
+  # tests/tooling infra tests/e2e/test_acceptance_coverage.py` step did.
+  # tests/tooling/test_ci_orchestrator_parallel.py proves no file is repeated
+  # or omitted and that a failed, cancelled or skipped shard fails the check.
+  #
+  # Allocation follows measured per-file time of the former single selection
+  # (local JUnit, same marker filter, 1262s in total): test_ai_status,
+  # test_worker_failure_policy, test_supervisor, test_watch_events and
+  # test_dispatch_policy run alone; `orchestrator-other` runs the rest of
+  # `.orchestrator`; `tooling` runs `tests/tooling`; `rest` runs
+  # `delivery_toolchain`, the rest of `scripts`, `infra` and
+  # `tests/e2e/test_acceptance_coverage.py` plus the repository-wide governance
+  # checks.
+  orchestrator-shard:
+    name: orchestrator-shard (${{ matrix.shard }})
     needs: freeze-policy
     # Pinned to Ubuntu 24.04, the release whose AppArmor policy matches the
     # host contract: the reviewed .orchestrator/profiles/bwrap is the only
@@ -182,6 +202,33 @@ jobs:
     # combined. Move this pin only together with that host contract.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: supervisor
+            tests: .orchestrator/test_supervisor.py
+          - shard: worker-failure-policy
+            tests: .orchestrator/test_worker_failure_policy.py
+          - shard: dispatch-policy
+            tests: .orchestrator/test_dispatch_policy.py
+          - shard: watch-events
+            tests: .orchestrator/test_watch_events.py
+          - shard: ai-status
+            tests: scripts/test_ai_status.py
+          - shard: orchestrator-other
+            tests: >-
+              --ignore=.orchestrator/test_supervisor.py
+              --ignore=.orchestrator/test_worker_failure_policy.py
+              --ignore=.orchestrator/test_dispatch_policy.py
+              --ignore=.orchestrator/test_watch_events.py
+              .orchestrator
+          - shard: tooling
+            tests: tests/tooling
+          - shard: rest
+            tests: >-
+              --ignore=scripts/test_ai_status.py
+              delivery_toolchain scripts infra tests/e2e/test_acceptance_coverage.py
     env:
       ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}
     steps:
@@ -312,7 +359,11 @@ jobs:
       - name: Prepare local config
         run: make bootstrap
 
+      # The repository-wide governance checks below read the whole tree, not a
+      # test file, so exactly one shard owns them instead of every runner
+      # repeating them.
       - name: Enforce product and development code boundaries
+        if: matrix.shard == 'rest'
         run: |
           if [ -z "$ODP_FROZEN_REVIEW_PATH" ]; then
             uv run python delivery_toolchain/governance/check_code_boundaries.py
@@ -352,6 +403,7 @@ jobs:
       # expiry date; new ones fail here, and so does an entry past its date or
       # an entry whose field was fixed without deleting it in the same commit.
       - name: Refuse bounded scores that default to perfect
+        if: matrix.shard == 'rest'
         run: uv run python delivery_toolchain/governance/check_measurement_defaults.py
 
       # ODP-SA-06 has no per-requirement acceptance criteria -- its Trigger and
@@ -361,6 +413,7 @@ jobs:
       # enumerate a set, this holds the set: every satisfied member names a
       # symbol that must resolve, and every absent one must say what is missing.
       - name: Check set-valued requirements against their member lists
+        if: matrix.shard == 'rest'
         run: uv run python delivery_toolchain/governance/check_requirement_members.py
 
       # A concept spanning a Python enum, a TypeScript contract and an API
@@ -370,12 +423,15 @@ jobs:
       # standing constraint. This fails on a stale generated module, a diverging
       # canonical TypeScript type, or a new definition of a governed vocabulary.
       - name: Check governed vocabularies for drift and new forks
+        if: matrix.shard == 'rest'
         run: uv run python delivery_toolchain/governance/generate_vocabularies.py --check
 
       - name: Lint orchestrator and infrastructure code
+        if: matrix.shard == 'rest'
         run: uv run ruff check .orchestrator delivery_toolchain scripts infra
 
       - name: Check config wiring
+        if: matrix.shard == 'rest'
         run: |
           uv run python delivery_toolchain/governance/check_orchestrator_config.py
           uv run python delivery_toolchain/governance/check_config_wiring.py
@@ -406,8 +462,146 @@ jobs:
       # receipt-module unit file tests/e2e/test_acceptance_coverage.py exercises
       # delivery_toolchain/e2e, which that same scope admits, so it is owned here
       # too; product-lint-unit ignores the exact file so it runs once.
+      # `test_supervisor.py` isolates `PANTHEON_STATUS_ROOT` / `ORCH_STATUS_ROOT`
+      # to a fresh temp directory before importing `ai_status`. In the former
+      # monolithic pytest run, an alphabetically earlier `.orchestrator` test
+      # imported `ai_status` first so `CONFIG_FILE` stayed anchored to the
+      # bootstrapped repo config; when `test_supervisor.py` runs alone, pass
+      # the bootstrapped `.orchestrator/config.json` explicitly via
+      # `ORCH_CONFIG_PATH` (created by `make bootstrap` above).
       - name: Test orchestrator and infrastructure code
-        run: uv run pytest -m "not requires_live_env" .orchestrator delivery_toolchain scripts tests/tooling infra tests/e2e/test_acceptance_coverage.py
+        env:
+          ORCH_CONFIG_PATH: ${{ matrix.shard == 'supervisor' && format('{0}/.orchestrator/config.json', github.workspace) || '' }}
+        run: uv run pytest -m "not requires_live_env" ${{ matrix.tests }}
+
+  # The required `orchestrator` check. It must report on every run: a skipped
+  # required job would count as passing, so it runs `always()` and fails unless
+  # every shard succeeded. A failed, cancelled or skipped shard (including one
+  # skipped because freeze-policy failed) therefore fails this job, and
+  # automatic-dev-release, which needs `orchestrator` to be `success`, waits.
+  orchestrator:
+    needs: [freeze-policy, orchestrator-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}
+    steps:
+      # Below this Git, actions/checkout silently falls back to a REST archive
+      # that ignores the sparse deny, so the runner must refuse first.
+      - name: Require sparse-capable Git before checkout
+        env:
+          FREEZE_POLICY_RESULT: ${{ needs.freeze-policy.result }}
+        run: |
+          set -euo pipefail
+          if [ "$FREEZE_POLICY_RESULT" != success ]; then
+            echo "::error::Frozen review checkout policy could not be determined."
+            exit 1
+          fi
+          reported="$(git version)"
+          # The action parses one line only; extra output sends it to the archive.
+          test "$reported" = "${reported%%$'\n'*}"
+          version="$(printf '%s\n' "$reported" | sed -n 's/^git version \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+          test -n "$version"
+          test "$(printf '2.28\n%s\n' "$version" | sort -V | head -n1)" = 2.28
+
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !**/tests/sources
+            !**/tests/sources/**
+            !**/test_listing_production_asset.py*
+            !**/*\\*
+            !**/*\\*/**
+            ${{ env.ODP_FROZEN_REVIEW_PATH && format('!/{0}', env.ODP_FROZEN_REVIEW_PATH) || '' }}
+            ${{ env.ODP_FROZEN_REVIEW_PATH && format('!/{0}/**', env.ODP_FROZEN_REVIEW_PATH) || '' }}
+
+      # Git path, tree and index metadata only; no denied body is ever opened.
+      # Sparse checkout only stops materialization: rename detection could still
+      # lazily fetch a tracked body, so a tracked entry at HEAD or at a commit this
+      # job compares is refused here, before anything downstream can read it.
+      # The deny is the shared protected body domain of worktree_cleanliness: the
+      # root prefix stays refused when tracked, and every embedded copy of it (or
+      # of a named asset) stays tracked but skip-worktree, absent, and identical
+      # at both compared commits, proven from index flags and lstat alone.
+      # Host Git config is excluded because hosted runners ship a global LFS
+      # filter that is unrelated to this checkout and would always be refused.
+      - name: Prove protected path stayed out of checkout
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          PROTECTED_FROZEN_PATH: ${{ env.ODP_FROZEN_REVIEW_PATH }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.append(".orchestrator")
+          import worktree_cleanliness as wc
+
+          denied = "tests/sources"
+          frozen_path = os.environ.get("PROTECTED_FROZEN_PATH")
+          frozen = wc.normalize_protected_paths([frozen_path] if frozen_path else [])
+          root = Path.cwd()
+          compare = os.environ.get("PROTECTED_COMPARE_SHAS")
+          endpoints = [] if compare is None else compare.split()
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+
+          patterns = Path(git("rev-parse", "--git-path", "info/sparse-checkout").strip()).read_text().split()
+          index = git("ls-files", "-z", "--", f":(literal){denied}").split("\0")
+          verdicts = [
+              wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen), worktree_path=root, check_index=True),
+              *(wc.inspect_protected_git_metadata(root, sha, (denied, *frozen)) for sha in endpoints),
+          ]
+          body = wc.protected_body_checkout_refusal(root, prefixes=(denied,), require_sparse=True, frozen_paths=frozen)
+          domains = [wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen) for sha in endpoints]
+          failures = [
+              label
+              for label, failed in (
+                  ("compared commits unresolved", compare is not None and (
+                      len(endpoints) != 2 or not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in endpoints)
+                  )),
+                  ("sparse checkout disabled", git("config", "--get", "core.sparseCheckout").strip() != "true"),
+                  ("cone mode", git("config", "--type=bool", "--default", "false", "--get", "core.sparseCheckoutCone").strip() != "false"),
+                  ("deny patterns changed", patterns != list(wc.protected_body_sparse_patterns((denied,), frozen_paths=frozen))),
+                  ("blob filter changed", git("config", "--get", "remote.origin.partialclonefilter").strip() != "blob:none"),
+                  ("denied path in index", any(index)),
+                  ("denied path materialized", os.path.lexists(denied)),
+                  (f"protected body domain: {body}", body is not None),
+                  ("protected body domain unreadable at a compared commit", None in domains),
+                  ("protected body domain differs between compared commits", len(set(domains)) > 1),
+                  *((f"{verdict.reason}: {verdict.detail}", not verdict.ok) for verdict in verdicts),
+                  *(
+                      (f"denied path tracked at {verdict.detail}", wc._tree_entry(root, verdict.detail, denied) is not None)
+                      for verdict in verdicts
+                      if verdict.ok
+                  ),
+              )
+              if failed
+          ]
+          if failures:
+              raise SystemExit(f"Protected checkout denial failed: {failures}")
+          PY
+
+      # A matrix job's result is `success` only when every one of its runs
+      # succeeded; any failure, cancellation or skip leaves it otherwise.
+      - name: Verify every orchestrator shard succeeded
+        env:
+          SHARD_RESULT: ${{ needs.orchestrator-shard.result }}
+        run: |
+          if [ "$SHARD_RESULT" != success ]; then
+            echo "::error::orchestrator shards did not all succeed (result: ${SHARD_RESULT:-missing})."
+            exit 1
+          fi
 
   product-lint-unit:
     needs: [freeze-policy, change-scope]
@@ -593,8 +787,9 @@ jobs:
       # it is safe: each worker gets its own mkdtemp data directory, so they
       # cannot corrupt one another. Tests that bind fixed ports are excluded by
       # the `requires_live_env` marker already applied above.
-      # Delivery-tooling tests have one owner: the required, unconditional
-      # orchestrator job above. Exclude that same directory and the exact
+      # Delivery-tooling tests have one owner: the unconditional
+      # orchestrator-shard runs above, reported by the required orchestrator
+      # check. Exclude that same directory and the exact
       # receipt-module file it also owns, so product changes do not execute the
       # identical tooling cases a second time.
       # tests/security has one owner too: the required product-security job,
@@ -1443,6 +1638,13 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
           python3 delivery_toolchain/governance/verify_ci_product_jobs.py
+
+      # The repository secret scan otherwise runs only inside product-security's
+      # `make security`, which development_tooling scope skips. Own it here for
+      # exactly that scope, so every change is scanned once before it merges.
+      - name: Scan repository secrets for tooling-only changes
+        if: needs.change-scope.outputs.scope == 'development_tooling'
+        run: python3 delivery_toolchain/security/secret_scan.py
 
       - name: Collect product test receipts
         if: needs.change-scope.outputs.scope != 'development_tooling'

@@ -29,7 +29,7 @@ from modules.integration.application.mapping import SourceToCanonicalMapper
 from modules.opsboard.application.network_listings import (
     _optional_number,
 )
-from modules.opsboard.application.network_scoring import _none_safe_min
+from modules.sitescore.application.candidate_features import none_safe_min
 from modules.sitescore.domain.scoring import SiteScoreFeatureInput, score_site
 from shared.domain.models import (
     CompetitorStore,
@@ -301,13 +301,13 @@ class TestDatabaseMigrationsAndIndexes:
 class TestConsumerScoringAndAbstention:
     """Downstream scoring consumers fail closed when measurement is missing."""
 
-    def test_network_scoring_none_safe_min_propagates_none_when_either_absent(self) -> None:
+    def test_candidate_feature_none_safe_min_propagates_none_when_either_absent(self) -> None:
         # Listing.confidence=None and geocode_confidence=1.0 -> None (R1)
-        assert _none_safe_min(None, 1.0) is None
-        assert _none_safe_min(1.0, None) is None
-        assert _none_safe_min(None, None) is None
+        assert none_safe_min(None, 1.0) is None
+        assert none_safe_min(1.0, None) is None
+        assert none_safe_min(None, None) is None
         # When both present -> minimum
-        assert _none_safe_min(0.9, 0.85) == 0.85
+        assert none_safe_min(0.9, 0.85) == 0.85
 
     def test_sitescore_abstains_and_records_warnings_on_none_quality_inputs(self) -> None:
         feature = SiteScoreFeatureInput(

@@ -55,6 +55,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from shared.identity.invitation_provenance import (
+    SCOPE_AXES as _SCOPE_AXES,
+)
+from shared.identity.invitation_provenance import (
     canonical_uuid as _canonical_uuid,
 )
 from shared.identity.invitation_provenance import (
@@ -489,6 +492,7 @@ class HttpResponse:
     # name -> value of every ``Set-Cookie`` on the response. An empty value is
     # a deletion. Cookies are only ever sent back explicitly by the caller.
     cookies: dict[str, str] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def failed(self) -> bool:
@@ -696,8 +700,32 @@ def _to_response(status: int, headers: Any, raw: bytes) -> HttpResponse:
         if isinstance(decoded, dict):
             payload = decoded
     return HttpResponse(
-        status=status, payload=payload, location=location, cookies=_set_cookies(headers)
+        status=status,
+        payload=payload,
+        location=location,
+        cookies=_set_cookies(headers),
+        headers=_response_headers(headers),
     )
+
+
+def _response_headers(headers: Any) -> dict[str, str]:
+    """Extract non-secret response headers needed by downstream gate checks."""
+
+    result: dict[str, str] = {}
+    if callable(getattr(headers, "get_all", None)):
+        values = headers.get_all("idempotency-replayed") or []
+        if values:
+            result["idempotency-replayed"] = ", ".join(str(v).strip() for v in values)
+        return result
+    if callable(getattr(headers, "items", None)):
+        values = [
+            str(v).strip()
+            for k, v in headers.items()
+            if str(k).lower() == "idempotency-replayed" and v is not None
+        ]
+        if values:
+            result["idempotency-replayed"] = ", ".join(values)
+    return result
 
 
 def _set_cookies(headers: Any) -> dict[str, str]:
@@ -2304,7 +2332,22 @@ def _check_dev_admin_session(
                "matched bundle requires genuine invitation provenance", "audit")
         return
     if invited:
-        provenance = _invitation_provenance(own_record, events)
+        tenant_id = _as_dict(own_record.get("scope")).get("tenant_id")
+        expected_scope = (
+            {
+                "tenant_id": tenant_id,
+                "clearance": "CONFIDENTIAL",
+                **{axis: [] for axis in _SCOPE_AXES},
+            }
+            if isinstance(tenant_id, str)
+            else {}
+        )
+        provenance = _invitation_provenance(
+            own_record,
+            events,
+            expected_roles=["platform_admin"],
+            expected_scope=expected_scope,
+        )
         audited = not trail.failed and trail.status == 200 and provenance is not None
         _check(checks, audited, "admin:invitation_audited",
                f"status={trail.status} uniqueTenantBoundIssueAccept={audited}", "audit")
@@ -3390,7 +3433,9 @@ def evaluate_full_acceptance(
 
     PASSED only when the sealed profile is full, the runtime gate passed, and
     every receipt requirement (release SHA, manifest digest, sealed profile,
-    six PASSED journeys, no secrets) holds. A narrowed profile is
+    six PASSED journeys, matching LIVE receipt/scope/command evidence class,
+    matching runner, no secrets)
+    holds. SIMULATED is diagnostic evidence only. A narrowed profile is
     NOT_ADMITTED; anything else is BLOCKED with the named dependency.
     """
 
@@ -3434,6 +3479,12 @@ def evaluate_full_acceptance(
         status = "PASSED"
     return {
         "status": status,
+        "evidence_class": (
+            receipt["evidence_class"]
+            if isinstance(receipt, Mapping)
+            and receipt.get("evidence_class") in business_journeys.EVIDENCE_CLASSES
+            else "UNKNOWN"
+        ),
         "release_profile": config.release_profile,
         "runtime_gate_ok": bool(runtime_ok),
         "receipt_provided": isinstance(receipt, Mapping),

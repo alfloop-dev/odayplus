@@ -75,7 +75,11 @@ from solver.netplan import (
     solve_network_plan,
     validate_network_plan_solve_result,
 )
-from solver.netplan.optimizer import _action_signature_for_actions, _normalized_period_key
+from solver.netplan.optimizer import (
+    _action_signature_for_actions,
+    _action_slot_key_pairs,
+    _is_multiperiod_domain,
+)
 
 
 class NetPlanNotFoundError(LookupError):
@@ -153,12 +157,13 @@ class _ApprovalSubject:
 
     candidate_id: str
     actions: tuple[ActionOption, ...]
+    is_multiperiod: bool
     modelled_constraint_classes: tuple[ConstraintClass, ...]
     unmodelled_constraint_classes: tuple[ConstraintClass, ...]
 
     @property
     def action_signature(self) -> tuple[tuple[str, str], ...]:
-        return _action_signature_for_actions(self.actions)
+        return _action_signature_for_actions(self.actions, is_multiperiod=self.is_multiperiod)
 
 
 def _has_simulated_lease_data(
@@ -1247,6 +1252,7 @@ class NetPlanService:
             return _ApprovalSubject(
                 candidate_id=candidate_id,
                 actions=tuple(result.selected_actions),
+                is_multiperiod=_is_multiperiod_domain(scenario.options_by_entity),
                 modelled_constraint_classes=tuple(result.modelled_constraint_classes),
                 unmodelled_constraint_classes=tuple(result.unmodelled_constraint_classes),
             )
@@ -1273,6 +1279,7 @@ class NetPlanService:
         return _ApprovalSubject(
             candidate_id=candidate_id,
             actions=tuple(candidate.actions),
+            is_multiperiod=_is_multiperiod_domain(scenario.options_by_entity),
             modelled_constraint_classes=tuple(candidate.modelled_constraint_classes),
             unmodelled_constraint_classes=tuple(candidate.unmodelled_constraint_classes),
         )
@@ -1491,23 +1498,9 @@ class NetPlanService:
             solve,
             selected_candidate_id=selected_candidate_id,
         )
-        non_empty_periods = {
-            _normalized_period_key(action.period_key)
-            for action in subject.actions
-            if _normalized_period_key(action.period_key)
-        }
-        use_period_key = (
-            len(non_empty_periods) > 1
-            or len({action.entity_id for action in subject.actions}) != len(subject.actions)
-        )
-        actions_by_entity = {
-            (
-                f"{action.entity_id}@{_normalized_period_key(action.period_key)}"
-                if use_period_key
-                else action.entity_id
-            ): action.action
-            for action in subject.actions
-        }
+        actions_by_entity = dict(_action_slot_key_pairs(
+            subject.actions, is_multiperiod=subject.is_multiperiod
+        ))
         source_snapshot_ids = tuple(
             sorted(
                 {

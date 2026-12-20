@@ -41,7 +41,7 @@ from shared.infrastructure.persistence import DurableNetPlanRepository
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from solver.netplan import NetPlanConstraints
-from solver.netplan.optimizer import _action_signature_for_actions
+from solver.netplan.optimizer import _action_signature_for_actions, _is_multiperiod_domain
 
 TENANT_ID = "tenant-e2e-disclosure"
 MOMENT = datetime(2026, 9, 3, 12, 0, 0, tzinfo=UTC)
@@ -195,7 +195,9 @@ def _build_verifier(
         selected_actions = tuple(solve.result.alternatives[index].actions)
     actions_by_entity = {
         entity_id: NetworkAction(action)
-        for entity_id, action in _action_signature_for_actions(selected_actions)
+        for entity_id, action in _action_signature_for_actions(
+            selected_actions, is_multiperiod=_is_multiperiod_domain(scenario.options_by_entity)
+        )
     }
     source_snapshot_ids = tuple(
         sorted(
@@ -1340,17 +1342,20 @@ def test_e2e_selected_alternative_uses_one_approval_subject_end_to_end(
 
 
 @pytest.mark.parametrize(
-    "period_keys",
-    [("",), ("2026Q3",), ("2026Q3", "2026Q4")],
-    ids=["single-legacy", "single-period", "multi"],
+    ("period_keys", "candidate_index", "early_exit"),
+    [
+        (periods, index, False)
+        for periods in (("",), ("2026Q3",), ("2026Q3", "2026Q4"))
+        for index in (0, 1)
+    ] + [(("2026Q3", "2026Q4"), 0, True)],
 )
-@pytest.mark.parametrize("candidate_index", [0, 1], ids=["primary", "alternative"])
 @pytest.mark.parametrize("tamper_period", [False, True], ids=["intact", "tampered-period"])
 def test_e2e_period_bound_candidate_disclosure_over_http(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     period_keys: tuple[str, ...],
     candidate_index: int,
+    early_exit: bool,
     tamper_period: bool,
 ) -> None:
     """The CP-SAT candidate, console plan and durable approval bind the same periods.
@@ -1364,6 +1369,11 @@ def test_e2e_period_bound_candidate_disclosure_over_http(
         min_coverage_delta=0.0,
         enforce_multiperiod_sequencing=len(period_keys) > 1,
     )
+    if early_exit:
+        constraints = replace(
+            constraints, min_action_counts={NetworkAction.EXIT: 1},
+            max_action_counts={NetworkAction.KEEP: 0, NetworkAction.IMPROVE: 0, NetworkAction.MOVE: 0},
+        )
     scenario = replace(
         _build_scenario(scenario_id="SCENARIO-E2E-PERIODS", constraints=constraints),
         planning_horizon="2026-07-01..2026-12-31",
@@ -1371,7 +1381,10 @@ def test_e2e_period_bound_candidate_disclosure_over_http(
             "STORE-101": tuple(
                 replace(option, period_key=period)
                 for period in period_keys
-                for option in _options()["STORE-101"]
+                for option in (
+                    (replace(_options()["STORE-101"][0], action=NetworkAction.EXIT),)
+                    if early_exit else _options()["STORE-101"]
+                )
             )
         },
     )
@@ -1395,9 +1408,10 @@ def test_e2e_period_bound_candidate_disclosure_over_http(
         assert solve.result.solver_version == "netplan-ortools-cp-sat-v3"
         row = solved.json()["store"]["netPlanScenarios"][candidate_index]
         assert row["disclosureUndeclared"] is False
-        assert len(row["actions"]) == len(period_keys)
+        selected_periods = period_keys[:1] if early_exit else period_keys
+        assert len(row["actions"]) == len(selected_periods)
         assert {action["entity_id"] for action in row["actions"]} == {"STORE-101"}
-        assert {action["period_key"] for action in row["actions"]} == set(period_keys)
+        assert {action["period_key"] for action in row["actions"]} == set(selected_periods)
         expected_signature = sorted(
             [
                 f"STORE-101@{action['period_key']}" if len(period_keys) > 1 else "STORE-101",
@@ -1468,6 +1482,20 @@ def test_e2e_period_bound_candidate_disclosure_over_http(
         assert approval["disclosureAcknowledgementId"] == acknowledgement.acknowledgement_id
         assert acknowledgement.integrity_verified is True
         assert acknowledgement.receipt_hash == acknowledgement.compute_receipt_hash()
+        if early_exit:
+            # EXIT still crosses the real high-risk operation gate. Enable only
+            # this isolated database's owner through the signed test-admin API;
+            # do not mock the gate or mutate a global registry.
+            from tests.integration._operation_flag_fixtures import (
+                NETPLAN_MOVE_EXIT_FLAG,
+                enable_operation_flag,
+                new_operation_flags,
+            )
+
+            flags, queue = new_operation_flags(engine)
+            enable_operation_flag(flags, key=NETPLAN_MOVE_EXIT_FLAG, tenant_id=TENANT_ID, queue=queue)
+            netplan_service.feature_flags = flags
+            netplan_service.job_queue = queue
         decision = netplan_service.decide(
             scenario.scenario_id,
             actor_id=APPROVAL_PRINCIPAL,

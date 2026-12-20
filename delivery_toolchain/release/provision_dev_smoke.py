@@ -82,7 +82,7 @@ from shared.identity.dev_smoke_journal import (
 from shared.identity.dev_smoke_journal import (
     validate_foreground_plan as validate_foreground_plan,
 )
-from shared.identity.invitation_provenance import invitation_provenance
+from shared.identity.invitation_provenance import SCOPE_AXES, invitation_provenance
 
 
 def verify_consumed_dev_admission(
@@ -935,8 +935,23 @@ class WebInvitationExecutor:
                    and r.get("email") == checked.email
                    and r.get("attributes", {}).get("identity_source") == "identity.accounts"]
             events = self._request("GET", "/api/v1/operator/users/audit-trail", cookie=new_cookie).payload.get("events")
-            provenance = (invitation_provenance(own[0], events) if len(own) == 1
-                          and isinstance(events, list) and all(isinstance(e, dict) for e in events) else None)
+            expected_scope = {
+                "tenant_id": TENANT_ID,
+                "clearance": "CONFIDENTIAL",
+                **{axis: [] for axis in SCOPE_AXES},
+            }
+            provenance = (
+                invitation_provenance(
+                    own[0],
+                    events,
+                    expected_roles=["platform_admin"],
+                    expected_scope=expected_scope,
+                )
+                if len(own) == 1
+                and isinstance(events, list)
+                and all(isinstance(e, dict) for e in events)
+                else None
+            )
             if (provenance is None or provenance["invitation_id"] != invitation
                     or provenance["issuer_account_id"] != PRESERVED_ACCOUNT_ID
                     or provenance["issue_event_id"] != issued.get("audit_event_id")

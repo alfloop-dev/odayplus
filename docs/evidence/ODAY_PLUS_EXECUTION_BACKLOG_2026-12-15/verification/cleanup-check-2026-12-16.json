@@ -1,0 +1,12 @@
+{
+  "code_diff_base": "33a04ad810d378e46829439f298e2305e70a0de0",
+  "code_diff_head": "053298ba016ec3f4a84f00023357e1ea3d468b01",
+  "sha256": "4a39bbd53f52c655abfa5472639ddca12402191fc1fe30b55cb662336569af73",
+  "bytes": 70060,
+  "apply_check_target": "72da41adccb63f44180f220e9f519ad96d844784",
+  "apply_check_exit_code": 0,
+  "apply_check_stdout": "",
+  "apply_check_stderr": "",
+  "applied": false,
+  "new_tests_executed": false
+}

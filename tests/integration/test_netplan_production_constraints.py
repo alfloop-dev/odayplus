@@ -39,6 +39,7 @@ from solver.netplan.model import (
 pytest.importorskip("ortools", reason="the production solver needs OR-Tools CP-SAT")
 
 from datetime import UTC, datetime  # noqa: E402
+from typing import Any  # noqa: E402
 
 
 def _option(
@@ -673,3 +674,115 @@ class TestMultiPeriodProductionCpSat:
                 NetPlanConstraints(max_budget=500_000.0, enforce_multiperiod_sequencing=True),
                 planning_horizon="2026Q4",
             )
+
+
+def test_http_422_maps_lease_blocked_undeclared_resource_and_reserved_period_delimiter(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI, Request
+    from fastapi.testclient import TestClient
+
+    from apps.api.app.routes.netplan import create_netplan_router
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.repositories import DurableNetPlanRepository
+
+    for key in ("ODP_REQUIRE_LIVE_DATA", "ODP_DEPLOY_ENV", "ODAY_ENV", "ODP_ENV", "APP_ENV"):
+        monkeypatch.delenv(key, raising=False)
+
+    class _OwnerDouble:
+        def __init__(self, repo: DurableNetPlanRepository) -> None:
+            self.repo = repo
+
+        def permission(self, _action: Any):
+            return lambda: None
+
+        @contextmanager
+        def operation(self, _request: Request, _action: Any, _body: Any = None):
+            yield SimpleNamespace(repository=self.repo, outcome_registry=lambda: None)
+
+    engine = SqliteEngine(tmp_path / "netplan-route-422.sqlite")
+    try:
+        repository = DurableNetPlanRepository(SqliteDocumentStore(engine))
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def correlation(request: Request, call_next):
+            request.state.correlation_id = request.headers.get("X-Correlation-Id", "corr-http-422")
+            return await call_next(request)
+
+        app.include_router(
+            create_netplan_router(
+                repository=repository,
+                runtime_mode="production",
+                production_executor=NetPlanProductionExecutor(),
+                request_owner=_OwnerDouble(repository),
+            )
+        )
+        with TestClient(app, raise_server_exceptions=False) as client:
+            created = client.post(
+                "/netplan/scenarios",
+                json={
+                    "tenant_id": "tenant-http-422",
+                    "scenario_name": "lease-blocked-missing-labour",
+                    "planning_horizon": "2026Q4",
+                    "constraints": {
+                        "max_budget": 100.0,
+                        "enforce_lease_admissibility": True,
+                        "max_labour_headcount": 1.0,
+                    },
+                    "existing_stores": [
+                        {
+                            "store_id": "A",
+                            "period_key": "2026Q4",
+                            "baseline_gross_margin": 100.0,
+                            "source_snapshot_ids": ["sim"],
+                        }
+                    ],
+                },
+            )
+            assert created.status_code == 201, created.text
+            scenario_id = created.json()["scenario_id"]
+
+            solved = client.post(
+                f"/netplan/scenarios/{scenario_id}/solve",
+                json={"actor": "planner", "alternative_limit": 2},
+            )
+            assert solved.status_code == 422, solved.text
+            assert "max_labour_headcount" in solved.json()["detail"]
+            assert repository.get_solve(scenario_id) is None
+            saved = repository.get_scenario(scenario_id)
+            assert saved is not None
+            assert saved.status is NetPlanScenarioStatus.DRAFT
+
+            bad_period = client.post(
+                "/netplan/scenarios",
+                json={
+                    "tenant_id": "tenant-http-422",
+                    "scenario_name": "reserved-delimiter",
+                    "planning_horizon": "2026-10-01..2027-03-31",
+                    "constraints": {"max_budget": 100.0},
+                    "existing_stores": [
+                        {
+                            "store_id": "A",
+                            "period_key": "P@Q",
+                            "baseline_gross_margin": 100.0,
+                            "source_snapshot_ids": ["sim-a"],
+                        },
+                        {
+                            "store_id": "A@P",
+                            "period_key": "Q",
+                            "baseline_gross_margin": 100.0,
+                            "source_snapshot_ids": ["sim-b"],
+                        },
+                    ],
+                },
+            )
+            assert bad_period.status_code == 422, bad_period.text
+            assert "reserved delimiter '@'" in bad_period.json()["detail"]
+    finally:
+        engine.close()

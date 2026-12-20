@@ -535,23 +535,9 @@ def _load() -> dict[str, Any]:
         return {}
 
 
-def _save(state: dict[str, Any]) -> None:
-    state_path = _state_path()
-    with _state_lock(state_path):
-        _write_state_unlocked(state_path, state)
-        _write_migration_marker_unlocked(state_path)
-
-
 def _entry(state: dict[str, Any], provider_id: str) -> dict[str, Any]:
     entry = state.get(provider_id)
     return entry if isinstance(entry, dict) else {}
-
-
-def pool_cooling(
-    config: dict[str, Any] | None, provider_id: str, pool: str, now: datetime | None = None
-) -> bool:
-    """Whether one pool is still inside its quota cooldown window."""
-    return pool_cooldown_until(config, provider_id, pool, now) is not None
 
 
 def pool_cooldown_until(
@@ -661,16 +647,6 @@ def resolve_active_model(
     When rotation is disabled, preserve legacy behaviour: return the static
     `model` setting (if any)."""
     return str(resolve_active_selection(config, provider_id, settings, now=now).get("model") or "")
-
-
-def fallback_pool_available(
-    config: dict[str, Any] | None, provider_id: str | None, now: datetime | None = None
-) -> bool:
-    """Whether a rotating provider still has a pool available for redispatch."""
-    return bool(
-        rotation_enabled(config, provider_id)
-        and active_pool(config, str(provider_id or ""), now=now) is not None
-    )
 
 
 def worker_dispatched_pool(worker: dict[str, Any] | None) -> str | None:

@@ -37,6 +37,13 @@ from delivery_toolchain.governance.verify_ci_product_jobs import (
     parse_needs,
     verify_product_lanes,
 )
+from tests.tooling.test_ci_orchestrator_parallel import (
+    MARKER_FILTER,
+    ORCHESTRATOR_CHECK,
+    ORCHESTRATOR_SHARD_JOB,
+    ORCHESTRATOR_TEST_STEP,
+    orchestrator_shard_argvs,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
@@ -158,10 +165,6 @@ def pytest_addopts_reporting_errors(workflow: dict[str, Any]) -> list[str]:
     return errors
 
 
-TOOLING_COMMAND = (
-    'uv run pytest -m "not requires_live_env" .orchestrator delivery_toolchain scripts tests/tooling infra'
-    " tests/e2e/test_acceptance_coverage.py"
-)
 PRODUCT_UNIT_COMMAND = (
     'uv run pytest -m "not requires_live_env and not performance" --ignore=tests/tooling'
     " --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py tests modules apps shared models -n auto"
@@ -177,6 +180,12 @@ SECURITY_PYTEST_ARGS = ["tests/security"]
 # holds one trivial case; no repository test or source body is collected.
 SYNTHETIC_SELECTION_TREE = (
     ".orchestrator/test_orchestrator_unit.py",
+    # The files an orchestrator shard names explicitly, which `rest` ignores.
+    ".orchestrator/test_supervisor.py",
+    ".orchestrator/test_worker_failure_policy.py",
+    ".orchestrator/test_dispatch_policy.py",
+    ".orchestrator/test_watch_events.py",
+    "scripts/test_ai_status.py",
     "delivery_toolchain/test_toolchain_unit.py",
     "scripts/test_script_unit.py",
     "tests/tooling/test_tooling_unit.py",
@@ -236,11 +245,14 @@ def receipt_unit_lane_owners(
     if makefile_text is None:
         makefile_text = (ROOT / "Makefile").read_text(encoding="utf-8")
     lanes = {
-        "orchestrator": lane_pytest_argv(jobs, "orchestrator", "Test orchestrator and infrastructure code"),
         "product-lint-unit": lane_pytest_argv(jobs, "product-lint-unit", "Test product code"),
         "product-security": security_lane_pytest_argv(jobs, makefile_text),
     }
-    return {lane: synthetic_collected_files(tree, args) for lane, args in lanes.items()}
+    selected = {lane: synthetic_collected_files(tree, args) for lane, args in lanes.items()}
+    # The orchestrator check owns what its shards select together.
+    shards = [synthetic_collected_files(tree, argv) for argv in orchestrator_shard_argvs(jobs).values()]
+    selected["orchestrator"] = sorted(path for files in shards for path in files)
+    return selected
 
 
 @pytest.fixture(scope="module")
@@ -286,7 +298,7 @@ def test_ci_workflow_product_lanes_isolated(ci_workflow: dict[str, Any]) -> None
 
 
 def test_ci_workflow_orchestrator_runner_supports_the_sandbox(ci_workflow: dict[str, Any]) -> None:
-    """The orchestrator job measures the boundary under the reviewed profile alone.
+    """Every orchestrator shard measures the boundary under the reviewed profile alone.
 
     Ubuntu 26.04 (ubuntu-latest) enables its own bwrap-userns-restrict profile
     for /usr/bin/bwrap. Loading the reviewed profile beside it is an attachment
@@ -294,10 +306,11 @@ def test_ci_workflow_orchestrator_runner_supports_the_sandbox(ci_workflow: dict[
     "setting up uid map: Permission denied". The job stays on the release that
     matches the host contract and refuses that collision before loading.
     """
-    job = ci_workflow["jobs"]["orchestrator"]
+    job = ci_workflow["jobs"][ORCHESTRATOR_SHARD_JOB]
 
     assert job.get("runs-on") == "ubuntu-24.04"
     install = next(step for step in job["steps"] if step.get("name") == "Install sandbox dependency")
+    assert "if" not in install, "every shard installs the sandbox it tests"
     script = install["run"]
     refuse = script.index("[ -e /etc/apparmor.d/bwrap-userns-restrict ]")
     load = script.index("sudo install -m 0644 .orchestrator/profiles/bwrap /etc/apparmor.d/bwrap")
@@ -386,15 +399,21 @@ def test_official_postgresql_cases_reject_duplicate_ci_runs(
 def test_delivery_tooling_keeps_a_required_unconditional_owner(ci_workflow: dict[str, Any]) -> None:
     """Moving tooling out of product must never make its only owner optional."""
     jobs = ci_workflow["jobs"]
-    owner = jobs["orchestrator"]
+    owner = jobs[ORCHESTRATOR_SHARD_JOB]
     assert owner.get("if") is None
     assert owner.get("continue-on-error", False) is False
-    assert count_exact_command_occurrences(jobs, TOOLING_COMMAND) == {"orchestrator": 1}
-    step, = [step for step in owner["steps"] if step.get("name") == "Test orchestrator and infrastructure code"]
+    argvs = orchestrator_shard_argvs(jobs)
+    assert argvs and all(argv[:2] == MARKER_FILTER for argv in argvs.values())
+    step, = [step for step in owner["steps"] if step.get("name") == ORCHESTRATOR_TEST_STEP]
     assert step.get("if") is None
     assert step.get("continue-on-error", False) is False
+    # The required check reports the shards on every run and is never optional.
+    check = jobs[ORCHESTRATOR_CHECK]
+    assert check.get("if") == "always()"
+    assert ORCHESTRATOR_SHARD_JOB in check["needs"]
+    assert check.get("continue-on-error", False) is False
     policy = json.loads((ROOT / ".github/branch-protection/policy.json").read_text())
-    assert "orchestrator" in policy["required_status_checks"]
+    assert ORCHESTRATOR_CHECK in policy["required_status_checks"]
 
 
 def test_receipt_unit_file_has_one_owner_in_tooling_and_mixed_scope(
@@ -446,9 +465,8 @@ def test_receipt_unit_selection_rejects_omission_or_duplicate_run(
     workflow = deepcopy(ci_workflow)
     jobs = workflow["jobs"]
     if damage == "tooling-omits":
-        step, = [step for step in jobs["orchestrator"]["steps"]
-                 if step.get("name") == "Test orchestrator and infrastructure code"]
-        step["run"] = step["run"].replace(" " + RECEIPT_UNIT_FILE, "")
+        for entry in jobs[ORCHESTRATOR_SHARD_JOB]["strategy"]["matrix"]["include"]:
+            entry["tests"] = entry["tests"].replace(" " + RECEIPT_UNIT_FILE, "")
     else:
         step, = [step for step in jobs["product-lint-unit"]["steps"] if step.get("name") == "Test product code"]
         step["run"] = step["run"].replace(" --ignore=" + RECEIPT_UNIT_FILE, "")
@@ -491,6 +509,145 @@ def test_security_selection_rejects_omission_or_duplicate_run(
     else:
         with pytest.raises(AssertionError):
             test_security_files_have_one_required_owner_and_no_omission(workflow, tmp_path)
+
+
+SECRET_SCAN_SCRIPT = "delivery_toolchain/security/secret_scan.py"
+SECRET_SCAN_COMMAND = f"python3 {SECRET_SCAN_SCRIPT}"
+SECRET_SCAN_STEP = "Scan repository secrets for tooling-only changes"
+SUPPLY_CHAIN_TEST = "tests/security/test_supply_chain_security_gate.py"
+# The only conditions a scanning job or step may carry, with the scopes in which
+# each runs. Any other expression is refused rather than guessed.
+SCOPE_CONDITIONS = {
+    None: {"development_tooling", "product_or_mixed"},
+    "always()": {"development_tooling", "product_or_mixed"},
+    "needs.change-scope.outputs.scope == 'development_tooling'": {"development_tooling"},
+    "needs.change-scope.outputs.scope != 'development_tooling'": {"product_or_mixed"},
+}
+# `git diff --name-only 9007bdbd10^1 9007bdbd10`: the merge of PR #1965, which
+# was classified development_tooling and reached dev without a secret scan.
+PR_1965_PATHS = [
+    ".orchestrator/adapters/claude_cli.py",
+    ".orchestrator/common.py",
+    ".orchestrator/provider_permissions.py",
+    ".orchestrator/provider_runtime.py",
+    ".orchestrator/test_adapter_fallback_policy.py",
+    ".orchestrator/test_common.py",
+    ".orchestrator/test_provider_permissions.py",
+    ".orchestrator/test_worker_settlement_paths.py",
+    ".orchestrator/worker_failure_policy.py",
+    ".orchestrator/worker_lifecycle.py",
+]
+
+
+def runs_in_scope(condition: str | None, scope: str) -> bool:
+    if condition is not None:
+        condition = re.sub(r"^\$\{\{\s*(.*?)\s*\}\}$", r"\1", condition.strip())
+    assert condition in SCOPE_CONDITIONS, f"unreviewed condition on a secret scan owner: {condition!r}"
+    return scope in SCOPE_CONDITIONS[condition]
+
+
+def secret_scan_owners(jobs: dict[str, Any], scope: str) -> list[str]:
+    """Name the job of every secret scan execution CI performs for one change scope."""
+    # `make security` runs all of tests/security, whose gate runs the scanner once.
+    security_lane_pytest_argv(jobs, (ROOT / "Makefile").read_text(encoding="utf-8"))
+    gate = (ROOT / SUPPLY_CHAIN_TEST).read_text(encoding="utf-8")
+    assert gate.count(f'[str(ROOT / "{SECRET_SCAN_SCRIPT}")]') == 1
+
+    owners = []
+    for job_name, job in jobs.items():
+        for step in job.get("steps", []):
+            script = step.get("run", "")
+            if "secret_scan" not in script and ["make", "security"] not in parse_executable_commands_from_script(script):
+                continue
+            # A whole-script match leaves no room for `|| true`, echo or a second run.
+            assert script.strip() in (SECRET_SCAN_COMMAND, "make security"), f"{job_name}: {script!r}"
+            assert set(step) <= {"name", "if", "run"}, f"{job_name}: scan step overrides execution: {step}"
+            assert job.get("continue-on-error", False) is False, f"{job_name}: scan failure is ignored"
+            if runs_in_scope(job.get("if"), scope) and runs_in_scope(step.get("if"), scope):
+                owners.append(job_name)
+    return owners
+
+
+def assert_secret_scan_runs_once_in_every_scope(jobs: dict[str, Any]) -> None:
+    assert secret_scan_owners(jobs, "development_tooling") == ["product"]
+    assert secret_scan_owners(jobs, "product_or_mixed") == ["product-security"]
+
+
+@pytest.mark.parametrize(("paths", "scope", "owner"), [
+    pytest.param(PR_1965_PATHS, "development_tooling", "product", id="pr-1965"),
+    pytest.param([".orchestrator/test_common.py"], "development_tooling", "product", id="single-tooling-file"),
+    pytest.param([*PR_1965_PATHS, "modules/adlift/domain/incrementality.py"],
+                 "product_or_mixed", "product-security", id="mixed"),
+    pytest.param(["modules/adlift/domain/incrementality.py"], "product_or_mixed", "product-security", id="product"),
+])
+def test_secret_scan_runs_once_for_every_change_scope(
+    ci_workflow: dict[str, Any], paths: list[str], scope: str, owner: str,
+) -> None:
+    """Classify real paths with the production manifest, then follow the scope to its one scan."""
+    jobs = ci_workflow["jobs"]
+    assert classify_paths(paths, load_manifest())["scope"] == scope
+    assert secret_scan_owners(jobs, scope) == [owner]
+    # Both owners block the merge: product is required and always reports.
+    assert owner == "product" or owner in jobs["product"]["needs"]
+    assert jobs["product"]["if"] == "always()"
+    policy = json.loads((ROOT / ".github/branch-protection/policy.json").read_text())
+    assert "product" in policy["required_status_checks"]
+
+
+def _tooling_scan_step(jobs: dict[str, Any]) -> dict[str, Any]:
+    step, = [step for step in jobs["product"]["steps"] if step.get("name") == SECRET_SCAN_STEP]
+    return step
+
+
+@pytest.mark.parametrize(("label", "mutate"), [
+    ("step removed", lambda jobs: jobs["product"]["steps"].remove(_tooling_scan_step(jobs))),
+    ("echo instead of scan", lambda jobs: _tooling_scan_step(jobs).update(run=f"echo {SECRET_SCAN_COMMAND}")),
+    ("condition inverted", lambda jobs: _tooling_scan_step(jobs).update(
+        {"if": "needs.change-scope.outputs.scope != 'development_tooling'"})),
+    ("condition misspelled", lambda jobs: _tooling_scan_step(jobs).update(
+        {"if": "needs.change-scope.outputs.scope == 'tooling'"})),
+    ("condition dropped, mixed scans twice", lambda jobs: _tooling_scan_step(jobs).pop("if")),
+    ("step repeated", lambda jobs: jobs["product"]["steps"].append(deepcopy(_tooling_scan_step(jobs)))),
+    ("second owner", lambda jobs: jobs[ORCHESTRATOR_SHARD_JOB]["steps"].append({"run": SECRET_SCAN_COMMAND})),
+    ("check job owner", lambda jobs: jobs[ORCHESTRATOR_CHECK]["steps"].append({"run": SECRET_SCAN_COMMAND})),
+    ("owner skipped for tooling", lambda jobs: jobs["product"].update(
+        {"if": "needs.change-scope.outputs.scope != 'development_tooling'"})),
+    ("product selection dropped", lambda jobs: jobs["product-security"]["steps"].pop()),
+    ("failure swallowed by shell", lambda jobs: _tooling_scan_step(jobs).update(run=f"{SECRET_SCAN_COMMAND} || true")),
+    ("failure ignored by step", lambda jobs: _tooling_scan_step(jobs).update({"continue-on-error": True})),
+    ("failure ignored by job", lambda jobs: jobs["product"].update({"continue-on-error": True})),
+])
+def test_secret_scan_ownership_rejects_omission_duplicate_or_ignored_failure(
+    ci_workflow: dict[str, Any], label: str, mutate: Any,
+) -> None:
+    jobs = deepcopy(ci_workflow["jobs"])
+    assert_secret_scan_runs_once_in_every_scope(jobs)
+    mutate(jobs)
+    with pytest.raises(AssertionError):
+        assert_secret_scan_runs_once_in_every_scope(jobs)
+
+
+def test_tooling_secret_scan_step_propagates_the_scanner_result(ci_workflow: dict[str, Any], tmp_path: Path) -> None:
+    """Run the step's own script, as the runner does, against a synthetic repository."""
+    scanner = tmp_path / SECRET_SCAN_SCRIPT
+    scanner.parent.mkdir(parents=True)
+    shutil.copy(ROOT / SECRET_SCAN_SCRIPT, scanner)
+    source = tmp_path / ".orchestrator" / "test_common.py"
+    source.parent.mkdir()
+    script = _tooling_scan_step(ci_workflow["jobs"])["run"]
+
+    def run_step() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=False)
+
+    source.write_text("KEY = None\n", encoding="utf-8")
+    clean = run_step()
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+
+    # Assembled here so this file never holds a literal the real scan reports.
+    source.write_text(f"KEY = '{'AKIA' + 'A' * 16}'\n", encoding="utf-8")
+    leaked = run_step()
+    assert leaked.returncode == 1, leaked.stdout + leaked.stderr
+    assert ".orchestrator/test_common.py:1: Found AWS Access Key ID" in leaked.stdout
 
 
 def test_ci_workflow_pytest_addopts_are_reporting_only(ci_workflow: dict[str, Any]) -> None:
@@ -1078,14 +1235,14 @@ def test_quarterly_password_browser_is_a_required_isolated_supplement() -> None:
 # Every existing workflow that checks out this repository, and how many times.
 PROTECTED_CHECKOUT_WORKFLOWS = {
     "assisted-intake-design-validation.yml": 1,
-    "ci.yml": 11,
+    "ci.yml": 12,
     "deploy-dev.yml": 7,
     "emgi-consumer-boundary.yml": 1,
     "merge-queue-review-gate.yml": 1,
     "promote-dev-to-main.yml": 1,
     "tooling-scope-review-gate.yml": 1,
 }
-PROTECTED_CHECKOUT_TOTAL = 23
+PROTECTED_CHECKOUT_TOTAL = 24
 # Jobs whose gates diff, walk or prove ancestry; a shallow clone would silently weaken them.
 FULL_HISTORY_JOBS = {
     "assisted-intake-design-validation.yml": {"validate-contract-package"},
@@ -1340,7 +1497,7 @@ def protected_checkout_violations(name: str, workflow: dict[str, Any]) -> list[s
         violations.extend(_inherited_execution_violations(here, workflow, job))
         if checkout["uses"] != "actions/checkout@v4":
             violations.append(f"{here}: checkout version changed: {checkout['uses']}")
-        always_ci = name == "ci.yml" and job_name in {"product", "automatic-dev-release"}
+        always_ci = name == "ci.yml" and job_name in {ORCHESTRATOR_CHECK, "product", "automatic-dev-release"}
         job_preflight = preflight_run
         preflight_keys = {"name", "run"}
         if always_ci:
@@ -1397,7 +1554,7 @@ def protected_checkout_violations(name: str, workflow: dict[str, Any]) -> list[s
             required_rules = required_rules + [f"!/{RUNTIME_RELEASE_FROZEN_PATH}", f"!/{RUNTIME_RELEASE_FROZEN_PATH}/**"]
         if str(inputs.get("sparse-checkout") or "").splitlines() != required_rules:
             violations.append(f"{here}: deny patterns changed")
-        if (name, job_name) == ("ci.yml", "orchestrator") and inputs.get("fetch-depth") != FROZEN_REVIEW_HISTORY:
+        if (name, job_name) == ("ci.yml", ORCHESTRATOR_SHARD_JOB) and inputs.get("fetch-depth") != FROZEN_REVIEW_HISTORY:
             violations.append(f"{here}: checkout must include the pinned freeze history when active")
         if job_name in FULL_HISTORY_JOBS[name] and inputs.get("fetch-depth") != 0:
             violations.append(f"{here}: required full history was lost")
@@ -1450,7 +1607,7 @@ def test_deny_patterns_are_the_shared_domain_policy() -> None:
     assert "wc.protected_body_tree_entries(root, sha, (denied,), frozen_paths=frozen)" in proof
     assert 'wc.inspect_protected_git_metadata(root, "HEAD", (denied, *frozen),' in proof
     assert 'wc.inspect_protected_git_metadata(root, sha, (denied, *frozen))' in proof
-    steps = load_pr_workflow("ci.yml")["jobs"]["orchestrator"]["steps"]
+    steps = load_pr_workflow("ci.yml")["jobs"][ORCHESTRATOR_SHARD_JOB]["steps"]
     boundary = next(step["run"] for step in steps if step.get("name") == "Enforce product and development code boundaries")
     assert "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null" in boundary
 
@@ -1614,6 +1771,10 @@ def _mutated_job(name: str, job: str, mutate: Any) -> list[str]:
          lambda s: s[1]["with"].update({"ref": "main"})),
         ("ci lane deny omitted", "ci.yml", "product-db", lambda s: s[1]["with"].pop("sparse-checkout")),
         ("ci lane history lost", "ci.yml", "product-e2e-gate", lambda s: s[1]["with"].pop("fetch-depth")),
+        ("ci shard deny omitted", "ci.yml", ORCHESTRATOR_SHARD_JOB, lambda s: s[1]["with"].pop("sparse-checkout")),
+        ("ci shard freeze history lost", "ci.yml", ORCHESTRATOR_SHARD_JOB, lambda s: s[1]["with"].pop("fetch-depth")),
+        ("ci check ignores policy result", "ci.yml", ORCHESTRATOR_CHECK, lambda s: s[0].pop("env")),
+        ("ci check proof removed", "ci.yml", ORCHESTRATOR_CHECK, lambda s: s.pop(2)),
     ],
 )
 def test_every_workflow_rejects_each_weakening(label: str, name: str, job: str, mutate: Any) -> None:
@@ -1711,8 +1872,10 @@ def _set(container: dict[str, Any], key: str, value: dict[str, Any]) -> None:
          lambda w: _set(w, "env", {"GIT_DIR": "/elsewhere/.git"})),
         ("job loader", "assisted-intake-design-validation.yml", "validate-contract-package",
          lambda w: _set(w["jobs"]["validate-contract-package"], "env", {"LD_PRELOAD": "guarded/zone/x.so"})),
-        ("job interpreter hook", "ci.yml", "orchestrator",
-         lambda w: _set(w["jobs"]["orchestrator"], "env", {"PYTHONPATH": "guarded/zone"})),
+        ("job interpreter hook", "ci.yml", ORCHESTRATOR_SHARD_JOB,
+         lambda w: _set(w["jobs"][ORCHESTRATOR_SHARD_JOB], "env", {"PYTHONPATH": "guarded/zone"})),
+        ("check job interpreter hook", "ci.yml", ORCHESTRATOR_CHECK,
+         lambda w: _set(w["jobs"][ORCHESTRATOR_CHECK], "env", {"PYTHONPATH": "guarded/zone"})),
         ("job container", "ci.yml", "change-scope",
          lambda w: w["jobs"]["change-scope"].update({"container": {"image": "x", "env": {"BASH_ENV": _STARTUP_READ}}})),
     ],

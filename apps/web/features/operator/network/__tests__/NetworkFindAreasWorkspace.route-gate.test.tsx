@@ -285,7 +285,7 @@ describe("NetworkFindAreasWorkspace route and gate behavior", () => {
     const props = { allowedTabIds: ["radar", "review"] as const, activeRoleId: "expansion-manager" as const, createAuthenticatedReadGuard: guard };
     const view = render(<NetworkFindAreasWorkspace {...props} />);
     fireEvent.click(await screen.findByRole("button", { name: "選取收件／比對案件" }));
-    fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
     fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/original-workspace" } });
     fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "切換工作區後保留原始操作" } });
@@ -339,7 +339,7 @@ describe("NetworkFindAreasWorkspace route and gate behavior", () => {
       const view = render(<NetworkFindAreasWorkspace allowedTabIds={["radar"]} activeRoleId={role} createAuthenticatedReadGuard={guard} />);
       try {
         fireEvent.click(await screen.findByRole("button", { name: "選取收件／比對案件" }));
-        fireEvent.click(await screen.findByRole("button", { name: "從網址建立正式收件" }));
+        fireEvent.click(await screen.findByRole("button", { name: "建立正式收件（網址或人工）" }));
         fireEvent.change(screen.getByTestId("intake-url-input"), { target: { value: "https://source.example/same-native-command" } });
         fireEvent.change(screen.getByLabelText("正式收件範圍"), { target: { value: "0" } });
         fireEvent.change(screen.getByLabelText("送件原因"), { target: { value: "保留同一已送出指令及正式回執" } });

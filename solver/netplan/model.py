@@ -18,6 +18,21 @@ BUSINESS_UAT_UNVERIFIED = "BUSINESS_UAT_UNVERIFIED"
 BUSINESS_UAT_VERIFIED = "BUSINESS_UAT_VERIFIED"
 GOVERNED_DISABLED = "GOVERNED_DISABLED"
 GOVERNED_ENABLED = "GOVERNED_ENABLED"
+RESERVED_PERIOD_KEY_DELIMITER = "@"
+
+
+def _validate_period_key_delimiter(
+    period_key: str,
+    *,
+    field_name: str = "period_key",
+) -> str:
+    """Reject the multi-period slot delimiter ``@`` inside period keys."""
+    if RESERVED_PERIOD_KEY_DELIMITER in period_key:
+        raise ValueError(
+            f"{field_name} cannot contain reserved delimiter "
+            f"{RESERVED_PERIOD_KEY_DELIMITER!r}: {period_key!r}"
+        )
+    return period_key
 
 
 class NetworkAction(StrEnum):
@@ -991,6 +1006,7 @@ def _period_cap_mapping(data: Any, *, field_name: str) -> dict[str, float]:
         period_key = raw_key.strip()
         if not period_key:
             raise ValueError(f"{field_name} keys must be non-empty period_key strings")
+        _validate_period_key_delimiter(period_key, field_name=f"{field_name} key")
         if period_key in normalized:
             raise ValueError(
                 f"{field_name} contains conflicting period_key after normalization: {period_key!r}"

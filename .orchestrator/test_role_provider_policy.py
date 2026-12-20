@@ -52,14 +52,7 @@ from dispatch_policy import (
     task_review_source_identity,
 )
 
-#: The policy this fleet is being configured with, and the exact shape
-#: `config.example.json` ships: review is Codex-only, and owned/helper work is
-#: Antigravity/Claude-only for *every* task class, including ones nobody has
-#: named yet and tasks carrying no class at all. Scoping the owner rule to a
-#: list of classes was the earlier shape, and it left integration, verification,
-#: runtime_release, rollout and unclassified work as lanes Codex could still
-#: implement on -- the opposite of what the policy is for. Human gates keep
-#: their own fail-closed treatment; they are not automatic lanes to begin with.
+# Explicit restrictive fixture for testing opt-in operator rules.
 POLICY: dict[str, Any] = {
     "enabled": True,
     "rules": [
@@ -340,9 +333,9 @@ def test_example_config_policy_is_valid_and_expresses_the_intended_rule() -> Non
     example["ready_dispatcher"]["role_provider_policy"] = {**policy, "enabled": True}
 
     assert role_provider_policy_error(example) is None
-    assert allowed_role_provider_ids(example, role=ROLE_REVIEWER, task_class="implementation") == {
-        "codex"
-    }
+    # No model whitelist for reviews. Explicit operator rules are tested separately.
+    for task_class in ("implementation", "new_class", ""):
+        assert allowed_role_provider_ids(example, role=ROLE_REVIEWER, task_class=task_class) is None
     # Every automatic owner/helper lane, whatever the work is called. The list of
     # classes below is not exhaustive and cannot be: the point of a role-wide
     # rule is that a class nobody has invented yet is covered too, which is what
@@ -1833,7 +1826,22 @@ def test_invalid_effort_fails_the_delivery_instead_of_running_at_a_default() -> 
 # --------------------------------------------------------------------------- #
 
 
-def test_reassign_unavailable_reviewers_excludes_submitted_author_and_pool() -> None:
+def _replacement(config, task, role, *, state=None, candidates=None):
+    """Test the two native advisory stages, leaving the assignment to the Supervisor."""
+    if candidates is None:
+        candidates = supervisor.get_agent_reassignment_candidates(config, task[role], role=role, task=task)
+    before = dict(task)
+    with mock.patch.object(supervisor, "persist_task_reassignment") as persist:
+        selected = supervisor.first_viable_agent(
+            config, candidates, {task["owner"], task["reviewer"]},
+            state=state if state is not None else {}, task=task, role=role,
+        )
+    persist.assert_not_called()
+    assert task == before
+    return selected
+
+
+def test_replacement_candidate_excludes_submitted_author_and_pool() -> None:
     """A rewritten owner must not allow the submitted Codex author to be picked as reviewer.
 
     Counterexample for F2: Task submitted by Codex whose owner is changed to Claude.
@@ -1857,15 +1865,10 @@ def test_reassign_unavailable_reviewers_excludes_submitted_author_and_pool() -> 
             }
         ]
     }
-    with mock.patch("supervisor.persist_task_reassignment", return_value=True) as mock_persist:
-        changed = dispatch_engine.reassign_unavailable_reviewers(config, state, status)
-    # Only Codex and Codex2 exist in the default test config. Codex shares the author pool
-    # with submitted_by (Codex), so no independent reviewer is available and review must wait.
-    assert changed is False
-    mock_persist.assert_not_called()
+    assert _replacement(config, status["tasks"][0], ROLE_REVIEWER, state=state) is None
 
 
-def test_reassign_unavailable_reviewers_picks_independent_pool_over_author_pool() -> None:
+def test_replacement_candidate_picks_independent_pool_over_author_pool() -> None:
     """When an independent third Codex pool exists, failover picks it over the author pool."""
     config = build_config()
     config["account_pools"]["codex_lupin"]["state"] = "paused"
@@ -1891,14 +1894,7 @@ def test_reassign_unavailable_reviewers_picks_independent_pool_over_author_pool(
             }
         ]
     }
-    with (
-        mock.patch("supervisor.persist_task_reassignment", return_value=True),
-        mock.patch("supervisor.write_activity_log"),
-    ):
-        changed = dispatch_engine.reassign_unavailable_reviewers(config, state, status)
-    assert changed is True
-    # Must be reassigned to Codex3 (independent pool), NEVER Codex (author pool).
-    assert status["tasks"][0]["reviewer"] == "Codex3"
+    assert _replacement(config, status["tasks"][0], ROLE_REVIEWER, state=state) == "Codex3"
 
 
 def test_worker_failure_reviewer_fallback_excludes_submitted_author_and_pool() -> None:
@@ -1908,12 +1904,6 @@ def test_worker_failure_reviewer_fallback_excludes_submitted_author_and_pool() -
     it must not select the submitted Codex author as reviewer.
     """
     config = build_config()
-    state: dict[str, Any] = {}
-    worker: dict[str, Any] = {
-        "task_id": "T-FAIL-AUTH",
-        "agent_id": "claude",
-        "retry_count": 2,
-    }
     status: dict[str, Any] = {
         "tasks": [
             {
@@ -1928,20 +1918,12 @@ def test_worker_failure_reviewer_fallback_excludes_submitted_author_and_pool() -
             }
         ]
     }
-    with (
-        mock.patch("supervisor.load_status", return_value=status),
-        mock.patch("supervisor.persist_task_reassignment", return_value=True) as mock_persist,
-        mock.patch("supervisor.write_activity_log"),
-    ):
-        reassigned = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-            config, state, worker, "terminal error", terminal=True
-        )
-    assert reassigned == "Claude2"
-    # Reviewer must have been set to Codex2 (independent pool), not Codex (author pool).
-    assert mock_persist.call_args.kwargs["new_reviewer"] == "Codex2"
+    task, = status["tasks"]
+    assert _replacement(config, task, ROLE_OWNER) == "Claude2"
+    assert _replacement(config, task, ROLE_REVIEWER) == "Codex2"
 
 
-def test_reassign_unavailable_reviewers_on_frozen_task_enforces_candidate_policy() -> None:
+def test_replacement_candidate_on_frozen_task_enforces_candidate_policy() -> None:
     """When an owner on a frozen task is paused, failover must enforce role policy for candidates.
 
     Counterexample for F2/F5: The recorded actor is exempt, but candidate selection must
@@ -1962,14 +1944,8 @@ def test_reassign_unavailable_reviewers_on_frozen_task_enforces_candidate_policy
             }
         ]
     }
-    with (
-        mock.patch("supervisor.persist_task_reassignment", return_value=True) as mock_persist,
-        mock.patch("supervisor.write_activity_log"),
-    ):
-        changed = dispatch_engine.reassign_unavailable_reviewers(config, state, status)
-    assert changed is True
-    # Ineligible Codex must not be chosen; eligible Antigravity must be selected.
-    assert mock_persist.call_args.kwargs["new_owner"] == "Antigravity"
+    ordered = [supervisor.display_name_for(config, item) for item in supervisor.dispatch_loop_agent_ids(config)]
+    assert _replacement(config, status["tasks"][0], ROLE_OWNER, state=state, candidates=ordered) == "Antigravity"
 
 
 def test_worker_failure_on_frozen_task_enforces_candidate_policy() -> None:
@@ -1979,12 +1955,6 @@ def test_worker_failure_on_frozen_task_enforces_candidate_policy() -> None:
     """
     config = build_config()
     submission = _source_submission(config, "T-FROZEN-FAIL", "Claude", submitted_by="Claude")
-    state: dict[str, Any] = {}
-    worker: dict[str, Any] = {
-        "task_id": "T-FROZEN-FAIL",
-        "agent_id": "claude",
-        "retry_count": 3,
-    }
     status: dict[str, Any] = {
         "tasks": [
             {
@@ -2000,16 +1970,7 @@ def test_worker_failure_on_frozen_task_enforces_candidate_policy() -> None:
             }
         ]
     }
-    with (
-        mock.patch("supervisor.load_status", return_value=status),
-        mock.patch("supervisor.persist_task_reassignment", return_value=True) as mock_persist,
-        mock.patch("supervisor.write_activity_log"),
-    ):
-        reassigned = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-            config, state, worker, "terminal error", terminal=True
-        )
-    assert reassigned == "Claude2"
-    assert mock_persist.call_args.kwargs["new_owner"] == "Claude2"
+    assert _replacement(config, status["tasks"][0], ROLE_OWNER) == "Claude2"
 
 
 def test_frozen_closeout_does_not_exempt_new_actor_evaluation() -> None:
@@ -2340,19 +2301,11 @@ def test_reviewer_failover_skips_the_author_pool_alias_for_a_finalized_branch() 
     task = _finalized_by_claude(config, "Codex", reviewer="Codex2")
     status: dict[str, Any] = {"tasks": [task]}
     state: dict[str, Any] = {"active_workers": {}, "outstanding_deliveries": {}}
-    with (
-        mock.patch("supervisor.persist_task_reassignment", return_value=True),
-        mock.patch("supervisor.write_activity_log"),
-    ):
-        changed = dispatch_engine.reassign_unavailable_reviewers(config, state, status)
-    assert changed is True
-    assert status["tasks"][0]["reviewer"] == "Codex4"
+    assert _replacement(config, status["tasks"][0], ROLE_REVIEWER, state=state) == "Codex4"
 
     unknown = _finalized_by_claude(config, "Codex-Root", reviewer="Codex2")
     status = {"tasks": [unknown]}
-    with mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist:
-        assert dispatch_engine.reassign_unavailable_reviewers(config, state, status) is False
-    persist.assert_not_called()
+    assert _replacement(config, status["tasks"][0], ROLE_REVIEWER, state=state) is None
 
 
 def test_worker_failure_reviewer_failover_excludes_every_source_pool_and_refuses_unknown() -> None:
@@ -2364,28 +2317,11 @@ def test_worker_failure_reviewer_failover_excludes_every_source_pool_and_refuses
         "provider": "codex",
         "adapter": "codex",
     }
-    worker = {"task_id": "T-SOURCE", "agent_id": "codex2", "retry_count": 2}
     for authors, expected in ((("Codex",), "Codex4"), (("Codex-Root",), None)):
         task = _finalized_by_claude(config, *authors, reviewer="Codex2")
-        with (
-            mock.patch("supervisor.load_status", return_value={"tasks": [task]}),
-            mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist,
-            mock.patch("supervisor.write_activity_log"),
-            mock.patch.object(
-                supervisor,
-                "get_agent_reassignment_candidates",
-                lambda *a, **k: ["Codex", "Codex3", "Codex4"],
-            ),
-        ):
-            reassigned = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                config, {}, worker, "terminal error", terminal=True
-            )
-        assert reassigned == expected, authors
-        if expected is None:
-            persist.assert_not_called()
-        else:
-            assert persist.call_args.kwargs["new_owner"] == "Claude"
-            assert persist.call_args.kwargs["new_reviewer"] == expected
+        candidates = ["Codex", "Codex3", "Codex4"]
+        assert _replacement(config, task, ROLE_REVIEWER, candidates=candidates) == expected, authors
+        assert task["owner"] == "Claude"
 
 
 def _sha_shadowed_submission(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
@@ -2457,9 +2393,7 @@ def test_a_sha_named_ref_cannot_move_the_recorded_base_on_a_cold_cache() -> None
     config["account_pools"]["codex_lupin"]["state"] = "paused"
     unavailable = dict(forged, reviewer="Codex2")
     state: dict[str, Any] = {"active_workers": {}, "outstanding_deliveries": {}}
-    with mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist:
-        assert dispatch_engine.reassign_unavailable_reviewers(config, state, {"tasks": [unavailable]}) is False
-    persist.assert_not_called()
+    assert _replacement(config, unavailable, ROLE_REVIEWER, state=state) is None
     config["account_pools"]["codex_lupin"]["state"] = "active"
 
     # The genuine record of the same range: every source pool is excluded and
@@ -2544,26 +2478,8 @@ def test_a_rewritten_source_record_is_refused_before_any_queue_selects_a_reviewe
     config["account_pools"]["codex_lupin"]["state"] = "paused"
     unavailable = dict(forged, reviewer="Codex2")
     state: dict[str, Any] = {"active_workers": {}, "outstanding_deliveries": {}}
-    with mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist:
-        assert dispatch_engine.reassign_unavailable_reviewers(config, state, {"tasks": [unavailable]}) is False
-    persist.assert_not_called()
-
-    worker = {"task_id": "T-SOURCE", "agent_id": "codex2", "retry_count": 2}
-    with (
-        mock.patch("supervisor.load_status", return_value={"tasks": [unavailable]}),
-        mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist,
-        mock.patch("supervisor.write_activity_log"),
-        mock.patch.object(
-            supervisor, "get_agent_reassignment_candidates", lambda *a, **k: ["Codex", "Codex3"]
-        ),
-    ):
-        assert (
-            worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                config, {}, worker, "terminal error", terminal=True
-            )
-            is None
-        )
-    persist.assert_not_called()
+    assert _replacement(config, unavailable, ROLE_REVIEWER, state=state) is None
+    assert _replacement(config, unavailable, ROLE_REVIEWER, candidates=["Codex", "Codex3"]) is None
 
 
 def _display_name_collision_config() -> dict[str, Any]:
@@ -2616,26 +2532,8 @@ def test_an_actor_named_by_one_agent_id_and_another_display_name_is_refused_befo
     config["account_pools"]["codex_bjoe"]["state"] = "paused"
     unavailable = dict(task, reviewer="Primary")
     state: dict[str, Any] = {"active_workers": {}, "outstanding_deliveries": {}}
-    with mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist:
-        assert dispatch_engine.reassign_unavailable_reviewers(config, state, {"tasks": [unavailable]}) is False
-    persist.assert_not_called()
-
-    worker = {"task_id": "T-SOURCE", "agent_id": "codex", "retry_count": 2}
-    with (
-        mock.patch("supervisor.load_status", return_value={"tasks": [unavailable]}),
-        mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist,
-        mock.patch("supervisor.write_activity_log"),
-        mock.patch.object(
-            supervisor, "get_agent_reassignment_candidates", lambda *a, **k: ["Codex2", "Antigravity"]
-        ),
-    ):
-        assert (
-            worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                config, {}, worker, "terminal error", terminal=True
-            )
-            is None
-        )
-    persist.assert_not_called()
+    assert _replacement(config, unavailable, ROLE_REVIEWER, state=state) is None
+    assert _replacement(config, unavailable, ROLE_REVIEWER, candidates=["Codex", "Codex3", "Codex4"]) is None
 
 
 def test_unambiguous_ids_and_display_aliases_still_resolve_beside_a_collision() -> None:
@@ -2713,23 +2611,8 @@ def test_failover_applies_the_common_rule_to_an_ambiguous_reviewer_candidate() -
     assert "is not a registered agent" in str(review_source_block_reason(config, task, "Codex"))
     assert review_source_block_reason(config, task, "Codex5") is None
 
-    def worker_failover(candidate_task: dict[str, Any]) -> tuple[Any, Any]:
-        worker = {"task_id": "T-SOURCE", "agent_id": "codex4", "retry_count": 2}
-        with (
-            mock.patch("supervisor.load_status", return_value={"tasks": [candidate_task]}),
-            mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist,
-            mock.patch("supervisor.write_activity_log"),
-        ):
-            reassigned = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                config, {}, worker, "terminal error", terminal=True
-            )
-        return reassigned, persist
-
-    reassigned, persist = worker_failover(dict(task))
-    assert reassigned == "Codex5"
-    assert persist.call_args.kwargs["new_owner"] == "Claude"
-    assert persist.call_args.kwargs["new_reviewer"] == "Codex5"
-    assert persist.call_args.kwargs["handoff_to"] == "Codex5"
+    assert _replacement(config, task, ROLE_REVIEWER) == "Codex5"
+    assert task["owner"] == "Claude"
 
     # Review churn rotates the owner; Codex4 is paused, so the reviewer moves
     # through the same configured fallbacks.
@@ -2745,21 +2628,13 @@ def test_failover_applies_the_common_rule_to_an_ambiguous_reviewer_candidate() -
 
     # The unavailable-reviewer normalizer reaches the same answer.
     state: dict[str, Any] = {"active_workers": {}, "outstanding_deliveries": {}}
-    unavailable = dict(task)
-    with (
-        mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist,
-        mock.patch("supervisor.write_activity_log"),
-    ):
-        assert dispatch_engine.reassign_unavailable_reviewers(config, state, {"tasks": [unavailable]}) is True
-    assert persist.call_args.kwargs["new_reviewer"] == "Codex5"
+    assert _replacement(config, task, ROLE_REVIEWER, state=state) == "Codex5"
 
     # With the ambiguous name the only candidate left, no path persists a reviewer.
     config["account_pools"]["codex_charlie"].pop("state")
     config["worker_reassignment"]["reviewer_fallbacks"] = {"Codex4": ["Codex"]}
     del config["agents"]["codex5"]
-    reassigned, persist = worker_failover(dict(task))
-    assert reassigned is None
-    persist.assert_not_called()
+    assert _replacement(config, task, ROLE_REVIEWER) is None
 
     config["account_pools"]["codex_charlie"]["state"] = "paused"
     with (
@@ -2768,9 +2643,7 @@ def test_failover_applies_the_common_rule_to_an_ambiguous_reviewer_candidate() -
     ):
         supervisor.reassign_tasks_after_review_churn(config, {}, {"tasks": [dict(churning)]})
     assert all(call.kwargs.get("new_reviewer") != "Codex" for call in persist.call_args_list)
-    with mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist:
-        assert dispatch_engine.reassign_unavailable_reviewers(config, state, {"tasks": [dict(task)]}) is False
-    persist.assert_not_called()
+    assert _replacement(config, task, ROLE_REVIEWER, state=state) is None
     assert worker_failure_policy.first_viable_agent(
         config, ["Codex"], set(), task=task, role="reviewer"
     ) is None
@@ -3151,36 +3024,13 @@ class HistoricalSourceAliasTests(unittest.TestCase):
                 config["account_pools"]["codex_lupin"]["state"] = "paused"
                 task = _finalized_by_claude(config, label, reviewer="Codex2")
                 state: dict[str, Any] = {"active_workers": {}, "outstanding_deliveries": {}}
-                status: dict[str, Any] = {"tasks": [task]}
-                with (
-                    mock.patch("supervisor.persist_task_reassignment", return_value=True),
-                    mock.patch("supervisor.write_activity_log"),
-                ):
-                    assert dispatch_engine.reassign_unavailable_reviewers(config, state, status) is True
-                assert status["tasks"][0]["reviewer"] == "Codex4"
-                assert status["tasks"][0]["owner"] == "Claude"
-
+                assert _replacement(config, task, ROLE_REVIEWER, state=state) == "Codex4"
+                assert task["owner"] == "Claude"
                 config = _historical_alias_config()
                 task = _finalized_by_claude(config, label, reviewer="Codex2")
-                worker = {"task_id": "T-SOURCE", "agent_id": "codex2", "retry_count": 2}
-                with (
-                    mock.patch("supervisor.load_status", return_value={"tasks": [task]}),
-                    mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist,
-                    mock.patch("supervisor.write_activity_log"),
-                    mock.patch.object(
-                        supervisor,
-                        "get_agent_reassignment_candidates",
-                        lambda *a, **k: ["Codex", "Codex3", "Codex4"],
-                    ),
-                ):
-                    assert (
-                        worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                            config, {}, worker, "terminal error", terminal=True
-                        )
-                        == "Codex4"
-                    )
-                assert persist.call_args.kwargs["new_owner"] == "Claude"
-                assert persist.call_args.kwargs["new_reviewer"] == "Codex4"
+                candidates = ["Codex", "Codex3", "Codex4"]
+                assert _replacement(config, task, ROLE_REVIEWER, candidates=candidates) == "Codex4"
+                assert task["owner"] == "Claude"
 
     def test_no_reviewer_path_selects_anyone_against_an_unresolvable_source(self) -> None:
         """Normalizer and both failovers, for every bad catalog and for a forged record."""
@@ -3211,31 +3061,9 @@ class HistoricalSourceAliasTests(unittest.TestCase):
                 ):
                     assert _run_repair(config, task, pin_author=True) == []
 
-                worker = {"task_id": "T-SOURCE", "agent_id": "codex2", "retry_count": 2}
-                with (
-                    mock.patch("supervisor.load_status", return_value={"tasks": [dict(task)]}),
-                    mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist,
-                    mock.patch("supervisor.write_activity_log"),
-                    mock.patch.object(
-                        supervisor, "get_agent_reassignment_candidates", lambda *a, **k: candidates
-                    ),
-                ):
-                    assert (
-                        worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                            config, {}, worker, "terminal error", terminal=True
-                        )
-                        is None
-                    )
-                persist.assert_not_called()
-
+                assert _replacement(config, task, ROLE_REVIEWER, candidates=candidates) is None
                 config["account_pools"]["codex_lupin"]["state"] = "paused"
-                state: dict[str, Any] = {"active_workers": {}, "outstanding_deliveries": {}}
-                with mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist:
-                    assert (
-                        dispatch_engine.reassign_unavailable_reviewers(config, state, {"tasks": [dict(task)]})
-                        is False
-                    )
-                persist.assert_not_called()
+                assert _replacement(config, task, ROLE_REVIEWER) is None
 
     def test_failover_paths_read_only_the_owned_event_queue(self) -> None:
         """The fixture binding the failover cases above depend on."""
@@ -3744,34 +3572,17 @@ class TaskScopedRoleProviderTests(unittest.TestCase):
             config, "Antigravity2", _scoped_task(UNRELATED_TASK_ID), role=ROLE_HELPER
         )
 
-    def _owner_failure(
-        self, config: dict[str, Any], task: dict[str, Any], agent_id: str = "claude"
-    ) -> tuple[str | None, Any]:
-        worker = {"task_id": task["id"], "agent_id": agent_id, "retry_count": 2}
-        with (
-            mock.patch("supervisor.load_status", return_value={"tasks": [task]}),
-            mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist,
-            mock.patch("supervisor.write_activity_log"),
-        ):
-            reassigned = worker_failure_policy.maybe_reassign_task_after_worker_failure(
-                config, {}, worker, "terminal error", terminal=True
-            )
-        return reassigned, persist
 
     def test_owner_failure_cannot_escape_the_named_actor(self) -> None:
         restricted = _scoped_config(*_TARGET_CLAUDE_AND_CODEX)
-        reassigned, persist = self._owner_failure(restricted, _scoped_task())
-        assert reassigned is None
-        persist.assert_not_called()
+        assert _replacement(restricted, _scoped_task(), ROLE_OWNER) is None
 
         # The per-actor mapping knows nothing about tasks, and an empty entry
         # falls back to the whole fleet; neither may reach past the rule.
         for mapping in ({"Claude": []}, {"Claude": ["Claude2", "Pi", "Antigravity"]}):
             config = _scoped_config(*_TARGET_CLAUDE_AND_CODEX)
             config["worker_reassignment"] = {"owner_fallbacks": mapping}
-            reassigned, persist = self._owner_failure(config, _scoped_task())
-            assert reassigned is None, mapping
-            persist.assert_not_called()
+            assert _replacement(config, _scoped_task(), ROLE_OWNER) is None, mapping
 
         # With a second named actor the same failure moves there, not to the
         # same-family lane the unscoped search would have preferred.
@@ -3783,10 +3594,9 @@ class TaskScopedRoleProviderTests(unittest.TestCase):
                 "providers": ["claude", "antigravity"],
             }
         )
-        reassigned, persist = self._owner_failure(moved, _scoped_task())
-        assert reassigned == "Antigravity3"
-        assert persist.call_args.kwargs["new_owner"] == "Antigravity3"
-        assert persist.call_args.kwargs["new_reviewer"] == "Codex"
+        task = _scoped_task()
+        assert _replacement(moved, task, ROLE_OWNER) == "Antigravity3"
+        assert task["reviewer"] == "Codex"
 
         # The candidates still come from the per-actor mapping, which the policy
         # filters and does not extend: a named actor outside it is simply not
@@ -3794,21 +3604,20 @@ class TaskScopedRoleProviderTests(unittest.TestCase):
         unmapped = _scoped_config(
             {"roles": ["owner"], "task_ids": [TARGET_TASK_ID], "agent_ids": ["claude", "pi"], "providers": ["claude", "pi"]}
         )
+        # The runtime no longer supplies a built-in fallback list. Test the
+        # operator's explicit mapping, then its deliberate extension to Pi.
+        unmapped["worker_reassignment"] = {"owner_fallbacks": {"Claude": ["Claude2"]}}
         assert "Pi" not in supervisor.get_agent_reassignment_candidates(
             unmapped, "Claude", role=ROLE_OWNER, task=_scoped_task()
         )
-        reassigned, persist = self._owner_failure(unmapped, _scoped_task())
-        assert reassigned is None
-        persist.assert_not_called()
+        assert _replacement(unmapped, _scoped_task(), ROLE_OWNER) is None
         unmapped["worker_reassignment"] = {"owner_fallbacks": {"Claude": ["Claude2", "Pi"]}}
-        reassigned, _persist = self._owner_failure(unmapped, _scoped_task())
-        assert reassigned == "Pi"
+        assert _replacement(unmapped, _scoped_task(), ROLE_OWNER) == "Pi"
 
         # Unrelated work still reassigns through the unchanged search.
-        reassigned, _persist = self._owner_failure(
-            _scoped_config(*_TARGET_CLAUDE_AND_CODEX), _scoped_task(UNRELATED_TASK_ID)
-        )
-        assert reassigned == "Claude2"
+        assert _replacement(
+            _scoped_config(*_TARGET_CLAUDE_AND_CODEX), _scoped_task(UNRELATED_TASK_ID), ROLE_OWNER,
+        ) == "Claude2"
 
     def test_reviewer_failure_and_failover_cannot_escape_the_named_actor(self) -> None:
         def submitted(config: dict[str, Any], task_id: str) -> dict[str, Any]:
@@ -3819,28 +3628,11 @@ class TaskScopedRoleProviderTests(unittest.TestCase):
             )
 
         config = _scoped_config(*_TARGET_CLAUDE_AND_CODEX)
-        reassigned, persist = self._owner_failure(config, submitted(config, TARGET_TASK_ID), agent_id="codex")
-        assert reassigned is None
-        persist.assert_not_called()
-        reassigned, persist = self._owner_failure(config, submitted(config, UNRELATED_TASK_ID), agent_id="codex")
-        assert reassigned == "Codex2"
-        assert persist.call_args.kwargs["new_reviewer"] == "Codex2"
-
-        config["account_pools"]["codex_bjoe"]["state"] = "paused"
-        state: dict[str, Any] = {"active_workers": {}, "outstanding_deliveries": {}}
-        with mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist:
-            assert dispatch_engine.reassign_unavailable_reviewers(
-                config, state, {"tasks": [submitted(config, TARGET_TASK_ID)]}
-            ) is False
-        persist.assert_not_called()
-        with (
-            mock.patch("supervisor.persist_task_reassignment", return_value=True) as persist,
-            mock.patch("supervisor.write_activity_log"),
-        ):
-            assert dispatch_engine.reassign_unavailable_reviewers(
-                config, state, {"tasks": [submitted(config, UNRELATED_TASK_ID)]}
-            ) is True
-        assert persist.call_args.kwargs["new_reviewer"] == "Codex2"
+        for active in (True, False):
+            if not active:
+                config["account_pools"]["codex_bjoe"]["state"] = "paused"
+            assert _replacement(config, submitted(config, TARGET_TASK_ID), ROLE_REVIEWER) is None
+            assert _replacement(config, submitted(config, UNRELATED_TASK_ID), ROLE_REVIEWER) == "Codex2"
 
     def test_review_churn_rotates_only_inside_the_named_actors(self) -> None:
         def churn(config: dict[str, Any], task: dict[str, Any]) -> Any:

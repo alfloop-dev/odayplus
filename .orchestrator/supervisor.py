@@ -8,7 +8,6 @@ import fcntl
 import hashlib
 import json
 import os
-import random
 import re
 import shutil
 import signal
@@ -255,7 +254,6 @@ _FAILURE_HELPER_FUNCTIONS = [
 "agent_dispatch_disabled",
 "agent_dispatch_paused",
 "agent_open_task_counts",
-"antigravity_pool_fallback_available",
 "auto_dispatch_block_is_temporary_capacity",
 "classify_worker_failure",
 "clear_provider_dispatch_pause",
@@ -266,7 +264,6 @@ _FAILURE_HELPER_FUNCTIONS = [
 "current_provider_dispatch_pause",
 "detect_worker_failure",
 "disabled_dispatch_agent_keys",
-"existing_file_inbox_fallback_run_id",
 "expire_provider_dispatch_pauses",
 "fence_account_pool_workers",
 "first_viable_agent",
@@ -293,18 +290,14 @@ _FAILURE_HELPER_FUNCTIONS = [
 "is_terminal_quota_failure_kind",
 "is_tool_command_output_failure_line",
 "is_transient_infra_reason",
-"is_transient_worker_failure",
 "known_agent_display_names",
-"manual_pending_inbox_can_auto_redeliver",
 "mark_account_pool_cooldown",
 "mark_provider_dispatch_paused",
-"maybe_reassign_task_after_worker_failure",
 "reassign_tasks_after_review_churn",
 "substantive_review_reopen_count",
 "is_control_plane_recovery_reason",
 "classify_reopen_reason",
 "configured_account_pool_auth_hash",
-"maybe_trigger_retry_or_fallback",
 "normalized_mapping_values",
 "parse_quota_retry_hint",
 "persist_task_reassignment",
@@ -314,16 +307,14 @@ _FAILURE_HELPER_FUNCTIONS = [
 "provider_guardrail_settings",
 "queue_lease_expiry",
 "record_account_pool_canary_success",
+"acknowledge_dispatched_retry",
+"pending_dispatch_failure",
 "record_task_failure_streak",
 "record_worker_runtime_measurement",
 "refresh_worker_lease",
-"request_for_worker",
 "requeue_stale_manual_pending_worker",
 "resolve_task_progress_head",
 "resume_claude_worker",
-"retry_delay_seconds",
-"retry_due_workers",
-"schedule_queue_event_retry",
 "supersede_worker_without_execution_authority",
 "supersede_worker_without_queue_event",
 "worker_slot_left_logical_pool",
@@ -346,7 +337,6 @@ _FAILURE_HELPER_FUNCTIONS = [
 "worker_lease_is_expired",
 "worker_reassignment_settings",
 "review_churn_settings",
-"worker_retry_settings",
 "worker_runner_succeeded",
 "worker_log_scan_should_be_skipped",
 "worker_was_terminated",
@@ -584,8 +574,13 @@ from runtime_state import (
 from task_archive import TaskResolver, load_archived_task
 from watch_events import (
     enqueue_runtime_events_enabled,
+    handoff_key,
+    is_role_notification,
+    pending_handoffs,
     queue_delivery_event,
+    render_wakeup_message,
     run_scan,
+    stale_role_notification_reason,
     trim_seen_events,
 )
 
@@ -1403,17 +1398,30 @@ def log_runtime_summary(
 
 
 def load_provider_report(config: dict[str, Any]) -> dict[str, Any]:
-    if config.get("supervisor", {}).get("auto_refresh_provider_capabilities", True):
-        try:
-            report = build_provider_capabilities(config)
-            write_provider_capabilities(config, report=report)
-            return report
-        except (KeyError, OSError, ValueError):
-            pass
+    settings = config.get("supervisor", {})
     try:
-        return load_json(config_path(config, "provider_capabilities"), default={}) or {}
+        report = load_json(config_path(config, "provider_capabilities"), default={}) or {}
     except (KeyError, OSError, ValueError):
-        return {}
+        report = {}
+    # A worker can write a report for a different checkout to shared storage.
+    workspace = (report.get("workspace") or {}).get("root")
+    if workspace and workspace != str(THIS_DIR.parent):
+        report = {}
+    if not settings.get("auto_refresh_provider_capabilities", True):
+        return report
+    interval = settings.get("provider_capabilities_refresh_interval_seconds", 900)
+    generated = parse_iso_timestamp(report.get("generated_at"))
+    if interval == 0 or (
+        workspace and generated and generated.tzinfo
+        and 0 <= (datetime.now(UTC) - generated).total_seconds() < interval
+    ):
+        return report
+    try:
+        report = build_provider_capabilities(config)
+        write_provider_capabilities(config, report=report)
+    except (KeyError, OSError, ValueError):
+        pass
+    return report
 
 
 def resolve_agent_model_preference(config: dict[str, Any], agent: dict[str, Any]) -> str | None:
@@ -1601,23 +1609,17 @@ def account_pool_runtime_state(
 
     current_time = now or datetime.now(UTC)
     current_time_iso = isoformat_utc(current_time)
+    # One account may back several pools. Only one can run the recovery task.
+    pool_auth = current_auth or (entry.get("auth_identity_hash") if isinstance(entry, dict) else None)
+    recovering = [
+        other for other_id, other in bucket.items()
+        if pool_auth and other_id != pool_id and isinstance(other, dict)
+        and str(other.get("state") or "").lower() == "recovering"
+        and (other.get("auth_identity_hash") or configured_account_pool_auth_hash(config, other_id)) == pool_auth
+    ]
+    shared_canary = any(int(other.get("effective_concurrency") or 0) > 0 for other in recovering)
     if not isinstance(entry, dict):
-        pool_auth = current_auth
-        is_fenced_by_shared_canary = False
-        if pool_auth:
-            for other_id, other_entry in bucket.items():
-                if isinstance(other_entry, dict):
-                    other_auth = other_entry.get("auth_identity_hash")
-                    if not other_auth:
-                        other_auth = configured_account_pool_auth_hash(config, other_id)
-                    if other_auth == pool_auth:
-                        if (
-                            str(other_entry.get("state") or "").lower() == "recovering"
-                            and int(other_entry.get("effective_concurrency", 0) or 0) > 0
-                        ):
-                            is_fenced_by_shared_canary = True
-                            break
-        if is_fenced_by_shared_canary:
+        if shared_canary:
             entry = {
                 "state": "recovering",
                 "effective_concurrency": 0,
@@ -1634,117 +1636,58 @@ def account_pool_runtime_state(
             }
         bucket[pool_id] = entry
     else:
-        # Reconcile existing entry's auth provenance
-        pool_auth = entry.get("auth_identity_hash")
-        if not pool_auth and current_auth:
+        previous_auth = entry.get("auth_identity_hash")
+        if current_auth and not previous_auth:
             entry["auth_identity_hash"] = current_auth
-            pool_auth = current_auth
-        elif current_auth and pool_auth and current_auth != pool_auth:
-            # Auth rotated from pool_auth to current_auth
+        elif current_auth and current_auth != previous_auth:
             entry_state = str(entry.get("state") or "healthy").strip().lower()
-            if entry_state in {"recovering", "cooldown"}:
-                # Keep exact predecessor epochs so a later disk merge can
-                # distinguish credential rotation from stale cross-auth state.
+            if entry_state in {"recovering", "cooldown", "healthy"}:
+                # Preserve the predecessor epoch for merges with stale writers.
                 previous_epochs = entry.get("superseded_auth_epochs")
                 epochs = list(previous_epochs) if isinstance(previous_epochs, list) else []
                 previous_epoch = account_pool_recovery_epoch(entry)
                 if previous_epoch not in epochs:
                     epochs.append(previous_epoch)
                 entry["superseded_auth_epochs"] = epochs
-                # Provide a bounded current-auth recovery canary path
-                entry["state"] = "recovering"
-                entry["effective_concurrency"] = min(1, configured_limit or 1)
                 entry["auth_identity_hash"] = current_auth
                 entry["generation"] = int(entry.get("generation", 0) or 0) + 1
-                entry["last_probe_at"] = current_time_iso
-                entry["recovery_reason"] = f"auth identity rotated to {current_auth}; bounded canary active"
-                entry.pop("next_probe_at", None)
-                entry.pop("blocked_until", None)
-            elif entry_state == "healthy":
-                previous_epochs = entry.get("superseded_auth_epochs")
-                epochs = list(previous_epochs) if isinstance(previous_epochs, list) else []
-                previous_epoch = account_pool_recovery_epoch(entry)
-                if previous_epoch not in epochs:
-                    epochs.append(previous_epoch)
-                entry["superseded_auth_epochs"] = epochs
-                entry["generation"] = int(entry.get("generation", 0) or 0) + 1
-                entry["auth_identity_hash"] = current_auth
-                entry["effective_concurrency"] = configured_limit
+                if entry_state != "healthy":
+                    entry["state"] = "recovering"
+                    entry["effective_concurrency"] = 1
+                    entry["last_probe_at"] = current_time_iso
+                    entry["recovery_reason"] = f"auth identity rotated to {current_auth}; bounded canary active"
+                    entry.pop("next_probe_at", None)
+                    entry.pop("blocked_until", None)
 
     # Admission is account-scoped even for a previously healthy pool. Joining
     # an account with an unverified recovery must join its canary fence too.
-    if str(entry.get("state") or "healthy").lower() == "healthy" and current_auth:
-        for other_id, other_entry in bucket.items():
-            if other_id == pool_id or not isinstance(other_entry, dict):
-                continue
-            other_auth = other_entry.get("auth_identity_hash") or configured_account_pool_auth_hash(config, other_id)
-            if other_auth == current_auth and other_entry.get("state") == "recovering":
-                entry.update(
-                    state="recovering", effective_concurrency=0,
-                    generation=int(entry.get("generation", 0) or 0) + 1,
-                    last_probe_at=current_time_iso,
-                    recovery_reason="joined shared auth recovery",
-                )
-                for field in ("failure_kind", "last_failure_at", "last_worker_run_id"):
-                    if field in other_entry:
-                        entry[field] = other_entry[field]
-                break
-
     lifecycle = str(entry.get("state") or "healthy").strip().lower()
-    if lifecycle == "cooldown":
+    if lifecycle == "healthy" and current_auth and recovering:
+        lifecycle = "recovering"
+        entry.update(
+            state=lifecycle, effective_concurrency=0,
+            generation=int(entry.get("generation", 0) or 0) + 1,
+            last_probe_at=current_time_iso,
+            recovery_reason="joined shared auth recovery",
+        )
+        for field in ("failure_kind", "last_failure_at", "last_worker_run_id"):
+            if field in recovering[0]:
+                entry[field] = recovering[0][field]
+
+    if lifecycle == "cooldown" and not shared_canary:
         next_probe = _parse_iso_utc(str(entry.get("next_probe_at") or entry.get("blocked_until") or ""))
         if next_probe is not None and next_probe <= current_time:
-            pool_auth = entry.get("auth_identity_hash") or current_auth
-            is_fenced_by_shared_canary = False
-            if pool_auth:
-                for other_id, other_entry in bucket.items():
-                    if other_id != pool_id and isinstance(other_entry, dict):
-                        other_auth = other_entry.get("auth_identity_hash")
-                        if not other_auth:
-                            other_auth = configured_account_pool_auth_hash(config, other_id)
-                        if other_auth == pool_auth:
-                            if (
-                                str(other_entry.get("state") or "").lower() == "recovering"
-                                and int(other_entry.get("effective_concurrency", 0) or 0) > 0
-                            ):
-                                is_fenced_by_shared_canary = True
-                                break
-            if not is_fenced_by_shared_canary:
-                # A real task executed on one slot is the authenticated canary
-                # probe.  This avoids a second provider-specific probe protocol
-                # while still proving the exact credential that will do the work.
-                lifecycle = "recovering"
-                entry["state"] = lifecycle
-                entry["effective_concurrency"] = 1
-                entry["last_probe_at"] = current_time_iso
-                entry["probe_attempts"] = int(entry.get("probe_attempts", 0)) + 1
+            lifecycle = "recovering"
+            entry["state"] = lifecycle
+            entry["effective_concurrency"] = 1
+            entry["last_probe_at"] = current_time_iso
+            entry["probe_attempts"] = int(entry.get("probe_attempts", 0)) + 1
     if lifecycle == "recovering":
-        current_eff = entry.get("effective_concurrency")
-        pool_auth = entry.get("auth_identity_hash") or current_auth
-        has_active_canary_sibling = False
-        if pool_auth:
-            for other_id, other_entry in bucket.items():
-                if other_id != pool_id and isinstance(other_entry, dict):
-                    other_auth = other_entry.get("auth_identity_hash")
-                    if not other_auth:
-                        other_auth = configured_account_pool_auth_hash(config, other_id)
-                    if other_auth == pool_auth:
-                        if (
-                            str(other_entry.get("state") or "").lower() == "recovering"
-                            and int(other_entry.get("effective_concurrency", 0) or 0) > 0
-                        ):
-                            has_active_canary_sibling = True
-                            break
-        if has_active_canary_sibling:
+        if shared_canary:
             entry["effective_concurrency"] = 0
         else:
-            if current_eff is None or int(current_eff or 0) == 0:
-                entry["effective_concurrency"] = min(1, configured_limit or 1)
-            else:
-                try:
-                    entry["effective_concurrency"] = min(int(current_eff), configured_limit or 1)
-                except (TypeError, ValueError):
-                    entry["effective_concurrency"] = min(1, configured_limit or 1)
+            slots = int(entry.get("effective_concurrency") or 0) or 1
+            entry["effective_concurrency"] = min(slots, configured_limit or 1)
     elif lifecycle == "healthy":
         entry["effective_concurrency"] = configured_limit
     return lifecycle, entry
@@ -2080,6 +2023,14 @@ def build_request(
     *,
     agent_id_override: str | None = None,
 ) -> DeliveryRequest:
+    if is_role_notification(config, str(event.get("reason") or "")):
+        # Construct from the observed notification, not a second mutable board
+        # read. Slot selection may rebuild this request after an assignment has
+        # changed. The queue's fresh final-launch gate retires that stale event
+        # without interrupting consumption of the following valid events.
+        task_id = str(event.get("task_id") or "")
+        queued_task = (event.get("metadata") or {}).get("task") or {}
+        event = role_notification_execution_event(config, event, {task_id: queued_task})
     logical_agent = agent_config_for(config, event["target_agent"])
     agent = agent_config_for(config, agent_id_override or event["target_agent"])
     # A dispatch slot is only a process-capacity lease. Provider identity is
@@ -2133,30 +2084,6 @@ def request_snapshot(request: DeliveryRequest) -> dict[str, Any]:
         "target_files": list(request.target_files),
         "metadata": dict(request.metadata),
     }
-
-
-def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
-    return DeliveryRequest(
-        agent_id=snapshot["agent_id"],
-        provider=snapshot["provider"],
-        delivery_mode=snapshot["delivery_mode"],
-        message=snapshot["message"],
-        task_id=snapshot.get("task_id"),
-        reason=snapshot.get("reason"),
-        context_files=list(snapshot.get("context_files", []) or []),
-        target_files=list(snapshot.get("target_files", []) or []),
-        metadata=dict(snapshot.get("metadata", {}) or {}),
-    )
-
-
-
-
-
-
-
-
-
-
 
 
 def worker_workspace_task_id(request: DeliveryRequest) -> str | None:
@@ -2359,11 +2286,6 @@ def start_worker_for_request(
     queue_event_id: str | None,
     attempt_count: int,
     event_id_for_log: str | None,
-    parent_run_id: str | None = None,
-    retry_count: int = 0,
-    delivery_mode_override: str | None = None,
-    activity_type: str = "worker_started",
-    activity_message: str | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     agent = agent_config_for(config, request.agent_id)
     auth_hash = (
@@ -2380,12 +2302,8 @@ def start_worker_for_request(
         if isinstance(entry, dict) and entry.get("state") == "recovering"
     }
     dispatched_at = datetime.now(UTC)
-    adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
+    adapter_name = agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
-    # A replacement skips preparation and copies its parent's request, whose baseline
-    # says where the parent began; only its own marks what this run goes on to add.
-    if parent_run_id and request.metadata.get("workspace_mode") == "isolated_worktree":
-        worker_workspace.record_workspace_launch_head(state, request)
     result = adapter.deliver(request)
     if not result.ok:
         dispatch_wait = result.metadata.get(model_rotation.DISPATCH_WAIT_KEY) if isinstance(result.metadata, dict) else None
@@ -2418,7 +2336,6 @@ def start_worker_for_request(
                 "delivery_mode": result.mode,
                 "message": failure_summary.get("summary") or "Worker delivery failed.",
                 "queue_event_id": event_id_for_log,
-                "parent_run_id": parent_run_id,
                 "raw_ref": raw_ref,
             },
         )
@@ -2495,9 +2412,7 @@ def start_worker_for_request(
         "notes": result.notes,
         "metadata": result_metadata,
         "request_snapshot": request_snapshot(request),
-        "parent_run_id": parent_run_id,
         # Replacement runs continue the same retry budget, even after a restart.
-        "retry_count": retry_count,
         "next_retry_at": None,
         "last_error": None,
     }
@@ -2555,23 +2470,11 @@ def start_worker_for_request(
         },
         emit_activity=False,
     )
-    # The replacement and its parent's handoff must be persisted together.
-    # Otherwise a restart (or stale caller reference after save) leaves the
-    # already-due parent eligible to spawn a duplicate replacement.
-    parent = state["workers"].get(parent_run_id)
-    if isinstance(parent, dict) and activity_type in {"worker_retried", "worker_fallback_started"}:
-        parent["status"] = "retried" if activity_type == "worker_retried" else "fallback"
-        successor_key = "superseded_by_run_id" if activity_type == "worker_retried" else "fallback_run_id"
-        parent[successor_key] = worker_run_id
-        parent["last_event_at"] = now
-        parent["next_retry_at"] = None
-    # Persist immediately after launch so a supervisor crash cannot orphan
-    # a live worker before the end-of-tick state save.
     save_runtime_state(config, state)
     write_activity_log(
         config,
         {
-            "type": activity_type,
+            "type": "worker_started",
             "task_id": request.task_id,
             "target_agent": display_name_for(config, agent["id"]),
             "provider": request.provider,
@@ -2585,10 +2488,9 @@ def start_worker_for_request(
                 if key in result_metadata
             },
             "delivery_mode": result.mode,
-            "message": activity_message or f"Worker started via {result.adapter}: {request.reason}",
+            "message": f"Worker started via {result.adapter}: {request.reason}",
             "queue_event_id": event_id_for_log,
             "worker_run_id": worker_run_id,
-            "parent_run_id": parent_run_id,
             "command": result.command,
             "log_path": result.log_path,
             "payload_path": result.payload_path,
@@ -3005,11 +2907,7 @@ def update_from_log(config: dict[str, Any], worker: dict[str, Any]) -> None:
             if payload.get("stop_reason") == "tool_deferred":
                 # The whole log is re-read on every poll, so an OLD deferral line
                 # is seen again on each pass.  Only a worker that is still in an
-                # active state may be moved into waiting_approval by it: a parent
-                # that has since been retried, handed off, or settled would
-                # otherwise be dragged back out of its own terminal disposition
-                # -- a `retry_backoff` record flipped this way stops matching
-                # `retry_due_workers` and its retry never fires again.
+                # active state can still request approval.
                 if str(worker.get("status") or "") in ACTIVE_WORKER_STATUSES:
                     worker["status"] = "waiting_approval"
                     worker["deferred_tool_use"] = payload.get("deferred_tool_use")
@@ -3330,22 +3228,6 @@ AGENT_OPEN_TASK_STATUSES = ("todo", "in_progress", "review", "review_approved", 
 
 
 
-
-
-
-
-
-
-
-
-def schedule_worker_retry(config: dict[str, Any], worker: dict[str, Any], reason: str) -> None:
-    delay = retry_delay_seconds(config, worker)
-    retry_at = datetime.fromtimestamp(datetime.now(UTC).timestamp() + delay, tz=UTC)
-    worker["status"] = "retry_backoff"
-    worker["retry_count"] = int(worker.get("retry_count", 0)) + 1
-    worker["next_retry_at"] = retry_at.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    worker["last_error"] = reason
-    worker["last_event_at"] = utc_now()
 
 
 
@@ -3692,7 +3574,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         if runner_succeeded and (worker_is_discussion_planning(worker) or worker_is_coordination_dispatch(worker)):
             worker["status"] = "completed"
             worker["last_event_at"] = worker.get("runner_finished_at") or utc_now()
-            clear_task_failure_streak(state, worker=worker)
+            clear_task_failure_streak(state, worker=worker, config=config)
             finalize_queue_event_record(config, state, worker, "completed")
             write_activity_log(
                 config,
@@ -3732,7 +3614,7 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
             worker["status"] = "completed"
             worker["last_event_at"] = worker.get("runner_finished_at") or utc_now()
             worker["progress_outcome"] = success_outcome
-            clear_task_failure_streak(state, worker=worker)
+            clear_task_failure_streak(state, worker=worker, config=config)
             finalize_queue_event_record(config, state, worker, "completed")
             write_activity_log(
                 config,
@@ -3761,37 +3643,13 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
         )
         if runner_succeeded and not zero_exit_quota_reason:
             reason = NO_PROGRESS_WORKER_EXIT_REASON
-            failure_count = record_task_failure_streak(
+            record_task_failure_streak(
                 state,
                 worker,
                 reason,
                 failure_kind="no_progress",
+                config=config,
             )
-            generic_threshold = max(1, int(provider_guardrail_settings(config).get("generic_exit_reassign_after", 2)))
-            reassigned_to = None
-            if task_status in redispatch_statuses and failure_count >= generic_threshold:
-                reassigned_to = maybe_reassign_task_after_worker_failure(
-                    config,
-                    state,
-                    worker,
-                    reason,
-                    terminal=True,
-                    force=True,
-                    failure_count=failure_count,
-                )
-            if reassigned_to:
-                worker["status"] = "reassigned"
-                worker["reassigned_to"] = reassigned_to
-                worker["last_event_at"] = worker.get("runner_finished_at") or utc_now()
-                worker["last_error"] = reason
-                finalize_queue_event_record(config, state, worker, "completed")
-                if expired_lease:
-                    counts["expired_lease_workers_failed"] += 1
-                else:
-                    counts["missing_process_workers_failed"] += 1
-                changed = True
-                continue
-
         detected_reason = zero_exit_quota_reason or (
             None if runner_succeeded else detect_worker_failure(worker)
         )
@@ -3807,11 +3665,12 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 reason=detected_reason,
                 failure_kind=str(failure.get("kind") or ""),
             )
-            failure_count = record_task_failure_streak(
+            record_task_failure_streak(
                 state,
                 worker,
                 detected_reason,
                 failure_kind=str(failure.get("kind") or ""),
+                config=config,
             )
             failure_kind = str(failure.get("kind") or "")
             if should_pause_dispatch_for_failure_kind(failure_kind):
@@ -3829,33 +3688,6 @@ def reconcile_runtime_on_boot(config: dict[str, Any], state: dict[str, Any]) -> 
                 )
             if is_terminal_quota_failure_kind(failure_kind):
                 fence_account_pool_workers(config, state, worker, detected_reason)
-            if is_terminal_quota_failure_kind(failure_kind):
-                reassigned_to = None
-                if not antigravity_pool_fallback_available(
-                    config, str(worker.get("provider") or worker.get("agent_id") or "")
-                ):
-                    reassigned_to = maybe_reassign_task_after_worker_failure(
-                        config,
-                        state,
-                        worker,
-                        failure_summary.get("summary") or detected_reason,
-                        terminal=True,
-                        force=True,
-                        failure_count=failure_count,
-                    )
-                if reassigned_to:
-                    worker["status"] = "reassigned"
-                    worker["reassigned_to"] = reassigned_to
-                    worker["last_event_at"] = utc_now()
-                    worker["last_error"] = failure_summary.get("summary") or detected_reason
-                    worker["last_error_raw_ref"] = raw_ref
-                    finalize_queue_event_record(config, state, worker, "completed")
-                    if expired_lease:
-                        counts["expired_lease_workers_failed"] += 1
-                    else:
-                        counts["missing_process_workers_failed"] += 1
-                    changed = True
-                    continue
             reason = failure_summary.get("summary") or detected_reason
             worker["last_error_raw_ref"] = raw_ref
         worker["status"] = "failed"
@@ -4032,10 +3864,7 @@ def task_actor_assignment_block_reason(
     if not agent_can_take_task(config, name, task, role=role):
         return f"actor {name} is disabled or not eligible for this task"
     pool_reason = account_pool_dispatch_block_reason(config, name, runtime_state=state)
-    # A quota cooldown re-probes on its own schedule: it is momentary capacity,
-    # and dispatch-time failover (`reassign_unavailable_reviewers`) already
-    # routes around it. Reporting it here moved every open task's reviewer to
-    # the other pool each time the pools took turns cooling down.
+    # A pool cooldown affects availability, not the assigned role.
     if pool_reason and not pool_reason.partition(":")[0].endswith(" is cooldown"):
         return pool_reason
     provider = str(agent.get("provider") or normalized)
@@ -4361,6 +4190,7 @@ def _strip_explicit_code_reference_clauses(context: str) -> str:
 
 def blocked_task_prose_context(
     task: dict[str, Any], *, canonical_gate_prose: bool = False,
+    routing_identities: set[str] | None = None,
 ) -> str:
     """Return prose without task/dependency identifiers and code references.
 
@@ -4446,6 +4276,14 @@ def blocked_task_prose_context(
             flags=re.IGNORECASE,
         )
         context = re.sub(r"\b[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]*[A-Za-z0-9_\-]+\b", " ", context)
+
+    # Consume registered identities before splitting gate labels. Never
+    # accept fragments of an unknown id (e.g. a name plus a numbered suffix).
+    for name in sorted(routing_identities or (), key=len, reverse=True):
+        context = re.sub(
+            r"(?<![\w./~+\-])" + re.escape(name) + r"(?=$|[.,;:!?](?:\s|$)|[^\w./~+\-])",
+            " ", context,
+        )
 
     # 4. Strip snake_case identifiers containing underscore. In canonical
     # blocker prose a snake_case label (pending_human) may be the gate itself;
@@ -4732,14 +4570,27 @@ _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
-_BLOCKER_RECOVERY_AGENT_NAMES = {
-    "claude", "codex", "pi", "gemini", "copilot", "antigravity", "openai", "anthropic",
-}
+def _recovery_identities(config: dict[str, Any]) -> set[str]:
+    """Use complete identities registered by this dispatcher, never arbitrary numbered variants."""
+    names = set()
+    for name, agent in (config.get("agents") or {}).items():
+        if not isinstance(agent, dict):
+            continue
+        for value in (name, agent.get("id"), agent.get("display_name"), agent.get("provider")):
+            if isinstance(value, str) and value.strip() and not is_human_gate_agent(value):
+                names.add(value.strip().casefold())
+    names.update(str(name).casefold() for name in (config.get("providers") or {}) if name)
+    return {
+        name for name in names
+        if not _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE.search(name.replace("_", " "))
+        and not any(marker in name.replace("_", " ") for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS)
+    }
+
 
 _BLOCKER_RECOVERY_ALLOWED_TOKENS = {
     # Provider & Agent terms
     "provider", "providers", "agent", "agents", "worker", "workers", "model", "models",
-    "ai", "llm", "claude", "codex", "pi", "gemini", "copilot", "antigravity", "openai", "anthropic",
+    "ai", "llm",
     # Routing, Handoff & Dispatch terms
     "route", "routes", "routed", "routing", "reroute", "rerouted", "rerouting",
     "reassign", "reassigned", "reassigning", "reassignment", "reassignments",
@@ -4796,16 +4647,6 @@ _BLOCKER_RECOVERY_DEPENDENCY_PROSE_RE = re.compile(
 )
 
 
-def _token_is_allowed(part: str) -> bool:
-    if part in _BLOCKER_RECOVERY_ALLOWED_TOKENS:
-        return True
-    if part.isdigit():
-        return True
-    if any(part.startswith(a) and part[len(a):].isdigit() for a in _BLOCKER_RECOVERY_AGENT_NAMES):
-        return True
-    return False
-
-
 def _prose_tokens_all_allowed(text: str) -> bool:
     if not text or not text.strip():
         return True
@@ -4818,10 +4659,7 @@ def _prose_tokens_all_allowed(text: str) -> bool:
     for chunk in chunks:
         if not chunk:
             continue
-        if _token_is_allowed(chunk):
-            continue
-        parts = chunk.split("-")
-        if len(parts) > 1 and all(_token_is_allowed(p) for p in parts):
+        if chunk in _BLOCKER_RECOVERY_ALLOWED_TOKENS or chunk.isdigit():
             continue
         return False
     return True
@@ -4885,7 +4723,9 @@ def blocked_task_auto_recovery_eligible(
     ):
         return False
     declared_dependencies = [str(dep).strip() for dep in (task.get("depends_on") or []) if str(dep).strip()]
-    dependency_gate_released = False
+    identities = _recovery_identities(config)
+    if task.get("waiting_for") and str(task["waiting_for"]).strip().casefold() not in identities:
+        return False
     done_statuses = {
         str(value).lower()
         for value in ready_dispatch_settings(config).get("dependency_done_statuses", ["done"])
@@ -4896,7 +4736,7 @@ def blocked_task_auto_recovery_eligible(
     context = blocked_task_prose_context({
         **task,
         "next": f"{task.get('next') or ''} {task.get('blocked_reason') or ''}",
-    }, canonical_gate_prose=True)
+    }, canonical_gate_prose=True, routing_identities=identities)
     if any(marker in context for marker in _BLOCKER_RECOVERY_HARD_GATE_MARKERS) or _BLOCKER_RECOVERY_HARD_GATE_WORDS_RE.search(context):
         return False
     for blocker in blockers:
@@ -4908,6 +4748,7 @@ def blocked_task_auto_recovery_eligible(
             return False
         if (
             is_human_gate_agent(blocker.get("waiting_for"))
+            or (blocker.get("waiting_for") and str(blocker["waiting_for"]).strip().casefold() not in identities)
             or runtime_ai_status.task_unresolved_human_or_independent_gate_reason(blocker)
             or str(blocker.get("waiting_for") or "").strip().casefold() in {"human/ops", "human", "ops"}
         ):
@@ -4919,7 +4760,7 @@ def blocked_task_auto_recovery_eligible(
             "id": task.get("id"),
             "depends_on": declared_dependencies,
             "next": " ".join(str(blocker.get(key) or "") for key in ("kind", "message", "reason")),
-        }, canonical_gate_prose=True)
+        }, canonical_gate_prose=True, routing_identities=identities)
         # `kind` is structured classification, not a code identifier. Do not
         # strip e.g. external_data / human_gate as snake_case prose noise.
         blocker_kind = str(blocker.get("kind") or "").strip().casefold().replace("_", " ")
@@ -5532,13 +5373,49 @@ def finalize_queue_event_record(config: dict[str, Any], state: dict[str, Any], w
         record["error"] = error
 
 
+def retire_legacy_queue_retry(config, state, event, record, task):
+    """Convert an old failed launch into a Supervisor receipt, never a fresh dispatch.
+
+    Only a verified pre-launch model wait has no failed delivery. Existing run
+    holders are handled by poll_workers, including pending approvals.
+    """
+    if record.get("status") != "retry_backoff" or model_rotation.has_dispatch_cooldown_wait(record):
+        return False
+    event_id = event["event_id"]
+    if queue_event_holders(state, event_id):
+        return False
+    reason = "Legacy launch failed; awaiting Supervisor decision"
+    record.update(status="failed", processed_at=utc_now(), error=reason)
+    record.pop("next_retry_at", None)
+    target = event.get("target_agent") or event.get("agent_id")
+    # Preserve a newer receipt, including one with authorization awaiting use.
+    if not task or not target or pending_dispatch_failure(
+        state, dict(task, supervisor_retry=None), target, config=config
+    ):
+        return True
+    # Recheck the original dispatch snapshot. Never borrow today's task as
+    # evidence that a stale attempt belonged to the current owner or reviewer.
+    attempt = {
+        "task_id": event.get("task_id"), "queue_event_id": event_id, "agent_id": target,
+        "provider": event.get("provider"), "reason": event.get("reason"),
+        "request_snapshot": event,
+    }
+    if event.get("reason") == REASON_HELPER_CLAIM:
+        original = ((event.get("metadata") or {}).get("task") or {}).get("helper_execution_lease")
+        if not original or original != task.get("helper_execution_lease"):
+            return True
+    if worker_failure_policy._execution_authority_refusal(config, attempt):
+        return True
+    record_task_failure_streak(state, attempt, reason, failure_kind="capacity_retryable", config=config)
+    return True
+
+
 def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
     events = load_event_queue(config)
     if not events:
         return False
     task_map = task_index_from_status(config, load_status(config))
     active_statuses = active_worker_statuses(config)
-    redispatch_statuses = redispatch_candidate_statuses(config)
     queue_events = state.setdefault("queue", {}).setdefault("events", {})
     kept: list[dict[str, Any]] = []
     kept_ids: set[str] = set()
@@ -5584,22 +5461,14 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
             changed = True
             continue
 
-        if (
-            not holders
-            and record.get("status") in {"started", "manual_pending", "retry_backoff", "stalled"}
-            and not model_rotation.has_dispatch_cooldown_wait(record)
-        ):
+        if retire_legacy_queue_retry(config, state, event, record, task_map.get(event.get("task_id"))):
+            changed = True
+            continue
+        if not holders and record.get("status") in {"started", "manual_pending", "stalled"}:
             _reset_queue_record_for_redispatch(record, reason="queue record had no worker holding it")
             changed = True
             kept.append(event)
             kept_ids.add(event_id)
-            continue
-
-        current_task = task_map.get(str(event.get("task_id") or ""))
-        current_status = str(current_task.get("status") or "").lower() if current_task else ""
-
-        if record.get("status") == "failed" and not has_active_worker and current_status in redispatch_statuses:
-            changed = True
             continue
 
         if record.get("status") in {"completed", "failed"} and not has_active_worker:
@@ -5618,8 +5487,20 @@ def prune_event_queue(config: dict[str, Any], state: dict[str, Any]) -> bool:
     return True
 
 
+class BoardTaskIndex(dict[str, dict[str, Any]]):
+    """Tasks by id, with the handoffs that were pending in the same board read.
+
+    A queued handoff has to be judged by the snapshot its task is judged by. An
+    index built any other way has no pending handoffs, so it supports none.
+    """
+
+    pending_handoff_keys: frozenset[str] = frozenset()
+
+
 def task_index_from_status(config: dict[str, Any], status: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return dispatch_ops.task_index_from_status(config, status)
+    index = BoardTaskIndex(dispatch_ops.task_index_from_status(config, status))
+    index.pending_handoff_keys = frozenset(handoff_key(item) for item in pending_handoffs(config, status))
+    return index
 
 
 def current_dispatch_event_key(config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]) -> str | None:
@@ -5662,16 +5543,6 @@ def dispatch_priority_for_task(
 
 def agent_dispatch_loads(config: dict[str, Any], state: dict[str, Any], active_statuses: set[str]) -> dict[str, list[int]]:
     return dispatch_ops.agent_dispatch_loads(config, state, active_statuses)
-
-
-def reassign_unavailable_reviewers(
-    config: dict[str, Any],
-    state: dict[str, Any],
-    status: dict[str, Any],
-    *,
-    provider_report: dict[str, Any] | None = None,
-) -> bool:
-    return dispatch_ops.reassign_unavailable_reviewers(config, state, status, provider_report=provider_report)
 
 
 def is_sidecar_review_of_current_parent(
@@ -5811,13 +5682,53 @@ def worker_matches_current_assignment(
             and owner_notification_block_reason(config, event, task_map) is None
             and launch_protection_refusal(config, task_map.get(event["task_id"]) or {}, event["metadata"]) is None
         )
+    # A live review or handoff run is held by the role its task gives it, not by the
+    # handoff: the run itself settles that as soon as it starts working.
     if has_explicit_reason and not (
         dispatch_reason_role(reason) is not None
+        or is_role_notification(config, reason)
         or worker_is_discussion_planning(worker)
         or worker_is_coordination_dispatch(worker)
     ):
         return False
     return dispatch_ops.worker_matches_current_assignment(config, worker, task_map)
+
+
+def role_notification_execution_event(
+    config: dict[str, Any],
+    event: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Use the existing dispatch contract for a notification that starts role work.
+
+    Both the launch gate and build_request use this envelope. Queue identity and
+    the original handoff remain intact; execution gets the dispatcher's reason,
+    immutable version and read-only instructions, not the generic wake message.
+    """
+    task = task_map.get(str(event.get("task_id") or "")) or {}
+    settings = ready_dispatch_settings(config)
+    status = str(task.get("status") or "").lower()
+    if status in normalized_status_set(settings.get("review_statuses"), ["review"]):
+        reason, observed_fields = REASON_REVIEW_READY, ("review_head", "pre_review_at")
+    elif status in normalized_status_set(settings.get("finalize_statuses"), ["review_approved"]):
+        reason, observed_fields = REASON_OWNED_FINALIZE, ("approved_head",)
+    else:
+        return event
+    target = display_name_for(config, str(event.get("target_agent") or ""))
+    dispatch = build_dispatch_event(task, target, reason, task_map)
+    metadata = dict(event.get("metadata") or {})
+    queued_task = metadata.get("task") or {}
+    # Never fill a missing observed version or pre-review from today's board.
+    dispatch["task"].update({field: queued_task.get(field) for field in observed_fields})
+    metadata.update(task=dispatch["task"], notification_reason=event.get("reason"))
+    return {
+        **event,
+        "event_key": dispatch["key"],
+        "reason": reason,
+        "message": render_wakeup_message(config, dispatch, target),
+        "target_files": dispatch["task"].get("artifacts") or [],
+        "metadata": metadata,
+    }
 
 
 def stale_dispatch_skip_message(
@@ -5831,6 +5742,69 @@ def stale_dispatch_skip_message(
         if block_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {block_reason}"
         return None
+    metadata = event.get("metadata") or {}
+    notification_reason = str(metadata.get("notification_reason") or reason)
+    if is_role_notification(config, notification_reason):
+        # Review/finalize requests retain their originating notification after
+        # conversion. A retry must still answer for that exact pending handoff;
+        # the same roles and SHA cannot lend H2's authority to an H1 snapshot.
+        stale_reason = stale_role_notification_reason(
+            config, {**event, "reason": notification_reason}, task_map,
+            getattr(task_map, "pending_handoff_keys", frozenset()),
+        )
+        if stale_reason:
+            return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {stale_reason}"
+    if is_role_notification(config, reason):
+        stale_reason = None
+        task = task_map.get(str(event.get("task_id") or "")) or {}
+        if not stale_reason:
+            execution = role_notification_execution_event(config, event, task_map)
+            if execution is not event:
+                queued_task = (event.get("metadata") or {}).get("task") or {}
+                schema = config.get("schema") or {}
+                for field, snapshot_field in (
+                    (schema.get("assignee_field", "owner"), "owner"),
+                    (schema.get("reviewer_field", "reviewer"), "reviewer"),
+                ):
+                    if normalize_agent_id(str(queued_task.get(snapshot_field) or "")) != normalize_agent_id(
+                        str(task.get(field) or "")
+                    ):
+                        stale_reason = f"task {field} changed since this notification was queued."
+                        break
+                if not stale_reason:
+                    return stale_dispatch_skip_message(config, execution, task_map)
+        # A pending handoff can outlive its addressee's role. `poll_workers` ends a
+        # run by this same predicate, so starting one it rejects only wakes the
+        # wrong agent.
+        if not stale_reason and not dispatch_ops.worker_matches_current_assignment(
+            config,
+            {"task_id": event.get("task_id"), "logical_agent_id": event.get("target_agent")},
+            task_map,
+        ):
+            stale_reason = "its addressee no longer holds the task in its current status."
+        if stale_reason:
+            return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {stale_reason}"
+        return None
+    dispatched = metadata.get("task") or {}
+    task = task_map.get(str(event.get("task_id") or "")) or {}
+    head_field = {REASON_REVIEW_READY: "review_head", REASON_OWNED_FINALIZE: "approved_head"}.get(reason)
+    if head_field and (head_field in dispatched or metadata.get("notification_reason")):
+        current_head = (
+            (task.get("review_submission") or {}).get("remote_sha")
+            if reason == REASON_REVIEW_READY else task.get("approved_head")
+        )
+        if not dispatched.get(head_field) or dispatched[head_field] != current_head:
+            return f"Skipped stale queued wake event for {event.get('task_id')}: missing or changed {head_field}."
+        # A run is judged by whether a pre-review already existed when it was
+        # dispatched, so it may only start while the one it recorded still holds.
+        if reason == REASON_REVIEW_READY and dispatched.get("pre_review_at") != (
+            runtime_ai_status.current_pre_review(task) or {}
+        ).get("at"):
+            return f"Skipped stale queued wake event for {event.get('task_id')}: its pre-review changed."
+    if reason == REASON_OWNED_FINALIZE and metadata.get("notification_reason"):
+        target = display_name_for(config, str(event.get("target_agent") or ""))
+        if dispatch_ops.dispatch_priority_for_task(config, task, target, task_map=task_map) != 1:
+            return f"Skipped stale queued wake event for {event.get('task_id')}: finalization is not eligible before merge."
     skip_message = dispatch_ops.stale_dispatch_skip_message(config, event, task_map)
     if skip_message:
         return skip_message
@@ -5974,19 +5948,7 @@ def run_once(
     worker_base_cache: dict = {}
     try:
         stage_started = time.monotonic()
-        # Boot reconciliation, as the name says, settles what the PREVIOUS
-        # supervisor process left behind. Running it on every loop made it a
-        # second, permanent worker-settlement path that always ran BEFORE
-        # poll_workers -- and it deliberately has no retry/fallback branch, so it
-        # hard-failed every dead `running`/`stalled` worker before poll_workers
-        # could offer one. That silently disabled the whole `worker_retry` config
-        # (max_attempts, backoff_schedule_seconds, fallback_mode) for the most
-        # common failure there is.
-        #
-        # The two paths are intentionally NOT identical -- see
-        # test_boot_reconciliation_correlates_flushed_receipt_before_missing_process_failure
-        # versus its poll-path sibling, which pin different outcomes on purpose --
-        # so this is a scheduling fix, not a de-duplication.
+        # Settle previous process state once. Normal ticks belong to poll_workers.
         global _BOOT_RECONCILED
         if not _BOOT_RECONCILED:
             changed = reconcile_runtime_on_boot(config, state) or changed
