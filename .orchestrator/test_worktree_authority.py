@@ -2976,7 +2976,8 @@ class SparseDriftRebuildTests(unittest.TestCase):
         (retained,) = self._retained()
         self.assertEqual(
             [event["message"] for event in rebuilt],
-            [f"rebuilt_at_{head[:12]}; the old checkout is kept at {retained}"],
+            # The empty status lock is ignored too: it stays with the old checkout and is counted.
+            [f"rebuilt_at_{head[:12]}; the old checkout is kept at {retained} with 1 ignored file(s): ai-status.json.lock (1)"],
         )
         self.assertEqual(worktree_cleanliness.protected_body_sparse_patterns(), before, "the rule is not relaxed")
         # The old checkout was renamed, not copied or deleted: same directory,
@@ -3002,7 +3003,8 @@ class SparseDriftRebuildTests(unittest.TestCase):
             return real_run(args, *a, **kw)
 
         with mock.patch("subprocess.run", side_effect=recording_run), self._recorded_opens() as opened:
-            refusal, head = worker_workspace._drift_rebuild_refusal(
+            refusal, head, _ignored = worker_workspace._drift_rebuild_refusal(
+                self._config(),
                 self.state,
                 worker_workspace._resolve_worker_lease_target(
                     self._config(),
@@ -3019,11 +3021,14 @@ class SparseDriftRebuildTests(unittest.TestCase):
 
         self.assertIsNone(refusal)
         self.assertEqual(head, self._out(worktree, "rev-parse", "HEAD"))
-        readers = {"status", "diff", "diff-files", "diff-index", "cat-file", "show", "update-index", "add", "grep", "hash-object", "check-ignore"}
+        readers = {"status", "diff", "diff-files", "diff-index", "cat-file", "show", "update-index", "add", "grep", "hash-object"}
         self.assertEqual([c for c in commands if c[:1] == ["git"] and readers & set(c[1:3])], [])
         self.assertTrue(all(b"tests/sources" not in data for data in stdin), stdin)
         inside = [path for path in opened if path.startswith(f"{worktree}/") and not path.startswith(f"{worktree}/.git")]
-        self.assertEqual(inside, [str(worktree / "AI_COLLABORATION_GUIDE.md")], "only the generated guide is compared")
+        # An older lease's seed is known by its recorded hash, the guide by the generator's bytes.
+        self.assertEqual(
+            sorted(inside), [str(worktree / name) for name in (self.BRIEF, "AI_COLLABORATION_GUIDE.md")]
+        )
         self.assertTrue((worktree / self.BODY).is_file(), "the proof itself removes nothing")
 
     BRIEF = ".orchestrator/task-briefs/drift_001.md"
@@ -3038,18 +3043,17 @@ class SparseDriftRebuildTests(unittest.TestCase):
         for name, body in planted.items():
             (worktree / name).parent.mkdir(parents=True, exist_ok=True)
             (worktree / name).write_bytes(body)
-        # The guide is not among the lease's seeds: a second lease finds it in
-        # place and leaves it out.
-        self._lease_recorded(worktree, 1)
-        return [worktree / name for name in planted]
-
-    def _lease_recorded(self, worktree: Path, seconds_after_seed: int) -> None:
-        """The lease names the brief as its seed, at that many whole seconds after the brief's ``ctime``."""
-        changed = (worktree / self.BRIEF).lstat().st_ctime_ns // 1_000_000_000
+        # An older lease, which recorded the hash of the brief it wrote. The
+        # guide is not among its seeds: a second lease finds it in place and
+        # leaves it out.
         self.state["worker_worktrees"]["leases"][self.TASK].update(
             materialized_context_files=[self.BRIEF],
-            last_used_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(changed + seconds_after_seed)),
+            materialized_source_manifest=[
+                {"relative_path": self.BRIEF, "sha256": hashlib.sha256(planted[self.BRIEF]).hexdigest()}
+            ],
         )
+        self.state["worker_worktrees"]["leases"][self.TASK].pop("materialized_file_metadata", None)
+        return [worktree / name for name in planted]
 
     def _refused_case(self, refusal: str, plant) -> None:
         worktree = self._pushed_task_checkout()
@@ -3086,63 +3090,6 @@ class SparseDriftRebuildTests(unittest.TestCase):
             "tracked file README.md cannot be proven unchanged without reading it",
             lambda worktree: os.utime(worktree / "README.md"),
         )
-
-    def test_ignored_local_data_keeps_the_checkout_byte_for_byte(self) -> None:
-        worktree = self._pushed_task_checkout()
-        reproducible = self._plant_reproducible(worktree)
-        self._drift(worktree)
-        only_copies = {
-            ".odp_data/product.sqlite3": b"SQLite format 3\0only copy",
-            ".odp_data/exports/run.json": b'{"only": "copy"}',
-            "pkg/local.sqlite3": b"SQLite format 3\0another only copy",
-            ".env": b"LOCAL=1\n",
-            # A name a tool would use, for a source HEAD tracks, is still no proof of the bytes.
-            "pkg/__pycache__/mod.cpython-312.pyc": b"only copy under a bytecode name",
-            "pkg/__pycache__/mod.cpython-312-pytest-9.1.1.pyc": b"only copy under a pytest name",
-            ".pytest_cache/v/cache/lastfailed": b"only copy under a pytest cache name",
-            ".pytest_cache/README.md": b"only copy",
-            ".ruff_cache/0.9.0/1234567890": b"only copy under a ruff cache name",
-            "pkg/__pycache__/notes.txt": b"notes",
-            ".orchestrator/evidence/receipt.json.lock": b"",
-            ".orchestrator/worker.lock": b"held content",
-        }
-        for name, body in only_copies.items():
-            with self.subTest(name):
-                path = worktree / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(body)
-                before = path.lstat()
-                asked, ok, message = self._lease()
-                self._assert_kept(worktree, f"rebuild_refused: untracked content {name}", asked, ok, message)
-                self.assertEqual(path.read_bytes(), body)
-                self.assertEqual((path.lstat().st_ino, path.lstat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
-                path.unlink()
-        self.assertTrue(all(path.is_file() for path in reproducible))
-        # With every only copy gone, the seeds alone do not hold the rebuild up.
-        asked, ok, message = self._lease()
-        self.assertIsNone(asked)
-        self.assertTrue(ok, message)
-        self.assertIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
-
-    def test_seed_is_proven_only_by_a_change_in_a_second_before_the_lease(self) -> None:
-        worktree = self._pushed_task_checkout()
-        self._plant_reproducible(worktree)
-        self._drift(worktree)
-        brief = worktree / self.BRIEF
-        # Rewritten by the worker: the lease time alone has to tell.
-        brief.write_bytes(b"# only copy of my notes\n")
-        for offset, position in ((0, "in the lease's own second"), (-1, "a second after the lease")):
-            with self.subTest(position):
-                self._lease_recorded(worktree, offset)
-                asked, ok, message = self._lease()
-                self._assert_kept(worktree, f"untracked content {self.BRIEF}", asked, ok, message)
-                self.assertEqual(brief.read_bytes(), b"# only copy of my notes\n")
-        with self.subTest("a second before the lease"):
-            self._lease_recorded(worktree, 1)
-            asked, ok, message = self._lease()
-            self.assertIsNone(asked)
-            self.assertTrue(ok, message)
-            self.assertIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
 
     def test_hard_linked_collaboration_guide_is_refused_unopened(self) -> None:
         worktree = self._pushed_task_checkout()
@@ -3225,12 +3172,19 @@ class SparseDriftRebuildTests(unittest.TestCase):
 
         self._refused_case("untracked content AI_COLLABORATION_GUIDE.md", edited_guide)
 
-    def test_symlink_under_a_cache_name_keeps_the_checkout(self) -> None:
-        def plant(worktree: Path) -> None:
-            (worktree / "pkg" / "__pycache__").mkdir()
-            (worktree / "pkg" / "__pycache__" / "mod.cpython-312.pyc").symlink_to("elsewhere")
+    def test_unignored_symlink_or_lock_with_content_keeps_the_checkout(self) -> None:
+        for name in ("pkg/mod.cpython-312.pyc", ".orchestrator/worker.lock"):
+            with self.subTest(name):
+                self.setUp()
 
-        self._refused_case("untracked content pkg/__pycache__/mod.cpython-312.pyc", plant)
+                def plant(worktree: Path, name=name) -> None:
+                    (worktree / name).parent.mkdir(parents=True, exist_ok=True)
+                    if name.endswith(".lock"):
+                        (worktree / name).write_bytes(b"held content")
+                    else:
+                        (worktree / name).symlink_to("elsewhere")
+
+                self._refused_case(f"untracked content {name}", plant)
 
     def test_directory_git_cannot_list_keeps_the_checkout(self) -> None:
         if os.geteuid() == 0:
@@ -3588,7 +3542,9 @@ class SparseDriftRebuildTests(unittest.TestCase):
                 self.assertIn("rebuild_failed", message or "")
                 (retained,) = self._retained()
                 # Both are named, and both are whole.
-                self.assertIn(f"the old checkout is at {retained} and could not be moved back", message or "")
+                self.assertIn(
+                    f"the old checkout is at {retained}, detached at {head}, and could not be moved back", message or ""
+                )
                 self.assertIn(f"{worktree} is held by something this attempt did not create", message or "")
                 self.assertTrue(worktree.is_dir())
                 if race is not empty_directory_beside_a_taken_branch:
@@ -3786,7 +3742,7 @@ class SparseDriftRebuildTests(unittest.TestCase):
         for readable in range(4):
             with self.subTest(readable_queries_after_the_race=readable):
                 since: list[int] = []
-                calls, registry = self._registry(lambda n, r=readable: bool(since) and n > since[0] + r)
+                calls, registry = self._registry(lambda n, r=readable, s=since: bool(s) and n > s[0] + r)
 
                 def race(calls=calls, since=since) -> None:
                     self._git(self.checkout, "worktree", "add", str(theirs), self.BRANCH)
@@ -4099,6 +4055,16 @@ class SparseDriftRebuildTests(unittest.TestCase):
                 self._assert_kept(worktree, f"rebuild_refused: {refusal}", asked, ok, message)
                 self.assertNotIn(str(path), opened)
                 path.unlink()
+        with self.subTest("a nested repository under an ignored directory"):
+            nested = worktree / ".odp_data" / "vendor"
+            self._git(worktree, "init", "-q", str(nested))
+            (nested / "tests" / "sources").mkdir(parents=True)
+            (nested / "tests" / "sources" / "case.txt").write_bytes(b"synthetic\n")
+            asked, ok, message = self._lease()
+            self._assert_kept(
+                worktree, "rebuild_refused: nested repository .odp_data/vendor/ is not listed", asked, ok, message
+            )
+            shutil.rmtree(nested)
         with self.subTest("the ignore rules themselves are protected"):
             self.record_fields = {"protected_paths": [".gitignore"]}
             asked, ok, message = self._lease()

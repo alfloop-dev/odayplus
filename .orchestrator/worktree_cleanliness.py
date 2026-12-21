@@ -21,6 +21,7 @@ import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 # --- task-scoped protected paths -------------------------------------------
 #
@@ -457,52 +458,106 @@ def _stat_matches_index(metadata: os.stat_result, mode: str, recorded: dict[str,
 #: The lock beside the status file (``scripts/ai_status.py``) and the runtime locks in ``.orchestrator/``.
 _RUNTIME_LOCK_NAME = re.compile(r"ai-status\.json\.lock|\.orchestrator/[^/]+\.lock")
 
+#: The ``lstat`` fields a lease records for each seed it wrote (``seed_file_metadata``).
+_SEED_STAT_FIELDS = ("st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
 
-def _reproducible_untracked_entry(
+
+def seed_file_metadata(metadata: os.stat_result) -> dict[str, int]:
+    """What a lease records of one seed file it just wrote, to know it again unread."""
+    return {field.removeprefix("st_"): int(getattr(metadata, field)) for field in _SEED_STAT_FIELDS}
+
+
+def _seed_entry_proven(
     root: Path,
     path: str,
-    seeds: frozenset[str],
-    seeded_at: float | None,
+    metadata: os.stat_result,
+    records: Mapping[str, object] | None,
+    hashes: Mapping[str, str],
     generated: Mapping[str, bytes],
-    protected_paths: tuple[str, ...],
 ) -> bool:
-    """Whether this untracked file is proven to be what the orchestrator itself wrote, or empty.
+    """Whether this untracked file is still exactly what the orchestrator wrote there.
 
-    Neither a name nor being ignored proves anything: ``.gitignore`` also names
-    the only copy of local data (``.odp_data/``, ``*.sqlite3``, ``.env``), and
-    any bytes at all can sit under a bytecode or tool-cache name.  So caches
-    count as unproven content, and an entry passes only on one of these grounds:
-
-    * orchestrator seed -- exactly a path the lease recorded writing, last
-      changed (``ctime``, which no writer can set back) in a second before the
-      lease's.  The lease time has whole seconds, so a change in that same
-      second may have come after it and is unproven;
-    * generated file -- a name whose exact bytes the orchestrator generates
-      itself, holding those bytes.  A lease records such a file only when it
-      first writes it, so every checkout leased twice carries an unrecorded one;
-    * runtime lock -- a known lock name whose size is zero: there is no content.
-
-    Whatever the ground, the entry must first be a regular file of its own:
-    ``is_safe_context_destination`` refuses a protected path, a symlink on the
-    way and a hard link, from the name and ``lstat`` alone.  Only then may a
-    generated file, the one kind opened here, be read.
+    * A lease that records seed metadata names the file with the ``lstat`` it
+      had once written: inode, size, mtime and ctime, to the nanosecond.  Any
+      later write changes ctime, which no writer can set back, so a rewrite
+      in the lease's own second is told apart without reading a byte.  Such a
+      lease proves its seeds this way only: a seed it did not record is unproven.
+    * An older lease recorded only the hash of each seed it wrote
+      (``materialized_source_manifest``); the file must still hash to it.
+    * A generated file holds exactly the bytes the orchestrator generates.
     """
-    if not is_safe_context_destination(root, path, protected_paths):
-        return False
+    if records is not None and path in records:
+        recorded = records[path]
+        return isinstance(recorded, Mapping) and all(
+            recorded.get(field.removeprefix("st_")) == getattr(metadata, field) for field in _SEED_STAT_FIELDS
+        )
     try:
-        metadata = (root / path).lstat()
+        if records is None and path in hashes:
+            return hashlib.sha256((root / path).read_bytes()).hexdigest() == hashes[path]
+        if path in generated:
+            return metadata.st_size == len(generated[path]) and (root / path).read_bytes() == generated[path]
     except OSError:
         return False
-    if not stat.S_ISREG(metadata.st_mode):
-        return False
-    if path in seeds and seeded_at is not None and metadata.st_ctime_ns // 1_000_000_000 < int(seeded_at):
-        return True
-    if path in generated:
-        try:
-            return metadata.st_size == len(generated[path]) and (root / path).read_bytes() == generated[path]
-        except OSError:
-            return False
-    return bool(_RUNTIME_LOCK_NAME.fullmatch(path)) and metadata.st_size == 0
+    return False
+
+
+def _ignored_untracked_entries(
+    root: Path,
+    paths: Iterable[str],
+    tracked: Iterable[str],
+    unreadable_rules,
+) -> tuple[str | None, dict[str, str]]:
+    """``(refusal, {path: the ignored entry it lies in})`` for untracked ``paths``.
+
+    Git's own answer (``check-ignore``), asked one directory level at a time
+    from the top, so a directory Git ignores is one answer for everything in
+    it and the ignore files inside it are never opened.  Before Git may open
+    the ``.gitignore`` of a directory, ``unreadable_rules`` judges that name;
+    one that may not be read refuses the whole question.
+    """
+    tracked = set(tracked)
+    pending = sorted(set(paths))
+    found: dict[str, str] = {}
+    depth = 0
+    while pending:
+        depth += 1
+        level = sorted({"/".join(path.split("/")[:depth]) for path in pending})
+        for directory in sorted({name.rpartition("/")[0] for name in level}):
+            rules = f"{directory}/.gitignore" if directory else ".gitignore"
+            if (rules in tracked or os.path.lexists(root / rules)) and unreadable_rules(rules):
+                return f"rebuild_refused: ignore rules {rules} may not be read", {}
+        proc = _git_metadata_input(root, b"\0".join(os.fsencode(name) for name in level) + b"\0")
+        if proc is None or proc.returncode not in {0, 1}:
+            return "rebuild_refused: unreadable_metadata: ignore rules", {}
+        ignored = {os.fsdecode(name) for name in proc.stdout.split(b"\0") if name}
+        remaining = []
+        for path in pending:
+            entry = "/".join(path.split("/")[:depth])
+            if entry in ignored:
+                found[path] = entry
+            elif entry != path:
+                remaining.append(path)
+        pending = remaining
+    return None, found
+
+
+def _git_metadata_input(cwd: Path, names: bytes) -> subprocess.CompletedProcess[bytes] | None:
+    """Which of these NUL-separated names Git ignores; it opens ignore files only, never the names."""
+    try:
+        return subprocess.run(
+            ["git", "check-ignore", "--no-index", "--stdin", "-z"], cwd=cwd, input=names, capture_output=True, check=False
+        )
+    except (OSError, ValueError):
+        return None
+
+
+class DriftedCheckoutProof(NamedTuple):
+    """``drifted_checkout_loss_refusal``'s answer."""
+
+    refusal: str | None
+    head: str | None = None
+    #: Each entry Git ignores, with how many files it holds; they go with the old checkout.
+    ignored: dict[str, int] = {}
 
 
 def drifted_checkout_loss_refusal(
@@ -510,20 +565,22 @@ def drifted_checkout_loss_refusal(
     branch: str,
     *,
     materialized_paths: Iterable[object] | None = None,
-    materialized_at: float | None = None,
+    seed_records: Mapping[str, object] | None = None,
+    seed_hashes: Mapping[str, str] | None = None,
     generated: Mapping[str, bytes] | None = None,
     prefixes: Iterable[str] | None = None,
     protected_paths: tuple[str, ...] = (),
     frozen_paths: tuple[str, ...] = (),
-) -> tuple[str | None, str | None]:
-    """Why replacing this checkout could lose work, or ``(None, HEAD)`` when it cannot.
+) -> DriftedCheckoutProof:
+    """Why replacing this checkout could lose work, or the HEAD it may be replaced at.
 
     Asked only of a checkout refused with ``SPARSE_PATTERN_DRIFT``: its sparse
     patterns are no longer the domain's, so status, diff and every other
     reader that may hash a working file stay off it.  Everything here is
     metadata -- refs, the index with its recorded ``lstat`` data, tree
-    objects, untracked names (and the bytes of a file named in ``generated``,
-    which the orchestrator itself wrote) -- and the answer is "nothing to lose" only when
+    objects, untracked names and the ignore rules outside every protected
+    name (and the bytes of an orchestrator seed or generated file, never of a
+    tracked or protected one) -- and the answer is "nothing to lose" only when
     every question has a positive answer:
 
     * HEAD is attached to ``branch``, and the branch is exactly the commit
@@ -534,12 +591,15 @@ def drifted_checkout_loss_refusal(
       ``lstat`` equals what the index recorded and is not racily clean.  A
       mismatch refuses, inside the domain or out: settling it would take
       reading the file, and no tracked file is opened here;
-    * every untracked entry is reproducible on a ground
-      ``_reproducible_untracked_entry`` names, ignored or not.  An untracked
-      entry of the domain or of the task's own ``protected_paths`` refuses,
-      whatever its name.  ``materialized_at`` is when the lease recorded
-      its seeds (epoch seconds); without it no seed is proven.  ``generated``
-      maps a path to the exact bytes the orchestrator generates for it.
+    * no untracked entry, ignored or not, is of the domain or of the task's
+      own ``protected_paths``;
+    * every untracked entry the orchestrator writes -- a seed the lease names
+      (``materialized_paths`` or ``seed_records``) or a ``generated`` file --
+      is still what it wrote (``_seed_entry_proven``);
+    * every other untracked entry is ignored by Git, or an empty runtime lock.
+      Nothing is discarded: the replaced checkout is kept whole, so what Git
+      ignores goes with it and is reported in ``ignored``.  What Git does not
+      ignore is a file somebody meant to keep, and refuses.
 
     Anything unreadable refuses with the question that could not be answered.
     """
@@ -551,39 +611,39 @@ def drifted_checkout_loss_refusal(
 
     attached = _git_metadata(root, "symbolic-ref", "--quiet", "HEAD")
     if attached is None or attached.returncode != 0:
-        return "rebuild_refused: HEAD is not attached to a branch", None
+        return DriftedCheckoutProof("rebuild_refused: HEAD is not attached to a branch")
     if attached.stdout.decode("utf-8", "replace").strip() != f"refs/heads/{branch}":
-        return f"rebuild_refused: HEAD is not attached to {branch}", None
+        return DriftedCheckoutProof(f"rebuild_refused: HEAD is not attached to {branch}")
     heads: dict[str, str | None] = {}
     for label, ref in (("HEAD", "HEAD"), ("branch", f"refs/heads/{branch}"), ("pushed", f"refs/remotes/origin/{branch}")):
         proc = _git_metadata(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
         if proc is None or proc.returncode not in {0, 1}:
-            return f"rebuild_refused: unreadable_metadata: {ref}", None
+            return DriftedCheckoutProof(f"rebuild_refused: unreadable_metadata: {ref}")
         heads[label] = proc.stdout.decode("ascii", "replace").strip() if proc.returncode == 0 else None
     head = heads["HEAD"]
     if not head or heads["branch"] != head:
-        return f"rebuild_refused: {branch} does not resolve to HEAD", None
+        return DriftedCheckoutProof(f"rebuild_refused: {branch} does not resolve to HEAD")
     if heads["pushed"] is None:
-        return f"rebuild_refused: {branch} at {head} has never been pushed (no origin/{branch})", None
+        return DriftedCheckoutProof(f"rebuild_refused: {branch} at {head} has never been pushed (no origin/{branch})")
     if heads["pushed"] != head:
-        return f"rebuild_refused: local {branch} {head} is not the pushed origin/{branch} {heads['pushed']}", None
+        return DriftedCheckoutProof(f"rebuild_refused: local {branch} {head} is not the pushed origin/{branch} {heads['pushed']}")
 
     index_path = _git_metadata_path(root, "rev-parse", "--git-path", "index")
     lock_path = _git_metadata_path(root, "rev-parse", "--git-path", "index.lock")
     if index_path is None or lock_path is None:
-        return "rebuild_refused: unreadable_metadata: index location", None
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: index location")
     if os.path.lexists(lock_path):
-        return "rebuild_refused: the index is locked by another Git process", None
+        return DriftedCheckoutProof("rebuild_refused: the index is locked by another Git process")
     try:
         index_mtime_ns = index_path.stat().st_mtime_ns
     except OSError:
-        return "rebuild_refused: unreadable_metadata: index", None
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: index")
     indexed = _index_entries_with_stat(root)
     if indexed is None:
-        return "rebuild_refused: unreadable_metadata: index", None
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: index")
     tree = _git_metadata(root, "ls-tree", "-r", "-z", "--full-tree", head)
     if tree is None or tree.returncode != 0:
-        return "rebuild_refused: unreadable_metadata: HEAD tree", None
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: HEAD tree")
     tracked: dict[str, tuple[str, str]] = {}
     for record in tree.stdout.split(b"\0"):
         if not record:
@@ -591,55 +651,87 @@ def drifted_checkout_loss_refusal(
         meta, _, name = record.partition(b"\t")
         fields = meta.decode("ascii", "replace").split()
         if len(fields) != 3:
-            return "rebuild_refused: unreadable_metadata: HEAD tree", None
+            return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: HEAD tree")
         tracked[os.fsdecode(name)] = (fields[0], fields[2])
 
     seen: set[str] = set()
     for tag, mode, object_id, stage, path, recorded in indexed:
         if stage != "0":
-            return f"rebuild_refused: {path} is unmerged in the index", None
+            return DriftedCheckoutProof(f"rebuild_refused: {path} is unmerged in the index")
         if tag not in {"H", "S"}:
-            return f"rebuild_refused: {path} carries index flag {tag!r}; its state is not proven by metadata", None
+            return DriftedCheckoutProof(f"rebuild_refused: {path} carries index flag {tag!r}; its state is not proven by metadata")
         if mode == "160000":
-            return f"rebuild_refused: {path} is a submodule; its checkout is not proven by metadata", None
+            return DriftedCheckoutProof(f"rebuild_refused: {path} is a submodule; its checkout is not proven by metadata")
         if tracked.get(path) != (mode, object_id):
-            return f"rebuild_refused: uncommitted index change at {path}", None
+            return DriftedCheckoutProof(f"rebuild_refused: uncommitted index change at {path}")
         seen.add(path)
         try:
             metadata = (root / path).lstat()
         except (FileNotFoundError, NotADirectoryError):
             if tag == "S":
                 continue
-            return f"rebuild_refused: tracked {path} is missing from the checkout", None
+            return DriftedCheckoutProof(f"rebuild_refused: tracked {path} is missing from the checkout")
         except OSError:
-            return f"rebuild_refused: unreadable_metadata: worktree {path}", None
+            return DriftedCheckoutProof(f"rebuild_refused: unreadable_metadata: worktree {path}")
         if tag == "S":
-            return f"rebuild_refused: skip-worktree {path} is present on disk", None
+            return DriftedCheckoutProof(f"rebuild_refused: skip-worktree {path} is present on disk")
         if _stat_matches_index(metadata, mode, recorded, index_mtime_ns):
             continue
         kind = "protected body" if in_domain(path) else "tracked file"
-        return f"rebuild_refused: {kind} {path} cannot be proven unchanged without reading it", None
+        return DriftedCheckoutProof(f"rebuild_refused: {kind} {path} cannot be proven unchanged without reading it")
     if set(tracked) - seen:
-        return f"rebuild_refused: uncommitted removal of {sorted(set(tracked) - seen)[0]}", None
+        return DriftedCheckoutProof(f"rebuild_refused: uncommitted removal of {sorted(set(tracked) - seen)[0]}")
 
     # No --exclude-standard: listing opens no ignore file at all, and every
     # name is listed, so a domain entry inside an untracked directory is seen.
     others = _git_metadata(root, "ls-files", "-z", "--others")
     # Git only warns about a directory it cannot list, so a warning is an unread answer.
     if others is None or others.returncode != 0 or others.stderr:
-        return "rebuild_refused: unreadable_metadata: untracked entries", None
-    seeds = normalize_materialized_paths(materialized_paths)
-    for record in others.stdout.split(b"\0"):
-        if not record:
-            continue
-        path = os.fsdecode(record)
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: untracked entries")
+    untracked = [os.fsdecode(record) for record in others.stdout.split(b"\0") if record]
+    for path in untracked:
+        if path.endswith("/"):
+            # A repository of its own: Git lists none of its names, so none can be judged.
+            return DriftedCheckoutProof(f"rebuild_refused: nested repository {path} is not listed name by name")
         if in_domain(path):
-            return f"rebuild_refused: untracked protected-domain entry {path}", None
+            return DriftedCheckoutProof(f"rebuild_refused: untracked protected-domain entry {path}")
         if protected_path_conflict(path, protected_paths):
-            return f"rebuild_refused: untracked protected entry {path}", None
-        if not _reproducible_untracked_entry(root, path, seeds, materialized_at, generated or {}, protected_paths):
-            return f"rebuild_refused: untracked content {path}", None
-    return None, head
+            return DriftedCheckoutProof(f"rebuild_refused: untracked protected entry {path}")
+    seeds = normalize_materialized_paths(materialized_paths) | normalize_materialized_paths(seed_records or ())
+    generated = generated or {}
+    written = [path for path in untracked if path in seeds or path in generated]
+    refusal, ignored = _ignored_untracked_entries(
+        root,
+        [path for path in untracked if path not in written],
+        tracked,
+        lambda rules: in_domain(rules)
+        or bool(protected_path_conflict(rules, protected_paths))
+        or (os.path.lexists(root / rules) and rules not in tracked and not is_safe_context_destination(root, rules)),
+    )
+    if refusal:
+        return DriftedCheckoutProof(refusal)
+    for path in untracked:
+        if path in ignored:
+            continue
+        # A regular file of its own first: ``is_safe_context_destination``
+        # refuses a symlink on the way and a hard link from ``lstat`` alone,
+        # before any seed is opened.
+        try:
+            metadata = (root / path).lstat() if is_safe_context_destination(root, path, protected_paths) else None
+        except OSError:
+            metadata = None
+        if metadata is None or not stat.S_ISREG(metadata.st_mode):
+            proven = False
+        elif path in written:
+            proven = _seed_entry_proven(root, path, metadata, seed_records, seed_hashes or {}, generated)
+        else:
+            proven = bool(_RUNTIME_LOCK_NAME.fullmatch(path)) and metadata.st_size == 0
+        if not proven:
+            return DriftedCheckoutProof(f"rebuild_refused: untracked content {path}")
+    counts: dict[str, int] = {}
+    for entry in ignored.values():
+        counts[entry] = counts.get(entry, 0) + 1
+    return DriftedCheckoutProof(None, head, dict(sorted(counts.items())))
 
 
 @dataclass(frozen=True)
