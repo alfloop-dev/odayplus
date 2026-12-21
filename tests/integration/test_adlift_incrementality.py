@@ -2930,6 +2930,10 @@ def test_placebo_test_passes_parallel_pre_period_and_blocks_pre_period_shock() -
     assert shock_report.recommendation is Recommendation.INCONCLUSIVE
 
 
+# A reader both owners already admit; the refusals have their own tests below.
+_OWNER_READS = {"authorize_adlift": lambda: True, "authorize_intervention": lambda _case: True}
+
+
 def test_growth_action_maps_to_persisted_adlift_report_job_sweep_idempotency_and_tenant_scope(
     monkeypatch,
 ) -> None:
@@ -2945,7 +2949,7 @@ def test_growth_action_maps_to_persisted_adlift_report_job_sweep_idempotency_and
     adlift_hdr = {**ADLIFT_HEADERS, "x-tenant-id": tenant}
     growth_hdr = {
         "X-Subject-Id": "growth-operator",
-        "X-Roles": "operations_manager",
+        "X-Roles": "operations_manager,marketing_manager",
         "X-Tenant-Id": tenant,
     }
     other_hdr = {**growth_hdr, "X-Tenant-Id": other_tenant}
@@ -3023,6 +3027,17 @@ def test_growth_action_maps_to_persisted_adlift_report_job_sweep_idempotency_and
     assert adlift_data["maturityStatus"] == "IMMATURE"
     assert adlift_data["observationMature"] is False
     assert detail_immature.json()["closeoutGate"]["canClose"] is False
+
+    # The same action read with a Growth grant only: this unbound receipt still
+    # belongs to AdLift, whose own GET refuses the same person.
+    ops_only = {**growth_hdr, "X-Subject-Id": "growth-only", "X-Roles": "operations_manager"}
+    assert client.get(f"/adlift/incrementality-jobs/{job_id}", headers=ops_only).status_code == 403
+    refused = client.get(f"/api/v1/operator/growth/actions/{action_id}", headers=ops_only)
+    assert refused.status_code == 200 and report_id not in refused.text, refused.text
+    assert refused.json()["adlift"]["accessDeniedReasons"] == ["adlift_view_denied"]
+    assert refused.json()["adlift"]["status"] == "UNAVAILABLE"
+    assert "incrementalRevenue" not in refused.json()["adlift"]
+    assert refused.json()["closeoutGate"]["canClose"] is False
     monkeypatch.setattr(growth_module, "datetime", datetime)
 
     # 5. Immature observation sweep keeps case pending; mature sweep processes it cleanly.
@@ -3092,6 +3107,7 @@ def test_growth_action_maps_to_persisted_adlift_report_job_sweep_idempotency_and
             actor_name="other-operator",
             tenant_id=other_tenant,
             idempotency_key="growth-link-other-tenant",
+            adlift_context=_OWNER_READS,
         )
     other_readback = enrich_action_with_adlift(
         {
@@ -3105,6 +3121,7 @@ def test_growth_action_maps_to_persisted_adlift_report_job_sweep_idempotency_and
         job_queue=app.state.job_queue,
         intervention_workflow=workflow,
         tenant_id=other_tenant,
+        **_OWNER_READS,
     )
     assert other_readback["adlift"]["status"] == "UNAVAILABLE"
     assert other_readback["adlift"]["reportId"] is None
@@ -3141,64 +3158,110 @@ def test_growth_action_maps_to_persisted_adlift_report_job_sweep_idempotency_and
     assert nc_detail.json()["closeoutGate"]["canClose"] is False
 
 
-def test_legacy_origin_dev_pickled_report_and_job_readback_and_replay(tmp_path, monkeypatch) -> None:
-    """Reports and bound jobs saved in origin/dev's pickle schema still read back and replay."""
-    import json
+@contextmanager
+def _origin_dev_content(monkeypatch):
+    """Serialize reports as origin/dev did, before matching diagnostics existed."""
+    from modules.adlift.domain.incrementality import (
+        CONTEXTUAL_MATCHED_CONTROL_FIELDS,
+        CONTEXTUAL_MATCHING_REPORT_FIELDS,
+        IncrementalityReport,
+        MatchedControl,
+    )
+
+    def without(original, fields):
+        return lambda self: {k: v for k, v in original(self).items() if k not in fields}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MatchedControl, "to_readback",
+            without(MatchedControl.to_readback, CONTEXTUAL_MATCHED_CONTROL_FIELDS))
+        patch.setattr(IncrementalityReport, "to_readback",
+            without(IncrementalityReport.to_readback, CONTEXTUAL_MATCHING_REPORT_FIELDS))
+        yield
+
+
+def _strip_to_origin_dev_pickles(c, campaign):
+    """Leave the stored reports exactly as an origin/dev process pickled them."""
     from dataclasses import replace
 
     from modules.adlift.domain.incrementality import (
-        CONTEXTUAL_MATCHED_CONTROL_FIELDS as _CONTEXTUAL_MATCHED_CONTROL_KEYS,
+        CONTEXTUAL_MATCHED_CONTROL_FIELDS,
+        CONTEXTUAL_MATCHING_REPORT_FIELDS,
     )
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    repository = c.bundle.adlift_repository
+    stored = repository.history(campaign["campaign_id"])
+    for report in stored:
+        for item, fields in ((report, CONTEXTUAL_MATCHING_REPORT_FIELDS),
+                *((match, CONTEXTUAL_MATCHED_CONTROL_FIELDS) for match in report.matched_controls)):
+            for name in fields:
+                item.__dict__.pop(name, None)
+        repository._store.append_version(repository._C, report.report_id, report, group_key=report.campaign_id)
+    tenant_repo = c.bundle.adlift_campaign_repository.for_tenant(native_api.TENANT)
+    ready, version = tenant_repo.readiness(campaign["campaign_id"], campaign["revision"])
+    [first] = [report for report in stored if report.report_id == ready.report.report_id]
+    tenant_repo.save_readiness(replace(ready, report=first), expected=version)
+
+
+def _native_workflow(c):
+    from modules.intervention.application.workflow import InterventionWorkflow
+
+    return InterventionWorkflow(repository=c.bundle.intervention_repository, audit_log=c.bundle.audit_log,
+        label_hooks=[c.bundle.intervention_label_registry], campaign_budget_authority=c.authority)
+
+
+def test_outcome_collected_before_the_upgrade_is_still_evaluated_by_the_sweep(tmp_path, monkeypatch) -> None:
+    """An origin/dev outcome waiting for maturity keeps the source digest it was collected with."""
+    import hashlib
+    import json
+
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    path = tmp_path / "collected-before-upgrade.sqlite3"
+    with native_api.case(path, monkeypatch) as c, _origin_dev_content(monkeypatch):
+        campaign, native = native_api.initialize_authority(c)
+        _execute_native(c, native)
+        job = native_api.analyze(c, campaign, key="dev-outcome", changes={"observations": _native_panel(campaign)})
+        assert job.status_code == 202 and "matching_mode" not in job.json()["reports"][0], job.text
+        _strip_to_origin_dev_pickles(c, campaign)
+
+    with native_api.case(path, monkeypatch, seed=False) as c:
+        collected = c.bundle.intervention_repository.get(native)
+        report = c.bundle.adlift_repository.history(campaign["campaign_id"])[-1]
+        assert report.predates_matching_diagnostics
+        assert collected.status.value == "OBSERVING" and collected.outcome.report_id == report.report_id
+        assert collected.outcome.source_record_sha256 == hashlib.sha256(json.dumps(job.json()["reports"][0],
+            sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        sweep = run_observation_sweep(_native_workflow(c), job_id="after-upgrade", auto_evaluate=True,
+            now=datetime(2026, 6, 1, tzinfo=UTC), tenant_id=native_api.TENANT)
+        assert sweep.evaluated_ids == (native,) and not sweep.skip_reasons, sweep.to_dict()
+        settled = c.bundle.intervention_repository.get(native)
+        assert settled.status.value == "COMPLETED" and settled.outcome == collected.outcome
+
+
+def test_legacy_origin_dev_pickled_report_and_job_readback_and_replay(tmp_path, monkeypatch) -> None:
+    """Reports and bound jobs saved in origin/dev's pickle schema still read back and replay."""
+    import json
+
     from modules.adlift.domain.incrementality import (
-        CONTEXTUAL_MATCHING_REPORT_FIELDS as _CONTEXTUAL_MATCHING_REPORT_KEYS,
+        CONTEXTUAL_MATCHED_CONTROL_FIELDS,
+        CONTEXTUAL_MATCHING_REPORT_FIELDS,
     )
-    from modules.adlift.domain.incrementality import IncrementalityReport, MatchedControl
     from modules.opsboard.application.growth import _closeout_gate, enrich_action_with_adlift
     from tests.integration import test_adlift_campaign_budget_authority as native_api
 
     path, headers = tmp_path / "legacy-dev-pickle.sqlite3", native_api._headers
     with native_api.case(path, monkeypatch) as c:
         campaign = native_api.create(c, stores=(native_api.STORE,))
-        orig_to_dict = IncrementalityReport.to_dict
-        orig_mc_to_dict = MatchedControl.to_dict
-
-        def dev_mc_to_dict(self):
-            return {k: v for k, v in orig_mc_to_dict(self).items() if k not in _CONTEXTUAL_MATCHED_CONTROL_KEYS}
-
-        def dev_report_to_dict(self):
-            payload = {k: v for k, v in orig_to_dict(self).items() if k not in _CONTEXTUAL_MATCHING_REPORT_KEYS}
-            payload["matched_controls"] = [dev_mc_to_dict(m) for m in self.matched_controls]
-            return payload
-
-        with monkeypatch.context() as patch:
-            patch.setattr(MatchedControl, "to_dict", dev_mc_to_dict)
-            patch.setattr(IncrementalityReport, "to_dict", dev_report_to_dict)
+        with _origin_dev_content(monkeypatch):
             first = native_api.analyze(c, campaign)
         assert first.status_code == 202, first.text
         report_id = first.json()["reports"][0]["report_id"]
         job_id = first.json()["job_id"]
         assert "matching_window" not in first.json()["reports"][0]
         assert "feature_distances" not in first.json()["reports"][0]["matched_controls"][0]
-
-        # Strip the newly added attributes from the stored pickled instances so
-        # they match an exact origin/dev pickle loaded into this new release.
-        stored_report = c.bundle.adlift_repository.history(campaign["campaign_id"])[0]
-        for key in _CONTEXTUAL_MATCHING_REPORT_KEYS:
-            stored_report.__dict__.pop(key, None)
-        for mc in stored_report.matched_controls:
-            for key in _CONTEXTUAL_MATCHED_CONTROL_KEYS:
-                mc.__dict__.pop(key, None)
-        c.bundle.adlift_repository._store.append_version(
-            c.bundle.adlift_repository._C,
-            stored_report.report_id,
-            stored_report,
-            group_key=stored_report.campaign_id,
-        )
-        # Overwrite the exact readiness doc row with the stripped pickle too.
-        tenant_repo = c.bundle.adlift_campaign_repository.for_tenant(native_api.TENANT)
-        ready, version = tenant_repo.readiness(campaign["campaign_id"], campaign["revision"])
-        stripped_ready = replace(ready, report=stored_report)
-        tenant_repo.save_readiness(stripped_ready, expected=version)
+        _strip_to_origin_dev_pickles(c, campaign)
 
     # Re-open with a fresh process-like bundle on the same SQLite file.
     with native_api.case(path, monkeypatch, seed=False) as c:
@@ -3226,11 +3289,11 @@ def test_legacy_origin_dev_pickled_report_and_job_readback_and_replay(tmp_path, 
             assert {k: item[k] for k in recorded if k != "matched_controls"} == {
                 k: v for k, v in recorded.items() if k != "matched_controls"}
             assert {k: item[k] for k in item if k not in recorded} == {
-                **dict.fromkeys(_CONTEXTUAL_MATCHING_REPORT_KEYS), "uncertainty_reasons": [unknown]}
+                **dict.fromkeys(CONTEXTUAL_MATCHING_REPORT_FIELDS), "uncertainty_reasons": [unknown]}
             for now, then in zip(item["matched_controls"], recorded["matched_controls"], strict=True):
                 assert {k: now[k] for k in then} == then
                 assert {k: now[k] for k in now if k not in then} == {
-                    **dict.fromkeys(_CONTEXTUAL_MATCHED_CONTROL_KEYS),
+                    **dict.fromkeys(CONTEXTUAL_MATCHED_CONTROL_FIELDS),
                     "eligibility_status": "unknown", "uncertainty_reasons": [unknown]}
 
         # Growth shows the recorded numbers but cannot claim them as causal.
@@ -3238,6 +3301,7 @@ def test_legacy_origin_dev_pickled_report_and_job_readback_and_replay(tmp_path, 
             {"id": "growth-legacy", "campaignId": campaign["campaign_id"], "status": "OUTCOME_READY"},
             adlift_repository=c.bundle.adlift_repository,
             tenant_id=native_api.TENANT,
+            **_OWNER_READS,
         )
         assert action["adlift"]["status"] == "AVAILABLE" and action["adlift"]["reportId"] == report_id
         assert action["adlift"]["effectiveControlCount"] is None
@@ -3487,10 +3551,26 @@ def test_campaign_authority_wires_canonical_intervention_events_into_analysis(tm
         assert report["uncertainty_reasons"] == [] and report["contamination"] == []
         assert report["evidence_level"] == "L3" and report["causal_claim_allowed"] is True
 
+        # The saved report names what the clean and excluded verdicts were read
+        # from, not only the revenue rows, and so does the store's own result.
+        saved = c.client.get("/adlift/reports/" + campaign["campaign_id"], headers=native_api._headers("marketer"))
+        assert saved.status_code == 200 and saved.json()["report_id"] == report["report_id"], saved.text
+        sources = saved.json()["context_sources"]
+        assert sources == report["context_sources"]
+        assert {ctx["store_id"] for ctx in sources if ctx["event_status"] == "clean"
+            and ctx["source_snapshot_ids"] == sourced} == set(everyone)
+        assert [(ctx["store_id"], event["event_id"], event["source"]) for ctx in sources
+            for event in ctx["events"]] == [(ctrl_0, "int-canon-maint-0", "canonical:interventions")]
+        assert set(sourced) < set(saved.json()["source_snapshot_ids"])
+        assert set(sourced) < set(saved.json()["store_results"][0]["source_snapshot_ids"])
 
-@pytest.mark.parametrize("fault", ["treatment_unknown", "treatment_pre_event", "baseline_confounded"])
+
+@pytest.mark.parametrize("fault", ["treatment_unknown", "treatment_pre_event", "treatment_pre_intervention",
+    "baseline_confounded"])
 def test_pre_treatment_flags_without_campaign_overlap_still_cap_the_claim(fault) -> None:
     """A treatment store cannot be swapped out, and the revenue baseline hides no confounder."""
+    from dataclasses import replace
+
     from modules.adlift.domain.incrementality import StoreContext, StoreContextEvent
 
     as_of = date(2026, 5, 10)
@@ -3502,11 +3582,16 @@ def test_pre_treatment_flags_without_campaign_overlap_still_cap_the_claim(fault)
         contexts["t1"] = StoreContext(store_id="t1", event_status="unknown", context_as_of=as_of)
     elif fault == "treatment_pre_event":
         contexts["t1"], flag = StoreContext(store_id="t1", events=(pre_only,), context_as_of=as_of), "event:promotion"
+    elif fault == "treatment_pre_intervention":
+        flag = "pre_period_intervention:int-price-change"
     else:
         contexts["c1"] = StoreContext(store_id="c1", events=(pre_only,), context_as_of=as_of)
         mode, flag, flagged = "baseline_revenue", "confounded_event_context", "c1"
     observations = _flat_observations(treatment_pre=1_000, treatment_post=1_300, control_pre=1_000,
         control_post=1_100, treatment_stores=("t1",), control_stores=("c1",))
+    if fault == "treatment_pre_intervention":
+        observations = [replace(m, active_intervention_ids=("int-price-change",))
+            if m.store_id == "t1" and m.business_date.day == 3 else m for m in observations]
     campaign = _campaign(observations, treatment_stores=("t1",), control_stores=("c1",),
         store_contexts=tuple(contexts.values()))
     report = run_incrementality(AdCampaign(**{**campaign.__dict__, "matching_mode": mode}), generated_at=GENERATED_AT)
@@ -3530,7 +3615,7 @@ def test_placebo_failure_blocks_intervention_sweep_and_growth_outcome_and_refres
     adlift_hdr = {**ADLIFT_HEADERS, "x-tenant-id": tenant}
     growth_hdr = {
         "X-Subject-Id": "growth-operator",
-        "X-Roles": "operations_manager",
+        "X-Roles": "operations_manager,marketing_manager",
         "X-Tenant-Id": tenant,
     }
     client = TestClient(app)
@@ -3707,7 +3792,7 @@ def test_growth_rejects_mismatched_campaign_job_report_and_intervention() -> Non
     adlift_hdr = {**ADLIFT_HEADERS, "x-tenant-id": tenant}
     growth_hdr = {
         "X-Subject-Id": "growth-operator",
-        "X-Roles": "operations_manager",
+        "X-Roles": "operations_manager,marketing_manager",
         "X-Tenant-Id": tenant,
     }
     client = TestClient(app)
@@ -3804,6 +3889,7 @@ def test_growth_rejects_mismatched_campaign_job_report_and_intervention() -> Non
         job_queue=app.state.job_queue,
         intervention_workflow=app.state.intervention_workflow,
         tenant_id=tenant,
+        **_OWNER_READS,
     )
     assert stitched["adlift"]["status"] == "UNAVAILABLE"
     assert stitched["adlift"]["reportId"] is None
@@ -3820,6 +3906,7 @@ def test_growth_rejects_mismatched_campaign_job_report_and_intervention() -> Non
         "job_queue": app.state.job_queue,
         "intervention_workflow": app.state.intervention_workflow,
         "tenant_id": tenant,
+        **_OWNER_READS,
     }
     for link, missing_owner, reason in (
         ({"adliftJobId": "job-gone"}, None, "job_not_found"),
@@ -3833,3 +3920,206 @@ def test_growth_rejects_mismatched_campaign_job_report_and_intervention() -> Non
         assert refused["status"] == "UNAVAILABLE" and refused["reportId"] is None, reason
         assert refused["causalClaimAllowed"] is False, reason
         assert refused["mismatchReasons"] == [reason]
+
+
+GROWTH = "/api/v1/operator/growth"
+
+
+def _mount_growth(c):
+    """The real Growth router over the native fixture's own durable owners."""
+    from apps.api.app.routes.operator_modules.growth import create_growth_sub_router
+    from apps.api.oday_api.security import dependencies
+    from modules.opsboard.application.growth import GrowthService
+    from shared.auth import Action
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    engine = dependencies.build_engine(audit_log=c.bundle.audit_log)
+
+    def guard(action, resource="intervention"):
+        return dependencies.require_operator_permission(resource, action, engine=engine)
+
+    state = c.client.app.state
+    state.audit_log, state.adlift_repository = c.bundle.audit_log, c.bundle.adlift_repository
+    state.intervention_workflow, state.require_live_data = _native_workflow(c), True
+    c.client.app.include_router(create_growth_sub_router(GrowthService(tenant_id=native_api.TENANT),
+        require_view_permission_fn=guard(Action.VIEW, dependencies.OPERATOR_CONSOLE_RESOURCE),
+        require_permission_fn=guard(Action.CREATE), require_approval_permission_fn=guard(Action.APPROVE),
+        require_transition_permission_fn=guard(Action.EXECUTE)), prefix="/api/v1/operator")
+    both = ["operations_manager", "marketing_manager"]
+    c.mappings["growth-owner"] = {"roles": both, "scope": {"tenant_id": native_api.TENANT}}
+    # Holds both roles, but for another store of the same tenant.
+    c.mappings["growth-elsewhere"] = {"roles": both,
+        "scope": {"tenant_id": native_api.TENANT, "store_ids": [native_api.OTHER]}}
+
+
+def _growth_post(c, path, body, *, actor="growth-owner"):
+    from uuid import NAMESPACE_URL, uuid5
+
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    return c.client.post(GROWTH + path, json=body, headers={**native_api._headers(actor),
+        "Idempotency-Key": str(uuid5(NAMESPACE_URL, f"{actor}:{path}:{sorted(body.items())}"))})
+
+
+def _growth_draft(c, link, **kwargs):
+    return _growth_post(c, "/actions", {"name": "模擬活動", "segmentId": "seg-metro-dinner",
+        "objective": "同一行動讀回正式結果", "targetLift": 2.0, "kind": "adlift", **link}, **kwargs)
+
+
+def _growth_read(c, action_id, *, actor="growth-owner"):
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    response = c.client.get(f"{GROWTH}/actions/{action_id}", headers=native_api._headers(actor))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("linked_by", ["campaign", "readiness_job", "readiness_report"])
+def test_one_growth_action_goes_from_draft_to_its_matured_formal_result(tmp_path, monkeypatch, linked_by) -> None:
+    """A draft made on pre-execution evidence reads back the executed round's one outcome."""
+    from datetime import timedelta
+
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+    from modules.opsboard.application import growth as growth_module
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    with native_api.case(tmp_path / f"growth-{linked_by}.sqlite3", monkeypatch) as c:
+        _mount_growth(c)
+        campaign = native_api.create(c)
+        analysis = native_api.analyze(c, campaign)
+        assert analysis.status_code == 202, analysis.text
+        readiness = analysis.json()["reports"][0]
+        link = {"campaignId": campaign["campaign_id"], **{
+            "campaign": {}, "readiness_job": {"adliftJobId": analysis.json()["job_id"]},
+            "readiness_report": {"adliftReportId": readiness["report_id"],
+                "adliftReportVersion": readiness["report_version"]}}[linked_by]}
+        draft = _growth_draft(c, link)
+        assert draft.status_code == 200, draft.text
+        action_id = draft.json()["id"]
+        # Only what the caller named is bound; the report it saw is audit.
+        assert {k: draft.json()[k] for k in ("adliftJobId", "adliftReportId", "adliftReportVersion")} == {
+            k: link.get(k) for k in ("adliftJobId", "adliftReportId", "adliftReportVersion")}
+        before = _growth_read(c, action_id)["adlift"]
+        assert (before["reportId"], before["reportStage"]) == (readiness["report_id"], "READINESS")
+        assert before["causalClaimAllowed"] is False
+
+        native = native_api.pending(c, campaign)
+        assert native_api.decide(c, native).status_code == 200
+        approval = _growth_post(c, f"/actions/{action_id}/submit", {})
+        assert approval.status_code == 200, approval.text
+        assert _growth_post(c, f"/approvals/{approval.json()['approval']['id']}/decision",
+            {"decision": "approved", "reason": "模擬核准"}).status_code == 200
+        started = datetime(2026, 5, 11, tzinfo=UTC)
+        monkeypatch.setattr(growth_module, "_now_iso", lambda: started.isoformat())
+        for target in ("EXECUTED", "OBSERVING"):
+            moved = _growth_post(c, f"/actions/{action_id}/transition", {"targetStatus": target}, actor="executor")
+            assert moved.status_code == 200, moved.text
+        _execute_native(c, native)
+
+        # Elapsed windows alone never turn approval evidence into a result.
+        monkeypatch.setattr(growth_module, "_now_iso", lambda: (started + timedelta(days=22)).isoformat())
+        assert _growth_post(c, f"/actions/{action_id}/transition", {"targetStatus": "OUTCOME_READY"},
+            actor="executor").status_code == 200
+        waiting = _growth_read(c, action_id)
+        assert waiting["adlift"]["reportStage"] == "READINESS"
+        assert waiting["closeoutGate"]["canClose"] is False and waiting["closeoutGate"]["outcome"] == "PENDING"
+
+        job = native_api.analyze(c, campaign, key="formal", changes={"observations": _native_panel(campaign)})
+        assert job.status_code == 202, job.text
+        formal = job.json()["reports"][0]
+        assert formal["report_id"] != readiness["report_id"]
+        assert formal["report_version"] > readiness["report_version"]
+        collected = _growth_read(c, action_id)
+        assert (collected["adlift"]["reportId"], collected["adlift"]["reportStage"]) == (formal["report_id"], "OUTCOME")
+        assert collected["adlift"]["mismatchReasons"] == []
+        assert "outcome_not_evaluated" in collected["adlift"]["disqualificationReasons"]
+        assert collected["closeoutGate"]["canClose"] is False
+
+        sweep = run_observation_sweep(_native_workflow(c), job_id="growth-formal", auto_evaluate=True,
+            now=datetime(2026, 6, 1, tzinfo=UTC), tenant_id=native_api.TENANT)
+        assert sweep.qualified_ids == (native,), sweep.to_dict()
+        result = _growth_read(c, action_id)["adlift"]
+        assert (result["reportId"], result["reportVersion"], result["jobId"], result["readinessReportId"]) == (
+            formal["report_id"], formal["report_version"], job.json()["job_id"], readiness["report_id"])
+        assert result["interventionId"] == native and result["interventionIds"] == [native]
+        assert result["maturityStatus"] == "MATURE" and result["outcomeQualified"] is True
+        assert result["auditEventId"] == c.bundle.intervention_repository.get(native).effect.audit_event_id
+        assert result["causalClaimAllowed"] is True and result["incrementalRevenue"] == formal["incremental_revenue"]
+
+        closed = _growth_post(c, f"/actions/{action_id}/outcome", {"outcome": "EFFECTIVE", "requiredAction": "CLOSE",
+            "observedLift": 12.0, "evidenceLevel": "L3", "rationale": "模擬正式結果"})
+        assert closed.status_code == 200 and closed.json()["status"] == "CLOSED", closed.text
+        assert closed.json()["auditEvent"]["metadata"]["adliftReportId"] == formal["report_id"]
+        final = _growth_read(c, action_id)
+        # The closed verdict now names its exact evidence.
+        assert (final["adliftReportId"], final["adliftReportVersion"], final["adliftJobId"]) == (
+            formal["report_id"], formal["report_version"], job.json()["job_id"])
+        assert final["adlift"]["reportId"] == formal["report_id"] and final["closeoutGate"]["canClose"] is True
+        assert [i.intervention_id for i in c.bundle.intervention_repository.list_all()] == [native]
+
+
+def test_growth_reads_and_writes_keep_the_adlift_and_intervention_owners_authority(tmp_path, monkeypatch) -> None:
+    """Growth access opens neither the AdLift report nor a case outside the caller's stores."""
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    with native_api.case(tmp_path / "growth-authority.sqlite3", monkeypatch) as c:
+        _mount_growth(c)
+        campaign, native = native_api.initialize_authority(c)
+        report = c.bundle.adlift_repository.history(campaign["campaign_id"])[-1]
+        by_campaign = _growth_draft(c, {"campaignId": campaign["campaign_id"]})
+        by_case = _growth_draft(c, {"interventionId": native})
+        assert by_campaign.status_code == by_case.status_code == 200, by_case.text
+        by_campaign, by_case = by_campaign.json()["id"], by_case.json()["id"]
+        # The native owners' own answers to the same people.
+        for path, actor in (("/adlift/reports/" + campaign["campaign_id"], "ops"),
+                ("/interventions/" + native, "marketer"), ("/interventions/" + native, "growth-elsewhere")):
+            assert c.client.get(path, headers=native_api._headers(actor)).status_code == 403, (path, actor)
+
+        owner = _growth_read(c, by_case)["adlift"]
+        assert owner["reportId"] == report.report_id and owner["interventionStatus"] == "APPROVED"
+        assert owner["accessDeniedReasons"] == []
+
+        # Growth and intervention grants, no AdLift VIEW: the case, never the report.
+        for action_id in (by_campaign, by_case):
+            view = _growth_read(c, action_id, actor="ops")
+            assert report.report_id not in str(view) and "incrementalRevenue" not in view["adlift"]
+            assert view["adlift"]["accessDeniedReasons"] == ["adlift_view_denied"]
+            assert view["adlift"]["reportEndpoint"] is None and view["closeoutGate"]["canClose"] is False
+        assert view["adlift"]["interventionStatus"] == "APPROVED"
+
+        # AdLift VIEW, no intervention VIEW: the report, never the case.
+        view = _growth_read(c, by_campaign, actor="marketer")
+        assert view["adlift"]["reportId"] == report.report_id and native not in str(view)
+        assert view["adlift"]["accessDeniedReasons"] == ["intervention_view_denied"]
+        assert view["adlift"]["maturityStatus"] == "UNAVAILABLE" and view["adlift"]["causalClaimAllowed"] is False
+
+        # Both roles for another store: neither owner's object scope admits it.
+        view = _growth_read(c, by_case, actor="growth-elsewhere")
+        assert report.report_id not in str(view) and view["adlift"]["interventionStatus"] is None
+        assert view["adlift"]["accessDeniedReasons"] == ["intervention_view_denied"]
+        assert view["adlift"]["status"] == "UNAVAILABLE" and view["closeoutGate"]["canClose"] is False
+
+        # No command may lean on evidence its caller cannot read.
+        listed = c.client.get(GROWTH + "/actions", headers=native_api._headers("growth-owner")).json()["count"]
+        for link, actor, reason in (({"campaignId": campaign["campaign_id"]}, "ops", "adlift_view_denied"),
+                ({"interventionId": native}, "growth-elsewhere", "intervention_view_denied")):
+            refused = _growth_draft(c, link, actor=actor)
+            assert refused.status_code == 403 and reason in refused.text, refused.text
+        assert c.client.get(GROWTH + "/actions", headers=native_api._headers("growth-owner")).json()["count"] == listed
+        denials = [e for e in c.bundle.audit_log.list_events() if e.outcome == "deny" and e.actor in {
+            "ops", "marketer", "growth-elsewhere"}]
+        assert {e.actor for e in denials} == {"ops", "marketer", "growth-elsewhere"}
+
+
+def test_growth_outcome_is_refused_without_adlift_view(monkeypatch) -> None:
+    """A verdict on an AdLift-linked action needs the reader of its evidence, and changes nothing without one."""
+    from modules.opsboard.application.growth import GrowthForbidden, GrowthService
+
+    service = GrowthService(tenant_id="tenant-a")
+    service._find_action("growth-7001")["campaignId"] = "camp-linked"
+    before = service.export_state()
+    with pytest.raises(GrowthForbidden, match="adlift_view_denied"):
+        service.write_outcome(action_id="growth-7001", outcome="EFFECTIVE", required_action="CLOSE",
+            observed_lift=9.0, evidence_level="L3", rationale="無權讀取證據", tenant_id="tenant-a",
+            adlift_context={"authorize_intervention": lambda _case: True})
+    assert service.export_state() == before

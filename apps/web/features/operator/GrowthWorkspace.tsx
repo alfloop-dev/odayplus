@@ -1078,6 +1078,11 @@ function GrowthActionDetail({
   );
 }
 
+const ADLIFT_ACCESS_LABELS: Record<string, string> = {
+  adlift_view_denied: "AdLift 報表／工作",
+  intervention_view_denied: "介入案件",
+};
+
 function AdLiftReportPanel({
   adlift,
   fallbackCampaignId,
@@ -1113,6 +1118,15 @@ function AdLiftReportPanel({
   return (
     <section data-testid="growth-adlift-report-panel" aria-label="AdLift 持久化報表與因果檢核">
       <div className={g.auditHeading}>ADLIFT REPORT &amp; CAUSAL CHECK</div>
+      {adlift?.accessDeniedReasons?.length ? (
+        <div className={g.outcomeWarning} role="status" data-testid="growth-adlift-access-denied">
+          <p>
+            目前帳號無權讀取部分連結來源（{adlift.accessDeniedReasons
+              .map((reason) => ADLIFT_ACCESS_LABELS[reason] ?? reason)
+              .join("、")}），未顯示的內容不代表不存在。
+          </p>
+        </div>
+      ) : null}
       {!available ? (
         <div className={g.outcomeWarning} role="status" data-testid="growth-adlift-unavailable">
           {adlift?.mismatchReasons?.length ? (
@@ -1132,6 +1146,14 @@ function AdLiftReportPanel({
                 {campaignId ?? "—"} · {adlift.reportId ?? "—"} (v{adlift.reportVersion ?? 1})
               </span>
             </div>
+            {adlift.reportStage ? (
+              <div className={g.detailRow} data-testid="growth-adlift-stage">
+                <span className={g.detailRowK}>報表階段</span>
+                <span className={g.detailRowV}>
+                  {adlift.reportStage === "OUTCOME" ? "執行後正式結果" : "執行前就緒報表（非成效結果）"}
+                </span>
+              </div>
+            ) : null}
             <div className={g.detailRow}>
               <span className={g.detailRowK}>Job / Intervention</span>
               <span className={g.detailRowV}>

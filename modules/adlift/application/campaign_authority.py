@@ -685,6 +685,23 @@ class AdLiftCampaignBudgetAuthority:
             return visible[0] if visible else None
         return visible
 
+    def round_readback(self, tenant: str, campaign_id: str):
+        """The pre-execution report and native round behind an admitted current report.
+
+        Not an authorization: call it only after ``current_reports`` returned
+        this campaign's report to the same principal.
+        """
+        revision = self.campaigns._require(tenant, campaign_id).revision
+        repo = self._repo(tenant)
+        native = repo.native_round(campaign_id, revision)
+        return repo.readiness(campaign_id, revision)[0].report, None if native is None else native[0]
+
+    def authorize_intervention_read(self, principal: Any, intervention: Any, *,
+                                    correlation_id: str) -> None:
+        """Native VIEW and actual store scope, for a read composed outside its router."""
+        self.campaigns._stores(principal, (intervention.store_id,), action=Action.VIEW,
+            resource="intervention", correlation_id=correlation_id)
+
     @staticmethod
     def is_bound_job(payload: Any) -> bool:
         return isinstance(payload, dict) and "_canonical_adlift_bound_job" in payload

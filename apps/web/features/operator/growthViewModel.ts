@@ -182,6 +182,10 @@ export type GrowthAdLiftReadback = {
   outcomeQualified?: boolean | null;
   disqualificationReasons?: string[];
   mismatchReasons?: string[];
+  /** Owners whose own VIEW or store scope refused this reader. */
+  accessDeniedReasons?: string[];
+  /** READINESS is pre-execution approval evidence, never the action's result. */
+  reportStage?: "READINESS" | "OUTCOME" | string | null;
   auditEventId?: string | null;
   measurementMethod?: string | null;
   matchingMode?: string | null;
@@ -1120,6 +1124,8 @@ function isAdLiftReadback(value: unknown): boolean {
       outcomeQualified: optional(isBoolean),
       disqualificationReasons: optional(isTextList),
       mismatchReasons: optional(isTextList),
+      accessDeniedReasons: optional(isTextList),
+      reportStage: optional(isText),
       effectiveControlCount: optional(isFiniteNumber),
       preTrendStatus: optional(isText),
       placeboStatus: optional(isText),
@@ -1448,7 +1454,14 @@ export function judgeEffectiveness(item: GrowthItem): GrowthOutcome {
     return "INCONCLUSIVE";
   }
   if (item.adlift) {
-    if (item.adlift.maturityStatus !== "MATURE" || item.adlift.observationMature === false) {
+    if (item.adlift.accessDeniedReasons?.length) {
+      return "INCONCLUSIVE";
+    }
+    if (
+      item.adlift.maturityStatus !== "MATURE" ||
+      item.adlift.observationMature === false ||
+      item.adlift.reportStage === "READINESS"
+    ) {
       return "PENDING";
     }
     if (
@@ -1508,6 +1521,14 @@ export function closeoutGate(item: GrowthItem): CloseoutGate {
         reason: "AdLift 綁定識別或版本不一致，已拒絕宣稱有效或結案。",
       };
     }
+    if (item.adlift.accessDeniedReasons?.length) {
+      return {
+        outcome: "INCONCLUSIVE",
+        canClose: false,
+        requiredAction: "STRENGTHEN_EVIDENCE",
+        reason: "目前帳號沒有所連結 AdLift 報表或介入案件的讀取權限，無法判定成效或結案。",
+      };
+    }
     if (item.adlift.maturityStatus !== "MATURE" || item.adlift.observationMature === false) {
       return {
         outcome: "PENDING",
@@ -1522,6 +1543,14 @@ export function closeoutGate(item: GrowthItem): CloseoutGate {
         canClose: false,
         requiredAction: "STRENGTHEN_EVIDENCE",
         reason: "尚未取得已保存的 AdLift 報表／工作收據，不可宣稱有效或結案。",
+      };
+    }
+    if (item.adlift.reportStage === "READINESS") {
+      return {
+        outcome: "PENDING",
+        canClose: false,
+        requiredAction: "CONTINUE_OBSERVATION",
+        reason: "目前僅有執行前的就緒報表，尚未取得執行後的正式結果，不可判定成效或結案。",
       };
     }
     if (item.adlift.effectiveControlCount === 0) {

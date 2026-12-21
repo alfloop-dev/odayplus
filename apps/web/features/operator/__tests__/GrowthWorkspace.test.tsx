@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GrowthWorkspace } from "../GrowthWorkspace";
 import {
+  closeoutGate,
+  judgeEffectiveness,
   FIXTURE_FRESHNESS,
   buildGrowthViewModel,
   GROWTH_ITEMS,
@@ -1577,6 +1579,37 @@ describe("GrowthWorkspace API loading", () => {
     expect(panel).toHaveTextContent("缺有效對照，不得宣稱有效因果效果");
     expect(panel).toHaveTextContent("unknown_event_context");
     expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+  });
+
+  it.each([
+    ["a report the reader may not open", {
+      status: "UNAVAILABLE" as const, reportId: null, reportVersion: null,
+      accessDeniedReasons: ["adlift_view_denied"], causalClaimAllowed: false,
+    }, "INCONCLUSIVE", "growth-adlift-access-denied", "AdLift 報表／工作"],
+    ["a pre-execution report", {
+      status: "AVAILABLE" as const, reportId: "rep-readiness", reportVersion: 1,
+      effectiveControlCount: 1, evidenceLevel: "L3", reportStage: "READINESS" as const,
+      causalClaimAllowed: false,
+    }, "PENDING", "growth-adlift-stage", "執行前就緒報表"],
+  ])("does not treat %s as the action's result", (_name, adlift, outcome, testId, text) => {
+    const item = {
+      ...GROWTH_ITEMS[0], id: "growth-not-a-result", kind: "adlift" as const,
+      sourceRecommendationId: undefined, status: "OUTCOME_READY" as const, campaignId: "camp-x",
+      observedLift: 9, targetLift: 1, evidenceLevel: "L3" as const,
+      adlift: { campaignId: "camp-x", maturityStatus: "MATURE" as const, observationMature: true, ...adlift },
+    };
+    expect(judgeEffectiveness(item)).toBe(outcome);
+    expect(closeoutGate(item)).toMatchObject({ outcome, canClose: false });
+    render(
+      <GrowthWorkspace
+        apiData={{
+          availability: "ready", freshness: FIXTURE_FRESHNESS, fromApi: true,
+          segments: SEGMENTS, recommendations: [], items: [item],
+        }}
+        searchParams={{ item: item.id }}
+      />,
+    );
+    expect(screen.getByTestId(testId)).toHaveTextContent(text);
   });
 
   it.each([

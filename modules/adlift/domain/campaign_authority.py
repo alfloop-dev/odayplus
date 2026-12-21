@@ -9,7 +9,6 @@ from typing import Any
 
 from modules.adlift.domain.campaign import CampaignUnavailable
 from modules.adlift.domain.incrementality import (
-    CONTEXTUAL_MATCHED_CONTROL_FIELDS,
     CONTEXTUAL_MATCHING_REPORT_FIELDS,
     IncrementalityReport,
 )
@@ -45,19 +44,6 @@ def matches_digest(value: Any, expected: str) -> bool:
 
 _STORE_RESULT_KEYS = frozenset({"store_results", "campaign_period_start", "campaign_period_end"})
 _CONTEXTUAL_MATCHING_REPORT_KEYS = frozenset(CONTEXTUAL_MATCHING_REPORT_FIELDS)
-_CONTEXTUAL_MATCHED_CONTROL_KEYS = frozenset(CONTEXTUAL_MATCHED_CONTROL_FIELDS)
-
-
-def _strip_contextual_matching(payload: dict[str, Any]) -> dict[str, Any]:
-    cleaned = {key: value for key, value in payload.items() if key not in _CONTEXTUAL_MATCHING_REPORT_KEYS}
-    matched = cleaned.get("matched_controls")
-    if isinstance(matched, list):
-        cleaned["matched_controls"] = [
-            {k: v for k, v in item.items() if k not in _CONTEXTUAL_MATCHED_CONTROL_KEYS}
-            if isinstance(item, dict) else item
-            for item in matched
-        ]
-    return cleaned
 
 
 def is_pre_contextual_matching_output(output: Any) -> bool:
@@ -78,22 +64,13 @@ def pre_store_result_content(report: IncrementalityReport) -> dict[str, Any] | N
     """
     if report.store_results or report.campaign_period_start or report.campaign_period_end:
         return None
-    payload = report.to_dict()
-    if report.predates_matching_diagnostics:
-        payload = _strip_contextual_matching(payload)
-    return {key: value for key, value in payload.items() if key not in _STORE_RESULT_KEYS}
+    return {key: value for key, value in report.to_dict().items() if key not in _STORE_RESULT_KEYS}
 
 
 def report_canonical_content(report: IncrementalityReport) -> dict[str, Any]:
     """Return the exact serialized representation a report was originally digested with."""
-    payload = report.to_dict()
-    if report.predates_matching_diagnostics:
-        payload = _strip_contextual_matching(payload)
-        if not (report.store_results or report.campaign_period_start or report.campaign_period_end):
-            payload = {key: value for key, value in payload.items() if key not in _STORE_RESULT_KEYS}
-        return payload
     older = pre_store_result_content(report)
-    return payload if older is None else older
+    return report.to_dict() if older is None else older
 
 
 def report_matches_digest(report: IncrementalityReport, expected: str) -> bool:

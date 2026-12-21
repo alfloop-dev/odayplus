@@ -430,6 +430,7 @@ CONTEXTUAL_MATCHED_CONTROL_FIELDS = (
     "feature_distances",
 )
 CONTEXTUAL_MATCHING_REPORT_FIELDS = (
+    "context_sources",
     "matching_mode",
     "matching_window",
     "effective_control_count",
@@ -461,6 +462,15 @@ class MatchedControl:
             self.__dict__["uncertainty_reasons"] = (MATCHING_DIAGNOSTICS_UNAVAILABLE,)
 
     def to_dict(self) -> dict[str, Any]:
+        """The recorded content; a pair saved earlier gains no field here."""
+        payload = self.to_readback()
+        if self.eligibility_status == "unknown":
+            for name in CONTEXTUAL_MATCHED_CONTROL_FIELDS:
+                del payload[name]
+        return payload
+
+    def to_readback(self) -> dict[str, Any]:
+        """The recorded content with never-recorded diagnostics named unknown."""
         return {
             "treatment_store_id": self.treatment_store_id,
             "control_store_id": self.control_store_id,
@@ -708,6 +718,9 @@ class IncrementalityReport:
     matching_balance: MatchingBalanceSummary | None = None
     placebo_test: PlaceboTestResult | None = None
     uncertainty_reasons: tuple[str, ...] = ()
+    # The dated, sourced context statements and event identities the clean,
+    # excluded and contaminated verdicts were read from.
+    context_sources: tuple[StoreContext, ...] | None = ()
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
@@ -757,6 +770,20 @@ class IncrementalityReport:
         }
 
     def to_dict(self) -> dict[str, Any]:
+        """The recorded content, which is what receipts and outcomes digest.
+
+        A report saved before matching diagnostics existed keeps the exact
+        content it was digested with: naming the gap belongs to the readback.
+        """
+        payload = self.to_readback()
+        if self.predates_matching_diagnostics:
+            for name in CONTEXTUAL_MATCHING_REPORT_FIELDS:
+                del payload[name]
+            payload["matched_controls"] = [match.to_dict() for match in self.matched_controls]
+        return payload
+
+    def to_readback(self) -> dict[str, Any]:
+        """The recorded content with never-recorded diagnostics named unknown."""
         return {
             "report_id": self.report_id,
             "report_version": self.report_version,
@@ -765,7 +792,7 @@ class IncrementalityReport:
             "channel": self.channel,
             "treatment_store_ids": list(self.treatment_store_ids),
             "control_store_ids": list(self.control_store_ids),
-            "matched_controls": [match.to_dict() for match in self.matched_controls],
+            "matched_controls": [match.to_readback() for match in self.matched_controls],
             "pre_trend_status": self.pre_trend_status.value,
             "pre_trend": self.pre_trend.to_dict(),
             "measurement_method": self.measurement_method,
@@ -811,6 +838,11 @@ class IncrementalityReport:
             ),
             "placebo_test": self.placebo_test.to_dict() if self.placebo_test is not None else None,
             "uncertainty_reasons": list(self.uncertainty_reasons),
+            "context_sources": (
+                None
+                if self.context_sources is None
+                else [context.to_dict() for context in self.context_sources]
+            ),
             "report_card": self.to_report_card(),
         }
 
@@ -851,6 +883,15 @@ def _pit_knowable_context(
             continue
         result[ctx.store_id].append(ctx)
     return {sid: tuple(items) for sid, items in result.items()}, missing_as_of_stores
+
+
+def _context_sources(campaign: AdCampaign, store_ids: Iterable[str]) -> tuple[StoreContext, ...]:
+    """The contexts matching or contamination read, in an input-order-free order."""
+    selected = set(store_ids)
+    return tuple(sorted(
+        (context for context in campaign.store_contexts if context.store_id in selected),
+        key=lambda context: (context.store_id, repr(context.to_dict())),
+    ))
 
 
 def _event_is_pre_treatment_knowable(event: StoreContextEvent, campaign: AdCampaign) -> bool:
@@ -1342,6 +1383,7 @@ def match_controls_with_diagnostics(campaign: AdCampaign) -> ControlMatchingResu
                 flags := (
                     *(f"event:{event}" for event in profile.confounding_events),
                     *(("event:confounded",) if profile.explicit_confounded else ()),
+                    *(f"pre_period_intervention:{iv_id}" for iv_id in profile.pre_interventions),
                     *(("unknown_event_context",) if profile.unknown_event else ()),
                 )
             )
@@ -1773,10 +1815,13 @@ def run_incrementality(
         continue_iromi=continue_iromi,
     )
 
+    context_sources = _context_sources(
+        campaign, (*treatment_store_ids, *campaign.candidate_control_store_ids)
+    )
     source_snapshot_ids = tuple(
         snapshot_id
-        for metric in campaign.observations
-        for snapshot_id in metric.source_snapshot_ids
+        for source in (*campaign.observations, *context_sources)
+        for snapshot_id in source.source_snapshot_ids
     )
 
     intervention_writeback = _build_intervention_writeback(
@@ -1854,6 +1899,7 @@ def run_incrementality(
         matching_balance=matching_balance,
         placebo_test=placebo_test,
         uncertainty_reasons=tuple(sorted(uncertainty_reasons)),
+        context_sources=context_sources,
         store_results=tuple(
             _store_incrementality_result(
                 campaign,
@@ -1915,13 +1961,16 @@ def _store_incrementality_result(
         placebo_status=placebo_test.status,
         has_control_uncertainty=has_uncertainty,
     )
-    snapshots = tuple(dict.fromkeys(
+    snapshots = tuple(dict.fromkeys(tuple(
         snapshot for metric in campaign.observations
         if metric.store_id in (store_id, *controls)
         and (campaign.pre_period_start <= metric.business_date <= campaign.pre_period_end
             or campaign.campaign_period_start <= metric.business_date <= campaign.campaign_period_end)
         for snapshot in metric.source_snapshot_ids
-    ))
+    ) + tuple(
+        snapshot for context in _context_sources(campaign, (store_id, *controls))
+        for snapshot in context.source_snapshot_ids
+    )))
     return StoreIncrementalityResult(
         store_id=store_id, incremental_revenue=estimate.incremental_revenue,
         incremental_gross_margin=estimate.incremental_gross_margin,

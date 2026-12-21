@@ -373,7 +373,7 @@ else:
                 reports = [report for report in adlift_repository.latest_reports()
                     if evidence_level is None or (report.evidence_level is not None
                         and report.evidence_level.value == evidence_level)]
-            return {"items": [report.to_dict() for report in reports], "count": len(reports)}
+            return {"items": [report.to_readback() for report in reports], "count": len(reports)}
 
         @router.get("/reports/{campaign_id}", dependencies=[Depends(require_permission("adlift", Action.VIEW, engine=authz_engine))])
         def get_report(campaign_id: str, request: Request) -> dict[str, Any] | None:
@@ -385,7 +385,7 @@ else:
                 report = adlift_repository.latest_for_campaign(campaign_id)
                 if report is None:
                     return None
-            return report.to_dict()
+            return report.to_readback()
 
         from apps.api.app.routes.adlift_campaigns import create_adlift_campaign_router
 
