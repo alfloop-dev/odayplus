@@ -6868,9 +6868,9 @@ class RunOnceSupervisorStateTests(unittest.TestCase):
             mock.patch.object(supervisor, "prune_stale_approvals", return_value=False),
             mock.patch.object(supervisor, "load_provider_report", return_value={}),
             mock.patch.object(supervisor, "run_scan", return_value=False),
-            mock.patch.object(supervisor, "poll_workers", return_value=False),
-            mock.patch.object(supervisor, "reconcile_queue_records", return_value=False),
-            mock.patch.object(supervisor, "prune_event_queue", return_value=False),
+            mock.patch.object(supervisor, "poll_workers", return_value=False) as poll_workers,
+            mock.patch.object(supervisor, "reconcile_queue_records", return_value=False) as reconcile_queue_records,
+            mock.patch.object(supervisor, "prune_event_queue", return_value=False) as prune_event_queue,
             mock.patch.object(supervisor, "load_discussion_planning_state", return_value=None),
             mock.patch.object(supervisor, "dispatch_ready_tasks", return_value=False),
             mock.patch.object(supervisor, "process_queue", return_value=False),
@@ -6885,6 +6885,9 @@ class RunOnceSupervisorStateTests(unittest.TestCase):
         self.assertEqual(saved_state["supervisor"]["pid"], os.getpid())
         self.assertIsNotNone(saved_state["supervisor"]["last_heartbeat_at"])
         self.assertEqual(saved_state["supervisor"]["started_at"], saved_state["supervisor"]["last_heartbeat_at"])
+        poll_workers.assert_called_once()
+        reconcile_queue_records.assert_called_once()
+        prune_event_queue.assert_called_once()
 
     def test_run_once_prioritizes_discussion_planning_dispatch(self) -> None:
         config = {
