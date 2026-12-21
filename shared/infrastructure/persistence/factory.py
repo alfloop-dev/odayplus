@@ -102,6 +102,17 @@ class PersistenceBundle:
     survey_assignment_repository: Any = None
     diagnostic_evidence_repository: Any = None
     brand_transfer_repository: Any = None
+    market_data_facade: Any = None
+    target_format_registry: Any = None
+
+    def format_registry(self) -> Any:
+        from modules.site_economics.domain.formats import DEFAULT_FORMAT_REGISTRY
+
+        return (
+            self.target_format_registry
+            if self.target_format_registry is not None
+            else DEFAULT_FORMAT_REGISTRY
+        )
 
 
     def diagnostic_evidence_reader(self) -> Any:

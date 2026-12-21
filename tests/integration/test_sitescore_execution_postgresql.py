@@ -1295,3 +1295,489 @@ def test_generic_job_api_blocks_new_namespace_and_masks_scoped_receipts(successf
     with db.connect() as connection:
         assert connection.execute("SELECT count(*) FROM workflow.jobs WHERE job_type='sitescore-execution'").fetchone()[0] == 1
     assert len(runtime.calls) == 1
+
+
+class _SyntheticContextDoc:
+    def __init__(self, payload: dict):
+        self._payload = deepcopy(payload)
+        self.tenant_id = payload.get("tenant_id")
+        self.document_id = payload.get("document_id")
+
+    def to_dict(self) -> dict:
+        return deepcopy(self._payload)
+
+
+class _SyntheticContextClient:
+    def __init__(self, docs: dict[str, dict]):
+        self._docs = docs
+
+    def get_site_market_context_document(self, *, site_id=None, tenant_id=None, **kwargs):
+        from modules.external_data.infrastructure.data_platform_client import (
+            DataPlatformDocumentNotFoundError,
+        )
+
+        payload = self._docs.get(site_id)
+        if payload is None:
+            raise DataPlatformDocumentNotFoundError(f"not found: {site_id}")
+        return _SyntheticContextDoc(payload)
+
+
+def _seed_approved_physical_survey(bundle, *, tenant_id: str, candidate_site_id: str, survey_id: str):
+    from modules.market_survey.domain.models import (
+        AssignmentStatus,
+        EvidenceReviewStatus,
+        FieldSurveyEvidence,
+        SurveyAssignment,
+        SurveyLifecycleKind,
+        SurveyLocation,
+        SurveyReviewRecord,
+        SurveyType,
+        TargetEntityKind,
+    )
+
+    repo = bundle.survey_assignment_repository_for_tenant(tenant_id)
+    now_iso = "2026-12-21T00:00:00+00:00"
+    assignment_id = f"asgn-{survey_id}"
+    with repo.command():
+        repo.save_assignment(
+            SurveyAssignment(
+                assignment_id=assignment_id,
+                tenant_id=tenant_id,
+                campaign_id="camp-w13-pg",
+                target_entity_id=candidate_site_id,
+                target_entity_kind=TargetEntityKind.CANDIDATE_SITE,
+                survey_type=SurveyType.PHYSICAL_FEASIBILITY,
+                status=AssignmentStatus.SUBMITTED,
+                expires_at="2027-12-21T00:00:00+00:00",
+                created_at=now_iso,
+                created_by="survey-creator-w13",
+                assigned_to="surveyor-w13",
+                survey_id=survey_id,
+                updated_at=now_iso,
+            )
+        )
+        evidence = FieldSurveyEvidence(
+            survey_id=survey_id,
+            tenant_id=tenant_id,
+            blob_id=f"blob-{survey_id}",
+            campaign_id="camp-w13-pg",
+            target_entity_id=candidate_site_id,
+            target_entity_kind=TargetEntityKind.CANDIDATE_SITE,
+            survey_type=SurveyType.PHYSICAL_FEASIBILITY,
+            lifecycle_kind=SurveyLifecycleKind.INITIAL,
+            submitter_id="surveyor-w13",
+            surveyed_at=now_iso,
+            submitted_at=now_iso,
+            location=SurveyLocation(latitude=25.033964, longitude=121.564468, h3_index="8926308280fffff"),
+            observation_id=f"obs-{survey_id}",
+            attributes={
+                "legal_use_restrictions": "NONE",
+                "frontage_meters": 5.0,
+                "utilities_power_capacity_amp": 100,
+                "utilities_water_pressure_psi": 40,
+                "utilities_drainage_available": True,
+                "flood_risk_level": "LOW",
+                "loading_zone_available": True,
+                "temporary_stop_allowed": True,
+            },
+            assignment_id=assignment_id,
+            review_status=EvidenceReviewStatus.PENDING_REVIEW,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        repo.save_evidence(evidence)
+        reviewed = replace(
+            evidence,
+            review_status=EvidenceReviewStatus.APPROVED,
+            review_record=SurveyReviewRecord(
+                review_status=EvidenceReviewStatus.APPROVED,
+                reviewer_id="independent-reviewer-w13",
+                reviewed_at="2026-12-21T01:00:00+00:00",
+            ),
+            updated_at="2026-12-21T01:00:00+00:00",
+        )
+        repo.save_evidence_review(reviewed, expected_version=1)
+
+
+def _market_context_doc(site_id: str, tenant_id: str, *, manifest_id: str, zoning: str = "commercial"):
+    return {
+        "contract_version": "emgi.site-market-context.v1",
+        "document_id": f"smc-doc-{site_id}-{manifest_id}",
+        "tenant_id": tenant_id,
+        "period_grain": "MONTHLY",
+        "period_key": "2026-12",
+        "contexts": [
+            {
+                "context_id": f"ctx-{site_id}-{manifest_id}",
+                "period_grain": "MONTHLY",
+                "period_key": "2026-12",
+                "component_manifest_refs": [
+                    {
+                        "component_id": f"comp-{site_id}",
+                        "component_kind": "CUSTOM",
+                        "contract_id": "emgi.site-market-context.v1",
+                        "sha256": "a" * 64,
+                        "feature_manifest_id": manifest_id,
+                    }
+                ],
+                "identity": {"site_id": site_id, "metadata": {"zoning": zoning}},
+                "listing": {"average_area_ping": 28.0, "median_asking_rent_per_ping": 1_400.0},
+                "demand": {"total_population": 45_000.0, "density_per_sq_km": 18_000.0},
+                "competitor": {"active_competitors": 1, "competitor_density_per_sq_km": 0.5},
+                "rent": {"median_rent_per_ping": 1_400.0},
+                "catchment": {"catchment_id": "catchment-w13"},
+                "demand_score": 0.85,
+                "format_score": 0.9,
+                "ramp_score": 0.8,
+                "cannibalization_score": 0.1,
+                "economics_score": 0.9,
+                "policy_score": 1.0,
+            }
+        ],
+    }
+
+
+def _signed_w13_headers(bundle, monkeypatch, *, tenant_id: str, account_id: str):
+    from datetime import UTC, timedelta
+    from uuid import UUID
+
+    from apps.api.oday_api.security import dependencies
+    from modules.opsboard.auth import (
+        AuthBoundaryConfig,
+        AuthenticationBoundary,
+        SigningKey,
+        encode_compact_jwt,
+    )
+
+    key = SigningKey(kid="w13-pg-key", algorithm="HS256", secret=b"w13-isolated-synthetic-signing-key-32b")
+    boundary = AuthenticationBoundary(
+        AuthBoundaryConfig(
+            local_issuer="urn:odp:identity:local",
+            local_audiences=frozenset({"w13-pg-audience"}),
+            local_signing_keys={key.kid: key},
+            identity_store=bundle.identity_store,
+            session_service=bundle.session_service,
+        ),
+        audit_log=bundle.audit_log,
+    )
+    monkeypatch.setattr(dependencies, "_default_boundary", boundary)
+    session = bundle.session_service.create_session(account_id=UUID(account_id), provider="local_password")
+    now = datetime.now(UTC)
+    token = encode_compact_jwt(
+        {
+            "sub": account_id,
+            "sid": str(session.session_id),
+            "tenant_id": tenant_id,
+            "iss": "urn:odp:identity:local",
+            "aud": "w13-pg-audience",
+            "iat": now.timestamp(),
+            "exp": (now + timedelta(minutes=20)).timestamp(),
+        },
+        key,
+    )
+    return {
+        "Authorization": f"Bearer {token}",
+        "If-Actor-Match": account_id,
+        "X-Correlation-Id": str(uuid4()),
+        "Idempotency-Key": str(uuid4()),
+    }
+
+
+def test_decision_stack_initial_restart_readback_rescore_and_lifecycle_separation(bridge_database, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from apps.api.app.routes.sitescore import create_sitescore_router
+    from modules.external_data.application.market_data_facade import MarketDataFacade
+    from modules.sitescore.application.intake_score_worker import _JobResultRepository
+    from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+    from tests.site_economics_fixtures import synthetic_g2_format, synthetic_g2_registry
+
+    registry = synthetic_g2_registry()
+    registry.register(replace(synthetic_g2_format(), format_code="FORMAT-B", format_version="2.0.0-engineering"))
+    docs: dict[str, dict] = {}
+    facade = MarketDataFacade(client=_SyntheticContextClient(docs))
+    base_bundle = _bundle(bridge_database, monkeypatch)
+    bundle = replace(
+        base_bundle,
+        market_data_facade=facade,
+        target_format_registry=registry,
+    )
+    try:
+        client = _promotion_client(bundle)
+        _, _, promotion = _approved_score(bridge_database, bundle, client)
+        candidate_id = promotion["candidate_site_id"]
+        # Align candidate target format to the complete synthetic G2 version after enqueue?
+        # No: pin the context BEFORE a fresh re-score and also test initial flow with missing
+        # market context first (then complete context on re-score!).
+        docs[candidate_id] = _market_context_doc(candidate_id, TENANT, manifest_id="mf-w13-v1", zoning="commercial")
+        _seed_approved_physical_survey(bundle, tenant_id=TENANT, candidate_site_id=candidate_id, survey_id="survey-w13-001")
+        # Re-align initial job payload's decision_context_pin to match the seeded context/survey.
+        from modules.sitescore.application.reporting import resolve_decision_context
+
+        bundle.assisted_intake_store.refresh(TENANT)
+        cand_obj = bundle.listing_repository_for_tenant(TENANT).list_candidates()[0]
+        ctx_v1 = resolve_decision_context(
+            bundle,
+            tenant_id=TENANT,
+            candidate_site_id=candidate_id,
+            target_format_code=cand_obj.candidate_site.target_format_code or "ODAY_G2",
+            actor_id=MANAGER,
+        )
+        import json
+
+        with bridge_database.connect() as connection:
+            row = connection.execute(
+                "SELECT payload FROM workflow.jobs WHERE job_id=%s",
+                (promotion["site_score_job_id"],),
+            ).fetchone()
+            payload = dict(row[0])
+            payload["decision_context_pin"] = ctx_v1.pin_dict()
+            connection.execute(
+                "UPDATE workflow.jobs SET payload=%s::jsonb WHERE job_id=%s",
+                (json.dumps(payload), promotion["site_score_job_id"]),
+            )
+
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, promotion["site_score_job_id"]), bundle, model_runtime=runtime)
+        initial_job = _physical(bridge_database, promotion["site_score_job_id"])
+        assert initial_job["status"] == "SUCCEEDED"
+        initial_prov = initial_job["result"]["decision_provenance"]
+        assert initial_prov["manifest_id"] == "mf-w13-v1"
+        assert initial_prov["approved_survey_ids"] == ["survey-w13-001"]
+        assert initial_prov["market_context_sha256"] == ctx_v1.market_context_sha256
+    finally:
+        bundle.engine.close()
+
+    # Simulate process restart with a brand new PersistenceBundle on the same PostgreSQL DB.
+    restarted = replace(
+        _bundle(bridge_database, monkeypatch),
+        market_data_facade=MarketDataFacade(client=_SyntheticContextClient(docs)),
+        target_format_registry=registry,
+    )
+    try:
+        restarted.assisted_intake_store.refresh(TENANT)
+        reports_repo = restarted._scoped_repository("sitescore_repository", TENANT)
+        v1 = reports_repo.latest(candidate_id)
+        assert v1 is not None and v1.report_version == 1
+        assert v1.recommendation.value == "GO"
+        assert v1.feasibility_assessment["decision"]["recommendation"] == "FEASIBLE"
+        assert v1.economics_assessment["status"] == "available"
+        assert v1.economics_assessment["decision"]["recommendation"] == "GO"
+        assert len(v1.economics_assessment["monthly_schedule"]) == 60
+        assert v1.payback_p50_months is not None and v1.payback_period is not None
+        assert v1.sitescore_v3_assessment["assessment"]["decision"] == "GO"
+        assert v1.sitescore_v3_assessment["assessment"]["readiness"] == "READY"
+        assert v1.sitescore_v3_assessment["assessment"]["availability"] == "AVAILABLE"
+        assert (
+            v1.sitescore_v3_assessment["source_market_context_sha256"]
+            == v1.feasibility_assessment["metadata"]["source_market_context_sha256"]
+            == v1.economics_assessment["source_market_context_sha256"]
+        )
+        assert v1.missing_data_reasons == ()
+        assert v1.decision_provenance == initial_prov
+
+        # Read back via both /api/v1/sitescore/reports and /api/v1/operator/network-scoring.
+        app = FastAPI()
+        app.include_router(
+            create_sitescore_router(
+                repository=restarted.sitescore_repository,
+                sitescore_repository_for_tenant=lambda tenant: restarted._scoped_repository("sitescore_repository", tenant),
+                review_service_resolver=restarted.network_review_resolver(),
+                audit_log=restarted.audit_log,
+                runtime_mode="production",
+                model_runtime=runtime,
+            ),
+            prefix="/api/v1",
+        )
+        headers = _signed_w13_headers(restarted, monkeypatch, tenant_id=TENANT, account_id=MANAGER)
+        restarted.engine.execute(
+            "INSERT INTO identity.account_scopes(account_id,modules) VALUES(?,?) ON CONFLICT (account_id) DO UPDATE SET modules=EXCLUDED.modules",
+            (MANAGER, '["sitescore","operator_console"]'),
+        )
+        with TestClient(app) as api_client:
+            listed = api_client.get("/api/v1/sitescore/reports", headers=headers)
+            assert listed.status_code == 200, listed.text
+            assert listed.json()["items"][0]["feasibility"]["recommendation"] == "FEASIBLE"
+            assert listed.json()["items"][0]["decisionProvenance"] == initial_prov
+
+            hist = api_client.get(f"/api/v1/sitescore/reports/{candidate_id}", headers=headers)
+            assert hist.status_code == 200, hist.text
+            assert hist.json()["latest"] == v1.to_dict()
+
+        authority = SyntheticModelAuthority(restarted, runtime)
+        delivery = ScoreExecutionJobRepository(restarted, model_admission=authority)
+        original_promotion = deepcopy(restarted.assisted_intake_store.promotions[promotion["promotion_decision_id"]])
+
+        # Trigger fresh re-score after context change to residential_only (INFEASIBLE / REJECT).
+        docs[candidate_id] = _market_context_doc(candidate_id, TENANT, manifest_id="mf-w13-v2", zoning="residential_only")
+        with operator_client(restarted, runtime, delivery) as op_client:
+            op_headers = _signed_w13_headers(restarted, monkeypatch, tenant_id=TENANT, account_id=MANAGER)
+            ctx_resp = op_client.get(f"/api/v1/operator/network-scoring/candidates/{candidate_id}/execution-context", headers=op_headers)
+            assert ctx_resp.status_code == 200, ctx_resp.text
+            ctx_json = ctx_resp.json()
+            post = op_client.post(
+                f"/api/v1/operator/network-scoring/candidates/{candidate_id}/score",
+                headers=op_headers,
+                json={
+                    "expectedActorSubjectId": MANAGER,
+                    "expectedTenantId": TENANT,
+                    "expectedReportId": ctx_json["reportId"],
+                    "expectedReportVersion": ctx_json["reportVersion"],
+                    "expectedJobVersion": ctx_json["jobVersion"],
+                    "reason": "W13 zoning update rescore",
+                },
+            )
+            assert post.status_code == 202, post.text
+            req = post.json()["executionRequest"]
+            handle_score_execution(_claim(restarted, req["jobId"]), restarted, model_runtime=runtime, model_admission=authority)
+
+            scoring_resp = op_client.get("/api/v1/operator/network-scoring", headers=op_headers)
+            assert scoring_resp.status_code == 200, scoring_resp.text
+            card = scoring_resp.json()["scorecards"][0]
+            assert card["reportVersion"] == 2
+            assert card["feasibility"]["recommendation"] == "INFEASIBLE"
+            assert card["sitescoreV3"]["decision"] == "NO_GO"
+            assert card["recommendation"] == "REJECT"
+            assert card["economics"]["status"] == "available"
+            assert len(card["economics"]["monthlySchedule"]) == 60
+            assert card["decisionProvenance"]["manifest_id"] == "mf-w13-v2"
+            assert "sitescoreV3" in card and "economics" in card and "missingDataReasons" in card
+
+        # Verify v1 report, original initial job, and original promotion remain untouched.
+        assert reports_repo.get_report(v1.report_id) == v1
+        assert _physical(bridge_database, promotion["site_score_job_id"]) == initial_job
+        restarted.assisted_intake_store.refresh(TENANT)
+        assert restarted.assisted_intake_store.promotions[promotion["promotion_decision_id"]] == original_promotion
+
+        # Verify job-owned _put_once replay does not create a duplicate report.
+        v2 = reports_repo.latest(candidate_id)
+        job_repo = _JobResultRepository(
+            TenantScopedDocumentStore(restarted.assisted_intake_store._store, TENANT),
+            req["jobId"],
+            candidate_id,
+        )
+        with restarted.engine.transaction():
+            replayed = job_repo.save_report(v2)
+        assert replayed == v2
+        assert len(reports_repo.history(candidate_id)) == 2
+    finally:
+        restarted.engine.close()
+
+
+def test_decision_stack_missing_data_persists_per_field_reasons_after_restart(bridge_database, monkeypatch):
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _promotion_client(bundle)
+        _, _, promotion = _approved_score(bridge_database, bundle, client)
+        candidate_id = promotion["candidate_site_id"]
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, promotion["site_score_job_id"]), bundle, model_runtime=runtime)
+        assert _physical(bridge_database, promotion["site_score_job_id"])["status"] == "SUCCEEDED"
+    finally:
+        bundle.engine.close()
+
+    restarted = _bundle(bridge_database, monkeypatch)
+    try:
+        report = restarted._scoped_repository("sitescore_repository", TENANT).latest(candidate_id)
+        assert report is not None
+        assert report.recommendation.value == "INVESTIGATE"
+        assert report.payback_period is None and report.payback_p50_months is None
+        assert report.has_financial_result is False
+        assert report.feasibility_assessment["decision"]["recommendation"] == "UNKNOWN_REQUIRES_SURVEY"
+        assert report.economics_assessment["status"] == "unavailable"
+        assert report.sitescore_v3_assessment["assessment"]["decision"] == "INCOMPLETE"
+        domains = {item["domain"] for item in report.missing_data_reasons}
+        assert {"market_context", "feasibility", "economics", "sitescore_v3"} <= domains
+    finally:
+        restarted.engine.close()
+
+
+def test_decision_stack_mid_inference_context_drift_rejects_commit_and_preserves_prior_report(bridge_database, monkeypatch):
+    from modules.external_data.application.market_data_facade import MarketDataFacade
+    from shared.jobs.queue import JobFenceRejectedError
+    from tests.site_economics_fixtures import synthetic_g2_registry
+
+    docs: dict[str, dict] = {}
+    bundle = replace(
+        _bundle(bridge_database, monkeypatch),
+        market_data_facade=MarketDataFacade(client=_SyntheticContextClient(docs)),
+        target_format_registry=synthetic_g2_registry(),
+    )
+    try:
+        client = _promotion_client(bundle)
+        _, _, promotion = _approved_score(bridge_database, bundle, client)
+        candidate_id = promotion["candidate_site_id"]
+        docs[candidate_id] = _market_context_doc(candidate_id, TENANT, manifest_id="mf-drift-1", zoning="commercial")
+        _seed_approved_physical_survey(bundle, tenant_id=TENANT, candidate_site_id=candidate_id, survey_id="survey-drift-1")
+
+        import json
+
+        from modules.sitescore.application.reporting import resolve_decision_context
+
+        bundle.assisted_intake_store.refresh(TENANT)
+        cand_obj = bundle.listing_repository_for_tenant(TENANT).list_candidates()[0]
+        ctx = resolve_decision_context(
+            bundle,
+            tenant_id=TENANT,
+            candidate_site_id=candidate_id,
+            target_format_code=cand_obj.candidate_site.target_format_code or "ODAY_G2",
+            actor_id=MANAGER,
+        )
+        with bridge_database.connect() as connection:
+            row = connection.execute(
+                "SELECT payload FROM workflow.jobs WHERE job_id=%s",
+                (promotion["site_score_job_id"],),
+            ).fetchone()
+            payload = dict(row[0])
+            payload["decision_context_pin"] = ctx.pin_dict()
+            connection.execute(
+                "UPDATE workflow.jobs SET payload=%s::jsonb WHERE job_id=%s",
+                (json.dumps(payload), promotion["site_score_job_id"]),
+            )
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, promotion["site_score_job_id"]), bundle, model_runtime=runtime)
+        bundle.assisted_intake_store.refresh(TENANT)
+        principal = Principal(MANAGER, frozenset({Role.EXPANSION_USER}), Scope(tenant_id=TENANT))
+        authority = SyntheticModelAuthority(bundle, runtime)
+        delivery = ScoreExecutionJobRepository(bundle, model_admission=authority)
+        req = delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+
+        original_infer = runtime.infer
+
+        def drift_during_infer(**kwargs):
+            result = original_infer(**kwargs)
+            docs[candidate_id] = _market_context_doc(candidate_id, TENANT, manifest_id="mf-drift-2", zoning="residential_only")
+            return result
+
+        runtime.infer = drift_during_infer
+        with pytest.raises(JobFenceRejectedError, match="SITESCORE_DECISION_CONTEXT_CHANGED"):
+            handle_score_execution(_claim(bundle, req["jobId"]), bundle, model_runtime=runtime, model_admission=authority)
+        assert delivery._reports(TENANT).latest(candidate_id).report_version == 1
+    finally:
+        bundle.engine.close()
+
+
+def test_decision_stack_cross_tenant_market_context_denied_fail_closed(bridge_database, monkeypatch):
+    from modules.external_data.application.market_data_facade import MarketDataFacade
+
+    docs: dict[str, dict] = {}
+    bundle = replace(
+        _bundle(bridge_database, monkeypatch),
+        market_data_facade=MarketDataFacade(client=_SyntheticContextClient(docs)),
+    )
+    try:
+        client = _promotion_client(bundle)
+        _, _, promotion = _approved_score(bridge_database, bundle, client)
+        candidate_id = promotion["candidate_site_id"]
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, promotion["site_score_job_id"]), bundle, model_runtime=runtime)
+        bundle.assisted_intake_store.refresh(TENANT)
+        principal = Principal(MANAGER, frozenset({Role.EXPANSION_USER}), Scope(tenant_id=TENANT))
+        authority = SyntheticModelAuthority(bundle, runtime)
+        delivery = ScoreExecutionJobRepository(bundle, model_admission=authority)
+        docs[candidate_id] = _market_context_doc(candidate_id, str(uuid4()), manifest_id="mf-foreign", zoning="commercial")
+        with pytest.raises(ScoreDeliveryDenied, match="SITESCORE_MARKET_CONTEXT_AUTHORIZATION_DENIED"):
+            delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+    finally:
+        bundle.engine.close()

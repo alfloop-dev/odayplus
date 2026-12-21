@@ -101,6 +101,7 @@ class ScoreAttempt:
     scored_at: datetime
     token: dict[str, Any]
     _candidate: Any
+    decision_context: Any = None
 
     @property
     def features(self) -> list[Any]:
@@ -236,6 +237,26 @@ class IntakeScoreJobRepository:
         current = read_current_candidate_inputs(self._repository(tenant), self.store, candidate)
         validate_current_candidate_inputs(candidate, current)
 
+    def _resolve_decision_context(
+        self,
+        tenant: str,
+        candidate: Any,
+        *,
+        principal: Any = None,
+        actor_id: str | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        from modules.sitescore.application.reporting import resolve_decision_context
+
+        ctx = resolve_decision_context(
+            self.persistence,
+            tenant_id=tenant,
+            candidate_site_id=candidate.candidate_site.candidate_site_id,
+            target_format_code=candidate.candidate_site.target_format_code or "ODAY_G2",
+            principal=principal,
+            actor_id=actor_id,
+        )
+        return ctx, ctx.pin_dict()
+
     def _parents(self, row: dict[str, Any], *, live: bool = False) -> tuple[dict, dict, Any]:
         payload, tenant = row["payload"], str(row["tenant_id"])
         intake_id, promotion_id = payload["intake_id"], payload["promotion_decision_id"]
@@ -363,6 +384,9 @@ class IntakeScoreJobRepository:
                 raise ScoreDeliveryDenied("SITESCORE_PARENT_BINDING_DENIED")
             self._current_inputs(tenant, candidate)
             admission = validate_score_admission(self.engine, intake, candidate)
+            _, decision_context_pin = self._resolve_decision_context(
+                tenant, candidate, actor_id=context.actor.actor_id,
+            )
             now = self._now()
             correlation = context.correlation_id or intake["correlation_id"]
             UUID(correlation)
@@ -375,6 +399,7 @@ class IntakeScoreJobRepository:
                 "parent_fingerprint": self._fingerprint(intake, promotion, candidate),
                 "prediction_origin_time": now.isoformat(),
                 "admission": admission,
+                "decision_context_pin": decision_context_pin,
                 "retry_policy": retry_policy,
             }
             if native:
@@ -630,6 +655,14 @@ class IntakeScoreJobRepository:
                     raise ScoreDeliveryDenied("SITESCORE_ADMISSION_CHANGED")
                 if score_retry_policy() != row["payload"].get("retry_policy"):
                     raise ScoreDeliveryDenied("SITESCORE_RETRY_POLICY_CHANGED")
+                decision_context, current_pin = self._resolve_decision_context(
+                    tenant, candidate, actor_id=row["payload"].get("actor_id"),
+                )
+                if (
+                    "decision_context_pin" in row["payload"]
+                    and current_pin != row["payload"]["decision_context_pin"]
+                ):
+                    raise ScoreDeliveryDenied("SITESCORE_DECISION_CONTEXT_CHANGED")
             except ScoreDeliveryDenied as exc:
                 self._settle_failed(job, row, intake, promotion, candidate, current, str(exc), False)
                 return None
@@ -640,7 +673,8 @@ class IntakeScoreJobRepository:
             return ScoreAttempt(tenant, row["payload"]["candidate_site_id"],
                                 _time(row["payload"]["prediction_origin_time"]), now,
                                 {"fence": fence, "version": row["version"], "generation": row["payload"]["generation"],
-                                 "fingerprint": row["payload"]["parent_fingerprint"]}, deepcopy(candidate))
+                                 "fingerprint": row["payload"]["parent_fingerprint"]},
+                                deepcopy(candidate), decision_context=decision_context)
 
     def _check_attempt(self, job: JobRecord, attempt: ScoreAttempt, row: dict, intake: dict, promotion: dict, candidate: Any):
         current = self._delivery(job, row)
@@ -657,6 +691,15 @@ class IntakeScoreJobRepository:
             raise JobFenceRejectedError("SITESCORE_ADMISSION_CHANGED")
         if score_retry_policy() != row["payload"].get("retry_policy"):
             raise JobFenceRejectedError("SITESCORE_RETRY_POLICY_CHANGED")
+        if "decision_context_pin" in row["payload"]:
+            try:
+                _, current_pin = self._resolve_decision_context(
+                    attempt.tenant_id, candidate, actor_id=row["payload"].get("actor_id"),
+                )
+            except ScoreDeliveryDenied as exc:
+                raise JobFenceRejectedError(str(exc)) from exc
+            if current_pin != row["payload"]["decision_context_pin"]:
+                raise JobFenceRejectedError("SITESCORE_DECISION_CONTEXT_CHANGED")
         # Evidence locks may have blocked past the original lease deadline.
         # Recheck both leases against the DB clock before publishing anything.
         current = self._delivery(job, row)

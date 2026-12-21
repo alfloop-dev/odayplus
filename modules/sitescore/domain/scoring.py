@@ -390,9 +390,17 @@ class SiteScoreReport:
     brand_transfer_source_references: tuple[str, ...] = ()
     brand_transfer_data_origin: str | None = None
     brand_transfer_simulated_notice: str | None = None
+    feasibility_assessment: dict[str, Any] | None = None
+    economics_assessment: dict[str, Any] | None = None
+    sitescore_v3_assessment: dict[str, Any] | None = None
+    decision_provenance: dict[str, Any] | None = None
+    missing_data_reasons: tuple[dict[str, Any], ...] = ()
 
     @property
     def has_financial_result(self) -> bool:
+        econ = getattr(self, "economics_assessment", None)
+        if isinstance(econ, Mapping) and econ.get("status") == "available":
+            return True
         inputs = (
             _financial_number(getattr(self, "buildout_capex", None)),
             _financial_number(getattr(self, "gross_margin_ratio", None), maximum=1),
@@ -467,11 +475,25 @@ class SiteScoreReport:
             payload["brand_transfer_source_references"] = list(
                 self.__dict__["brand_transfer_source_references"]
             )
+        for name in (
+            "feasibility_assessment",
+            "economics_assessment",
+            "sitescore_v3_assessment",
+            "decision_provenance",
+        ):
+            value = self.__dict__.get(name)
+            if value is not None:
+                payload[name] = value
+        if "missing_data_reasons" in self.__dict__ and (
+            bool(self.__dict__["missing_data_reasons"])
+            or self.__dict__.get("sitescore_v3_assessment") is not None
+        ):
+            payload["missing_data_reasons"] = list(self.__dict__["missing_data_reasons"])
         return payload
 
     def to_summary_dict(self) -> dict[str, Any]:
         """Camel-cased shape matching the SiteScoreReportSummary contract (ODP-UX)."""
-        return {
+        summary: dict[str, Any] = {
             "candidateSiteId": self.candidate_site_id,
             "reportVersion": self.report_version,
             "recommendation": self.recommendation.value,
@@ -499,6 +521,74 @@ class SiteScoreReport:
                 self, "brand_transfer_simulated_notice", None
             ),
         }
+        v3 = getattr(self, "sitescore_v3_assessment", None)
+        feas = getattr(self, "feasibility_assessment", None)
+        econ = getattr(self, "economics_assessment", None)
+        prov = getattr(self, "decision_provenance", None)
+        if any(item is not None for item in (v3, feas, econ, prov)):
+            if isinstance(v3, Mapping):
+                assessment = v3.get("assessment") if isinstance(v3.get("assessment"), Mapping) else {}
+                summary["sitescoreV3"] = {
+                    "documentId": v3.get("document_id"),
+                    "manifestId": v3.get("manifest_id"),
+                    "contractVersion": v3.get("contract_version"),
+                    "decision": assessment.get("decision"),
+                    "readiness": assessment.get("readiness"),
+                    "availability": assessment.get("availability"),
+                    "components": dict(assessment["components"])
+                    if isinstance(assessment.get("components"), Mapping)
+                    else None,
+                    "reasons": list(assessment.get("reasons") or ()),
+                    "sourceMarketContextSha256": v3.get("source_market_context_sha256"),
+                }
+            if isinstance(feas, Mapping):
+                decision = feas.get("decision") if isinstance(feas.get("decision"), Mapping) else {}
+                metadata = feas.get("metadata") if isinstance(feas.get("metadata"), Mapping) else {}
+                summary["feasibility"] = {
+                    "documentId": feas.get("document_id"),
+                    "contractVersion": feas.get("contract_version"),
+                    "recommendation": decision.get("recommendation"),
+                    "reasons": list(decision.get("reasons") or ()),
+                    "approvedSurveyIds": list(metadata.get("approved_survey_ids") or ()),
+                    "bindingRecommendationAllowed": metadata.get("binding_recommendation_allowed"),
+                    "policyVersion": metadata.get("policy_version"),
+                    "sourceMarketContextId": metadata.get("source_market_context_id"),
+                    "sourceMarketContextSha256": metadata.get("source_market_context_sha256"),
+                }
+            if isinstance(econ, Mapping):
+                decision = econ.get("decision") if isinstance(econ.get("decision"), Mapping) else {}
+                metrics = econ.get("metrics") if isinstance(econ.get("metrics"), Mapping) else {}
+                payback = (
+                    metrics.get("simple_payback")
+                    if isinstance(metrics.get("simple_payback"), Mapping)
+                    else {}
+                )
+                summary["economics"] = {
+                    "status": econ.get("status"),
+                    "documentId": econ.get("document_id"),
+                    "contractVersion": econ.get("contract_version"),
+                    "formatCode": econ.get("format_code"),
+                    "formatVersion": econ.get("format_version"),
+                    "assumptionVersion": econ.get("assumption_version"),
+                    "engineVersion": econ.get("engine_version"),
+                    "recommendation": decision.get("recommendation"),
+                    "reasons": list(decision.get("reasons") or ()),
+                    "riskFlags": list(decision.get("risk_flags") or ()),
+                    "leveredNpv": metrics.get("levered_npv"),
+                    "unleveredNpv": metrics.get("unlevered_npv"),
+                    "leveredIrr": metrics.get("levered_irr"),
+                    "simplePaybackMonths": payback.get("payback_months"),
+                    "isPaybackCensored": payback.get("is_censored"),
+                    "averageMonthlyEbitda": metrics.get("average_monthly_ebitda"),
+                    "totalInitialCashOutlay": metrics.get("total_initial_cash_outlay"),
+                    "missingFields": list(econ.get("missing_fields") or ()),
+                    "errorCode": econ.get("error_code"),
+                }
+            if isinstance(prov, Mapping):
+                summary["decisionProvenance"] = dict(prov)
+            missing = getattr(self, "missing_data_reasons", ()) or ()
+            summary["missingDataReasons"] = [dict(item) for item in missing]
+        return summary
 
 
 def score_sites(

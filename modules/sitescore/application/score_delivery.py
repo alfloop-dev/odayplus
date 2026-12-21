@@ -105,6 +105,8 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                 or any(getattr(run, f"{horizon}_{quantile}") != getattr(getattr(report, horizon), quantile)
                        for horizon in ("m1", "m3", "m6", "m12") for quantile in ("p10", "p50", "p90"))):
             raise ScoreDeliveryDenied("SITESCORE_PREDECESSOR_TRACE_UNVERIFIED")
+        if "decision_provenance" in result and getattr(report, "decision_provenance", None) != result["decision_provenance"]:
+            raise ScoreDeliveryDenied("SITESCORE_PREDECESSOR_TRACE_UNVERIFIED")
         return report
 
     def _base(self, original: dict, tenant: str, candidate_id: str):
@@ -248,6 +250,9 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                     raise ScoreDeliveryConflict("SITESCORE_EXECUTION_BASE_VERSION_CONFLICT")
                 self._current_inputs(tenant, candidate)
                 admission = validate_score_admission(self.engine, intake, candidate)
+                _, decision_context_pin = self._resolve_decision_context(
+                    tenant, candidate, principal=principal, actor_id=principal.subject_id,
+                )
                 now = self._now()
                 self._validate_pit(candidate, tenant, now, prediction_origin_time=now)
                 model = self._read_model()
@@ -263,6 +268,7 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                            "original_result": deepcopy(original["result"]), "predecessor_job_id": str(predecessor["job_id"]),
                            "predecessor_job_version": predecessor["version"], "base_report_id": report.report_id,
                            "base_report_version": report.report_version, "input_sha256": self._fingerprint(intake, promotion, candidate),
+                           "decision_context_pin": decision_context_pin,
                            "model_admission": model, "admission": admission, "retry_policy": retry_policy,
                            "result": None, "last_error": None}
                 with self.model_admission.guard(model, tenant_id=tenant):
@@ -279,6 +285,7 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                                "promotion_decision_id": promotion["promotion_decision_id"], "candidate_site_id": candidate_id,
                                "original_job_id": str(original["job_id"]), "actor_id": principal.subject_id,
                                "generation": 1, "parent_fingerprint": request["input_sha256"],
+                               "decision_context_pin": decision_context_pin,
                                "prediction_origin_time": now.isoformat(), "admission": admission, "retry_policy": retry_policy}
                     token = self._signed(job_id, tenant, 1)
                     self.engine.execute("INSERT INTO workflow.jobs(job_id,tenant_id,job_type,aggregate_type,aggregate_id,status,checkpoint,max_attempts,timeout_at,payload,correlation_id,idempotency_key,attempt_token_sha256) VALUES(?,?,?,'candidate_site',?,'QUEUED','SCORE_QUEUED',?,?,?::jsonb,?,?,?)",
@@ -502,6 +509,12 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                     or validate_score_admission(self.engine, intake, candidate) != request["admission"]
                     or score_retry_policy() != request["retry_policy"]):
                 raise ScoreDeliveryDenied("SITESCORE_REPLAY_PINNED_INPUT_CHANGED")
+            if "decision_context_pin" in request:
+                _, current_pin = self._resolve_decision_context(
+                    tenant, candidate, principal=principal, actor_id=principal.subject_id,
+                )
+                if current_pin != request["decision_context_pin"]:
+                    raise ScoreDeliveryDenied("SITESCORE_REPLAY_PINNED_INPUT_CHANGED")
             with self._reports(tenant).report_guard(candidate.candidate_site.candidate_site_id):
                 latest = self._reports(tenant).latest(candidate.candidate_site.candidate_site_id)
                 if latest is None or latest.report_id != request["base_report_id"] or latest.report_version != request["base_report_version"]:
@@ -567,11 +580,16 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
 
     @staticmethod
     def _request_receipt(request: dict, *, created: bool = False) -> dict:
+        result = None
+        if request.get("result") is not None:
+            result = {key: _jsonable(request["result"][key]) for key in ("report_id", "report_version", "sitescore_run_id", "prediction_run_id", "model_version")}
+            if "decision_provenance" in request["result"]:
+                result["decision_provenance"] = _jsonable(request["result"]["decision_provenance"])
         return {"source": "canonical", "created": created, "executionRequestId": request["execution_request_id"],
                 "candidateSiteId": request["candidate_site_id"], "jobId": request["job_id"], "status": request["status"],
                 "actualVersion": request["version"], "jobVersion": request.get("job_version"),
                 "baseReportId": request["base_report_id"], "baseReportVersion": request["base_report_version"],
-                "result": None if request.get("result") is None else {key: _jsonable(request["result"][key]) for key in ("report_id", "report_version", "sitescore_run_id", "prediction_run_id", "model_version")}, "lastError": deepcopy(request.get("last_error")), "correlationId": request["correlation_id"]}
+                "result": result, "lastError": deepcopy(request.get("last_error")), "correlationId": request["correlation_id"]}
 
     def get_execution(self, request_id: str, *, principal: Any) -> dict | None:
         with self.engine.lock:
