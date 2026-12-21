@@ -79,6 +79,7 @@ def test_matched_did_uses_statsmodels_wls_for_point_and_total_effect() -> None:
         "formula": "pair_did_effect ~ 1",
         "weights": "treated_campaign_days",
         "pair_count": 3,
+        "effective_control_count": 3,
         "treated_campaign_days": 9,
     }
     assert report.to_dict()["estimator_metadata"]["library"] == "statsmodels"
