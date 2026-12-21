@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -25,7 +25,7 @@ GATE2_RECEIPT_SCHEMA_VERSION = 1
 GATE2_RECEIPT_KIND = "sitescore-opening-outcome-gate2-receipt"
 CANONICAL_INVENTORY_VERSION = "candidate-site-view-v2"
 CANONICAL_SOURCE_CONTRACT = f"model_ready.candidate_site_view@{CANONICAL_INVENTORY_VERSION}"
-CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS = frozenset({
+CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS = (
     "entity_id",
     "store_id",
     "target_format_code",
@@ -36,23 +36,72 @@ CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS = frozenset({
     "label_horizon_days",
     "data_quality_score",
     "exclusion_reason",
-})
-CANONICAL_DISCOVERY_INVENTORY_SQL = (
-    "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, "
-    "c.is_training_eligible, c.realized_90d_net_revenue, "
-    "c.label_maturity_time, c.label_horizon_days, "
-    "c.data_quality_score, c.exclusion_reason "
-    "FROM model_ready.candidate_site_view c;"
 )
+# Outcome-backfill columns that candidate_site_view may not expose yet.
+_BACKFILL_VIEW_COLUMNS = (
+    ("realized_180d_net_revenue", "double precision"),
+    ("realized_365d_net_revenue", "double precision"),
+    ("label_covered_days", "integer"),
+    ("m6_days", "integer"),
+    ("m12_days", "integer"),
+)
+_PREDICTION_COLUMNS = (
+    ("prediction_as_of", "date"),
+    ("model_version", "text"),
+    ("horizon_code", "text"),
+    ("predicted_revenue", "double precision"),
+    ("p10", "double precision"),
+    ("p90", "double precision"),
+    ("p50", "double precision"),
+    ("dataset_snapshot_id", "text"),
+    ("artifact_lineage_id", "text"),
+)
+
+
+def build_discovery_inventory_sql(*, has_predictions_table: bool = False) -> str:
+    """Build the one query used by both the PostgreSQL inventory and the handback contract.
+
+    Backfill columns are read through to_jsonb so the same text runs before and after the view
+    gains them: a missing column reads as NULL and a backfilled one is picked up. A missing table
+    cannot be referenced that way, so predictions are NULL unless the table exists.
+    """
+    select_cols = [f"c.{col}" for col in CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS]
+    select_cols += [f"(to_jsonb(c) ->> '{col}')::{pg_type} AS {col}" for col, pg_type in _BACKFILL_VIEW_COLUMNS]
+    join_sql = ""
+    if has_predictions_table:
+        select_cols += [f"p.{col}" for col, _ in _PREDICTION_COLUMNS]
+        join_sql = (
+            " LEFT JOIN model_ready.sitescore_predictions p"
+            " ON (c.entity_id = p.entity_id OR c.store_id = p.store_id)"
+            " AND c.opened_on = p.prediction_as_of"
+            f" AND p.model_version = '{CANONICAL_INVENTORY_VERSION}'"
+        )
+    else:
+        select_cols += [f"NULL::{pg_type} AS {col}" for col, pg_type in _PREDICTION_COLUMNS]
+    return f"SELECT {', '.join(select_cols)} FROM model_ready.candidate_site_view c{join_sql};"
+
+
+CANONICAL_DISCOVERY_INVENTORY_SQL = build_discovery_inventory_sql()
+
+# Observed-day counts: how many days of the store's history a source actually covered.
+# candidate_site_view derives label_covered_days from closed order-day partitions, and
+# get_days_elapsed lets m6_days / m12_days limit, never extend, the observed store age.
+_OBSERVED_WINDOW_FIELDS = ("90d_days", "label_covered_days", "m6_days", "m12_days")
+# Nominal horizon: candidate_site_view emits the constant 90::integer AS label_horizon_days, so it
+# names the label's target window and proves coverage only together with data_quality_score = 1.0.
+# A horizon longer than the store's life is still a contradiction.
+_NOMINAL_WINDOW_FIELD = "label_horizon_days"
 MATURITY_90D_DEFINITION = (
     "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 "
     "AND (label_maturity_time IS NOT PROVIDED OR (opened_on + 90d <= label_maturity_time <= observed_at)) "
     "AND observable_age_days >= 90 (when opened_on or store_age_days is provided) "
-    "AND complete 90d observation window proven without exceeding observable_age_days: "
-    "(90d_days / label_covered_days in [90, observable_age_days]) "
-    "OR (canonical view data_quality_score == 1.0 AND label_horizon_days in [90, observable_age_days] "
+    "AND every provided window (90d_days, label_covered_days, label_horizon_days, m6_days, m12_days) "
+    "is a finite number in [90, observable_age_days] "
+    "AND complete 90d observation window proven by: "
+    "(90d_days or label_covered_days) "
+    "OR (canonical view data_quality_score == 1.0 AND label_horizon_days with a known observable_age_days "
     "AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') "
-    "OR (m6_days / m12_days >= 90 with neither m6_covered nor m12_covered set to False); "
+    "OR (m6_days or m12_days with neither m6_covered nor m12_covered set to False); "
     "store_age_days or opened_on alone never proves a complete 90d window; "
     "contradictory windows exceeding observable period, invalid bounds, dates, or label_maturity_time reject maturity"
 )
@@ -463,6 +512,12 @@ def _parse_optional_int(val: Any) -> int | None:
         return None
 
 
+def _normalize_evidence_number(val: Any, parse: Callable[[Any], Any]) -> Any:
+    """Convert a lossless numeric value, else keep it raw so the evaluator rejects it instead of seeing "missing"."""
+    parsed = parse(val)
+    return parsed if parsed is not None and parsed == val else val
+
+
 def _serialize_maturity_time(val: Any) -> Any:
     if isinstance(val, _DATETIME_TYPE):
         if val.tzinfo is not None:
@@ -528,18 +583,18 @@ def normalize_candidate_site_inventory_row(row_map: Mapping[str, Any]) -> dict[s
     if "label_maturity_time" in row_map:
         record["label_maturity_time"] = _serialize_maturity_time(row_map["label_maturity_time"])
     if "label_horizon_days" in row_map:
-        record["label_horizon_days"] = _parse_optional_int(row_map["label_horizon_days"])
+        record["label_horizon_days"] = _normalize_evidence_number(row_map["label_horizon_days"], _parse_optional_int)
     if "data_quality_score" in row_map:
-        record["data_quality_score"] = _parse_optional_float(row_map["data_quality_score"])
+        record["data_quality_score"] = _normalize_evidence_number(row_map["data_quality_score"], _parse_optional_float)
     if "exclusion_reason" in row_map:
         record["exclusion_reason"] = (
             str(row_map["exclusion_reason"])
             if row_map["exclusion_reason"] is not None
             else None
         )
-    for int_key in ("90d_days", "label_covered_days", "m6_days", "m12_days", "store_age_days"):
+    for int_key in (*_OBSERVED_WINDOW_FIELDS, "store_age_days"):
         if row_map.get(int_key) is not None:
-            record[int_key] = _parse_optional_int(row_map.get(int_key))
+            record[int_key] = _normalize_evidence_number(row_map[int_key], _parse_optional_int)
     for cov_key in ("90d_covered", "m6_covered", "m12_covered"):
         if cov_key in row_map and row_map[cov_key] is not None:
             record[cov_key] = row_map[cov_key]
@@ -595,8 +650,8 @@ def _build_canonical_manifest_record(
     # when a different bound caps maturity (or when all bounds are invalid).
     age_evidence = {
         key: _canonical_age_evidence_value(r[key])
-        for key in ("90d_days", "label_covered_days", "m6_days", "m12_days", "store_age_days")
-        if key in r
+        for key in (*_OBSERVED_WINDOW_FIELDS, "store_age_days")
+        if r.get(key) is not None  # SQL NULL and an absent key are the same missing evidence
     }
     if "label_maturity_time" in r:
         maturity_dt = _to_utc_datetime(r["label_maturity_time"])
@@ -859,6 +914,7 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
     segment_metrics: Sequence[dict[str, Any]] = field(default_factory=tuple)
     calibration_summary: dict[str, Any] = field(default_factory=dict)
     observed_at: str | None = None
+    discovery_inventory_query: str = CANONICAL_DISCOVERY_INVENTORY_SQL
     m6_prediction_coverage_ratio: float | None = None
     m12_prediction_coverage_ratio: float | None = None
     m6_normalized_mae: float | None = None
@@ -1061,7 +1117,7 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
                 f"via outcome backfill (ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001) and prediction-source (ODP-PLAN-SITESCORE-PREDICTION-SOURCE-001) receipts."
             )
 
-        executable_query = CANONICAL_DISCOVERY_INVENTORY_SQL
+        executable_query = self.discovery_inventory_query
         return {
             "handback_required": not self.is_gate2_passed,
             "reason_code": self.reason_code,
@@ -1238,6 +1294,7 @@ def evaluate_sitescore_opening_outcome_benchmark(
     min_coverage: float = MIN_COVERAGE_THRESHOLD,
     max_mae: float = MAX_MAE_THRESHOLD,
     observed_at: str | datetime | None = None,
+    discovery_inventory_query: str = CANONICAL_DISCOVERY_INVENTORY_SQL,
 ) -> SiteScoreOpeningOutcomeBenchmarkResult:
     """Evaluate candidate store records against M6/M12 inventory coverage & calibration thresholds."""
     if records is None:
@@ -1456,53 +1513,27 @@ def evaluate_sitescore_opening_outcome_benchmark(
             if float(dqs) != 1.0:
                 return False
 
-        # Direct 90d observation window bounds must cover the first 90 days
-        # and must not exceed the observable store age (no min() truncation).
-        direct_present = False
-        for field_name in ("90d_days", "label_covered_days"):
+        # Validate every provided window before any of them may prove coverage.
+        provided: set[str] = set()
+        for field_name in (*_OBSERVED_WINDOW_FIELDS, _NOMINAL_WINDOW_FIELD):
             value = r.get(field_name)
-            if value is not None:
-                if not isinstance(value, (int, float)) or not _is_finite_float(value):
-                    return False
-                window_int = int(value)
-                if window_int < 90:
-                    return False
-                if observable_days is not None and window_int > observable_days:
-                    return False
-                direct_present = True
-        if direct_present:
-            return True
+            if value is None:
+                continue
+            if not isinstance(value, (int, float)) or not _is_finite_float(value):
+                return False
+            if value < 90 or (observable_days is not None and value > observable_days):
+                return False
+            provided.add(field_name)
 
-        # Canonical candidate_site_view completeness evidence (same contract for PG and handback manifest).
-        if (
-            "data_quality_score" in r
-            and r["data_quality_score"] is not None
-            and "label_horizon_days" in r
-            and r["label_horizon_days"] is not None
-        ):
-            horizon = r["label_horizon_days"]
-            if not isinstance(horizon, (int, float)) or not _is_finite_float(horizon):
-                return False
-            horizon_int = int(horizon)
-            if horizon_int < 90:
-                return False
-            if observable_days is None or horizon_int > observable_days:
-                return False
+        if provided & {"90d_days", "label_covered_days"}:
             return True
-
+        # The view's nominal horizon needs its completeness score (checked above) and a known age.
+        if _NOMINAL_WINDOW_FIELD in provided and r.get("data_quality_score") is not None:
+            return observable_days is not None
         # Longer-horizon coverage may prove 90d observation only when not marked incomplete.
-        if r.get("m6_covered") is False or r.get("m12_covered") is False:
-            return False
-        longer_present = False
-        for field_name in ("m6_days", "m12_days"):
-            value = r.get(field_name)
-            if value is not None:
-                if not isinstance(value, (int, float)) or not _is_finite_float(value):
-                    return False
-                if int(value) < 90:
-                    return False
-                longer_present = True
-        return longer_present
+        return bool(provided & {"m6_days", "m12_days"}) and not (
+            r.get("m6_covered") is False or r.get("m12_covered") is False
+        )
 
     # Build eligible outcome records first so M6/M12 legacy rules remain intact
     # while the sole 90d mature cohort enforces observation window, age, and cutoff.
@@ -1701,8 +1732,13 @@ def evaluate_sitescore_opening_outcome_benchmark(
         "mean_realized_revenue": _round_exact_decimal(overall_mean_y_exact, 2),
     }
 
-    if mature_label_count > 0:
-        sorted_mature = sorted(mature_records, key=lambda r: str(r.get("store_id") or r.get("entity_id") or ""))
+    # Bind every row behind any mature denominator, so an M6/M12-only population stays tamper-evident.
+    bound_population = [
+        r for r in eligible_outcome_records
+        if _has_valid_90d_maturity(r) or has_explicit_m6_outcome(r) or has_explicit_m12_outcome(r)
+    ]
+    if bound_population:
+        sorted_mature = sorted(bound_population, key=lambda r: str(r.get("store_id") or r.get("entity_id") or ""))
         canonical_list = [
             _build_canonical_manifest_record(idx, r, get_days_elapsed(r, "m6_days"), get_days_elapsed(r, "m12_days"))
             for idx, r in enumerate(sorted_mature)
@@ -1755,6 +1791,7 @@ def evaluate_sitescore_opening_outcome_benchmark(
         segment_metrics=tuple(segment_metrics),
         calibration_summary=calibration_summary,
         observed_at=observed_at_iso,
+        discovery_inventory_query=discovery_inventory_query,
         m6_prediction_coverage_ratio=m6_prediction_coverage_ratio,
         m12_prediction_coverage_ratio=m12_prediction_coverage_ratio,
         m6_normalized_mae=m6_normalized_mae,
@@ -2423,12 +2460,13 @@ def verify_sitescore_gate2_receipt(
         else:
             errors.append(_INSUFFICIENT_EVIDENCE_ERROR)
 
-        if mat == 0 or (dataset_manifest is None and not lineage_governed):
+        has_mature_population = any(count is not None and count > 0 for count in (mat, m6_mat, m12_mat))
+        if not has_mature_population or (dataset_manifest is None and not lineage_governed):
             if sum_pop_dig != "UNAVAILABLE":
                 errors.append(f"mature_population_digest must be 'UNAVAILABLE' when dataset snapshot is UNVERIFIED and no authoritative dataset manifest is provided (got {sum_pop_dig!r})")
             if sum_agg_dig != "UNAVAILABLE":
                 errors.append(f"population_aggregate_digest must be 'UNAVAILABLE' when dataset snapshot is UNVERIFIED and no authoritative dataset manifest is provided (got {sum_agg_dig!r})")
-        elif mat is not None and mat > 0:
+        elif mat is not None:
             if not isinstance(sum_pop_dig, str) or not re.fullmatch(HEX64_PATTERN, sum_pop_dig):
                 errors.append(f"Invalid mature_population_digest format: {sum_pop_dig!r}")
             if not isinstance(sum_agg_dig, str) or not re.fullmatch(HEX64_PATTERN, sum_agg_dig):
@@ -2853,6 +2891,11 @@ def verify_sitescore_gate2_receipt(
             EXPECTED_MATURITY_DEF = MATURITY_90D_DEFINITION
             EXPECTED_M6_MATURITY_DEF = "store_age_days >= 180 AND realized_180d_net_revenue IS NOT NULL AND realized_180d_net_revenue >= 0"
             EXPECTED_M12_MATURITY_DEF = "store_age_days >= 365 AND realized_365d_net_revenue IS NOT NULL AND realized_365d_net_revenue >= 0"
+
+            allowed_queries = {build_discovery_inventory_sql(has_predictions_table=flag) for flag in (False, True)}
+            contract_query = bc.get("discovery_inventory_query")
+            if contract_query not in allowed_queries or handback.get("discovery_inventory_query") != contract_query:
+                errors.append("discovery_inventory_query must match the canonical inventory query in both handback locations")
 
             if bc.get("eligibility_definition") != EXPECTED_ELIGIBILITY_DEF:
                 errors.append(f"outcome_backfill_contract.eligibility_definition mismatch: got {bc.get('eligibility_definition')!r}, expected {EXPECTED_ELIGIBILITY_DEF!r}")
@@ -3526,6 +3569,7 @@ __all__ = [
     "GATE2_RECEIPT_KIND",
     "CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS",
     "CANONICAL_DISCOVERY_INVENTORY_SQL",
+    "build_discovery_inventory_sql",
     "SiteScoreOpeningOutcomeBenchmarkResult",
     "Gate2ReceiptVerificationResult",
     "normalize_candidate_site_inventory_row",

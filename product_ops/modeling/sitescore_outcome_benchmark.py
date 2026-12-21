@@ -10,8 +10,7 @@ from typing import Any
 
 from models.sitescore import opening_outcome as _opening_outcome
 from models.sitescore.opening_outcome import (
-    CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS,
-    _parse_optional_float,
+    build_discovery_inventory_sql,
     build_sitescore_gate2_receipt,
     build_sitescore_opening_outcome_model_card,
     evaluate_sitescore_opening_outcome_benchmark,
@@ -22,71 +21,6 @@ DEFAULT_EVIDENCE_DIR = Path(__file__).resolve().parents[2] / "docs" / "evidence"
 DEFAULT_RECEIPT_PATH = DEFAULT_EVIDENCE_DIR / "sitescore_gate2_receipt.json"
 DEFAULT_MODEL_CARD_PATH = DEFAULT_EVIDENCE_DIR / "sitescore_model_card.json"
 DEFAULT_EVIDENCE_DOC_PATH = DEFAULT_EVIDENCE_DIR / "ODP-PLAN-SITESCORE-OUTCOME-001.md"
-
-
-def _build_candidate_site_inventory_sql(
-    view_columns: set[str] | frozenset[str] | None = None,
-    *,
-    has_predictions_table: bool = False,
-) -> str:
-    """Build the canonical candidate_site_view query without CURRENT_DATE or missing columns."""
-    available = set(view_columns) if view_columns is not None else set(CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS)
-
-    def _opt(col: str, pg_type: str) -> str:
-        if col in available:
-            return f"c.{col}"
-        return f"NULL::{pg_type} AS {col}"
-
-    select_cols = [
-        "c.entity_id",
-        "c.store_id",
-        "c.target_format_code",
-        "c.opened_on",
-        "c.is_training_eligible",
-        "c.realized_90d_net_revenue",
-        "c.label_maturity_time",
-        "c.label_horizon_days",
-        "c.data_quality_score",
-        "c.exclusion_reason",
-        _opt("realized_180d_net_revenue", "double precision"),
-        _opt("realized_365d_net_revenue", "double precision"),
-        _opt("label_covered_days", "integer"),
-        _opt("m6_days", "integer"),
-        _opt("m12_days", "integer"),
-    ]
-    if has_predictions_table:
-        select_cols.extend([
-            "p.prediction_as_of",
-            "p.model_version",
-            "p.horizon_code",
-            "p.predicted_revenue",
-            "p.p10",
-            "p.p90",
-            "p.p50",
-            "p.dataset_snapshot_id",
-            "p.artifact_lineage_id",
-        ])
-        join_sql = (
-            " LEFT JOIN model_ready.sitescore_predictions p"
-            " ON (c.entity_id = p.entity_id OR c.store_id = p.store_id)"
-            " AND c.opened_on = p.prediction_as_of"
-            " AND p.model_version = 'candidate-site-view-v2'"
-        )
-    else:
-        select_cols.extend([
-            "NULL::date AS prediction_as_of",
-            "NULL::text AS model_version",
-            "NULL::text AS horizon_code",
-            "NULL::double precision AS predicted_revenue",
-            "NULL::double precision AS p10",
-            "NULL::double precision AS p90",
-            "NULL::double precision AS p50",
-            "NULL::text AS dataset_snapshot_id",
-            "NULL::text AS artifact_lineage_id",
-        ])
-        join_sql = ""
-
-    return f"SELECT {', '.join(select_cols)} FROM model_ready.candidate_site_view c{join_sql}"
 
 
 def run_benchmark_from_inventory(
@@ -114,85 +48,21 @@ def run_benchmark_from_inventory(
     if db_url and "postgresql" in db_url.lower():
         try:
             import psycopg
-            conn = psycopg.connect(db_url)
-            with conn.cursor() as cur:
-                view_columns: set[str] | None = None
-                has_predictions_table = False
-                if hasattr(cur, "fetchone"):
-                    cur.execute(
-                        "SELECT column_name FROM information_schema.columns "
-                        "WHERE table_schema = 'model_ready' "
-                        "AND table_name = 'candidate_site_view'"
-                    )
-                    info_rows = cur.fetchall()
-                    if (
-                        isinstance(info_rows, (list, tuple))
-                        and info_rows
-                        and all(
-                            isinstance(item, (list, tuple))
-                            and len(item) == 1
-                            and isinstance(item[0], str)
-                            for item in info_rows
-                        )
-                    ):
-                        view_columns = {item[0] for item in info_rows}
-                    else:
-                        view_columns = set(CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS)
-
-                    cur.execute("SELECT to_regclass('model_ready.sitescore_predictions')")
-                    reg_row = cur.fetchone()
-                    has_predictions_table = bool(reg_row and reg_row[0] is not None)
-
-                query = _build_candidate_site_inventory_sql(
-                    view_columns,
-                    has_predictions_table=has_predictions_table,
-                )
+            with psycopg.connect(db_url) as conn, conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('model_ready.sitescore_predictions')")
+                query = build_discovery_inventory_sql(has_predictions_table=cur.fetchone()[0] is not None)
                 cur.execute(query)
-                rows = cur.fetchall()
-                cur_desc = getattr(cur, "description", None)
-                fetched: list[dict[str, Any]] = []
-
-                if isinstance(cur_desc, Sequence) and not isinstance(cur_desc, (str, bytes)) and len(cur_desc) > 0:
-                    col_names = [col.name if hasattr(col, "name") else col[0] for col in cur_desc]
-                    for row in rows:
-                        row_map = dict(zip(col_names, row, strict=False))
-                        fetched.append(normalize_candidate_site_inventory_row(row_map))
-                elif not hasattr(cur, "fetchone"):
-                    # Legacy 2-method MockCursor compatibility (unowned tests).
-                    # Fail closed on any explicit historical observed_at.
-                    for row in rows:
-                        is_eligible = bool(row[4])
-                        legacy_record: dict[str, Any] = {
-                            "entity_id": str(row[0]),
-                            "store_id": str(row[1]),
-                            "target_format_code": str(row[2]),
-                            "opened_on": str(row[3]) if row[3] else None,
-                            "is_training_eligible": is_eligible,
-                            "realized_90d_net_revenue": _parse_optional_float(row[5]),
-                            "realized_m6_net_revenue": _parse_optional_float(row[6]),
-                            "realized_m12_net_revenue": _parse_optional_float(row[7]),
-                            "store_age_days": (
-                                int(row[8]) if row[8] is not None and math.isfinite(float(row[8])) else 0
-                            ),
-                            "prediction_as_of": str(row[9]) if row[9] else None,
-                            "model_version": str(row[10]) if row[10] else None,
-                            "horizon_code": str(row[11]) if row[11] else "90d",
-                            "predicted_revenue": _parse_optional_float(row[12]),
-                            "p10": _parse_optional_float(row[13]),
-                            "p90": _parse_optional_float(row[14]),
-                            "p50": _parse_optional_float(row[15]),
-                            "dataset_snapshot_id": str(row[16]) if row[16] else None,
-                            "artifact_lineage_id": str(row[17]) if row[17] else None,
-                        }
-                        if observed_at is None and is_eligible:
-                            legacy_record["90d_days"] = 90
-                        fetched.append(legacy_record)
-
+                columns = [column.name for column in cur.description]
+                fetched = [
+                    normalize_candidate_site_inventory_row(dict(zip(columns, row, strict=True)))
+                    for row in cur.fetchall()
+                ]
                 return evaluate_sitescore_opening_outcome_benchmark(
                     fetched,
                     prediction_receipt=prediction_receipt,
                     provenance="pg16_query",
                     observed_at=effective_observed_at,
+                    discovery_inventory_query=query,
                 )
         except Exception as exc:
             print(f"Notice: PostgreSQL inventory query failed ({exc}); failing closed.", file=sys.stderr)
