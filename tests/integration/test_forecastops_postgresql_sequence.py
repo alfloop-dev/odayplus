@@ -22,7 +22,6 @@ from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.postgresql import PostgresEngine
 
 
-
 def _repository(database_url: str) -> tuple[PostgresEngine, DurableForecastOpsRepository]:
     engine = PostgresEngine(
         database_url,
@@ -188,3 +187,167 @@ def test_sql_v1_worker_four_dimensions_fails_before_any_forecast_save(four_dimen
         handle_forecast(case.job, case)
     assert case.forecastops_repository.history(case.tenant_id, "store-w28-pg") == []
     assert case.forecastops_repository.list_alerts_by_store(case.tenant_id, "store-w28-pg") == []
+
+
+def _upgrade_operational_policy(db, monkeypatch):
+    """Execute the ordered Alembic revision, not a test-local policy seed."""
+    import runpy
+
+    revision = runpy.run_path(
+        "infra/db/migrations/versions/0034_forecast_operational_dimensions.py"
+    )
+    assert revision["revision"] == "0034" and revision["down_revision"] == "0033"
+    with db.connect() as conn, monkeypatch.context() as patch:
+        patch.setattr(
+            revision["op"], "get_bind",
+            lambda: SimpleNamespace(connection=SimpleNamespace(driver_connection=conn)),
+        )
+        revision["upgrade"]()
+
+
+def test_sql_v2_worker_persists_four_independent_dimensions_and_reopens(
+    four_dimension_policy_db, monkeypatch,
+):
+    from apps.worker.oday_worker.handlers import handle_forecast
+    from modules.forecastops.domain.forecasting import OPERATIONAL_DIMENSIONS, AlertLevel
+
+    case = four_dimension_policy_db
+    _upgrade_operational_policy(case.db, monkeypatch)
+    policy = case.forecastops_policy_repository.find_effective(
+        policy_kind="forecast_alert", tenant_id=case.tenant_id, at=case.origin,
+    )
+    assert policy.policy_label == "four-light-policy-v2"
+    assert policy.declared_inputs == (
+        "sitescore_gap_ratio", "unit_cost", "cs_topic", "equipment_downtime",
+    )
+    for metric, spec in OPERATIONAL_DIMENSIONS.items():
+        config = policy.parameters["operational_dimensions"][metric]
+        expected = spec.to_dict()
+        for key in ("unit", "window", "max_staleness_days", "thresholds"):
+            assert config[key] == expected[key]
+
+    handle_forecast(case.job, case)
+    # Read from a second engine/repository, not the producer's object graph.
+    engine, reloaded = _repository(case.db.url())
+    try:
+        forecasts = reloaded.history(case.tenant_id, "store-w28-pg")
+        assert {row.target_metric for row in forecasts} == set(OPERATIONAL_DIMENSIONS)
+        assert len({row.forecast_output_id for row in forecasts}) == 4
+        predictions = reloaded.get_predictions(case.tenant_id, "pred-run-forecast-" + case.job.job_id)
+        assert len(predictions) == 4
+        assert {row.target_name: row.unit for row in predictions} == {
+            metric: spec.unit for metric, spec in OPERATIONAL_DIMENSIONS.items()
+        }
+        alerts = reloaded.list_alerts_by_store(case.tenant_id, "store-w28-pg")
+        assert len(alerts) == 4
+        assert all(alert.policy_version_id == policy.policy_version_id for alert in alerts)
+        assert all(alert.alert_level is AlertLevel.RED for alert in alerts)
+        by_metric = {row.evidence_json["target_metric"]: row for row in alerts}
+        for metric in ("unit_cost", "cs_topic", "equipment_downtime"):
+            assert by_metric[metric].evidence_json["source_event_ids"]
+        cost_alert = by_metric["unit_cost"]
+        reloaded.save_alert(cost_alert.close_with_disposition(
+            disposition="TRUE_POSITIVE", actor="simulated-operator", now=case.origin,
+        ))
+        handle_forecast(case.job, case)
+        assert len(reloaded.history(case.tenant_id, "store-w28-pg")) == 4
+        closed = reloaded.get_alert(case.tenant_id, cost_alert.alert_id)
+        assert closed.status == "closed" and closed.disposition == "TRUE_POSITIVE"
+    finally:
+        engine.close()
+
+
+def test_sql_v2_seed_preserves_history_and_is_shared_by_onboarding(
+    four_dimension_policy_db, monkeypatch,
+):
+    case = four_dimension_policy_db
+    with case.db.connect() as conn:
+        before = conn.execute(
+            "SELECT row_to_json(p) FROM workflow.decision_policies p "
+            "WHERE tenant_id = %s ORDER BY policy_version_id", (case.tenant_id,),
+        ).fetchall()
+    _upgrade_operational_policy(case.db, monkeypatch)
+    with case.db.connect() as conn:
+        after = conn.execute(
+            "SELECT row_to_json(p) FROM workflow.decision_policies p "
+            "WHERE tenant_id = %s ORDER BY policy_version_id", (case.tenant_id,),
+        ).fetchall()
+        by_id = {row[0]["policy_version_id"]: row[0] for row in after}
+        for (old,) in before:
+            current = by_id[old["policy_version_id"]].copy()
+            if old["policy_label"] == "four-light-policy-v1":
+                assert datetime.fromisoformat(current["effective_to"]) == datetime(2026, 12, 21, tzinfo=UTC)
+                current["effective_to"] = old["effective_to"]
+            assert current == old
+        new_tenant = str(uuid4())
+        conn.execute("INSERT INTO core.tenants VALUES (%s)", (new_tenant,))
+        for tenant in (case.tenant_id, new_tenant):
+            resolved = conn.execute("""
+                SELECT (
+                    SELECT policy_label FROM workflow.decision_policies
+                    WHERE tenant_id = %s AND policy_kind = 'forecast_alert'
+                      AND effective_from <= at AND (effective_to IS NULL OR at < effective_to)
+                ) FROM (VALUES
+                    (TIMESTAMPTZ '2026-08-31 00:00:00+00'),
+                    (TIMESTAMPTZ '2026-12-20 23:59:59.999999+00'),
+                    (TIMESTAMPTZ '2026-12-21 00:00:00+00')
+                ) AS instants(at) ORDER BY at
+            """, (tenant,)).fetchall()
+            assert [row[0] for row in resolved] == [
+                "four-light-policy-0.0.0-retrofit", "four-light-policy-v1", "four-light-policy-v2",
+            ]
+        snapshot = conn.execute(
+            "SELECT row_to_json(p) FROM workflow.decision_policies p ORDER BY policy_version_id"
+        ).fetchall()
+    _upgrade_operational_policy(case.db, monkeypatch)
+    with case.db.connect() as conn:
+        conn.execute("SELECT workflow.seed_forecast_alert_policy(%s)", (case.tenant_id,))
+        conn.execute("SELECT workflow.seed_forecast_alert_policy(%s)", (new_tenant,))
+        assert conn.execute(
+            "SELECT row_to_json(p) FROM workflow.decision_policies p ORDER BY policy_version_id"
+        ).fetchall() == snapshot
+
+
+@pytest.mark.parametrize("customization", ["thresholds", "declared_inputs", "approval", "custom_version", "retired"])
+def test_sql_v2_seed_never_overwrites_or_reactivates_custom_policies(
+    four_dimension_policy_db, monkeypatch, customization,
+):
+    case = four_dimension_policy_db
+    with case.db.connect() as conn:
+        if customization == "thresholds":
+            conn.execute("""
+                UPDATE workflow.decision_policies
+                SET parameters = jsonb_set(parameters, '{thresholds,0,value}', '-0.99')
+                WHERE tenant_id = %s AND policy_label = 'four-light-policy-v1'
+            """, (case.tenant_id,))
+        elif customization == "declared_inputs":
+            conn.execute("""
+                UPDATE workflow.decision_policies SET declared_inputs = ARRAY['custom-input']
+                WHERE tenant_id = %s AND policy_label = 'four-light-policy-v1'
+            """, (case.tenant_id,))
+        elif customization == "approval":
+            conn.execute("""
+                UPDATE workflow.decision_policies SET approved_by = 'tenant-policy-owner'
+                WHERE tenant_id = %s AND policy_label = 'four-light-policy-v1'
+            """, (case.tenant_id,))
+        elif customization == "custom_version":
+            conn.execute("""
+                UPDATE workflow.decision_policies
+                SET policy_version_id = 'four-light-policy-custom:' || tenant_id::text,
+                    policy_label = 'four-light-policy-custom', policy_version = '1.1.0'
+                WHERE tenant_id = %s AND policy_label = 'four-light-policy-v1'
+            """, (case.tenant_id,))
+        else:
+            conn.execute("""
+                UPDATE workflow.decision_policies SET effective_to = '2026-12-01 00:00:00+00'
+                WHERE tenant_id = %s AND policy_label = 'four-light-policy-v1'
+            """, (case.tenant_id,))
+        snapshot = conn.execute(
+            "SELECT row_to_json(p) FROM workflow.decision_policies p ORDER BY policy_version_id"
+        ).fetchall()
+    _upgrade_operational_policy(case.db, monkeypatch)
+    with case.db.connect() as conn:
+        conn.execute("SELECT workflow.seed_forecast_alert_policy(%s)", (case.tenant_id,))
+        assert conn.execute(
+            "SELECT row_to_json(p) FROM workflow.decision_policies p ORDER BY policy_version_id"
+        ).fetchall() == snapshot
