@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from capacity_controller import is_capacity_sidecar, parent_sidecar_refusal
-from common import execution_context_files, normalize_agent_id, utc_now
+from common import execution_context_files, normalize_agent_id, parse_utc_timestamp, utc_now
 from dispatch_policy import REASON_HELPER_CLAIM, REASON_OWNED_FINALIZE, REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, REASON_REVIEW_READY, worker_logical_dispatch_agent_id
 import verification_evidence
 from runtime_state import ACTIVE_WORKER_STATUSES, queue_event_moved_from_worker, worker_queue_record
@@ -3225,8 +3225,13 @@ def _drift_rebuild_refusal(
     Rebuilding removes the checkout, so it is allowed only for this task's own
     managed path, unlocked, held by no active worker or live process, and only
     once ``drifted_checkout_loss_refusal`` proved from metadata alone that it
-    holds nothing but the pushed branch tip.  Nothing here moves or writes.
+    holds nothing but the pushed branch tip.  Only the canonical task names the
+    branch and protection that proof is about: a dispatch snapshot never does,
+    for the lease no more than for the read-only question.  Nothing here moves
+    or writes.
     """
+    if target.canonical_record is None:
+        return f"rebuild_refused: canonical task record for {target.workspace_task_id} is unavailable", None
     try:
         path, canonical = worktree_path.resolve(), target.worktree_path.resolve()
     except (OSError, RuntimeError, ValueError):
@@ -3257,10 +3262,14 @@ def _drift_rebuild_refusal(
         return f"rebuild_refused: checkout in use ({holder})", None
     if _git_operation_in_progress(path):
         return "rebuild_refused: unresolved_git_operation", None
+    lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(target.workspace_task_id)
+    leased_at = parse_utc_timestamp(lease.get("last_used_at")) if isinstance(lease, dict) else None
     refusal, head = drifted_checkout_loss_refusal(
         path,
         target.branch,
         materialized_paths=materialized_paths,
+        materialized_at=leased_at.timestamp() if leased_at else None,
+        generated={"AI_COLLABORATION_GUIDE.md": _generated_collaboration_guide({}).encode("utf-8")},
         frozen_paths=target.protected_paths if target.frozen_base is not None else (),
     )
     if refusal or not head:

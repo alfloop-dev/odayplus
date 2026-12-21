@@ -17,7 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Container, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -453,11 +453,83 @@ def _stat_matches_index(metadata: os.stat_result, mode: str, recorded: dict[str,
     return entry_mtime_ns < index_mtime_ns
 
 
+#: CPython's own name for the compiled form of ``<dir>/<stem>.py`` (PEP 3147).
+_BYTECODE_NAME = re.compile(
+    r"(?:(?P<directory>.+)/)?__pycache__/(?P<stem>[^/]+)\.cpython-\d+(?:-pytest-[0-9A-Za-z.]+)?(?:\.opt-[12])?\.pyc"
+)
+#: The fixed file names pytest and ruff give their own caches at the repository root.
+_TOOL_CACHE_NAME = re.compile(
+    r"\.pytest_cache/(?:\.gitignore|CACHEDIR\.TAG|README\.md|v/cache/(?:lastfailed|nodeids|stepwise))"
+    r"|\.ruff_cache/(?:\.gitignore|CACHEDIR\.TAG|\d+\.\d+\.\d+/\d+)"
+)
+#: The lock beside the status file (``scripts/ai_status.py``) and the runtime locks in ``.orchestrator/``.
+_RUNTIME_LOCK_NAME = re.compile(r"ai-status\.json\.lock|\.orchestrator/[^/]+\.lock")
+
+
+def _reproducible_untracked_entry(
+    root: Path,
+    path: str,
+    tracked: Container[str],
+    seeds: frozenset[str],
+    seeded_at: float | None,
+    generated: Mapping[str, bytes],
+) -> bool:
+    """Whether removing this untracked file loses nothing.
+
+    Being ignored proves nothing: ``.gitignore`` also names the only copy of
+    local data (``.odp_data/``, ``*.sqlite3``, ``.env``).  An entry counts only
+    on one of these grounds; anything else, ``.venv`` and ``node_modules``
+    included, is content someone may still need:
+
+    * orchestrator seed -- exactly a path the lease recorded writing, unchanged
+      since that lease (``ctime``, which no writer can set back).  The next
+      lease writes it again from the board;
+    * generated file -- a name whose exact bytes the orchestrator generates
+      itself, holding those bytes.  A lease records such a file only when it
+      first writes it, so every checkout leased twice carries an unrecorded
+      one.  This is the one file read here, and it is untracked and outside
+      the domain; every other ground is the name and ``lstat`` alone;
+    * bytecode -- CPython's name for the compiled form of a source HEAD
+      tracks, so any import regenerates it from the pushed commit;
+    * pytest or ruff cache -- a file name the tool itself assigns; the next run
+      regenerates it and nothing else is kept under that name;
+    * runtime lock -- a known lock name whose size is zero: there is no content.
+    """
+    try:
+        metadata = (root / path).lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(metadata.st_mode):
+        return False
+    if (
+        path in seeds
+        and seeded_at is not None
+        # The lease time has whole seconds and is taken after the seeds are written.
+        and metadata.st_ctime_ns // 1_000_000_000 <= seeded_at
+        and is_safe_context_destination(root, path)
+    ):
+        return True
+    if path in generated:
+        try:
+            return metadata.st_size == len(generated[path]) and (root / path).read_bytes() == generated[path]
+        except OSError:
+            return False
+    bytecode = _BYTECODE_NAME.fullmatch(path)
+    if bytecode:
+        directory = bytecode["directory"]
+        return f"{directory + '/' if directory else ''}{bytecode['stem']}.py" in tracked
+    if _RUNTIME_LOCK_NAME.fullmatch(path):
+        return metadata.st_size == 0
+    return bool(_TOOL_CACHE_NAME.fullmatch(path))
+
+
 def drifted_checkout_loss_refusal(
     worktree_path: Path | str,
     branch: str,
     *,
     materialized_paths: Iterable[object] | None = None,
+    materialized_at: float | None = None,
+    generated: Mapping[str, bytes] | None = None,
     prefixes: Iterable[str] | None = None,
     frozen_paths: tuple[str, ...] = (),
 ) -> tuple[str | None, str | None]:
@@ -467,7 +539,8 @@ def drifted_checkout_loss_refusal(
     patterns are no longer the domain's, so status, diff and every other
     reader that may hash a working file stay off it.  Everything here is
     metadata -- refs, the index with its recorded ``lstat`` data, tree
-    objects, untracked names -- and the answer is "nothing to lose" only when
+    objects, untracked names (and the bytes of a file named in ``generated``,
+    which the orchestrator itself wrote) -- and the answer is "nothing to lose" only when
     every question has a positive answer:
 
     * HEAD is attached to ``branch``, and the branch is exactly the commit
@@ -476,11 +549,13 @@ def drifted_checkout_loss_refusal(
       and records exactly HEAD's tree;
     * every skip-worktree entry is absent from disk, and every other entry's
       ``lstat`` equals what the index recorded and is not racily clean.  A
-      mismatch outside the domain is settled the way Git settles it, by
-      hashing that file; a domain body is never opened, so a mismatch there
-      refuses;
-    * every untracked name is a recorded orchestrator seed, or is ignored by
-      rules read from outside the domain.  An untracked domain entry refuses.
+      mismatch refuses, inside the domain or out: settling it would take
+      reading the file, and no tracked file is opened here;
+    * every untracked entry is reproducible on a ground
+      ``_reproducible_untracked_entry`` names, ignored or not.  An untracked
+      domain entry refuses.  ``materialized_at`` is when the lease recorded
+      its seeds (epoch seconds); without it no seed is proven.  ``generated``
+      maps a path to the exact bytes the orchestrator generates for it.
 
     Anything unreadable refuses with the question that could not be answered.
     """
@@ -535,7 +610,6 @@ def drifted_checkout_loss_refusal(
             return "rebuild_refused: unreadable_metadata: HEAD tree", None
         tracked[os.fsdecode(name)] = (fields[0], fields[2])
 
-    to_hash: list[tuple[str, str]] = []
     seen: set[str] = set()
     for tag, mode, object_id, stage, path, recorded in indexed:
         if stage != "0":
@@ -559,73 +633,26 @@ def drifted_checkout_loss_refusal(
             return f"rebuild_refused: skip-worktree {path} is present on disk", None
         if _stat_matches_index(metadata, mode, recorded, index_mtime_ns):
             continue
-        if in_domain(path):
-            return f"rebuild_refused: protected body {path} cannot be proven unchanged without reading it", None
-        if (
-            mode not in {"100644", "100755"}
-            or not stat.S_ISREG(metadata.st_mode)
-            or bool(metadata.st_mode & 0o100) != (mode == "100755")
-        ):
-            return f"rebuild_refused: {path} changed kind or mode", None
-        if "\n" in path:
-            return f"rebuild_refused: {path!r} cannot be hashed by name", None
-        to_hash.append((path, object_id))
+        kind = "protected body" if in_domain(path) else "tracked file"
+        return f"rebuild_refused: {kind} {path} cannot be proven unchanged without reading it", None
     if set(tracked) - seen:
         return f"rebuild_refused: uncommitted removal of {sorted(set(tracked) - seen)[0]}", None
-    if to_hash:
-        try:
-            hashed = subprocess.run(
-                ["git", "hash-object", "--stdin-paths"],
-                cwd=root,
-                input=b"".join(os.fsencode(path) + b"\n" for path, _ in to_hash),
-                capture_output=True,
-                check=False,
-            )
-        except (OSError, ValueError):
-            hashed = None
-        if hashed is None or hashed.returncode != 0:
-            return "rebuild_refused: unreadable_metadata: working files outside the domain", None
-        digests = hashed.stdout.decode("ascii", "replace").split()
-        if len(digests) != len(to_hash):
-            return "rebuild_refused: unreadable_metadata: working files outside the domain", None
-        for (path, object_id), digest in zip(to_hash, digests, strict=True):
-            if digest != object_id:
-                return f"rebuild_refused: uncommitted change to {path}", None
 
     # No --exclude-standard: listing opens no ignore file at all, and every
     # name is listed, so a domain entry inside an untracked directory is seen.
     others = _git_metadata(root, "ls-files", "-z", "--others")
-    if others is None or others.returncode != 0:
+    # Git only warns about a directory it cannot list, so a warning is an unread answer.
+    if others is None or others.returncode != 0 or others.stderr:
         return "rebuild_refused: unreadable_metadata: untracked entries", None
-    allowlist = normalize_materialized_paths(materialized_paths)
-    candidates: list[bytes] = []
+    seeds = normalize_materialized_paths(materialized_paths)
     for record in others.stdout.split(b"\0"):
         if not record:
             continue
         path = os.fsdecode(record)
         if in_domain(path):
             return f"rebuild_refused: untracked protected-domain entry {path}", None
-        if not is_reusable_dirt_entry("??", path, root, allowlist):
-            candidates.append(record)
-    if candidates:
-        # Ancestors of a name outside the domain lie outside it too, so the
-        # ignore files consulted here are never domain bodies.
-        try:
-            checked = subprocess.run(
-                ["git", "check-ignore", "-z", "--stdin"],
-                cwd=root,
-                input=b"".join(record + b"\0" for record in candidates),
-                capture_output=True,
-                check=False,
-            )
-        except (OSError, ValueError):
-            checked = None
-        if checked is None or checked.returncode not in {0, 1}:
-            return "rebuild_refused: unreadable_metadata: ignore rules", None
-        ignored = set(checked.stdout.split(b"\0"))
-        for record in candidates:
-            if record not in ignored:
-                return f"rebuild_refused: untracked content {os.fsdecode(record)}", None
+        if not _reproducible_untracked_entry(root, path, tracked, seeds, materialized_at, generated or {}):
+            return f"rebuild_refused: untracked content {path}", None
     return None, head
 
 

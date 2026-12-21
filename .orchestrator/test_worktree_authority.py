@@ -2747,7 +2747,11 @@ class SparseDriftRebuildTests(unittest.TestCase):
         self._git(root, "init", "--bare", str(self.origin))
         self._git(root, "init", "-b", "dev", str(seed))
         (seed / "README.md").write_text("one\n", encoding="utf-8")
-        (seed / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+        (seed / ".gitignore").write_text(
+            "__pycache__/\n.pytest_cache/\n.ruff_cache/\n*.json.lock\n.odp_data/\n*.sqlite3\n.env\n", encoding="utf-8"
+        )
+        (seed / "pkg").mkdir()
+        (seed / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
         (seed / self.BODY).parent.mkdir(parents=True)
         (seed / self.BODY).write_text("synthetic body\n", encoding="utf-8")
         self._git(seed, "add", ".")
@@ -2779,12 +2783,14 @@ class SparseDriftRebuildTests(unittest.TestCase):
             "worker_worktrees": {"root": str(root / "worktrees")},
         }
 
-    def _lease(self, task_id: str | None = None) -> tuple[str | None, bool, str | None]:
-        """The read-only question, then the real lease, for one task."""
+    def _lease(self, task_id: str | None = None, *, board: str | None = None) -> tuple[str | None, bool, str | None]:
+        """The read-only question, then the real lease, for one task (``board`` replaces the status file's text)."""
         task_id = task_id or self.TASK
         record = {"id": task_id, "owner": "Claude"}
         config = self._config()
-        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        Path(config["paths"]["status_file"]).write_text(
+            json.dumps({"tasks": [record]}) if board is None else board, encoding="utf-8"
+        )
         request = supervisor.DeliveryRequest(
             agent_id="claude",
             provider="claude",
@@ -2903,8 +2909,7 @@ class SparseDriftRebuildTests(unittest.TestCase):
     def test_clean_pushed_checkout_is_rebuilt_at_the_same_branch_and_commit(self) -> None:
         worktree = self._pushed_task_checkout()
         head = self._out(worktree, "rev-parse", "HEAD")
-        (worktree / "pkg" / "__pycache__").mkdir(parents=True)
-        (worktree / "pkg" / "__pycache__" / "mod.pyc").write_bytes(b"ignored build output")
+        self._plant_reproducible(worktree)
         self._drift(worktree)
         before = worktree_cleanliness.protected_body_sparse_patterns()
 
@@ -2919,8 +2924,9 @@ class SparseDriftRebuildTests(unittest.TestCase):
         self.assertEqual([event["message"] for event in rebuilt], [f"rebuilt_at_{head[:12]}"])
         self.assertEqual(worktree_cleanliness.protected_body_sparse_patterns(), before, "the rule is not relaxed")
 
-    def test_rebuild_proof_never_reads_a_domain_body(self) -> None:
+    def test_rebuild_proof_reads_no_tracked_file_and_no_domain_body(self) -> None:
         worktree = self._pushed_task_checkout()
+        self._plant_reproducible(worktree)
         self._drift(worktree)
         commands: list[list[str]] = []
         stdin: list[bytes] = []
@@ -2937,7 +2943,12 @@ class SparseDriftRebuildTests(unittest.TestCase):
             opened.append(str(file))
             return real_open(file, *a, **kw)
 
-        with mock.patch("subprocess.run", side_effect=recording_run), mock.patch("builtins.open", side_effect=recording_open):
+        # ``pathlib`` opens through ``io``, everything else through ``builtins``.
+        with (
+            mock.patch("subprocess.run", side_effect=recording_run),
+            mock.patch("builtins.open", side_effect=recording_open),
+            mock.patch("io.open", side_effect=recording_open),
+        ):
             refusal, head = worker_workspace._drift_rebuild_refusal(
                 self.state,
                 worker_workspace._resolve_worker_lease_target(
@@ -2950,16 +2961,45 @@ class SparseDriftRebuildTests(unittest.TestCase):
                     worker_workspace.worker_worktree_settings(self._config()),
                 )[0],
                 worktree,
-                [],
+                worker_workspace._orchestrator_materialized_paths(self.state, None, self.TASK),
             )
 
         self.assertIsNone(refusal)
         self.assertEqual(head, self._out(worktree, "rev-parse", "HEAD"))
-        readers = {"status", "diff", "diff-files", "diff-index", "cat-file", "show", "update-index", "add", "grep"}
+        readers = {"status", "diff", "diff-files", "diff-index", "cat-file", "show", "update-index", "add", "grep", "hash-object", "check-ignore"}
         self.assertEqual([c for c in commands if c[:1] == ["git"] and readers & set(c[1:3])], [])
         self.assertTrue(all(b"tests/sources" not in data for data in stdin), stdin)
-        self.assertEqual([path for path in opened if "tests/sources" in path], [])
+        inside = [path for path in opened if path.startswith(f"{worktree}/") and not path.startswith(f"{worktree}/.git")]
+        self.assertEqual(inside, [str(worktree / "AI_COLLABORATION_GUIDE.md")], "only the generated guide is compared")
         self.assertTrue((worktree / self.BODY).is_file(), "the proof itself removes nothing")
+
+    def _plant_reproducible(self, worktree: Path) -> list[Path]:
+        """One entry on every ground the allowlist names, as a worker's session leaves them."""
+        brief = ".orchestrator/task-briefs/drift_001.md"
+        planted = {
+            "pkg/__pycache__/mod.cpython-312.pyc": b"bytecode",
+            "pkg/__pycache__/mod.cpython-312-pytest-9.1.1.pyc": b"bytecode",
+            "pkg/__pycache__/mod.cpython-312.opt-1.pyc": b"bytecode",
+            ".pytest_cache/.gitignore": b"*\n",
+            ".pytest_cache/CACHEDIR.TAG": b"tag",
+            ".pytest_cache/README.md": b"readme",
+            ".pytest_cache/v/cache/lastfailed": b"{}",
+            ".pytest_cache/v/cache/nodeids": b"[]",
+            ".ruff_cache/.gitignore": b"*\n",
+            ".ruff_cache/CACHEDIR.TAG": b"tag",
+            ".ruff_cache/0.9.0/1234567890": b"cache",
+            "ai-status.json.lock": b"",
+            "AI_COLLABORATION_GUIDE.md": worker_workspace._generated_collaboration_guide({}).encode("utf-8"),
+            brief: b"# Task Brief\n",
+        }
+        for name, body in planted.items():
+            (worktree / name).parent.mkdir(parents=True, exist_ok=True)
+            (worktree / name).write_bytes(body)
+        # The lease records the seeds it wrote, then its own time.  The guide is
+        # not among them: a second lease finds it in place and leaves it out.
+        lease = self.state["worker_worktrees"]["leases"][self.TASK]
+        lease.update(materialized_context_files=[brief], last_used_at=supervisor.utc_now())
+        return [worktree / name for name in planted]
 
     def _refused_case(self, refusal: str, plant) -> None:
         worktree = self._pushed_task_checkout()
@@ -2986,9 +3026,105 @@ class SparseDriftRebuildTests(unittest.TestCase):
 
     def test_dirty_tracked_file_keeps_the_checkout(self) -> None:
         self._refused_case(
-            "uncommitted change to README.md",
+            "tracked file README.md cannot be proven unchanged without reading it",
             lambda worktree: (worktree / "README.md").write_text("changed\n", encoding="utf-8"),
         )
+
+    def test_unproven_tracked_file_keeps_the_checkout_even_with_identical_bytes(self) -> None:
+        # Same bytes, newer mtime: only a content read could settle it, so it is not settled.
+        self._refused_case(
+            "tracked file README.md cannot be proven unchanged without reading it",
+            lambda worktree: os.utime(worktree / "README.md"),
+        )
+
+    def test_ignored_local_data_keeps_the_checkout_byte_for_byte(self) -> None:
+        worktree = self._pushed_task_checkout()
+        reproducible = self._plant_reproducible(worktree)
+        self._drift(worktree)
+        only_copies = {
+            ".odp_data/product.sqlite3": b"SQLite format 3\0only copy",
+            ".odp_data/exports/run.json": b'{"only": "copy"}',
+            "pkg/local.sqlite3": b"SQLite format 3\0another only copy",
+            ".env": b"LOCAL=1\n",
+            # Inside a cache directory, but not something the tool can make again.
+            "pkg/__pycache__/notes.txt": b"notes",
+            "pkg/__pycache__/gone.cpython-312.pyc": b"no tracked source",
+            ".pytest_cache/v/cache/mine": b"mine",
+            ".ruff_cache/0.9.0/mine.sqlite3": b"mine",
+            ".orchestrator/evidence/receipt.json.lock": b"",
+            ".orchestrator/worker.lock": b"held content",
+        }
+        for name, body in only_copies.items():
+            with self.subTest(name):
+                path = worktree / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+                before = path.lstat()
+                asked, ok, message = self._lease()
+                self._assert_kept(worktree, f"rebuild_refused: untracked content {name}", asked, ok, message)
+                self.assertEqual(path.read_bytes(), body)
+                self.assertEqual((path.lstat().st_ino, path.lstat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+                path.unlink()
+        self.assertTrue(all(path.is_file() for path in reproducible))
+        # With every only copy gone, the caches and seeds alone do not hold the rebuild up.
+        asked, ok, message = self._lease()
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self.assertIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+
+    def test_seed_changed_after_the_lease_keeps_the_checkout(self) -> None:
+        def edited_brief(worktree: Path) -> None:
+            self._plant_reproducible(worktree)
+            self.state["worker_worktrees"]["leases"][self.TASK]["last_used_at"] = "2026-01-01T00:00:00Z"
+
+        self._refused_case("untracked content .orchestrator/task-briefs/drift_001.md", edited_brief)
+
+    def test_edited_collaboration_guide_keeps_the_checkout(self) -> None:
+        def edited_guide(worktree: Path) -> None:
+            self._plant_reproducible(worktree)
+            guide = worktree / "AI_COLLABORATION_GUIDE.md"
+            guide.write_bytes(guide.read_bytes()[:-1] + b"!")
+
+        self._refused_case("untracked content AI_COLLABORATION_GUIDE.md", edited_guide)
+
+    def test_symlink_under_a_cache_name_keeps_the_checkout(self) -> None:
+        def plant(worktree: Path) -> None:
+            (worktree / "pkg" / "__pycache__").mkdir()
+            (worktree / "pkg" / "__pycache__" / "mod.cpython-312.pyc").symlink_to("elsewhere")
+
+        self._refused_case("untracked content pkg/__pycache__/mod.cpython-312.pyc", plant)
+
+    def test_directory_git_cannot_list_keeps_the_checkout(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root lists every directory")
+
+        def plant(worktree: Path) -> None:
+            hidden = worktree / "hidden"
+            hidden.mkdir()
+            (hidden / "data.txt").write_text("unseen\n", encoding="utf-8")
+            hidden.chmod(0)
+            self.addCleanup(hidden.chmod, 0o700)
+
+        self._refused_case("unreadable_metadata: untracked entries", plant)
+
+    def test_unreadable_canonical_task_refuses_the_question_and_the_lease(self) -> None:
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        for board in ("{ not json", json.dumps({"tasks": []})):
+            with self.subTest(board):
+                before = self._footprint(self.TASK)
+                # The request still carries a full snapshot of the task.
+                asked, ok, message = self._lease(board=board)
+                refusal = f"canonical task record for {self.TASK} is unavailable"
+                self.assertIn(refusal, asked or "")
+                self.assertFalse(ok)
+                self.assertIn(f"{worktree_cleanliness.SPARSE_PATTERN_DRIFT}; rebuild_refused: {refusal}", message or "")
+                self.assertEqual(self._footprint(self.TASK), before)
+        self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+        # The same checkout is rebuilt once the board can be read again.
+        asked, ok, message = self._lease()
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
 
     def test_staged_change_keeps_the_checkout(self) -> None:
         def plant(worktree: Path) -> None:
