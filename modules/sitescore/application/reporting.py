@@ -1055,14 +1055,18 @@ class SiteScoreReportService:
             warnings.append(f"sitescore_v3_{v3_doc.assessment.decision.value.lower()}")
         warnings = list(dict.fromkeys(warnings))
 
-        positives = list(base_report.key_positive_factors)
+        positives = [p for p in base_report.key_positive_factors if p != "payback_within_target"]
         if feasibility_doc.decision.recommendation == FeasibilityDecision.FEASIBLE:
             positives.append("physical_feasibility_passed")
         if economics_doc is not None and economics_doc.decision.recommendation == EconomicsDecision.GO:
             positives.append("site_economics_go")
         positives = list(dict.fromkeys(positives))
 
-        negatives = [n for n in base_report.key_negative_factors if n != "financial_inputs_unavailable"]
+        negatives = [
+            n
+            for n in base_report.key_negative_factors
+            if n not in {"financial_inputs_unavailable", "payback_too_long"}
+        ]
         if economics_doc is None:
             negatives.append("financial_inputs_unavailable")
         for reason in v3_doc.assessment.reasons:

@@ -724,3 +724,94 @@ def test_sitescore_report_backward_compatible_dict_and_digest_for_legacy_report(
         object.__delattr__(report, attr)
     assert report.to_dict() == before_dict
     assert sha256_hex(report.to_dict()) == before_digest
+
+
+def test_production_scoring_never_invokes_legacy_payback_or_leaks_legacy_factors(
+    tmp_path,
+    monkeypatch,
+):
+    from modules.sitescore.application.reporting import SiteScoreReportService
+    from modules.sitescore.domain import scoring as scoring_module
+    from modules.sitescore.tests.test_sitescore_production_runtime import (
+        NOW,
+        RecordingRuntime,
+        _feature,
+        _repository,
+    )
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("legacy _payback/_recommend must not be called in production scoring")
+
+    engine, repository = _repository(tmp_path / "no-legacy-payback.sqlite3")
+    try:
+        feature = _feature() | {
+            "buildout_capex": 1_000_000.0,
+            "gross_margin_ratio": 0.70,
+            "monthly_rent": 30_000.0,
+            "average_confidence": 0.9,
+            "data_quality_score": 0.9,
+        }
+        service = SiteScoreReportService(
+            repository=repository,
+            model_runtime=RecordingRuntime(),
+            runtime_mode="production",
+            format_registry=synthetic_g2_registry(),
+        )
+
+        monkeypatch.setattr(scoring_module, "_payback", _forbid)
+        monkeypatch.setattr(scoring_module, "_recommend", _forbid)
+
+        # Case A: no decision_contexts (fail-closed unavailable economics, zero legacy leak)
+        report_a = service.score_candidates(
+            [feature],
+            prediction_origin_time=NOW,
+            scored_at=NOW,
+        )[0]
+        assert report_a.payback_period is None
+        assert report_a.payback_p50_months is None
+        assert report_a.has_financial_result is False
+        assert report_a.economics_assessment["status"] == "unavailable"
+        assert "financial_inputs_unavailable" in report_a.warnings
+        assert "payback_within_target" not in report_a.key_positive_factors
+        assert "payback_too_long" not in report_a.key_negative_factors
+
+        # Case B: complete wired context (SiteEconomicsService authoritative, zero legacy leak)
+        ctx = _wired_context_and_survey(
+            feature["candidate_site_id"],
+            feature["tenant_id"],
+            include_scores=True,
+        )
+        report_b = service.score_candidates(
+            [feature],
+            prediction_origin_time=NOW,
+            scored_at=NOW,
+            decision_contexts={feature["candidate_site_id"]: ctx},
+        )[0]
+        assert report_b.economics_assessment["status"] == "available"
+        assert report_b.payback_p50_months is not None
+        assert "payback_within_target" not in report_b.key_positive_factors
+        assert "payback_too_long" not in report_b.key_negative_factors
+        assert "site_economics_go" in report_b.key_positive_factors
+
+        # Case C: POC mode with explicit decision_contexts strips legacy payback factors in _compose_decision_stack
+        monkeypatch.undo()
+        poc_engine, poc_repo = _repository(tmp_path / "poc-strip-legacy-factors.sqlite3")
+        try:
+            poc_service = SiteScoreReportService(
+                repository=poc_repo,
+                runtime_mode="poc",
+                format_registry=synthetic_g2_registry(),
+            )
+            poc_report = poc_service.score_candidates(
+                [feature],
+                prediction_origin_time=NOW,
+                scored_at=NOW,
+                decision_contexts={feature["candidate_site_id"]: ctx},
+            )[0]
+            assert "payback_within_target" not in poc_report.key_positive_factors
+            assert "payback_too_long" not in poc_report.key_negative_factors
+            assert "site_economics_go" in poc_report.key_positive_factors
+        finally:
+            poc_engine.close()
+    finally:
+        engine.close()

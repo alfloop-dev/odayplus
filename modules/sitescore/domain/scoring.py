@@ -619,9 +619,10 @@ def score_sites_from_model_predictions(
 ) -> list[SiteScoreReport]:
     """Build SiteScore reports from executable model revenue predictions.
 
-    Business decisions and payback policy remain in the SiteScore domain, but
-    the revenue trajectory is supplied by the registered model rather than the
-    deterministic POC baseline.
+    The revenue trajectory is supplied by the registered model rather than the
+    deterministic POC baseline. Payback calculation and final decision authority
+    are deferred to SiteEconomicsService, SiteFeasibilityService, and
+    SiteScoreV3Service rather than legacy ``_payback()`` / ``_recommend()``.
     """
 
     origin = prediction_origin_time or datetime.now(UTC)
@@ -650,6 +651,7 @@ def score_sites_from_model_predictions(
             mature_revenue_prediction=prediction,
             model_version=model_version,
             model_consumes_brand_transfer=model_consumes_brand_transfer,
+            include_legacy_financials=False,
         )
         for feature, prediction in zip(feature_rows, prediction_rows, strict=True)
     ]
@@ -875,6 +877,7 @@ def _score_feature(
     mature_revenue_prediction: RevenuePredictionBand | None = None,
     model_version: str = SITESCORE_MODEL_VERSION,
     model_consumes_brand_transfer: bool = False,
+    include_legacy_financials: bool = True,
 ) -> SiteScoreReport:
     feature_snapshot_time, snapshot_time_missing = _resolve_feature_snapshot_time(
         feature, fallback=prediction_origin_time
@@ -919,21 +922,24 @@ def _score_feature(
             )
             for key, ramp in HORIZON_RAMP.items()
         }
-    payback, payback_p50 = _payback(horizons["m12"], feature)
     rent_reasonableness = _rent_reasonableness(feature.monthly_rent, mature_p50)
     cannibalization = _bounded(feature.own_store_count_nearby / 3.0)
-
-    recommendation = _recommend(
-        payback_p50_months=payback_p50,
-        gross_margin_p50=(
-            horizons["m12"].p50 * feature.gross_margin_ratio - feature.monthly_rent
-            if feature.gross_margin_ratio is not None and feature.monthly_rent is not None else None
-        ),
-        rent_reasonableness=rent_reasonableness,
-        cannibalization=cannibalization,
-        confidence=confidence,
-        comparable_store_count=feature.comparable_store_count,
-    )
+    if include_legacy_financials:
+        payback, payback_p50 = _payback(horizons["m12"], feature)
+        recommendation = _recommend(
+            payback_p50_months=payback_p50,
+            gross_margin_p50=(
+                horizons["m12"].p50 * feature.gross_margin_ratio - feature.monthly_rent
+                if feature.gross_margin_ratio is not None and feature.monthly_rent is not None else None
+            ),
+            rent_reasonableness=rent_reasonableness,
+            cannibalization=cannibalization,
+            confidence=confidence,
+            comparable_store_count=feature.comparable_store_count,
+        )
+    else:
+        payback, payback_p50 = None, None
+        recommendation = SiteScoreRecommendation.INVESTIGATE
     positives, negatives = _factors(
         demand=demand,
         rent_reasonableness=rent_reasonableness,
