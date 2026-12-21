@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -2764,6 +2767,9 @@ class SparseDriftRebuildTests(unittest.TestCase):
         self.state: dict = {}
         self.logs: list[dict] = []
         self.record_fields: dict = {}
+        self.config_fields: dict = {}
+        #: Context the lease really materializes; None leaves the seeding out.
+        self.seeds: tuple[str, ...] | None = None
 
     @staticmethod
     def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -2783,6 +2789,7 @@ class SparseDriftRebuildTests(unittest.TestCase):
                 }
             },
             "worker_worktrees": {"root": str(root / "worktrees")},
+            **self.config_fields,
         }
 
     def _lease(
@@ -2791,11 +2798,14 @@ class SparseDriftRebuildTests(unittest.TestCase):
         *,
         board: str | None = None,
         reason: str = "owned_in_progress_dispatch",
+        ask: bool = True,
+        take: bool = True,
         **fields: object,
     ) -> tuple[str | None, bool, str | None]:
         """The read-only question, then the real lease, for one task.
 
         ``board`` replaces the status file's text; ``fields`` extend the canonical record.
+        ``ask`` and ``take`` leave out the question or the lease.
         """
         task_id = task_id or self.TASK
         record = {"id": task_id, "owner": "Claude", **self.record_fields, **fields}
@@ -2810,20 +2820,28 @@ class SparseDriftRebuildTests(unittest.TestCase):
             message="wake",
             task_id=task_id,
             reason=reason,
+            context_files=list(self.seeds or ()),
             metadata={"task": record},
         )
+        asked, ok, message = None, False, None
         with (
-            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[])
+            if self.seeds is None
+            else contextlib.nullcontext(),
             mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
         ):
-            before, state_before = self._footprint(task_id), json.dumps(self.state, sort_keys=True)
-            asked = worker_workspace.worker_workspace_lease_refusal(config, self.state, request, target_agent="Claude")
-            # Asking moves, removes and records nothing, whatever the answer.
-            self.assertEqual(self._footprint(task_id), before)
-            self.assertEqual(json.dumps(self.state, sort_keys=True), state_before)
-            ok, message = supervisor.prepare_worker_workspace(
-                config, self.state, request, queue_event_id="event", target_agent="Claude", base_cache={}
-            )
+            if ask:
+                before, state_before = self._footprint(task_id), json.dumps(self.state, sort_keys=True)
+                asked = worker_workspace.worker_workspace_lease_refusal(
+                    config, self.state, request, target_agent="Claude"
+                )
+                # Asking moves, removes and records nothing, whatever the answer.
+                self.assertEqual(self._footprint(task_id), before)
+                self.assertEqual(json.dumps(self.state, sort_keys=True), state_before)
+            if take:
+                ok, message = supervisor.prepare_worker_workspace(
+                    config, self.state, request, queue_event_id="event", target_agent="Claude", base_cache={}
+                )
         return asked, ok, message
 
     def _footprint(self, task_id: str) -> tuple:
@@ -3648,6 +3666,445 @@ class SparseDriftRebuildTests(unittest.TestCase):
             normal_before,
         )
         self.assertEqual(self._registrations("task/NORMAL-001"), [str(normal)])
+
+    # --- the commit, the registry and a stop in the middle -----------------
+
+    def _index(self, checkout: Path) -> bytes:
+        return Path(self._out(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index")).read_bytes()
+
+    @staticmethod
+    def _hashes(root: Path) -> dict[str, str]:
+        """Every file under ``root`` by its content hash, whatever Git thinks of it."""
+        return {
+            str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in root.rglob("*")
+            if path.is_file() and path != root / ".git"
+        }
+
+    def _rebuilds(self) -> int:
+        return [event.get("type") for event in self.logs].count("worker_worktree_rebuilt")
+
+    def _assert_detached_at(self, checkout: Path, head: str, index: bytes) -> None:
+        self.assertIsNone(worker_workspace._attached_branch(checkout))
+        self.assertEqual(self._out(checkout, "rev-parse", "HEAD"), head)
+        self.assertEqual(self._index(checkout), index)
+        self.assertEqual(self._out(checkout, "diff-index", "--cached", "--name-only", "HEAD"), "")
+
+    def test_branch_moved_after_the_detach_leaves_the_old_checkout_at_its_own_commit(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        index, ref = self._index(worktree), f"refs/heads/{self.BRANCH}"
+        # Another file, so an index read against the wrong commit would show it.
+        later = self._out(self.checkout, "commit-tree", f"{self.base}^{{tree}}", "-p", head, "-m", "someone else's")
+
+        def advanced() -> None:
+            self._git(self.checkout, "update-ref", ref, later)
+
+        def deleted() -> None:
+            self._git(self.checkout, "update-ref", "-d", ref)
+
+        for name, race, after, tip in (
+            ("advanced before the creation", advanced, False, later),
+            ("advanced after the creation", advanced, True, later),
+            ("deleted before the creation", deleted, False, None),
+        ):
+            with self.subTest(name):
+                with self._raced_creation(race, after=after):
+                    _asked, ok, message = self._lease()
+                self.assertFalse(ok)
+                self.assertIn("rebuild_failed", message or "")
+                self.assertIn(f"the old checkout is back at {worktree}, detached at {head}", message or "")
+                self.assertIn(f"{self.BRANCH} is now at {tip or 'no commit'}", message or "")
+                self.assertNotIn(f"{self.BRANCH} kept at", message or "")
+                self._assert_detached_at(worktree, head, index)
+                self.assertEqual(self._registrations(self.BRANCH), [])
+                self.assertEqual(self._retained(), [])
+                # The other process's ref is what it left: not moved, not made again.
+                self.assertEqual(self._out(self.checkout, "for-each-ref", "--format=%(objectname)", ref), tip or "")
+                self._git(self.checkout, "update-ref", ref, head)
+                self._git(worktree, "symbolic-ref", "HEAD", ref)
+
+    def test_creation_for_a_rebuild_refuses_any_commit_but_the_proven_one(self) -> None:
+        path = Path(self.tmp.name) / "worktrees" / "pantheon" / "new-002"
+        self._git(self.checkout, "update-ref", "refs/heads/task/NEW-002", self.base)
+        later = self._out(self.checkout, "commit-tree", f"{self.base}^{{tree}}", "-p", self.base, "-m", "later")
+        for branch, expected in (("task/NEW-002", later), ("task/NEVER-MADE", self.base)):
+            with self.subTest(branch):
+                created, error = worker_workspace._create_worker_worktree(
+                    self.checkout, path, branch, expected, expected_head=expected
+                )
+                self.assertFalse(created)
+                self.assertIn(f"not the proven {expected}", error or "")
+                self.assertFalse(os.path.lexists(path))
+                self.assertEqual(self._registrations(branch), [])
+        self.assertEqual(self._out(self.checkout, "for-each-ref", "refs/heads/task/NEVER-MADE"), "")
+
+    def _registry(self, fails):
+        """The registered worktrees as Git lists them, except the calls ``fails(n)`` names: those fail."""
+        real_records, calls = worker_workspace._git_worktree_records, []
+
+        def records(repo_root):
+            calls.append(repo_root)
+            return [] if fails(len(calls)) else real_records(repo_root)
+
+        return calls, mock.patch.object(supervisor, "_git_worktree_records", side_effect=records)
+
+    def test_one_failed_registry_query_never_counts_as_nothing_registered(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        before = self._footprint(self.TASK)
+        for part in ("question", "lease"):
+            for number in range(1, 12):
+                with self.subTest(part, failed_query=number):
+                    calls, registry = self._registry(lambda n, number=number: n == number)
+                    with registry:
+                        asked, ok, message = self._lease(ask=part == "question", take=part == "lease")
+                    if len(calls) < number:
+                        break  # every query of this part has failed once
+                    self.assertIsNotNone(asked if part == "question" else message)
+                    self.assertFalse(ok)
+                    self.assertEqual(self._rebuilds(), 0)
+                    self.assertEqual(self._out(worktree, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+                    after = self._footprint(self.TASK)
+                    self.assertEqual((after[0], after[1], after[3]), (before[0], before[1], before[3]))
+                    self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+                    self.assertEqual(self._retained(), [])
+            self.assertGreater(number, 2, "the queries were reached")
+        asked, ok, message = self._lease()
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+
+    def test_unreadable_registry_during_the_rollback_never_reattaches(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        index = self._index(worktree)
+        theirs = Path(self.tmp.name) / "their-checkout"
+        for readable in range(4):
+            with self.subTest(readable_queries_after_the_race=readable):
+                since: list[int] = []
+                calls, registry = self._registry(lambda n, r=readable: bool(since) and n > since[0] + r)
+
+                def race(calls=calls, since=since) -> None:
+                    self._git(self.checkout, "worktree", "add", str(theirs), self.BRANCH)
+                    since.append(len(calls))
+
+                with registry, self._raced_creation(race, after=False):
+                    _asked, ok, message = self._lease()
+                self.assertFalse(ok)
+                self.assertIn("rebuild_failed", message or "")
+                old = (self._retained() or [worktree])[0]
+                self.assertIn(str(old), message or "")
+                self._assert_detached_at(old, head, index)
+                self.assertEqual(self._registrations(self.BRANCH), [str(theirs)])
+                self._git(self.checkout, "worktree", "remove", "--force", str(theirs))
+                if old != worktree:
+                    self._git(self.checkout, "worktree", "move", str(old), str(worktree))
+                self._git(worktree, "symbolic-ref", "HEAD", f"refs/heads/{self.BRANCH}")
+
+    def _assert_recovered(self, worktree: Path, head: str, index: bytes) -> None:
+        """The next round finishes the interrupted rebuild: once, one lease, nothing lost."""
+        for _round in range(2):
+            asked, ok, message = self._lease()
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+        self.assertEqual(self._rebuilds(), 1)
+        self.assertEqual(list(self.state["worker_worktrees"]["leases"]), [self.TASK])
+        self.assertEqual(Path(self.state["worker_worktrees"]["leases"][self.TASK]["path"]), worktree)
+        self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+        self._assert_rebuilt(worktree, head)
+        (retained,) = self._retained()
+        self._assert_detached_at(retained, head, index)
+        self.assertEqual((retained / self.BODY).read_text(encoding="utf-8"), self.body_text)
+
+    def test_supervisor_stopped_between_move_and_detach_recovers_next_round(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("signal handlers belong to the main thread")
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        index, real_run = self._index(worktree), subprocess.run
+
+        def stopped_after_the_move(args, *a, **kw):
+            done = real_run(args, *a, **kw)
+            if list(args[:3]) == ["git", "worktree", "move"] and str(args[3]) == str(worktree):
+                os.kill(os.getpid(), signal.SIGTERM)
+            return done
+
+        # The supervisor's own handler, exactly as it runs in production.
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        try:
+            supervisor.install_termination_logging(self._config())
+            with (
+                mock.patch("subprocess.run", side_effect=stopped_after_the_move),
+                mock.patch.object(supervisor, "console_log"),
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                self._lease()
+        finally:
+            for number, handler in handlers.items():
+                signal.signal(number, handler)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(self._rebuilds(), 0)
+        (registered,) = self._registrations(self.BRANCH)
+        self.assertEqual(self._out(Path(registered), "rev-parse", "HEAD"), head)
+        self.assertEqual(self._index(Path(registered)), index)
+        self._assert_recovered(worktree, head, index)
+
+    def _interrupted(self, worktree: Path, *, recorded: bool) -> Path:
+        """What a stop leaves when nothing could be put back: moved aside, still attached.
+
+        ``recorded`` is whether Git got to rewrite its own record of the move.
+        """
+        aside = worktree.with_name(f"{worktree.name}.retained_20261221T000000000000Z")
+        if recorded:
+            self._git(self.checkout, "worktree", "move", str(worktree), str(aside))
+        else:
+            os.rename(worktree, aside)
+        return aside
+
+    def test_checkout_left_aside_and_attached_is_finished_next_round(self) -> None:
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                self.setUp()
+                worktree = self._pushed_task_checkout()
+                head = self._out(worktree, "rev-parse", "HEAD")
+                self._drift(worktree)
+                index = self._index(worktree)
+                self._interrupted(worktree, recorded=recorded)
+                self._assert_recovered(worktree, head, index)
+
+    def test_checkout_left_aside_is_judged_like_any_other_before_it_is_finished(self) -> None:
+        def unfinished(aside: Path, _worktree: Path) -> str:
+            (aside / "notes.txt").write_text("mine\n", encoding="utf-8")
+            return "rebuild_refused: untracked content notes.txt"
+
+        def held(aside: Path, _worktree: Path) -> str:
+            self.state["workers"] = {"claude-9": {"status": "running", "workspace_path": str(aside)}}
+            return "rebuild_refused: active worker claude-9 holds this checkout"
+
+        def occupied(_aside: Path, worktree: Path) -> str:
+            worktree.mkdir()
+            (worktree / "theirs.txt").write_text("only copy\n", encoding="utf-8")
+            return f"rebuild_refused: {worktree} is occupied"
+
+        for plant in (unfinished, held, occupied):
+            for recorded in (True, False):
+                with self.subTest(plant.__name__, recorded=recorded):
+                    self.setUp()
+                    worktree = self._pushed_task_checkout()
+                    head = self._out(worktree, "rev-parse", "HEAD")
+                    self._drift(worktree)
+                    aside = self._interrupted(worktree, recorded=recorded)
+                    refusal, files, index = plant(aside, worktree), self._hashes(aside), self._index(aside)
+                    asked, ok, message = self._lease()
+                    self.assertIn(refusal, asked or "")
+                    self.assertFalse(ok)
+                    self.assertIn(refusal, message or "")
+                    self.assertEqual(self._rebuilds(), 0)
+                    self.assertEqual(self._retained(), [aside])
+                    self.assertEqual((self._hashes(aside), self._index(aside)), (files, index))
+                    self.assertEqual(self._out(aside, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+                    self.assertEqual(self._out(aside, "rev-parse", "HEAD"), head)
+
+    # --- which checkout, and who holds it ----------------------------------
+
+    def test_managed_path_that_leads_outside_the_root_keeps_the_checkout(self) -> None:
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        managed, outside = worktree.parent, Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        for name in ("the repository directory", "the task directory"):
+            with self.subTest(name):
+                link = managed if name == "the repository directory" else worktree
+                actual = outside / link.name
+                os.rename(link, actual)
+                link.symlink_to(actual)
+                checkout = actual if link == worktree else actual / worktree.name
+                self._git(self.checkout, "worktree", "repair", str(checkout))
+                self.assertEqual(self._registrations(self.BRANCH), [str(checkout)])
+                before = self._hashes(checkout)
+                asked, ok, message = self._lease()
+                refusal = f"rebuild_refused: {checkout} is not this task's managed checkout {worktree}"
+                self.assertIn(refusal, asked or "")
+                self.assertFalse(ok)
+                self.assertIn(refusal, message or "")
+                self.assertEqual(self._registrations(self.BRANCH), [str(checkout)])
+                self.assertEqual(self._hashes(checkout), before)
+                link.unlink()
+                os.rename(actual, link)
+                self._git(self.checkout, "worktree", "repair", str(worktree))
+
+    def test_configured_root_behind_a_symlink_is_rebuilt_where_it_really_is(self) -> None:
+        root = Path(self.tmp.name)
+        (root / "real-root").mkdir()
+        (root / "worktrees").symlink_to(root / "real-root")
+        worktree = self._pushed_task_checkout()
+        self.assertEqual(worktree, root / "real-root" / "pantheon" / worktree.name)
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        asked, ok, message = self._lease()
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+        self.assertEqual(self._rebuilds(), 1)
+
+    def test_configured_active_status_without_a_local_process_keeps_the_checkout(self) -> None:
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        self.config_fields = {"ready_dispatcher": {"active_worker_statuses": ["Parked"]}}
+        self.state["workers"] = {"remote-1": {"status": "Parked", "pid": None, "workspace_path": str(worktree)}}
+        asked, ok, message = self._lease()
+        self._assert_kept(
+            worktree, "rebuild_refused: active worker remote-1 holds this checkout", asked, ok, message
+        )
+        # The same record means nothing where the configuration does not name it.
+        self.config_fields = {}
+        asked, ok, message = self._lease()
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+
+    # --- what may be in the checkout ---------------------------------------
+
+    SEEDS = (".orchestrator/task-briefs/drift_001.md", "AI_COLLABORATION_GUIDE.md", "ai-status.json")
+
+    def test_dispatch_seed_drift_and_redispatch_rebuild_exactly_once(self) -> None:
+        self.seeds = self.SEEDS  # the real materialization, in the lease's own second
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        _asked, ok, message = self._lease()  # an ordinary second dispatch before the drift
+        self.assertTrue(ok, message)
+        self.assertTrue(all((worktree / seed).is_file() for seed in self.SEEDS))
+        self._drift(worktree)
+        index = self._index(worktree)
+        for _round in range(3):
+            asked, ok, message = self._lease()
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+        self.assertEqual(self._rebuilds(), 1)
+        self.assertEqual(list(self.state["worker_worktrees"]["leases"]), [self.TASK])
+        self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+        self._assert_rebuilt(worktree, head)
+        self.assertTrue(all((worktree / seed).is_file() for seed in self.SEEDS), "seeded again")
+        (retained,) = self._retained()
+        self._assert_detached_at(retained, head, index)
+
+    def test_seed_rewritten_in_the_lease_second_keeps_the_checkout(self) -> None:
+        self.seeds = self.SEEDS
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        brief = worktree / self.SEEDS[0]
+        original = brief.read_bytes()
+        lease = self.state["worker_worktrees"]["leases"][self.TASK]
+        leased, recorded = dict(lease), brief.lstat()
+
+        def rewritten() -> None:
+            # Same length and the old mtime: only ``ctime`` or the bytes can tell.
+            brief.write_bytes(original[:-2] + b"!\n")
+            os.utime(brief, ns=(recorded.st_atime_ns, recorded.st_mtime_ns))
+
+        manifest = [dict(entry) for entry in lease["materialized_source_manifest"]]
+        others = [entry for entry in manifest if entry["relative_path"] != self.SEEDS[0]]
+        wrong = [*others, {"relative_path": self.SEEDS[0], "sha256": "0" * 64}]
+        for name, fields, change in (
+            ("a new lease", {}, rewritten),
+            ("an older lease", {"materialized_file_metadata": None}, rewritten),
+            ("another hash", {"materialized_file_metadata": None, "materialized_source_manifest": wrong}, None),
+            ("no record", {"materialized_file_metadata": None, "materialized_source_manifest": others}, None),
+        ):
+            with self.subTest(name):
+                lease.clear()
+                lease.update({key: value for key, value in {**leased, **fields}.items() if value is not None})
+                if change:
+                    change()
+                body = brief.read_bytes()
+                asked, ok, message = self._lease()
+                self._assert_kept(worktree, f"untracked content {self.SEEDS[0]}", asked, ok, message)
+                self.assertEqual(brief.read_bytes(), body)
+                brief.write_bytes(original)
+        # An older lease is proven by the hashes it did record.
+        lease.clear()
+        lease.update({key: value for key, value in leased.items() if key != "materialized_file_metadata"})
+        asked, ok, message = self._lease()
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self.assertEqual(self._rebuilds(), 1)
+
+    def test_ignored_local_data_goes_with_the_retained_checkout_file_by_file(self) -> None:
+        self.seeds = self.SEEDS
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._git(worktree, "push", "origin", f"{self.BRANCH}:dev")  # landed: housekeeping would take it
+        self._drift(worktree)
+        only_copies = {
+            ".odp_data/product.sqlite3": b"SQLite format 3\0only copy",
+            ".odp_data/exports/run.json": b'{"only": "copy"}',
+            ".odp_data/exports/.gitignore": b"!run.json\n",
+            "pkg/local.sqlite3": b"SQLite format 3\0another only copy",
+            "pkg/__pycache__/mod.cpython-312.pyc": b"any bytes at all",
+            ".env": b"LOCAL=1\n",
+        }
+        for name, body in only_copies.items():
+            (worktree / name).parent.mkdir(parents=True, exist_ok=True)
+            (worktree / name).write_bytes(body)
+        before = self._hashes(worktree)
+
+        asked, ok, message = self._lease()
+
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+        (retained,) = self._retained()
+        self.assertEqual(self._hashes(retained), before)
+        self.assertEqual([name for name in only_copies if os.path.lexists(worktree / name)], [])
+        (event,) = [event for event in self.logs if event.get("type") == "worker_worktree_rebuilt"]
+        self.assertEqual(
+            event["retained_ignored"],
+            {".env": 1, ".odp_data": 3, "pkg/__pycache__": 1, "pkg/local.sqlite3": 1},
+        )
+        self.assertEqual(event["retained_path"], str(retained))
+        self.assertIn(f"the old checkout is kept at {retained} with 6 ignored file(s)", event["message"])
+        self.assertIn(".odp_data (3)", event["message"])
+
+        config = {**self._config(), "worker_worktree_housekeeping": {"tick_interval_seconds": 0}}
+        Path(config["paths"]["status_file"]).write_text(
+            json.dumps({"tasks": [{"id": self.TASK, "status": "done"}]}), encoding="utf-8"
+        )
+        with mock.patch.object(supervisor, "write_activity_log"):
+            worker_workspace.prune_orphan_worktrees(config, self.state)
+        self.assertEqual(self._hashes(retained), before)
+
+    def test_ignored_content_excuses_nothing_else(self) -> None:
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        (worktree / ".odp_data").mkdir()
+        (worktree / ".odp_data" / "product.sqlite3").write_bytes(b"only copy")
+        cases = {
+            "pkg/notes.txt": "untracked content pkg/notes.txt",
+            "tests/sources/__pycache__/case.pyc": "untracked protected-domain entry tests/sources/__pycache__/case.pyc",
+            ".odp_data/tests/sources/case.txt": "untracked protected-domain entry .odp_data/tests/sources/case.txt",
+            ".odp_data/guarded.json": "untracked protected entry .odp_data/guarded.json",
+        }
+        self.record_fields = {"protected_paths": [".odp_data/guarded.json"]}
+        for name, refusal in cases.items():
+            with self.subTest(name):
+                path = worktree / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"synthetic\n")
+                with self._recorded_opens() as opened:
+                    asked, ok, message = self._lease()
+                self._assert_kept(worktree, f"rebuild_refused: {refusal}", asked, ok, message)
+                self.assertNotIn(str(path), opened)
+                path.unlink()
+        with self.subTest("the ignore rules themselves are protected"):
+            self.record_fields = {"protected_paths": [".gitignore"]}
+            asked, ok, message = self._lease()
+            self._assert_kept(
+                worktree, "rebuild_refused: ignore rules .gitignore may not be read", asked, ok, message
+            )
 
 
 if __name__ == "__main__":
