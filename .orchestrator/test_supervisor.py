@@ -7757,6 +7757,7 @@ class QuotaPlanningAndCoordinationPollOrderTests(unittest.TestCase):
             mock.patch.object(supervisor, "load_status", return_value={"tasks": []}),
             mock.patch.object(supervisor, "load_provider_report", return_value={}),
             mock.patch.object(supervisor, "pid_is_alive", return_value=False),
+            mock.patch.object(supervisor, "higher_priority_ready_task_exists", return_value=True) as priority,
             mock.patch.object(supervisor, "record_account_pool_canary_success") as canary_success,
             mock.patch.object(supervisor, "write_activity_log"),
         ):
@@ -7768,6 +7769,7 @@ class QuotaPlanningAndCoordinationPollOrderTests(unittest.TestCase):
         self.assertTrue(worker.get("last_error"))
         pool_entry = state.get("account_pool_runtime", {}).get("antigravity_main", {})
         self.assertEqual(pool_entry.get("state"), "cooldown")
+        priority.assert_not_called()
         canary_success.assert_not_called()
 
     def test_failed_quota_coordination_worker_with_exit_code_1_fences_account_pool_and_fails(self) -> None:
