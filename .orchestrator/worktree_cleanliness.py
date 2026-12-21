@@ -17,7 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Container, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -453,15 +453,6 @@ def _stat_matches_index(metadata: os.stat_result, mode: str, recorded: dict[str,
     return entry_mtime_ns < index_mtime_ns
 
 
-#: CPython's own name for the compiled form of ``<dir>/<stem>.py`` (PEP 3147).
-_BYTECODE_NAME = re.compile(
-    r"(?:(?P<directory>.+)/)?__pycache__/(?P<stem>[^/]+)\.cpython-\d+(?:-pytest-[0-9A-Za-z.]+)?(?:\.opt-[12])?\.pyc"
-)
-#: The fixed file names pytest and ruff give their own caches at the repository root.
-_TOOL_CACHE_NAME = re.compile(
-    r"\.pytest_cache/(?:\.gitignore|CACHEDIR\.TAG|README\.md|v/cache/(?:lastfailed|nodeids|stepwise))"
-    r"|\.ruff_cache/(?:\.gitignore|CACHEDIR\.TAG|\d+\.\d+\.\d+/\d+)"
-)
 #: The lock beside the status file (``scripts/ai_status.py``) and the runtime locks in ``.orchestrator/``.
 _RUNTIME_LOCK_NAME = re.compile(r"ai-status\.json\.lock|\.orchestrator/[^/]+\.lock")
 
@@ -469,58 +460,48 @@ _RUNTIME_LOCK_NAME = re.compile(r"ai-status\.json\.lock|\.orchestrator/[^/]+\.lo
 def _reproducible_untracked_entry(
     root: Path,
     path: str,
-    tracked: Container[str],
     seeds: frozenset[str],
     seeded_at: float | None,
     generated: Mapping[str, bytes],
+    protected_paths: tuple[str, ...],
 ) -> bool:
-    """Whether removing this untracked file loses nothing.
+    """Whether this untracked file is proven to be what the orchestrator itself wrote, or empty.
 
-    Being ignored proves nothing: ``.gitignore`` also names the only copy of
-    local data (``.odp_data/``, ``*.sqlite3``, ``.env``).  An entry counts only
-    on one of these grounds; anything else, ``.venv`` and ``node_modules``
-    included, is content someone may still need:
+    Neither a name nor being ignored proves anything: ``.gitignore`` also names
+    the only copy of local data (``.odp_data/``, ``*.sqlite3``, ``.env``), and
+    any bytes at all can sit under a bytecode or tool-cache name.  So caches
+    count as unproven content, and an entry passes only on one of these grounds:
 
-    * orchestrator seed -- exactly a path the lease recorded writing, unchanged
-      since that lease (``ctime``, which no writer can set back).  The next
-      lease writes it again from the board;
+    * orchestrator seed -- exactly a path the lease recorded writing, last
+      changed (``ctime``, which no writer can set back) in a second before the
+      lease's.  The lease time has whole seconds, so a change in that same
+      second may have come after it and is unproven;
     * generated file -- a name whose exact bytes the orchestrator generates
       itself, holding those bytes.  A lease records such a file only when it
-      first writes it, so every checkout leased twice carries an unrecorded
-      one.  This is the one file read here, and it is untracked and outside
-      the domain; every other ground is the name and ``lstat`` alone;
-    * bytecode -- CPython's name for the compiled form of a source HEAD
-      tracks, so any import regenerates it from the pushed commit;
-    * pytest or ruff cache -- a file name the tool itself assigns; the next run
-      regenerates it and nothing else is kept under that name;
+      first writes it, so every checkout leased twice carries an unrecorded one;
     * runtime lock -- a known lock name whose size is zero: there is no content.
+
+    Whatever the ground, the entry must first be a regular file of its own:
+    ``is_safe_context_destination`` refuses a protected path, a symlink on the
+    way and a hard link, from the name and ``lstat`` alone.  Only then may a
+    generated file, the one kind opened here, be read.
     """
+    if not is_safe_context_destination(root, path, protected_paths):
+        return False
     try:
         metadata = (root / path).lstat()
     except OSError:
         return False
     if not stat.S_ISREG(metadata.st_mode):
         return False
-    if (
-        path in seeds
-        and seeded_at is not None
-        # The lease time has whole seconds and is taken after the seeds are written.
-        and metadata.st_ctime_ns // 1_000_000_000 <= seeded_at
-        and is_safe_context_destination(root, path)
-    ):
+    if path in seeds and seeded_at is not None and metadata.st_ctime_ns // 1_000_000_000 < int(seeded_at):
         return True
     if path in generated:
         try:
             return metadata.st_size == len(generated[path]) and (root / path).read_bytes() == generated[path]
         except OSError:
             return False
-    bytecode = _BYTECODE_NAME.fullmatch(path)
-    if bytecode:
-        directory = bytecode["directory"]
-        return f"{directory + '/' if directory else ''}{bytecode['stem']}.py" in tracked
-    if _RUNTIME_LOCK_NAME.fullmatch(path):
-        return metadata.st_size == 0
-    return bool(_TOOL_CACHE_NAME.fullmatch(path))
+    return bool(_RUNTIME_LOCK_NAME.fullmatch(path)) and metadata.st_size == 0
 
 
 def drifted_checkout_loss_refusal(
@@ -531,9 +512,10 @@ def drifted_checkout_loss_refusal(
     materialized_at: float | None = None,
     generated: Mapping[str, bytes] | None = None,
     prefixes: Iterable[str] | None = None,
+    protected_paths: tuple[str, ...] = (),
     frozen_paths: tuple[str, ...] = (),
 ) -> tuple[str | None, str | None]:
-    """Why removing this checkout could lose work, or ``(None, HEAD)`` when it cannot.
+    """Why replacing this checkout could lose work, or ``(None, HEAD)`` when it cannot.
 
     Asked only of a checkout refused with ``SPARSE_PATTERN_DRIFT``: its sparse
     patterns are no longer the domain's, so status, diff and every other
@@ -553,7 +535,8 @@ def drifted_checkout_loss_refusal(
       reading the file, and no tracked file is opened here;
     * every untracked entry is reproducible on a ground
       ``_reproducible_untracked_entry`` names, ignored or not.  An untracked
-      domain entry refuses.  ``materialized_at`` is when the lease recorded
+      entry of the domain or of the task's own ``protected_paths`` refuses,
+      whatever its name.  ``materialized_at`` is when the lease recorded
       its seeds (epoch seconds); without it no seed is proven.  ``generated``
       maps a path to the exact bytes the orchestrator generates for it.
 
@@ -651,7 +634,9 @@ def drifted_checkout_loss_refusal(
         path = os.fsdecode(record)
         if in_domain(path):
             return f"rebuild_refused: untracked protected-domain entry {path}", None
-        if not _reproducible_untracked_entry(root, path, tracked, seeds, materialized_at, generated or {}):
+        if protected_path_conflict(path, protected_paths):
+            return f"rebuild_refused: untracked protected entry {path}", None
+        if not _reproducible_untracked_entry(root, path, seeds, materialized_at, generated or {}, protected_paths):
             return f"rebuild_refused: untracked content {path}", None
     return None, head
 
