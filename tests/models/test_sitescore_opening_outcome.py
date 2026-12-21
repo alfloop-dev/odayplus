@@ -548,7 +548,7 @@ def test_cli_inventory_runner_and_evidence_doc(tmp_path):
 def _project_inventory_query(sql: str, rows: list[dict[str, Any]]) -> tuple[list[str], list[tuple[Any, ...]]]:
     """Evaluate only the query's select list: unselected or NULL-filled columns never reach the caller."""
     select_list = sql.removeprefix("SELECT ").split(" FROM model_ready.candidate_site_view c")[0].split(", ")
-    names = [item.rsplit(" AS ", 1)[-1].split(".")[-1] for item in select_list]
+    names = [item.rsplit(" AS ", 1)[-1].split(".")[-1].strip('"') for item in select_list]
     return names, [
         tuple(None if item.startswith("NULL::") else row.get(name) for item, name in zip(select_list, names, strict=True))
         for row in rows
@@ -592,6 +592,176 @@ def _handback_rows(result: SiteScoreOpeningOutcomeBenchmarkResult, rows: list[di
     """Rows a data owner gets by running the handback's own query."""
     names, values = _project_inventory_query(result.handback_payload["discovery_inventory_query"], rows)
     return [dict(zip(names, value, strict=True)) for value in values]
+
+
+_MATRIX_OBSERVED = "2026-12-13T00:00:00Z"
+
+
+def _view_row(store_id: str = "store-0", **evidence: Any) -> dict[str, Any]:
+    """One complete zero-revenue candidate_site_view row, 365 days old, with backfilled horizons."""
+    return {
+        "entity_id": f"tenant-001:{store_id}", "store_id": store_id, "target_format_code": "STANDARD",
+        "opened_on": "2025-12-13", "is_training_eligible": True, "label_maturity_time": "2026-03-13T00:00:00Z",
+        "label_horizon_days": 90, "data_quality_score": 1.0, "exclusion_reason": None,
+        "realized_90d_net_revenue": 0.0, "realized_180d_net_revenue": 0.0, "realized_365d_net_revenue": 0.0,
+        "label_covered_days": 90, "m6_days": 180, "m12_days": 365, **evidence,
+    }
+
+
+def _day90_row(**evidence: Any) -> dict[str, Any]:
+    """A store exactly 90 days old: only the 90d horizon can be mature."""
+    return _view_row(**{
+        "opened_on": "2026-09-14", "label_maturity_time": "2026-12-13T00:00:00Z", "90d_days": 90,
+        "label_covered_days": None, "m6_days": None, "m12_days": None, **evidence,
+    })
+
+
+def _with_prediction(row: dict[str, Any], horizon: str, value: float, **overrides: Any) -> dict[str, Any]:
+    """The row the predictions LEFT JOIN returns for one horizon of one store."""
+    return {
+        **row, "prediction_as_of": row["opened_on"], "model_version": "candidate-site-view-v2",
+        "horizon_code": horizon, "predicted_revenue": value, "p10": value * 0.5, "p50": value, "p90": value * 1.5,
+        "dataset_snapshot_id": "sitescore-snapshot-v1", "artifact_lineage_id": "sitescore-artifact-v1", **overrides,
+    }
+
+
+def _prediction_source(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    keys = ("entity_id", "store_id", "opened_on", "target_format_code", "horizon_code", "predicted_revenue", "p10", "p50", "p90")
+    return build_sitescore_prediction_source_receipt(
+        [{key: row[key] for key in keys} for row in rows], dataset_snapshot_id="sitescore-snapshot-v1",
+        model_version="candidate-site-view-v2", artifact_lineage_id="sitescore-artifact-v1", observed_at=_MATRIX_OBSERVED,
+    )
+
+
+def _population(result: SiteScoreOpeningOutcomeBenchmarkResult) -> dict[str, Any]:
+    calibration = result.calibration_summary
+    return {
+        "observed": result.observed_count,
+        "mature": (result.mature_label_count, result.m6_mature_count, result.m12_mature_count),
+        "matched": tuple(calibration[key] for key in (
+            "matched_prediction_count", "m6_matched_prediction_count", "m12_matched_prediction_count")),
+        "mae": tuple(calibration[f"measured_{key}_mae"] for key in ("90d", "m6", "m12")),
+        "status": result.status,
+        "digests": (result.mature_population_digest, result.population_aggregate_digest),
+    }
+
+
+def _assert_entry_points_agree(
+    monkeypatch, rows: list[dict[str, Any]], *, prediction_receipt: dict[str, Any] | None = None,
+    has_predictions_table: bool = False,
+) -> tuple[dict[str, Any], SiteScoreOpeningOutcomeBenchmarkResult]:
+    """Run direct rows, the PG cursor and the handback recomputation, each in both row orders."""
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    populations, receipts, manifests = [], [], []
+    for ordered in (rows, rows[::-1]):
+        direct = run_benchmark_from_inventory(records=ordered, observed_at=_MATRIX_OBSERVED)
+        _install_fake_inventory(monkeypatch, ordered, has_predictions_table=has_predictions_table)
+        from_pg = run_benchmark_from_inventory(
+            db_url="postgresql://mock", prediction_receipt=prediction_receipt, observed_at=_MATRIX_OBSERVED,
+        )
+        assert from_pg.provenance == "pg16_query", from_pg.db_error
+        manifest = json.loads(json.dumps(_handback_rows(from_pg, ordered)))
+        recomputed = run_benchmark_from_inventory(records=manifest, observed_at=_MATRIX_OBSERVED)
+        populations += [_population(result) for result in (direct, from_pg, recomputed)]
+        receipts += [_json_receipt(direct), _json_receipt(from_pg, prediction_receipt)]
+        manifests.append(manifest)
+    assert all(population == populations[0] for population in populations), populations
+    for receipt, card in receipts:
+        for manifest in manifests:
+            verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=manifest)
+            assert verification.errors == ()
+            assert verification.is_valid
+    return populations[0], from_pg
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        # A. Store age: at least one verifiable age, and two ages must agree.
+        pytest.param(_day90_row(), (1, 0, 0), id="A-exact-90-days-from-opened-on"),
+        pytest.param(_day90_row(store_age_days=90), (1, 0, 0), id="A-both-ages-agree"),
+        pytest.param(_day90_row(opened_on=None, store_age_days=90), (1, 0, 0), id="A-store-age-only"),
+        pytest.param(_day90_row(store_age_days=400), (0, 0, 0), id="A-store-age-exceeds-opening-date"),
+        pytest.param(_day90_row(store_age_days=91), (0, 0, 0), id="A-store-age-one-day-over"),
+        pytest.param(
+            _day90_row(opened_on="2026-08-05", store_age_days=100, label_maturity_time="2026-11-03T00:00:00Z"),
+            (0, 0, 0), id="A-store-age-below-opening-date"),
+        pytest.param(_day90_row(opened_on=None), (0, 0, 0), id="A-window-without-any-age"),
+        pytest.param(_view_row(opened_on=None), (0, 1, 1), id="A-longer-windows-are-not-a-90d-age"),
+        # B. Coverage flags: false is evidence, NULL is missing.
+        pytest.param(_view_row(), (1, 1, 1), id="B-flags-missing"),
+        pytest.param(_view_row(**{"90d_covered": True, "m6_covered": True, "m12_covered": True}), (1, 1, 1), id="B-flags-true"),
+        pytest.param(_view_row(**{"90d_covered": False, "m6_covered": False, "m12_covered": False}), (0, 0, 0), id="B-flags-false"),
+        pytest.param(_view_row(**{"90d_covered": False}), (0, 1, 1), id="B-only-90d-false"),
+        pytest.param(_view_row(m6_covered=False), (1, 0, 1), id="B-only-m6-false"),
+        pytest.param(_view_row(m12_covered=False), (1, 1, 0), id="B-only-m12-false"),
+        # Cases fixed in earlier rounds.
+        pytest.param(_day90_row(**{"90d_days": 400}), (0, 0, 0), id="kept-window-too-long"),
+        pytest.param(_day90_row(**{"90d_days": 89}), (0, 0, 0), id="kept-window-too-short"),
+        pytest.param(_day90_row(label_covered_days=91), (0, 0, 0), id="kept-mixed-contradictory-windows"),
+        pytest.param(_day90_row(label_maturity_time="2026-12-18T00:00:00Z"), (0, 0, 0), id="kept-label-matures-day-95"),
+        pytest.param(_day90_row(label_maturity_time="2026-12-13T08:00:00+08:00"), (1, 0, 0), id="kept-equivalent-timezone"),
+        pytest.param(_view_row(label_covered_days=89), (0, 1, 1), id="kept-independent-m6-m12-denominators"),
+    ],
+)
+def test_entry_points_agree_on_maturity(monkeypatch, row, expected):
+    population, result = _assert_entry_points_agree(monkeypatch, [row])
+    assert population["mature"] == expected
+    assert population["observed"] == 1
+    assert result.status == "GOVERNED_DISABLED"
+
+
+def test_entry_points_count_each_store_once_and_match_predictions_by_horizon(monkeypatch):
+    # C. One store, a 90d prediction of 1 and an M6 prediction of 999, 90d revenue 0.
+    store = _view_row()
+    rows = [_with_prediction(store, "90d", 1.0), _with_prediction(store, "M6", 999.0)]
+    for receipt in (_prediction_source(rows), None):
+        population, result = _assert_entry_points_agree(
+            monkeypatch, rows, prediction_receipt=receipt, has_predictions_table=True)
+        assert population["observed"] == 1
+        assert population["mature"] == (1, 1, 1)
+        assert population["matched"] == (1, 1, 0)
+        assert population["mae"] == (1.0, 999.0, None)
+        assert result.prediction_source_verified is (receipt is not None)
+
+    # An M6-only prediction is not a 90d prediction.
+    population, _ = _assert_entry_points_agree(monkeypatch, rows[1:], has_predictions_table=True)
+    assert (population["matched"], population["mae"]) == ((0, 1, 0), (None, 999.0, None))
+
+    # Several stores and all three horizons, with different errors per horizon.
+    many = [
+        _with_prediction(_view_row(f"store-{index}"), horizon, value + index)
+        for index in range(3) for horizon, value in (("M12", 300.0), ("90d", 10.0), ("M6", 200.0))
+    ]
+    population, _ = _assert_entry_points_agree(
+        monkeypatch, many, prediction_receipt=_prediction_source(many), has_predictions_table=True)
+    assert (population["observed"], population["mature"], population["matched"]) == (3, (3, 3, 3), (3, 3, 3))
+    assert population["mae"] == (11.0, 201.0, 301.0)
+
+
+def test_conflicting_predictions_for_one_horizon_are_never_picked_by_row_order(monkeypatch):
+    store = _view_row()
+    rows = [_with_prediction(store, "90d", 1.0), _with_prediction(store, "90d", 7.0), _with_prediction(store, "M6", 5.0)]
+    population, _ = _assert_entry_points_agree(monkeypatch, rows, has_predictions_table=True)
+    assert (population["observed"], population["mature"]) == (1, (1, 1, 1))
+    assert (population["matched"], population["mae"]) == ((0, 1, 0), (None, 5.0, None))
+
+
+@pytest.mark.parametrize("flags", [{}, {"90d_covered": True, "m6_covered": True, "m12_covered": True}])
+def test_six_complete_zero_revenue_rows_verify_with_and_without_a_prediction_source(monkeypatch, flags):
+    # D. Runner and verifier read the same rows the same way.
+    stores = [_view_row(f"store-{index}", **flags) for index in range(6)]
+    rows = [_with_prediction(store, "90d", 10.0 + index) for index, store in enumerate(stores)]
+    population, result = _assert_entry_points_agree(
+        monkeypatch, rows, prediction_receipt=_prediction_source(rows), has_predictions_table=True)
+    assert population["mature"] == (6, 6, 6)
+    assert result.prediction_source_verified
+    assert result.reason_code == "MATURE_LABELS_BELOW_THRESHOLD"
+
+    population, result = _assert_entry_points_agree(monkeypatch, stores)
+    assert population["mature"] == (6, 6, 6)
+    assert not result.prediction_source_verified
+    assert (result.status, result.reason_code) == ("GOVERNED_DISABLED", "MISSING_GOVERNED_LINEAGE")
 
 
 def test_inventory_db_rows_apply_same_fixed_90d_maturity(monkeypatch):
