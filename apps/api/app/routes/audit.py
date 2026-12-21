@@ -6,7 +6,7 @@ import hashlib
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from modules.opsboard.audit import AuditEvidenceExportError, AuditEvidenceExportService
 from modules.opsboard.audit.application.evidence_artifact import (
@@ -21,7 +21,10 @@ from modules.opsboard.audit.application.evidence_general_admission import (
 from modules.opsboard.audit.application.evidence_general_preview import (
     GeneralSiteScoreEvidencePreview,
 )
-from modules.opsboard.audit.application.evidence_general_read import GeneralSiteScoreRetainedReader
+from modules.opsboard.audit.application.evidence_general_read import (
+    GeneralSiteScoreRetainedReader,
+    ledger_observer_coverage_contract_problems,
+)
 from modules.opsboard.audit.application.evidence_general_retention import (
     GeneralSiteScoreRetainedExport,
 )
@@ -48,7 +51,7 @@ from shared.auth import Principal, Role
 try:
     from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
     from fastapi.responses import JSONResponse, Response
-    from pydantic import BaseModel, ConfigDict, Field
+    from pydantic import BaseModel, ConfigDict, Field, model_validator
 except ModuleNotFoundError:  # pragma: no cover - optional API dependency
     APIRouter = None  # type: ignore[assignment]
 else:
@@ -94,6 +97,45 @@ else:
 
     class EvidenceRetentionPurgePayload(EvidenceGovernancePayload):
         as_of: str
+
+    class LedgerObserverCoverage(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        effective_classification: Literal[
+            "PUBLIC", "INTERNAL", "CONFIDENTIAL", "RESTRICTED", "HIGHLY_RESTRICTED"
+        ]
+        required_classification: Literal["HIGHLY_RESTRICTED"]
+        covers_all_classifications: bool
+        candidate_scope: Literal["tenant_wide", "restricted"]
+        restricted_candidate_axes: list[
+            Literal[
+                "assigned_area_ids",
+                "brand_ids",
+                "heat_zone_ids",
+                "region_ids",
+                "store_ids",
+            ]
+        ]
+        covers_all_candidates: bool
+        complete: bool
+
+        @model_validator(mode="after")
+        def _validate_shared_coverage_contract(self) -> LedgerObserverCoverage:
+            problems = ledger_observer_coverage_contract_problems(
+                self.model_dump(), label="http-ledger"
+            )
+            if problems:
+                raise ValueError("; ".join(problems))
+            return self
+
+    class CanonicalEvidenceLedgerResponse(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        tenant_id: str = Field(min_length=1)
+        correlation_id: str | None
+        tenant_retained_count: int = Field(ge=0)
+        tenant_retained_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+        correlation_match_count: Annotated[int, Field(ge=0)] | None
+        correlation_export_ids: list[str]
+        observer_coverage: LedgerObserverCoverage
 
     _GOVERNANCE_ROLES_BY_PLATFORM_ROLE: dict[Role, frozenset[str]] = {
         Role.FINANCE_LEGAL: frozenset({"legal"}),
@@ -279,6 +321,20 @@ else:
             payload["correlation_id"] = request.state.correlation_id
             payload["identity_boundary_subject"] = principal.subject_id
             return payload
+
+        @router.get("/evidence/ledger", response_model=CanonicalEvidenceLedgerResponse)
+        def canonical_evidence_ledger(
+            correlation_id: str | None = None,
+            principal=export_guard,
+        ) -> dict[str, Any]:
+            try:
+                return GeneralSiteScoreRetainedReader(
+                    canonical_service(principal)
+                ).tenant_retained_ledger(principal, correlation_id=correlation_id)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise canonical_error(exc) from exc
 
         @router.get("/evidence/exports")
         def list_retained_evidence(
