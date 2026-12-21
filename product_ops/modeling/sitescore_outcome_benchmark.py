@@ -10,59 +10,18 @@ from typing import Any
 
 from models.sitescore import opening_outcome as _opening_outcome
 from models.sitescore.opening_outcome import (
-    _to_utc_datetime,
+    CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS,
+    _parse_optional_float,
     build_sitescore_gate2_receipt,
     build_sitescore_opening_outcome_model_card,
     evaluate_sitescore_opening_outcome_benchmark,
+    normalize_candidate_site_inventory_row,
 )
 
 DEFAULT_EVIDENCE_DIR = Path(__file__).resolve().parents[2] / "docs" / "evidence" / "models"
 DEFAULT_RECEIPT_PATH = DEFAULT_EVIDENCE_DIR / "sitescore_gate2_receipt.json"
 DEFAULT_MODEL_CARD_PATH = DEFAULT_EVIDENCE_DIR / "sitescore_model_card.json"
 DEFAULT_EVIDENCE_DOC_PATH = DEFAULT_EVIDENCE_DIR / "ODP-PLAN-SITESCORE-OUTCOME-001.md"
-
-_CANONICAL_VIEW_COLUMNS = frozenset({
-    "entity_id",
-    "store_id",
-    "target_format_code",
-    "opened_on",
-    "is_training_eligible",
-    "realized_90d_net_revenue",
-    "label_maturity_time",
-    "label_horizon_days",
-    "data_quality_score",
-    "exclusion_reason",
-})
-
-
-def _parse_optional_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        v = float(val)
-        return v if math.isfinite(v) else None
-    except (ValueError, TypeError):
-        return None
-
-
-def _parse_optional_int(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        f = float(val)
-        if not math.isfinite(f):
-            return None
-        return int(val)
-    except (ValueError, TypeError):
-        return None
-
-
-def _serialize_maturity_time(val: Any) -> Any:
-    if isinstance(val, datetime):
-        if val.tzinfo is not None:
-            return val.astimezone(UTC).isoformat().replace("+00:00", "Z")
-        return val.isoformat()
-    return val
 
 
 def _build_candidate_site_inventory_sql(
@@ -71,7 +30,7 @@ def _build_candidate_site_inventory_sql(
     has_predictions_table: bool = False,
 ) -> str:
     """Build the canonical candidate_site_view query without CURRENT_DATE or missing columns."""
-    available = set(view_columns) if view_columns is not None else set(_CANONICAL_VIEW_COLUMNS)
+    available = set(view_columns) if view_columns is not None else set(CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS)
 
     def _opt(col: str, pg_type: str) -> str:
         if col in available:
@@ -150,7 +109,6 @@ def run_benchmark_from_inventory(
     effective_observed_at: str | datetime = (
         _opening_outcome.datetime.now(UTC) if observed_at is None else observed_at
     )
-    observed_dt = _to_utc_datetime(effective_observed_at)
 
     # In PG16 environment if DB URL is provided
     if db_url and "postgresql" in db_url.lower():
@@ -179,7 +137,7 @@ def run_benchmark_from_inventory(
                     ):
                         view_columns = {item[0] for item in info_rows}
                     else:
-                        view_columns = set(_CANONICAL_VIEW_COLUMNS)
+                        view_columns = set(CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS)
 
                     cur.execute("SELECT to_regclass('model_ready.sitescore_predictions')")
                     reg_row = cur.fetchone()
@@ -198,83 +156,7 @@ def run_benchmark_from_inventory(
                     col_names = [col.name if hasattr(col, "name") else col[0] for col in cur_desc]
                     for row in rows:
                         row_map = dict(zip(col_names, row, strict=False))
-                        maturity_val = _serialize_maturity_time(row_map.get("label_maturity_time"))
-                        maturity_dt = _to_utc_datetime(maturity_val)
-                        is_eligible_as_of = (
-                            bool(row_map.get("is_training_eligible"))
-                            and observed_dt is not None
-                            and maturity_dt is not None
-                            and maturity_dt <= observed_dt
-                        )
-
-                        data_quality_score = _parse_optional_float(row_map.get("data_quality_score"))
-                        label_horizon_days = _parse_optional_int(row_map.get("label_horizon_days"))
-                        exclusion_reason = row_map.get("exclusion_reason")
-                        raw_label_covered = row_map.get("label_covered_days")
-                        label_covered_days = _parse_optional_int(raw_label_covered)
-
-                        if label_covered_days is not None:
-                            window_90d_days: int | None = label_covered_days
-                        elif (
-                            data_quality_score == 1.0
-                            and label_horizon_days is not None
-                            and label_horizon_days >= 90
-                            and exclusion_reason != "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE"
-                        ):
-                            window_90d_days = label_horizon_days
-                        else:
-                            window_90d_days = None
-
-                        record: dict[str, Any] = {
-                            "entity_id": str(row_map["entity_id"]) if row_map.get("entity_id") is not None else "",
-                            "store_id": str(row_map["store_id"]) if row_map.get("store_id") is not None else "",
-                            "target_format_code": (
-                                str(row_map["target_format_code"])
-                                if row_map.get("target_format_code") is not None
-                                else None
-                            ),
-                            "opened_on": str(row_map["opened_on"]) if row_map.get("opened_on") is not None else None,
-                            "is_training_eligible": is_eligible_as_of,
-                            "realized_90d_net_revenue": _parse_optional_float(row_map.get("realized_90d_net_revenue")),
-                            "realized_m6_net_revenue": _parse_optional_float(row_map.get("realized_180d_net_revenue")),
-                            "realized_m12_net_revenue": _parse_optional_float(row_map.get("realized_365d_net_revenue")),
-                            "label_maturity_time": maturity_val,
-                            "90d_days": window_90d_days,
-                            "prediction_as_of": (
-                                str(row_map["prediction_as_of"])
-                                if row_map.get("prediction_as_of") is not None
-                                else None
-                            ),
-                            "model_version": (
-                                str(row_map["model_version"])
-                                if row_map.get("model_version") is not None
-                                else None
-                            ),
-                            "horizon_code": str(row_map["horizon_code"]) if row_map.get("horizon_code") else "90d",
-                            "predicted_revenue": _parse_optional_float(row_map.get("predicted_revenue")),
-                            "p10": _parse_optional_float(row_map.get("p10")),
-                            "p90": _parse_optional_float(row_map.get("p90")),
-                            "p50": _parse_optional_float(row_map.get("p50")),
-                            "dataset_snapshot_id": (
-                                str(row_map["dataset_snapshot_id"])
-                                if row_map.get("dataset_snapshot_id") is not None
-                                else None
-                            ),
-                            "artifact_lineage_id": (
-                                str(row_map["artifact_lineage_id"])
-                                if row_map.get("artifact_lineage_id") is not None
-                                else None
-                            ),
-                        }
-                        if raw_label_covered is not None:
-                            record["label_covered_days"] = label_covered_days
-                        if row_map.get("m6_days") is not None:
-                            record["m6_days"] = _parse_optional_int(row_map.get("m6_days"))
-                        if row_map.get("m12_days") is not None:
-                            record["m12_days"] = _parse_optional_int(row_map.get("m12_days"))
-                        if row_map.get("store_age_days") is not None:
-                            record["store_age_days"] = _parse_optional_int(row_map.get("store_age_days"))
-                        fetched.append(record)
+                        fetched.append(normalize_candidate_site_inventory_row(row_map))
                 elif not hasattr(cur, "fetchone"):
                     # Legacy 2-method MockCursor compatibility (unowned tests).
                     # Fail closed on any explicit historical observed_at.

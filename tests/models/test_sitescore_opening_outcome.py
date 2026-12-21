@@ -309,14 +309,26 @@ def test_sitescore_model_card_generation():
         ({"opened_on": "2026-09-14", "90d_days": 90}, 1),
         ({"opened_on": "2026-09-14", "label_covered_days": 90}, 1),
         ({"opened_on": "2026-09-14", "label_covered_days": 89}, 0),
+        ({"opened_on": "2026-09-14", "label_covered_days": 400}, 0),  # contradictory > observable age
+        ({"opened_on": "2026-09-14", "90d_days": 400}, 0),  # contradictory > observable age
+        ({"opened_on": "2026-09-14", "90d_days": 401}, 0),  # contradictory > observable age
+        ({"opened_on": "2026-09-14", "store_age_days": 400, "90d_days": 400}, 0),  # contradicts opened_on
         ({"opened_on": "2026-09-15", "90d_days": 90}, 0),
         ({"m6_days": 180, "m12_days": 365}, 1),
+        ({"opened_on": "2025-01-01", "m6_days": 180, "m6_covered": False}, 0),  # incomplete M6 cannot prove 90d
+        ({"m6_days": 180, "m6_covered": False}, 0),  # Round-2 Blocker 1b reproducer
+        ({"m12_days": 365, "m12_covered": False}, 0),  # incomplete M12 cannot prove 90d
+        ({"m6_days": 180, "m6_covered": False, "m12_days": 365}, 0),
         ({"m6_days": 89, "store_age_days": 400}, 0),
         ({"m12_days": 89, "opened_on": "2025-01-01"}, 0),
         ({"90d_days": 89, "store_age_days": 400}, 0),
         ({"90d_days": 90, "store_age_days": 400}, 1),
         ({"90d_days": 400, "opened_on": "2026-09-15", "store_age_days": 400}, 0),
         ({"90d_days": 400, "opened_on": "2026-12-14", "store_age_days": 400}, 0),
+        ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 90, "exclusion_reason": None}, 1),
+        ({"opened_on": "2026-09-14", "data_quality_score": 0.0, "label_horizon_days": 90, "exclusion_reason": None}, 0),
+        ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 90, "exclusion_reason": "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE"}, 0),
+        ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 400, "exclusion_reason": None}, 0),
         ({"opened_on": "invalid", "store_age_days": 400, "90d_days": 90}, 0),
         ({"opened_on": "   ", "store_age_days": 400, "90d_days": 90}, 0),
         ({"opened_on": False, "store_age_days": 400, "90d_days": 90}, 0),
@@ -352,15 +364,15 @@ def test_90d_maturity_uses_age_and_complete_window_before_all_aggregates(monkeyp
     assert result.in_p80_count == expected
     assert sum(segment["record_count"] for segment in result.segment_metrics) == expected
     if not expected:
-        assert (result.m6_mature_count, result.m12_mature_count) == (0, 0)
+        assert (result.m6_coverage_ratio, result.m12_coverage_ratio) == (0.0, 0.0)
         assert result.mature_population_digest == "UNAVAILABLE"
         assert result.calibration_summary["measured_90d_mae"] is None
     card = build_sitescore_opening_outcome_model_card(result)
     receipt = json.loads(json.dumps(build_sitescore_gate2_receipt(result, model_card=card), allow_nan=False))
     assert receipt["handback"]["outcome_backfill_contract"]["mature_count"] == expected
     definition = receipt["handback"]["outcome_backfill_contract"]["maturity_definition"]
-    assert "effective_90d_days >= 90" in definition
-    assert "opened_on calendar date" in definition
+    assert "observable_age_days >= 90" in definition
+    assert "contradictory windows exceeding observable period" in definition
     verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=records)
     assert verification.is_valid, verification.errors
 
@@ -379,7 +391,7 @@ def test_90d_timezone_boundary_and_receipt_recomputation(monkeypatch):
     _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
     records = [dict(
         store_id="boundary", is_training_eligible=True, opened_on="2026-09-14T00:00:00+08:00",
-        store_age_days=400, **{"90d_days": 400}, realized_90d_net_revenue=0, predicted_revenue=0,
+        store_age_days=90, **{"90d_days": 90}, realized_90d_net_revenue=0, predicted_revenue=0,
     )]
     for observed, expected in [
         ("2026-12-13T00:00:00Z", 1),
@@ -394,8 +406,17 @@ def test_90d_timezone_boundary_and_receipt_recomputation(monkeypatch):
         receipt = build_sitescore_gate2_receipt(result, model_card=card)
         verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=records)
         assert verification.is_valid, verification.errors
-        # An explicit window remains bound even when actual store age caps it.
-        changed = [dict(records[0], **{"90d_days": 401})]
+        # Contradictory 400/401-day windows at Day 90 must be rejected.
+        for bad_days in (400, 401):
+            contradictory = [dict(records[0], **{"90d_days": bad_days})]
+            contradictory_result = run_benchmark_from_inventory(records=contradictory, observed_at=observed)
+            assert contradictory_result.mature_label_count == 0
+            if expected:
+                verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=contradictory)
+                assert not verification.is_valid
+                assert any("mature_label_count" in error for error in verification.errors)
+        # Adding a consistent window bound keeps maturity while binding the new digest.
+        changed = [dict(records[0], label_covered_days=90)]
         if expected:
             changed_result = run_benchmark_from_inventory(records=changed, observed_at=observed)
             assert changed_result.mature_label_count == expected
@@ -541,9 +562,17 @@ def test_inventory_db_rows_apply_same_fixed_90d_maturity(monkeypatch):
         # Opened Day -90, incomplete 90d window (data_quality_score=0.0) -> rejected even at Day 95
         ("incomplete", "incomplete", "STANDARD", "2026-09-14", True, 0.0, "2026-12-13T00:00:00Z", 90, 0.0, None,
          None, None, None, None, None, None, None, None, None, None, None, None, None, None),
+        # Opened Day -90, canonical incomplete exclusion_reason -> rejected even with data_quality_score=1.0
+        ("excl-incomplete", "excl-incomplete", "STANDARD", "2026-09-14", True, 0.0, "2026-12-13T00:00:00Z", 90, 1.0,
+         "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE",
+         None, None, None, None, None, None, None, None, None, None, None, None, None, None),
         # Opened Day -90, complete window, legitimate zero revenue, matured Day 90 -> admitted at Day 90
         ("mature-zero", "mature-zero", "STANDARD", "2026-09-14", True, 0.0, "2026-12-13T00:00:00Z", 90, 1.0, None,
          None, None, None, None, None, None, None, None, None, None, None, None, None, None),
+    ]
+    handback_sql_rows = [
+        {col: row[idx] for idx, col in enumerate(canonical_cols)}
+        for row in db_rows
     ]
     executed_queries: list[str] = []
 
@@ -581,15 +610,52 @@ def test_inventory_db_rows_apply_same_fixed_90d_maturity(monkeypatch):
             return FakeCursor()
 
     monkeypatch.setattr(psycopg, "connect", lambda _: FakeConnection())
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 18, 12, tzinfo=UTC))
 
     day90 = run_benchmark_from_inventory(
         db_url="postgresql://mock", observed_at="2026-12-13T00:00:00Z",
     )
     assert day90.provenance == "pg16_query"
-    assert day90.observed_count == 4
+    assert day90.observed_count == 5
+    # Source eligibility is preserved (all 5 canonical rows have is_training_eligible=True);
+    # only mature-zero satisfies the Day-90 cutoff and complete-window contract.
+    assert day90.eligible_count == 5
     assert day90.mature_label_count == 1
     assert day90.observed_at == "2026-12-13T00:00:00Z"
     assert day90.realized_revenue_sum == 0
+
+    day90_from_handback = run_benchmark_from_inventory(
+        records=handback_sql_rows, observed_at="2026-12-13T00:00:00Z",
+    )
+    assert (
+        day90_from_handback.observed_count,
+        day90_from_handback.eligible_count,
+        day90_from_handback.mature_label_count,
+        day90_from_handback.realized_revenue_sum,
+        day90_from_handback.mature_population_digest,
+        day90_from_handback.population_aggregate_digest,
+    ) == (
+        day90.observed_count,
+        day90.eligible_count,
+        day90.mature_label_count,
+        day90.realized_revenue_sum,
+        day90.mature_population_digest,
+        day90.population_aggregate_digest,
+    )
+    hb_card_90 = build_sitescore_opening_outcome_model_card(day90_from_handback)
+    hb_receipt_90 = json.loads(json.dumps(build_sitescore_gate2_receipt(day90_from_handback, model_card=hb_card_90), allow_nan=False))
+    hb_verif_90 = verify_sitescore_gate2_receipt(
+        hb_receipt_90, model_card_artifact=hb_card_90, dataset_manifest=handback_sql_rows,
+    )
+    assert hb_verif_90.is_valid, hb_verif_90.errors
+    pg_card_90 = build_sitescore_opening_outcome_model_card(day90)
+    pg_receipt_90 = json.loads(json.dumps(build_sitescore_gate2_receipt(day90, model_card=pg_card_90), allow_nan=False))
+    pg_verif_90 = verify_sitescore_gate2_receipt(
+        pg_receipt_90, model_card_artifact=pg_card_90, dataset_manifest=handback_sql_rows,
+    )
+    # Without a prediction receipt, pg16_query fails closed ONLY on prediction source auth — zero manifest drift!
+    non_auth_errors_90 = [e for e in pg_verif_90.errors if not e.startswith("Prediction source verification failed:")]
+    assert non_auth_errors_90 == [], non_auth_errors_90
 
     data_sql = executed_queries[-1]
     assert "CURRENT_DATE" not in data_sql
@@ -605,12 +671,36 @@ def test_inventory_db_rows_apply_same_fixed_90d_maturity(monkeypatch):
         db_url="postgresql://mock", observed_at="2026-12-18T08:00:00+08:00",
     )
     assert day95.provenance == "pg16_query"
+    assert day95.eligible_count == 5
     # At Day 95 (2026-12-18), young (opened 2026-09-15, matured 2026-12-14),
-    # day95 (matured 2026-12-18), and mature-zero are all mature; incomplete remains excluded.
+    # day95 (matured 2026-12-18), and mature-zero are all mature; incomplete & excl-incomplete remain excluded.
     assert day95.mature_label_count == 3
     assert day95.realized_revenue_sum == 100.0
     assert day95_tz.mature_label_count == 3
     assert day95_tz.mature_population_digest == day95.mature_population_digest
+
+    day95_from_handback = run_benchmark_from_inventory(
+        records=handback_sql_rows, observed_at="2026-12-18T00:00:00Z",
+    )
+    assert day95_from_handback.mature_population_digest == day95.mature_population_digest
+    hb_card_95 = build_sitescore_opening_outcome_model_card(day95_from_handback)
+    hb_receipt_95 = json.loads(json.dumps(build_sitescore_gate2_receipt(day95_from_handback, model_card=hb_card_95), allow_nan=False))
+    hb_verif_95 = verify_sitescore_gate2_receipt(
+        hb_receipt_95, model_card_artifact=hb_card_95, dataset_manifest=handback_sql_rows,
+    )
+    assert hb_verif_95.is_valid, hb_verif_95.errors
+    for mutation in (
+        {"data_quality_score": 0.5},
+        {"label_horizon_days": 89},
+        {"exclusion_reason": "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE"},
+        {"label_maturity_time": "2026-12-19T00:00:00Z"},
+    ):
+        tampered = [dict(r) for r in handback_sql_rows]
+        tampered[4].update(mutation)
+        tampered_verif = verify_sitescore_gate2_receipt(
+            hb_receipt_95, model_card_artifact=hb_card_95, dataset_manifest=tampered,
+        )
+        assert not tampered_verif.is_valid, mutation
 
 
 def test_90d_day95_label_maturity_cutoff_timezone_and_receipt_recomputation(monkeypatch):
@@ -2930,19 +3020,54 @@ def test_inventory_horizon_maturity_respects_all_known_age_bounds():
         result = run_benchmark_from_inventory(records=[dict(row, store_age_days=age)])
         assert (result.m6_mature_count, result.m12_mature_count) == (m6, m12)
 
-    result = run_benchmark_from_inventory(records=[
+    batch_records = [
         dict(row, store_age_days=400, m6_days=179, m12_days=364),
         dict(row, store_age_days=120, predicted_m6_revenue=10, predicted_m12_revenue=10),
-        dict(row, store_age_days=365, **{"90d_days": 90}, m6_days=None, m12_days=None,
+        dict(row, store_age_days=365, m6_days=None, m12_days=None,
              realized_180d_net_revenue=0, realized_365d_net_revenue=0),
         dict(row, realized_180d_net_revenue=None, realized_365d_net_revenue=None),
-    ])
-    receipt = build_sitescore_gate2_receipt(result)
+    ]
+    result = run_benchmark_from_inventory(records=batch_records)
+    assert result.mature_label_count == 3
+    card = build_sitescore_opening_outcome_model_card(result)
+    receipt = build_sitescore_gate2_receipt(result, model_card=card)
     assert receipt["is_governed_disabled"]
     for horizon in ("m6", "m12"):
         assert receipt["benchmark_summary"][f"{horizon}_mature_count"] == 1
         assert result.calibration_summary[f"{horizon}_prediction_coverage_ratio"] == 0
-        assert result.segment_metrics[0]["metrics"][f"{horizon}_coverage"] == 0.25
+        assert result.segment_metrics[0]["metrics"][f"{horizon}_coverage"] == 0.0
+    verif = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=batch_records)
+    assert verif.is_valid, verif.errors
+
+
+def test_legacy_m6_m12_age_only_zero_revenue_preserves_denominators_without_admitting_90d(monkeypatch):
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    records = [{
+        "store_id": "legacy-age-only",
+        "is_training_eligible": True,
+        "store_age_days": 365,
+        "m6_days": None,
+        "m12_days": None,
+        "realized_90d_net_revenue": 10,
+        "realized_180d_net_revenue": 0,
+        "realized_365d_net_revenue": 0,
+    }]
+    result = run_benchmark_from_inventory(records=records, observed_at="2026-12-13T00:00:00Z")
+    assert result.observed_count == 1
+    assert result.eligible_count == 1
+    assert result.mature_label_count == 0
+    assert (result.m6_mature_count, result.m12_mature_count) == (1, 1)
+    assert (result.m6_coverage_ratio, result.m12_coverage_ratio) == (0.0, 0.0)
+    assert result.mature_population_digest == "UNAVAILABLE"
+
+    card = build_sitescore_opening_outcome_model_card(result)
+    receipt = json.loads(json.dumps(build_sitescore_gate2_receipt(result, model_card=card), allow_nan=False))
+    verif_with_manifest = verify_sitescore_gate2_receipt(
+        receipt, model_card_artifact=card, dataset_manifest=records,
+    )
+    assert verif_with_manifest.is_valid, verif_with_manifest.errors
+    verif_without_manifest = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card)
+    assert verif_without_manifest.is_valid, verif_without_manifest.errors
 
 
 def test_inventory_receipt_binds_age_evidence_even_when_maturity_is_unchanged():

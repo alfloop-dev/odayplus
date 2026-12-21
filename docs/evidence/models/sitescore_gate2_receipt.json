@@ -1,6 +1,6 @@
 {
   "artifact_hashes": {
-    "handback_hash": "f9467561339ae189d5b2acc0607264571d9de8079cd98dac52ac7ae45bcd6014",
+    "handback_hash": "be7ad4dd4b68c8f5d46dac8548753ac6c6380e96c197df44f8886d35d15dec7a",
     "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
     "prediction_receipt_hash": "UNVERIFIED"
   },
@@ -71,7 +71,7 @@
         "matched_prediction_count": 0,
         "mature_count": 0,
         "mature_population_digest": "UNAVAILABLE",
-        "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR label_maturity_time <= observed_at); effective_90d_days = min(available 90d_days, label_covered_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one explicit observation window bound (90d_days, label_covered_days, m6_days, or m12_days) is required (store_age_days or opened_on alone never proves a complete 90d window); invalid or contradictory bounds, dates, or label_maturity_time reject maturity",
+        "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR (opened_on + 90d <= label_maturity_time <= observed_at)) AND observable_age_days >= 90 (when opened_on or store_age_days is provided) AND complete 90d observation window proven without exceeding observable_age_days: (90d_days / label_covered_days in [90, observable_age_days]) OR (canonical view data_quality_score == 1.0 AND label_horizon_days in [90, observable_age_days] AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') OR (m6_days / m12_days >= 90 with neither m6_covered nor m12_covered set to False); store_age_days or opened_on alone never proves a complete 90d window; contradictory windows exceeding observable period, invalid bounds, dates, or label_maturity_time reject maturity",
         "note": "Store age (store_age_days) and 90-day discovery inventory are preconditions/discovery only; they are not M6/M12 outcome evidence. ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001 must supply realized_180d_net_revenue and realized_365d_net_revenue.",
         "observed_count": 0,
         "owner": "Human/Ops",
@@ -216,7 +216,7 @@
       "matched_prediction_count": 0,
       "mature_count": 0,
       "mature_population_digest": "UNAVAILABLE",
-      "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR label_maturity_time <= observed_at); effective_90d_days = min(available 90d_days, label_covered_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one explicit observation window bound (90d_days, label_covered_days, m6_days, or m12_days) is required (store_age_days or opened_on alone never proves a complete 90d window); invalid or contradictory bounds, dates, or label_maturity_time reject maturity",
+      "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR (opened_on + 90d <= label_maturity_time <= observed_at)) AND observable_age_days >= 90 (when opened_on or store_age_days is provided) AND complete 90d observation window proven without exceeding observable_age_days: (90d_days / label_covered_days in [90, observable_age_days]) OR (canonical view data_quality_score == 1.0 AND label_horizon_days in [90, observable_age_days] AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') OR (m6_days / m12_days >= 90 with neither m6_covered nor m12_covered set to False); store_age_days or opened_on alone never proves a complete 90d window; contradictory windows exceeding observable period, invalid bounds, dates, or label_maturity_time reject maturity",
       "note": "Store age (store_age_days) and 90-day discovery inventory are preconditions/discovery only; they are not M6/M12 outcome evidence. ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001 must supply realized_180d_net_revenue and realized_365d_net_revenue.",
       "observed_count": 0,
       "owner": "Human/Ops",
@@ -285,8 +285,8 @@
     "unmatched_mean_y": 0.0
   },
   "integrity": {
-    "content_sha256": "bbd56cc1cefbb395ac7228f6d651ddfa0edd1b7bb06edbfc1883587de89558c5",
-    "handback_hash": "f9467561339ae189d5b2acc0607264571d9de8079cd98dac52ac7ae45bcd6014",
+    "content_sha256": "748b217354f5c148e4afbcf48df1e3549dba94b493e4d57beae397775a0b4a77",
+    "handback_hash": "be7ad4dd4b68c8f5d46dac8548753ac6c6380e96c197df44f8886d35d15dec7a",
     "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
     "prediction_receipt_hash": "UNVERIFIED"
   },
