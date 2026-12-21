@@ -59,6 +59,25 @@ def _load(name: str, path: Path) -> Any:
 bj = _load("live_business_journeys_under_test", RUNNER)
 
 
+#: Everything the receipt may only hold once the persisted histories and the audit event
+#: have confirmed the export.
+EXPORT_CAPTURE_KEYS = (
+    "evidence_export_id",
+    "evidence_export_audit_event_id",
+    "evidence_export_source_digest",
+    "evidence_export_bundle_checksum",
+    "evidence_export_artifact_sha256",
+    "evidence_export_record_hash",
+    "exporter_readback",
+)
+
+
+def _assert_no_unconfirmed_export_saved(entry: dict[str, Any]) -> None:
+    assert "export_evidence_package" not in entry["write_readbacks"]
+    assert not set(EXPORT_CAPTURE_KEYS) & set(entry["captured"])
+    assert not [ref for ref in entry["audit_refs"] if ref["write"] == "export_evidence_package"]
+
+
 # ---------------------------------------------------------------------------
 # Offline Web BFF double (NOT live evidence)
 # ---------------------------------------------------------------------------
@@ -153,6 +172,11 @@ ACTORS: dict[str, dict[str, str]] = {
 
 def account_id(username: str) -> str:
     return str(uuid5(NAMESPACE_DNS, username))
+
+
+def export_uuid(kind: str, sequence: int) -> str:
+    """Stable UUIDs in the form the formal retained export issues (``str(uuid4())``)."""
+    return str(uuid5(NAMESPACE_DNS, f"offline-evidence-{kind}-{sequence:04d}"))
 
 
 def password_for(username: str) -> str:
@@ -591,9 +615,10 @@ class BusinessWeb:
         reason: str = "",
         outcome: str = "accepted",
         metadata: dict[str, Any] | None = None,
+        event_id: str | None = None,
     ) -> str:
         self._event += 1
-        event_id = f"evt-{self._event:04d}"
+        event_id = event_id or f"evt-{self._event:04d}"
         if journey not in self.drop_audit and journey not in self.write_response_audit_only:
             event_metadata: dict[str, Any] = {"tenant_id": TENANT}
             if reason:
@@ -1398,7 +1423,8 @@ class BusinessWeb:
             to_time: str,
             program_label: str | None = None,
         ) -> tuple[dict[str, Any], dict[str, Any]]:
-            export_id = f"evd-export-{len(self.evidence_exports) + 1:04d}"
+            sequence = len(self.evidence_exports) + 1
+            export_id = export_uuid("export", sequence)
             artifact_sha = hashlib.sha256(
                 json.dumps(
                     {
@@ -1423,6 +1449,7 @@ class BusinessWeb:
                 resource=f"audit-evidence/{export_id}",
                 reason=reason,
                 outcome="success",
+                event_id=export_uuid("audit", sequence),
                 metadata={
                     "tenant_id": tenant_of(ctx.actor),
                     "purpose": reason,
@@ -1479,7 +1506,7 @@ class BusinessWeb:
                 "delivery_status": "pending",
                 "external_acknowledged": False,
                 "download_ready": False,
-                "receipt_id": f"rcpt-{export_id}",
+                "receipt_id": export_uuid("receipt", sequence),
                 "replayed": False,
                 "correlation_id": corr,
             }
@@ -10051,8 +10078,11 @@ def test_cli_failure_receipt_omits_unverified_raw_history_rows(
     )
     assert leaked_id not in raw_text, target
     assert leaked_reason not in raw_text, target
-    assert entry["captured"][cap_key][field] is None, target
-    assert entry["captured"][cap_key][count_field] is None, target
+    if cap_key == "exporter_readback":
+        _assert_no_unconfirmed_export_saved(entry)
+    else:
+        assert entry["captured"][cap_key][field] is None, target
+        assert entry["captured"][cap_key][count_field] is None, target
     assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
 
 
@@ -10253,9 +10283,8 @@ def test_cli_failure_receipt_preflight_and_readback_isolation_and_unapproved_fie
     assert bj._forbidden_keys(receipt) == [], case_name
     for absent_key in captured_absent:
         assert absent_key not in entry["captured"], (case_name, absent_key)
-    if case_name.startswith("readback_operator_"):
-        assert entry["captured"]["exporter_readback"]["operator_packages"] is None
-        assert entry["captured"]["exporter_readback"]["operator_packages_count"] is None
+    if case_name.startswith("readback_"):
+        _assert_no_unconfirmed_export_saved(entry)
     assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
 
 
@@ -10428,8 +10457,7 @@ def test_round15_cli_projection_types_entity_ref_and_source_diagnostics(
         if case_name.startswith("prior_"):
             assert "exporter_read" not in entry["captured"], case_name
         elif case_name.startswith("readback_"):
-            assert entry["captured"]["exporter_readback"]["operator_packages"] is None
-            assert entry["captured"]["exporter_readback"]["operator_packages_count"] is None
+            _assert_no_unconfirmed_export_saved(entry)
         assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
 
 
@@ -11592,7 +11620,7 @@ def test_round19_new_operator_history_row_program_label_must_match_request_or_nu
     assert rc == 1, entry
     assert entry["status"] == "FAILED"
     assert "readback:exporter_served_decision" in blockers(receipt, "governance")
-    assert entry["captured"]["exporter_readback"]["operator_packages"] is None
+    _assert_no_unconfirmed_export_saved(entry)
     assert _R19_SENTINEL not in raw_text
 
     # Gate also rejects a resealed valid receipt with mismatched/unexpected programLabel.
@@ -11758,6 +11786,8 @@ def test_round19_operator_history_verifies_response_correlation_and_count(
     if cap_key is None:
         assert "exporter_read" not in entry["captured"]
         assert "foreign_exporter_read" not in entry["captured"]
+    elif cap_key == "exporter_readback":
+        _assert_no_unconfirmed_export_saved(entry)
     else:
         assert corr_key is not None and count_key is not None and rows_key is not None
         assert entry["captured"][cap_key][corr_key] is None, (stage, fault)
@@ -12016,6 +12046,7 @@ def _r20_counterexample(rule: Any) -> Any:
         "nonempty_text": "   ",
         "text": {"leak": _R20_SENTINEL},
         "uuid": _R20_SENTINEL,
+        "uuid_text": _R20_SENTINEL,
     }[rule.kind]
 
 
@@ -12125,6 +12156,13 @@ def test_round20_canonical_history_contract_single_field_tamper_rejected(
 # -- round 21: one POST contract, checked on both the served and the saved reply -----------
 
 _R21_MISSING = object()
+#: Correctly formatted, but issued by nothing in these runs.
+_R22_OTHER_UUID = str(uuid5(NAMESPACE_DNS, "offline-evidence-never-issued"))
+
+
+def _r22_traceable(value: Any) -> bool:
+    """Whether finding ``value`` in a receipt can only mean that this value leaked."""
+    return isinstance(value, str) and len(value) >= 20
 
 
 def _r21_changed(rule: Any, value: Any) -> Any:
@@ -12159,6 +12197,8 @@ def _r21_changed(rule: Any, value: Any) -> Any:
         return {**value, _R20_SENTINEL: _R20_SENTINEL}
     if rule.kind == "uuid":
         return account_id("governance.lead")
+    if rule.kind == "uuid_text":
+        return _R22_OTHER_UUID
     return _R20_SENTINEL
 
 
@@ -12276,20 +12316,18 @@ def test_round21_post_contract_field_defect_fails_runner_and_gate(
     assert web.edited == 1
     assert entry["status"] == "FAILED"
     failed = {row["check"] for row in entry["blockers"]}
-    if mode == "changed" and rule.binding.startswith(bj.EXPORT_BINDING_HISTORY_PREFIX):
+    expected_checks = (
         # Only the persisted history can contradict this value, so it is read back first.
-        assert failed & {
-            "readback:exporter_evidence_exports",
-            "readback:exporter_served_decision",
-        }, failed
-    else:
-        assert failed & {
-            "write:export_evidence_package",
-            "write:export_evidence_package:metadata",
-        }, failed
-        assert "export_evidence_package" not in entry["write_readbacks"]
-        assert not set(_R18_ALL_CAPTURE_KEYS) & set(entry["captured"])
-        assert _R20_SENTINEL not in raw, "refused POST value leaked into the receipt"
+        {"readback:exporter_evidence_exports", "readback:exporter_served_decision"}
+        if mode == "changed" and rule.binding.startswith(bj.EXPORT_BINDING_HISTORY_PREFIX)
+        else {"write:export_evidence_package", "write:export_evidence_package:metadata"}
+    )
+    assert failed & expected_checks, failed
+    _assert_no_unconfirmed_export_saved(entry)
+    assert _R20_SENTINEL not in raw, "refused POST value leaked into the receipt"
+    (value,) = carried
+    if _r22_traceable(value):
+        assert value not in raw, "refused POST value leaked into the receipt"
     assert _r21_problems(entry)
 
     # Gate: the same defect in an otherwise passing receipt, with the derived captures
@@ -12340,9 +12378,11 @@ def test_round21_gate_refuses_captures_that_differ_from_post_evidence(
         assert _r21_problems(tampered), (capture, value)
 
 
+#: The export a run records after the two seeded priors.
+_R21_NEW_EXPORT_ID = export_uuid("export", 3)
 _R21_READBACK_ROWS = [
-    ("home", True, "evd-export-0003"),
-    ("home", False, "evd-export-0003"),
+    ("home", True, _R21_NEW_EXPORT_ID),
+    ("home", False, _R21_NEW_EXPORT_ID),
     ("home", True, "evd-r16-home-prior"),
     ("home", False, "evd-r16-home-prior"),
     ("foreign", True, "evd-r16-foreign-prior"),
@@ -12387,7 +12427,7 @@ def test_round21_history_readback_field_defect_fails_runner_and_gate(
     list_key, id_key = ("items", "id") if operator_format else ("exports", "export_id")
 
     def edit(payload: dict[str, Any]) -> bool:
-        if not web.evidence_exports or web.evidence_exports[-1]["export_id"] != "evd-export-0003":
+        if not web.evidence_exports or web.evidence_exports[-1]["export_id"] != _R21_NEW_EXPORT_ID:
             return False  # before the export: history is served unchanged
         rows = [row for row in payload[list_key] if row[id_key] == row_id]
         for row in rows:
@@ -12400,9 +12440,11 @@ def test_round21_history_readback_field_defect_fails_runner_and_gate(
         edit,
         tenant=tenant,
     )
-    entry, _ = _r21_run(web)
+    entry, raw = _r21_run(web)
     assert web.edited
     assert entry["status"] == "FAILED", (field_name, mode)
+    _assert_no_unconfirmed_export_saved(entry)
+    assert _R20_SENTINEL not in raw
     assert {row["check"] for row in entry["blockers"]} & {
         "readback:exporter_evidence_exports",
         "readback:exporter_served_decision",
@@ -12442,6 +12484,7 @@ def test_round21_export_audit_field_defect_fails_runner_and_gate(
     assert web.edited
     assert entry["status"] == "FAILED"
     assert "audit:export_evidence_package" in {row["check"] for row in entry["blockers"]}
+    _assert_no_unconfirmed_export_saved(entry)
     assert _R20_SENTINEL not in raw
 
     tampered = deepcopy(r21_good_entry)
@@ -12517,14 +12560,14 @@ def _r20_formal_projection_inputs(*, metadata: bool, purged: bool) -> tuple[Any,
         else None
     )
     record = SimpleNamespace(
-        export_id="evd-r20-formal",
+        export_id=export_uuid("export", 20),
         period_start=generated - timedelta(days=7),
         period_end=generated,
         generated_at=generated,
         requested_by=account_id("governance.auditor"),
         program_id="sitescore-decision-r20",
         purpose="Quarterly audit",
-        audit_event_id="evt-r20-formal",
+        audit_event_id=export_uuid("audit", 20),
         correlation_id="corr-r20-formal",
         bundle_checksum="a" * 64,
         record_hash="b" * 64,
@@ -12586,7 +12629,7 @@ def test_round20_export_field_contract_covers_every_formal_projection_field() ->
                         "artifact_sha256": "d" * 64,
                         "artifact_media_type": "application/json",
                         **pending,
-                        "receipt_id": "rcpt-r20",
+                        "receipt_id": export_uuid("receipt", 20),
                     },
                     role="auditor",
                 )
@@ -12601,7 +12644,7 @@ def test_round20_export_field_contract_covers_every_formal_projection_field() ->
                 "artifact_sha256": "d" * 64,
                 "artifact_media_type": "application/json",
                 **pending,
-                "receipt_id": "rcpt-r20",
+                "receipt_id": export_uuid("receipt", 20),
             },
             role="auditor",
         )
@@ -12615,3 +12658,288 @@ def test_round20_export_field_contract_covers_every_formal_projection_field() ->
     _r20_assert_contract_matches_projection(
         package_rows, bj.GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT, "package"
     )
+
+
+# -- round 22: nothing unconfirmed is kept, and every POST field has an outside anchor ------
+
+#: Fields whose only binding is each other (or a value derived from one of them): no history,
+#: audit event, authorization or preflight serves them, so their strict format is the whole
+#: check. A field may join this list only with a format that admits no free text.
+_R22_FORMAT_ONLY_FIELDS = {
+    "package.receiptId": "uuid_text",
+    "export.receipt_id": "uuid_text",
+    "package.artifactBytes": "positive_int",
+    "export.artifact_bytes": "positive_int",
+    "package.size": "nonempty_text",  # exactly f"{export.artifact_bytes} B"
+}
+_R22_DERIVED = {"derived.file": "export.export_id", "derived.size": "export.artifact_bytes"}
+_R22_OUTSIDE_PREFIXES = ("authorized.", "session.", "write.", "preflight.")
+
+
+def _r22_post_rules() -> dict[str, Any]:
+    return {
+        f"{path or 'response'}.{name}": rule
+        for path, contract in bj.GOVERNANCE_EXPORT_POST_CONTRACT.items()
+        for name, rule in contract.items()
+    }
+
+
+def _r22_unanchored(rules: dict[str, Any]) -> set[str]:
+    """POST fields that no value from outside the reply can contradict."""
+    confirmed = {
+        rule.binding
+        for contract in (
+            bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT,
+            bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT,
+            bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT,
+        )
+        for rule in contract.values()
+    }
+    anchored = {
+        name
+        for name, rule in rules.items()
+        if name in confirmed
+        or rule.binding in {bj.EXPORT_BINDING_CONSTANT, bj.EXPORT_BINDING_NESTED}
+        or rule.binding.startswith(_R22_OUTSIDE_PREFIXES)
+    }
+    while True:
+        reached = {
+            name
+            for name, rule in rules.items()
+            if _R22_DERIVED.get(rule.binding, rule.binding) in anchored
+        }
+        if reached <= anchored:
+            return set(rules) - anchored
+        anchored |= reached
+
+
+def test_round22_every_post_field_is_anchored_outside_the_reply_or_strictly_typed() -> None:
+    rules = _r22_post_rules()
+    assert {name: rules[name].kind for name in _r22_unanchored(rules)} == _R22_FORMAT_ONLY_FIELDS
+    # A history binding counts only because that history row binds the same field back.
+    for name, rule in rules.items():
+        if rule.binding.startswith(bj.EXPORT_BINDING_HISTORY_PREFIX):
+            row_field = rule.binding.removeprefix(bj.EXPORT_BINDING_HISTORY_PREFIX)
+            assert bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT[row_field].binding == name
+    # Free-form identifiers issued by the export itself are refused by format alone.
+    for name in (
+        "package.id",
+        "package.auditEventId",
+        "package.receiptId",
+        "export.export_id",
+        "export.receipt_id",
+    ):
+        assert rules[name].kind == "uuid_text", name
+
+
+@pytest.mark.parametrize("binding", ["history.unserved", "export.unserved", "package.unserved"])
+def test_round22_completeness_check_reports_a_new_unanchored_field(binding: str) -> None:
+    rules = _r22_post_rules()
+    rules["package.unregistered"] = bj._export_field("text", "new projection", binding=binding)
+    assert "package.unregistered" in _r22_unanchored(rules)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _R22_OTHER_UUID.upper(),
+        _R22_OTHER_UUID.replace("-", ""),
+        f"{{{_R22_OTHER_UUID}}}",
+        f"urn:uuid:{_R22_OTHER_UUID}",
+        f" {_R22_OTHER_UUID}",
+        _R20_SENTINEL,
+        "",
+        UUID(_R22_OTHER_UUID),
+        7,
+    ],
+)
+def test_round22_strict_uuid_kind_accepts_only_the_issued_spelling(value: Any) -> None:
+    rule = bj.GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT["receiptId"]
+    assert bj._export_field_value_ok(rule, _R22_OTHER_UUID)
+    assert not bj._export_field_value_ok(rule, value)
+
+
+def test_round22_same_free_text_in_both_receipt_ids_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    """Nothing else serves the command receipt id, so equality of the two copies proves nothing."""
+
+    def edit(payload: dict[str, Any]) -> bool:
+        payload["package"]["receiptId"] = _R20_SENTINEL
+        payload["export"]["receipt_id"] = _R20_SENTINEL
+        return True
+
+    entry, raw = _r21_run(_R21ReplyWeb("POST", _R20_EXPORT_POST_PATH, edit))
+    assert entry["status"] == "FAILED"
+    assert "write:export_evidence_package:metadata" in {row["check"] for row in entry["blockers"]}
+    assert _R20_SENTINEL not in raw
+    _assert_no_unconfirmed_export_saved(entry)
+
+    tampered = deepcopy(r21_good_entry)
+    assert edit(tampered["write_readbacks"]["export_evidence_package"])
+    assert _r21_problems(tampered)
+
+
+def _r22_mutual_pairs() -> list[tuple[str, str]]:
+    rules = _r22_post_rules()
+    return sorted(
+        (name, rule.binding)
+        for name, rule in rules.items()
+        if name < rule.binding and rule.binding in rules and rules[rule.binding].binding == name
+    )
+
+
+def test_round22_mutual_pairs_come_from_the_contract() -> None:
+    assert _r22_mutual_pairs() == [
+        ("export.artifact_bytes", "package.artifactBytes"),
+        ("export.artifact_sha256", "package.artifactSha256"),
+        ("export.export_id", "package.id"),
+        ("export.receipt_id", "package.receiptId"),
+        ("export.record_hash", "package.recordHash"),
+    ]
+
+
+def _r22_pair_cases() -> list[Any]:
+    cases = []
+    for pair in _r22_mutual_pairs():
+        cases.append(pytest.param(pair, "wrong_type", id=f"{pair[1]}-wrong_type"))
+        if pair[1] not in _R22_FORMAT_ONLY_FIELDS:
+            # Well formed on both sides: only the histories or the audit event can refuse it.
+            cases.append(pytest.param(pair, "changed", id=f"{pair[1]}-changed"))
+    return cases
+
+
+def _r22_replace_pair(reply: dict[str, Any], pair: tuple[str, str], mode: str) -> Any:
+    """Move both sides, and whatever is derived from them, to the same other value."""
+    rules = _r22_post_rules()
+    value: Any = None
+    for name in pair:
+        path, field_name = name.rsplit(".", 1)
+        value = _r21_apply(_r21_section(reply, path), field_name, rules[name], mode)
+    if "package.id" in pair:
+        reply["package"]["file"] = f"{value}.json"
+    if "package.artifactBytes" in pair:
+        reply["package"]["size"] = f"{value} B"
+    return value
+
+
+@pytest.mark.parametrize(("pair", "mode"), _r22_pair_cases())
+def test_round22_replacing_both_sides_of_a_pair_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any], pair: tuple[str, str], mode: str
+) -> None:
+    carried: list[Any] = []
+
+    def edit(payload: dict[str, Any]) -> bool:
+        carried.append(_r22_replace_pair(payload, pair, mode))
+        return True
+
+    web = _R21ReplyWeb("POST", _R20_EXPORT_POST_PATH, edit)
+    entry, raw = _r21_run(web)
+    assert web.edited == 1
+    assert entry["status"] == "FAILED"
+    failed = {row["check"] for row in entry["blockers"]}
+    assert failed & (
+        {"write:export_evidence_package:metadata"}
+        if mode == "wrong_type"
+        else {"readback:exporter_evidence_exports", "readback:exporter_served_decision"}
+    ), failed
+    _assert_no_unconfirmed_export_saved(entry)
+    if _r22_traceable(carried[0]):
+        assert carried[0] not in raw
+    assert _r21_problems(entry)
+
+    tampered = deepcopy(r21_good_entry)
+    saved = tampered["write_readbacks"]["export_evidence_package"]
+    _r22_replace_pair(saved, pair, mode)
+    captures = {
+        "evidence_export_id": saved["package"]["id"],
+        "evidence_export_artifact_sha256": saved["package"]["artifactSha256"],
+        "evidence_export_record_hash": saved["package"]["recordHash"],
+    }
+    tampered["captured"].update(deepcopy(captures))
+    assert _r21_problems(tampered)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("auditEventId", _R20_SENTINEL),
+        ("auditEventId", _R22_OTHER_UUID),
+        ("generatedAt", "2029-03-04T05:06:07+00:00"),
+        ("retainUntil", "2039-03-04T05:06:07+00:00"),
+        ("bundleChecksum", "ab" * 32),
+    ],
+)
+def test_round22_value_only_history_can_refute_never_reaches_the_receipt(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    value: str,
+) -> None:
+    web = _R20TamperWeb(
+        path=_R20_EXPORT_POST_PATH,
+        method="POST",
+        section="package",
+        field_name=field_name,
+        value=value,
+    )
+    _r16_seed_priors(web)
+    rc, raw, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r22-{field_name}-{value[:4]}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1
+    assert entry["status"] == "FAILED"
+    assert value not in raw
+    assert value not in json.dumps([entry["blockers"], entry["checks"], entry["first_failure"]])
+    _assert_no_unconfirmed_export_saved(entry)
+    assert entry["correlation_ids"]["export_evidence_package"]
+
+
+def test_round22_audit_refusal_after_matching_histories_keeps_nothing_of_the_export() -> None:
+    """Reply and both histories agree on an audit id that the audit log contradicts."""
+
+    class _OtherAuditIdWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            if urllib.parse.urlsplit(path).path == "/api/v1/audit/events":
+                payload = deepcopy(resp.payload)
+                for event in payload.get("events", []):
+                    if event["event_type"] == "audit.evidence_export.v1":
+                        event["event_id"] = _R22_OTHER_UUID
+                        event["event_type"] = _R20_SENTINEL
+                        event["actor"] = ""
+                return Resp(resp.status, payload, headers=resp.headers)
+            return resp
+
+    web = _OtherAuditIdWeb()
+    entry, raw = _r21_run(web)
+    assert entry["status"] == "FAILED"
+    assert {row["check"] for row in entry["blockers"]} == {"audit:export_evidence_package"}
+    _assert_no_unconfirmed_export_saved(entry)
+    new_row = web.evidence_exports[-1]
+    for unconfirmed in (
+        _R20_SENTINEL,
+        _R22_OTHER_UUID,
+        new_row["export_id"],
+        new_row["_audit_event_id"],
+        new_row["_record_hash"],
+        new_row["_bundle_checksum"],
+        export_uuid("receipt", 3),
+    ):
+        assert unconfirmed not in raw, unconfirmed
+
+
+def test_round22_confirmed_export_is_committed_once_and_whole(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    captured = r21_good_entry["captured"]
+    package = r21_good_entry["write_readbacks"]["export_evidence_package"]["package"]
+    assert set(EXPORT_CAPTURE_KEYS) <= set(captured)
+    assert captured["evidence_export_id"] == package["id"] == _R21_NEW_EXPORT_ID
+    assert captured["exporter_readback"]["export_id"] == package["id"]
+    (ref,) = [
+        ref for ref in r21_good_entry["audit_refs"] if ref["write"] == "export_evidence_package"
+    ]
+    assert ref["event_id"] == package["auditEventId"] == export_uuid("audit", 3)

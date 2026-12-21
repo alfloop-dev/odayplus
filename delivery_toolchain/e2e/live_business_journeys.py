@@ -3311,6 +3311,7 @@ EXPORT_FIELD_KINDS = frozenset(
         "object",
         "enum",
         "uuid",
+        "uuid_text",
     }
 )
 
@@ -3398,9 +3399,12 @@ CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
 
 # Formal projection modules/opsboard/application/governance.py::_canonical_export_package_record
 # returned as ``package`` by POST /operator/governance/evidence-package. A fresh export is
-# always confidential JSON, pending and unacknowledged, so those are constants here.
+# always confidential JSON, pending and unacknowledged, so those are constants here. The
+# export, audit event and command receipt ids are all issued as ``str(uuid4())``. The history
+# contracts above keep ``trimmed_id``: they also cover rows retained earlier, and the legacy
+# exporter issued ``audit-export-<uuid>``.
 GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
-    "id": _export_field("trimmed_id", "record.export_id", binding="export.export_id"),
+    "id": _export_field("uuid_text", "record.export_id", binding="export.export_id"),
     "file": _export_field("nonempty_text", "record.export_id + .json", binding="derived.file"),
     "size": _export_field("nonempty_text", "retained.artifact_bytes", binding="derived.size"),
     "range": _export_field("instant_range", "record.period_start/period_end", binding="authorized.window"),
@@ -3427,7 +3431,7 @@ GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
     "programLabel": _export_field(
         "text", "bundle.selection.program_label | audit metadata", nullable=True, binding="authorized.program_label"
     ),
-    "auditEventId": _export_field("trimmed_id", "record.audit_event_id", binding="history.auditEventId"),
+    "auditEventId": _export_field("uuid_text", "record.audit_event_id", binding="history.auditEventId"),
     "sourceDigest": _export_field(
         "hex64", "bundle.source_digest | audit metadata", nullable=True, binding="preflight.source_digest"
     ),
@@ -3451,7 +3455,7 @@ GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
     "downloadReady": _export_field(
         "enum", "retained.download_ready", allowed=(False,), binding=EXPORT_BINDING_CONSTANT
     ),
-    "receiptId": _export_field("nonempty_text", "retained.receipt_id", binding="export.receipt_id"),
+    "receiptId": _export_field("uuid_text", "retained.receipt_id", binding="export.receipt_id"),
 }
 
 # ``package.scope`` of the same projection.
@@ -3469,7 +3473,7 @@ GOVERNANCE_EXPORT_SCOPE_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
 # Retained export result (``export``): GeneralSiteScoreRetainedExport.export() in
 # modules/opsboard/audit/application/evidence_general_retention.py.
 GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
-    "export_id": _export_field("trimmed_id", "record.export_id", binding="package.id"),
+    "export_id": _export_field("uuid_text", "record.export_id", binding="package.id"),
     "record_hash": _export_field("hex64", "record.record_hash", binding="package.recordHash"),
     "artifact_sha256": _export_field("hex64", "artifact sha256", binding="package.artifactSha256"),
     "artifact_bytes": _export_field("positive_int", "artifact length", binding="package.artifactBytes"),
@@ -3483,7 +3487,7 @@ GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
         "enum", "constant False", allowed=(False,), binding=EXPORT_BINDING_CONSTANT
     ),
     "download_ready": _export_field("enum", "constant False", allowed=(False,), binding=EXPORT_BINDING_CONSTANT),
-    "receipt_id": _export_field("nonempty_text", "idempotency receipt", binding="package.receiptId"),
+    "receipt_id": _export_field("uuid_text", "idempotency receipt", binding="package.receiptId"),
     "replayed": _export_field(
         "enum", "idempotency replay flag", allowed=(False,), binding=EXPORT_BINDING_CONSTANT
     ),
@@ -3560,6 +3564,9 @@ def _export_field_value_ok(rule: ExportFieldContract, value: Any) -> bool:
         return any(type(value) is type(item) and value == item for item in rule.allowed)
     if kind == "uuid":
         return _canonical_uuid(value) is not None
+    if kind == "uuid_text":
+        # Exactly the issued spelling; _canonical_uuid also admits braces, urn: and upper case.
+        return isinstance(value, str) and value == _canonical_uuid(value)
     raise ValueError(f"unknown export field kind: {kind}")
 
 
@@ -6718,6 +6725,10 @@ class JourneyRunner:
         self.before_payload: dict[str, Any] = {}
         self.after_payload: dict[str, Any] = {}
         self.write_responses: dict[str, dict[str, Any]] = {}
+        #: The contract-valid export reply and what was derived or read back for it. The
+        #: receipt gets none of it before commit_governance_export().
+        self._pending_export_reply: dict[str, Any] = {}
+        self._pending_export_captured: dict[str, Any] = {}
         self.before_listings: dict[str, dict[str, Any]] = {}
         #: How the AdLift POST answered, with ADLIFT_POST_REPORT_FIELDS if it
         #: answered with the report itself.
@@ -8326,9 +8337,9 @@ class JourneyRunner:
     def evidence_is_distinct(self) -> bool:
         """The evidence held so far reuses no id, nor an earlier journey's."""
 
-        return identities_distinct(
-            audit_identities(self.result.as_dict(str)), self.earlier_identities
-        )
+        entry = self.result.as_dict(str)
+        entry["captured"].update(self._pending_export_captured)
+        return identities_distinct(audit_identities(entry), self.earlier_identities)
 
     def approver_readback(self) -> bool:
         """The approver must read back the approval this account just wrote."""
@@ -8378,12 +8389,10 @@ class JourneyRunner:
         before_exports = before_home.get("exports")
         before_op_packages = before_home.get("operator_packages")
         before_foreign = _as_dict(self.result.captured.get("foreign_exporter_read"))
-        export_id = self.captured.get("evidence_export_id")
+        export_id = self._pending_export_captured.get("evidence_export_id")
         decision_id = self.scope.records.get("evidence_decision_id")
         foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
-        export_package = _as_dict(
-            _as_dict(self.result.write_readbacks.get("export_evidence_package")).get("package")
-        )
+        export_package = _as_dict(self._pending_export_reply.get("package"))
         prev_home_exports = getattr(self, "_latest_home_exports", before_exports)
         prev_home_op_packages = getattr(self, "_latest_home_op_packages", before_op_packages)
         prev_foreign_exports = getattr(
@@ -8416,7 +8425,7 @@ class JourneyRunner:
             canonical_eval.ok,
             "readback:exporter_evidence_exports",
             (
-                f"export={export_id} count={len(exports)}"
+                f"one new export count={len(exports)}"
                 if canonical_eval.ok
                 else _failure_detail(response, expected="200 matching new canonical export")
                 + (" foreignDecision=True" if canonical_eval.foreign_decision else "")
@@ -8581,7 +8590,7 @@ class JourneyRunner:
             foreign_history_reasons.extend(foreign_exports_eval.reasons)
         if not foreign_op_eval.ok:
             foreign_history_reasons.extend(foreign_op_eval.reasons)
-        self.result.captured["exporter_readback"] = {
+        self._pending_export_captured["exporter_readback"] = {
             "correlation_id": correlation_id,
             "count": len(exports),
             "export_id": export_id,
@@ -8649,6 +8658,17 @@ class JourneyRunner:
             + (f" reasons={'; '.join(ledger_reasons)}" if ledger_reasons else ""),
             readback_dep,
         )
+
+    def commit_governance_export(self, audit_ref: dict[str, Any]) -> None:
+        """Save the export: the only place its reply and readback enter the receipt.
+
+        Called once the canonical history, the operator history and ``audit_ref`` have all
+        confirmed the staged reply.
+        """
+
+        self.result.write_readbacks["export_evidence_package"] = self._pending_export_reply
+        self.result.captured.update(self._pending_export_captured)
+        self.result.audit_refs.append(audit_ref)
 
     def ui_ready(self) -> bool:
         if not self.spec.ui_checks:
@@ -9782,11 +9802,8 @@ class JourneyRunner:
                     meta_eval.dependency,
                 ):
                     return False
-                self.result.write_readbacks[step.name] = meta_eval.evidence
-                for name, value in meta_eval.captured.items():
-                    self.captured[name] = value
-                    self.result.captured[name] = value
-                self.write_responses[step.name] = copy.deepcopy(payload)
+                self._pending_export_reply = meta_eval.evidence
+                self._pending_export_captured = dict(meta_eval.captured)
             else:
                 for name, dotted in step.capture.items():
                     value = dig(payload, self.path_of(dotted))
@@ -11180,13 +11197,20 @@ class JourneyRunner:
             correlation_id = self.result.correlation_ids.get(step.name, "")
             response, events = self.audit_events(step.actor, correlation_id)
             authorization = self._write_authorization(step, events)
+            is_gov_export = (
+                self.spec.journey_id == "governance" and step.name == "export_evidence_package"
+            )
             expected = expected_audit_binding(
                 self.spec,
                 step,
                 scope_receipt,
-                self.result.captured,
+                self._pending_export_captured if is_gov_export else self.result.captured,
                 self.result.correlation_ids,
-                write_readbacks=self.result.write_readbacks,
+                write_readbacks=(
+                    {step.name: self._pending_export_reply}
+                    if is_gov_export
+                    else self.result.write_readbacks
+                ),
             )
             source = expected.source
             matched_ref: dict[str, Any] | None = None
@@ -11348,7 +11372,7 @@ class JourneyRunner:
                         candidate["plan_id"] = meta.get("plan_id")
                         if expected.require_decision_id:
                             candidate["decision_id"] = meta.get("decision_id")
-                    if self.spec.journey_id == "governance" and step.name == "export_evidence_package":
+                    if is_gov_export:
                         candidate.update(
                             {
                                 name: copy.deepcopy(meta[name])
@@ -11371,12 +11395,19 @@ class JourneyRunner:
                     if expected.require_decision_id and not candidate.get("decision_id"):
                         gaps.append("decision_id")
                     if gaps:
+                        # An export event that failed its binding confirms none of its values.
+                        served_type = (
+                            "exportEvent" if is_gov_export else candidate["event_type"]
+                        )
                         native_gap = (
-                            f" upstreamGap={candidate['event_type']} carries no {', '.join(gaps)}"
+                            f" upstreamGap={served_type} carries no {', '.join(gaps)}"
                             f" (owner {PLATFORM_AUDIT_OWNERS.get(step.name, 'unknown')})"
                         )
             if matched_ref is not None:
-                self.result.audit_refs.append(matched_ref)
+                if is_gov_export:
+                    self.commit_governance_export(matched_ref)
+                else:
+                    self.result.audit_refs.append(matched_ref)
             ok = (
                 self.result.check(
                     matched_ref is not None and authorization is not None,
