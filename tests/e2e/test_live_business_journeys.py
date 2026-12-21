@@ -9798,3 +9798,220 @@ def test_governance_runner_and_receipt_accept_mid_probe_delivery_completion_home
         == "delivered"
     )
     assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_blocker", "cap_key", "field", "count_field"),
+    [
+        (
+            "decision_canonical",
+            "negative:decision_role_export_denied",
+            "decision_role_export_denied",
+            "exporter_exports",
+            "exporter_exports_count",
+        ),
+        (
+            "decision_operator",
+            "negative:decision_role_export_denied",
+            "decision_role_export_denied",
+            "exporter_operator_packages",
+            "exporter_operator_packages_count",
+        ),
+        (
+            "cross_home_canonical",
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "exporter_exports",
+            "exporter_exports_count",
+        ),
+        (
+            "cross_home_operator",
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "exporter_operator_packages",
+            "exporter_operator_packages_count",
+        ),
+        (
+            "cross_foreign_canonical",
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "foreign_exports",
+            "foreign_exports_count",
+        ),
+        (
+            "cross_foreign_operator",
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "foreign_operator_packages",
+            "foreign_operator_packages_count",
+        ),
+        (
+            "readback_operator",
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "operator_packages",
+            "operator_packages_count",
+        ),
+    ],
+)
+def test_cli_failure_receipt_omits_unverified_raw_history_rows(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    expected_blocker: str,
+    cap_key: str,
+    field: str,
+    count_field: str,
+) -> None:
+    """Finding 4: CLI failure receipts must never persist unverified cross-tenant/raw rows."""
+    leaked_id = "evd-leaked-secret-row"
+    leaked_reason = "TOP-SECRET-FOREIGN-ROW"
+
+    class LeakWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._home_canonical_gets = 0
+            self._home_operator_gets = 0
+            self._foreign_canonical_gets = 0
+            self._foreign_operator_gets = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            cookie = headers.get("cookie", "")
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            is_foreign = "odp_session=sess-foreign.auditor" in cookie
+            resp = super().request(method, path, **kwargs)
+            if method != "GET" or resp.status != 200:
+                return resp
+
+            inject_canonical = False
+            inject_operator = False
+            wrong_tenant = FOREIGN_TENANT if is_home else TENANT
+
+            if bare == "/api/v1/audit/evidence/exports" and is_home:
+                self._home_canonical_gets += 1
+                if (target == "decision_canonical" and self._home_canonical_gets == 2) or (
+                    target == "cross_home_canonical" and self._home_canonical_gets == 3
+                ):
+                    inject_canonical = True
+            elif bare == "/api/v1/operator/governance/evidence-packages" and is_home:
+                self._home_operator_gets += 1
+                if (
+                    (target == "decision_operator" and self._home_operator_gets == 2)
+                    or (target == "cross_home_operator" and self._home_operator_gets == 3)
+                    or (target == "readback_operator" and self._home_operator_gets == 4)
+                ):
+                    inject_operator = True
+            elif bare == "/api/v1/audit/evidence/exports" and is_foreign:
+                self._foreign_canonical_gets += 1
+                if target == "cross_foreign_canonical" and self._foreign_canonical_gets == 2:
+                    inject_canonical = True
+            elif bare == "/api/v1/operator/governance/evidence-packages" and is_foreign:
+                self._foreign_operator_gets += 1
+                if target == "cross_foreign_operator" and self._foreign_operator_gets == 2:
+                    inject_operator = True
+
+            if inject_canonical:
+                payload = deepcopy(resp.payload)
+                payload["exports"].append(
+                    {
+                        "export_id": leaked_id,
+                        "decision_id": "dec-leaked-foreign",
+                        "tenant_id": wrong_tenant,
+                        "reason": leaked_reason,
+                        "generated_at": "2026-06-01T09:00:00+00:00",
+                        "period_start": "2026-05-01T00:00:00+00:00",
+                        "period_end": "2026-05-31T23:59:59+00:00",
+                        "classification": "confidential",
+                        "masked": True,
+                        "retain_until": "2031-06-01T09:00:00+00:00",
+                        "legal_hold": False,
+                        "purged_at": None,
+                        "delivery_status": "pending",
+                        "external_acknowledged": False,
+                        "download_ready": False,
+                    }
+                )
+                return Resp(resp.status, payload, resp.headers)
+            if inject_operator:
+                payload = deepcopy(resp.payload)
+                payload["items"].append(
+                    {
+                        "id": leaked_id,
+                        "decisionId": "dec-leaked-foreign",
+                        "tenantId": wrong_tenant,
+                        "reason": leaked_reason,
+                        "range": "2026-05-01T00:00:00+00:00 – 2026-05-31T23:59:59+00:00",
+                        "t": "2026-06-01T09:00:00+00:00",
+                        "retainUntil": "2031-06-01T09:00:00+00:00",
+                        "legalHold": False,
+                        "purgedAt": None,
+                        "deliveryStatus": "pending",
+                        "externalAcknowledged": False,
+                        "downloadReady": False,
+                    }
+                )
+                return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = LeakWeb()
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"failure-{target}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    exit_code = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    assert exit_code == 1
+    raw_text = output.read_text(encoding="utf-8")
+    receipt = json.loads(raw_text)
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (target, entry["first_failure"])
+    assert expected_blocker in blockers(receipt, "governance"), (
+        target,
+        blockers(receipt, "governance"),
+    )
+    assert leaked_id not in raw_text, target
+    assert leaked_reason not in raw_text, target
+    assert entry["captured"][cap_key][field] is None, target
+    assert entry["captured"][cap_key][count_field] is None, target
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)

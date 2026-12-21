@@ -1155,6 +1155,8 @@ def test_restricted_ledger_observer_hides_candidate_relationship_conflict_oracle
         "decision_log_wrong_decision_id",
         "missing_decision_audit_candidate_fallback",
         "missing_decision_document_candidate_fallback",
+        "audit_wrong_actor",
+        "audit_wrong_correlation_id",
     ],
 )
 def test_ledger_verifies_shared_audit_decision_and_candidate_bindings(
@@ -1208,6 +1210,8 @@ def test_ledger_verifies_shared_audit_decision_and_candidate_bindings(
 
     def _record_event(
         *,
+        actor_override: str | None = None,
+        correlation_id_override: str | None = None,
         resource: str | None = None,
         decision_id: str | None = None,
         bundle_checksum: str | None = None,
@@ -1216,11 +1220,11 @@ def test_ledger_verifies_shared_audit_decision_and_candidate_bindings(
         ev = delivery.audit_log.record(
             AuditEvent(
                 event_type="audit.evidence_export.v1",
-                actor="governance.lead",
+                actor=actor_override if actor_override is not None else "governance.lead",
                 action="export",
                 resource=resource if resource is not None else f"audit-evidence/{export_id}",
                 outcome="success",
-                correlation_id=corr,
+                correlation_id=correlation_id_override if correlation_id_override is not None else corr,
                 metadata={
                     "tenant_id": actor.tenant_id,
                     "decision_id": decision_id if decision_id is not None else program_id,
@@ -1233,6 +1237,10 @@ def test_ledger_verifies_shared_audit_decision_and_candidate_bindings(
 
     if tamper_case == "audit_wrong_resource":
         audit_event_id = record.audit_event_id
+    elif tamper_case == "audit_wrong_actor":
+        audit_event_id = _record_event(actor_override="different.actor")
+    elif tamper_case == "audit_wrong_correlation_id":
+        audit_event_id = _record_event(correlation_id_override="corr-mismatched-audit-event")
     elif tamper_case == "audit_wrong_decision_id":
         audit_event_id = _record_event(decision_id="other-decision-id")
     elif tamper_case == "audit_wrong_checksum":
@@ -1530,3 +1538,112 @@ def test_ledger_coexists_with_formal_legacy_exports_and_rejects_contradictions(c
         SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
     ):
         reader.tenant_retained_ledger(full_actor, correlation_id="corr-unrelated")
+
+
+def test_shared_retained_export_audit_matches_and_single_integrity_vs_outage(
+    case, tmp_path, monkeypatch
+):
+    from modules.opsboard.application.governance import retained_export_audit_matches
+
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    _service, delivery, actor, _request, _sink = parts
+    event = delivery.audit_log.get_event(record.audit_event_id, tenant_id=actor.tenant_id)
+    assert event is not None
+
+    # Shared helper: principal-scoped matches exporter; observer-scoped omits subject_id.
+    assert (
+        retained_export_audit_matches(
+            record, event, tenant_id=actor.tenant_id, subject_id=actor.subject_id
+        )
+        is True
+    )
+    assert (
+        retained_export_audit_matches(
+            record, event, tenant_id=actor.tenant_id, subject_id="other.observer"
+        )
+        is False
+    )
+    assert retained_export_audit_matches(record, event, tenant_id=actor.tenant_id) is True
+
+    # Each binding field mismatch must return False.
+    assert (
+        retained_export_audit_matches(
+            record, replace(event, actor="wrong.actor"), tenant_id=actor.tenant_id
+        )
+        is False
+    )
+    assert (
+        retained_export_audit_matches(
+            record, replace(event, correlation_id="wrong-corr"), tenant_id=actor.tenant_id
+        )
+        is False
+    )
+    assert (
+        retained_export_audit_matches(
+            record, replace(event, event_id="wrong-evt"), tenant_id=actor.tenant_id
+        )
+        is False
+    )
+    assert (
+        retained_export_audit_matches(
+            record, replace(event, resource="audit-evidence/other"), tenant_id=actor.tenant_id
+        )
+        is False
+    )
+    assert (
+        retained_export_audit_matches(record, event, tenant_id="other-tenant") is False
+    )
+    assert (
+        retained_export_audit_matches(
+            record,
+            replace(event, metadata={**event.metadata, "decision_id": "other-decision"}),
+            tenant_id=actor.tenant_id,
+        )
+        is False
+    )
+    assert (
+        retained_export_audit_matches(
+            record,
+            replace(event, metadata={**event.metadata, "bundle_checksum": "0" * 64}),
+            tenant_id=actor.tenant_id,
+        )
+        is False
+    )
+
+    # Single-record AuditIntegrityError vs global outage in reader.
+    restricted_actor = replace(
+        actor,
+        scope=replace(
+            actor.scope,
+            clearance=DataClassification.HIGHLY_RESTRICTED,
+            store_ids=frozenset({"invisible-other-candidate"}),
+        ),
+    )
+    full_actor = replace(
+        actor, scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    before_restricted = reader.tenant_retained_ledger(
+        restricted_actor, correlation_id=record.correlation_id
+    )
+    delivery.engine.execute(
+        "UPDATE durable_audit_events SET event_hash = ? WHERE event_id = ?",
+        ("0" * 64, record.audit_event_id),
+    )
+    assert (
+        reader.tenant_retained_ledger(restricted_actor, correlation_id=record.correlation_id)
+        == before_restricted
+    )
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        reader.tenant_retained_ledger(full_actor, correlation_id=record.correlation_id)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("db outage")
+
+    monkeypatch.setattr(delivery.audit_log, "get_event", _boom)
+    for observer in (restricted_actor, full_actor):
+        with pytest.raises(
+            SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+        ):
+            reader.tenant_retained_ledger(observer, correlation_id=record.correlation_id)

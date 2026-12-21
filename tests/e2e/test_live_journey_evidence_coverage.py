@@ -9616,7 +9616,7 @@ def test_governance_receipt_enforces_sequential_canonical_and_operator_delivery_
         _assert_full(valid_mid)
 
     # 0. Exact Codex counterexample (constant count): H1,H2,H3 pending -> H4 delivered ->
-    # H5 pending -> H6,H7,H8 delivered.
+    # H5 pending -> H6,H7,H8 delivered. Must attribute ONLY to cross-tenant refusal probe.
     bad_codex = deepcopy(receipt)
     _apply_home_states(
         bad_codex["journeys"]["governance"]["captured"],
@@ -9631,26 +9631,64 @@ def test_governance_receipt_enforces_sequential_canonical_and_operator_delivery_
             "delivered",
         ],
     )
+    codex_problems = fixtures.bj.journey_receipt_problems(
+        fixtures.bj.JOURNEYS_BY_ID["governance"], bad_codex["journeys"]["governance"]
+    )
+    assert codex_problems == ["cross-tenant export refusal audit/source proof missing or invalid"]
     _resealed_refusal(bad_codex, "governance")
 
-    # 0b. All other intermediate home regressions (constant count).
-    for bad_states in (
-        ["pending", "delivered", "pending", "delivered", "delivered", "delivered", "delivered", "delivered"],
-        ["pending", "pending", "delivered", "pending", "delivered", "delivered", "delivered", "delivered"],
-        ["pending", "pending", "pending", "pending", "delivered", "pending", "delivered", "delivered"],
-        ["pending", "pending", "pending", "pending", "pending", "delivered", "pending", "delivered"],
+    # 0b. All other intermediate home regressions (constant count) with exact single attribution.
+    for bad_states, expected_problem in (
+        (
+            ["pending", "delivered", "pending", "delivered", "delivered", "delivered", "delivered", "delivered"],
+            "decision role export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["pending", "pending", "delivered", "pending", "delivered", "delivered", "delivered", "delivered"],
+            "decision role export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["pending", "pending", "pending", "pending", "delivered", "pending", "delivered", "delivered"],
+            "cross-tenant export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["pending", "pending", "pending", "pending", "pending", "delivered", "pending", "delivered"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
+        (
+            ["delivered", "pending", "delivered", "delivered", "delivered", "delivered", "delivered", "delivered"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
     ):
         bad_mid = deepcopy(receipt)
         _apply_home_states(bad_mid["journeys"]["governance"]["captured"], bad_states)
+        mid_problems = fixtures.bj.journey_receipt_problems(
+            fixtures.bj.JOURNEYS_BY_ID["governance"], bad_mid["journeys"]["governance"]
+        )
+        assert mid_problems == [expected_problem], (bad_states, mid_problems)
         _resealed_refusal(bad_mid, "governance")
 
-    # 0c. Intermediate foreign regressions (constant count).
-    for bad_foreign_states in (
-        ["pending", "delivered", "pending", "delivered"],
-        ["pending", "pending", "delivered", "pending"],
+    # 0c. Intermediate foreign regressions (constant count) with exact single attribution.
+    for bad_foreign_states, expected_problem in (
+        (
+            ["pending", "delivered", "pending", "delivered"],
+            "cross-tenant export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["pending", "pending", "delivered", "pending"],
+            "cross-tenant export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["delivered", "pending", "delivered", "delivered"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
     ):
         bad_fmid = deepcopy(receipt)
         _apply_foreign_states(bad_fmid["journeys"]["governance"]["captured"], bad_foreign_states)
+        fmid_problems = fixtures.bj.journey_receipt_problems(
+            fixtures.bj.JOURNEYS_BY_ID["governance"], bad_fmid["journeys"]["governance"]
+        )
+        assert fmid_problems == [expected_problem], (bad_foreign_states, fmid_problems)
         _resealed_refusal(bad_fmid, "governance")
 
     # 0d. Missing or null intermediate segments when prior rows are present.

@@ -1059,6 +1059,8 @@ def test_canonical_evidence_ledger_http_hides_restricted_relationship_conflict_o
         "decision_log_wrong_decision_id",
         "missing_decision_audit_candidate_fallback",
         "missing_decision_document_candidate_fallback",
+        "audit_wrong_actor",
+        "audit_wrong_correlation_id",
     ],
 )
 def test_canonical_evidence_ledger_http_verifies_audit_decision_and_candidate_bindings(
@@ -1122,6 +1124,8 @@ def test_canonical_evidence_ledger_http_verifies_audit_decision_and_candidate_bi
 
     def _record_event(
         *,
+        actor_override: str | None = None,
+        correlation_id_override: str | None = None,
         resource: str | None = None,
         decision_id: str | None = None,
         bundle_checksum: str | None = None,
@@ -1130,11 +1134,11 @@ def test_canonical_evidence_ledger_http_verifies_audit_decision_and_candidate_bi
         ev = delivery.audit_log.record(
             AuditEvent(
                 event_type="audit.evidence_export.v1",
-                actor="other.privileged.subject",
+                actor=actor_override if actor_override is not None else "other.privileged.subject",
                 action="export",
                 resource=resource if resource is not None else f"audit-evidence/{export_id}",
                 outcome="success",
-                correlation_id=corr,
+                correlation_id=correlation_id_override if correlation_id_override is not None else corr,
                 metadata={
                     "tenant_id": actor.tenant_id,
                     "decision_id": decision_id if decision_id is not None else program_id,
@@ -1147,6 +1151,10 @@ def test_canonical_evidence_ledger_http_verifies_audit_decision_and_candidate_bi
 
     if tamper_case == "audit_wrong_resource":
         audit_event_id = home_record.audit_event_id
+    elif tamper_case == "audit_wrong_actor":
+        audit_event_id = _record_event(actor_override="different.actor")
+    elif tamper_case == "audit_wrong_correlation_id":
+        audit_event_id = _record_event(correlation_id_override="corr-mismatched-audit-event")
     elif tamper_case == "audit_wrong_decision_id":
         audit_event_id = _record_event(decision_id="other-decision-id")
     elif tamper_case == "audit_wrong_checksum":
@@ -1867,3 +1875,293 @@ def test_canonical_evidence_ledger_http_coexists_with_formal_legacy_exports_and_
         )
         assert res.status_code == 503, (variant, res.text)
         assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in res.text, variant
+
+
+@pytest.mark.parametrize("record_kind", ["active_canonical", "purged_canonical", "legacy"])
+def test_canonical_evidence_ledger_http_distinguishes_actor_corr_mismatch_and_single_integrity_error(
+    case, tmp_path, monkeypatch, record_kind
+):
+    """Formal HTTP regression for Round-13 Findings 1 & 2."""
+    parts = setup_general(case, tmp_path)
+    service, delivery, actor, selection, _sink = parts
+    other_observer_subject = "other.full.observer"
+    key = SigningKey(
+        kid="owned-round13-http",
+        algorithm="HS256",
+        secret=b"engineering-round13-http-only-key",
+    )
+    principal_map = {
+        actor.subject_id: {
+            "roles": [Role.AUDITOR.value, Role.SITE_REVIEWER.value],
+            "scope": {"tenant_id": actor.tenant_id, "clearance": "HIGHLY_RESTRICTED"},
+        },
+        other_observer_subject: {
+            "roles": [Role.AUDITOR.value, Role.SITE_REVIEWER.value],
+            "scope": {"tenant_id": actor.tenant_id, "clearance": "HIGHLY_RESTRICTED"},
+        },
+    }
+    boundary = AuthenticationBoundary(
+        AuthBoundaryConfig(
+            issuer="https://round13-http.invalid",
+            audiences=frozenset({"owned-audit-api"}),
+            signing_keys={key.kid: key},
+            principal_mappings=principal_map,
+        )
+    )
+    now = datetime.now(UTC)
+
+    def _tok(sub: str) -> str:
+        return encode_compact_jwt(
+            {
+                "sub": sub,
+                "iss": "https://round13-http.invalid",
+                "aud": "owned-audit-api",
+                "iat": now.timestamp(),
+                "exp": (now + timedelta(minutes=5)).timestamp(),
+            },
+            key,
+        )
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def correlation(request, call_next):
+        request.state.correlation_id = request.headers.get("x-correlation-id", "round13-cid")
+        return await call_next(request)
+
+    app.include_router(
+        create_audit_router(
+            audit_log=delivery.audit_log,
+            evidence_store=delivery.evidence_store,
+            boundary=boundary,
+            canonical_service_for_tenant=lambda tenant: service,
+        )
+    )
+    client = TestClient(app)
+    body = {
+        "decision_id": selection.selector.decision_id,
+        "expected_decision_version": selection.selector.expected_decision_version,
+        "sections": list(selection.selector.sections),
+        "reason": "Inspect actual recorded decision",
+        "from_time": selection.scope.period_start.isoformat(),
+        "to_time": selection.scope.period_end.isoformat(),
+        "format": "json",
+    }
+
+    # Create a valid baseline export by actor.
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    export_corr = f"corr-round13-valid-{record_kind}"
+    if record_kind in {"active_canonical", "purged_canonical"}:
+        created = client.post(
+            "/audit/evidence/export",
+            json=body,
+            headers={
+                "Authorization": f"Bearer {_tok(actor.subject_id)}",
+                "Idempotency-Key": f"round13-key-{record_kind}",
+                "x-correlation-id": export_corr,
+            },
+        )
+        assert created.status_code == 201, created.text
+        export_id = created.json()["export_id"]
+        if record_kind == "purged_canonical":
+            rec = delivery.evidence_store.get(export_id)
+            assert rec is not None
+            governance(delivery, rec, "purge")
+    else:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        leg_payload = {
+            "program_id": f"legacy-r13-{record_kind}",
+            "purpose": "Legacy export for single integrity check",
+            "requested_by": actor.subject_id,
+            "from_time": (now - timedelta(days=1)).isoformat(),
+            "to_time": now.isoformat(),
+            "correlation_ids": [export_corr],
+            "export_scope": "decision_cards",
+            "data_classification": "confidential",
+            "sensitive": False,
+            "decision_cards": [
+                {
+                    "decision_id": "legacy-card-r13",
+                    "decision_type": "program_review",
+                    "module": "opsboard",
+                    "title": "Legacy Decision Card",
+                    "subject_ref": f"legacy-r13-{record_kind}",
+                    "outcome": "approved",
+                    "owner": actor.subject_id,
+                    "decided_at": (now - timedelta(days=1)).isoformat(),
+                    "rationale": "Legacy persisted rationale",
+                    "input_snapshot_id": "snap-r13",
+                    "evidence_refs": ["ev-r13"],
+                    "subsidy_requirements": ["DECISION"],
+                    "approval_ref": "apr-r13",
+                }
+            ],
+        }
+        created = client.post(
+            "/audit/evidence/export",
+            json=leg_payload,
+            headers={
+                "Authorization": f"Bearer {_tok(actor.subject_id)}",
+                "x-correlation-id": export_corr,
+            },
+        )
+        assert created.status_code == 201, created.text
+        export_id = created.json()["export_id"]
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+
+    record = delivery.evidence_store.get(export_id)
+    assert record is not None
+
+    # Authorized full observer with different subject_id reads valid export:
+    # counted in tenant_retained_count and correlation_match_count, but not in correlation_export_ids.
+    other_valid = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": export_corr},
+        headers={"Authorization": f"Bearer {_tok(other_observer_subject)}"},
+    )
+    assert other_valid.status_code == 200, other_valid.text
+    ov = other_valid.json()
+    assert ov["observer_coverage"]["complete"] is True
+    assert ov["tenant_retained_count"] == 1
+    assert ov["correlation_match_count"] == 1
+    assert ov["correlation_export_ids"] == []
+
+    # Baseline for candidate-restricted observer (cannot see this export).
+    restricted_scope = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+        "store_ids": ["invisible-other-candidate"],
+    }
+    principal_map[actor.subject_id]["scope"] = restricted_scope
+    before_restricted = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": export_corr},
+        headers={"Authorization": f"Bearer {_tok(actor.subject_id)}"},
+    )
+    assert before_restricted.status_code == 200, before_restricted.text
+    assert before_restricted.json()["tenant_retained_count"] == 0
+    assert before_restricted.json()["correlation_match_count"] == 0
+
+    # Corrupt ONLY this single audit event's hash via real SQL (triggers AuditIntegrityError).
+    delivery.engine.execute(
+        "UPDATE durable_audit_events SET event_hash = ? WHERE event_id = ?",
+        ("0" * 64, record.audit_event_id),
+    )
+
+    # Restricted observer must NOT learn of the invisible record's integrity error (no 503 oracle).
+    after_restricted = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": export_corr},
+        headers={"Authorization": f"Bearer {_tok(actor.subject_id)}"},
+    )
+    assert after_restricted.status_code == 200, (record_kind, after_restricted.text)
+    assert after_restricted.json() == before_restricted.json(), record_kind
+
+    # Full observer MUST still fail closed with 503.
+    full_after = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": export_corr},
+        headers={"Authorization": f"Bearer {_tok(other_observer_subject)}"},
+    )
+    assert full_after.status_code == 503, (record_kind, full_after.text)
+    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in full_after.text, (
+        record_kind,
+        full_after.text,
+    )
+
+    # True global dependency outage MUST return 503 for BOTH restricted and full observers.
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("audit storage unavailable")
+
+    monkeypatch.setattr(delivery.audit_log, "get_event", _boom)
+    for sub in (actor.subject_id, other_observer_subject):
+        outage = client.get(
+            "/audit/evidence/ledger",
+            params={"correlation_id": export_corr},
+            headers={"Authorization": f"Bearer {_tok(sub)}"},
+        )
+        assert outage.status_code == 503, (record_kind, sub, outage.text)
+        assert "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE" in outage.text, (
+            record_kind,
+            sub,
+            outage.text,
+        )
+
+
+@pytest.mark.parametrize("mismatch", ["actor", "correlation_id"])
+@pytest.mark.parametrize("purged", [False, True])
+def test_canonical_evidence_ledger_http_rejects_actor_or_correlation_mismatch_on_active_and_purged(
+    case, tmp_path, monkeypatch, mismatch, purged
+):
+    """Full observer must never receive contradictory correlation counts when actor or correlation differs."""
+    from shared.audit.events import AuditEvent
+    from shared.audit.persistence import attach_retained_evidence_integrity
+
+    client, parts, body, mapping = client_parts(case, tmp_path, monkeypatch)
+    _service, delivery, actor, _selection, _sink = parts
+    created = client.post(
+        "/audit/evidence/export",
+        json=body,
+        headers={"x-correlation-id": "corr-mismatch-orig"},
+    )
+    assert created.status_code == 201, created.text
+    export_id = created.json()["export_id"]
+    rec = delivery.evidence_store.get(export_id)
+    assert rec is not None
+    orig_ev = delivery.audit_log.get_event(rec.audit_event_id, tenant_id=actor.tenant_id)
+    assert orig_ev is not None
+
+    bad_ev = delivery.audit_log.record(
+        AuditEvent(
+            event_type="audit.evidence_export.v1",
+            actor="different.actor" if mismatch == "actor" else orig_ev.actor,
+            action="export",
+            resource=orig_ev.resource,
+            outcome=orig_ev.outcome,
+            correlation_id=(
+                "corr-different-audit" if mismatch == "correlation_id" else orig_ev.correlation_id
+            ),
+            metadata=dict(orig_ev.metadata),
+        )
+    )
+    delivery.engine.execute(
+        "UPDATE durable_evidence_bundles SET audit_event_id = ? WHERE export_id = ?",
+        (bad_ev.event_id, export_id),
+    )
+    raw_row = delivery.engine.query_one(
+        "SELECT * FROM durable_evidence_bundles WHERE export_id = ?", (export_id,)
+    )
+    updated_rec = delivery.evidence_store._row_to_record(raw_row)
+    restamped = attach_retained_evidence_integrity(
+        updated_rec,
+        sequence=updated_rec.sequence,
+        previous_hash=updated_rec.previous_hash,
+    )
+    delivery.engine.execute(
+        "UPDATE durable_evidence_bundles SET record_hash = ?, governance_hash = ? WHERE export_id = ?",
+        (restamped.record_hash, restamped.governance_hash, export_id),
+    )
+    # Keep the delivery intent consistent with the restamped record so this test
+    # isolates ONLY the audit event actor / correlation_id mismatch.
+    intent = delivery.store.get("audit.retained_evidence_delivery", export_id)
+    if isinstance(intent, dict):
+        intent = {**intent, "record_hash": restamped.record_hash}
+        delivery.store.put("audit.retained_evidence_delivery", export_id, intent)
+    if purged:
+        governance(delivery, restamped, "purge")
+
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+    }
+    resp = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": "corr-mismatch-orig"},
+    )
+    assert resp.status_code == 503, (mismatch, purged, resp.text)
+    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in resp.text, (
+        mismatch,
+        purged,
+        resp.text,
+    )
+    assert export_id not in resp.text

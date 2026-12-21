@@ -3465,25 +3465,6 @@ def _export_history_sequence_delivery_ok(
     )
 
 
-def _export_history_chain_delivery_ok(
-    stages: Sequence[tuple[Any, bool]],
-) -> bool:
-    """Verify monotonic delivery progression across every adjacent readback stage."""
-    if len(stages) < 2:
-        return False
-    return all(
-        _export_history_sequence_delivery_ok(
-            earlier_rows,
-            later_rows,
-            earlier_operator=earlier_op,
-            later_operator=later_op,
-        )
-        for (earlier_rows, earlier_op), (later_rows, later_op) in zip(
-            stages, stages[1:], strict=False
-        )
-    )
-
-
 def _export_history_row_unchanged_or_delivered(
     before_row: Any,
     after_row: Any,
@@ -7693,10 +7674,10 @@ class JourneyRunner:
             "operator_packages_status": op_packages_resp.status,
             "operator_packages_correlation_id": op_packages_corr,
             "operator_packages_count": (
-                len(op_packages_rows) if _object_rows(op_packages_rows) else None
+                len(op_packages_rows) if op_history_ok else None
             ),
             "operator_packages": (
-                copy.deepcopy(op_packages_rows) if _object_rows(op_packages_rows) else None
+                copy.deepcopy(op_packages_rows) if op_history_ok else None
             ),
         }
         wrong_tenant = evidence is not None and evidence["tenant_id"] != self.scope.tenant_id
@@ -8208,6 +8189,7 @@ class JourneyRunner:
         exporter_exports_unchanged = (
             not exports_resp.failed
             and exports_resp.status == 200
+            and not find_surrogate_values(exports_resp.payload)
             and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
             and _object_rows(exports_rows)
             and _export_history_rows_unchanged_or_delivered(
@@ -8227,6 +8209,7 @@ class JourneyRunner:
         exporter_op_packages_unchanged = (
             not op_packages_resp.failed
             and op_packages_resp.status == 200
+            and not find_surrogate_values(op_packages_resp.payload)
             and not _payload_tenant_mismatch(op_packages_resp.payload, self.scope.tenant_id)
             and _object_rows(op_packages_rows)
             and _export_history_rows_unchanged_or_delivered(
@@ -8276,17 +8259,17 @@ class JourneyRunner:
             ),
             "exporter_exports_status": exports_resp.status,
             "exporter_exports_count": (
-                len(exports_rows) if _object_rows(exports_rows) else None
+                len(exports_rows) if exporter_exports_unchanged else None
             ),
             "exporter_exports": (
-                copy.deepcopy(exports_rows) if _object_rows(exports_rows) else None
+                copy.deepcopy(exports_rows) if exporter_exports_unchanged else None
             ),
             "exporter_operator_packages_status": op_packages_resp.status,
             "exporter_operator_packages_count": (
-                len(op_packages_rows) if _object_rows(op_packages_rows) else None
+                len(op_packages_rows) if exporter_op_packages_unchanged else None
             ),
             "exporter_operator_packages": (
-                copy.deepcopy(op_packages_rows) if _object_rows(op_packages_rows) else None
+                copy.deepcopy(op_packages_rows) if exporter_op_packages_unchanged else None
             ),
             "source_digest": source_digest,
         }
@@ -8507,6 +8490,16 @@ class JourneyRunner:
         )
         if foreign_op_row_present:
             reasons.append("foreign_decision_export_present_in_operator_history")
+        home_row_in_foreign = _object_rows(foreign_exports_rows) and any(
+            row.get("decision_id") == home_decision_id for row in foreign_exports_rows
+        )
+        if home_row_in_foreign:
+            reasons.append("home_decision_export_present_in_foreign_history")
+        home_op_row_in_foreign = _object_rows(foreign_op_packages_rows) and any(
+            row.get("decisionId") == home_decision_id for row in foreign_op_packages_rows
+        )
+        if home_op_row_in_foreign:
+            reasons.append("home_decision_export_present_in_foreign_operator_history")
         prev_home_exports = getattr(self, "_latest_home_exports", before_exports)
         prev_home_op_packages = getattr(self, "_latest_home_op_packages", before_op_packages)
         prev_foreign_exports = getattr(
@@ -8518,6 +8511,7 @@ class JourneyRunner:
         unchanged = (
             not exports_resp.failed
             and exports_resp.status == 200
+            and not find_surrogate_values(exports_resp.payload)
             and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
             and _object_rows(exports_rows)
             and _export_history_rows_unchanged_or_delivered(
@@ -8538,6 +8532,7 @@ class JourneyRunner:
         foreign_unchanged = (
             not foreign_exports_resp.failed
             and foreign_exports_resp.status == 200
+            and not find_surrogate_values(foreign_exports_resp.payload)
             and not _payload_tenant_mismatch(
                 foreign_exports_resp.payload, self.scope.foreign_tenant_id
             )
@@ -8551,6 +8546,7 @@ class JourneyRunner:
                 earlier_operator=True,
                 later_operator=False,
             )
+            and not home_row_in_foreign
         )
         if not foreign_unchanged:
             reasons.append(f"foreign_exports_changed(status={foreign_exports_resp.status})")
@@ -8559,6 +8555,7 @@ class JourneyRunner:
         op_unchanged = (
             not op_packages_resp.failed
             and op_packages_resp.status == 200
+            and not find_surrogate_values(op_packages_resp.payload)
             and not _payload_tenant_mismatch(op_packages_resp.payload, self.scope.tenant_id)
             and _object_rows(op_packages_rows)
             and _export_history_rows_unchanged_or_delivered(
@@ -8579,6 +8576,7 @@ class JourneyRunner:
         foreign_op_unchanged = (
             not foreign_op_packages_resp.failed
             and foreign_op_packages_resp.status == 200
+            and not find_surrogate_values(foreign_op_packages_resp.payload)
             and not _payload_tenant_mismatch(
                 foreign_op_packages_resp.payload, self.scope.foreign_tenant_id
             )
@@ -8592,6 +8590,7 @@ class JourneyRunner:
                 earlier_operator=False,
                 later_operator=True,
             )
+            and not home_op_row_in_foreign
         )
         if not foreign_op_unchanged:
             reasons.append(
@@ -8613,16 +8612,16 @@ class JourneyRunner:
             "has_expected_document_sha256": "expectedDocumentSha256" in probe_body,
             "status": response.status,
             "exporter_exports_status": exports_resp.status,
-            "exporter_exports_count": len(exports_rows) if _object_rows(exports_rows) else None,
+            "exporter_exports_count": len(exports_rows) if unchanged else None,
             "exporter_exports": (
-                copy.deepcopy(exports_rows) if _object_rows(exports_rows) else None
+                copy.deepcopy(exports_rows) if unchanged else None
             ),
             "exporter_operator_packages_status": op_packages_resp.status,
             "exporter_operator_packages_count": (
-                len(op_packages_rows) if _object_rows(op_packages_rows) else None
+                len(op_packages_rows) if op_unchanged else None
             ),
             "exporter_operator_packages": (
-                copy.deepcopy(op_packages_rows) if _object_rows(op_packages_rows) else None
+                copy.deepcopy(op_packages_rows) if op_unchanged else None
             ),
             "source_digest": source_digest,
             "home_ledger": home_ledger,
@@ -8630,20 +8629,20 @@ class JourneyRunner:
             "foreign_ledger": foreign_ledger,
             "foreign_exports_status": foreign_exports_resp.status,
             "foreign_exports_count": (
-                len(foreign_exports_rows) if _object_rows(foreign_exports_rows) else None
+                len(foreign_exports_rows) if foreign_unchanged else None
             ),
             "foreign_exports": (
                 copy.deepcopy(foreign_exports_rows)
-                if _object_rows(foreign_exports_rows)
+                if foreign_unchanged
                 else None
             ),
             "foreign_operator_packages_status": foreign_op_packages_resp.status,
             "foreign_operator_packages_count": (
-                len(foreign_op_packages_rows) if _object_rows(foreign_op_packages_rows) else None
+                len(foreign_op_packages_rows) if foreign_op_unchanged else None
             ),
             "foreign_operator_packages": (
                 copy.deepcopy(foreign_op_packages_rows)
-                if _object_rows(foreign_op_packages_rows)
+                if foreign_op_unchanged
                 else None
             ),
             "foreign_source_digest": foreign_source_digest,
@@ -12103,14 +12102,9 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         rb_foreign_audit = _as_dict(exporter_readback.get("foreign_audit"))
         foreign_period_start = _parse_iso_datetime(foreign_exporter_read.get("period_start"))
         foreign_period_end = _parse_iso_datetime(foreign_exporter_read.get("period_end"))
-        decision_refusal_cap = _as_dict(captures.get("decision_role_export_denied"))
         cross_refusal_cap = _as_dict(captures.get("cross_tenant_export_denied"))
-        decision_exports = decision_refusal_cap.get("exporter_exports")
-        decision_op_packages = decision_refusal_cap.get("exporter_operator_packages")
         cross_exports = cross_refusal_cap.get("exporter_exports")
         cross_op_packages = cross_refusal_cap.get("exporter_operator_packages")
-        cross_foreign_exports = cross_refusal_cap.get("foreign_exports")
-        cross_foreign_op_packages = cross_refusal_cap.get("foreign_operator_packages")
         after_exports_prior = (
             [item for item in after_exports if item.get("export_id") != export_id]
             if _object_rows(after_exports)
@@ -12173,11 +12167,6 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and len(after_exports) == len(before_exports) + 1
             and all(item.get("export_id") != export_id for item in before_exports)
             and len(matched_exports) == 1
-            and _export_history_rows_unchanged_or_delivered(
-                before_exports,
-                [item for item in after_exports if item.get("export_id") != export_id],
-                operator_format=False,
-            )
             and _canonical_export_history_row_ok(
                 matched_exports[0],
                 export_id=export_id,
@@ -12257,25 +12246,23 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 after_op_packages_prior,
                 operator_format=True,
             )
-            and _export_history_chain_delivery_ok(
-                [
-                    (before_exports, False),
-                    (before_op_packages, True),
-                    (decision_exports, False),
-                    (decision_op_packages, True),
-                    (cross_exports, False),
-                    (cross_op_packages, True),
-                    (after_exports_prior, False),
-                    (after_op_packages_prior, True),
-                ]
+            and _export_history_sequence_delivery_ok(
+                before_exports,
+                before_op_packages,
+                earlier_operator=False,
+                later_operator=True,
             )
-            and _export_history_chain_delivery_ok(
-                [
-                    (before_foreign_exports, False),
-                    (before_foreign_op_packages, True),
-                    (cross_foreign_exports, False),
-                    (cross_foreign_op_packages, True),
-                ]
+            and _export_history_sequence_delivery_ok(
+                before_foreign_exports,
+                before_foreign_op_packages,
+                earlier_operator=False,
+                later_operator=True,
+            )
+            and _export_history_sequence_delivery_ok(
+                cross_op_packages,
+                after_exports_prior,
+                earlier_operator=True,
+                later_operator=False,
             )
             and _export_history_sequence_delivery_ok(
                 after_exports,

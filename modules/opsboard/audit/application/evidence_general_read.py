@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from modules.opsboard.application.governance import retained_export_audit_matches
 from modules.opsboard.application.network_reviews import NetworkReviewConflict
 from modules.opsboard.audit.application.evidence_general_admission import SUPPORTED_CLASSIFICATION
 from modules.opsboard.audit.application.evidence_general_formats import render_general_document
@@ -25,7 +26,11 @@ from modules.opsboard.audit.application.sitescore_evidence import (
 )
 from shared.audit.durable_delivery import DurableAuditDelivery
 from shared.audit.events import AuditEvent
-from shared.audit.integrity import sha256_hex, verify_audit_event_integrity
+from shared.audit.integrity import (
+    AuditIntegrityError,
+    sha256_hex,
+    verify_audit_event_integrity,
+)
 from shared.audit.retained_delivery import JOB_TYPE, verified_retained_receipt
 from shared.auth import Action, DataClassification, Principal, rbac_allows
 from shared.infrastructure.persistence.audit_log import DurableAuditLog
@@ -208,19 +213,6 @@ class GeneralSiteScoreRetainedReader:
         self.service = service
 
     @staticmethod
-    def _audit_event_matches_record(
-        event: AuditEvent, record, *, tenant_id: str
-    ) -> bool:
-        return (
-            event.event_type == "audit.evidence_export.v1"
-            and event.action == "export"
-            and event.resource == "audit-evidence/" + record.export_id
-            and event.metadata.get("tenant_id") == tenant_id
-            and event.metadata.get("decision_id") == record.program_id
-            and event.metadata.get("bundle_checksum") == record.bundle_checksum
-        )
-
-    @staticmethod
     def _decision_log_matches_binding(
         bundle: Any, *, decision_id: str, candidate_id: str
     ) -> bool:
@@ -281,16 +273,21 @@ class GeneralSiteScoreRetainedReader:
                 raise SiteScoreEvidenceDenied("CANONICAL_EVIDENCE_SOURCE_NOT_FOUND") from exc
             if (
                 anchor is None
-                or anchor.actor != principal.subject_id
-                or not self._audit_event_matches_record(
-                    anchor, record, tenant_id=principal.tenant_id
+                or not retained_export_audit_matches(
+                    record,
+                    anchor,
+                    tenant_id=principal.tenant_id,
+                    subject_id=principal.subject_id,
                 )
             ):
                 raise SiteScoreEvidenceDenied("CANONICAL_EVIDENCE_SOURCE_NOT_FOUND")
         record, intent, _job = service.delivery._facts(export_id)
         event = service.delivery.audit_log.get_event(record.audit_event_id, tenant_id=principal.tenant_id)
-        if event is None or not self._audit_event_matches_record(
-            event, record, tenant_id=principal.tenant_id
+        if event is None or not retained_export_audit_matches(
+            record,
+            event,
+            tenant_id=principal.tenant_id,
+            subject_id=principal.subject_id,
         ):
             raise _missing("general_export_audit_binding")
         decision = service.admission.source_owner.decisions.get_decision(record.program_id)
@@ -413,17 +410,15 @@ class GeneralSiteScoreRetainedReader:
             if row is None:
                 return None
             event = DurableAuditLog._row_to_event(row)
-            if not verify_audit_event_integrity(event):
-                raise SiteScoreEvidenceUnavailable(
-                    "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
-                )
-            return event
-        except SiteScoreEvidenceUnavailable:
-            raise
         except Exception as exc:
             raise SiteScoreEvidenceUnavailable(
                 "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
             ) from exc
+        if not verify_audit_event_integrity(event):
+            raise AuditIntegrityError(
+                "audit event integrity verification failed for exact identity query"
+            )
+        return event
 
     @classmethod
     def _legacy_audit_event_matches_record(
@@ -508,7 +503,10 @@ class GeneralSiteScoreRetainedReader:
             not isinstance(record.bundle, dict) or set(record.bundle.keys()) != LEGACY_BUNDLE_KEYS
         ):
             return False
-        raw_event = self._load_verified_audit_event_by_id(record.audit_event_id)
+        try:
+            raw_event = self._load_verified_audit_event_by_id(record.audit_event_id)
+        except AuditIntegrityError:
+            return False
         if raw_event is None:
             return False
         if not self._legacy_audit_event_matches_record(raw_event, record, tenant_id=tenant_id):
@@ -537,22 +535,32 @@ class GeneralSiteScoreRetainedReader:
         matched_foreign_legacy_audit = False
 
         if has_audit_id:
+            audit_integrity_failed = False
             try:
                 event = self.service.delivery.audit_log.get_event(
                     record.audit_event_id, tenant_id=tenant_id
                 )
+            except AuditIntegrityError:
+                audit_integrity_failed = True
+                has_invalid = True
+                observed_tenants.add(tenant_id)
+                event = None
             except Exception as exc:
                 raise SiteScoreEvidenceUnavailable(
                     "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
                 ) from exc
             if event is not None:
-                if self._audit_event_matches_record(event, record, tenant_id=tenant_id):
+                if retained_export_audit_matches(record, event, tenant_id=tenant_id):
                     observed_tenants.add(tenant_id)
                 else:
                     has_invalid = True
                     observed_tenants.add(tenant_id)
-            else:
-                raw_event = self._load_verified_audit_event_by_id(record.audit_event_id)
+            elif not audit_integrity_failed:
+                try:
+                    raw_event = self._load_verified_audit_event_by_id(record.audit_event_id)
+                except AuditIntegrityError:
+                    has_invalid = True
+                    raw_event = None
                 if raw_event is not None and isinstance(raw_event.metadata, dict):
                     raw_tid = raw_event.metadata.get("tenant_id")
                     if isinstance(raw_tid, str) and raw_tid.strip():
@@ -670,6 +678,8 @@ class GeneralSiteScoreRetainedReader:
                         canonical_event = self.service.delivery.audit_log.get_event(
                             record.audit_event_id, tenant_id=tenant_id
                         )
+                    except AuditIntegrityError:
+                        return "indeterminate", True
                     except Exception as exc:
                         raise SiteScoreEvidenceUnavailable(
                             "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
@@ -685,12 +695,14 @@ class GeneralSiteScoreRetainedReader:
                     event = self.service.delivery.audit_log.get_event(
                         record.audit_event_id, tenant_id=tenant_id
                     )
+                except AuditIntegrityError:
+                    return "indeterminate", True
                 except Exception as exc:
                     raise SiteScoreEvidenceUnavailable(
                         "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
                     ) from exc
-                if event is None or not self._audit_event_matches_record(
-                    event, record, tenant_id=tenant_id
+                if event is None or not retained_export_audit_matches(
+                    record, event, tenant_id=tenant_id
                 ):
                     return "indeterminate", True
 
@@ -788,13 +800,15 @@ class GeneralSiteScoreRetainedReader:
                 event = self.service.delivery.audit_log.get_event(
                     record.audit_event_id, tenant_id=tenant_id
                 )
+            except AuditIntegrityError:
+                return None, "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
             except Exception as exc:
                 raise SiteScoreEvidenceUnavailable(
                     "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
                 ) from exc
             if (
                 event is None
-                or not self._audit_event_matches_record(event, record, tenant_id=tenant_id)
+                or not retained_export_audit_matches(record, event, tenant_id=tenant_id)
                 or event.metadata.get("candidate_id") != candidate_id
             ):
                 return None, "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
