@@ -1485,34 +1485,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 expect=frozenset({200}),
                 authorization=("export", "audit"),
                 audit_event="audit.evidence_export.v1",
-                required=(
-                    "package.id",
-                    "package.decisionId",
-                    "package.reason",
-                    "package.format",
-                    "package.correlationId",
-                    "package.auditEventId",
-                    "package.sourceDigest",
-                    "package.bundleChecksum",
-                    "package.artifactSha256",
-                    "package.recordHash",
-                    "export.export_id",
-                    "export.record_hash",
-                    "export.artifact_sha256",
-                    "export.artifact_bytes",
-                    "export.artifact_media_type",
-                    "export.delivery_status",
-                    "export.receipt_id",
-                    "correlation_id",
-                ),
-                response_bindings={
-                    "package.decisionId": "{record.evidence_decision_id}",
-                    "package.format": "json",
-                    "package.correlationId": "{correlation.export_evidence_package}",
-                    "export.artifact_media_type": "application/json",
-                    "export.delivery_status": "pending",
-                    "correlation_id": "{correlation.export_evidence_package}",
-                },
+                # The reply is bound by GOVERNANCE_EXPORT_POST_CONTRACT, not by dotted paths.
             ),
         ),
         readback=Step("readback_governance", "GET", f"{V1}/operator/governance/snapshot"),
@@ -3310,12 +3283,18 @@ def _governance_export_outcome_problems(
 
 @dataclass(frozen=True)
 class ExportFieldContract:
-    """One formal governance export field: JSON type/format, nullability, binding source."""
+    """One formal governance export field.
+
+    ``source`` names the formal projection input; ``binding`` names the value this
+    export's field must equal.
+    """
 
     kind: str
     nullable: bool
     source: str
+    binding: str
     allowed: tuple[Any, ...] = ()
+    optional: bool = False
 
 
 EXPORT_FIELD_KINDS = frozenset(
@@ -3331,114 +3310,224 @@ EXPORT_FIELD_KINDS = frozenset(
         "text_list",
         "object",
         "enum",
+        "uuid",
     }
 )
 
+#: The field admits exactly its ``allowed`` value(s); its kind check is its binding.
+EXPORT_BINDING_CONSTANT = "constant"
+#: The object is a container; its own contract section binds every member.
+EXPORT_BINDING_NESTED = "nested"
+#: Monotonic pending -> delivered progression, checked by _export_delivery_transition_ok.
+EXPORT_BINDING_DELIVERY = "delivery.progression"
+#: ``history.<field>``: only the persisted operator history row can confirm the value.
+#: That row's own contract field binds back with ``package.<field>``.
+EXPORT_BINDING_HISTORY_PREFIX = "history."
 
-def _export_field(kind: str, source: str, *, nullable: bool = False, allowed: tuple[Any, ...] = ()) -> ExportFieldContract:
-    return ExportFieldContract(kind=kind, nullable=nullable, source=source, allowed=allowed)
+
+def _export_field(
+    kind: str,
+    source: str,
+    *,
+    binding: str,
+    nullable: bool = False,
+    allowed: tuple[Any, ...] = (),
+    optional: bool = False,
+) -> ExportFieldContract:
+    return ExportFieldContract(
+        kind=kind,
+        nullable=nullable,
+        source=source,
+        binding=binding,
+        allowed=allowed,
+        optional=optional,
+    )
 
 
 # Formal projection modules/opsboard/application/governance.py::_canonical_evidence_history_row
 # served by GET /operator/governance/evidence-packages. Nullable only where the projection
 # emits ``None`` (decision version, program label, digests from audit metadata, purge time).
 OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
-    "id": _export_field("trimmed_id", "record.export_id"),
-    "range": _export_field("instant_range", "record.period_start/period_end"),
-    "mod": _export_field("enum", "constant SiteScore", allowed=("SiteScore",)),
-    "fmt": _export_field("enum", "constant json", allowed=("json",)),
-    "t": _export_field("instant", "record.generated_at"),
-    "by": _export_field("trimmed_id", "record.requested_by"),
-    "module": _export_field("enum", "constant SiteScore", allowed=("SiteScore",)),
-    "entityRef": _export_field("trimmed_id", "record.program_id"),
-    "decisionId": _export_field("trimmed_id", "record.program_id"),
-    "decisionVersion": _export_field("positive_int", "bundle.selection.selector.expected_decision_version", nullable=True),
-    "sections": _export_field("text_list", "bundle.selection.selector.sections | audit metadata"),
-    "reason": _export_field("text", "record.purpose"),
-    "programLabel": _export_field("text", "bundle.selection.program_label | audit metadata", nullable=True),
-    "auditEventId": _export_field("trimmed_id", "record.audit_event_id"),
-    "correlationId": _export_field("trimmed_id", "record.correlation_id"),
-    "sourceDigest": _export_field("hex64", "bundle.source_digest | audit metadata", nullable=True),
-    "artifactSha256": _export_field("hex64", "bundle.artifact_sha256 | audit metadata", nullable=True),
-    "bundleChecksum": _export_field("hex64", "record.bundle_checksum"),
-    "recordHash": _export_field("hex64", "record.record_hash"),
-    "classification": _export_field("nonempty_text", "record.data_classification"),
-    "retentionPolicy": _export_field("nonempty_text", "record.retention_class"),
-    "retainUntil": _export_field("instant", "record.retain_until"),
-    "legalHold": _export_field("bool", "record.legal_hold"),
-    "purgedAt": _export_field("instant", "record.purged_at", nullable=True),
-    "deliveryStatus": _export_field("enum", "delivery intent status", allowed=("pending", "delivered")),
-    "externalAcknowledged": _export_field("bool", "delivery intent receipt"),
-    "downloadReady": _export_field("bool", "delivery intent status and purge"),
+    "id": _export_field("trimmed_id", "record.export_id", binding="package.id"),
+    "range": _export_field("instant_range", "record.period_start/period_end", binding="package.range"),
+    "mod": _export_field("enum", "constant SiteScore", allowed=("SiteScore",), binding=EXPORT_BINDING_CONSTANT),
+    "fmt": _export_field("enum", "constant json", allowed=("json",), binding=EXPORT_BINDING_CONSTANT),
+    "t": _export_field("instant", "record.generated_at", binding="package.generatedAt"),
+    "by": _export_field("trimmed_id", "record.requested_by", binding="package.actor"),
+    "module": _export_field("enum", "constant SiteScore", allowed=("SiteScore",), binding=EXPORT_BINDING_CONSTANT),
+    "entityRef": _export_field("trimmed_id", "record.program_id", binding="package.decisionId"),
+    "decisionId": _export_field("trimmed_id", "record.program_id", binding="package.decisionId"),
+    "decisionVersion": _export_field("positive_int", "bundle.selection.selector.expected_decision_version", nullable=True, binding="package.decisionVersion"),
+    "sections": _export_field("text_list", "bundle.selection.selector.sections | audit metadata", binding="package.sections"),
+    "reason": _export_field("text", "record.purpose", binding="package.reason"),
+    "programLabel": _export_field("text", "bundle.selection.program_label | audit metadata", nullable=True, binding="package.programLabel"),
+    "auditEventId": _export_field("trimmed_id", "record.audit_event_id", binding="package.auditEventId"),
+    "correlationId": _export_field("trimmed_id", "record.correlation_id", binding="package.correlationId"),
+    "sourceDigest": _export_field("hex64", "bundle.source_digest | audit metadata", nullable=True, binding="package.sourceDigest"),
+    "artifactSha256": _export_field("hex64", "bundle.artifact_sha256 | audit metadata", nullable=True, binding="package.artifactSha256"),
+    "bundleChecksum": _export_field("hex64", "record.bundle_checksum", binding="package.bundleChecksum"),
+    "recordHash": _export_field("hex64", "record.record_hash", binding="package.recordHash"),
+    "classification": _export_field("nonempty_text", "record.data_classification", binding="package.classification"),
+    "retentionPolicy": _export_field("nonempty_text", "record.retention_class", binding="package.retentionPolicy"),
+    "retainUntil": _export_field("instant", "record.retain_until", binding="package.retainUntil"),
+    "legalHold": _export_field("bool", "record.legal_hold", binding="new_export.legal_hold"),
+    "purgedAt": _export_field("instant", "record.purged_at", nullable=True, binding="new_export.purged_at"),
+    "deliveryStatus": _export_field("enum", "delivery intent status", allowed=("pending", "delivered"), binding=EXPORT_BINDING_DELIVERY),
+    "externalAcknowledged": _export_field("bool", "delivery intent receipt", binding=EXPORT_BINDING_DELIVERY),
+    "downloadReady": _export_field("bool", "delivery intent status and purge", binding=EXPORT_BINDING_DELIVERY),
 }
 
 # Formal projection modules/opsboard/audit/application/evidence_general_read.py::_summary
 # served by GET /audit/evidence/exports.
 CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
-    "export_id": _export_field("trimmed_id", "record.export_id"),
-    "decision_id": _export_field("trimmed_id", "record.program_id"),
-    "reason": _export_field("text", "record.purpose"),
-    "generated_at": _export_field("instant", "record.generated_at"),
-    "period_start": _export_field("instant", "record.period_start"),
-    "period_end": _export_field("instant", "record.period_end"),
-    "classification": _export_field("nonempty_text", "record.data_classification"),
-    "masked": _export_field("enum", "constant True", allowed=(True,)),
-    "retain_until": _export_field("instant", "record.retain_until"),
-    "legal_hold": _export_field("bool", "record.legal_hold"),
-    "purged_at": _export_field("instant", "record.purged_at", nullable=True),
-    "delivery_status": _export_field("enum", "delivery intent status", allowed=("pending", "delivered")),
-    "external_acknowledged": _export_field("bool", "delivery intent receipt"),
-    "download_ready": _export_field("bool", "delivery intent status and purge"),
+    "export_id": _export_field("trimmed_id", "record.export_id", binding="package.id"),
+    "decision_id": _export_field("trimmed_id", "record.program_id", binding="package.decisionId"),
+    "reason": _export_field("text", "record.purpose", binding="package.reason"),
+    "generated_at": _export_field("instant", "record.generated_at", binding="package.generatedAt"),
+    "period_start": _export_field("instant", "record.period_start", binding="package.scope.dateFrom"),
+    "period_end": _export_field("instant", "record.period_end", binding="package.scope.dateTo"),
+    "classification": _export_field("nonempty_text", "record.data_classification", binding="package.classification"),
+    "masked": _export_field("enum", "constant True", allowed=(True,), binding=EXPORT_BINDING_CONSTANT),
+    "retain_until": _export_field("instant", "record.retain_until", binding="package.retainUntil"),
+    "legal_hold": _export_field("bool", "record.legal_hold", binding="new_export.legal_hold"),
+    "purged_at": _export_field("instant", "record.purged_at", nullable=True, binding="new_export.purged_at"),
+    "delivery_status": _export_field("enum", "delivery intent status", allowed=("pending", "delivered"), binding=EXPORT_BINDING_DELIVERY),
+    "external_acknowledged": _export_field("bool", "delivery intent receipt", binding=EXPORT_BINDING_DELIVERY),
+    "download_ready": _export_field("bool", "delivery intent status and purge", binding=EXPORT_BINDING_DELIVERY),
 }
 
 # Formal projection modules/opsboard/application/governance.py::_canonical_export_package_record
-# returned as ``package`` by POST /operator/governance/evidence-package.
+# returned as ``package`` by POST /operator/governance/evidence-package. A fresh export is
+# always confidential JSON, pending and unacknowledged, so those are constants here.
 GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
-    "id": _export_field("trimmed_id", "record.export_id"),
-    "file": _export_field("nonempty_text", "record.export_id + .json"),
-    "size": _export_field("nonempty_text", "retained.artifact_bytes"),
-    "range": _export_field("instant_range", "record.period_start/period_end"),
-    "scope": _export_field("object", "record period, modules and selected sections"),
-    "format": _export_field("enum", "constant json", allowed=("json",)),
-    "actor": _export_field("trimmed_id", "record.requested_by"),
-    "role": _export_field("nonempty_text", "verified export role"),
-    "correlationId": _export_field("trimmed_id", "record.correlation_id"),
-    "retentionPolicy": _export_field("nonempty_text", "record.retention_class"),
-    "generatedAt": _export_field("instant", "record.generated_at"),
-    "decisionId": _export_field("trimmed_id", "record.program_id"),
-    "decisionVersion": _export_field("positive_int", "bundle.selection.selector.expected_decision_version", nullable=True),
-    "sections": _export_field("text_list", "bundle.selection.selector.sections | audit metadata"),
-    "reason": _export_field("text", "record.purpose"),
-    "programLabel": _export_field("text", "bundle.selection.program_label | audit metadata", nullable=True),
-    "auditEventId": _export_field("trimmed_id", "record.audit_event_id"),
-    "sourceDigest": _export_field("hex64", "bundle.source_digest | audit metadata", nullable=True),
-    "bundleChecksum": _export_field("hex64", "record.bundle_checksum"),
-    "recordHash": _export_field("hex64", "record.record_hash"),
-    "artifactSha256": _export_field("hex64", "retained.artifact_sha256"),
-    "artifactBytes": _export_field("positive_int", "retained.artifact_bytes"),
-    "artifactMediaType": _export_field("nonempty_text", "retained.artifact_media_type"),
-    "retainUntil": _export_field("instant", "record.retain_until"),
-    "classification": _export_field("nonempty_text", "record.data_classification"),
-    "deliveryStatus": _export_field("enum", "retained.delivery_status", allowed=("pending", "delivered")),
-    "externalAcknowledged": _export_field("bool", "retained.external_acknowledged"),
-    "downloadReady": _export_field("bool", "retained.download_ready"),
-    "receiptId": _export_field("nonempty_text", "retained.receipt_id"),
+    "id": _export_field("trimmed_id", "record.export_id", binding="export.export_id"),
+    "file": _export_field("nonempty_text", "record.export_id + .json", binding="derived.file"),
+    "size": _export_field("nonempty_text", "retained.artifact_bytes", binding="derived.size"),
+    "range": _export_field("instant_range", "record.period_start/period_end", binding="authorized.window"),
+    "scope": _export_field("object", "record period, modules and selected sections", binding=EXPORT_BINDING_NESTED),
+    "format": _export_field("enum", "constant json", allowed=("json",), binding=EXPORT_BINDING_CONSTANT),
+    "actor": _export_field("trimmed_id", "record.requested_by", binding="session.account_id"),
+    "role": _export_field("nonempty_text", "verified export role", binding="session.operator_role"),
+    "correlationId": _export_field("trimmed_id", "record.correlation_id", binding="write.correlation_id"),
+    "retentionPolicy": _export_field(
+        "enum", "record.retention_class", allowed=(OPERATOR_EXPORT_RETENTION_CLASS,), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "generatedAt": _export_field("instant", "record.generated_at", binding="history.t"),
+    "decisionId": _export_field("trimmed_id", "record.program_id", binding="authorized.decision_id"),
+    "decisionVersion": _export_field(
+        "positive_int",
+        "bundle.selection.selector.expected_decision_version",
+        nullable=True,
+        binding="authorized.expected_decision_version",
+    ),
+    "sections": _export_field(
+        "text_list", "bundle.selection.selector.sections | audit metadata", binding="authorized.sections"
+    ),
+    "reason": _export_field("text", "record.purpose", binding="authorized.reason"),
+    "programLabel": _export_field(
+        "text", "bundle.selection.program_label | audit metadata", nullable=True, binding="authorized.program_label"
+    ),
+    "auditEventId": _export_field("trimmed_id", "record.audit_event_id", binding="history.auditEventId"),
+    "sourceDigest": _export_field(
+        "hex64", "bundle.source_digest | audit metadata", nullable=True, binding="preflight.source_digest"
+    ),
+    "bundleChecksum": _export_field("hex64", "record.bundle_checksum", binding="history.bundleChecksum"),
+    "recordHash": _export_field("hex64", "record.record_hash", binding="export.record_hash"),
+    "artifactSha256": _export_field("hex64", "retained.artifact_sha256", binding="export.artifact_sha256"),
+    "artifactBytes": _export_field("positive_int", "retained.artifact_bytes", binding="export.artifact_bytes"),
+    "artifactMediaType": _export_field(
+        "enum", "retained.artifact_media_type", allowed=("application/json",), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "retainUntil": _export_field("instant", "record.retain_until", binding="history.retainUntil"),
+    "classification": _export_field(
+        "enum", "record.data_classification", allowed=("confidential",), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "deliveryStatus": _export_field(
+        "enum", "retained.delivery_status", allowed=("pending",), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "externalAcknowledged": _export_field(
+        "enum", "retained.external_acknowledged", allowed=(False,), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "downloadReady": _export_field(
+        "enum", "retained.download_ready", allowed=(False,), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "receiptId": _export_field("nonempty_text", "retained.receipt_id", binding="export.receipt_id"),
 }
 
-# Retained export result (``export``) from
-# modules/opsboard/audit/application/evidence_general_retention.py; only the fields the
-# runner binds are contracted, the remaining retained facts are not persisted.
+# ``package.scope`` of the same projection.
+GOVERNANCE_EXPORT_SCOPE_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
+    "dateFrom": _export_field("instant", "record.period_start", binding="authorized.from_time"),
+    "dateTo": _export_field("instant", "record.period_end", binding="authorized.to_time"),
+    "modules": _export_field(
+        "enum", "constant [SiteScore]", allowed=(["SiteScore"],), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "contents": _export_field(
+        "text_list", "bundle.selection.selector.sections | audit metadata", binding="authorized.sections"
+    ),
+}
+
+# Retained export result (``export``): GeneralSiteScoreRetainedExport.export() in
+# modules/opsboard/audit/application/evidence_general_retention.py.
 GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
-    "export_id": _export_field("trimmed_id", "record.export_id"),
-    "record_hash": _export_field("hex64", "record.record_hash"),
-    "artifact_sha256": _export_field("hex64", "artifact sha256"),
-    "artifact_bytes": _export_field("positive_int", "artifact length"),
-    "artifact_media_type": _export_field("nonempty_text", "artifact media type"),
-    "delivery_status": _export_field("enum", "delivery intent status", allowed=("pending", "delivered")),
-    "external_acknowledged": _export_field("bool", "delivery intent receipt"),
-    "download_ready": _export_field("bool", "delivery intent status"),
-    "receipt_id": _export_field("nonempty_text", "idempotency receipt"),
-    "replayed": _export_field("bool", "idempotency replay flag"),
+    "export_id": _export_field("trimmed_id", "record.export_id", binding="package.id"),
+    "record_hash": _export_field("hex64", "record.record_hash", binding="package.recordHash"),
+    "artifact_sha256": _export_field("hex64", "artifact sha256", binding="package.artifactSha256"),
+    "artifact_bytes": _export_field("positive_int", "artifact length", binding="package.artifactBytes"),
+    "artifact_media_type": _export_field(
+        "enum", "constant application/json", allowed=("application/json",), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "delivery_status": _export_field(
+        "enum", "constant pending", allowed=("pending",), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "external_acknowledged": _export_field(
+        "enum", "constant False", allowed=(False,), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "download_ready": _export_field("enum", "constant False", allowed=(False,), binding=EXPORT_BINDING_CONSTANT),
+    "receipt_id": _export_field("nonempty_text", "idempotency receipt", binding="package.receiptId"),
+    "replayed": _export_field(
+        "enum", "idempotency replay flag", allowed=(False,), binding=EXPORT_BINDING_CONSTANT
+    ),
+}
+
+# Whole reply of POST /operator/governance/evidence-package.
+GOVERNANCE_EXPORT_RESPONSE_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
+    "package": _export_field("object", "_canonical_export_package_record", binding=EXPORT_BINDING_NESTED),
+    "export": _export_field("object", "retained export result", binding=EXPORT_BINDING_NESTED),
+    "correlation_id": _export_field("trimmed_id", "record.correlation_id", binding="write.correlation_id"),
+    # Served only on a replay; a fresh write may at most deny it.
+    "idempotentReplay": _export_field(
+        "enum", "retained.replayed", allowed=(False,), optional=True, binding=EXPORT_BINDING_CONSTANT
+    ),
+}
+
+#: The single POST export contract: dotted object path in the reply -> its fields. The runner
+#: validates the served reply with it, the receipt keeps exactly these fields, and the gate
+#: validates the kept copy with the same function.
+GOVERNANCE_EXPORT_POST_CONTRACT: Mapping[str, Mapping[str, ExportFieldContract]] = {
+    "": GOVERNANCE_EXPORT_RESPONSE_FIELD_CONTRACT,
+    "package": GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT,
+    "package.scope": GOVERNANCE_EXPORT_SCOPE_FIELD_CONTRACT,
+    "export": GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT,
+}
+
+# Metadata of the canonical ``audit.evidence_export.v1`` event served by GET /audit/events,
+# kept under the same names in the write's audit ref.
+GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
+    "tenant_id": _export_field("uuid", "actor.tenant_id", binding="scope.tenant_id"),
+    "decision_id": _export_field("trimmed_id", "source.decision_id", binding="package.decisionId"),
+    "selected_sections": _export_field("text_list", "selector.sections", binding="package.sections"),
+    "program_label": _export_field(
+        "text", "selection.program_label", nullable=True, binding="package.programLabel"
+    ),
+    "artifact_sha256": _export_field("hex64", "bundle.artifact_sha256", binding="package.artifactSha256"),
+    "source_digest": _export_field("hex64", "source.source_digest", binding="package.sourceDigest"),
+    "bundle_checksum": _export_field("hex64", "bundle.bundle_checksum", binding="package.bundleChecksum"),
+    "classification": _export_field(
+        "enum", "classification.name", allowed=("CONFIDENTIAL",), binding=EXPORT_BINDING_CONSTANT
+    ),
+    "masking_profile": _export_field(
+        "enum", "constant masked", allowed=("masked",), binding=EXPORT_BINDING_CONSTANT
+    ),
 }
 
 
@@ -3469,6 +3558,8 @@ def _export_field_value_ok(rule: ExportFieldContract, value: Any) -> bool:
         return isinstance(value, Mapping)
     if kind == "enum":
         return any(type(value) is type(item) and value == item for item in rule.allowed)
+    if kind == "uuid":
+        return _canonical_uuid(value) is not None
     raise ValueError(f"unknown export field kind: {kind}")
 
 
@@ -3481,18 +3572,19 @@ def export_field_contract_violations(
 ) -> tuple[str, ...]:
     """Validate one formal export object against its field contract.
 
-    The only validator for export POST ``package``/``export`` and operator/canonical
-    history rows. Codes are fixed ``<label>.<contract field>:<rule>`` strings and never
+    The only type/format validator for the export POST reply, operator/canonical history
+    rows and the export audit metadata. Codes are fixed ``<label>.<contract field>:<rule>`` strings and never
     contain served values or unapproved key names.
     """
     if not isinstance(payload, Mapping):
         return (f"{label}:not_object",)
     codes: list[str] = []
-    if exact_keys and set(payload.keys()) != set(contract):
+    if exact_keys and not set(payload.keys()) <= set(contract):
         codes.append(f"{label}:keys_not_approved")
     for name, rule in contract.items():
         if name not in payload:
-            codes.append(f"{label}.{name}:missing")
+            if not rule.optional:
+                codes.append(f"{label}.{name}:missing")
             continue
         value = payload[name]
         if value is None:
@@ -3502,6 +3594,57 @@ def export_field_contract_violations(
         if not _export_field_value_ok(rule, value):
             codes.append(f"{label}.{name}:invalid_{rule.kind}")
     return tuple(codes)
+
+
+def _export_bound_value_equal(rule: ExportFieldContract, value: Any, expected: Any) -> bool:
+    if value is None or expected is None:
+        return rule.nullable and value is None and expected is None
+    if rule.kind == "instant":
+        return _iso_instants_equal(value, expected)
+    if rule.kind == "instant_range":
+        served, wanted = value.split(" – "), str(expected).split(" – ")
+        return len(wanted) == 2 and all(
+            _iso_instants_equal(left, right) for left, right in zip(served, wanted, strict=True)
+        )
+    if rule.kind == "uuid":
+        return _canonical_uuid(value) == _canonical_uuid(expected)
+    return _same_json(value, expected)
+
+
+def export_field_binding_violations(
+    payload: Mapping[str, Any],
+    contract: Mapping[str, ExportFieldContract],
+    expected: Mapping[str, Any],
+    *,
+    label: str,
+) -> tuple[str, ...]:
+    """Bind contract-valid fields to ``expected`` (binding name -> value).
+
+    A binding with no expected value is a violation, never a pass. Codes are fixed
+    ``<label>.<contract field>:binding_mismatch`` strings.
+    """
+    return tuple(
+        f"{label}.{name}:binding_mismatch"
+        for name, rule in contract.items()
+        if rule.binding
+        not in {EXPORT_BINDING_CONSTANT, EXPORT_BINDING_NESTED, EXPORT_BINDING_DELIVERY}
+        and not rule.binding.startswith(EXPORT_BINDING_HISTORY_PREFIX)
+        and (
+            rule.binding not in expected
+            or not _export_bound_value_equal(rule, payload[name], expected[rule.binding])
+        )
+    )
+
+
+def _export_package_bindings(package: Mapping[str, Any]) -> dict[str, Any]:
+    """``package.*`` binding values of one validated POST package."""
+    return {
+        **{f"package.{name}": value for name, value in package.items()},
+        **{
+            f"package.scope.{name}": value
+            for name, value in _as_dict(package.get("scope")).items()
+        },
+    }
 
 
 def _export_delivery_state_ok(
@@ -3776,174 +3919,79 @@ def _export_histories_disjoint(
     return home_ids.isdisjoint(foreign_ids)
 
 
-def _operator_export_history_row_ok(
-    row: Any,
-    *,
-    export_id: Any,
-    decision_id: Any,
-    expected_export: Mapping[str, Any],
-    expected_actor: Any,
-    expected_correlation_id: Any,
-    expected_audit_event_id: Any,
-    expected_source_digest: Any,
-    expected_bundle_checksum: Any,
-    expected_artifact_sha: Any,
-    expected_record_hash: Any,
+def _new_export_history_row_ok(
+    row: Any, *, operator_format: bool, package: Mapping[str, Any]
 ) -> bool:
-    if not isinstance(row, Mapping):
+    """The one new history row must be the export the validated POST package describes."""
+    if not _export_history_rows_keys_approved([row], operator_format=operator_format):
         return False
-    if not _export_history_rows_keys_approved([row], operator_format=True):
-        return False
-    # Types, formats, literals and delivery-state consistency come from the field contract;
-    # only bindings to this export remain here.
-    range_from, range_to = row["range"].split(" – ")
-    label_ok = (
-        row["programLabel"] is None
-        if "program_label" not in expected_export
-        else row["programLabel"] == expected_export.get("program_label")
-    )
-    return (
-        _nonempty_str(export_id)
-        and _nonempty_str(decision_id)
-        and _nonempty_str(expected_actor)
-        and _nonempty_str(expected_correlation_id)
-        and _nonempty_str(expected_audit_event_id)
-        and expected_audit_event_id == expected_audit_event_id.strip()
-        and isinstance(expected_source_digest, str)
-        and bool(HEX64_PATTERN.fullmatch(expected_source_digest))
-        and isinstance(expected_bundle_checksum, str)
-        and bool(HEX64_PATTERN.fullmatch(expected_bundle_checksum))
-        and row["id"] == export_id
-        and row["entityRef"] == decision_id
-        and row["decisionId"] == decision_id
-        and row["decisionVersion"] == expected_export.get("expected_decision_version")
-        and row["sections"] == expected_export.get("sections")
-        and row["reason"] == expected_export.get("reason")
-        and row["by"] == expected_actor
-        and row["correlationId"] == expected_correlation_id
-        and row["auditEventId"] == expected_audit_event_id
-        and row["sourceDigest"] == expected_source_digest
-        and row["bundleChecksum"] == expected_bundle_checksum
-        and row["artifactSha256"] == expected_artifact_sha
-        and row["recordHash"] == expected_record_hash
-        and row["classification"] == "confidential"
-        and _iso_instants_equal(range_from, expected_export.get("from_time"))
-        and _iso_instants_equal(range_to, expected_export.get("to_time"))
-        and label_ok
-        and row["retentionPolicy"] == OPERATOR_EXPORT_RETENTION_CLASS
-        and row["legalHold"] is False
-        and row["purgedAt"] is None
+    return not export_field_binding_violations(
+        row,
+        OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT
+        if operator_format
+        else CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT,
+        {
+            **_export_package_bindings(package),
+            "new_export.legal_hold": False,
+            "new_export.purged_at": None,
+        },
+        label="new_export_history_row",
     )
 
 
-def _canonical_export_history_row_ok(
-    row: Any,
-    *,
-    export_id: Any,
-    decision_id: Any,
-    expected_export: Mapping[str, Any],
-) -> bool:
-    if not isinstance(row, Mapping):
-        return False
-    if not _export_history_rows_keys_approved([row], operator_format=False):
-        return False
-    return (
-        _nonempty_str(export_id)
-        and _nonempty_str(decision_id)
-        and row["export_id"] == export_id
-        and row["decision_id"] == decision_id
-        and row["reason"] == expected_export.get("reason")
-        and _iso_instants_equal(row["period_start"], expected_export.get("from_time"))
-        and _iso_instants_equal(row["period_end"], expected_export.get("to_time"))
-        and row["classification"] == "confidential"
-        and row["legal_hold"] is False
-        and row["purged_at"] is None
+def _server_selected_operator_role(account_id: Any, roles: Any) -> str | None:
+    """The console role the API's own selector gives this session without a role header."""
+    from types import SimpleNamespace
+
+    from apps.api.oday_api.security.dependencies import _select_operator_role
+    from shared.auth import Principal, Role
+
+    if (
+        not _nonempty_str(account_id)
+        or not isinstance(roles, (list, tuple))
+        or not all(isinstance(role, str) for role in roles)
+    ):
+        return None
+    selected, _denied = _select_operator_role(
+        SimpleNamespace(headers={}),
+        Principal(
+            subject_id=account_id,
+            roles=frozenset(Role(role) for role in roles if role in Role._value2member_map_),
+        ),
     )
+    return selected
 
 
 @dataclass(frozen=True)
 class GovernanceExportMetadataValidation:
-    """Single formal export metadata contract validation result (validate-before-store)."""
+    """Single POST export contract validation result (validate-before-store)."""
 
     ok: bool
+    #: Every contract field as served; empty unless ``ok``.
+    evidence: dict[str, Any]
+    #: Identifiers later steps bind to, derived from ``evidence``; empty unless ``ok``.
     captured: dict[str, str]
     reasons: tuple[str, ...]
     dependency: str
 
 
-def _governance_export_response_binding_problems(
-    payload: Mapping[str, Any],
-    pkg: Mapping[str, Any],
-    exp: Mapping[str, Any],
-    *,
-    expected_actor: Any,
-    expected_source_digest: Any,
-    expected_export: Mapping[str, Any],
-) -> list[str]:
-    """Bind contract-valid POST package/export fields to this authorized export."""
-    reasons: list[str] = []
-    pkg_scope = pkg["scope"]
-    if pkg["id"] != exp["export_id"]:
-        reasons.append("package.id_mismatch")
-    if pkg["sourceDigest"] is None or pkg["sourceDigest"] != expected_source_digest or not (
-        isinstance(expected_source_digest, str) and HEX64_PATTERN.fullmatch(expected_source_digest)
-    ):
-        reasons.append("package.sourceDigest_mismatch")
-    if pkg["recordHash"] != exp["record_hash"]:
-        reasons.append("package.recordHash_mismatch")
-    if pkg["artifactSha256"] != exp["artifact_sha256"]:
-        reasons.append("package.artifactSha256_mismatch")
-    if exp["external_acknowledged"] is not False:
-        reasons.append("export.external_acknowledged_not_false")
-    if exp["download_ready"] is not False:
-        reasons.append("export.download_ready_not_false")
-    if exp["replayed"] is not False:
-        reasons.append("export.replayed_not_false")
-    if "idempotentReplay" in payload and payload["idempotentReplay"] is not False:
-        reasons.append("export.idempotentReplay_not_false")
-    if not _nonempty_str(expected_actor) or pkg["actor"] != expected_actor:
-        reasons.append("package.actor_mismatch")
-    expected_version = expected_export.get("expected_decision_version")
-    if type(expected_version) is not int or pkg["decisionVersion"] != expected_version:
-        reasons.append("package.decisionVersion_mismatch")
-    if pkg["reason"] != expected_export.get("reason"):
-        reasons.append("package.reason_mismatch")
-    if pkg["sections"] != expected_export.get("sections"):
-        reasons.append("package.sections_mismatch")
-    if pkg["retentionPolicy"] != OPERATOR_EXPORT_RETENTION_CLASS:
-        reasons.append("package.retentionPolicy_mismatch")
-    if pkg_scope.get("modules") != ["SiteScore"]:
-        reasons.append("package.scope.modules_mismatch")
-    if not _iso_instants_equal(
-        pkg_scope.get("dateFrom"), expected_export.get("from_time")
-    ) or not _iso_instants_equal(
-        pkg_scope.get("dateTo"), expected_export.get("to_time")
-    ):
-        reasons.append("package.scope.window_mismatch")
-    if (
-        "program_label" in expected_export
-        and pkg["programLabel"] != expected_export.get("program_label")
-    ) or (
-        "program_label" not in expected_export
-        and pkg["programLabel"] is not None
-    ):
-        reasons.append("package.programLabel_mismatch")
-    return reasons
-
-
 def validate_governance_export_response_metadata(
-    payload: Mapping[str, Any],
+    payload: Any,
     *,
     tenant_id: Any,
     expected_actor: Any,
+    expected_actor_roles: Any,
+    expected_correlation_id: Any,
     expected_source_digest: Any,
     expected_export: Mapping[str, Any],
 ) -> GovernanceExportMetadataValidation:
-    """Validate formal POST /operator/governance/evidence-package metadata before saving.
+    """Validate one POST /operator/governance/evidence-package reply.
 
-    Returns sanitized fixed error codes only; raw response values and key names
-    are never interpolated into ``reasons`` and ``captured`` is empty on failure.
+    The runner passes the served reply before saving anything; the receipt gate passes the
+    saved ``evidence``. Returns fixed error codes only: served values and unapproved key
+    names are never interpolated, and ``evidence``/``captured`` are empty on failure.
     """
+    payload = _as_dict(payload)
     reasons: list[str] = []
     normalized_tenant = _canonical_uuid(tenant_id)
     tenant_bad = False
@@ -3959,33 +4007,49 @@ def validate_governance_export_response_metadata(
     if forbidden_keys:
         reasons.append("export_response_forbidden_keys_present")
 
-    # Every served field is first validated against the single formal field contract;
-    # binding comparisons below only run on contract-valid values.
-    contract_codes = export_field_contract_violations(
-        payload.get("package"),
-        GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT,
-        label="package",
-        exact_keys=True,
-    ) + export_field_contract_violations(
-        payload.get("export"),
-        GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT,
-        label="export",
-        exact_keys=False,
-    )
-    reasons.extend(contract_codes)
-    pkg = _as_dict(payload.get("package"))
-    exp = _as_dict(payload.get("export"))
-    if not contract_codes:
-        reasons.extend(
-            _governance_export_response_binding_problems(
-                payload,
-                pkg,
-                exp,
-                expected_actor=expected_actor,
-                expected_source_digest=expected_source_digest,
-                expected_export=expected_export,
-            )
+    sections = {
+        path or "response": (dig(payload, path) if path else payload, contract)
+        for path, contract in GOVERNANCE_EXPORT_POST_CONTRACT.items()
+    }
+    contract_codes = [
+        code
+        for label, (section, contract) in sections.items()
+        for code in export_field_contract_violations(
+            section, contract, label=label, exact_keys=True
         )
+    ]
+    reasons.extend(contract_codes)
+    package = _as_dict(payload.get("package"))
+    export = _as_dict(payload.get("export"))
+    if not contract_codes:
+        # Bindings only run on contract-valid values. An unresolvable expected value is
+        # left out so that its field is refused instead of matching a served null.
+        expected = {
+            name: value
+            for name, value in {
+                **{f"authorized.{name}": value for name, value in expected_export.items()},
+                "authorized.window": (
+                    f"{expected_export.get('from_time')} – {expected_export.get('to_time')}"
+                ),
+                "session.account_id": expected_actor,
+                "session.operator_role": _server_selected_operator_role(
+                    expected_actor, expected_actor_roles
+                ),
+                "write.correlation_id": expected_correlation_id,
+                "preflight.source_digest": expected_source_digest,
+                "derived.file": f"{export['export_id']}.json",
+                "derived.size": f"{export['artifact_bytes']} B",
+                **{f"export.{name}": value for name, value in export.items()},
+                **_export_package_bindings(package),
+            }.items()
+            if value is not None
+        }
+        # An export authorized without a label must be served without one.
+        expected.setdefault("authorized.program_label", None)
+        for label, (section, contract) in sections.items():
+            reasons.extend(
+                export_field_binding_violations(section, contract, expected, label=label)
+            )
 
     dependency = (
         "tenant-isolation"
@@ -3994,20 +4058,18 @@ def validate_governance_export_response_metadata(
     )
     if reasons:
         return GovernanceExportMetadataValidation(
-            ok=False,
-            captured={},
-            reasons=tuple(reasons),
-            dependency=dependency,
+            ok=False, evidence={}, captured={}, reasons=tuple(reasons), dependency=dependency
         )
     return GovernanceExportMetadataValidation(
         ok=True,
+        evidence=copy.deepcopy(dict(payload)),
         captured={
-            "evidence_export_id": exp["export_id"],
-            "evidence_export_audit_event_id": pkg["auditEventId"],
-            "evidence_export_source_digest": pkg["sourceDigest"],
-            "evidence_export_bundle_checksum": pkg["bundleChecksum"],
-            "evidence_export_artifact_sha256": exp["artifact_sha256"],
-            "evidence_export_record_hash": exp["record_hash"],
+            "evidence_export_id": package["id"],
+            "evidence_export_audit_event_id": package["auditEventId"],
+            "evidence_export_source_digest": package["sourceDigest"],
+            "evidence_export_bundle_checksum": package["bundleChecksum"],
+            "evidence_export_artifact_sha256": package["artifactSha256"],
+            "evidence_export_record_hash": package["recordHash"],
         },
         reasons=(),
         dependency=dependency,
@@ -4054,6 +4116,8 @@ def evaluate_governance_export_history(
     label: str = "export_history",
 ) -> GovernanceExportHistoryEvaluation:
     """Evaluate one governance export history snapshot with one shared rule set.
+
+    ``expected_new_export`` is the validated POST ``package`` this history must add.
 
     All diagnostic strings are fixed labels; raw payload/row values are never
     included so failure receipts cannot leak unapproved history fragments.
@@ -4132,7 +4196,7 @@ def evaluate_governance_export_history(
 
         if expected_new_export is not None:
             id_key = "id" if operator_format else "export_id"
-            export_id = expected_new_export.get("export_id")
+            export_id = expected_new_export.get("id")
             if not _object_rows(baseline_rows):
                 reasons.append(f"{label}:baseline_invalid")
             elif len(rows) != len(baseline_rows) + 1 or any(
@@ -4159,43 +4223,10 @@ def evaluate_governance_export_history(
                         later_operator=operator_format,
                     ):
                         reasons.append(f"{label}:delivery_sequence_regressed")
-                if len(matched) == 1:
-                    expected_export = _as_dict(expected_new_export.get("expected_export"))
-                    if operator_format:
-                        row_valid = _operator_export_history_row_ok(
-                            matched[0],
-                            export_id=export_id,
-                            decision_id=expected_new_export.get("decision_id"),
-                            expected_export=expected_export,
-                            expected_actor=expected_new_export.get("expected_actor"),
-                            expected_correlation_id=expected_new_export.get(
-                                "expected_correlation_id"
-                            ),
-                            expected_audit_event_id=expected_new_export.get(
-                                "expected_audit_event_id"
-                            ),
-                            expected_source_digest=expected_new_export.get(
-                                "expected_source_digest"
-                            ),
-                            expected_bundle_checksum=expected_new_export.get(
-                                "expected_bundle_checksum"
-                            ),
-                            expected_artifact_sha=expected_new_export.get(
-                                "expected_artifact_sha"
-                            ),
-                            expected_record_hash=expected_new_export.get(
-                                "expected_record_hash"
-                            ),
-                        )
-                    else:
-                        row_valid = _canonical_export_history_row_ok(
-                            matched[0],
-                            export_id=export_id,
-                            decision_id=expected_new_export.get("decision_id"),
-                            expected_export=expected_export,
-                        )
-                    if not row_valid:
-                        reasons.append(f"{label}:new_export_binding_invalid")
+                if len(matched) == 1 and not _new_export_history_row_ok(
+                    matched[0], operator_format=operator_format, package=expected_new_export
+                ):
+                    reasons.append(f"{label}:new_export_binding_invalid")
         elif baseline_rows is not None:
             if not _object_rows(baseline_rows) or len(rows) != len(baseline_rows):
                 reasons.append(f"{label}:row_count_changed")
@@ -8350,9 +8381,8 @@ class JourneyRunner:
         export_id = self.captured.get("evidence_export_id")
         decision_id = self.scope.records.get("evidence_decision_id")
         foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
-        expected_export = governance_export_outcome(
-            _as_dict(_as_dict(self.scope.writes.get("export_evidence_package")).get("body")),
-            decision_id=decision_id,
+        export_package = _as_dict(
+            _as_dict(self.result.write_readbacks.get("export_evidence_package")).get("package")
         )
         prev_home_exports = getattr(self, "_latest_home_exports", before_exports)
         prev_home_op_packages = getattr(self, "_latest_home_op_packages", before_op_packages)
@@ -8378,11 +8408,7 @@ class JourneyRunner:
             prev_same_format_rows=prev_home_exports,
             prev_sequence_rows=prev_home_op_packages,
             prev_sequence_operator=True,
-            expected_new_export={
-                "export_id": export_id,
-                "decision_id": decision_id,
-                "expected_export": expected_export,
-            },
+            expected_new_export=export_package,
             default_dependency="durable-readback",
             label="readback_home_canonical",
         )
@@ -8486,18 +8512,7 @@ class JourneyRunner:
             prev_same_format_rows=prev_home_op_packages,
             prev_sequence_rows=exports,
             prev_sequence_operator=False,
-            expected_new_export={
-                "export_id": export_id,
-                "decision_id": decision_id,
-                "expected_export": expected_export,
-                "expected_actor": self.scope.account_ids.get("exporter"),
-                "expected_correlation_id": export_corr,
-                "expected_audit_event_id": self.captured.get("evidence_export_audit_event_id"),
-                "expected_source_digest": self.captured.get("evidence_export_source_digest"),
-                "expected_bundle_checksum": self.captured.get("evidence_export_bundle_checksum"),
-                "expected_artifact_sha": self.captured.get("evidence_export_artifact_sha256"),
-                "expected_record_hash": self.captured.get("evidence_export_record_hash"),
-            },
+            expected_new_export=export_package,
             default_dependency="durable-readback",
             label="readback_home_operator",
         )
@@ -9722,16 +9737,11 @@ class JourneyRunner:
                 headers=getattr(response, "headers", None),
                 include_values=not is_gov_export,
             )
-            mismatched_detail = (
-                list(step.response_bindings.keys())
-                if is_gov_export and mismatched
-                else mismatched
-            )
             problems = (
                 (f" replayed={replayed}" if replayed else "")
                 + (f" missing={missing}" if missing else "")
                 + (f" emptyLists={empty}" if empty else "")
-                + (f" mismatched={mismatched_detail}" if mismatched else "")
+                + (f" mismatched={mismatched}" if mismatched else "")
             )
             if not self.result.check(
                 not response.failed
@@ -9756,6 +9766,10 @@ class JourneyRunner:
                     payload,
                     tenant_id=self.scope.tenant_id,
                     expected_actor=self.scope.account_ids.get("exporter"),
+                    expected_actor_roles=_as_dict(
+                        self.result.actor.get("verified_business_roles")
+                    ).get("exporter"),
+                    expected_correlation_id=correlation_id,
                     expected_source_digest=_as_dict(
                         self.result.captured.get("exporter_read")
                     ).get("source_digest"),
@@ -9768,9 +9782,7 @@ class JourneyRunner:
                     meta_eval.dependency,
                 ):
                     return False
-                self.result.write_readbacks[step.name] = self._served_bindings(
-                    payload, step.response_bindings
-                )
+                self.result.write_readbacks[step.name] = meta_eval.evidence
                 for name, value in meta_eval.captured.items():
                     self.captured[name] = value
                     self.result.captured[name] = value
@@ -11174,6 +11186,7 @@ class JourneyRunner:
                 scope_receipt,
                 self.result.captured,
                 self.result.correlation_ids,
+                write_readbacks=self.result.write_readbacks,
             )
             source = expected.source
             matched_ref: dict[str, Any] | None = None
@@ -11262,31 +11275,6 @@ class JourneyRunner:
                     ):
                         continue
                     if (
-                        self.spec.journey_id == "governance"
-                        and step.name == "export_evidence_package"
-                    ):
-                        expected_export = governance_export_outcome(
-                            _as_dict(
-                                _as_dict(self.scope.writes.get("export_evidence_package")).get(
-                                    "body"
-                                )
-                            ),
-                            decision_id=self.scope.records.get("evidence_decision_id"),
-                        )
-                        if (
-                            meta.get("decision_id") != self.scope.records.get("evidence_decision_id")
-                            or meta.get("artifact_sha256")
-                            != self.captured.get("evidence_export_artifact_sha256")
-                            or meta.get("source_digest")
-                            != self.captured.get("evidence_export_source_digest")
-                            or meta.get("bundle_checksum")
-                            != self.captured.get("evidence_export_bundle_checksum")
-                            or meta.get("selected_sections") != expected_export["sections"]
-                            or meta.get("classification") != "CONFIDENTIAL"
-                            or meta.get("masking_profile") != "masked"
-                        ):
-                            continue
-                    if (
                         self.spec.journey_id == "expansion"
                         and step.name in {"submit", "decide"}
                         and meta.get("scenario_id") != self.scope.records.get("scenario_id")
@@ -11361,10 +11349,13 @@ class JourneyRunner:
                         if expected.require_decision_id:
                             candidate["decision_id"] = meta.get("decision_id")
                     if self.spec.journey_id == "governance" and step.name == "export_evidence_package":
-                        candidate["decision_id"] = meta.get("decision_id")
-                        candidate["artifact_sha256"] = meta.get("artifact_sha256")
-                        candidate["source_digest"] = meta.get("source_digest")
-                        candidate["bundle_checksum"] = meta.get("bundle_checksum")
+                        candidate.update(
+                            {
+                                name: copy.deepcopy(meta[name])
+                                for name in GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT
+                                if name in meta
+                            }
+                        )
                     if self.spec.journey_id == "operations" and step.name == "transition":
                         candidate["actor_subject_id"] = _canonical_uuid(meta.get("actor_subject_id"))
                         candidate["issue_id"] = meta.get("issueId")
@@ -12231,12 +12222,8 @@ class ExpectedAuditBinding:
     require_plan_id: bool = False
     decision_id: str | None = None
     require_decision_id: bool = False
-    artifact_sha256: str | None = None
-    require_artifact_sha256: bool = False
-    source_digest: str | None = None
-    require_source_digest: bool = False
-    bundle_checksum: str | None = None
-    require_bundle_checksum: bool = False
+    #: Binding values for GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT; ``None`` for other writes.
+    export_metadata_bindings: Mapping[str, Any] | None = None
     workflow_audit_id: str | None = None
     review_record_hash: str | None = None
     require_workflow_record: bool = False
@@ -12250,6 +12237,7 @@ def expected_audit_binding(
     correlation_ids: Mapping[str, Any],
     *,
     policy_outcome: Mapping[str, Any] | None = None,
+    write_readbacks: Mapping[str, Any] | None = None,
 ) -> ExpectedAuditBinding:
     """Return the authoritative actor/action/entity/reason/correlation contract for one write."""
 
@@ -12410,9 +12398,9 @@ def expected_audit_binding(
         export_id = captured.get("evidence_export_id")
         audit_event_id = captured.get("evidence_export_audit_event_id")
         decision_id = records.get("evidence_decision_id")
-        artifact_sha256 = captured.get("evidence_export_artifact_sha256")
-        source_digest = captured.get("evidence_export_source_digest")
-        bundle_checksum = captured.get("evidence_export_bundle_checksum")
+        export_package = _as_dict(
+            _as_dict(_as_dict(write_readbacks).get("export_evidence_package")).get("package")
+        )
         return ExpectedAuditBinding(
             source="platform",
             actor=actor,
@@ -12427,12 +12415,10 @@ def expected_audit_binding(
             require_reason_exact=True,
             decision_id=str(decision_id) if _nonempty_str(decision_id) else None,
             require_decision_id=True,
-            artifact_sha256=str(artifact_sha256) if _nonempty_str(artifact_sha256) else None,
-            require_artifact_sha256=True,
-            source_digest=str(source_digest) if _nonempty_str(source_digest) else None,
-            require_source_digest=True,
-            bundle_checksum=str(bundle_checksum) if _nonempty_str(bundle_checksum) else None,
-            require_bundle_checksum=True,
+            export_metadata_bindings={
+                **_export_package_bindings(export_package),
+                "scope.tenant_id": scope_receipt.get("tenant_id"),
+            },
         )
     if spec.journey_id == "franchise" and step.name == "report":
         report_id = captured.get("report_id")
@@ -12564,25 +12550,17 @@ def audit_ref_matches_binding(ref: Mapping[str, Any], binding: ExpectedAuditBind
     if binding.require_decision_id:
         if not _nonempty_str(binding.decision_id) or ref.get("decision_id") != binding.decision_id:
             return False
-    if binding.require_artifact_sha256:
-        if (
-            not isinstance(binding.artifact_sha256, str)
-            or not HEX64_PATTERN.fullmatch(binding.artifact_sha256)
-            or ref.get("artifact_sha256") != binding.artifact_sha256
-        ):
-            return False
-    if binding.require_source_digest:
-        if (
-            not isinstance(binding.source_digest, str)
-            or not HEX64_PATTERN.fullmatch(binding.source_digest)
-            or ref.get("source_digest") != binding.source_digest
-        ):
-            return False
-    if binding.require_bundle_checksum:
-        if (
-            not isinstance(binding.bundle_checksum, str)
-            or not HEX64_PATTERN.fullmatch(binding.bundle_checksum)
-            or ref.get("bundle_checksum") != binding.bundle_checksum
+    if binding.export_metadata_bindings is not None:
+        metadata = {
+            name: ref[name] for name in GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT if name in ref
+        }
+        if export_field_contract_violations(
+            metadata, GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT, label="audit", exact_keys=True
+        ) or export_field_binding_violations(
+            metadata,
+            GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT,
+            binding.export_metadata_bindings,
+            label="audit",
         ):
             return False
     if binding.require_workflow_record:
@@ -13029,11 +13007,6 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         exporter_account = _as_dict(scope.get("account_ids")).get("exporter")
         foreign_exporter_account = _as_dict(scope.get("account_ids")).get("foreign_exporter")
         export_id = captures.get("evidence_export_id")
-        export_audit_event_id = captures.get("evidence_export_audit_event_id")
-        export_source_digest = captures.get("evidence_export_source_digest")
-        export_bundle_checksum = captures.get("evidence_export_bundle_checksum")
-        artifact_sha = captures.get("evidence_export_artifact_sha256")
-        record_hash = captures.get("evidence_export_record_hash")
         exporter_read = _as_dict(captures.get("exporter_read"))
         exporter_readback = _as_dict(captures.get("exporter_readback"))
         before_exports = exporter_read.get("exports")
@@ -13045,42 +13018,24 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         ).get("operator_packages")
         after_foreign_exports = exporter_readback.get("foreign_exports")
         after_foreign_op_packages = exporter_readback.get("foreign_operator_packages")
-        export_bound = (
-            not export_problems
-            and gov_export_dict == expected_export
-            and _canonical_uuid(exporter_account) is not None
-            and exporter_account != account
-            and _nonempty_str(export_id)
-            and _nonempty_str(export_audit_event_id)
-            and export_audit_event_id == export_audit_event_id.strip()
-            and isinstance(export_source_digest, str)
-            and bool(HEX64_PATTERN.fullmatch(export_source_digest))
-            and export_source_digest == exporter_read.get("source_digest")
-            and isinstance(export_bundle_checksum, str)
-            and bool(HEX64_PATTERN.fullmatch(export_bundle_checksum))
-            and isinstance(artifact_sha, str)
-            and bool(HEX64_PATTERN.fullmatch(artifact_sha))
-            and isinstance(record_hash, str)
-            and bool(HEX64_PATTERN.fullmatch(record_hash))
+        # The runner validated the served reply with this same function before saving it.
+        export_post = validate_governance_export_response_metadata(
+            _as_dict(entry.get("write_readbacks")).get("export_evidence_package"),
+            tenant_id=scope_tenant,
+            expected_actor=exporter_account,
+            expected_actor_roles=verified_roles.get("exporter"),
+            expected_correlation_id=correlation_ids.get("export_evidence_package"),
+            expected_source_digest=exporter_read.get("source_digest"),
+            expected_export=expected_export,
         )
-        export_audit_bound = any(
-            ref.get("write") == "export_evidence_package"
-            and ref.get("event_type") == "audit.evidence_export.v1"
-            and ref.get("event_id") == export_audit_event_id
-            and ref.get("source") == "platform"
-            and ref.get("outcome") == "success"
-            and ref.get("actor") == exporter_account
-            and ref.get("action") == "export"
-            and ref.get("entity") == f"audit-evidence/{export_id}"
-            and ref.get("decision_id") == decision_id
-            and ref.get("artifact_sha256") == artifact_sha
-            and ref.get("source_digest") == export_source_digest
-            and ref.get("bundle_checksum") == export_bundle_checksum
-            and ref.get("correlation_id") == correlation_ids.get("export_evidence_package")
-            and ref.get("reason") == expected_export.get("reason")
-            for ref in audit_refs
-        )
-        if not export_bound or not export_audit_bound:
+        export_package = _as_dict(export_post.evidence.get("package"))
+        if (
+            export_problems
+            or not export_post.ok
+            or _canonical_uuid(exporter_account) is None
+            or exporter_account == account
+            or any(captures.get(name) != value for name, value in export_post.captured.items())
+        ):
             problems.append("canonical governance audit evidence export/exporter/audit binding missing")
         exporter_grant = _as_dict(_as_dict(actor.get("verified_grants")).get("exporter"))
         foreign_exporter_grant = _as_dict(
@@ -13186,11 +13141,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             prev_same_format_rows=cross_exports,
             prev_sequence_rows=cross_op_packages,
             prev_sequence_operator=True,
-            expected_new_export={
-                "export_id": export_id,
-                "decision_id": decision_id,
-                "expected_export": expected_export,
-            },
+            expected_new_export=export_package,
             label="gate_readback_home_canonical",
         )
         gate_after_home_op = evaluate_governance_export_history(
@@ -13216,18 +13167,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             prev_same_format_rows=cross_op_packages,
             prev_sequence_rows=after_exports,
             prev_sequence_operator=False,
-            expected_new_export={
-                "export_id": export_id,
-                "decision_id": decision_id,
-                "expected_export": expected_export,
-                "expected_actor": exporter_account,
-                "expected_correlation_id": export_corr,
-                "expected_audit_event_id": export_audit_event_id,
-                "expected_source_digest": export_source_digest,
-                "expected_bundle_checksum": export_bundle_checksum,
-                "expected_artifact_sha": artifact_sha,
-                "expected_record_hash": record_hash,
-            },
+            expected_new_export=export_package,
             label="gate_readback_home_operator",
         )
         gate_after_foreign_canon = evaluate_governance_export_history(
@@ -13659,6 +13599,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
     }
     write_readbacks = _as_dict(entry.get("write_readbacks"))
     for step in spec.writes:
+        if spec.journey_id == "governance" and step.name == "export_evidence_package":
+            continue  # validated above against GOVERNANCE_EXPORT_POST_CONTRACT
         problems.extend(
             _served_binding_problems(
                 step.name,
@@ -13677,6 +13619,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             captures,
             correlation_ids,
             policy_outcome=entry.get("policy_outcome"),
+            write_readbacks=write_readbacks,
         )
         if not any(
             ref.get("write") == step.name

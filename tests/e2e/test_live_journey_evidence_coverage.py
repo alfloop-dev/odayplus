@@ -4916,7 +4916,11 @@ def test_receipt_keeps_the_served_identifiers_and_job_readback() -> None:
         spec = fixtures.bj.JOURNEYS_BY_ID[journey_id]
         saved = receipt["journeys"][journey_id]["write_readbacks"]
         assert {name: set(row) for name, row in saved.items()} == {
-            step.name: set(step.response_bindings) for step in spec.writes
+            # The governance export keeps its whole contracted reply instead of dotted bindings.
+            step.name: {"package", "export", "correlation_id"}
+            if step.name == "export_evidence_package"
+            else set(step.response_bindings)
+            for step in spec.writes
         }
     growth = receipt["journeys"]["growth"]
     assert growth["write_readbacks"]["price_action"]["correlation_id"] == (

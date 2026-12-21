@@ -1429,6 +1429,7 @@ class BusinessWeb:
                     "decision_id": decision_id,
                     "candidate_id": self.evidence_source["candidate_id"],
                     "selected_sections": list(sections),
+                    "program_label": program_label,
                     "classification": "CONFIDENTIAL",
                     "masking_profile": "masked",
                     "artifact_sha256": artifact_sha,
@@ -1561,7 +1562,7 @@ class BusinessWeb:
                 200,
                 {
                     "package": pkg,
-                    "export": export_meta,
+                    "export": {k: v for k, v in export_meta.items() if k != "correlation_id"},
                     "correlation_id": export_meta["correlation_id"],
                 },
             )
@@ -11151,10 +11152,7 @@ def test_round18_export_metadata_validated_before_capture_and_never_leaks_to_rec
         assert key not in entry["captured"], (case_id, key, entry["captured"])
     assert "export_evidence_package" not in entry["write_readbacks"], case_id
     assert _R18_SENTINEL not in raw_text, (case_id, "sentinel leaked into serialized receipt")
-    if case_id == "response_binding_decision_id_sentinel":
-        assert "write:export_evidence_package" in blockers(receipt, "governance")
-    else:
-        assert "write:export_evidence_package:metadata" in blockers(receipt, "governance")
+    assert "write:export_evidence_package:metadata" in blockers(receipt, "governance")
 
 
 @pytest.mark.parametrize(
@@ -11930,6 +11928,18 @@ def test_round20_export_post_decision_version_must_be_strict_integer(
     if expect_pass:
         assert rc == 0, entry["first_failure"]
         assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+        saved = entry["write_readbacks"]["export_evidence_package"]["package"]
+        assert type(saved["decisionVersion"]) is int
+        assert saved["decisionVersion"] == authorized_version
+        # ``==`` alone would accept each of these against the authorized integer.
+        for forged in (float(authorized_version), True, str(authorized_version), None):
+            tampered = deepcopy(entry)
+            tampered["write_readbacks"]["export_evidence_package"]["package"][
+                "decisionVersion"
+            ] = forged
+            assert bj.journey_receipt_problems(
+                bj.JOURNEYS_BY_ID["governance"], tampered
+            ), forged
         return
     assert rc == 1, entry
     assert entry["status"] == "FAILED"
@@ -12005,6 +12015,7 @@ def _r20_counterexample(rule: Any) -> Any:
         "trimmed_id": f" {_R20_SENTINEL} ",
         "nonempty_text": "   ",
         "text": {"leak": _R20_SENTINEL},
+        "uuid": _R20_SENTINEL,
     }[rule.kind]
 
 
@@ -12111,75 +12122,381 @@ def test_round20_canonical_history_contract_single_field_tamper_rejected(
     )
 
 
+# -- round 21: one POST contract, checked on both the served and the saved reply -----------
+
+_R21_MISSING = object()
+
+
+def _r21_changed(rule: Any, value: Any) -> Any:
+    """Another value the field's own type and format accept (enums: another value of the type)."""
+    from datetime import datetime, timedelta
+
+    def later(raw: str) -> str:
+        return (datetime.fromisoformat(raw) + timedelta(days=1)).isoformat()
+
+    if rule.kind == "enum":
+        if type(value) is bool:
+            return not value
+        return [f"{value[0]}-other"] if isinstance(value, list) else f"{value}-other"
+    if value is None:
+        return {"positive_int": 7, "hex64": "0" * 64, "instant": "2031-01-01T00:00:00+00:00"}.get(
+            rule.kind, _R20_SENTINEL
+        )
+    if rule.kind == "hex64":
+        return "0" * 64
+    if rule.kind == "positive_int":
+        return value + 1
+    if rule.kind == "bool":
+        return not value
+    if rule.kind == "instant":
+        return later(value)
+    if rule.kind == "instant_range":
+        start, end = value.split(" – ")
+        return f"{start} – {later(end)}"
+    if rule.kind == "text_list":
+        return [*value, _R20_SENTINEL]
+    if rule.kind == "object":
+        return {**value, _R20_SENTINEL: _R20_SENTINEL}
+    if rule.kind == "uuid":
+        return account_id("governance.lead")
+    return _R20_SENTINEL
+
+
+def _r21_apply(target: dict[str, Any], field_name: str, rule: Any, mode: str) -> Any:
+    """Break one field of ``target`` in place; the value it now carries."""
+    if mode == "missing":
+        del target[field_name]
+        return _R21_MISSING
+    if mode == "null":
+        value: Any = None
+    elif mode == "wrong_type":
+        value = _r20_counterexample(rule)
+    else:
+        assert mode == "changed"
+        value = _r21_changed(rule, target.get(field_name))
+        assert not bj._same_json(value, target.get(field_name)), field_name
+        if rule.kind != "enum":
+            assert bj._export_field_value_ok(rule, value), field_name
+    target[field_name] = value
+    return value
+
+
+def _r21_modes(rule: Any) -> list[str]:
+    modes = ["wrong_type", "changed"]
+    if not rule.optional:
+        modes.append("missing")
+    if not rule.nullable:
+        modes.append("null")
+    return modes
+
+
+def _r21_cases(contract: Any) -> list[Any]:
+    return [(name, mode) for name, rule in contract.items() for mode in _r21_modes(rule)]
+
+
+def _r21_section(payload: dict[str, Any], path: str) -> dict[str, Any]:
+    for part in filter(None, path.split(".")):
+        payload = payload[part]
+    return payload
+
+
+def _r21_problems(entry: dict[str, Any]) -> list[str]:
+    return bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+def _r21_run(web: BusinessWeb) -> tuple[dict[str, Any], str]:
+    _r16_seed_priors(web)
+    receipt, _, _ = run(web, selection=["governance"])
+    return receipt["journeys"]["governance"], json.dumps(receipt)
+
+
+@pytest.fixture(scope="module")
+def r21_good_entry() -> dict[str, Any]:
+    entry, _ = _r21_run(BusinessWeb())
+    assert entry["status"] == "PASSED", entry["first_failure"]
+    assert _r21_problems(entry) == []
+    return entry
+
+
+class _R21ReplyWeb(BusinessWeb):
+    """Apply ``edit`` to every 200 reply of one route (optionally one tenant's)."""
+
+    def __init__(self, method: str, path: str, edit: Any, *, tenant: str | None = None) -> None:
+        super().__init__()
+        self._match = (method, path)
+        self._edit = edit
+        self._cookie = _R20_TENANT_COOKIES[tenant] if tenant else ""
+        self.edited = 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+        resp = super().request(method, path, **kwargs)
+        cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+        if (
+            (method, urllib.parse.urlsplit(path).path) != self._match
+            or resp.status != 200
+            or self._cookie not in cookie
+        ):
+            return resp
+        payload = deepcopy(resp.payload)
+        if self._edit(payload):
+            self.edited += 1
+        return Resp(resp.status, payload, headers=resp.headers)
+
+
+def test_round21_receipt_keeps_every_post_contract_field_as_served(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    saved = r21_good_entry["write_readbacks"]["export_evidence_package"]
+    for path, contract in bj.GOVERNANCE_EXPORT_POST_CONTRACT.items():
+        required = {name for name, rule in contract.items() if not rule.optional}
+        assert set(_r21_section(saved, path)) == required, path
+
+
 @pytest.mark.parametrize(
-    ("section", "field_name", "value"),
+    ("path", "field_name", "mode"),
     [
-        pytest.param("package", *case.values, id=f"package-{case.id}")
-        for case in _r20_contract_cases(bj.GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT)
-    ]
-    + [
-        pytest.param("export", *case.values, id=f"export-{case.id}")
-        for case in _r20_contract_cases(bj.GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT)
+        pytest.param(path, name, mode, id=f"{path or 'response'}.{name}-{mode}")
+        for path, contract in bj.GOVERNANCE_EXPORT_POST_CONTRACT.items()
+        for name, mode in _r21_cases(contract)
     ],
 )
-def test_round20_export_post_contract_single_field_tamper_rejected_before_capture(
-    clean_env: Any,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    section: str,
-    field_name: str,
-    value: Any,
+def test_round21_post_contract_field_defect_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any], path: str, field_name: str, mode: str
 ) -> None:
-    """Every POST package/export contract field: one tamper fails before anything is captured."""
-    web = _R20TamperWeb(
-        path=_R20_EXPORT_POST_PATH,
-        method="POST",
-        section=section,
-        field_name=field_name,
-        value=value,
-    )
-    _r16_seed_priors(web)
-    tag = f"r20-post-{section}-{field_name}-{type(value).__name__}"
-    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, tag)
-    entry = receipt["journeys"]["governance"]
-    assert rc == 1, (section, field_name, entry["first_failure"])
+    """Every POST contract field: missing, mistyped or changed is refused on both sides."""
+    rule = bj.GOVERNANCE_EXPORT_POST_CONTRACT[path][field_name]
+    carried: list[Any] = []
+
+    def edit(payload: dict[str, Any]) -> bool:
+        carried.append(_r21_apply(_r21_section(payload, path), field_name, rule, mode))
+        return True
+
+    web = _R21ReplyWeb("POST", _R20_EXPORT_POST_PATH, edit)
+    entry, raw = _r21_run(web)
+    assert web.edited == 1
     assert entry["status"] == "FAILED"
-    assert {
-        "write:export_evidence_package",
-        "write:export_evidence_package:metadata",
-    } & set(blockers(receipt, "governance")), blockers(receipt, "governance")
-    for key in _R18_ALL_CAPTURE_KEYS:
-        assert key not in entry["captured"], (section, field_name, key)
-    assert "export_evidence_package" not in entry["write_readbacks"]
-    for leaked in _r20_leak_values(value):
-        assert leaked not in raw_text, (section, field_name, "raw POST value leaked into receipt")
+    failed = {row["check"] for row in entry["blockers"]}
+    if mode == "changed" and rule.binding.startswith(bj.EXPORT_BINDING_HISTORY_PREFIX):
+        # Only the persisted history can contradict this value, so it is read back first.
+        assert failed & {
+            "readback:exporter_evidence_exports",
+            "readback:exporter_served_decision",
+        }, failed
+    else:
+        assert failed & {
+            "write:export_evidence_package",
+            "write:export_evidence_package:metadata",
+        }, failed
+        assert "export_evidence_package" not in entry["write_readbacks"]
+        assert not set(_R18_ALL_CAPTURE_KEYS) & set(entry["captured"])
+        assert _R20_SENTINEL not in raw, "refused POST value leaked into the receipt"
+    assert _r21_problems(entry)
+
+    # Gate: the same defect in an otherwise passing receipt, with the derived captures
+    # moved along so that the contract, not capture equality, has to refuse it.
+    tampered = deepcopy(r21_good_entry)
+    saved = tampered["write_readbacks"]["export_evidence_package"]
+    value = _r21_apply(_r21_section(saved, path), field_name, rule, mode)
+    capture = {
+        ("package", "id"): "evidence_export_id",
+        ("package", "auditEventId"): "evidence_export_audit_event_id",
+        ("package", "sourceDigest"): "evidence_export_source_digest",
+        ("package", "bundleChecksum"): "evidence_export_bundle_checksum",
+        ("package", "artifactSha256"): "evidence_export_artifact_sha256",
+        ("package", "recordHash"): "evidence_export_record_hash",
+    }.get((path, field_name))
+    if capture is not None and value is not _R21_MISSING:
+        tampered["captured"][capture] = deepcopy(value)
+    assert _r21_problems(tampered)
+
+
+@pytest.mark.parametrize("target", ["evidence", "package", "scope", "export"])
+def test_round21_gate_refuses_absent_or_extended_post_evidence(
+    r21_good_entry: dict[str, Any], target: str
+) -> None:
+    for drop in (True, False):
+        tampered = deepcopy(r21_good_entry)
+        saved = tampered["write_readbacks"]
+        parent, key = {
+            "evidence": (saved, "export_evidence_package"),
+            "package": (saved["export_evidence_package"], "package"),
+            "scope": (saved["export_evidence_package"]["package"], "scope"),
+            "export": (saved["export_evidence_package"], "export"),
+        }[target]
+        if drop:
+            del parent[key]
+        else:
+            parent[key]["unapproved"] = "value"
+        assert _r21_problems(tampered), (target, drop)
+
+
+@pytest.mark.parametrize("capture", _R18_ALL_CAPTURE_KEYS)
+def test_round21_gate_refuses_captures_that_differ_from_post_evidence(
+    r21_good_entry: dict[str, Any], capture: str
+) -> None:
+    for value in ("0" * 64, r21_good_entry["captured"][capture].upper() + "X", None):
+        tampered = deepcopy(r21_good_entry)
+        tampered["captured"][capture] = value
+        assert _r21_problems(tampered), (capture, value)
+
+
+_R21_READBACK_ROWS = [
+    ("home", True, "evd-export-0003"),
+    ("home", False, "evd-export-0003"),
+    ("home", True, "evd-r16-home-prior"),
+    ("home", False, "evd-r16-home-prior"),
+    ("foreign", True, "evd-r16-foreign-prior"),
+    ("foreign", False, "evd-r16-foreign-prior"),
+]
 
 
 @pytest.mark.parametrize(
-    "capture_key",
+    ("tenant", "operator_format", "row_id", "field_name", "mode"),
     [
-        "evidence_export_source_digest",
-        "evidence_export_bundle_checksum",
-        "evidence_export_artifact_sha256",
-        "evidence_export_record_hash",
+        pytest.param(
+            tenant,
+            operator_format,
+            row_id,
+            name,
+            mode,
+            id=f"{tenant}-{'operator' if operator_format else 'canonical'}-{row_id}-{name}-{mode}",
+        )
+        for tenant, operator_format, row_id in _R21_READBACK_ROWS
+        for name, mode in _r21_cases(
+            bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT
+            if operator_format
+            else bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT
+        )
     ],
 )
-def test_round20_gate_rejects_non_hex_post_capture(
-    clean_env: Any,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capture_key: str,
+def test_round21_history_readback_field_defect_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any],
+    tenant: str,
+    operator_format: bool,
+    row_id: str,
+    field_name: str,
+    mode: str,
 ) -> None:
-    """Gate side of the POST contract: captured export digests must stay lowercase hex64."""
-    web = BusinessWeb()
-    _r16_seed_priors(web)
-    rc, _raw, receipt = _r16_run_governance(
-        clean_env, tmp_path, monkeypatch, web, f"r20-gate-post-{capture_key}"
+    """GET histories after the export, both tenants: same contract, same refusal on both sides."""
+    contract = (
+        bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT
+        if operator_format
+        else bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT
     )
-    assert rc == 0
-    tampered = deepcopy(receipt["journeys"]["governance"])
-    tampered["captured"][capture_key] = tampered["captured"][capture_key].upper()
-    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+    rule = contract[field_name]
+    list_key, id_key = ("items", "id") if operator_format else ("exports", "export_id")
+
+    def edit(payload: dict[str, Any]) -> bool:
+        if not web.evidence_exports or web.evidence_exports[-1]["export_id"] != "evd-export-0003":
+            return False  # before the export: history is served unchanged
+        rows = [row for row in payload[list_key] if row[id_key] == row_id]
+        for row in rows:
+            _r21_apply(row, field_name, rule, mode)
+        return bool(rows)
+
+    web = _R21ReplyWeb(
+        "GET",
+        _R20_OPERATOR_HISTORY_PATH if operator_format else _R20_CANONICAL_HISTORY_PATH,
+        edit,
+        tenant=tenant,
+    )
+    entry, _ = _r21_run(web)
+    assert web.edited
+    assert entry["status"] == "FAILED", (field_name, mode)
+    assert {row["check"] for row in entry["blockers"]} & {
+        "readback:exporter_evidence_exports",
+        "readback:exporter_served_decision",
+    }
+
+    tampered = deepcopy(r21_good_entry)
+    kept = tampered["captured"]["exporter_readback"][
+        ("foreign_" if tenant == "foreign" else "")
+        + ("operator_packages" if operator_format else "exports")
+    ]
+    (row,) = [row for row in kept if row[id_key] == row_id]
+    _r21_apply(row, field_name, rule, mode)
+    assert _r21_problems(tampered), (field_name, mode)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "mode"), _r21_cases(bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT)
+)
+def test_round21_export_audit_field_defect_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any], field_name: str, mode: str
+) -> None:
+    """Canonical audit readback: the export event's metadata is bound on both sides."""
+    rule = bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT[field_name]
+
+    def edit(payload: dict[str, Any]) -> bool:
+        events = [
+            event
+            for event in payload["events"]
+            if event["event_type"] == "audit.evidence_export.v1"
+        ]
+        for event in events:
+            _r21_apply(event["metadata"], field_name, rule, mode)
+        return bool(events)
+
+    web = _R21ReplyWeb("GET", "/api/v1/audit/events", edit)
+    entry, raw = _r21_run(web)
+    assert web.edited
+    assert entry["status"] == "FAILED"
+    assert "audit:export_evidence_package" in {row["check"] for row in entry["blockers"]}
+    assert _R20_SENTINEL not in raw
+
+    tampered = deepcopy(r21_good_entry)
+    (ref,) = [
+        ref for ref in tampered["audit_refs"] if ref["write"] == "export_evidence_package"
+    ]
+    _r21_apply(ref, field_name, rule, mode)
+    assert _r21_problems(tampered)
+
+
+def test_round21_every_export_contract_field_has_an_enforced_binding() -> None:
+    """No contract field may name a binding that nothing resolves or that points nowhere."""
+    package = bj.GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT
+    operator = bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT
+    structural = {bj.EXPORT_BINDING_CONSTANT, bj.EXPORT_BINDING_NESTED, bj.EXPORT_BINDING_DELIVERY}
+    package_bindings = {f"package.{name}" for name in package} | {
+        f"package.scope.{name}" for name in bj.GOVERNANCE_EXPORT_SCOPE_FIELD_CONTRACT
+    }
+    post_bindings = (
+        package_bindings
+        | {f"export.{name}" for name in bj.GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT}
+        | {
+            f"authorized.{name}"
+            for name in (*bj.governance_export_outcome({}), "window", "program_label")
+        }
+        | {
+            "session.account_id",
+            "session.operator_role",
+            "write.correlation_id",
+            "preflight.source_digest",
+            "derived.file",
+            "derived.size",
+        }
+    )
+    row_bindings = package_bindings | {"new_export.legal_hold", "new_export.purged_at"}
+    for path, contract in bj.GOVERNANCE_EXPORT_POST_CONTRACT.items():
+        for name, rule in contract.items():
+            if rule.binding.startswith(bj.EXPORT_BINDING_HISTORY_PREFIX):
+                row_field = rule.binding.removeprefix(bj.EXPORT_BINDING_HISTORY_PREFIX)
+                assert operator[row_field].binding == f"{path}.{name}", (path, name)
+            else:
+                assert rule.binding in post_bindings | structural, (path, name)
+    for contract in (operator, bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT):
+        for name, rule in contract.items():
+            assert rule.binding in row_bindings | structural, name
+    for name, rule in bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT.items():
+        assert rule.binding in package_bindings | structural | {"scope.tenant_id"}, name
+    for contract in (
+        *bj.GOVERNANCE_EXPORT_POST_CONTRACT.values(),
+        operator,
+        bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT,
+        bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT,
+    ):
+        for name, rule in contract.items():
+            assert (rule.binding == bj.EXPORT_BINDING_CONSTANT) <= (rule.kind == "enum"), name
 
 
 def _r20_formal_projection_inputs(*, metadata: bool, purged: bool) -> tuple[Any, Any]:
