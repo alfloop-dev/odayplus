@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GrowthWorkspace } from "../GrowthWorkspace";
 import {
@@ -1579,57 +1579,38 @@ describe("GrowthWorkspace API loading", () => {
     expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
   });
 
-  it("fetches persisted AdLift report/job from existing APIs when not embedded and fails closed on 404", async () => {
+  it.each([
+    ["a mismatched intervention", {
+      status: "UNAVAILABLE" as const, campaignId: "camp-refused", jobId: "job-refused",
+      interventionId: "int-other", reportId: null, reportVersion: null,
+      maturityStatus: "UNAVAILABLE" as const, observationMature: null, outcomeQualified: false,
+      mismatchReasons: ["intervention_campaign_mismatch"],
+      disqualificationReasons: ["intervention_campaign_mismatch"], causalClaimAllowed: false,
+    }, "intervention_campaign_mismatch"],
+    ["an unreadable requested job", {
+      status: "UNAVAILABLE" as const, campaignId: "camp-refused", jobId: "job-refused",
+      reportId: null, reportVersion: null, maturityStatus: "UNAVAILABLE" as const,
+      outcomeQualified: false, mismatchReasons: ["job_not_found"],
+      disqualificationReasons: ["job_not_found"], causalClaimAllowed: false,
+    }, "job_not_found"],
+    ["no readback at all", undefined, "不使用示範效果代替實際結果"],
+  ])("keeps the Growth refusal in list and detail for %s", async (_name, adlift, reason) => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
-    window.sessionStorage.clear();
-    const fetchMock = vi.fn(async (url: string) => {
-      if (url.includes("/adlift/reports/camp-remote-1")) {
-        return new Response(JSON.stringify({
-          report_id: "rep-remote-1",
-          report_version: 3,
-          campaign_id: "camp-remote-1",
-          effective_control_count: 2,
-          control_store_ids: ["c1", "c2"],
-          pre_trend_status: "PASS",
-          placebo_test: { status: "PASS" },
-          incremental_revenue: 3200,
-          incremental_gross_margin: 1600,
-          iromi: 1.6,
-          evidence_level: "L3",
-          causal_claim_allowed: true,
-          recommendation: "SCALE",
-          uncertainty_reasons: [],
-          control_candidates: [],
-        }), { status: 200, headers: { "Content-Type": "application/json" } });
-      }
-      if (url.includes("/adlift/incrementality-jobs/job-remote-1")) {
-        return new Response(JSON.stringify({
-          job_id: "job-remote-1",
-          status: "succeeded",
-          reports: [{
-            report_id: "rep-remote-1",
-            report_version: 3,
-            campaign_id: "camp-remote-1",
-          }],
-        }), {
-          status: 200, headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response("not found", { status: 404 });
-    });
+    // The campaign's own report is readable, mature and L3. It must not be used.
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL) => new Response(JSON.stringify({
+      report_id: "rep-l3", report_version: 1, campaign_id: "camp-refused",
+      effective_control_count: 2, control_store_ids: ["c1", "c2"], pre_trend_status: "PASS",
+      incremental_revenue: 987654, incremental_gross_margin: 1600, evidence_level: "L3",
+      causal_claim_allowed: true, uncertainty_reasons: [],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
-
-    const remoteItem = {
-      ...GROWTH_ITEMS[0],
-      id: "growth-remote-1",
-      kind: "adlift" as const,
-      campaignId: "camp-remote-1",
-      adliftJobId: "job-remote-1",
-      observedLift: null,
-      evidenceLevel: null,
+    const refused = {
+      ...GROWTH_ITEMS[0], id: "growth-refused", kind: "adlift" as const,
+      sourceRecommendationId: undefined, status: "OUTCOME_READY" as const,
+      campaignId: "camp-refused", adliftJobId: "job-refused", interventionId: "int-other",
+      observedLift: 9, targetLift: 1, evidenceLevel: "L3" as const, adlift,
     };
-
-    const { rerender } = render(
+    render(
       <GrowthWorkspace
         activeRoleId="marketing-manager"
         apiData={{
@@ -1638,50 +1619,63 @@ describe("GrowthWorkspace API loading", () => {
           fromApi: true,
           segments: SEGMENTS,
           recommendations: [],
-          items: [remoteItem],
+          items: [refused],
         }}
-        searchParams={{ item: remoteItem.id }}
+        searchParams={{ item: refused.id }}
       />,
     );
+    // Let any effect the detail might start settle before judging the screen.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
-    const panel = await screen.findByTestId("growth-adlift-report-panel");
-    await waitFor(() => expect(panel).toHaveTextContent("rep-remote-1 (v3)"));
-    expect(panel).toHaveTextContent("job-remote-1 (succeeded)");
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v1/adlift/reports/camp-remote-1",
-      expect.objectContaining({ headers: expect.objectContaining({ "X-Operator-Role": "marketing-manager" }) }),
-    );
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v1/adlift/incrementality-jobs/job-remote-1",
-      expect.objectContaining({ headers: expect.objectContaining({ "X-Operator-Role": "marketing-manager" }) }),
-    );
-
-    // Unavailable AdLift API renders unavailable state instead of demo metrics.
-    const missingItem = {
-      ...remoteItem,
-      id: "growth-remote-missing",
-      campaignId: "camp-missing",
-      adliftJobId: "job-missing",
-    };
-    rerender(
-      <GrowthWorkspace
-        activeRoleId="marketing-manager"
-        apiData={{
-          availability: "ready",
-          freshness: FIXTURE_FRESHNESS,
-          fromApi: true,
-          segments: SEGMENTS,
-          recommendations: [],
-          items: [missingItem],
-        }}
-        searchParams={{ item: missingItem.id }}
-      />,
-    );
-    expect(await screen.findByTestId("growth-adlift-unavailable")).toHaveTextContent("不使用示範效果代替實際結果");
+    const card = screen.getByTestId(`growth-item-${refused.id}`);
+    const detail = screen.getByTestId("growth-item-detail");
+    expect(card).toHaveTextContent("尚未取得 AdLift 報表");
+    expect(card).toHaveTextContent("成效：待判定");
+    expect(within(detail).getByTestId("growth-adlift-unavailable")).toHaveTextContent(reason);
+    for (const surface of [card, detail]) {
+      expect(surface).not.toHaveTextContent("rep-l3");
+      expect(surface).not.toHaveTextContent("987,654");
+      expect(surface).not.toHaveTextContent("· 可宣稱因果效果");
+    }
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("/adlift/"))).toEqual([]);
   });
 
-  it("sends AdLift bindings through the normal draft builder flow and rejects mismatched job/report", async () => {
-    const { fetchAdLiftReadbackForAction } = await import("../growthViewModel");
+  it("shows a historical report without matching diagnostics as unknown, not as a clean claim", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const historical = {
+      ...GROWTH_ITEMS[0], id: "growth-historical", kind: "adlift" as const,
+      sourceRecommendationId: undefined, campaignId: "camp-old",
+      adlift: {
+        status: "AVAILABLE" as const, campaignId: "camp-old", reportId: "rep-old", reportVersion: 1,
+        maturityStatus: "MATURE" as const, observationMature: true, matchingMode: null,
+        effectiveControlCount: null, controlStoreIds: ["c1"], incrementalRevenue: 4000,
+        evidenceLevel: "L3", causalClaimAllowed: false,
+        uncertaintyReasons: ["matching_diagnostics_unavailable"],
+      },
+    };
+    render(
+      <GrowthWorkspace
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [historical],
+        }}
+        searchParams={{ item: historical.id }}
+      />,
+    );
+    expect(screen.getByTestId(`growth-item-${historical.id}`)).toHaveTextContent("觀測增量（不可宣稱因果）");
+    const panel = screen.getByTestId("growth-adlift-report-panel");
+    expect(panel).toHaveTextContent("未知（c1）");
+    expect(panel).toHaveTextContent("matching_diagnostics_unavailable");
+    expect(within(panel).getByTestId("growth-adlift-credibility")).toHaveTextContent("不可宣稱因果效果");
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+  });
+
+  it("sends AdLift bindings through the normal draft builder flow", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/conflicts/check")) {
@@ -1700,28 +1694,6 @@ describe("GrowthWorkspace API loading", () => {
             campaignId: "camp-A",
             adliftJobId: "job-A",
             interventionId: "int-A",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url === "/api/v1/adlift/reports/camp-A") {
-        return new Response(
-          JSON.stringify({
-            report_id: "rep-A-1",
-            report_version: 1,
-            campaign_id: "camp-A",
-            effective_control_count: 1,
-            control_store_ids: ["c1"],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url === "/api/v1/adlift/incrementality-jobs/job-B") {
-        return new Response(
-          JSON.stringify({
-            job_id: "job-B",
-            status: "succeeded",
-            reports: [{ report_id: "rep-B-1", report_version: 1, campaign_id: "camp-B" }],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -1771,14 +1743,5 @@ describe("GrowthWorkspace API loading", () => {
       expect(sent.adliftJobId).toBe("job-A");
       expect(sent.interventionId).toBe("int-A");
     });
-
-    const mismatched = await fetchAdLiftReadbackForAction({
-      campaignId: "camp-A",
-      jobId: "job-B",
-      roleId: "marketing-manager",
-    });
-    expect(mismatched.status).toBe("UNAVAILABLE");
-    expect(mismatched.reportId).toBeNull();
-    expect(mismatched.mismatchReasons).toContain("job_campaign_mismatch");
   });
 });

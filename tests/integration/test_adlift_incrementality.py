@@ -1069,7 +1069,8 @@ def test_canonical_case_analysis_authority_shared_by_writeback_and_sweep(tmp_pat
         service = AdLiftService(repository=c.bundle.adlift_repository, intervention_workflow=workflow)
         repo = c.bundle.adlift_campaign_repository.for_tenant(TENANT)
         ready, version = repo.readiness(campaign["campaign_id"], campaign["revision"])
-        assert analyze(c, campaign, key="executed-analysis").status_code == 202
+        assert analyze(c, campaign, key="executed-analysis", changes={
+            "observations": _native_panel(campaign, treatment_post=1300)}).status_code == 202
         outcome_report = c.bundle.adlift_repository.history(campaign["campaign_id"])[-1]
         selected_report = None
         tenant = TENANT
@@ -1180,6 +1181,7 @@ def test_canonical_adlift_multi_store_actuals_are_read_from_each_original_pair(
         metrics = [replace(metric, ad_spend=(3.0 if metric.store_id == STORE else 7.0))
             if metric.store_id in (STORE, OTHER) and metric.business_date.day in CAMPAIGN_DAYS
             else metric for metric in metrics]
+        metrics = [replace(metric, event_status="clean") for metric in metrics]
         analyzed = analyze(c, campaign, changes={"observations": [m.to_dict() for m in metrics]})
         assert analyzed.status_code == 202, analyzed.text
         report = c.bundle.adlift_repository.history(campaign["campaign_id"])[0]
@@ -1327,7 +1329,11 @@ def test_adlift_pooled_pretrend_pass_does_not_upgrade_opposing_store_trends():
 
 
 def _native_panel(campaign, *, treatment_post=1700, exposures=None):
-    """Synthetic observed panel; exposures are {store_id: intervention ids}."""
+    """Synthetic observed panel; exposures are {store_id: intervention ids}.
+
+    Every row carries a sourced clean event status: without that coverage the
+    analysis must stay below L3, whatever the levels look like.
+    """
     from dataclasses import replace
 
     from tests.integration.test_adlift_campaign_budget_authority import CONTROLS
@@ -1335,6 +1341,7 @@ def _native_panel(campaign, *, treatment_post=1700, exposures=None):
     stores = tuple(campaign["treatment_store_ids"])
     metrics = _flat_observations(treatment_pre=1000, treatment_post=treatment_post,
         control_pre=1000, control_post=1100, treatment_stores=stores, control_stores=CONTROLS[:len(stores)])
+    metrics = [replace(metric, event_status="clean") for metric in metrics]
     return [replace(metric, active_intervention_ids=tuple((exposures or {}).get(metric.store_id, ()))).to_dict()
         if metric.business_date.day in CAMPAIGN_DAYS else metric.to_dict() for metric in metrics]
 
@@ -1642,7 +1649,8 @@ def test_manual_outcomes_neither_preempt_nor_overwrite_an_adlift_source(tmp_path
             assert business(c) == before and c.bundle.intervention_repository.get(native) == saved
 
         refused()
-        assert analyze(c, campaign, key="executed-outcome").status_code == 202
+        assert analyze(c, campaign, key="executed-outcome", changes={
+            "observations": _native_panel(campaign)}).status_code == 202
         refused()
         completed = _evaluate_native(c, native, GENERATED_AT)
         assert completed.status_code == 200 and completed.json()["effect"]["outcome_qualified"] is True
@@ -1710,6 +1718,7 @@ def test_incompatible_outcome_times_are_refused_before_the_only_result_is_bound(
         campaign, native = initialize_authority(c)
         _execute_native(c, native, datetime(2026, 5, 11, 9 if fault == "executed_after_period_start" else 0, tzinfo=UTC))
         body = json.loads(analyze(c, campaign).request.content)  # Read-only readiness replay.
+        body["campaigns"][0]["observations"] = _native_panel(campaign)
         generated = {"generated_before_period_end": datetime(2026, 5, 12, tzinfo=UTC),
             "generated_at_period_end": datetime(2026, 5, 20, 23, 59, tzinfo=UTC),
             "generated_before_execution": datetime(2026, 5, 10, tzinfo=UTC)}.get(fault, GENERATED_AT)
@@ -1859,7 +1868,8 @@ def canonical_adlift_writeback(tmp_path, monkeypatch):
         response = lifecycle(c, native, "execute", actor="executor",
             extra={"executed_at": datetime(2026, 5, 11, tzinfo=UTC).isoformat()})
         assert response.status_code == 200, response.text
-        assert analyze(c, campaign, key="executed-actuals").status_code == 202
+        assert analyze(c, campaign, key="executed-actuals", changes={
+            "observations": _native_panel(campaign, treatment_post=1300)}).status_code == 202
         workflow = InterventionWorkflow(repository=c.bundle.intervention_repository,
             audit_log=c.bundle.audit_log, label_hooks=[c.bundle.intervention_label_registry],
             campaign_budget_authority=c.authority)
@@ -3136,11 +3146,14 @@ def test_legacy_origin_dev_pickled_report_and_job_readback_and_replay(tmp_path, 
     import json
     from dataclasses import replace
 
-    from modules.adlift.domain.campaign_authority import (
-        _CONTEXTUAL_MATCHED_CONTROL_KEYS,
-        _CONTEXTUAL_MATCHING_REPORT_KEYS,
+    from modules.adlift.domain.incrementality import (
+        CONTEXTUAL_MATCHED_CONTROL_FIELDS as _CONTEXTUAL_MATCHED_CONTROL_KEYS,
+    )
+    from modules.adlift.domain.incrementality import (
+        CONTEXTUAL_MATCHING_REPORT_FIELDS as _CONTEXTUAL_MATCHING_REPORT_KEYS,
     )
     from modules.adlift.domain.incrementality import IncrementalityReport, MatchedControl
+    from modules.opsboard.application.growth import _closeout_gate, enrich_action_with_adlift
     from tests.integration import test_adlift_campaign_budget_authority as native_api
 
     path, headers = tmp_path / "legacy-dev-pickle.sqlite3", native_api._headers
@@ -3204,6 +3217,35 @@ def test_legacy_origin_dev_pickled_report_and_job_readback_and_replay(tmp_path, 
         assert replay.status_code == 202 and replay.json()["created"] is False, replay.text
         assert replay.json()["job_id"] == job_id
         assert replay.json()["reports"] == first.json()["reports"]
+
+        # GET and the original receipt agree on everything that was recorded;
+        # what never was recorded reads as unknown, not as a clean match.
+        recorded = first.json()["reports"][0]
+        unknown = "matching_diagnostics_unavailable"
+        for item in (detail.json(), listed.json()["items"][0]):
+            assert {k: item[k] for k in recorded if k != "matched_controls"} == {
+                k: v for k, v in recorded.items() if k != "matched_controls"}
+            assert {k: item[k] for k in item if k not in recorded} == {
+                **dict.fromkeys(_CONTEXTUAL_MATCHING_REPORT_KEYS), "uncertainty_reasons": [unknown]}
+            for now, then in zip(item["matched_controls"], recorded["matched_controls"], strict=True):
+                assert {k: now[k] for k in then} == then
+                assert {k: now[k] for k in now if k not in then} == {
+                    **dict.fromkeys(_CONTEXTUAL_MATCHED_CONTROL_KEYS),
+                    "eligibility_status": "unknown", "uncertainty_reasons": [unknown]}
+
+        # Growth shows the recorded numbers but cannot claim them as causal.
+        action = enrich_action_with_adlift(
+            {"id": "growth-legacy", "campaignId": campaign["campaign_id"], "status": "OUTCOME_READY"},
+            adlift_repository=c.bundle.adlift_repository,
+            tenant_id=native_api.TENANT,
+        )
+        assert action["adlift"]["status"] == "AVAILABLE" and action["adlift"]["reportId"] == report_id
+        assert action["adlift"]["effectiveControlCount"] is None
+        assert action["adlift"]["matchingMode"] is None
+        assert action["adlift"]["uncertaintyReasons"] == [unknown]
+        assert action["adlift"]["causalClaimAllowed"] is False
+        action["adlift"].update(maturityStatus="MATURE", observationMature=True)
+        assert _closeout_gate(action)["canClose"] is False
         assert native_api.business(c) == before
 
 
@@ -3388,7 +3430,6 @@ def test_campaign_authority_wires_canonical_intervention_events_into_analysis(tm
             created_at=datetime(2026, 5, 1, 8, 0, tzinfo=UTC),
         )
         c.bundle.intervention_repository.save(maint)
-        # Provide both candidate controls with NO request store_contexts.
         obs = _flat_observations(
             treatment_pre=1_000,
             treatment_post=1_300,
@@ -3397,21 +3438,84 @@ def test_campaign_authority_wires_canonical_intervention_events_into_analysis(tm
             treatment_stores=(native_api.STORE,),
             control_stores=(ctrl_0, ctrl_1),
         )
-        resp = native_api.analyze(
-            c,
-            campaign,
-            changes={
-                "candidate_control_store_ids": [ctrl_0, ctrl_1],
-                "observations": [m.to_dict() for m in obs],
-            },
-        )
-        assert resp.status_code == 202, resp.text
-        report = resp.json()["reports"][0]
-        decisions = {d["store_id"]: d for d in report["control_candidates"]}
-        assert decisions[ctrl_0]["status"] == "excluded"
-        assert "confounding_event:downtime" in decisions[ctrl_0]["reasons"]
-        assert report["control_store_ids"] == [ctrl_1]
-        assert report["evidence_level"] == "L3"
+
+        def analyzed(key, coverage):
+            resp = native_api.analyze(
+                c,
+                campaign,
+                key=key,
+                changes={
+                    "candidate_control_store_ids": [ctrl_0, ctrl_1],
+                    "observations": [m.to_dict() for m in obs],
+                    "store_contexts": [
+                        {"store_id": sid, "event_status": "clean", "context_as_of": as_of,
+                         "source_snapshot_ids": snapshots}
+                        for sid, as_of, snapshots in coverage
+                    ],
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            report = resp.json()["reports"][0]
+            decisions = {d["store_id"]: d for d in report["control_candidates"]}
+            # The recorded maintenance excludes store 0 whatever the request says.
+            assert decisions[ctrl_0]["status"] == "excluded"
+            assert "confounding_event:downtime" in decisions[ctrl_0]["reasons"]
+            assert report["control_store_ids"] == [ctrl_1]
+            return report, decisions[ctrl_1]
+
+        sourced = ["events-2026-05-10"]
+        everyone = (native_api.STORE, ctrl_0, ctrl_1)
+        # No recorded event for store 1 is not evidence that nothing happened.
+        # An unsourced, outdated or half-missing statement does not settle it.
+        for key, coverage, control_status in (
+            ("no-coverage", [], "unknown"),
+            ("unsourced", [(sid, "2026-05-10", []) for sid in everyone], "unknown"),
+            ("outdated", [(sid, "2026-04-30", sourced) for sid in everyone], "unknown"),
+            ("control-missing", [(native_api.STORE, "2026-05-10", sourced)], "unknown"),
+            ("treatment-missing", [(ctrl_1, "2026-05-10", sourced)], "clean"),
+        ):
+            report, control = analyzed(key, coverage)
+            assert control["event_status"] == control_status, key
+            assert control["status"] == ("matched" if control_status == "clean" else "degraded_matched"), key
+            assert "unknown_event_context" in report["uncertainty_reasons"], key
+            assert report["evidence_level"] == "L2", key
+            assert report["causal_claim_allowed"] is False, key
+            assert report["recommendation"] == "INCONCLUSIVE", key
+
+        report, control = analyzed("covered", [(sid, "2026-05-10", sourced) for sid in everyone])
+        assert control["status"] == "matched" and control["event_status"] == "clean"
+        assert report["uncertainty_reasons"] == [] and report["contamination"] == []
+        assert report["evidence_level"] == "L3" and report["causal_claim_allowed"] is True
+
+
+@pytest.mark.parametrize("fault", ["treatment_unknown", "treatment_pre_event", "baseline_confounded"])
+def test_pre_treatment_flags_without_campaign_overlap_still_cap_the_claim(fault) -> None:
+    """A treatment store cannot be swapped out, and the revenue baseline hides no confounder."""
+    from modules.adlift.domain.incrementality import StoreContext, StoreContextEvent
+
+    as_of = date(2026, 5, 10)
+    pre_only = StoreContextEvent(event_type="promotion", start_date=date(2026, 5, 2),
+        end_date=date(2026, 5, 4), known_at=date(2026, 5, 1))
+    contexts = {sid: StoreContext(store_id=sid, event_status="clean", context_as_of=as_of) for sid in ("t1", "c1")}
+    mode, flag, flagged = "contextual", "unknown_event_context", "t1"
+    if fault == "treatment_unknown":
+        contexts["t1"] = StoreContext(store_id="t1", event_status="unknown", context_as_of=as_of)
+    elif fault == "treatment_pre_event":
+        contexts["t1"], flag = StoreContext(store_id="t1", events=(pre_only,), context_as_of=as_of), "event:promotion"
+    else:
+        contexts["c1"] = StoreContext(store_id="c1", events=(pre_only,), context_as_of=as_of)
+        mode, flag, flagged = "baseline_revenue", "confounded_event_context", "c1"
+    observations = _flat_observations(treatment_pre=1_000, treatment_post=1_300, control_pre=1_000,
+        control_post=1_100, treatment_stores=("t1",), control_stores=("c1",))
+    campaign = _campaign(observations, treatment_stores=("t1",), control_stores=("c1",),
+        store_contexts=tuple(contexts.values()))
+    report = run_incrementality(AdCampaign(**{**campaign.__dict__, "matching_mode": mode}), generated_at=GENERATED_AT)
+
+    assert report.control_store_ids == ("c1",)
+    assert {f.store_id: f.intervention_ids for f in report.contamination} == {flagged: (flag,)}
+    assert report.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert report.causal_claim_allowed is False
+    assert report.control_candidates[0].event_status == ("confounded" if flagged == "c1" else "clean")
 
 
 def test_placebo_failure_blocks_intervention_sweep_and_growth_outcome_and_refresh(monkeypatch) -> None:
@@ -3707,3 +3811,25 @@ def test_growth_rejects_mismatched_campaign_job_report_and_intervention() -> Non
     assert stitched["adlift"]["auditEventId"] is None
     assert stitched["adlift"]["causalClaimAllowed"] is False
     assert stitched["adlift"]["mismatchReasons"]
+
+    # 5. A requested job or intervention nobody can read is refused, even though
+    #    campaign A's own report exists and could be shown on its own.
+    linked = {"id": "growth-unreadable", "campaignId": "camp-A", "status": "OUTCOME_READY"}
+    owners = {
+        "adlift_repository": app.state.adlift_repository,
+        "job_queue": app.state.job_queue,
+        "intervention_workflow": app.state.intervention_workflow,
+        "tenant_id": tenant,
+    }
+    for link, missing_owner, reason in (
+        ({"adliftJobId": "job-gone"}, None, "job_not_found"),
+        ({"adliftJobId": job_a["job_id"]}, "job_queue", "job_unverifiable"),
+        ({"interventionId": case_b.intervention_id}, None, "intervention_campaign_mismatch"),
+        ({"interventionId": case_b.intervention_id}, "intervention_workflow", "intervention_unverifiable"),
+    ):
+        refused = enrich_action_with_adlift(
+            {**linked, **link}, **{k: v for k, v in owners.items() if k != missing_owner}
+        )["adlift"]
+        assert refused["status"] == "UNAVAILABLE" and refused["reportId"] is None, reason
+        assert refused["causalClaimAllowed"] is False, reason
+        assert refused["mismatchReasons"] == [reason]

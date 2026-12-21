@@ -870,7 +870,6 @@ class AdLiftCampaignBudgetAuthority:
     def _canonical_store_contexts(
         self,
         *,
-        tenant: str,
         actual: Any,
         store_ids: tuple[str, ...],
         own_exposures: tuple[tuple[str, str], ...],
@@ -903,7 +902,7 @@ class AdLiftCampaignBudgetAuthority:
         }
 
         def _date_of(value: date | datetime) -> date:
-            return value.date() if isinstance(value, datetime) else value
+            return value.date() if hasattr(value, "date") else value
 
         composed: list[StoreContext] = []
         for store_id in store_ids:
@@ -913,7 +912,7 @@ class AdLiftCampaignBudgetAuthority:
                 canonical_events.append(
                     StoreContextEvent(
                         event_type="downtime",
-                        start_date=store.closed_on or actual.pre_period_start,
+                        start_date=store.closed_on or _date_of(store.effective_from),
                         end_date=actual.campaign_period_end,
                         known_at=store.effective_from,
                         source="canonical:stores",
@@ -980,61 +979,42 @@ class AdLiftCampaignBudgetAuthority:
                                 )
                             )
 
-            req_contexts = req_by_store.get(store_id, [])
-            req_missing_as_of = [c for c in req_contexts if c.context_as_of is None]
-            req_pre = [
-                c
-                for c in req_contexts
-                if c.context_as_of is not None and _date_of(c.context_as_of) <= actual.pre_period_end
-            ]
-            req_post = [
-                c
-                for c in req_contexts
-                if c.context_as_of is not None and _date_of(c.context_as_of) > actual.pre_period_end
-            ]
-
-            merged_events = tuple(
-                [*canonical_events, *(ev for c in req_pre for ev in c.events)]
-            )
-            if any(c.event_status == "confounded" for c in req_pre):
-                pre_status = "confounded"
-            elif req_missing_as_of or any(c.event_status == "unknown" for c in req_pre):
-                pre_status = "unknown"
-            else:
-                pre_status = "clean"
-
-            store_type = (store.store_format_code or None) if store is not None else None
-            if store_type is None:
-                store_type = next((c.store_type for c in reversed(req_pre) if c.store_type is not None), None)
-            opened_date = store.opened_on if store is not None else None
-            if opened_date is None:
-                opened_date = next((c.opened_date for c in reversed(req_pre) if c.opened_date is not None), None)
-            region = (store.region_code or None) if store is not None else None
-            if region is None:
-                region = next((c.region for c in reversed(req_pre) if c.region is not None), None)
-            store_age_days = next((c.store_age_days for c in reversed(req_pre) if c.store_age_days is not None), None)
-            avg_price = next((c.avg_price for c in reversed(req_pre) if c.avg_price is not None), None)
-            price_tier = next((c.price_tier for c in reversed(req_pre) if c.price_tier is not None), None)
-            snapshot_ids = tuple(
-                dict.fromkeys(sid for c in req_pre for sid in c.source_snapshot_ids)
-            )
-            composed.append(
-                StoreContext(
+            # Owner rows say what is on record and since when. An empty result is
+            # not evidence that no promotion, works or outage happened, so these
+            # contexts carry no event_status: only a sourced coverage statement
+            # for the pre-period can call a store clean.
+            master = StoreContext(store_id=store_id)
+            if store is not None:
+                master = StoreContext(
                     store_id=store_id,
-                    store_type=store_type,
-                    store_age_days=store_age_days,
-                    opened_date=opened_date,
-                    price_tier=price_tier,
-                    avg_price=avg_price,
-                    region=region,
-                    event_status=pre_status,
-                    events=merged_events,
-                    context_as_of=actual.pre_period_end,
-                    source_snapshot_ids=snapshot_ids,
+                    store_type=store.store_format_code or None,
+                    opened_date=store.opened_on,
+                    region=store.region_code or None,
+                    context_as_of=store.effective_from,
                 )
+                composed.append(master)
+            composed.extend(
+                StoreContext(store_id=store_id, events=(event,), context_as_of=event.known_at)
+                for event in canonical_events
             )
-            composed.extend(req_post)
-            composed.extend(req_missing_as_of)
+            master_known = (
+                master.context_as_of is not None
+                and _date_of(master.context_as_of) <= actual.pre_period_end
+            )
+            for requested in req_by_store.get(store_id, []):
+                if requested.event_status == "clean" and not requested.source_snapshot_ids:
+                    # Same lineage rule as the observations: an unsourced claim
+                    # of a clean window leaves its coverage unknown.
+                    requested = replace(requested, event_status="unknown")
+                if master_known:
+                    requested = replace(
+                        requested,
+                        store_type=master.store_type or requested.store_type,
+                        opened_date=master.opened_date or requested.opened_date,
+                        store_age_days=None if master.opened_date else requested.store_age_days,
+                        region=master.region or requested.region,
+                    )
+                composed.append(requested)
         return tuple(composed)
 
     def run_bound_analysis(self, *, principal: Any, campaigns: list[Any],
@@ -1144,7 +1124,6 @@ class AdLiftCampaignBudgetAuthority:
                     verified_own_exposures=own,
                     campaign_intervention_id=declared if declared in dict(own).values() else None,
                     store_contexts=self._canonical_store_contexts(
-                        tenant=tenant,
                         actual=actual,
                         store_ids=store_ids,
                         own_exposures=own,

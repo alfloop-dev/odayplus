@@ -417,6 +417,29 @@ class AdCampaign:
         }
 
 
+MATCHING_DIAGNOSTICS_UNAVAILABLE = "matching_diagnostics_unavailable"
+"""Uncertainty reason for reports saved before matching diagnostics existed."""
+
+# Fields added with contextual matching. A report pickled earlier never recorded
+# them, so its readback must say "unknown" and not the current defaults.
+CONTEXTUAL_MATCHED_CONTROL_FIELDS = (
+    "revenue_distance",
+    "eligibility_status",
+    "match_reasons",
+    "uncertainty_reasons",
+    "feature_distances",
+)
+CONTEXTUAL_MATCHING_REPORT_FIELDS = (
+    "matching_mode",
+    "matching_window",
+    "effective_control_count",
+    "control_candidates",
+    "matching_balance",
+    "placebo_test",
+    "uncertainty_reasons",
+)
+
+
 @dataclass(frozen=True)
 class MatchedControl:
     treatment_store_id: str
@@ -424,34 +447,32 @@ class MatchedControl:
     match_distance: float
     treatment_pre_avg: float
     control_pre_avg: float
-    revenue_distance: float = 0.0
-    eligibility_status: str = "clean"
-    match_reasons: tuple[str, ...] = ()
+    revenue_distance: float | None = 0.0
+    eligibility_status: str = "clean"  # "clean" | "degraded" | "unknown" (historical)
+    match_reasons: tuple[str, ...] | None = ()
     uncertainty_reasons: tuple[str, ...] = ()
-    feature_distances: dict[str, float] = field(default_factory=dict)
+    feature_distances: dict[str, float] | None = field(default_factory=dict)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if "eligibility_status" not in state:
+            self.__dict__.update(dict.fromkeys(CONTEXTUAL_MATCHED_CONTROL_FIELDS))
+            self.__dict__["eligibility_status"] = "unknown"
+            self.__dict__["uncertainty_reasons"] = (MATCHING_DIAGNOSTICS_UNAVAILABLE,)
 
     def to_dict(self) -> dict[str, Any]:
-        fields = self.__dict__
         return {
             "treatment_store_id": self.treatment_store_id,
             "control_store_id": self.control_store_id,
             "match_distance": self.match_distance,
-            "revenue_distance": (
-                fields["revenue_distance"] if "revenue_distance" in fields else self.match_distance
-            ),
+            "revenue_distance": self.revenue_distance,
             "treatment_pre_avg": self.treatment_pre_avg,
             "control_pre_avg": self.control_pre_avg,
-            "eligibility_status": (
-                fields["eligibility_status"] if "eligibility_status" in fields else "clean"
-            ),
-            "match_reasons": list(
-                fields["match_reasons"] if "match_reasons" in fields else ()
-            ),
-            "uncertainty_reasons": list(
-                fields["uncertainty_reasons"] if "uncertainty_reasons" in fields else ()
-            ),
-            "feature_distances": dict(
-                fields["feature_distances"] if "feature_distances" in fields else {}
+            "eligibility_status": self.eligibility_status,
+            "match_reasons": None if self.match_reasons is None else list(self.match_reasons),
+            "uncertainty_reasons": list(self.uncertainty_reasons),
+            "feature_distances": (
+                None if self.feature_distances is None else dict(self.feature_distances)
             ),
         }
 
@@ -537,6 +558,8 @@ class ControlMatchingResult:
     matching_mode: str
     matching_window: dict[str, str]
     uncertainty_reasons: tuple[str, ...]
+    # Pre-treatment flags on treatment stores; a treatment cannot be swapped out.
+    treatment_flags: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -677,13 +700,24 @@ class IncrementalityReport:
     store_results: tuple[StoreIncrementalityResult, ...] = ()
     campaign_period_start: date | None = None
     campaign_period_end: date | None = None
-    matching_mode: str = "contextual"
-    matching_window: dict[str, str] = field(default_factory=dict)
-    effective_control_count: int = 0
-    control_candidates: tuple[ControlCandidateDecision, ...] = ()
+    # None in these fields means the report predates matching diagnostics.
+    matching_mode: str | None = "contextual"
+    matching_window: dict[str, str] | None = field(default_factory=dict)
+    effective_control_count: int | None = 0
+    control_candidates: tuple[ControlCandidateDecision, ...] | None = ()
     matching_balance: MatchingBalanceSummary | None = None
     placebo_test: PlaceboTestResult | None = None
     uncertainty_reasons: tuple[str, ...] = ()
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if "matching_mode" not in state:
+            self.__dict__.update(dict.fromkeys(CONTEXTUAL_MATCHING_REPORT_FIELDS))
+            self.__dict__["uncertainty_reasons"] = (MATCHING_DIAGNOSTICS_UNAVAILABLE,)
+
+    @property
+    def predates_matching_diagnostics(self) -> bool:
+        return self.matching_mode is None
 
     @property
     def observed_window(self) -> tuple[datetime, datetime] | None:
@@ -764,40 +798,19 @@ class IncrementalityReport:
             "store_results": [result.to_dict() for result in self.store_results],
             "campaign_period_start": self.campaign_period_start.isoformat() if self.campaign_period_start else None,
             "campaign_period_end": self.campaign_period_end.isoformat() if self.campaign_period_end else None,
-            "matching_mode": (
-                self.__dict__["matching_mode"] if "matching_mode" in self.__dict__ else "contextual"
+            "matching_mode": self.matching_mode,
+            "matching_window": None if self.matching_window is None else dict(self.matching_window),
+            "effective_control_count": self.effective_control_count,
+            "control_candidates": (
+                None
+                if self.control_candidates is None
+                else [candidate.to_dict() for candidate in self.control_candidates]
             ),
-            "matching_window": dict(
-                self.__dict__["matching_window"] if "matching_window" in self.__dict__ else {}
-            ),
-            "effective_control_count": (
-                self.__dict__["effective_control_count"]
-                if "effective_control_count" in self.__dict__
-                else len(self.control_store_ids)
-            ),
-            "control_candidates": [
-                candidate.to_dict()
-                for candidate in (
-                    self.__dict__["control_candidates"]
-                    if "control_candidates" in self.__dict__
-                    else ()
-                )
-            ],
             "matching_balance": (
-                self.__dict__["matching_balance"].to_dict()
-                if self.__dict__.get("matching_balance") is not None
-                else None
+                self.matching_balance.to_dict() if self.matching_balance is not None else None
             ),
-            "placebo_test": (
-                self.__dict__["placebo_test"].to_dict()
-                if self.__dict__.get("placebo_test") is not None
-                else None
-            ),
-            "uncertainty_reasons": list(
-                self.__dict__["uncertainty_reasons"]
-                if "uncertainty_reasons" in self.__dict__
-                else ()
-            ),
+            "placebo_test": self.placebo_test.to_dict() if self.placebo_test is not None else None,
+            "uncertainty_reasons": list(self.uncertainty_reasons),
             "report_card": self.to_report_card(),
         }
 
@@ -911,7 +924,9 @@ def _build_pre_treatment_profile(
 
     for context in ordered_contexts:
         if context.event_status == "clean":
-            context_reports_clean = True
+            # Attested before the pre-period began, it covers none of the window.
+            if _as_date(context.context_as_of) >= campaign.pre_period_start:
+                context_reports_clean = True
         elif context.event_status == "unknown":
             unknown_event = True
             context_reports_nonclean = True
@@ -997,13 +1012,13 @@ def _compute_pair_distance(
     candidate: _PreTreatmentStoreProfile,
     *,
     use_context: bool,
-    degraded: bool,
+    degraded_reason: str | None,
 ) -> tuple[float, float, dict[str, float], tuple[str, ...]]:
     rev_dist = abs(treatment.pre_avg_revenue - candidate.pre_avg_revenue)
     if not use_context:
         reasons = ["pre_revenue_nearest"]
-        if degraded:
-            reasons.append("degraded_unknown_event")
+        if degraded_reason:
+            reasons.append(degraded_reason)
         return (
             _unsigned_round(rev_dist, 6),
             _unsigned_round(rev_dist, 6),
@@ -1054,8 +1069,8 @@ def _compute_pair_distance(
         components["pre_trend_slope"] = _unsigned_round(slope_dist, 6)
         reasons.append("pre_trend_aligned" if slope_dist <= 0.2 else "pre_trend_gap")
 
-    if degraded:
-        reasons.append("degraded_unknown_event")
+    if degraded_reason:
+        reasons.append(degraded_reason)
     return (
         _unsigned_round(total, 6),
         _unsigned_round(rev_dist, 6),
@@ -1124,7 +1139,11 @@ def match_controls_with_diagnostics(campaign: AdCampaign) -> ControlMatchingResu
         if exclusion_reasons:
             excluded_info[cid] = (tuple(sorted(set(exclusion_reasons))), profile.confounding_events)
             continue
-        if profile.unknown_event:
+        if profile.confounding_events or profile.explicit_confounded or profile.pre_interventions:
+            # Only the revenue baseline keeps such a store, and never as clean.
+            eligible_tier[cid] = 1
+            eligible_event_status[cid] = "confounded"
+        elif profile.unknown_event:
             eligible_tier[cid] = 1
             eligible_event_status[cid] = "unknown"
         else:
@@ -1148,9 +1167,17 @@ def match_controls_with_diagnostics(campaign: AdCampaign) -> ControlMatchingResu
                 t_profile,
                 c_profile,
                 use_context=use_context,
-                degraded=degraded,
+                degraded_reason=(
+                    f"degraded_{eligible_event_status[cid]}_event" if degraded else None
+                ),
             )
-            uncertainty = ("unknown_event_context",) if degraded else ()
+            uncertainty = (
+                ("confounded_event_context",)
+                if eligible_event_status[cid] == "confounded"
+                else ("unknown_event_context",)
+                if degraded
+                else ()
+            )
             eligibility = "degraded" if degraded else "clean"
             candidate_pairs.append(
                 (
@@ -1238,7 +1265,10 @@ def match_controls_with_diagnostics(campaign: AdCampaign) -> ControlMatchingResu
             )
         else:
             unmatched_reasons = (
-                ("degraded_unknown_event", "not_selected_capacity_or_distance")
+                (
+                    f"degraded_{eligible_event_status[cid]}_event",
+                    "not_selected_capacity_or_distance",
+                )
                 if eligible_tier[cid] > 0
                 else ("not_selected_capacity_or_distance",)
             )
@@ -1305,6 +1335,17 @@ def match_controls_with_diagnostics(campaign: AdCampaign) -> ControlMatchingResu
         matching_mode=matching_mode,
         matching_window=matching_window,
         uncertainty_reasons=uncertainty_reasons,
+        treatment_flags={
+            tid: flags
+            for tid, profile in treatment_profiles.items()
+            if (
+                flags := (
+                    *(f"event:{event}" for event in profile.confounding_events),
+                    *(("event:confounded",) if profile.explicit_confounded else ()),
+                    *(("unknown_event_context",) if profile.unknown_event else ()),
+                )
+            )
+        },
     )
 
 
@@ -1660,36 +1701,21 @@ def run_incrementality(
             control_store_ids=control_store_ids,
         )
     )
-    existing_control_flags = {
-        finding.store_id: set(finding.intervention_ids)
-        for finding in contamination
-        if finding.role == "control"
-    }
+    # Pre-treatment flags cap the claim exactly like campaign-window overlap does.
+    flags_by_store = {(f.role, f.store_id): set(f.intervention_ids) for f in contamination}
+    for store_id, flags in matching.treatment_flags.items():
+        flags_by_store.setdefault(("treatment", store_id), set()).update(flags)
     for match in evaluable_matches:
-        if match.eligibility_status == "degraded" and match.uncertainty_reasons:
-            already = existing_control_flags.get(match.control_store_id, set())
-            missing = tuple(sorted(set(match.uncertainty_reasons) - already))
-            if missing:
-                if match.control_store_id in existing_control_flags:
-                    contamination = [
-                        ContaminationFinding(
-                            store_id=f.store_id,
-                            role=f.role,
-                            intervention_ids=tuple(sorted(set(f.intervention_ids) | set(missing))),
-                        )
-                        if f.role == "control" and f.store_id == match.control_store_id
-                        else f
-                        for f in contamination
-                    ]
-                else:
-                    contamination.append(
-                        ContaminationFinding(
-                            store_id=match.control_store_id,
-                            role="control",
-                            intervention_ids=missing,
-                        )
-                    )
-                    existing_control_flags[match.control_store_id] = set(missing)
+        if match.uncertainty_reasons:
+            flags_by_store.setdefault(("control", match.control_store_id), set()).update(
+                match.uncertainty_reasons
+            )
+    contamination = [
+        ContaminationFinding(store_id=store_id, role=role, intervention_ids=tuple(sorted(flags)))
+        for role, store_ids in (("treatment", treatment_store_ids), ("control", control_store_ids))
+        for store_id in dict.fromkeys(store_ids)
+        if (flags := flags_by_store.get((role, store_id)))
+    ]
 
     try:
         estimate = _estimate_incrementality(

@@ -8,7 +8,11 @@ from hashlib import sha256
 from typing import Any
 
 from modules.adlift.domain.campaign import CampaignUnavailable
-from modules.adlift.domain.incrementality import IncrementalityReport
+from modules.adlift.domain.incrementality import (
+    CONTEXTUAL_MATCHED_CONTROL_FIELDS,
+    CONTEXTUAL_MATCHING_REPORT_FIELDS,
+    IncrementalityReport,
+)
 from shared.audit.integrity import canonical_json
 
 
@@ -40,22 +44,8 @@ def matches_digest(value: Any, expected: str) -> bool:
 
 
 _STORE_RESULT_KEYS = frozenset({"store_results", "campaign_period_start", "campaign_period_end"})
-_CONTEXTUAL_MATCHING_REPORT_KEYS = frozenset({
-    "matching_mode",
-    "matching_window",
-    "effective_control_count",
-    "control_candidates",
-    "matching_balance",
-    "placebo_test",
-    "uncertainty_reasons",
-})
-_CONTEXTUAL_MATCHED_CONTROL_KEYS = frozenset({
-    "revenue_distance",
-    "eligibility_status",
-    "match_reasons",
-    "uncertainty_reasons",
-    "feature_distances",
-})
+_CONTEXTUAL_MATCHING_REPORT_KEYS = frozenset(CONTEXTUAL_MATCHING_REPORT_FIELDS)
+_CONTEXTUAL_MATCHED_CONTROL_KEYS = frozenset(CONTEXTUAL_MATCHED_CONTROL_FIELDS)
 
 
 def _strip_contextual_matching(payload: dict[str, Any]) -> dict[str, Any]:
@@ -68,11 +58,6 @@ def _strip_contextual_matching(payload: dict[str, Any]) -> dict[str, Any]:
             for item in matched
         ]
     return cleaned
-
-
-def is_pre_contextual_matching_report(report: IncrementalityReport) -> bool:
-    """True for pickled reports created before contextual matching fields existed."""
-    return "matching_window" not in report.__dict__
 
 
 def is_pre_contextual_matching_output(output: Any) -> bool:
@@ -94,7 +79,7 @@ def pre_store_result_content(report: IncrementalityReport) -> dict[str, Any] | N
     if report.store_results or report.campaign_period_start or report.campaign_period_end:
         return None
     payload = report.to_dict()
-    if is_pre_contextual_matching_report(report):
+    if report.predates_matching_diagnostics:
         payload = _strip_contextual_matching(payload)
     return {key: value for key, value in payload.items() if key not in _STORE_RESULT_KEYS}
 
@@ -102,7 +87,7 @@ def pre_store_result_content(report: IncrementalityReport) -> dict[str, Any] | N
 def report_canonical_content(report: IncrementalityReport) -> dict[str, Any]:
     """Return the exact serialized representation a report was originally digested with."""
     payload = report.to_dict()
-    if is_pre_contextual_matching_report(report):
+    if report.predates_matching_diagnostics:
         payload = _strip_contextual_matching(payload)
         if not (report.store_results or report.campaign_period_start or report.campaign_period_end):
             payload = {key: value for key, value in payload.items() if key not in _STORE_RESULT_KEYS}

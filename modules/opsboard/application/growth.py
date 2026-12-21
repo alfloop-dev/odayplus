@@ -325,7 +325,11 @@ def _resolve_and_verify_adlift_binding(
 
     intervention = None
     intervention_blocked = False
-    if intervention_workflow is not None and intervention_id:
+    if intervention_workflow is None and intervention_id:
+        # An identity nobody can check is refused, not skipped.
+        intervention_blocked = True
+        _add_mismatch("intervention_unverifiable")
+    elif intervention_id:
         candidate = intervention_workflow.get(intervention_id)
         if candidate is None:
             intervention_blocked = True
@@ -380,7 +384,10 @@ def _resolve_and_verify_adlift_binding(
     receipt_report: dict[str, Any] | None = None
     job_status: str | None = None
     job_blocked = False
-    if not intervention_blocked and job_queue is not None and resolved_job_id:
+    if job_queue is None and requested_job_id:
+        job_blocked = True
+        _add_mismatch("job_unverifiable")
+    elif not intervention_blocked and job_queue is not None and resolved_job_id:
         from shared.infrastructure.persistence.job_receipts import (
             JobReceiptIncompleteError,
             TenantScopedJobReceiptStore,
@@ -711,9 +718,12 @@ def enrich_action_with_adlift(
         adlift_payload["causalClaimAllowed"] = False
     elif report_dict is not None:
         control_ids = list(report_dict.get("control_store_ids") or ())
+        # A report or receipt saved before matching diagnostics existed never
+        # recorded control eligibility: its count and coverage stay unknown.
         eff_controls = report_dict.get("effective_control_count")
-        if eff_controls is None:
-            eff_controls = len(control_ids)
+        uncertainty = list(report_dict.get("uncertainty_reasons") or ())
+        if report_dict.get("matching_mode") is None:
+            uncertainty = list(dict.fromkeys((*uncertainty, "matching_diagnostics_unavailable")))
         placebo = report_dict.get("placebo_test")
         adlift_payload.update(
             {
@@ -721,7 +731,7 @@ def enrich_action_with_adlift(
                 "matchingMode": report_dict.get("matching_mode"),
                 "treatmentStoreIds": list(report_dict.get("treatment_store_ids") or ()),
                 "controlStoreIds": control_ids,
-                "effectiveControlCount": int(eff_controls),
+                "effectiveControlCount": eff_controls,
                 "preTrendStatus": report_dict.get("pre_trend_status"),
                 "placeboStatus": placebo.get("status") if isinstance(placebo, dict) else None,
                 "incrementalRevenue": report_dict.get("incremental_revenue"),
@@ -730,9 +740,11 @@ def enrich_action_with_adlift(
                 "iromi": report_dict.get("iromi"),
                 "evidenceLevel": report_dict.get("evidence_level"),
                 "evidenceAssessable": report_dict.get("evidence_assessable"),
-                "causalClaimAllowed": report_dict.get("causal_claim_allowed"),
+                "causalClaimAllowed": (
+                    report_dict.get("causal_claim_allowed") is True and not uncertainty
+                ),
                 "recommendation": report_dict.get("recommendation"),
-                "uncertaintyReasons": list(report_dict.get("uncertainty_reasons") or ()),
+                "uncertaintyReasons": uncertainty,
                 "matchingBalance": report_dict.get("matching_balance"),
                 "controlCandidates": list(report_dict.get("control_candidates") or ()),
                 "matchedControls": list(report_dict.get("matched_controls") or ()),
@@ -771,7 +783,7 @@ def _closeout_gate(action: dict[str, Any]) -> dict[str, Any]:
                 "requiredAction": "STRENGTHEN_EVIDENCE",
                 "reason": "尚未取得已保存的 AdLift 報表／工作收據，不可宣稱有效或結案。",
             }
-        if int(adlift.get("effectiveControlCount") or 0) <= 0:
+        if adlift.get("effectiveControlCount") == 0:
             return {
                 "outcome": "INCONCLUSIVE",
                 "canClose": False,
@@ -785,7 +797,7 @@ def _closeout_gate(action: dict[str, Any]) -> dict[str, Any]:
                 "requiredAction": "STRENGTHEN_EVIDENCE",
                 "reason": "對照情境存在未知事件不確定性，需補強證據，不可直接結案。",
             }
-        if adlift.get("causalClaimAllowed") is False or adlift.get("outcomeQualified") is False:
+        if adlift.get("causalClaimAllowed") is not True or adlift.get("outcomeQualified") is False:
             return {
                 "outcome": "INCONCLUSIVE",
                 "canClose": False,
@@ -2097,7 +2109,7 @@ class GrowthService:
         effective_evidence_level = rated_evidence_level
         if isinstance(adlift_info, dict) and (
             adlift_info.get("status") != "AVAILABLE"
-            or adlift_info.get("causalClaimAllowed") is False
+            or adlift_info.get("causalClaimAllowed") is not True
             or adlift_info.get("outcomeQualified") is False
         ):
             if adlift_info.get("status") == "AVAILABLE":
@@ -2125,7 +2137,7 @@ class GrowthService:
             action["evidenceLevel"] = effective_evidence_level.value
         elif isinstance(adlift_info, dict) and (
             adlift_info.get("status") != "AVAILABLE"
-            or adlift_info.get("causalClaimAllowed") is False
+            or adlift_info.get("causalClaimAllowed") is not True
             or adlift_info.get("outcomeQualified") is False
         ):
             action["evidenceLevel"] = None
