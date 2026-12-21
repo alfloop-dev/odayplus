@@ -27,10 +27,13 @@ CANONICAL_INVENTORY_VERSION = "candidate-site-view-v2"
 CANONICAL_SOURCE_CONTRACT = f"model_ready.candidate_site_view@{CANONICAL_INVENTORY_VERSION}"
 MATURITY_90D_DEFINITION = (
     "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL "
-    "AND realized_90d_net_revenue >= 0; effective_90d_days = "
-    "min(available 90d_days, m6_days, m12_days, store_age_days, "
-    "UTC observed_at date - opened_on calendar date); "
-    "at least one age/window bound is required; invalid supplied bounds or dates reject maturity"
+    "AND realized_90d_net_revenue >= 0 "
+    "AND (label_maturity_time IS NOT PROVIDED OR label_maturity_time <= observed_at); "
+    "effective_90d_days = min(available 90d_days, label_covered_days, m6_days, m12_days, "
+    "store_age_days, UTC observed_at date - opened_on calendar date); "
+    "at least one explicit observation window bound (90d_days, label_covered_days, m6_days, or m12_days) "
+    "is required (store_age_days or opened_on alone never proves a complete 90d window); "
+    "invalid or contradictory bounds, dates, or label_maturity_time reject maturity"
 )
 
 
@@ -379,6 +382,22 @@ def _to_utc_date(val: Any) -> date | None:
     return None
 
 
+def _to_utc_datetime(val: Any) -> datetime | None:
+    """Convert a timezone-aware datetime or ISO-8601 string to a UTC datetime."""
+    if isinstance(val, _DATETIME_TYPE):
+        return val.astimezone(UTC) if val.tzinfo is not None else None
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = _DATETIME_TYPE.fromisoformat(stripped.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else None
+    return None
+
+
 def _is_missing_opened_on(val: Any) -> bool:
     """Return True when opened_on is absent or canonical empty-string missing."""
     return val is None or (isinstance(val, str) and val == "")
@@ -450,9 +469,16 @@ def _build_canonical_manifest_record(
     # when a different bound caps maturity (or when all bounds are invalid).
     age_evidence = {
         key: _canonical_age_evidence_value(r[key])
-        for key in ("90d_days", "m6_days", "m12_days", "store_age_days")
+        for key in ("90d_days", "label_covered_days", "m6_days", "m12_days", "store_age_days")
         if key in r
     }
+    if "label_maturity_time" in r:
+        maturity_dt = _to_utc_datetime(r["label_maturity_time"])
+        age_evidence["label_maturity_time"] = (
+            maturity_dt.isoformat().replace("+00:00", "Z")
+            if maturity_dt is not None
+            else _canonical_age_evidence_value(r["label_maturity_time"])
+        )
     return [identity, eligible, opened_on, m6_days, m12_days, m6_cov, m12_cov, r90, rm6, rm12, pred, p10, p90, fmt, age_evidence]
 
 
@@ -892,16 +918,11 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
             )
 
         executable_query = (
-            "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, "
-            "c.realized_90d_net_revenue, c.realized_180d_net_revenue, c.realized_365d_net_revenue, "
-            "(CURRENT_DATE - c.opened_on)::integer AS store_age_days, "
-            "p.prediction_as_of, p.model_version, p.horizon_code, p.predicted_revenue, "
-            "p.p10, p.p90, p.p50, p.dataset_snapshot_id, p.artifact_lineage_id "
-            "FROM model_ready.candidate_site_view c "
-            "LEFT JOIN model_ready.sitescore_predictions p "
-            "ON (c.entity_id = p.entity_id OR c.store_id = p.store_id) "
-            "AND c.opened_on = p.prediction_as_of "
-            "AND p.model_version = 'candidate-site-view-v2';"
+            "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, "
+            "c.is_training_eligible, c.realized_90d_net_revenue, "
+            "c.label_maturity_time, c.label_horizon_days, "
+            "c.data_quality_score, c.exclusion_reason "
+            "FROM model_ready.candidate_site_view c;"
         )
         return {
             "handback_required": not self.is_gate2_passed,
@@ -972,6 +993,8 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
                     "opened_on",
                     "store_age_days",
                     "90d_days",
+                    "label_covered_days",
+                    "label_maturity_time",
                     "realized_90d_net_revenue",
                     "m6_maturity_definition",
                     "m12_maturity_definition",
@@ -1194,35 +1217,57 @@ def evaluate_sitescore_opening_outcome_benchmark(
     eligible_count = sum(1 for r in records if _is_strictly_eligible(r))
 
     ref_date: date | None
+    ref_dt: datetime | None
     observed_at_iso: str | None = None
     if isinstance(observed_at, str):
         observed_at_iso = observed_at
         ref_date = _to_utc_date(observed_at)
+        ref_dt = _to_utc_datetime(observed_at)
     elif isinstance(observed_at, _DATETIME_TYPE):
         observed_at_iso = observed_at.isoformat().replace("+00:00", "Z")
         ref_date = _to_utc_date(observed_at)
+        ref_dt = _to_utc_datetime(observed_at)
     elif observed_at is None:
         now = datetime.now(UTC)
         ref_date = now.date()
+        ref_dt = now
         observed_at_iso = now.isoformat().replace("+00:00", "Z")
     else:
         # An explicitly invalid as_of must not silently become today's date.
         ref_date = None
+        ref_dt = None
 
     def get_days_elapsed(r: dict[str, Any], key: str) -> int | None:
         # A reported window can limit observation time but cannot extend store age.
         if ref_date is None:
             return None
         bounds: list[int] = []
-        # A complete longer-horizon window also supplies observation evidence
-        # for 90d. Any shorter supplied window must still cap that evidence.
-        window_fields = ("90d_days", "m6_days", "m12_days") if key == "90d_days" else (key,)
-        for field_name in (*window_fields, "store_age_days"):
-            value = r.get(field_name)
-            if value is not None:
-                if not isinstance(value, (int, float)) or not _is_finite_float(value):
+        if key == "90d_days":
+            # A complete longer-horizon window also supplies observation evidence
+            # for 90d. Store age or opened_on alone never proves a complete 90d window.
+            window_fields = ("90d_days", "label_covered_days", "m6_days", "m12_days")
+            has_window_evidence = False
+            for field_name in window_fields:
+                value = r.get(field_name)
+                if value is not None:
+                    if not isinstance(value, (int, float)) or not _is_finite_float(value):
+                        return None
+                    bounds.append(int(value))
+                    has_window_evidence = True
+            if not has_window_evidence:
+                return None
+            store_age = r.get("store_age_days")
+            if store_age is not None:
+                if not isinstance(store_age, (int, float)) or not _is_finite_float(store_age):
                     return None
-                bounds.append(int(value))
+                bounds.append(int(store_age))
+        else:
+            for field_name in (key, "store_age_days"):
+                value = r.get(field_name)
+                if value is not None:
+                    if not isinstance(value, (int, float)) or not _is_finite_float(value):
+                        return None
+                    bounds.append(int(value))
         opened = r.get("opened_on")
         if not _is_missing_opened_on(opened):
             opened_date = _to_calendar_date(opened)
@@ -1231,12 +1276,35 @@ def evaluate_sitescore_opening_outcome_benchmark(
             bounds.append((ref_date - opened_date).days)
         return min(bounds, default=None)
 
-    # Build the sole mature cohort only after validating observation date, store
-    # age and any explicit 90d window. Missing outcomes are never imputed as zero.
+    def _is_label_maturity_satisfied(r: dict[str, Any]) -> bool:
+        if "label_maturity_time" not in r:
+            return True
+        maturity_dt = _to_utc_datetime(r["label_maturity_time"])
+        if maturity_dt is None or ref_dt is None:
+            return False
+        if maturity_dt > ref_dt:
+            return False
+        opened = r.get("opened_on")
+        if not _is_missing_opened_on(opened):
+            opened_date = _to_calendar_date(opened)
+            if opened_date is None:
+                return False
+            min_possible_maturity = (
+                datetime(opened_date.year, opened_date.month, opened_date.day, tzinfo=UTC)
+                + timedelta(days=90)
+            )
+            if maturity_dt < min_possible_maturity:
+                return False
+        return True
+
+    # Build the sole mature cohort only after validating observation date, label
+    # maturity cutoff, store age and explicit 90d window evidence. Missing outcomes
+    # are never imputed as zero.
     mature_records = [
         r for r in records
         if _is_strictly_eligible(r)
         and _is_valid_realized_outcome(r.get("realized_90d_net_revenue"))
+        and _is_label_maturity_satisfied(r)
         and (days := get_days_elapsed(r, "90d_days")) is not None
         and days >= 90
     ]
@@ -2563,6 +2631,7 @@ def verify_sitescore_gate2_receipt(
                 "authoritative_source_identity", "query_id", "dataset_snapshot_hash",
                 "artifact_lineage_id", "evidence_owner", "source_freshness_timestamp",
                 "maturity_definition", "opened_on", "store_age_days", "90d_days",
+                "label_covered_days", "label_maturity_time",
                 "realized_90d_net_revenue", "m6_maturity_definition", "m12_maturity_definition", "realized_180d_net_revenue",
                 "realized_365d_net_revenue", "observed_count", "eligible_count",
                 "m6_mature_count", "m12_mature_count", "matched_prediction_count",

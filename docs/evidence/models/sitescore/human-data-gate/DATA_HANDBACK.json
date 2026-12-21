@@ -5,7 +5,9 @@
   "phase": "P1 Human Data Gate",
   "class": "human_gate",
   "generated_at": "2026-08-03",
-  "depends_on": ["ODP-PLAN-SITESCORE-OUTCOME-001"],
+  "depends_on": [
+    "ODP-PLAN-SITESCORE-OUTCOME-001"
+  ],
   "paired_engineering_task": "ODP-PLAN-SITESCORE-PREDICTION-SOURCE-001",
   "dual_receipt_required": true,
   "target_artifacts": [
@@ -38,14 +40,14 @@
     "artifact_lineage_id": null,
     "source_receipt": "docs/evidence/models/sitescore_gate2_receipt.json",
     "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
-    "handback_hash": "f623b555b211d9fe6c9bc8e2e08acc1205dacba58690eb8db3ff2d8cd2705445"
+    "handback_hash": "f9467561339ae189d5b2acc0607264571d9de8079cd98dac52ac7ae45bcd6014"
   },
   "discovery_contract": {
     "discovery_query_id": "sitescore_opening_outcome_discovery_query_v1",
     "discovery_source_identity": "model_ready.candidate_site_view",
     "eligibility_definition": "is_training_eligible IS True or eligible IS True",
-    "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0; effective_90d_days = min(available 90d_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one age/window bound is required; invalid supplied bounds or dates reject maturity",
-    "discovery_inventory_query": "SELECT entity_id, store_id, target_format_code, opened_on, is_training_eligible, realized_90d_net_revenue, (CURRENT_DATE - opened_on)::integer AS store_age_days FROM model_ready.candidate_site_view;"
+    "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR label_maturity_time <= observed_at); effective_90d_days = min(available 90d_days, label_covered_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one explicit observation window bound (90d_days, label_covered_days, m6_days, or m12_days) is required (store_age_days or opened_on alone never proves a complete 90d window); invalid or contradictory bounds, dates, or label_maturity_time reject maturity",
+    "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.label_maturity_time, c.label_horizon_days, c.data_quality_score, c.exclusion_reason FROM model_ready.candidate_site_view c;"
   },
   "acceptance_criteria": {
     "min_eligible_mature_outcomes": 200,
@@ -54,7 +56,12 @@
     "requires_m6_outcomes": true,
     "requires_m12_outcomes": true,
     "requires_interval_bounds": true,
-    "requires_join_keys": ["entity_id", "store_id", "target_format_code", "opened_on"],
+    "requires_join_keys": [
+      "entity_id",
+      "store_id",
+      "target_format_code",
+      "opened_on"
+    ],
     "requires_dataset_hash": true,
     "requires_mature_population_digest": true,
     "requires_named_owner": true,

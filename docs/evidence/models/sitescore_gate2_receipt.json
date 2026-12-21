@@ -1,6 +1,6 @@
 {
   "artifact_hashes": {
-    "handback_hash": "f623b555b211d9fe6c9bc8e2e08acc1205dacba58690eb8db3ff2d8cd2705445",
+    "handback_hash": "f9467561339ae189d5b2acc0607264571d9de8079cd98dac52ac7ae45bcd6014",
     "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
     "prediction_receipt_hash": "UNVERIFIED"
   },
@@ -32,7 +32,7 @@
       "backfill_owner": "Human/Ops",
       "backfill_receipt_required": true,
       "backfill_task_id": "ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001",
-      "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.realized_180d_net_revenue, c.realized_365d_net_revenue, (CURRENT_DATE - c.opened_on)::integer AS store_age_days, p.prediction_as_of, p.model_version, p.horizon_code, p.predicted_revenue, p.p10, p.p90, p.p50, p.dataset_snapshot_id, p.artifact_lineage_id FROM model_ready.candidate_site_view c LEFT JOIN model_ready.sitescore_predictions p ON (c.entity_id = p.entity_id OR c.store_id = p.store_id) AND c.opened_on = p.prediction_as_of AND p.model_version = 'candidate-site-view-v2';",
+      "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.label_maturity_time, c.label_horizon_days, c.data_quality_score, c.exclusion_reason FROM model_ready.candidate_site_view c;",
       "eligible_count": 0,
       "governed_disabled": true,
       "handback_action": "Provide authoritative outcome backfill receipt (ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001) and prediction-source receipt (ODP-PLAN-SITESCORE-PREDICTION-SOURCE-001) with true M6/M12 realized net revenue, interval bounds, and lineage.",
@@ -54,7 +54,7 @@
       "observed_count": 0,
       "outcome_backfill_contract": {
         "dataset_snapshot_hash": "UNVERIFIED",
-        "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.realized_180d_net_revenue, c.realized_365d_net_revenue, (CURRENT_DATE - c.opened_on)::integer AS store_age_days, p.prediction_as_of, p.model_version, p.horizon_code, p.predicted_revenue, p.p10, p.p90, p.p50, p.dataset_snapshot_id, p.artifact_lineage_id FROM model_ready.candidate_site_view c LEFT JOIN model_ready.sitescore_predictions p ON (c.entity_id = p.entity_id OR c.store_id = p.store_id) AND c.opened_on = p.prediction_as_of AND p.model_version = 'candidate-site-view-v2';",
+        "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.label_maturity_time, c.label_horizon_days, c.data_quality_score, c.exclusion_reason FROM model_ready.candidate_site_view c;",
         "discovery_query_id": "sitescore_opening_outcome_discovery_query_v1",
         "discovery_source_identity": "model_ready.candidate_site_view",
         "eligibility_definition": "is_training_eligible IS True or eligible IS True",
@@ -71,7 +71,7 @@
         "matched_prediction_count": 0,
         "mature_count": 0,
         "mature_population_digest": "UNAVAILABLE",
-        "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0; effective_90d_days = min(available 90d_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one age/window bound is required; invalid supplied bounds or dates reject maturity",
+        "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR label_maturity_time <= observed_at); effective_90d_days = min(available 90d_days, label_covered_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one explicit observation window bound (90d_days, label_covered_days, m6_days, or m12_days) is required (store_age_days or opened_on alone never proves a complete 90d window); invalid or contradictory bounds, dates, or label_maturity_time reject maturity",
         "note": "Store age (store_age_days) and 90-day discovery inventory are preconditions/discovery only; they are not M6/M12 outcome evidence. ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001 must supply realized_180d_net_revenue and realized_365d_net_revenue.",
         "observed_count": 0,
         "owner": "Human/Ops",
@@ -90,6 +90,8 @@
           "opened_on",
           "store_age_days",
           "90d_days",
+          "label_covered_days",
+          "label_maturity_time",
           "realized_90d_net_revenue",
           "m6_maturity_definition",
           "m12_maturity_definition",
@@ -175,7 +177,7 @@
     "backfill_owner": "Human/Ops",
     "backfill_receipt_required": true,
     "backfill_task_id": "ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001",
-    "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.realized_180d_net_revenue, c.realized_365d_net_revenue, (CURRENT_DATE - c.opened_on)::integer AS store_age_days, p.prediction_as_of, p.model_version, p.horizon_code, p.predicted_revenue, p.p10, p.p90, p.p50, p.dataset_snapshot_id, p.artifact_lineage_id FROM model_ready.candidate_site_view c LEFT JOIN model_ready.sitescore_predictions p ON (c.entity_id = p.entity_id OR c.store_id = p.store_id) AND c.opened_on = p.prediction_as_of AND p.model_version = 'candidate-site-view-v2';",
+    "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.label_maturity_time, c.label_horizon_days, c.data_quality_score, c.exclusion_reason FROM model_ready.candidate_site_view c;",
     "eligible_count": 0,
     "governed_disabled": true,
     "handback_action": "Provide authoritative outcome backfill receipt (ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001) and prediction-source receipt (ODP-PLAN-SITESCORE-PREDICTION-SOURCE-001) with true M6/M12 realized net revenue, interval bounds, and lineage.",
@@ -197,7 +199,7 @@
     "observed_count": 0,
     "outcome_backfill_contract": {
       "dataset_snapshot_hash": "UNVERIFIED",
-      "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.realized_180d_net_revenue, c.realized_365d_net_revenue, (CURRENT_DATE - c.opened_on)::integer AS store_age_days, p.prediction_as_of, p.model_version, p.horizon_code, p.predicted_revenue, p.p10, p.p90, p.p50, p.dataset_snapshot_id, p.artifact_lineage_id FROM model_ready.candidate_site_view c LEFT JOIN model_ready.sitescore_predictions p ON (c.entity_id = p.entity_id OR c.store_id = p.store_id) AND c.opened_on = p.prediction_as_of AND p.model_version = 'candidate-site-view-v2';",
+      "discovery_inventory_query": "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, c.realized_90d_net_revenue, c.label_maturity_time, c.label_horizon_days, c.data_quality_score, c.exclusion_reason FROM model_ready.candidate_site_view c;",
       "discovery_query_id": "sitescore_opening_outcome_discovery_query_v1",
       "discovery_source_identity": "model_ready.candidate_site_view",
       "eligibility_definition": "is_training_eligible IS True or eligible IS True",
@@ -214,7 +216,7 @@
       "matched_prediction_count": 0,
       "mature_count": 0,
       "mature_population_digest": "UNAVAILABLE",
-      "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0; effective_90d_days = min(available 90d_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one age/window bound is required; invalid supplied bounds or dates reject maturity",
+      "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR label_maturity_time <= observed_at); effective_90d_days = min(available 90d_days, label_covered_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one explicit observation window bound (90d_days, label_covered_days, m6_days, or m12_days) is required (store_age_days or opened_on alone never proves a complete 90d window); invalid or contradictory bounds, dates, or label_maturity_time reject maturity",
       "note": "Store age (store_age_days) and 90-day discovery inventory are preconditions/discovery only; they are not M6/M12 outcome evidence. ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001 must supply realized_180d_net_revenue and realized_365d_net_revenue.",
       "observed_count": 0,
       "owner": "Human/Ops",
@@ -233,6 +235,8 @@
         "opened_on",
         "store_age_days",
         "90d_days",
+        "label_covered_days",
+        "label_maturity_time",
         "realized_90d_net_revenue",
         "m6_maturity_definition",
         "m12_maturity_definition",
@@ -281,8 +285,8 @@
     "unmatched_mean_y": 0.0
   },
   "integrity": {
-    "content_sha256": "6533fc5b18dccefff41b8fb0ce30fd3cab6dae910c813669f9b3b0d2a71023a2",
-    "handback_hash": "f623b555b211d9fe6c9bc8e2e08acc1205dacba58690eb8db3ff2d8cd2705445",
+    "content_sha256": "bbd56cc1cefbb395ac7228f6d651ddfa0edd1b7bb06edbfc1883587de89558c5",
+    "handback_hash": "f9467561339ae189d5b2acc0607264571d9de8079cd98dac52ac7ae45bcd6014",
     "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
     "prediction_receipt_hash": "UNVERIFIED"
   },
