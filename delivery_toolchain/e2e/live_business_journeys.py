@@ -161,6 +161,7 @@ DENIED_STATUSES = frozenset({401, 403})
 #: because a tenant-isolated repository legitimately answers "not in your
 #: tenant" as "not found"; it is never accepted for the actor's own record.
 CROSS_TENANT_REFUSALS = frozenset({403, 404, 422})
+CROSS_TENANT_EXPORT_REFUSALS = frozenset({403, 404})
 AUTH_PATHS = frozenset({"/login", "/auth/logout", "/auth/session"})
 #: The platform user-administration surface. A business actor must be refused
 #: here; an account served it holds platform administration grants and may
@@ -6862,6 +6863,10 @@ class JourneyRunner:
                         fsrc["source_digest"]
                     ):
                         history_errors.append("foreign source source_digest must be 64 lowercase hex")
+                    fp_start = _parse_iso_datetime(fsrc.get("period_start"))
+                    fp_end = _parse_iso_datetime(fsrc.get("period_end"))
+                    if fp_start is None or fp_end is None or fp_start > fp_end:
+                        history_errors.append("foreign source period_start/period_end invalid")
             home_ledger_count = ledger_payload.get("tenant_retained_count")
             home_ledger_digest = ledger_payload.get("tenant_retained_digest")
             home_ledger_coverage = ledger_payload.get("observer_coverage")
@@ -6938,6 +6943,8 @@ class JourneyRunner:
                 "decision_id": fsrc_row["decision_id"],
                 "decision_version": fsrc_row["decision_version"],
                 "candidate_id": fsrc_row["candidate_id"],
+                "period_start": fsrc_row["period_start"],
+                "period_end": fsrc_row["period_end"],
                 "source_digest": fsrc_row["source_digest"],
                 "ledger_correlation_id": foreign_ledger_corr,
                 "tenant_retained_count": foreign_ledger_count,
@@ -7999,21 +8006,72 @@ class JourneyRunner:
             return True
         home_decision_id = self.scope.records.get("evidence_decision_id")
         foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
-        probe_step = Step(
-            name=export_step.name,
-            method=export_step.method,
-            path=export_step.path,
-            actor="exporter",
-            body_from=export_step.body_from,
-            body_overrides={"decisionId": "{foreign.evidence_decision_id}"},
-            idempotent=True,
+        before_home = _as_dict(self.result.captured.get("exporter_read"))
+        before_foreign = _as_dict(self.result.captured.get("foreign_exporter_read"))
+        foreign_version = before_foreign.get("decision_version")
+        foreign_period_start = before_foreign.get("period_start")
+        foreign_period_end = before_foreign.get("period_end")
+        probe_body = copy.deepcopy(
+            _as_dict(_as_dict(self.scope.writes.get(export_step.body_from)).get("body"))
         )
-        response, cross_corr = self.send(
-            probe_step, actor="exporter", label="cross-tenant-export"
+        probe_body["decisionId"] = foreign_decision_id
+        probe_body["expectedDecisionVersion"] = foreign_version
+        probe_body["dateFrom"] = foreign_period_start
+        probe_body["dateTo"] = foreign_period_end
+        probe_body.pop("expectedDocumentSha256", None)
+        probe_body_problems = _governance_export_body_problems(
+            probe_body, expected_decision_id=foreign_decision_id
         )
+        fp_start = _parse_iso_datetime(foreign_period_start)
+        fp_end = _parse_iso_datetime(foreign_period_end)
+        probe_from = _parse_governance_window_bound(
+            probe_body.get("dateFrom"), end_of_day=False
+        )
+        probe_to = _parse_governance_window_bound(
+            probe_body.get("dateTo"), end_of_day=True
+        )
+        window_ok = (
+            fp_start is not None
+            and fp_end is not None
+            and probe_from is not None
+            and probe_to is not None
+            and probe_from <= fp_start <= fp_end <= probe_to
+        )
+        if probe_body_problems or not window_ok or "expectedDocumentSha256" in probe_body:
+            preflight_reasons = list(probe_body_problems)
+            if not window_ok:
+                preflight_reasons.append("foreign source period must lie within probe window")
+            if "expectedDocumentSha256" in probe_body:
+                preflight_reasons.append("probe body must not include expectedDocumentSha256")
+            self.result.negative_probes["cross_tenant_export_denied"] = False
+            return self.result.check(
+                False,
+                "negative:cross_tenant_export_denied",
+                "invalid foreign export probe selection: " + "; ".join(preflight_reasons),
+                "tenant-isolation",
+            )
+        cross_corr = self._correlation("cross-tenant-export")
         self.result.correlation_ids["cross_tenant_export_denied"] = cross_corr
+        probe_headers = {
+            "accept": "application/json",
+            "content-type": "application/json",
+            "x-correlation-id": cross_corr,
+            "idempotency-key": f"idem-{cross_corr}",
+            "origin": self.origin,
+            "cookie": _cookie_header(self.cookies.get("exporter", {})),
+        }
+        op_role = self.spec.operator_role_for("exporter")
+        if op_role:
+            probe_headers["x-operator-role"] = op_role
+        response = self.http.request(
+            export_step.method,
+            render(export_step.path, self.variables(), quote=True),
+            headers=probe_headers,
+            body=probe_body,
+            worker_trigger=export_step.worker_trigger,
+        )
         reasons: list[str] = []
-        refused = not response.failed and response.status in CROSS_TENANT_REFUSALS
+        refused = not response.failed and response.status in CROSS_TENANT_EXPORT_REFUSALS
         if not refused:
             reasons.append(f"status={response.status}")
         leaked = not response.failed and self._export_response_leaks_artifact(response.payload)
@@ -8027,8 +8085,6 @@ class JourneyRunner:
             label="cross-tenant",
         )
         reasons.extend(cross_audit_reasons)
-        before_home = _as_dict(self.result.captured.get("exporter_read"))
-        before_foreign = _as_dict(self.result.captured.get("foreign_exporter_read"))
         home_ledger, home_ledger_reasons = self._verify_retained_ledger_state(
             cross_corr,
             observer_slot="exporter",
@@ -8188,6 +8244,10 @@ class JourneyRunner:
         self.result.captured["cross_tenant_export_denied"] = {
             **base_proof,
             "decision_id": foreign_decision_id,
+            "expected_decision_version": foreign_version,
+            "date_from": probe_body["dateFrom"],
+            "date_to": probe_body["dateTo"],
+            "has_expected_document_sha256": "expectedDocumentSha256" in probe_body,
             "status": response.status,
             "exporter_exports_status": exports_resp.status,
             "exporter_exports_count": len(exports_rows) if _object_rows(exports_rows) else None,
@@ -8232,7 +8292,7 @@ class JourneyRunner:
         return self.result.check(
             ok,
             "negative:cross_tenant_export_denied",
-            f"status={response.status} (expected 403/404/422) exportsUnchanged={unchanged and foreign_unchanged and op_unchanged and foreign_op_unchanged}"
+            f"status={response.status} (expected 403/404) exportsUnchanged={unchanged and foreign_unchanged and op_unchanged and foreign_op_unchanged}"
             + (f" reasons={'; '.join(reasons)}" if reasons else ""),
             "tenant-isolation",
         )
@@ -11653,6 +11713,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         rb_home_ledger = _as_dict(exporter_readback.get("home_ledger"))
         rb_foreign_ledger = _as_dict(exporter_readback.get("foreign_ledger"))
         rb_foreign_audit = _as_dict(exporter_readback.get("foreign_audit"))
+        foreign_period_start = _parse_iso_datetime(foreign_exporter_read.get("period_start"))
+        foreign_period_end = _parse_iso_datetime(foreign_exporter_read.get("period_end"))
         exporter_views_ok = (
             _object_rows(before_exports)
             and _object_rows(after_exports)
@@ -11687,6 +11749,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             == foreign_exporter_grant.get("correlation_id")
             and _nonempty_str(foreign_exporter_read.get("sources_correlation_id"))
             and foreign_exporter_read.get("decision_id") == foreign_decision_id
+            and type(foreign_exporter_read.get("decision_version")) is int
+            and foreign_exporter_read["decision_version"] >= 1
+            and foreign_period_start is not None
+            and foreign_period_end is not None
+            and foreign_period_start <= foreign_period_end
             and isinstance(foreign_exporter_read.get("source_digest"), str)
             and bool(HEX64_PATTERN.fullmatch(foreign_exporter_read["source_digest"]))
             and _nonempty_str(foreign_exporter_read.get("ledger_correlation_id"))
@@ -12511,13 +12578,38 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         cross_home_ledger = _as_dict(cross_proof.get("home_ledger"))
         cross_foreign_audit = _as_dict(cross_proof.get("foreign_audit"))
         cross_foreign_ledger = _as_dict(cross_proof.get("foreign_ledger"))
+        cross_fp_start = _parse_iso_datetime(foreign_exporter_read.get("period_start"))
+        cross_fp_end = _parse_iso_datetime(foreign_exporter_read.get("period_end"))
+        cross_date_from = cross_proof.get("date_from")
+        cross_date_to = cross_proof.get("date_to")
+        cross_from_bound = (
+            _parse_governance_window_bound(cross_date_from, end_of_day=False)
+            if _nonempty_str(cross_date_from) and cross_date_from == cross_date_from.strip()
+            else None
+        )
+        cross_to_bound = (
+            _parse_governance_window_bound(cross_date_to, end_of_day=True)
+            if _nonempty_str(cross_date_to) and cross_date_to == cross_date_to.strip()
+            else None
+        )
         cross_refusal_ok = (
             _nonempty_str(cross_corr_val)
             and cross_corr_val not in write_corr_set
             and cross_proof.get("correlation_id") == cross_corr_val
-            and cross_proof.get("status") in CROSS_TENANT_REFUSALS
+            and cross_proof.get("status") in CROSS_TENANT_EXPORT_REFUSALS
             and _nonempty_str(foreign_decision_id)
             and cross_proof.get("decision_id") == foreign_decision_id
+            and type(foreign_exporter_read.get("decision_version")) is int
+            and foreign_exporter_read["decision_version"] >= 1
+            and type(cross_proof.get("expected_decision_version")) is int
+            and cross_proof.get("expected_decision_version")
+            == foreign_exporter_read.get("decision_version")
+            and cross_proof.get("has_expected_document_sha256") is False
+            and cross_fp_start is not None
+            and cross_fp_end is not None
+            and cross_from_bound is not None
+            and cross_to_bound is not None
+            and cross_from_bound <= cross_fp_start <= cross_fp_end <= cross_to_bound
             and _nonempty_str(cross_proof.get("authorization_event_id"))
             and cross_proof.get("authorization_outcome") in {"allow", "deny"}
             and decision_authorizes(

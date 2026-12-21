@@ -4472,7 +4472,10 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
 
 
 def _build_offline_canonical_governance_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    foreign_distinct_period_and_version: bool = False,
 ) -> dict[str, Any]:
     """Build real offline canonical SQLite + LocalWORM Governance & Audit Export app."""
     from datetime import UTC, datetime, timedelta
@@ -4544,7 +4547,13 @@ def _build_offline_canonical_governance_app(
     evidence_store = DurableEvidenceBundleStore(engine, worm_sink=sink)
     queue = DurableJobQueue(engine)
 
-    def _seed_tenant_canonical_decision(tenant_id: str, suffix: str) -> dict[str, Any]:
+    def _seed_tenant_canonical_decision(
+        tenant_id: str,
+        suffix: str,
+        *,
+        shift_days: int = 0,
+        extra_revision_round: bool = False,
+    ) -> dict[str, Any]:
         tenant_store = TenantScopedDocumentStore(doc_store, tenant_id)
         scores = DurableSiteScoreRepository(tenant_store)
         decisions = DurableDecisionStore(tenant_store)
@@ -4613,29 +4622,60 @@ def _build_offline_canonical_governance_app(
             audit_delivery_factory=lambda tenant: DurableAuditDelivery(engine, tenant, queue, sink),
         )
         frozen = scores.save_report(sample_report)
-        opened = workflow.open_decision(
-            frozen,
-            created_by=f"offline-maker-{suffix}",
-            tenant_id=tenant_id,
-            correlation_id=f"offline-open-cid-{suffix}",
-            verified_creator=True,
-        )
-        workflow.submit_for_review(
-            opened.decision_id,
-            submitted_by=f"offline-maker-{suffix}",
-            correlation_id=f"offline-submit-cid-{suffix}",
-            submission_summary=f"Offline canonical review submission {suffix}",
-            verified_submitter=True,
-        )
-        outcome = workflow.decide(
-            opened.decision_id,
-            action=DecisionAction.REJECT,
-            actor=f"offline-reviewer-{suffix}",
-            reason=f"Offline canonical decision for audit evidence export proof {suffix}",
-            correlation_id=f"offline-decide-cid-{suffix}",
-            network_action="REJECT",
-            actor_role_id="siteReviewer",
-        )
+        from shared.audit import events as _audit_events_mod
+        from shared.workflow import sitescore as _wf_mod
+
+        class _ShiftedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                base = datetime.now(tz) if tz is not None else datetime.now(UTC)
+                return base + timedelta(days=shift_days)
+
+        with monkeypatch.context() as clock_patch:
+            if shift_days:
+                clock_patch.setattr(_wf_mod, "datetime", _ShiftedDateTime)
+                clock_patch.setattr(_audit_events_mod, "datetime", _ShiftedDateTime)
+            opened = workflow.open_decision(
+                frozen,
+                created_by=f"offline-maker-{suffix}",
+                tenant_id=tenant_id,
+                correlation_id=f"offline-open-cid-{suffix}",
+                verified_creator=True,
+            )
+            workflow.submit_for_review(
+                opened.decision_id,
+                submitted_by=f"offline-maker-{suffix}",
+                correlation_id=f"offline-submit-cid-{suffix}",
+                submission_summary=f"Offline canonical review submission {suffix}",
+                verified_submitter=True,
+            )
+            if extra_revision_round:
+                workflow.decide(
+                    opened.decision_id,
+                    action=DecisionAction.REQUEST_REVISION,
+                    actor=f"offline-reviewer-{suffix}",
+                    reason=f"Offline revision round {suffix}",
+                    correlation_id=f"offline-revise-cid-{suffix}",
+                    network_action="RETURN",
+                    required_data=("offline-supporting-evidence",),
+                    actor_role_id="siteReviewer",
+                )
+                workflow.submit_for_review(
+                    opened.decision_id,
+                    submitted_by=f"offline-maker-{suffix}",
+                    correlation_id=f"offline-resubmit-cid-{suffix}",
+                    submission_summary=f"Offline resubmission {suffix}",
+                    verified_submitter=True,
+                )
+            outcome = workflow.decide(
+                opened.decision_id,
+                action=DecisionAction.REJECT,
+                actor=f"offline-reviewer-{suffix}",
+                reason=f"Offline canonical decision for audit evidence export proof {suffix}",
+                correlation_id=f"offline-decide-cid-{suffix}",
+                network_action="REJECT",
+                actor_role_id="siteReviewer",
+            )
         source = SiteScoreCanonicalEvidenceResolver(
             decisions=decisions,
             reports=scores,
@@ -4668,7 +4708,12 @@ def _build_offline_canonical_governance_app(
         }
 
     home_ctx = _seed_tenant_canonical_decision(TENANT, "7001")
-    foreign_ctx = _seed_tenant_canonical_decision(FOREIGN_TENANT, "9001")
+    foreign_ctx = _seed_tenant_canonical_decision(
+        FOREIGN_TENANT,
+        "9001",
+        shift_days=-30 if foreign_distinct_period_and_version else 0,
+        extra_revision_round=foreign_distinct_period_and_version,
+    )
     delivery = home_ctx["delivery"]
     # Create one pending local governance approval for the decision step.
     pending_approval = {
@@ -6087,10 +6132,16 @@ def test_ledger_observer_coverage_helper_parity(monkeypatch: pytest.MonkeyPatch)
             sample
         ), sample
 
-    # Prove runtime delegation to evidence_general_read for both runner helpers.
+    # Prove runtime delegation to evidence_general_read for both runner helpers
+    # and that ledger_observer_coverage_problems delegates to contract_problems.
     calls: list[tuple[str, Any, Any]] = []
+    orig_contract = egr.ledger_observer_coverage_contract_problems
     orig_problems = egr.ledger_observer_coverage_problems
     orig_complete = egr.ledger_observer_coverage_complete
+
+    def spy_contract(coverage: Any, *, label: str = "ledger") -> list[str]:
+        calls.append(("contract", coverage, label))
+        return orig_contract(coverage, label=label)
 
     def spy_problems(coverage: Any, *, label: str = "ledger") -> list[str]:
         calls.append(("problems", coverage, label))
@@ -6100,15 +6151,224 @@ def test_ledger_observer_coverage_helper_parity(monkeypatch: pytest.MonkeyPatch)
         calls.append(("complete", coverage, None))
         return orig_complete(coverage)
 
+    monkeypatch.setattr(egr, "ledger_observer_coverage_contract_problems", spy_contract)
     monkeypatch.setattr(egr, "ledger_observer_coverage_problems", spy_problems)
     monkeypatch.setattr(egr, "ledger_observer_coverage_complete", spy_complete)
     assert bj._ledger_observer_coverage_problems(valid, label="probe") == []
     assert bj._ledger_observer_coverage_complete(valid) is True
     assert calls == [
         ("problems", valid, "probe"),
+        ("contract", valid, "probe"),
         ("complete", valid, None),
         ("problems", valid, "ledger"),
+        ("contract", valid, "ledger"),
     ]
+
+
+def test_canonical_offline_cross_tenant_probe_uses_valid_foreign_selection_and_rejects_422(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+    from datetime import UTC, datetime, timedelta
+
+    env_parts = _build_offline_canonical_governance_app(
+        tmp_path, monkeypatch, foreign_distinct_period_and_version=True
+    )
+    try:
+        client = env_parts["client"]
+        gov_service = env_parts["gov_service"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        pending_approval = env_parts["pending_approval"]
+        token_for = env_parts["token_for"]
+
+        assert foreign_decision_obj.version != decision_obj.version
+        assert foreign_decision_obj.version > decision_obj.version
+
+        home_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+        )
+        foreign_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+        )
+        assert home_sources.status_code == 200
+        assert foreign_sources.status_code == 200
+        home_src = home_sources.json()["sources"][0]
+        foreign_src = foreign_sources.json()["sources"][0]
+        assert home_src["decision_id"] == decision_obj.decision_id
+        assert foreign_src["decision_id"] == foreign_decision_obj.decision_id
+        assert foreign_src["decision_version"] == foreign_decision_obj.version
+
+        # Home export window covers ONLY home's source period, disjoint from foreign's period.
+        home_from = (
+            datetime.fromisoformat(home_src["period_start"]) - timedelta(days=1)
+        ).astimezone(UTC).isoformat()
+        home_to = (
+            datetime.fromisoformat(home_src["period_end"]) + timedelta(days=1)
+        ).astimezone(UTC).isoformat()
+        assert foreign_src["period_end"] < home_from
+
+        # Obtain home's real preview SHA-256 precondition so the probe must strip it.
+        home_preview = client.post(
+            "/api/v1/audit/evidence/preview",
+            headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+            json={
+                "decision_id": decision_obj.decision_id,
+                "expected_decision_version": decision_obj.version,
+                "sections": ["decision_log", "audit"],
+                "reason": "Offline distinct foreign selection test",
+                "from_time": home_from,
+                "to_time": home_to,
+                "format": "json",
+            },
+        )
+        assert home_preview.status_code == 200
+        home_doc_sha = home_preview.json()["artifact_sha256"]
+
+        def _make_web(*, force_cross_422: bool = False) -> BusinessWeb:
+            class _CrossWeb(BusinessWeb):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.governance = gov_service.snapshot()
+                    self.captured_cross_body: dict[str, Any] | None = None
+                    self.captured_cross_status: int | None = None
+
+                def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+                    bare = urllib.parse.urlsplit(path).path
+                    if (
+                        bare.startswith("/api/v1/operator/governance/")
+                        or bare.startswith("/api/v1/audit/evidence/")
+                        or bare == "/api/v1/audit/events"
+                    ):
+                        headers = {
+                            str(k).lower(): str(v)
+                            for k, v in dict(kwargs.get("headers") or {}).items()
+                        }
+                        cookie = headers.get("cookie", "")
+                        actor = (
+                            cookie.split("odp_session=sess-", 1)[1]
+                            if "odp_session=sess-" in cookie
+                            else ""
+                        )
+                        if actor:
+                            req_headers = {
+                                "authorization": f"Bearer {token_for(actor)}",
+                                "x-correlation-id": headers.get("x-correlation-id", "offline"),
+                            }
+                            if headers.get("x-operator-role"):
+                                req_headers["x-operator-role"] = headers["x-operator-role"]
+                            if headers.get("idempotency-key"):
+                                req_headers["idempotency-key"] = headers["idempotency-key"]
+                            real = client.request(
+                                method,
+                                path,
+                                json=kwargs.get("body") if method == "POST" else None,
+                                headers=req_headers,
+                            )
+                            is_cross = (
+                                method == "POST"
+                                and bare.endswith("/operator/governance/evidence-package")
+                                and actor == "governance.auditor"
+                                and (kwargs.get("body") or {}).get("decisionId")
+                                == foreign_decision_obj.decision_id
+                            )
+                            if is_cross:
+                                self.captured_cross_body = dict(kwargs.get("body") or {})
+                                self.captured_cross_status = real.status_code
+                                if force_cross_422:
+                                    return Resp(
+                                        422, {"detail": "CANONICAL_EVIDENCE_PERIOD_DENIED"}
+                                    )
+                            try:
+                                resp_payload = real.json()
+                            except Exception:
+                                resp_payload = {"detail": real.text}
+                            return Resp(real.status_code, resp_payload)
+                    return super().request(method, path, **kwargs)
+
+            return _CrossWeb()
+
+        scope = scope_document()
+        entry = scope["journeys"]["governance"]
+        entry["actors"]["exporter"] = "governance.auditor"
+        entry["account_ids"]["exporter"] = account_id("governance.auditor")
+        entry["records"]["approval_id"] = pending_approval["id"]
+        entry["records"]["evidence_decision_id"] = decision_obj.decision_id
+        entry["foreign_records"]["evidence_decision_id"] = foreign_decision_obj.decision_id
+        entry["writes"]["decision"] = {
+            "action": "approve",
+            "body": {"action": "approve", "reason": "Offline scoped approval"},
+        }
+        entry["writes"]["export_evidence_package"] = {
+            "action": "export",
+            "body": {
+                "dateFrom": home_from,
+                "dateTo": home_to,
+                "modules": ["SiteScore"],
+                "contents": ["Decision Log", "Audit Trail"],
+                "format": "json",
+                "decisionId": decision_obj.decision_id,
+                "expectedDecisionVersion": decision_obj.version,
+                "reason": "Offline distinct foreign selection test",
+                "expectedDocumentSha256": home_doc_sha,
+            },
+        }
+        env = credential_env()
+        exp_prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+        env[f"{exp_prefix}_USERNAME"] = "governance.auditor"
+        env[f"{exp_prefix}_PASSWORD"] = password_for("governance.auditor")
+
+        web_ok = _make_web(force_cross_422=False)
+        receipt_ok, _, _ = run(web=web_ok, scope=scope, environ=env, selection=["governance"])
+        gov_ok = receipt_ok["journeys"]["governance"]
+        assert gov_ok["status"] == "PASSED", gov_ok["first_failure"]
+        assert gov_ok["negative_probes"]["cross_tenant_export_denied"] is True
+        assert web_ok.captured_cross_status == 404
+        assert web_ok.captured_cross_body is not None
+        assert web_ok.captured_cross_body["decisionId"] == foreign_decision_obj.decision_id
+        assert web_ok.captured_cross_body["expectedDecisionVersion"] == foreign_decision_obj.version
+        assert web_ok.captured_cross_body["expectedDecisionVersion"] != decision_obj.version
+        assert web_ok.captured_cross_body["dateFrom"] == foreign_src["period_start"]
+        assert web_ok.captured_cross_body["dateTo"] == foreign_src["period_end"]
+        assert "expectedDocumentSha256" not in web_ok.captured_cross_body
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], gov_ok) == []
+
+        # Prove the exact probe body is valid for the foreign tenant's own source.
+        foreign_preview_body = bj._audit_export_body_from_operator(
+            web_ok.captured_cross_body, decision_id=foreign_decision_obj.decision_id
+        )
+        foreign_preview = client.post(
+            "/api/v1/audit/evidence/preview",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+            json=foreign_preview_body,
+        )
+        assert foreign_preview.status_code == 200
+
+        # Generic 422 (e.g. CANONICAL_EVIDENCE_PERIOD_DENIED) with allow audit must FAIL.
+        pending_approval_2 = {
+            "id": "GOV-APR-4002",
+            "module": "Store Ops",
+            "title": "Second pending governance approval",
+            "status": "pending",
+            "entityRef": "ISS-2",
+        }
+        gov_service._state["approvals"].append(pending_approval_2)
+        scope_422 = copy.deepcopy(scope)
+        scope_422["journeys"]["governance"]["records"]["approval_id"] = "GOV-APR-4002"
+        web_422 = _make_web(force_cross_422=True)
+        receipt_422, _, _ = run(web=web_422, scope=scope_422, environ=env, selection=["governance"])
+        gov_422 = receipt_422["journeys"]["governance"]
+        assert gov_422["status"] == "FAILED"
+        assert blockers(receipt_422, "governance") == {
+            "negative:cross_tenant_export_denied": "tenant-isolation"
+        }
+        assert gov_422["negative_probes"]["cross_tenant_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], gov_422)
+    finally:
+        env_parts["engine"].close()
 
 
 @pytest.mark.parametrize("probe", ["canonical_403", "cross_404"])

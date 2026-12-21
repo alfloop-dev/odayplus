@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+from modules.opsboard.application.network_reviews import NetworkReviewConflict
 from modules.opsboard.audit.application.evidence_general_admission import SUPPORTED_CLASSIFICATION
 from modules.opsboard.audit.application.evidence_general_formats import render_general_document
 from modules.opsboard.audit.application.evidence_general_retention import (
@@ -140,35 +141,15 @@ def ledger_observer_coverage_contract_problems(
 
 
 def ledger_observer_coverage_problems(coverage: Any, *, label: str = "ledger") -> list[str]:
-    """Validate that a ledger ``observer_coverage`` block proves full coverage."""
-    if not isinstance(coverage, Mapping):
-        return [f"{label}:observer_coverage_missing"]
-    keys = set(coverage.keys())
-    if keys != LEDGER_OBSERVER_COVERAGE_KEYS:
-        return [f"{label}:observer_coverage_keys_invalid"]
-    problems: list[str] = []
-    effective = coverage.get("effective_classification")
-    if (
-        not isinstance(effective, str)
-        or effective not in DataClassification.__members__
-        or DataClassification[effective] < REQUIRED_FULL_LEDGER_CLASSIFICATION
-    ):
+    """Validate that a ledger ``observer_coverage`` block satisfies the contract and proves full coverage."""
+    problems = ledger_observer_coverage_contract_problems(coverage, label=label)
+    if problems:
+        return problems
+    if not coverage["covers_all_classifications"]:
         problems.append(f"{label}:observer_classification_insufficient")
-    if coverage.get("required_classification") != REQUIRED_FULL_LEDGER_CLASSIFICATION.name:
-        problems.append(f"{label}:observer_required_classification_invalid")
-    covers_class = coverage.get("covers_all_classifications")
-    if type(covers_class) is not bool or covers_class is not True:
-        problems.append(f"{label}:observer_classification_coverage_incomplete")
-    if coverage.get("candidate_scope") != "tenant_wide":
+    if not coverage["covers_all_candidates"]:
         problems.append(f"{label}:observer_candidate_scope_restricted")
-    restricted_axes = coverage.get("restricted_candidate_axes")
-    if not isinstance(restricted_axes, list) or restricted_axes != []:
-        problems.append(f"{label}:observer_candidate_axes_restricted")
-    covers_candidates = coverage.get("covers_all_candidates")
-    if type(covers_candidates) is not bool or covers_candidates is not True:
-        problems.append(f"{label}:observer_candidate_coverage_incomplete")
-    complete = coverage.get("complete")
-    if type(complete) is not bool or complete is not True:
+    if not coverage["complete"]:
         problems.append(f"{label}:observer_coverage_incomplete")
     return problems
 
@@ -619,6 +600,12 @@ class GeneralSiteScoreRetainedReader:
                         "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
                     ) from exc
                 return False
+            except SiteScoreEvidenceUnavailable as exc:
+                if not unrestricted_candidates and isinstance(
+                    exc.__cause__, NetworkReviewConflict
+                ):
+                    return False
+                raise
             return True
 
         return unrestricted_candidates

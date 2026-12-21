@@ -945,3 +945,104 @@ def test_canonical_evidence_ledger_http_hides_restricted_indeterminate_and_valid
     assert "other-owned-tenant" not in full_resp.text
     assert conflict_id not in full_resp.text
     assert blank_id not in full_resp.text
+
+
+@pytest.mark.parametrize("broken_target", ["missing_listing", "missing_address"])
+def test_canonical_evidence_ledger_http_hides_restricted_relationship_conflict_oracle(
+    case, tmp_path, monkeypatch, broken_target
+):
+    from uuid import uuid4
+
+    from shared.audit.persistence import RetainedEvidence
+
+    client, parts, body, mapping = client_parts(case, tmp_path, monkeypatch)
+    service, delivery, actor, _selection, _sink = parts
+    created = client.post(
+        "/audit/evidence/export",
+        json=body,
+        headers={"x-correlation-id": "corr-http-rel-base"},
+    )
+    assert created.status_code == 201
+    home_record = delivery.evidence_store.get(created.json()["export_id"])
+
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+        "store_ids": ["not-this-candidate"],
+    }
+    before_scoped = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-rel-conflict"}
+    )
+    assert before_scoped.status_code == 200
+    assert before_scoped.json()["observer_coverage"]["complete"] is False
+
+    now = datetime.now(UTC)
+    export_id = f"evd-http-rel-{uuid4().hex[:8]}"
+    checksum = sha256_hex({"export_id": export_id})
+    delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=export_id,
+            program_id=home_record.program_id,
+            purpose="confidential export on broken-relationship candidate",
+            requested_by="other.privileged.subject",
+            audit_event_id="",
+            bundle_checksum=checksum,
+            data_classification="confidential",
+            sensitive=False,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-http-rel-conflict",
+            bundle={
+                "identity_boundary": {
+                    "tenant_id": actor.tenant_id,
+                    "subject_id": "other.privileged.subject",
+                },
+                "bundle_checksum": checksum,
+            },
+        )
+    )
+
+    listing_repo = (
+        service.admission.source_owner.review_owner._candidate_workflow_service._listing_repository
+    )
+    target_attr = "get_listing" if broken_target == "missing_listing" else "get_address"
+    orig_fn = getattr(listing_repo, target_attr)
+    monkeypatch.setattr(listing_repo, target_attr, lambda _id: None)
+
+    # Candidate-scope-restricted observer receives 200 incomplete unchanged (no 503 oracle).
+    after_scoped = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-rel-conflict"}
+    )
+    assert after_scoped.status_code == 200
+    assert after_scoped.json() == before_scoped.json()
+
+    # Full tenant-wide HIGHLY_RESTRICTED observer still gets 503.
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+    }
+    full_resp = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-rel-conflict"}
+    )
+    assert full_resp.status_code == 503
+    assert "CANONICAL_EVIDENCE_OWNER_BINDING_REQUIRED" in full_resp.text
+
+    # Runtime unavailability still returns 503 even for a candidate-scope-restricted observer.
+    monkeypatch.setattr(listing_repo, target_attr, orig_fn)
+    monkeypatch.setattr(
+        service.admission.source_owner.review_owner, "_candidate_workflow_service", None
+    )
+    mapping[actor.subject_id]["scope"] = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+        "store_ids": ["not-this-candidate"],
+    }
+    unavailable_resp = client.get(
+        "/audit/evidence/ledger", params={"correlation_id": "corr-http-rel-conflict"}
+    )
+    assert unavailable_resp.status_code == 503
+    assert "CANONICAL_EVIDENCE_OWNER_BINDING_REQUIRED" in unavailable_resp.text

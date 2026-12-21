@@ -8972,6 +8972,11 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "cross_refusal_foreign_audit_status_403",
         "cross_refusal_foreign_exports_status_403",
         "cross_refusal_foreign_operator_packages_status_403",
+        "cross_refusal_status_422",
+        "cross_refusal_version_mismatch",
+        "cross_refusal_period_outside_foreign",
+        "cross_refusal_has_doc_sha256_true",
+        "foreign_exporter_read_period_missing",
         "exporter_readback_home_ledger_count_mismatch",
         "exporter_readback_foreign_ledger_digest_changed",
         "operator_packages_status_403",
@@ -9104,6 +9109,17 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["cross_tenant_export_denied"]["foreign_exports_status"] = 403
     elif fault == "cross_refusal_foreign_operator_packages_status_403":
         gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages_status"] = 403
+    elif fault == "cross_refusal_status_422":
+        gov["captured"]["cross_tenant_export_denied"]["status"] = 422
+    elif fault == "cross_refusal_version_mismatch":
+        gov["captured"]["cross_tenant_export_denied"]["expected_decision_version"] = 999
+    elif fault == "cross_refusal_period_outside_foreign":
+        gov["captured"]["cross_tenant_export_denied"]["date_from"] = "2026-07-01T00:00:00+00:00"
+        gov["captured"]["cross_tenant_export_denied"]["date_to"] = "2026-07-02T00:00:00+00:00"
+    elif fault == "cross_refusal_has_doc_sha256_true":
+        gov["captured"]["cross_tenant_export_denied"]["has_expected_document_sha256"] = True
+    elif fault == "foreign_exporter_read_period_missing":
+        gov["captured"]["foreign_exporter_read"].pop("period_start")
     elif fault == "exporter_readback_home_ledger_count_mismatch":
         gov["captured"]["exporter_readback"]["home_ledger"]["tenant_retained_count"] = 99
     elif fault == "exporter_readback_foreign_ledger_digest_changed":

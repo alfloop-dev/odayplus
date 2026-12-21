@@ -979,3 +979,166 @@ def test_ledger_observer_coverage_shares_single_owner_and_hides_restricted_indet
         SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
     ):
         reader.tenant_retained_ledger(full_actor, correlation_id="corr-hidden-indeterminate")
+
+
+def test_ledger_observer_coverage_problems_delegates_to_contract_owner(monkeypatch):
+    from modules.opsboard.audit.application import evidence_general_read as egr
+
+    valid_incomplete = {
+        "effective_classification": "CONFIDENTIAL",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": False,
+        "candidate_scope": "restricted",
+        "restricted_candidate_axes": ["store_ids"],
+        "covers_all_candidates": False,
+        "complete": False,
+    }
+    valid_complete = {
+        "effective_classification": "HIGHLY_RESTRICTED",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": True,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": True,
+    }
+    assert egr.ledger_observer_coverage_contract_problems(valid_incomplete) == []
+    assert egr.ledger_observer_coverage_problems(valid_incomplete, label="obs") == [
+        "obs:observer_classification_insufficient",
+        "obs:observer_candidate_scope_restricted",
+        "obs:observer_coverage_incomplete",
+    ]
+    assert egr.ledger_observer_coverage_problems(valid_complete, label="obs") == []
+
+    calls: list[tuple[object, str]] = []
+    orig_contract = egr.ledger_observer_coverage_contract_problems
+
+    def spy_contract(coverage, *, label="ledger"):
+        calls.append((coverage, label))
+        return orig_contract(coverage, label=label)
+
+    monkeypatch.setattr(egr, "ledger_observer_coverage_contract_problems", spy_contract)
+    bad = {**valid_complete, "complete": False}
+    assert egr.ledger_observer_coverage_problems(bad, label="spy-check") == [
+        "spy-check:observer_coverage_complete_inconsistent"
+    ]
+    assert calls == [(bad, "spy-check")]
+
+
+def test_restricted_ledger_observer_hides_candidate_relationship_conflict_oracle(
+    case, tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from shared.audit.integrity import canonical_json, sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    service, delivery, actor, _request, _sink = parts
+    now = datetime.now(UTC)
+
+    restricted_actor = replace(
+        actor,
+        scope=replace(
+            actor.scope,
+            clearance=DataClassification.HIGHLY_RESTRICTED,
+            store_ids=frozenset({"not-this-candidate"}),
+        ),
+    )
+    full_actor = replace(
+        actor, scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    before_restricted = reader.tenant_retained_ledger(
+        restricted_actor, correlation_id="corr-broken-rel"
+    )
+    assert before_restricted["observer_coverage"]["complete"] is False
+
+    # Inject a confidential tenant export and an indeterminate export bound to the same
+    # candidate, then break the candidate's listing relationship so authorize_native_report_candidate
+    # raises NetworkReviewConflict before candidate ABAC.
+    for idx, (purpose, bundle_body) in enumerate(
+        (
+            (
+                "tenant export with broken candidate relationship",
+                {
+                    "identity_boundary": {
+                        "tenant_id": actor.tenant_id,
+                        "subject_id": "governance.lead",
+                    }
+                },
+            ),
+            (
+                "indeterminate export with broken candidate relationship",
+                {
+                    "identity_boundary": {
+                        "tenant_id": "other-owned-tenant",
+                        "subject_id": "governance.lead",
+                    },
+                    "export_governance": {
+                        "identity_boundary": "http-principal:"
+                        + canonical_json(
+                            {"subject_id": "governance.lead", "tenant_id": actor.tenant_id}
+                        )
+                    },
+                },
+            ),
+        )
+    ):
+        checksum = sha256_hex({"kind": f"broken-rel-{idx}"})
+        delivery.evidence_store.save(
+            RetainedEvidence(
+                export_id=f"evd-broken-rel-{idx}-{uuid4().hex[:8]}",
+                program_id=record.program_id,
+                purpose=purpose,
+                requested_by="governance.lead",
+                audit_event_id="",
+                bundle_checksum=checksum,
+                data_classification="confidential",
+                sensitive=False,
+                export_scope="decision_log",
+                retention_class="confidential_5y",
+                retain_until=now + timedelta(days=365),
+                generated_at=now,
+                period_start=now - timedelta(days=1),
+                period_end=now,
+                correlation_id="corr-broken-rel",
+                bundle={**bundle_body, "bundle_checksum": checksum},
+            )
+        )
+
+    listing_repo = service.admission.source_owner.review_owner._candidate_workflow_service._listing_repository
+    orig_get_listing = listing_repo.get_listing
+    monkeypatch.setattr(listing_repo, "get_listing", lambda _listing_id: None)
+
+    # Candidate-scope-restricted observer must see 200 incomplete unchanged (no 503 oracle).
+    after_restricted = reader.tenant_retained_ledger(
+        restricted_actor, correlation_id="corr-broken-rel"
+    )
+    assert after_restricted == before_restricted
+
+    # Full candidate-scope observer must still fail closed.
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_OWNER_BINDING_REQUIRED"
+    ):
+        reader.tenant_retained_ledger(full_actor, correlation_id="corr-broken-rel")
+
+    # Single-export read keeps canonical candidate relationship failure closed.
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_OWNER_BINDING_REQUIRED"
+    ):
+        reader.content(actor, record.export_id, correlation_id="corr-broken-rel-read")
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_OWNER_BINDING_REQUIRED"
+    ):
+        reader.history(actor)
+
+    # Restore listing, then trigger runtime unavailability: even restricted observer fails closed.
+    monkeypatch.setattr(listing_repo, "get_listing", orig_get_listing)
+    monkeypatch.setattr(
+        service.admission.source_owner.review_owner, "_candidate_workflow_service", None
+    )
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_OWNER_BINDING_REQUIRED"
+    ):
+        reader.tenant_retained_ledger(restricted_actor, correlation_id="corr-broken-rel")
