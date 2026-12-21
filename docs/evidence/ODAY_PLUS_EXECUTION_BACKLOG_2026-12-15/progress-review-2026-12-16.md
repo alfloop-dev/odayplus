@@ -1,5 +1,7 @@
 # ODay Plus 專案進度與剩餘工作複查
 
+> **12/20交付註記（歷史快照）：** 以下為12/16固定基準。原清理#1963與NetPlan#1931、角色#1982/#1985已有後續合併；SSR/Growth與治理匯出另有#1996–#1999候選。最新狀態、分級驗收及修正工作見 [12/20報告](progress-review-2026-12-20.md)，不把舊狀態當現在未完成項。
+
 日期：**2026-12-16，Asia/Taipei**。
 產品查核基準：[dev 72da41adccb6](https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784)。
 外部資料平台基準：[dev e6a4c59ec83d](https://github.com/alfloop-dev/oday-data-platform/tree/e6a4c59ec83d6bf840a4021768b8d27d29ae814d)。

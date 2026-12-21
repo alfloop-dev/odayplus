@@ -42,9 +42,21 @@ REQUIRED_VISUAL_ROUTES = {
     "/operator?ws=govern",
     "/intake/:intakeId",
 }
+# Per apps/web/features/operator/network/networkUrlState.ts (NETWORK_TAB_ALIASES),
+# tab=listings aliases directly to tab=radar, so both routes render the exact
+# same UI surface and legitimately produce identical pixels at the same viewport.
+ALIASED_VISUAL_ROUTE_GROUPS = (
+    frozenset({"/operator?ws=network&tab=radar", "/operator?ws=network&tab=listings"}),
+)
 DATA_DEPENDENT_VISUAL_ROUTES = {"/intake/:intakeId"}
 VALID_ACCEPTANCE_TIERS = {"tier0", "tier1", "tier2"}
 NON_PRODUCTION_TIERS = {"tier0", "tier1"}
+
+
+def _routes_are_same_surface_alias(route_a, route_b):
+    return route_a != route_b and any(
+        route_a in group and route_b in group for group in ALIASED_VISUAL_ROUTE_GROUPS
+    )
 CANONICAL_LABEL_IMPLEMENTATIONS = {
     # Package 10's combined reference dialog is intentionally implemented as
     # two focused command dialogs in the canonical runtime.
@@ -222,8 +234,8 @@ def validate_remote_visual_approval(path, *, expected_release_sha, tier="tier2")
         ]
     seen_pairs = set()
     seen_paths = set()
-    seen_hashes = set()
-    seen_pixels = set()
+    seen_hashes = {}
+    seen_pixels = {}
     evidence_root = path.parent.resolve()
     for index, screenshot in enumerate(screenshots):
         label = f"remote visual screenshots[{index}]"
@@ -258,9 +270,13 @@ def validate_remote_visual_approval(path, *, expected_release_sha, tier="tier2")
                 continue
             if screenshot.get("sha256") != actual_hash:
                 errors.append(f"{label} screenshot sha256 mismatch")
-            if actual_hash in seen_hashes:
+            prior_hash_slots = seen_hashes.setdefault(actual_hash, [])
+            if any(
+                not (prev_viewport == viewport and _routes_are_same_surface_alias(prev_route, route))
+                for prev_route, prev_viewport in prior_hash_slots
+            ):
                 errors.append(f"{label} reuses screenshot content")
-            seen_hashes.add(actual_hash)
+            prior_hash_slots.append(pair)
             with image_path.open("rb") as source:
                 with Image.open(source) as image:
                     if image.format != "PNG" or image.width != viewport:
@@ -278,9 +294,13 @@ def validate_remote_visual_approval(path, *, expected_release_sha, tier="tier2")
                 # Normalize color modes so palette/RGB/RGBA encodings of the
                 # same decoded screenshot cannot substitute for another slot.
                 pixels = (image.size, hashlib.sha256(image.convert("RGBA").tobytes()).digest())
-                if pixels in seen_pixels:
+                prior_pixel_slots = seen_pixels.setdefault(pixels, [])
+                if any(
+                    not (prev_viewport == viewport and _routes_are_same_surface_alias(prev_route, route))
+                    for prev_route, prev_viewport in prior_pixel_slots
+                ):
                     errors.append(f"{label} reuses screenshot pixels")
-                seen_pixels.add(pixels)
+                prior_pixel_slots.append(pair)
         except (OSError, ValueError, SyntaxError, RuntimeError, Image.DecompressionBombError) as exc:
             errors.append(f"{label} original screenshot is unreadable or invalid: {exc}")
     if seen_pairs != required_pairs:
