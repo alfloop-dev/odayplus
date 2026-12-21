@@ -2469,7 +2469,12 @@ def _task_has_active_non_worker_waiting_for(
     if allow_orchestrator and waiting_for == "Orchestrator":
         board = _board_snapshot_for_task_gates(config, task=task, status=status)
         task_id = str(task.get("id") or "").strip()
-        decision_ref = _normalized_event_ref(task_id, task.get("review_churn_decision_event"))
+        decision = task.get("review_churn_decision_event")
+        decision_ref = _normalized_event_ref(task_id, decision)
+        if isinstance(board, dict) and decision_ref is not None and isinstance(decision, dict) and decision.get("wait_origin") == "continuation_consume":
+            # The native consume transaction created this event-bound wait
+            # after releasing only its approved obligation, before handover.
+            return False
         if isinstance(board, dict) and decision_ref is not None and any(
             _record_matches_event_ref(record, decision_ref)
             and runtime_ai_status.canonical_agent_name(record.get(target)) == "Orchestrator"

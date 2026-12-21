@@ -2936,7 +2936,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                         self.assertEqual(board["handoffs"][0]["status"], ai_status.HANDOFF_SUPERSEDED)
 
     def test_human_owner_formal_finalize_handoff_merge_gate_and_done(self) -> None:
-        histories = [False, True, "rerecorded", "pin_corrected", "old_settled_duplicates", *(
+        histories = [False, True, "rerecorded", "pin_corrected", "old_settled_duplicates",
+                     "supervisor_rotated", "writer_rotated", "interleaved_rotated", *(
             dict(restored_approval=True, restore_via_start=start, delayed_restore_sync=delayed,
                  settlement_crosses_second=crossed, extra_progress=extra, restore_rounds=rounds)
             for start in (False, True) for delayed in (False, True) for crossed in (False, True)
@@ -2963,7 +2964,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 sha = task["review_submission"]["remote_sha"]
                 if legacy:
                     board, logs = legacy_finalize_receipt(**legacy) if isinstance(legacy, dict) else legacy_finalize_receipt(
-                        rerecord_roles=legacy == "rerecorded", optional_pin_correction=legacy == "pin_corrected")
+                        rerecord_roles=legacy == "rerecorded", optional_pin_correction=legacy == "pin_corrected",
+                        restored_approval=legacy in ("supervisor_rotated", "writer_rotated", "interleaved_rotated"))
                     if legacy == "old_settled_duplicates":
                         old = {"task_id": "REG-002", "from": "Claude", "to": "Human/Ops", "status": "done",
                                "message": "Previously resolved operations", "created_at": "2026-12-19T12:00:00Z",
@@ -2971,7 +2973,25 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         board["handoffs"][0:0] = [old, copy.deepcopy(old)]
                     board["agents"] = copy.deepcopy(self.state["agents"])
                     task = board["tasks"][0]
-                    (Path(directory) / "ai-activity-log.jsonl").write_text("".join(json.dumps(e) + "\n" for e in logs))
+                    log_file = Path(directory) / "ai-activity-log.jsonl"
+                    log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                    if legacy in ("supervisor_rotated", "writer_rotated", "interleaved_rotated"):
+                        log_file.write_text("")
+                        rotate_config = {"paths": {"activity_log": str(log_file), "activity_log_rotate_bytes": 1}}
+                        with (
+                            mock.patch.object(ai_status, "LOG_FILE", log_file),
+                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+                            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 2),
+                            mock.patch.object(ai_status.orchestrator_common, "ROOT", Path(directory)),
+                        ):
+                            for idx, entry in enumerate(logs):
+                                with log_file.open("a") as handle:
+                                    handle.write(json.dumps(entry) + "\n")
+                                if legacy == "writer_rotated" or (legacy == "interleaved_rotated" and idx % 2):
+                                    self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
+                                else:
+                                    ai_status.orchestrator_common._rotate_activity_log_if_needed(rotate_config, log_file)
+                                    log_file.touch()
                 with (
                     mock.patch.object(ai_status, "LOG_FILE", Path(directory) / "ai-activity-log.jsonl"),
                     mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
@@ -4608,7 +4628,7 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
             "review_churn_decision_event", "review_churn_supervisor_decision",
             "review_churn_reassigned_at_count", "review_churn_last_reassigned_at",
             "review_churn_previous_owner", "review_churn_epoch_failed_owners",
-            "review_churn_continuation_consumed_at",
+            "review_churn_continuation_consumed_at", "review_churn_continuation_consumed_by",
             "review_churn_escalated_at", "review_churn_escalated_at_count",
             "review_reopen_count", "last_review_reopen_at", "last_reopened_reason",
             "last_reopen_category", "last_reopened_at", "human_continuation_approval",

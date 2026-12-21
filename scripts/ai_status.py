@@ -6634,6 +6634,7 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         "review_churn_previous_owner",
         "review_churn_epoch_failed_owners",
         "review_churn_continuation_consumed_at",
+        "review_churn_continuation_consumed_by",
         "review_churn_escalated_at",
         "review_churn_escalated_at_count",
         "review_reopen_count",
@@ -11455,7 +11456,6 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
 
     timestamp = iso_now()
     superseded_audit: dict[str, Any] = {}
-    previous: dict[str, Any] = {}
     if task is None:
         validate_dependency_update(state, task_id, requested_dependencies)
         if archived_task_snapshot(task_id):
@@ -11526,26 +11526,6 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
                 ),
             }
         )
-    # A role difference is not adjudication. Only an explicit Orchestrator
-    # assignment records a decision on the currently handed event, using the
-    # same native note evidence and settlement path as an explicit bound note.
-    if actor == "Orchestrator" and previous and (
-        previous.get("owner") != owner or previous.get("reviewer") != reviewer
-    ):
-        handed_ref = _normalized_task_event_ref(task_id, task.get("review_churn_decision_event"))
-        if handed_ref is not None:
-            history = task.setdefault("note_history", [])
-            if not isinstance(history, list):
-                raise SystemExit("Invalid note_history; refusing to overwrite event evidence")
-            decision = task_command_event(
-                task, timestamp=timestamp, actor=actor, kind="note", message=log_entry["message"],
-                decided_event=_event_ref_to_dict(handed_ref),
-            )
-            history.append(deepcopy(decision))
-            _settle_orchestrator_decision_wait(
-                state, task, event=decision, timestamp=timestamp, actor=actor, bound_ref=handed_ref,
-            )
-            append_log(decision)
     append_log(log_entry)
     if requested_dependencies:
         append_log(
@@ -12198,7 +12178,9 @@ def _settle_orchestrator_decision_wait(
             and canonical_agent_name(handoff.get("to")) == "Orchestrator"
             and _record_matches_task_event_ref(handoff, decision_ref)
         ]
-        if not (matching_blockers or matching_handoffs):
+        if not (matching_blockers or matching_handoffs or (
+            was_waiting_orch and decision_event.get("wait_origin") == "continuation_consume"
+        )):
             return False
 
         resolution_ref = f"orchestrator_decision_note:{event['event_id']}:v{event['event_version']}"

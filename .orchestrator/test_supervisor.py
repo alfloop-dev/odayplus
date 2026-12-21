@@ -13575,7 +13575,13 @@ class WorkerReassignmentTests(unittest.TestCase):
             assigned = self._native("Antigravity", "assign", "EVENT-1", "Codex", "Claude")
             self.assertTrue(any(e.event_id == source["event_id"] for e in ai_status.task_undecided_decision_events(assigned["tasks"][0], state=assigned)))
             self.assertEqual(self._tick(config, state), [])
-            decided = self._native("Orchestrator", "assign", "EVENT-1", "Antigravity", "Claude")
+            reassigned = self._native("Orchestrator", "assign", "EVENT-1", "Antigravity", "Claude")
+            self.assertTrue(ai_status.task_undecided_decision_events(reassigned["tasks"][0], state=reassigned))
+            self.assertEqual(self._tick(config, state), [])
+            decided = self._native(
+                "Orchestrator", "note", "EVENT-1", "Original finding assessed and repair reassigned",
+                f"--event-id={source['event_id']}", f"--event-version={source['event_version']}",
+            )
             notes = decided["tasks"][0]["note_history"]
             self.assertEqual(notes[-1]["agent"], "Orchestrator")
             self.assertEqual(notes[-1]["decided_event"]["event_id"], source["event_id"])
@@ -23604,9 +23610,11 @@ class AutomaticRecoveryTests(unittest.TestCase):
                 self.config,
                 task,
                 {task["id"]: task},
+                status_snapshot=self._snapshot({task["id"]: task}),
             )
 
         self.assertTrue(changed)
+        self.assertIsNotNone(persist.call_args.kwargs["status_snapshot"])
         self.assertIn(persist.call_args.kwargs["new_reviewer"], {"Codex", "Claude"})
         self.assertNotEqual(persist.call_args.kwargs["new_reviewer"], "CodexCoordinator")
 
