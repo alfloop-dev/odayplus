@@ -106,7 +106,7 @@ _OBSERVED_WINDOW_FIELDS = ("90d_days", "label_covered_days", "m6_days", "m12_day
 _NOMINAL_WINDOW_FIELD = "label_horizon_days"
 MATURITY_90D_DEFINITION = (
     "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 "
-    "AND (label_maturity_time IS NOT PROVIDED OR (opened_on + 90d <= label_maturity_time <= observed_at)) "
+    "AND (label_maturity_time IS NOT PROVIDED OR (observed_at - observable_age_days + 90d <= label_maturity_time <= observed_at)) "
     "AND observable_age_days >= 90, where observable_age_days comes from opened_on (observed_at - opened_on) "
     "or store_age_days, at least one is required, and store_age_days must equal observed_at - opened_on when both are provided "
     "AND every provided window (90d_days, label_covered_days, label_horizon_days, m6_days, m12_days) "
@@ -658,21 +658,29 @@ _M6_HORIZON_CODES = ("M6", "180d")
 _M12_HORIZON_CODES = ("M12", "365d")
 
 
-def _fold_predictions_by_source_row(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return one row per source row, with each stored prediction assigned to its own horizon.
+def _source_row_key(r: Mapping[str, Any], idx: int) -> str:
+    """Identify the source row (one store outcome) that a predictions-join row repeats.
 
-    Rows of one store that differ only in prediction columns are the same source row, repeated by the
-    predictions join. Afterwards predicted_revenue and its interval are the 90d prediction and
+    Rows of one store that differ only in prediction columns are the same source row, repeated once per
+    prediction horizon by the predictions join.
+    """
+    source = {key: val for key, val in r.items() if key not in _ROW_PREDICTION_FIELDS}
+    key = json.dumps(source, sort_keys=True, default=repr)
+    # Without an identity there is nothing to say two equal rows are the same store.
+    return key if r.get("store_id") or r.get("entity_id") else f"{key}#{idx}"
+
+
+def _fold_predictions_by_source_row(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return one row per source row (see _source_row_key), each stored prediction on its own horizon.
+
+    Afterwards predicted_revenue and its interval are the 90d prediction and
     predicted_m6_revenue / predicted_m12_revenue the longer horizons. Two different predictions for one
     horizon leave it unmatched, because choosing one would depend on row order. The result is sorted by
     content, so no later step can depend on row order either.
     """
     groups: dict[str, list[dict[str, Any]]] = {}
     for idx, r in enumerate(records):
-        source = {key: val for key, val in r.items() if key not in _ROW_PREDICTION_FIELDS}
-        key = json.dumps(source, sort_keys=True, default=repr)
-        # Without an identity there is nothing to say two equal rows are the same store.
-        groups.setdefault(key if r["store_id"] or r["entity_id"] else f"{key}#{idx}", []).append(r)
+        groups.setdefault(_source_row_key(r, idx), []).append(r)
 
     def _only(values: list[Any]) -> Any:
         present = [val for val in values if val is not None]
@@ -1514,31 +1522,19 @@ def evaluate_sitescore_opening_outcome_benchmark(
             bounds.append((ref_date - opened_date).days)
         return min(bounds, default=None)
 
-    def _is_label_maturity_satisfied(r: dict[str, Any]) -> bool:
+    def _is_label_maturity_satisfied(r: dict[str, Any], store_age_days: int | float) -> bool:
         if "label_maturity_time" not in r:
             return True
         maturity_dt = _to_utc_datetime(r["label_maturity_time"])
-        if maturity_dt is None or ref_dt is None:
+        if maturity_dt is None or ref_date is None or ref_dt is None:
             return False
-        if maturity_dt > ref_dt:
-            return False
-        opened = r.get("opened_on")
-        if not _is_missing_opened_on(opened):
-            opened_date = _to_calendar_date(opened)
-            if opened_date is None:
-                return False
-            min_possible_maturity = (
-                datetime(opened_date.year, opened_date.month, opened_date.day, tzinfo=UTC)
-                + timedelta(days=90)
-            )
-            if maturity_dt < min_possible_maturity:
-                return False
-        return True
+        # The verified store age fixes the opening day whether it came from opened_on, store_age_days or
+        # both, so a label claiming to mature before day 90 contradicts it either way.
+        opened_dt = datetime(ref_date.year, ref_date.month, ref_date.day, tzinfo=UTC) - timedelta(days=store_age_days)
+        return opened_dt + timedelta(days=90) <= maturity_dt <= ref_dt
 
     def _has_valid_90d_maturity(r: dict[str, Any]) -> bool:
         if ref_date is None or ref_dt is None:
-            return False
-        if not _is_label_maturity_satisfied(r):
             return False
 
         ages: set[int | float] = set()
@@ -1562,6 +1558,8 @@ def evaluate_sitescore_opening_outcome_benchmark(
             return False
         observable_days = ages.pop()
         if observable_days < 90:
+            return False
+        if not _is_label_maturity_satisfied(r, observable_days):
             return False
 
         if r.get("90d_covered") not in (None, True):

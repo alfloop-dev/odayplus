@@ -1,6 +1,6 @@
 {
   "artifact_hashes": {
-    "handback_hash": "5fc06dc9a6d62a49a33ac0cbf802f7f4a8eecbd6bed020465f23af81073f63e2",
+    "handback_hash": "c03dab4089adb8b6fa9bdb59b56994f38ddb61caa4d78bf84db06f48688cbe5c",
     "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
     "prediction_receipt_hash": "UNVERIFIED"
   },
@@ -71,7 +71,7 @@
         "matched_prediction_count": 0,
         "mature_count": 0,
         "mature_population_digest": "UNAVAILABLE",
-        "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR (opened_on + 90d <= label_maturity_time <= observed_at)) AND observable_age_days >= 90, where observable_age_days comes from opened_on (observed_at - opened_on) or store_age_days, at least one is required, and store_age_days must equal observed_at - opened_on when both are provided AND every provided window (90d_days, label_covered_days, label_horizon_days, m6_days, m12_days) is a finite number in [90, observable_age_days] AND complete 90d observation window proven by: (90d_days or label_covered_days) OR (canonical view data_quality_score == 1.0 AND label_horizon_days AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') OR (m6_days >= min(180, observable_age_days) or m12_days >= min(365, observable_age_days), with neither m6_covered nor m12_covered set to False) AND 90d_covered is not False; store_age_days or opened_on alone never proves a complete 90d window, and a window alone never proves store age; each source row counts once and only a 90d prediction is matched to the 90d label; contradictory windows exceeding observable period, invalid bounds, dates, or label_maturity_time reject maturity",
+        "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR (observed_at - observable_age_days + 90d <= label_maturity_time <= observed_at)) AND observable_age_days >= 90, where observable_age_days comes from opened_on (observed_at - opened_on) or store_age_days, at least one is required, and store_age_days must equal observed_at - opened_on when both are provided AND every provided window (90d_days, label_covered_days, label_horizon_days, m6_days, m12_days) is a finite number in [90, observable_age_days] AND complete 90d observation window proven by: (90d_days or label_covered_days) OR (canonical view data_quality_score == 1.0 AND label_horizon_days AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') OR (m6_days >= min(180, observable_age_days) or m12_days >= min(365, observable_age_days), with neither m6_covered nor m12_covered set to False) AND 90d_covered is not False; store_age_days or opened_on alone never proves a complete 90d window, and a window alone never proves store age; each source row counts once and only a 90d prediction is matched to the 90d label; contradictory windows exceeding observable period, invalid bounds, dates, or label_maturity_time reject maturity",
         "note": "Store age (store_age_days) and 90-day discovery inventory are preconditions/discovery only; they are not M6/M12 outcome evidence. ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001 must supply realized_180d_net_revenue and realized_365d_net_revenue.",
         "observed_count": 0,
         "owner": "Human/Ops",
@@ -216,7 +216,7 @@
       "matched_prediction_count": 0,
       "mature_count": 0,
       "mature_population_digest": "UNAVAILABLE",
-      "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR (opened_on + 90d <= label_maturity_time <= observed_at)) AND observable_age_days >= 90, where observable_age_days comes from opened_on (observed_at - opened_on) or store_age_days, at least one is required, and store_age_days must equal observed_at - opened_on when both are provided AND every provided window (90d_days, label_covered_days, label_horizon_days, m6_days, m12_days) is a finite number in [90, observable_age_days] AND complete 90d observation window proven by: (90d_days or label_covered_days) OR (canonical view data_quality_score == 1.0 AND label_horizon_days AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') OR (m6_days >= min(180, observable_age_days) or m12_days >= min(365, observable_age_days), with neither m6_covered nor m12_covered set to False) AND 90d_covered is not False; store_age_days or opened_on alone never proves a complete 90d window, and a window alone never proves store age; each source row counts once and only a 90d prediction is matched to the 90d label; contradictory windows exceeding observable period, invalid bounds, dates, or label_maturity_time reject maturity",
+      "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 AND (label_maturity_time IS NOT PROVIDED OR (observed_at - observable_age_days + 90d <= label_maturity_time <= observed_at)) AND observable_age_days >= 90, where observable_age_days comes from opened_on (observed_at - opened_on) or store_age_days, at least one is required, and store_age_days must equal observed_at - opened_on when both are provided AND every provided window (90d_days, label_covered_days, label_horizon_days, m6_days, m12_days) is a finite number in [90, observable_age_days] AND complete 90d observation window proven by: (90d_days or label_covered_days) OR (canonical view data_quality_score == 1.0 AND label_horizon_days AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') OR (m6_days >= min(180, observable_age_days) or m12_days >= min(365, observable_age_days), with neither m6_covered nor m12_covered set to False) AND 90d_covered is not False; store_age_days or opened_on alone never proves a complete 90d window, and a window alone never proves store age; each source row counts once and only a 90d prediction is matched to the 90d label; contradictory windows exceeding observable period, invalid bounds, dates, or label_maturity_time reject maturity",
       "note": "Store age (store_age_days) and 90-day discovery inventory are preconditions/discovery only; they are not M6/M12 outcome evidence. ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001 must supply realized_180d_net_revenue and realized_365d_net_revenue.",
       "observed_count": 0,
       "owner": "Human/Ops",
@@ -285,8 +285,8 @@
     "unmatched_mean_y": 0.0
   },
   "integrity": {
-    "content_sha256": "f1f65bf01431326eb7ff1d13cf2681813b1b3d94ce71fb47c02b1e5b7c8c7a20",
-    "handback_hash": "5fc06dc9a6d62a49a33ac0cbf802f7f4a8eecbd6bed020465f23af81073f63e2",
+    "content_sha256": "65a99ea0e7579258c74d8b3cbbb96288f55a6195f420748a2d1396e907c16fe9",
+    "handback_hash": "c03dab4089adb8b6fa9bdb59b56994f38ddb61caa4d78bf84db06f48688cbe5c",
     "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
     "prediction_receipt_hash": "UNVERIFIED"
   },

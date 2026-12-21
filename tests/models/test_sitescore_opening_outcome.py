@@ -30,6 +30,7 @@ from models.sitescore.opening_outcome import (
 )
 from models.sitescore.prediction_source import (
     build_sitescore_prediction_source_receipt,
+    verify_sitescore_prediction_source,
 )
 from product_ops.modeling.sitescore_outcome_benchmark import (
     run_benchmark_from_inventory,
@@ -346,6 +347,12 @@ def test_sitescore_model_card_generation():
         ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": "2026-12-13T00:00:00"}, 0),  # naive timestamp
         ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": None}, 0),
         ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": "invalid"}, 0),
+        # Store age alone fixes the opening day as well, so the label cannot mature before its day 90.
+        ({"store_age_days": 90, "90d_days": 90, "label_maturity_time": "2026-12-12T23:59:59Z"}, 0),
+        ({"store_age_days": 90, "90d_days": 90, "label_maturity_time": "2026-12-13T00:00:00Z"}, 1),
+        ({"store_age_days": 100, "90d_days": 90, "label_maturity_time": "2026-12-02T23:59:59Z"}, 0),
+        ({"store_age_days": 100, "90d_days": 90, "label_maturity_time": "2026-12-03T00:00:00Z"}, 1),
+        ({"opened_on": "2026-09-04", "90d_days": 90, "label_maturity_time": "2026-12-02T23:59:59Z"}, 0),
         ({"90d_days": float("inf"), "store_age_days": 400}, 0),
         ({"90d_days": True, "store_age_days": 400}, 0),
         ({"90d_days": "90", "store_age_days": 400}, 0),
@@ -695,6 +702,9 @@ def _assert_entry_points_agree(
         pytest.param(_day90_row(), (1, 0, 0), id="A-exact-90-days-from-opened-on"),
         pytest.param(_day90_row(store_age_days=90), (1, 0, 0), id="A-both-ages-agree"),
         pytest.param(_day90_row(opened_on=None, store_age_days=90), (1, 0, 0), id="A-store-age-only"),
+        pytest.param(
+            _day90_row(opened_on=None, store_age_days=90, label_maturity_time="2026-12-12T23:59:59Z"),
+            (0, 0, 0), id="A-store-age-only-label-before-day-90"),
         pytest.param(_day90_row(store_age_days=400), (0, 0, 0), id="A-store-age-exceeds-opening-date"),
         pytest.param(_day90_row(store_age_days=91), (0, 0, 0), id="A-store-age-one-day-over"),
         pytest.param(
@@ -759,6 +769,69 @@ def test_conflicting_predictions_for_one_horizon_are_never_picked_by_row_order(m
     population, _ = _assert_entry_points_agree(monkeypatch, rows, has_predictions_table=True)
     assert (population["observed"], population["mature"]) == (1, (1, 1, 1))
     assert (population["matched"], population["mae"]) == ((0, 1, 0), (None, 5.0, None))
+
+
+def _pg_prediction_source_verified(monkeypatch, rows: list[dict[str, Any]]) -> bool:
+    """Whether the PostgreSQL entry point accepts the predictions joined to these rows, in either row order."""
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    verified = set()
+    for ordered in (rows, rows[::-1]):
+        _install_fake_inventory(monkeypatch, ordered, has_predictions_table=True)
+        result = run_benchmark_from_inventory(
+            db_url="postgresql://mock", prediction_receipt=_prediction_source(rows), observed_at=_MATRIX_OBSERVED,
+        )
+        assert result.provenance == "pg16_query", result.db_error
+        verified.add(result.prediction_source_verified)
+    assert len(verified) == 1
+    return verified.pop()
+
+
+def _three_horizon_rows(store: dict[str, Any], prediction_90d: float) -> list[dict[str, Any]]:
+    return [
+        _with_prediction(store, horizon, value)
+        for horizon, value in (("90d", prediction_90d), ("M6", prediction_90d * 3 + 7), ("M12", prediction_90d * 5 + 11))
+    ]
+
+
+@pytest.mark.parametrize("store_count", [2, 5])
+def test_substitution_checks_count_each_store_outcome_once(monkeypatch, store_count):
+    # Every store's M6 revenue is exactly twice its 90d revenue. Two stores are too few to call that a
+    # substitution however many horizon rows the predictions join returns; five are enough in either shape.
+    stores = [
+        _view_row(f"store-{index}", realized_90d_net_revenue=100.0 + index, realized_180d_net_revenue=2 * (100.0 + index))
+        for index in range(store_count)
+    ]
+    expected_verified = store_count < 5
+    for rows in (
+        [row for index, store in enumerate(stores) for row in _three_horizon_rows(store, 50.0 + index)],
+        [_with_prediction(store, "90d", 50.0 + index) for index, store in enumerate(stores)],
+    ):
+        assert _pg_prediction_source_verified(monkeypatch, rows) is expected_verified
+
+        verification = verify_sitescore_prediction_source(
+            rows, prediction_receipt=_prediction_source(rows), provenance="pg16_query")
+        multiplier_errors = [err for err in verification.errors if "fixed multiplier" in err]
+        assert bool(multiplier_errors) is not expected_verified
+        assert all(f"all {store_count} M6 outcomes" in err for err in multiplier_errors)
+
+
+@pytest.mark.parametrize("store_count", [2, 5])
+def test_y_pred_equals_y_true_counts_90d_predictions_per_store(monkeypatch, store_count):
+    # 90d predictions equal to the 90d label: longer-horizon predictions neither hide five such stores
+    # nor turn two stores into six matching rows.
+    stores = [_view_row(f"store-{index}", realized_90d_net_revenue=100.0 + index) for index in range(store_count)]
+    expected_verified = store_count < 5
+    for rows in (
+        [row for index, store in enumerate(stores) for row in _three_horizon_rows(store, 100.0 + index)],
+        [_with_prediction(store, "90d", 100.0 + index) for index, store in enumerate(stores)],
+    ):
+        assert _pg_prediction_source_verified(monkeypatch, rows) is expected_verified
+
+        verification = verify_sitescore_prediction_source(
+            rows, prediction_receipt=_prediction_source(rows), provenance="pg16_query")
+        substitution_errors = [err for err in verification.errors if "y_pred=y_true" in err]
+        assert bool(substitution_errors) is not expected_verified
+        assert all(f"all {store_count} predictions" in err for err in substitution_errors)
 
 
 @pytest.mark.parametrize("flags", [

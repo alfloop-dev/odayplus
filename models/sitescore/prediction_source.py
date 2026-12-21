@@ -678,14 +678,24 @@ def verify_sitescore_prediction_source(
                         malformed_interval_count += 1
                         errors.append(f"Malformed interval bound: p50 ({p50}) outside [{p10}, {p90}] at record [{idx}] for entity '{entity_id}'")
 
-    outcomes_with_pred = []
+    # Predictions are checked per horizon above; the substitution checks below count each store outcome
+    # once, however many horizon rows the predictions join repeated it in.
+    from models.sitescore.opening_outcome import _source_row_key
+
+    outcome_rows: dict[str, dict[str, Any]] = {}
+    outcome_90d_predictions: dict[str, set[float]] = {}
     for idx, r in enumerate(records):
+        outcome_key = _source_row_key(r, idx)
+        outcome_rows.setdefault(outcome_key, r)
+        predictions = outcome_90d_predictions.setdefault(outcome_key, set())
+        rec_hor = str(r.get("horizon_code") or "90d")
+        if rec_hor != "90d":
+            continue
         entity_id = str(r.get("entity_id") or r.get("store_id") or f"idx-{idx}")
         store_id = str(r.get("store_id") or entity_id)
         opened_on = str(r.get("opened_on") or "")
         pred_as_of = str(r.get("prediction_as_of") or opened_on)
         rec_ver = str(r.get("model_version") or model_version or "")
-        rec_hor = str(r.get("horizon_code") or "90d")
         source_rec = None
         if receipt_records_lookup:
             source_rec = receipt_records_lookup.get((entity_id, pred_as_of, rec_ver, rec_hor)) or receipt_records_lookup.get((store_id, pred_as_of, rec_ver, rec_hor))
@@ -693,21 +703,20 @@ def verify_sitescore_prediction_source(
             source_rec = r
 
         pred_val = source_rec.get("predicted_revenue")
-        y_true_val = r.get("realized_90d_net_revenue")
-        if _is_valid_prediction_value(pred_val) and _is_finite_float(y_true_val):
-            outcomes_with_pred.append((float(pred_val), float(y_true_val)))
+        if _is_valid_prediction_value(pred_val):
+            predictions.add(float(pred_val))
 
-    if outcomes_with_pred and len(outcomes_with_pred) >= 5:
-        exact_matches = sum(
-            1 for pred_v, y_true_v in outcomes_with_pred
-            if pred_v == y_true_v
-        )
-        if exact_matches == len(outcomes_with_pred):
-            errors.append(f"Illegal y_pred=y_true substitution detected: all {len(outcomes_with_pred)} predictions exactly match realized 90d net revenue")
+    outcomes_with_pred = [
+        (outcome_90d_predictions[key], float(r["realized_90d_net_revenue"]))
+        for key, r in outcome_rows.items()
+        if outcome_90d_predictions[key] and _is_finite_float(r.get("realized_90d_net_revenue"))
+    ]
+    if len(outcomes_with_pred) >= 5 and all(preds == {y_true_v} for preds, y_true_v in outcomes_with_pred):
+        errors.append(f"Illegal y_pred=y_true substitution detected: all {len(outcomes_with_pred)} predictions exactly match realized 90d net revenue")
 
     # Zero is twice zero whatever the source did, so zero-revenue stores say nothing about a multiplier.
     m6_outcomes = [
-        r for r in records
+        r for r in outcome_rows.values()
         if _is_finite_float(_realized_m6_revenue(r))
         and _is_finite_float(r.get("realized_90d_net_revenue"))
         and float(r["realized_90d_net_revenue"]) != 0.0
@@ -721,7 +730,7 @@ def verify_sitescore_prediction_source(
             errors.append(f"Illegal fixed multiplier horizon metric detected: all {len(m6_outcomes)} M6 outcomes are exactly 2.0x 90d revenue")
 
     age_substituted = [
-        r for r in records
+        r for r in outcome_rows.values()
         if r.get("store_age_days") is not None
         and int(r.get("store_age_days", 0)) >= 180
         and not _is_finite_float(_realized_m6_revenue(r))
