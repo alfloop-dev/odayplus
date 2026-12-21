@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi import status
 from fastapi.testclient import TestClient
@@ -239,3 +241,76 @@ def test_effective_reason_is_identical_in_history_and_audit(activation_context, 
             conflict = case.client.post(path, headers=command_headers, json={**body, "reason": expected})
             assert conflict.status_code == 409, conflict.text
             assert effects(case.engine) == committed
+
+
+ACTIVATION_REASON = "price treatment executed"
+CALLER_ACTIVATION_NOTE = "caller go-live note"
+
+
+def activation_receipt(engine, key):
+    (row,) = (
+        r for r in effects(engine)["jobs"]
+        if r["job_type"].endswith(".command-receipt")
+        and (r["idempotency_key"] or "").endswith(f":priceops:priceops.activated.v1:durable-plan:{key}")
+    )
+    return json.loads(row["payload_json"])
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [{}, {"reason": CALLER_ACTIVATION_NOTE}, {"reason": " \t\n "}],
+    ids=["omitted", "plain", "blank"],
+)
+def test_activation_records_only_the_service_reason_and_replays_unchanged(activation_context, sent) -> None:
+    # The activation contract carries no reason: the service writes the
+    # transition reason, and history and audit both record exactly that value.
+    case = activation_context
+    enable_with_two_verified_admins(case)
+    path = "/priceops/plans/durable-plan/activate"
+    command_headers = {
+        **actor_headers("pricer"),
+        "Idempotency-Key": "activation-contract",
+        "x-correlation-id": "corr-activation-contract",
+    }
+    body = {"executor": "forged", **sent}
+    before_history = case.repository.get_plan("durable-plan").status_history
+    before = effects(case.engine)
+
+    first = case.client.post(path, headers=command_headers, json=body)
+    assert first.status_code == 200, first.text
+    payload = first.json()
+    assert payload["idempotent_replay"] is False
+
+    after_history = case.repository.get_plan("durable-plan").status_history
+    assert after_history[:-1] == before_history
+    assert after_history[-1].reason == ACTIVATION_REASON
+    assert after_history[-1].actor == "pricer"
+    assert payload["plan"]["status_history"][-1]["reason"] == ACTIVATION_REASON
+    (event,) = (e for e in case.audit.list_events() if e.event_id == payload["audit_event_id"])
+    assert event.event_type == "priceops.activated.v1"
+    assert event.metadata["reason"] == ACTIVATION_REASON
+    assert event.actor == "pricer"
+    assert event.correlation_id == payload["correlation_id"] == "corr-activation-contract"
+
+    committed = effects(case.engine)
+    assert len(committed["audits"]) == len(before["audits"]) + 1
+    receipt = activation_receipt(case.engine, "activation-contract")
+    # Caller text reaches no record: not the plan, audit, receipt or response.
+    # The blank variant is covered by the exact equalities above.
+    for record in (repr(committed), json.dumps(receipt), first.text):
+        assert CALLER_ACTIVATION_NOTE not in record
+
+    # Same key replays the committed result: same audit event, no new audit,
+    # and the receipt and its fingerprint stay as recorded. The caller reason
+    # is outside the contract, so any variant of it is the same command.
+    for variant in ({}, {"reason": CALLER_ACTIVATION_NOTE}, {"reason": " \t\n "}):
+        replay = case.client.post(path, headers=command_headers, json={"executor": "forged", **variant})
+        assert replay.status_code == 200, replay.text
+        replayed = replay.json()
+        assert replayed["idempotent_replay"] is True
+        assert {k: v for k, v in replayed.items() if k != "idempotent_replay"} == {
+            k: v for k, v in payload.items() if k != "idempotent_replay"
+        }
+        assert replayed["audit_event_id"] == payload["audit_event_id"]
+        assert effects(case.engine) == committed
+        assert activation_receipt(case.engine, "activation-contract") == receipt
