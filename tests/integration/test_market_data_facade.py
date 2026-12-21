@@ -44,6 +44,13 @@ from modules.external_data.infrastructure.data_platform_client import (
 from modules.external_data.infrastructure.published_product_store import (
     PublishedProductStoreTransport,
 )
+from modules.market_intelligence_api.application.auth import (
+    MarketIntelligenceNotFoundError,
+    MarketIntelligenceValidationError,
+)
+from modules.market_intelligence_api.infrastructure.repositories import (
+    DataPlatformMarketIntelligenceRepository,
+)
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
     OperationalStartObservation,
@@ -781,6 +788,7 @@ def _publish(
     tenant_id: str | None = "tenant-alpha",
     snapshot_id: str = "snap-2026-08-a",
     logical_key: str = "site-taipei-001:2026-08",
+    contract_id: str = _SMC,
     raw: bytes | None = None,
     entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -788,11 +796,15 @@ def _publish(
     store = root / "published_products"
     body = raw if raw is not None else json.dumps(doc, sort_keys=True).encode("utf-8")
     sha = hashlib.sha256(body).hexdigest()
-    doc_path = store / "documents" / _SMC / logical_key.replace(":", "_") / f"v{version}" / f"{sha}.json"
+    scope = "scope.platform.public"
+    doc_path = (
+        store / "documents" / contract_id / f"{tenant_id}__{scope}"
+        / logical_key.replace(":", "_") / f"v{version}" / f"{sha}.json"
+    )
     doc_path.parent.mkdir(parents=True, exist_ok=True)
     doc_path.write_bytes(body)
     entry = {
-        "contract_id": _SMC,
+        "contract_id": contract_id,
         "logical_key": logical_key,
         "document_id": doc.get("document_id", "doc"),
         "version": version,
@@ -809,14 +821,15 @@ def _publish(
         "component_count": 0,
         "published_at": "2026-08-14T00:00:00Z",
         "period_key": "2026-08",
+        "scope_principal_id": scope,
         "tenant_id": tenant_id,
         "status": status,
     }
-    index_path = store / "index" / f"{_SMC}.json"
+    index_path = store / "index" / f"{contract_id}.json"
     index_path.parent.mkdir(parents=True, exist_ok=True)
     versions = entries if entries is not None else []
     versions.append(entry)
-    index_path.write_text(json.dumps({"contract_id": _SMC, "versions": versions}), encoding="utf-8")
+    index_path.write_text(json.dumps({"contract_id": contract_id, "versions": versions}), encoding="utf-8")
     return entry
 
 
@@ -893,10 +906,170 @@ def test_published_store_rejects_wrong_tenant(
 
     mislabelled = tmp_path / "mislabelled"
     _publish(mislabelled, sample_site_context_payload, tenant_id="tenant-beta")
-    with pytest.raises(DataPlatformTenantConflictError):
+    with pytest.raises(DataPlatformTenantConflictError) as conflict:
         PublishedProductStoreTransport(mislabelled).fetch_document(
-            _SMC, params={"site_id": "site-taipei-001"}
+            _SMC, params={"site_id": "site-taipei-001", "tenant_id": "tenant-beta"}
         )
+    assert "tenant-alpha" not in f"{conflict.value} {conflict.value.details}"
+    with pytest.raises(MarketDataNotFoundError):
+        _read_site_context(mislabelled, expansion_principal)
+
+
+def test_published_store_keeps_tenants_sharing_a_logical_key_apart(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    """The writer numbers a logical key's versions separately for every tenant."""
+    entries: list[dict[str, Any]] = []
+    _publish(tmp_path, sample_site_context_payload, entries=entries)
+    other = copy.deepcopy(sample_site_context_payload)
+    other["tenant_id"] = "tenant-beta"
+    foreign = _publish(tmp_path, other, tenant_id="tenant-beta", entries=entries)
+
+    assert _read_site_context(tmp_path, expansion_principal).identity.site_id == "site-taipei-001"
+    store = PublishedProductStoreTransport(tmp_path)
+    for tenant in ("tenant-alpha", "tenant-beta"):
+        doc = store.fetch_document(_SMC, params={"site_id": "site-taipei-001", "tenant_id": tenant})
+        assert doc is not None and doc["tenant_id"] == tenant
+    assert store.fetch_document(_SMC, params={"tenant_id": "tenant-gamma"}) is None
+
+    # Another tenant's damaged publication neither blocks nor informs this one.
+    documents = tmp_path / "published_products" / "documents"
+    (documents / foreign["document_uri"].split("/published_products/documents/", 1)[1]).unlink()
+    assert _read_site_context(tmp_path, expansion_principal).identity.site_id == "site-taipei-001"
+    with pytest.raises(DataPlatformIntegrityError):
+        store.fetch_document(_SMC, params={"tenant_id": "tenant-beta"})
+
+
+def test_published_store_does_not_answer_another_period(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish(tmp_path, sample_site_context_payload)
+    with pytest.raises(MarketDataNotFoundError):
+        _store_facade(tmp_path).get_site_market_context(
+            "site-taipei-001",
+            period_grain=PeriodGrain.MONTHLY,
+            period_key="2026-09",
+            tenant_id="tenant-alpha",
+            principal=expansion_principal,
+        )
+
+
+def _gap_document(period: str, **changes: Any) -> dict[str, Any]:
+    # As the platform publishes it: the contract declares no tenant field.
+    return {
+        "contract_version": "emgi.data-gap.v1",
+        "generated_at": f"{period}-28T00:00:00Z",
+        "surface_id": f"surf.platform.{period}",
+        "metadata": {"period_key": period},
+        "gaps": [
+            {
+                "contract_version": "emgi.data-gap.v1",
+                "gap_id": f"gap.open_poi.{period}.stale",
+                "gap_kind": "stale",
+                "blocking": False,
+                "dataset_id": "ds.open_poi",
+                "detail": "Cell is stale",
+                "detected_at": f"{period}-28T00:00:00Z",
+                "domain": "platform",
+                "reason_code": "stale_beyond_sla",
+                "remediation": "await_scheduled_refresh",
+                "scope_principal_id": "scope.platform.public",
+                "surface_id": f"surf.platform.{period}",
+            }
+        ],
+        **changes,
+    }
+
+
+def _store_repository(root: Any) -> DataPlatformMarketIntelligenceRepository:
+    return DataPlatformMarketIntelligenceRepository(_store_facade(root))
+
+
+@pytest.mark.parametrize("periods", [("2026-08",), ("2026-07", "2026-08")])
+def test_published_store_lists_gaps_for_the_tenant_the_ledger_names(tmp_path, periods):
+    entries: list[dict[str, Any]] = []
+    for tenant in ("tenant-alpha", "tenant-beta"):
+        for period in periods:
+            _publish(
+                tmp_path,
+                _gap_document(period),
+                contract_id="emgi.data-gap.v1",
+                logical_key=f"gaps.platform.{period}",
+                tenant_id=tenant,
+                entries=entries,
+            )
+
+    repository = _store_repository(tmp_path)
+    assert [gap.gap_id for gap in repository.list_data_gaps(tenant_id="tenant-alpha")] == [
+        f"gap.open_poi.{period}.stale" for period in periods
+    ]
+    assert repository.list_data_gaps(tenant_id="tenant-gamma") == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"contract_version": "emgi.data-gap.v2"},
+        {"generated_at": "not-a-time"},
+        {"surface_id": "surf.platform.other"},
+        {"gaps": [{"gap_id": "incomplete"}]},
+    ],
+)
+def test_published_store_checks_every_gap_document_it_splits(tmp_path, changes):
+    entries: list[dict[str, Any]] = []
+    for period, doc in (
+        ("2026-07", _gap_document("2026-07", **changes)),
+        ("2026-08", _gap_document("2026-08")),
+    ):
+        _publish(
+            tmp_path,
+            doc,
+            contract_id="emgi.data-gap.v1",
+            logical_key=f"gaps.platform.{period}",
+            entries=entries,
+        )
+    with pytest.raises(MarketIntelligenceValidationError):
+        _store_repository(tmp_path).list_data_gaps(tenant_id="tenant-alpha")
+
+
+def test_published_store_lists_every_active_acquisition_plan(tmp_path):
+    entries: list[dict[str, Any]] = []
+    for period, tenant, status in (
+        ("2026-06", "tenant-alpha", "retracted"),
+        ("2026-07", "tenant-alpha", "active"),
+        ("2026-08", "tenant-alpha", "active"),
+        ("2026-08", "tenant-beta", "active"),
+    ):
+        plan = {
+            "plan_id": f"acq.plan.{period}",
+            "plan_version": 1,
+            "site_context_id": f"site-context.{period}",
+            "coverage_surface_id": f"surf.platform.{period}",
+            "effective_as_of": f"{period}-28T00:00:00Z",
+            "knowledge_as_of": f"{period}-28T00:00:00Z",
+            "status": "proposed",
+            "experiments": [],
+            "gaps": [],
+            "metadata": {"tenant_id": tenant},
+            "policy": {},
+        }
+        _publish(
+            tmp_path,
+            plan,
+            contract_id="emgi.data-acquisition-plan.v1",
+            logical_key=plan["plan_id"],
+            tenant_id=tenant,
+            status=status,
+            entries=entries,
+        )
+
+    repository = _store_repository(tmp_path)
+    plans = repository.list_acquisition_plans(tenant_id="tenant-alpha")
+    assert [plan.plan_id for plan in plans] == ["acq.plan.2026-07", "acq.plan.2026-08"]
+    plan = repository.get_acquisition_plan("acq.plan.2026-08", tenant_id="tenant-alpha")
+    assert plan.site_context_id == "site-context.2026-08"
+    with pytest.raises(MarketIntelligenceNotFoundError):
+        repository.get_acquisition_plan("acq.plan.2026-06", tenant_id="tenant-alpha")
 
 
 def test_published_store_rejects_wrong_contract_version(

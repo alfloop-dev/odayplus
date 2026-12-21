@@ -22,6 +22,9 @@ Fail-closed outcomes:
   of one logical document -> ``DataPlatformIntegrityError``;
 - a ledger entry whose tenant disagrees with the tenant its document declares
   -> ``DataPlatformTenantConflictError``;
+- a tenant's query only ever sees entries the ledger publishes for that tenant,
+  as in the platform's own reader; other tenants' entries are neither read nor
+  reported;
 - superseded, suspended and retracted versions are never served.
 """
 
@@ -36,17 +39,23 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from modules.external_data.infrastructure.data_platform_client import (
+    DataPlatformClient,
     DataPlatformConnectionError,
     DataPlatformIntegrityError,
     DataPlatformTenantConflictError,
+    DataPlatformValidationError,
     InMemoryDataPlatformTransport,
 )
+from packages.oday_data_product_contracts_client.models.coverage_surface import DataGapDocument
 
 #: Environment names shared with the platform writer's
 #: ``PUBLISHED_PRODUCTS_ROOT_ENV`` / ``PUBLISHED_PRODUCTS_PREFIX_ENV``.
 PUBLISHED_PRODUCTS_ROOT_ENV = "ODAY_PUBLISHED_PRODUCTS_ROOT"
 PUBLISHED_PRODUCTS_PREFIX_ENV = "ODAY_PUBLISHED_PRODUCTS_PREFIX"
 DEFAULT_PUBLISHED_PRODUCTS_PREFIX = "published_products"
+
+_DATA_GAP_CONTRACT = "emgi.data-gap.v1"
+_ACQUISITION_PLAN_CONTRACT = "emgi.data-acquisition-plan.v1"
 
 _ACTIVE_STATUS = "active"
 _PUBLICATION_STATUSES = frozenset({"active", "superseded", "suspended", "retracted"})
@@ -67,6 +76,11 @@ def _contract_slug(contract_id: str) -> str:
     # Same rule as the platform writer's ``_slug`` for index file names.
     cleaned = _SAFE_SLUG_RE.sub("_", contract_id.strip()).strip("._-")
     return cleaned or "default"
+
+
+def _requested_tenant(params: Mapping[str, Any] | None) -> str | None:
+    value = params.get("tenant_id") if params else None
+    return str(value).strip() or None if value is not None else None
 
 
 def _declared_tenants(doc: Mapping[str, Any]) -> set[str]:
@@ -125,7 +139,7 @@ class PublishedProductStoreTransport:
         document_id: str | None = None,
         params: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any] | None:
-        return self._published(contract_id).fetch_document(
+        return self._published(contract_id, _requested_tenant(params)).fetch_document(
             contract_id, document_id=document_id, params=params
         )
 
@@ -135,55 +149,116 @@ class PublishedProductStoreTransport:
         *,
         filter_params: Mapping[str, Any] | None = None,
     ) -> Sequence[Mapping[str, Any]]:
-        return self._published(contract_id).query_records(
+        return self._published(contract_id, _requested_tenant(filter_params)).query_records(
             contract_id, filter_params=filter_params
         )
 
     # -- Publication readback --------------------------------------------------
 
-    def active_entries(self, contract_id: str) -> list[Mapping[str, Any]]:
-        """Ledger entries currently served for ``contract_id``, verified for uniqueness."""
-        entries = [
-            entry for entry in self._load_index(contract_id) if entry["status"] == _ACTIVE_STATUS
-        ]
-        seen: dict[tuple[Any, ...], Mapping[str, Any]] = {}
-        for entry in entries:
-            key = (
-                entry["logical_key"],
-                entry.get("scope_principal_id"),
-                entry.get("tenant_id"),
-                entry.get("period_key"),
-            )
-            if key in seen:
+    def active_entries(
+        self, contract_id: str, *, tenant_id: str | None = None
+    ) -> list[Mapping[str, Any]]:
+        """Ledger entries currently served, at most one per published document.
+
+        The writer versions a logical key separately for every tenant and scope,
+        so those three together identify a document.
+        """
+        active: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+        for entry in self._load_index(contract_id):
+            if entry["status"] != _ACTIVE_STATUS:
+                continue
+            if tenant_id is not None and entry.get("tenant_id") != tenant_id:
+                continue
+            key = (entry["logical_key"], entry.get("scope_principal_id"), entry.get("tenant_id"))
+            if key in active:
                 raise DataPlatformIntegrityError(
                     f"{contract_id} publication ledger has two active versions of one document",
                     details={
                         "contract_id": contract_id,
                         "logical_key": entry["logical_key"],
-                        "versions": sorted([seen[key]["version"], entry["version"]]),
+                        "versions": sorted([active[key]["version"], entry["version"]]),
                         "integrity_violations": ["publication:ambiguous_active_version"],
                     },
                 )
-            seen[key] = entry
-        return entries
+            active[key] = entry
+        return list(active.values())
 
-    def _published(self, contract_id: str) -> InMemoryDataPlatformTransport:
-        published = InMemoryDataPlatformTransport()
-        for entry in self.active_entries(contract_id):
+    def _published(
+        self, contract_id: str, tenant_id: str | None
+    ) -> InMemoryDataPlatformTransport:
+        """The verified active publications, loaded into the shared matcher."""
+        documents: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+        for entry in self.active_entries(contract_id, tenant_id=tenant_id):
             doc = self._read_verified_document(entry)
             self._check_entry_tenant(entry, doc)
-            # Stored under the ledger's logical key, never under an id taken
-            # from the payload, so a document id cannot overwrite a sibling.
-            published.store_document(
-                contract_id, f"{entry['logical_key']}@v{entry['version']}", doc
-            )
+            documents.append((entry, doc))
+
+        published = InMemoryDataPlatformTransport()
+        if contract_id == _ACQUISITION_PLAN_CONTRACT:
+            # Every plan is its own publication; listing them all is a record
+            # query, while a plan_id lookup searches records as well.
+            for _, doc in documents:
+                published.store_record(contract_id, doc)
+            return published
+        if contract_id == _DATA_GAP_CONTRACT:
+            documents = [
+                (entry, self._with_ledger_tenant(doc, entry.get("tenant_id")))
+                for entry, doc in documents
+            ]
+            if len(documents) > 1:
+                # One gap document is published per period. No single document
+                # answers for all of them, so they are read gap by gap.
+                self._store_gap_records(published, documents)
+                return published
+        for position, (entry, doc) in enumerate(documents):
+            # Stored under its ledger position, never under an id taken from
+            # the payload, so one publication cannot overwrite another.
+            published.store_document(contract_id, f"{position}:{entry['logical_key']}", doc)
         return published
+
+    @staticmethod
+    def _with_ledger_tenant(doc: Mapping[str, Any], tenant_id: Any) -> Mapping[str, Any]:
+        """``doc`` stating the tenant it was published for, where it states none.
+
+        ``emgi.data-gap.v1`` declares no tenant field: only the publication
+        ledger records whose gaps a document lists.
+        """
+        if tenant_id is None or _declared_tenants(doc):
+            return doc
+        metadata = doc.get("metadata")
+        if metadata is not None and not isinstance(metadata, Mapping):
+            return doc
+        return {**doc, "metadata": {**(metadata or {}), "tenant_id": tenant_id}}
+
+    def _store_gap_records(
+        self,
+        published: InMemoryDataPlatformTransport,
+        documents: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    ) -> None:
+        # Splitting drops the document envelope, so it is checked here first.
+        client = DataPlatformClient(transport=published)
+        for entry, doc in documents:
+            client.validate_product_version_envelope(
+                _DATA_GAP_CONTRACT, doc, model_name="DataGapDocument"
+            )
+            try:
+                decoded = DataGapDocument.from_dict(doc)
+            except Exception as err:
+                raise DataPlatformValidationError(
+                    "Failed to parse DataGapDocument",
+                    details={"contract_id": _DATA_GAP_CONTRACT},
+                ) from err
+            client.validate_data_gap_document(decoded)
+            for gap in doc.get("gaps", []):
+                published.store_record(
+                    _DATA_GAP_CONTRACT, self._with_ledger_tenant(gap, entry.get("tenant_id"))
+                )
 
     def _load_index(self, contract_id: str) -> list[Mapping[str, Any]]:
         if not self.store_dir.is_dir():
             raise DataPlatformConnectionError(
                 "Published data product store is unavailable",
-                details={"contract_id": contract_id, "store": str(self.store_dir)},
+                details={"contract_id": contract_id},
             )
         index_path = self.store_dir / "index" / f"{_contract_slug(contract_id)}.json"
         try:
@@ -192,7 +267,7 @@ class PublishedProductStoreTransport:
             return []
         except OSError as err:
             raise DataPlatformConnectionError(
-                f"Unable to read {contract_id} publication ledger: {err}",
+                f"Unable to read {contract_id} publication ledger",
                 details={"contract_id": contract_id},
             ) from err
         try:
@@ -276,7 +351,7 @@ class PublishedProductStoreTransport:
             ) from err
         except OSError as err:
             raise DataPlatformConnectionError(
-                f"Unable to read {entry['contract_id']} published document: {err}",
+                f"Unable to read {entry['contract_id']} published document",
                 details=identity,
             ) from err
         size = entry.get("document_size_bytes")
@@ -317,7 +392,6 @@ class PublishedProductStoreTransport:
                     "contract_id": entry["contract_id"],
                     "logical_key": entry["logical_key"],
                     "version": entry["version"],
-                    "ledger_tenant_id": str(ledger_tenant).strip(),
-                    "document_tenant_ids": sorted(declared),
+                    "integrity_violations": ["tenant_id:conflict"],
                 },
             )
