@@ -1397,7 +1397,8 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             "_provider_report": provider_report,
         }
         if (
-            worker.get("queue_event_id")
+            alive
+            and worker.get("queue_event_id")
             and worker.get("status") in active_statuses
             and not local_handoff_verified
             and higher_priority_ready_task_exists(config, worker, task_map, preemption_view)
@@ -1408,8 +1409,7 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             priority_yield_agent_slots.update(preemption_view["_priority_yield_agent_slots"])
             priority_yield_helper_claims.update(preemption_view["_priority_yield_helper_claims"])
             preserve_worker_worktree_once("preempted_priority_escalation")
-            if alive:
-                terminate_worker_pid(worker.get("pid"))
+            terminate_worker_pid(worker.get("pid"))
             worker["status"] = "superseded"
             worker["last_event_at"] = utc_now()
             worker["last_error"] = "Worker superseded to prioritize higher-priority review/finalize work."
