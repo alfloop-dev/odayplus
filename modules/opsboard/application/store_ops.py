@@ -446,6 +446,12 @@ def _seed_state() -> dict[str, Any]:
                 "status": "new",
                 "severity": "critical",
                 "source": "multiSignal",
+                # The light this case was raised for, as its four-light evidence records.
+                "sourceRef": {
+                    "kind": "storeOps.evidence",
+                    "id": "EV-1024-FOUR",
+                    "lightDimension": "operations",
+                },
                 "ownerRoleId": "opsLead",
                 "ownerName": "營運主管",
                 "slaDueAt": "2026-07-05T11:00:00.000Z",
@@ -493,6 +499,12 @@ def _seed_state() -> dict[str, Any]:
                 "status": "observing",
                 "severity": "medium",
                 "source": "forecastOps",
+                # The light this case was raised for, as its four-light evidence records.
+                "sourceRef": {
+                    "kind": "storeOps.evidence",
+                    "id": "EV-1008-FOUR",
+                    "lightDimension": "staffing",
+                },
                 "ownerRoleId": "supportLead",
                 "ownerName": "客服主管",
                 "slaDueAt": "2026-07-06T03:00:00.000Z",
