@@ -1,7 +1,8 @@
 """Request-scoped consumer of the original AVM finance/DataRoom writers.
 
-This is not an inference fallback or an attachment provider. The export is the
-actual retained, masked DataRoom JSON; it never claims to contain source files.
+This is not an inference fallback or an attachment provider. Report formats
+use the actual retained, masked DataRoom JSON, never fresh model calculations
+or invented source files.
 """
 from __future__ import annotations
 
@@ -445,7 +446,13 @@ class ScopedAVMDealRoom:
                 if operation == "export":
                     content = canonical_json({"format": "avm-dataroom-json-v1", "exportId": identity,
                         "case": after["case"], "report": after["report"], "dataRoom": after["dataRoom"],
-                        "sourceSnapshotIds": after["sourceSnapshotIds"], "sourceDocumentBytesIncluded": False})
+                        "sourceSnapshotIds": after["sourceSnapshotIds"], "sourceDocumentBytesIncluded": False,
+                        "dataProvenance": {"businessData": "unknown", "externalData": "unknown",
+                            "reasonCode": "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED"},
+                        "limitations": ["Source document bytes are not included.",
+                            "DataRoom completeness describes checklist references, not source file availability.",
+                            "Cash-flow schedule and sensitivity scenarios are not recorded in this report.",
+                            "Model execution mode does not establish SIMULATED or external observed data provenance."]})
                     artifact = {"exportId": identity, "caseId": case_id, "content": content,
                         "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "filename": f"{identity}.json"}
                 event_type = {"approve": "avm.finance_approved.v1", "build": "avm.dataroom_ready.v1", "export": "avm.dataroom_exported.v1",
@@ -472,7 +479,12 @@ class ScopedAVMDealRoom:
                 return {"detail": self._projection(case_id), "receipt": receipt, "idempotentReplay": False}
         raise denial
 
-    def export_content(self, case_id, export_id):
+    def export_content(self, case_id, export_id, *, format="json"):
+        from modules.avm.application.report_export import render_avm_report
+        from modules.opsboard.audit.application.evidence_artifact import EvidenceArtifactUnavailable
+
+        if format not in {"json", "csv", "pdf"}:
+            raise HTTPException(422, "AVM_REPORT_FORMAT_UNSUPPORTED")
         self._authorize(self._raw_case(case_id), Action.EXPORT, hide=True)
         denial = None
         with self._transaction(case_id):
@@ -481,7 +493,24 @@ class ScopedAVMDealRoom:
             except HTTPException as exc:
                 denial = exc
             if denial is None:
-                return self._retained_export(case_id, export_id)
+                item = self._retained_export(case_id, export_id)
+                try:
+                    artifact = render_avm_report(item["content"], format)
+                except (EvidenceArtifactUnavailable, ValueError) as exc:
+                    raise HTTPException(503, "AVM_REPORT_FORMAT_UNAVAILABLE") from exc
+                event = self.audit.record(AuditEvent(event_type="avm.dataroom_downloaded.v1",
+                    actor=self.principal.subject_id, action="export", resource=f"avm/cases/{case_id}",
+                    outcome="response_generated", correlation_id=self.correlation_id,
+                    metadata={"tenant_id": self.principal.tenant_id, "export_id": export_id,
+                        "export_audit_event_id": item["auditEventId"], "format": format,
+                        "canonical_json_sha256": item["sha256"], "artifact_sha256": artifact.sha256,
+                        "artifact_bytes": len(artifact.content), "external_acknowledged": False}))
+                # Recheck current canonical scope before returning any bytes.
+                self._authorize(self._raw_case(case_id), Action.EXPORT, hide=True)
+                return {"exportId": export_id, "content": artifact.content, "sha256": artifact.sha256,
+                    "canonicalSha256": item["sha256"], "bytes": len(artifact.content),
+                    "filename": f"{export_id}.{format}", "mediaType": artifact.media_type,
+                    "auditEventId": event.event_id}
         raise denial
 
     def _retained_export(self, case_id, export_id):

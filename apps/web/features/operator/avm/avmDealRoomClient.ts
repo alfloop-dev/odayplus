@@ -15,6 +15,7 @@ export type Case = { case_id: string; store_id: string; status: string; created_
 export type Room = { dataroom_id: string; case_id: string; checklist: Array<{ document_id: string; name: string; status: string; source_snapshot_id: string | null }>;
   completeness: number; is_complete: boolean; missing_documents: string[]; valuation_card: Record<string, unknown> };
 export type Artifact = { exportId: string; sha256: string; bytes: number; filename: string };
+export type ReportFormat = "json" | "csv" | "pdf";
 export type Detail = { context: Context; expectedVersion: string; case: Case; report: Report | null; reportHistory: Report[];
   creatorVerification: { verified: boolean; reasonCode?: string }; financeVerification: { verified: boolean; reasonCode?: string };
   normalizedMargin: Margin | null; dataRoom: Room | null; sourceSnapshotIds: string[]; sensitiveValuesVisible: boolean;
@@ -157,10 +158,12 @@ export function createAVMDealRoomClient(current: () => boolean, fetcher: typeof 
       if (next.context.contextKey !== detail.context.contextKey) throw new SupersededAVMRead();
       return { detail: next, receipt: value.receipt as unknown as Receipt };
     },
-    async download(detail: Detail, artifact: Artifact) {
+    async download(detail: Detail, artifact: Artifact, format: ReportFormat = "json") {
+      if (!["json", "csv", "pdf"].includes(format) || !/^avm-export-[a-f0-9-]+\.json$/.test(artifact.filename)
+        || artifact.filename !== `${artifact.exportId}.json`) invalid();
       await verify(detail.context);
       let response: Response;
-      try { response = await fetcher(`/api/v1/operator/avm/cases/${encodeURIComponent(detail.case.case_id)}/dataroom/exports/${encodeURIComponent(artifact.exportId)}`, {
+      try { response = await fetcher(`/api/v1/operator/avm/cases/${encodeURIComponent(detail.case.case_id)}/dataroom/exports/${encodeURIComponent(artifact.exportId)}?format=${format}`, {
           credentials: "include", cache: "no-store", headers: { "If-Actor-Match": detail.context.subjectId },
         }); } catch (failure) { await verify(detail.context); throw failure; }
       await verify(detail.context);
@@ -170,9 +173,13 @@ export function createAVMDealRoomClient(current: () => boolean, fetcher: typeof 
       await verify(detail.context);
       const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (v) => v.toString(16).padStart(2, "0")).join("");
       await verify(detail.context);
-      if (digest !== artifact.sha256 || bytes.byteLength !== artifact.bytes || response.headers.get("X-AVM-Export-Id") !== artifact.exportId
-        || response.headers.get("X-Content-SHA256") !== digest || !/^avm-export-[a-f0-9-]+\.json$/.test(artifact.filename)) invalid();
-      return new Blob([bytes], { type: "application/json" });
+      const mediaType = { json: "application/json", csv: "text/csv", pdf: "application/pdf" }[format];
+      if (bytes.byteLength < 1 || response.headers.get("X-AVM-Export-Id") !== artifact.exportId
+        || response.headers.get("X-Content-SHA256") !== digest || response.headers.get("X-AVM-Canonical-SHA256") !== artifact.sha256
+        || !text(response.headers.get("X-AVM-Download-Audit-Id"))
+        || response.headers.get("Content-Type")?.split(";")[0] !== mediaType
+        || format === "json" && (digest !== artifact.sha256 || bytes.byteLength !== artifact.bytes)) invalid();
+      return new Blob([bytes], { type: mediaType });
     },
   };
 }

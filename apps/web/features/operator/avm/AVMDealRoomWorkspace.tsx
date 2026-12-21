@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApprovalPanel, AuditMetadata, Badge, Button, Card, Drawer, Form, PageHeader, Table, type TableColumnSpec } from "@oday-plus/ui";
-import { createAVMDealRoomClient, SupersededAVMRead, type Artifact, type Context, type Detail, type Report, type Row, type Receipt, type Operation, type ValuationInput } from "./avmDealRoomClient";
+import { createAVMDealRoomClient, SupersededAVMRead, type Artifact, type Context, type Detail, type Report, type Row, type Receipt, type Operation, type ValuationInput, type ReportFormat } from "./avmDealRoomClient";
 
 type Location = { caseId: string | null; selected: string | null; store: string; status: string; confidence: string; pending: boolean; room: boolean; from: string; to: string };
 function location(): Location {
@@ -94,7 +94,7 @@ function CreateCase({ submit, busy }: { submit: (value: ValuationInput) => Promi
 
 function CaseDetail({ detail, execute, download, busy, receipt }: { detail: Detail; busy: boolean; receipt: Receipt | null;
   execute: (operation: Operation, reason: string, reserve: number | null) => Promise<Receipt>;
-  download: (artifact: Artifact) => Promise<void> }) {
+  download: (artifact: Artifact, format: ReportFormat) => Promise<void> }) {
   const [reserve, setReserve] = useState(""); const [reason, setReason] = useState(""); const [roomOperation, setRoomOperation] = useState<"build" | "export">("build");
   const [workflowReason, setWorkflowReason] = useState(""); const [workflowError, setWorkflowError] = useState("");
   const [roomError, setRoomError] = useState(""); const report = detail.report; const approval = report?.finance_approval;
@@ -137,6 +137,7 @@ function CaseDetail({ detail, execute, download, busy, receipt }: { detail: Deta
     <Card title="DataRoom" type="evidence">
       {!detail.financeVerification.verified && approval ? <p>核准的受信來源尚未取得；未將歷史 actor 字串視為已核可資料室的權威。</p> : null}
       <p>以下為原生資料室清單與實際估值參照；原始附件檔案尚無提供者，未提供文件下載。</p>
+      <p>JSON／CSV／PDF 僅呈現同次留存的估值、核准與清單，非完整原始附件包；現金流明細與敏感度情境未提供。來源尚未記錄 SIMULATED／external observed 分類，維持 unknown，不由模型模式推定。</p>
       {detail.dataRoom ? <><p>資料室 {detail.dataRoom.dataroom_id} · 完整度 {detail.dataRoom.completeness * 100}% · {detail.dataRoom.is_complete ? "清單項目已就緒" : "仍有缺件"}</p>
         <dl><dt>Valuation card</dt><dd>{detail.dataRoom.valuation_card.case_id as string}／{detail.dataRoom.valuation_card.store_id as string}</dd>
           <dt>模型 Reserve／Asking</dt><dd>{number(detail.dataRoom.valuation_card.reserve_price as number | undefined)}／{number(detail.dataRoom.valuation_card.asking_price as number | undefined)}</dd></dl>
@@ -155,7 +156,8 @@ function CaseDetail({ detail, execute, download, busy, receipt }: { detail: Deta
         </fieldset></Form> : null}
       <h3>歷次匯出</h3>{detail.exports.length === 0 ? <p>尚無已記錄匯出。</p> : <ol>{detail.exports.map((row) => <li key={row.export_id}>
         {row.export_id} · {row.actor} · {row.reason} · {row.exported_at} · CID {row.correlation_id}
-        {detail.actions.export && row.artifact ? <Button disabled={busy} onClick={() => { void download(row.artifact!); }}>下載已記錄 JSON {row.export_id}</Button> : <span> 原始匯出檔案未留存或目前無匯出權限</span>}
+        {detail.actions.export && row.artifact ? (["json", "csv", "pdf"] as const).map((format) => <Button key={format} disabled={busy}
+          onClick={() => { void download(row.artifact!, format); }}>下載已記錄 {format.toUpperCase()} {row.export_id}</Button>) : <span> 原始匯出檔案未留存或目前無匯出權限</span>}
       </li>)}</ol>}
     </Card>
     <Card title="Version / Audit"><p>案件來源版本 {detail.expectedVersion}</p><p>原始 snapshot IDs：{detail.sourceSnapshotIds.join("、") || "來源未提供"}</p>
@@ -222,11 +224,13 @@ export function AVMDealRoomWorkspace() {
     } catch (failure) { if (current() && failure instanceof SupersededAVMRead) { setRows([]); setDetail(null); setContext(null); setError(failure.message); } throw failure;
     } finally { if (current()) { busyRef.current = false; setBusy(false); } }
   };
-  const download = async (artifact: Artifact) => {
+  const download = async (artifact: Artifact, format: ReportFormat) => {
     if (!detail || latest.current !== query || lease.current.query !== query || busyRef.current) return; const own = lease.current; const id = epoch.current; const current = () => own.active && lease.current === own && epoch.current === id;
     busyRef.current = true; setBusy(true); setError("");
-    try { const blob = await createAVMDealRoomClient(current).download(detail, artifact); if (!current()) return;
-      const url = URL.createObjectURL(blob); const anchor = document.createElement("a"); anchor.href = url; anchor.download = artifact.filename; anchor.click(); URL.revokeObjectURL(url);
+    try { const blob = await createAVMDealRoomClient(current).download(detail, artifact, format); if (!current()) return;
+      const url = URL.createObjectURL(blob);
+      try { const anchor = document.createElement("a"); anchor.href = url; anchor.download = `${artifact.exportId}.${format}`; anchor.click(); }
+      finally { URL.revokeObjectURL(url); }
     } catch (failure) { if (current()) {
       if (failure instanceof SupersededAVMRead) { setRows([]); setDetail(null); setContext(null); }
       setError(failure instanceof Error ? failure.message : "匯出未完成。");

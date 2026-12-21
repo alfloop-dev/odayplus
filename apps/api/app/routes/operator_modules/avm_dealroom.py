@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
@@ -136,12 +136,15 @@ def create_avm_dealroom_router(*, factory, require_view, require_create, require
 
     @router.get("/cases/{case_id}/dataroom/exports/{export_id}", dependencies=[Depends(require_export)])
     def download(case_id: str, export_id: str, request: Request,
+                 format: Literal["json", "csv", "pdf"] = "json",
                  expected_actor: str | None = Header(None, alias="If-Actor-Match")):
         actual_actor(request, expected_actor)
-        row = factory(request).export_content(case_id, export_id)
-        return Response(content=row["content"], media_type="application/json",
+        row = factory(request).export_content(case_id, export_id, format=format)
+        return Response(content=row["content"], media_type=row["mediaType"],
             headers={"Content-Disposition": f'attachment; filename="{row["filename"]}"',
                      "X-Content-SHA256": row["sha256"], "X-AVM-Export-Id": row["exportId"],
-                     "Cache-Control": "private, no-store"})
+                     "X-AVM-Canonical-SHA256": row["canonicalSha256"],
+                     "X-AVM-Download-Audit-Id": row["auditEventId"],
+                     "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
     return router

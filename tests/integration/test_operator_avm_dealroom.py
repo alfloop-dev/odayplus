@@ -355,8 +355,9 @@ def test_formal_mount_never_uses_POC_report_as_finance_authority_or_missing_exec
     assert case.repository.report_history(case.identity) == before
 
 
+@pytest.mark.parametrize("format", ["json", "csv", "pdf"])
 @pytest.mark.parametrize("tamper", ["bytes", "audit-id"])
-def test_retained_export_checks_actual_bytes_and_actual_audit_before_download(case, tamper):
+def test_retained_export_checks_actual_bytes_and_actual_audit_before_download(case, tamper, format):
     approved = command(case, "approve", read(case)).json()["detail"]
     built = command(case, "build", approved).json()["detail"]
     response = command(case, "export", built)
@@ -365,7 +366,7 @@ def test_retained_export_checks_actual_bytes_and_actual_audit_before_download(ca
     row = case.repository._store.get(ScopedAVMDealRoom._EXPORTS, artifact["exportId"])
     row["content" if tamper == "bytes" else "auditEventId"] = b"tampered" if tamper == "bytes" else "not-a-real-audit-id"
     case.repository._store.put(ScopedAVMDealRoom._EXPORTS, artifact["exportId"], row, group_key=case.identity)
-    download = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}", headers=headers())
+    download = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format={format}", headers=headers())
     assert download.status_code == 503
     assert b"tampered" not in download.content
 
@@ -610,3 +611,87 @@ def test_actual_scoped_HTTP_other409_keeps_original_rollback_and_no_success_rece
         assert _scoped_actual_business_snapshot(case) == before
         assert case.repository.get_case(identity).status.value == "DATA_READY"
         assert case.repository.get_margin(identity) is None and case.repository.latest_report(identity) is None
+
+
+def test_report_formats_read_exact_retained_version_and_hash_after_reopening_owner(case):
+    import csv
+    import io
+
+    from pypdf import PdfReader
+
+    from apps.api.app.routes.operator import create_operator_router
+
+    approved = command(case, "approve", read(case)).json()["detail"]
+    built = command(case, "build", approved).json()["detail"]
+    exported = command(case, "export", built)
+    assert exported.status_code == 200, exported.text
+    artifact = exported.json()["receipt"]["artifact"]
+    path = f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}"
+    canonical = case.client.get(path, headers=headers())
+    assert canonical.status_code == 200
+    snapshot = canonical.json()
+    assert snapshot["report"] == built["report"]
+    assert snapshot["dataProvenance"] == {"businessData": "unknown", "externalData": "unknown",
+        "reasonCode": "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED"}
+    assert snapshot["sourceDocumentBytesIncluded"] is False
+    versions = {format: case.client.get(path + "?format=" + format, headers=headers()) for format in ("json", "csv", "pdf")}
+    for format, response in versions.items():
+        assert response.status_code == 200, response.text
+        assert response.headers["X-Content-SHA256"] == hashlib.sha256(response.content).hexdigest()
+        assert response.headers["X-AVM-Canonical-SHA256"] == artifact["sha256"]
+        assert response.headers["Content-Disposition"].endswith(f'.{format}"')
+        event = case.audit.get_event(response.headers["X-AVM-Download-Audit-Id"], tenant_id=TENANT)
+        assert event.event_type == "avm.dataroom_downloaded.v1"
+        assert event.metadata["artifact_sha256"] == response.headers["X-Content-SHA256"]
+        assert event.metadata["canonical_json_sha256"] == artifact["sha256"]
+        assert event.metadata["external_acknowledged"] is False
+    values = {row["field"]: json.loads(row["value"]) for row in csv.DictReader(io.StringIO(versions["csv"].text))}
+    assert values["report.fair_price.p50"] == built["report"]["fair_price"]["p50"]
+    assert values["report.valuation_version"] == built["report"]["valuation_version"]
+    assert values["report.report_id"] == built["report"]["report_id"]
+    assert values["dataRoom.missing_documents"] == built["dataRoom"]["missing_documents"]  # fixture has no missing references
+    pdf_text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(versions["pdf"].content)).pages)
+    assert built["report"]["report_id"] in pdf_text
+    assert str(built["report"]["fair_price"]["p50"]) in pdf_text
+    assert "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED" in pdf_text
+
+    # A newer native report must not replace the immutable export's content.
+    latest = case.repository.latest_report(case.identity)
+    case.repository.save_report(replace(latest, finance_approval=None))
+    other = SqliteEngine(case.engine.path)
+    try:
+        docs = SqliteDocumentStore(other)
+        app = FastAPI()
+        install_error_handlers(app)
+        app.include_router(create_operator_router(audit_log=DurableAuditLog(other), document_store=docs,
+            job_queue=DurableJobQueue(other),
+            avm_repository_for_tenant=lambda tenant: DurableAVMRepository(TenantScopedDocumentStore(docs, tenant)),
+            priceops_store_repository=case.stores, priceops_brand_repository=case.brands,
+            require_live_data=False, persistence_mode="sqlite", provider_mode="fixture"), prefix="/api/v1")
+        with TestClient(app) as client:
+            for format, original in versions.items():
+                response = client.get(path + "?format=" + format, headers=headers())
+                assert response.status_code == 200, response.text
+                assert response.content == original.content
+                assert response.headers["X-Content-SHA256"] == original.headers["X-Content-SHA256"]
+    finally:
+        other.close()
+    assert len(case.repository._store.list_by_group(ScopedAVMDealRoom._EXPORTS, case.identity)) == 1
+
+
+@pytest.mark.parametrize("format", ["json", "csv", "pdf"])
+def test_report_formats_keep_current_tenant_store_role_and_actor_guards(case, format):
+    approved = command(case, "approve", read(case)).json()["detail"]
+    built = command(case, "build", approved).json()["detail"]
+    artifact = command(case, "export", built).json()["receipt"]["artifact"]
+    path = f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format={format}"
+    for actor, status in (("foreign", 404), ("outside", 404), ("auditor", 403)):
+        response = case.client.get(path, headers=headers(actor))
+        assert response.status_code == status
+        assert response.headers.get("X-Content-SHA256") is None
+    assert case.client.get(path, headers={**headers(), "If-Actor-Match": "creator"}).status_code == 403
+    store = case.stores.get_store(STORE)
+    case.stores.save_store(replace(store, tenant_id="revoked-tenant"))
+    assert case.client.get(path, headers=headers()).status_code == 404
+    case.stores.save_store(store)
+    assert case.client.get(path.replace("format=" + format, "format=html"), headers=headers()).status_code == 422
