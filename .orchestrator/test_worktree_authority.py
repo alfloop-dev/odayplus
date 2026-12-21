@@ -2893,8 +2893,8 @@ class SparseDriftRebuildTests(unittest.TestCase):
         return [r["worktree"] for r in records if r.get("branch") == f"refs/heads/{branch}"]
 
     def _retained(self) -> list[Path]:
-        """Checkouts a rebuild moved aside, all beside the managed root."""
-        return sorted((Path(self.tmp.name) / "worktrees-retained").glob("*/*"))
+        """Checkouts a rebuild moved aside, all in the managed directory they were in."""
+        return sorted((Path(self.tmp.name) / "worktrees" / "pantheon").glob("*.retained_*"))
 
     @contextlib.contextmanager
     def _recorded_opens(self):
@@ -3193,10 +3193,9 @@ class SparseDriftRebuildTests(unittest.TestCase):
         if os.geteuid() == 0:
             self.skipTest("root writes every directory")
 
-        def plant(_worktree: Path) -> None:
-            occupied = Path(self.tmp.name) / "worktrees-retained"
-            occupied.mkdir(mode=0o500)
-            self.addCleanup(occupied.chmod, 0o700)
+        def plant(worktree: Path) -> None:
+            worktree.parent.chmod(0o500)
+            self.addCleanup(worktree.parent.chmod, 0o700)
 
         self._refused_case("rebuild_refused: the old checkout cannot be renamed into", plant)
 
@@ -3414,7 +3413,198 @@ class SparseDriftRebuildTests(unittest.TestCase):
                 worker_workspace.prune_orphan_worktrees(config, self.state)
         self.assertFalse(worktree.exists(), "housekeeping reclaimed the settled task's own checkout")
         self.assertTrue((retained / self.BODY).is_file())
-        self.assertIn(str(retained), self.state["worker_worktree_housekeeping"]["last_scan"]["unmanaged_sample"])
+        self.assertEqual(self._registrations_at(retained), 1)
+        skipped = self.state["worker_worktree_housekeeping"]["last_scan"]["skipped"]
+        self.assertEqual(skipped, {"retained_after_rebuild": 1})
+
+    def _registrations_at(self, path: Path) -> int:
+        return [r["worktree"] for r in worker_workspace._git_worktree_records(self.checkout)].count(str(path))
+
+    #: Lists what it can see under the given root, once per line on stdin.
+    WATCHER = (
+        "import json, os, sys\n"
+        "for _line in sys.stdin:\n"
+        "    names = [os.path.join(d, f) for d, _, files in os.walk(sys.argv[1]) for f in files]\n"
+        "    print(json.dumps(names), flush=True)\n"
+    )
+
+    def _protected_worker(self, workspace: Path):
+        """A running worker behind the real launch boundary; call it for the files it sees now."""
+        argv = worktree_cleanliness.protected_execution_argv(
+            [sys.executable, "-I", "-c", self.WATCHER, str(Path(self.tmp.name).resolve())],
+            cwd=workspace,
+            protected_paths=[self.BODY],
+        )
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        def stop() -> None:
+            process.stdin.close()
+            process.wait(timeout=30)
+            process.stdout.close()
+
+        self.addCleanup(stop)
+
+        def seen() -> list[str]:
+            process.stdin.write("\n")
+            process.stdin.flush()
+            return json.loads(process.stdout.readline())
+
+        seen()  # the sandbox is up: its mounts are made
+        return seen
+
+    def test_protected_worker_already_running_never_sees_the_retained_checkout(self) -> None:
+        _asked, ok, message = self._lease("GUARD-001")
+        self.assertTrue(ok, message)
+        guard = Path(self.state["worker_worktrees"]["leases"]["GUARD-001"]["path"])
+        # Launched before the other checkout exists: its launch could not name it.
+        seen = self._protected_worker(guard)
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        self.assertEqual([name for name in seen() if name.startswith(f"{worktree}/")], [])
+
+        asked, ok, message = self._lease()
+
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+        (retained,) = self._retained()
+        self.assertTrue((retained / self.BODY).is_file())
+        names = seen()
+        self.assertIn(str(guard / "README.md"), names, "the worker still sees its own checkout")
+        self.assertEqual([name for name in names if name.startswith(str(worktree))], [])
+        # The same launch does see a checkout outside the directory it froze.
+        beside = Path(self.tmp.name) / "worktrees-retained"
+        beside.mkdir()
+        (beside / "canary.txt").write_text("synthetic\n", encoding="utf-8")
+        self.assertIn(str(beside / "canary.txt"), seen())
+
+    def test_protected_worker_that_did_not_freeze_the_directory_keeps_the_checkout(self) -> None:
+        elsewhere = Path(self.tmp.name) / "elsewhere" / "guard"
+        self.assertEqual(
+            worker_workspace._create_worker_worktree(self.checkout, elsewhere, "task/GUARD-002", self.base), (True, None)
+        )
+        self._protected_worker(elsewhere)
+        self._refused_case("rebuild_refused: the old checkout would not stay masked: protected launch pid", lambda _w: None)
+
+    def test_protected_worker_whose_launch_names_the_checkout_keeps_it(self) -> None:
+        _asked, ok, message = self._lease("GUARD-003")
+        self.assertTrue(ok, message)
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        # Launched after it was registered: the launch hides this very checkout.
+        self._protected_worker(Path(self.state["worker_worktrees"]["leases"]["GUARD-003"]["path"]))
+        asked, ok, message = self._lease()
+        self._assert_kept(worktree, "rebuild_refused: checkout in use", asked, ok, message)
+
+    def test_unreadable_mount_table_keeps_the_checkout(self) -> None:
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        real_read = Path.read_bytes
+
+        def read(path: Path) -> bytes:
+            if path.name == "mountinfo" and path.parent.name != "self":
+                raise PermissionError("injected")
+            return real_read(path)
+
+        with mock.patch.object(Path, "read_bytes", read):
+            asked, ok, message = self._lease()
+        self._assert_kept(worktree, "rebuild_refused: the old checkout would not stay masked", asked, ok, message)
+
+    def _raced_creation(self, race, *, after: bool):
+        """The real creation, with another process acting right before or right after it."""
+        real_create = worker_workspace._create_worker_worktree
+
+        def create(*args, **kwargs):
+            if not after:
+                race()
+                return real_create(*args, **kwargs)
+            self.assertTrue(real_create(*args, **kwargs)[0])
+            race()
+            return False, "injected refusal after the race"
+
+        return mock.patch.object(supervisor, "_create_worker_worktree", side_effect=create)
+
+    def test_path_taken_by_another_process_survives_the_rollback(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        root = Path(self.tmp.name)
+
+        def other_checkout() -> None:
+            self._git(self.checkout, "worktree", "add", "-b", "other/LINE", str(worktree), self.base)
+            (worktree / "theirs.txt").write_text("only copy\n", encoding="utf-8")
+
+        def same_branch() -> None:
+            self._git(self.checkout, "worktree", "add", str(worktree), self.BRANCH)
+            (worktree / "theirs.txt").write_text("only copy\n", encoding="utf-8")
+
+        def replaced() -> None:
+            self._git(self.checkout, "worktree", "remove", "--force", str(worktree))
+            same_branch()
+
+        def plain_directory() -> None:
+            worktree.mkdir()
+            (worktree / "theirs.txt").write_text("only copy\n", encoding="utf-8")
+
+        def empty_directory_beside_a_taken_branch() -> None:
+            worktree.mkdir()
+            self._git(self.checkout, "worktree", "add", str(root / "their-checkout"), self.BRANCH)
+
+        for name, race, after in (
+            ("another branch registered before", other_checkout, False),
+            ("the task branch registered before", same_branch, False),
+            ("the made checkout replaced after", replaced, True),
+            ("an unregistered directory before", plain_directory, False),
+            ("an empty directory before", empty_directory_beside_a_taken_branch, False),
+        ):
+            with self.subTest(name):
+                with self._raced_creation(race, after=after):
+                    _asked, ok, message = self._lease()
+                self.assertFalse(ok)
+                self.assertIn("rebuild_failed", message or "")
+                (retained,) = self._retained()
+                # Both are named, and both are whole.
+                self.assertIn(f"the old checkout is at {retained} and could not be moved back", message or "")
+                self.assertIn(f"{worktree} is held by something this attempt did not create", message or "")
+                self.assertTrue(worktree.is_dir())
+                if race is not empty_directory_beside_a_taken_branch:
+                    self.assertEqual((worktree / "theirs.txt").read_text(encoding="utf-8"), "only copy\n")
+                if race in (other_checkout, same_branch, replaced):
+                    self.assertEqual(self._registrations_at(worktree), 1)
+                self.assertEqual(self._registrations_at(retained), 1)
+                self.assertEqual((retained / self.BODY).read_text(encoding="utf-8"), self.body_text)
+                self.assertEqual(self._out(retained, "rev-parse", "HEAD"), head)
+                self.assertEqual(self._out(self.checkout, "rev-parse", f"refs/heads/{self.BRANCH}"), head)
+                # Clear the way as a person would, for the next case.
+                if race in (other_checkout, same_branch, replaced):
+                    self._git(self.checkout, "worktree", "remove", "--force", str(worktree))
+                else:
+                    shutil.rmtree(worktree)
+                if (root / "their-checkout").exists():
+                    self._git(self.checkout, "worktree", "remove", "--force", str(root / "their-checkout"))
+                self._git(self.checkout, "worktree", "move", str(retained), str(worktree))
+                self._git(worktree, "symbolic-ref", "HEAD", f"refs/heads/{self.BRANCH}")
+
+    def test_branch_taken_elsewhere_is_not_checked_out_twice_by_the_rollback(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        theirs = Path(self.tmp.name) / "their-checkout"
+
+        def race() -> None:
+            self._git(self.checkout, "worktree", "add", str(theirs), self.BRANCH)
+
+        with self._raced_creation(race, after=False):
+            _asked, ok, message = self._lease()
+        self.assertFalse(ok)
+        self.assertIn(f"checked out at {theirs}, left untouched", message or "")
+        self.assertIn(f"the old checkout is back at {worktree}, detached", message or "")
+        self.assertEqual(self._registrations(self.BRANCH), [str(theirs)])
+        self.assertIsNone(worker_workspace._attached_branch(worktree))
+        self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+        self.assertEqual((worktree / self.BODY).read_text(encoding="utf-8"), self.body_text)
+        self.assertEqual(self._retained(), [])
 
     def test_repeated_dispatch_after_rebuild_keeps_one_lease_and_leaves_other_checkouts_alone(self) -> None:
         asked, ok, message = self._lease("NORMAL-001")

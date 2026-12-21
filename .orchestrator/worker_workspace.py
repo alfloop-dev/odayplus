@@ -38,6 +38,7 @@ from worktree_cleanliness import (
     frozen_task_upstream_refusal,
     shares_git_common_dir,
     task_protected_paths,
+    unfrozen_protected_launch,
     _git_metadata,
     _tree_entry,
     blocking_dirt_entries as _blocking_dirt_entries,
@@ -607,8 +608,32 @@ def _worktree_registered_at(repo_root: Path, path: Path) -> bool:
         return True
 
 
-def _discard_new_worktree(repo_root: Path, path: Path) -> str | None:
-    """Remove a checkout ``_create_worker_worktree`` just made and nobody was handed; why it could not."""
+def _registration_identity(path: Path) -> tuple[object, ...] | None:
+    """Which registration holds ``path``: its Git record and both link files, as made.
+
+    Git writes ``.git`` and the record's ``gitdir`` once, when it adds the
+    checkout, so another registration at the same path never matches.
+    """
+    link = path / ".git"
+    try:
+        kind, _, record = link.read_text(encoding="utf-8").strip().partition(": ")
+        if kind != "gitdir" or link.is_symlink():
+            return None
+        files = [entry.lstat() for entry in (link, Path(record) / "gitdir")]
+    except (OSError, ValueError):
+        return None
+    return (record, *((item.st_dev, item.st_ino, item.st_ctime_ns) for item in files))
+
+
+def _discard_new_worktree(repo_root: Path, path: Path, made: tuple[object, ...] | None) -> str | None:
+    """Remove the checkout this attempt registered as ``made``; why something is still there.
+
+    Anything else at ``path`` belongs to whoever put it there and is left untouched.
+    """
+    if not os.path.lexists(path) and not _worktree_registered_at(repo_root, path):
+        return None
+    if made is None or _registration_identity(path) != made:
+        return f"{path} is held by something this attempt did not create, left untouched"
     try:
         proc = subprocess.run(
             ["git", "worktree", "remove", "--force", str(path)],
@@ -634,12 +659,16 @@ def _create_worker_worktree(
     *,
     protected_paths: Iterable[str] = (),
     frozen_base: str | None = None,
+    registered: list[tuple[object, ...] | None] | None = None,
 ) -> tuple[bool, str | None]:
     """Create a registered task worktree from an immutable base commit.
 
     This is the only creation primitive.  In particular, it must not fall back
     to ``git clone``: a clone has its own common-dir and turns one registry
     repository into a second, competing source authority.
+
+    ``registered`` receives the identity of the registration this call made,
+    as soon as Git made it, whatever becomes of the call afterwards.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     plan = _plan_worker_worktree_creation(
@@ -648,10 +677,11 @@ def _create_worker_worktree(
     if plan.refusal:
         return False, plan.refusal
     expected_sha, protected = plan.expected_sha, plan.protected
+    made: tuple[object, ...] | None = None
 
     def _abandon(reason: str) -> tuple[bool, str]:
         # Nothing here is anyone's work yet: no lease has handed it out.
-        leftover = _discard_new_worktree(repo_root, path)
+        leftover = _discard_new_worktree(repo_root, path, made)
         left = f"; the new registration could not be removed: {leftover}" if leftover else ""
         return False, f"Refusing worker worktree {path} for {branch}: {reason}{left}"
 
@@ -666,6 +696,9 @@ def _create_worker_worktree(
         if proc.returncode != 0:
             details = (proc.stderr or proc.stdout or "").strip()
             return False, f"Failed to create worker worktree {path} for {branch}: {details}"
+        made = _registration_identity(path)
+        if registered is not None:
+            registered.append(made)
 
         ref_rc, attached = _git_output(path, "symbolic-ref", "--quiet", "HEAD")
         if ref_rc != 0 or attached != f"refs/heads/{branch}":
@@ -701,8 +734,6 @@ def _create_worker_worktree(
             path, require_sparse=True, frozen_paths=protected if frozen_base else ()
         )
     except OSError as error:
-        # The plan proved this path and branch unregistered, so whatever is
-        # registered here now is this call's own half-made checkout.
         return _abandon(f"{type(error).__name__}: {error}")
     if body_refusal:
         # Left in place, unread: every later lease refuses it the same way.
@@ -3331,15 +3362,19 @@ def _drift_rebuild_refusal(
     return None, head
 
 
-def _retained_worktree_path(path: Path) -> Path:
-    """Where the checkout at ``<root>/<repository>/<task>`` waits once a rebuild replaced it.
+#: No task's checkout can be named like this: ``_task_id_slug`` yields neither character.
+_RETAINED_MARK = ".retained_"
 
-    Beside the managed root, never in it: housekeeping reclaims registered
-    checkouts under that root only and reports any other as unmanaged.
+
+def _retained_worktree_path(path: Path) -> Path:
+    """Where the checkout at ``path`` waits once a rebuild replaced it.
+
+    In the same directory, which every protected launch from a managed checkout
+    freezes: a worker already running never sees the new name.  Housekeeping
+    knows the name and leaves it alone.
     """
-    root = path.parents[1]
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    return root.with_name(f"{root.name}-retained") / path.parent.name / f"{path.name}.retained_{stamp}"
+    return path.with_name(f"{path.name}{_RETAINED_MARK}{stamp}")
 
 
 def _drift_rebuild_preflight(
@@ -3348,8 +3383,9 @@ def _drift_rebuild_preflight(
     """Everything that may refuse a rebuild, for the read-only question and the lease alike.
 
     ``(refusal, None)``, or ``(None, HEAD)`` once the old checkout is proven to
-    hold nothing unpushed, can be moved aside, and the lease's own commit,
-    ancestry, lock and protection rules accept the checkout that replaces it.
+    hold nothing unpushed, can be moved aside without any running protected
+    worker seeing it there, and the lease's own commit, ancestry, lock and
+    protection rules accept the checkout that replaces it.
     Nothing has been moved or written by then.
     """
     if target.pinned and not target.required_head:
@@ -3359,14 +3395,18 @@ def _drift_rebuild_preflight(
         return refusal or "rebuild_refused: unverifiable HEAD", None
     path = worktree_path.resolve()
     destination = _retained_worktree_path(path).parent
-    while not os.path.lexists(destination):
-        destination = destination.parent
     try:
         movable = destination.stat().st_dev == path.stat().st_dev and os.access(destination, os.W_OK | os.X_OK)
     except OSError:
         movable = False
     if not movable:
         return f"rebuild_refused: the old checkout cannot be renamed into {destination}", None
+    exposed = unfrozen_protected_launch(
+        destination,
+        [Path(record["worktree"]).resolve() for record in _git_worktree_records(target.repo_root) if record.get("worktree")],
+    )
+    if exposed:
+        return f"rebuild_refused: the old checkout would not stay masked: {exposed}", None
     refusal = _new_worktree_lease_refusal(target, base_sha, rebuild_head=head)
     if not refusal and target.frozen_evidence:
         # The lease ends by requiring the frozen base in the checkout's history.
@@ -3385,8 +3425,9 @@ def _move_registered_worktree(repo_root: Path, source: Path, destination: Path) 
     A failure leaves it at ``source``: Git renames the directory before it
     rewrites its record, so a failure in between is undone by renaming back.
     """
+    if os.path.lexists(destination):  # Git would move it *into* a directory there
+        return f"{destination} is occupied"
     try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(
             ["git", "worktree", "move", str(source), str(destination)],
             cwd=repo_root,
@@ -3417,8 +3458,9 @@ def _rebuild_drifted_worker_worktree(
     and detached there, which frees its path and branch and keeps its index and
     commit; ``_create_worker_worktree``, the one creation path, then checks the
     same branch out again under the domain's own sparse exclusion.  A failure
-    removes the half-made checkout and moves the old one back.  The branch ref
-    is never touched.
+    removes the half-made checkout this attempt registered and moves the old
+    one back; if someone else took the path meanwhile, both checkouts stay
+    where they are and are named.  The branch ref is never touched.
     """
     refusal, head = _drift_rebuild_preflight(state, target, worktree_path, base_sha, materialized_paths)
     if refusal or not head:
@@ -3428,6 +3470,8 @@ def _rebuild_drifted_worker_worktree(
     error = _move_registered_worktree(repo_root, path, retained)
     if error:
         return False, f"rebuild_failed: moving the drifted checkout aside: {error}; {branch} kept at {head}"
+
+    registered: list[tuple[object, ...] | None] = []
 
     def _replacement_error() -> str | None:
         _git_output(retained, "update-ref", "--no-deref", "HEAD", head)
@@ -3439,6 +3483,7 @@ def _rebuild_drifted_worker_worktree(
                 path,
                 branch,
                 head,
+                registered=registered,
                 **({"protected_paths": target.protected_paths} if target.protected_paths else {}),
                 **({"frozen_base": target.frozen_base} if target.frozen_base is not None else {}),
             )
@@ -3453,16 +3498,20 @@ def _rebuild_drifted_worker_worktree(
     error = _replacement_error()
     if error is None:
         return True, f"rebuilt_at_{head[:12]}; the old checkout is kept at {retained}"
-    stuck = (
-        _discard_new_worktree(repo_root, path)
-        if os.path.lexists(path) or _worktree_registered_at(repo_root, path)
-        else None
-    )
+    stuck = _discard_new_worktree(repo_root, path, registered[0] if registered else None)
     stuck = stuck or _move_registered_worktree(repo_root, retained, path)
     if stuck:
         return False, (
             f"rebuild_failed: {error}; {branch} kept at {head}; "
             f"the old checkout is at {retained} and could not be moved back: {stuck}"
+        )
+    elsewhere = [
+        record["worktree"] for record in _git_worktree_records(repo_root) if _worktree_record_branch(record) == branch
+    ]
+    if elsewhere:
+        return False, (
+            f"rebuild_failed: {error}; {branch} kept at {head} and checked out at {elsewhere[0]}, left untouched; "
+            f"the old checkout is back at {path}, detached"
         )
     _git_output(path, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
     if _attached_branch(path) != branch:
@@ -4646,6 +4695,12 @@ def prune_orphan_worktrees(
             # business, so `examined` counts from here: anything earlier is a
             # foreign checkout, not a reclaim candidate we declined.
             examined += 1
+            if _RETAINED_MARK in wt_path.name:
+                # The checkout a drift rebuild replaced. It is kept for a
+                # person to look at; settled, clean and merged say nothing
+                # about whether anyone did.
+                skipped["retained_after_rebuild"] = skipped.get("retained_after_rebuild", 0) + 1
+                continue
             if capped:
                 # Still counted, deliberately not evaluated: this tick has
                 # spent its removal budget, and saying so is more useful than

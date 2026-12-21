@@ -8,6 +8,7 @@ same question of Git instead of maintaining three subtly different allowlists.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -1274,6 +1275,54 @@ def plan_protected_execution(
         protected_paths=protected, cwd=workspace, operations=tuple(ordered), bwrap=bwrap,
         absent_frozen_paths=tuple(absent_frozen_paths),
     )
+
+
+def _mount_table(raw: bytes) -> dict[Path, bool]:
+    """Mount point -> whether what is mounted there now is a read-only tmpfs."""
+    mounts: dict[Path, bool] = {}
+    for line in raw.splitlines():
+        fields, _, filesystem = line.partition(b" - ")
+        parts = fields.split()
+        point = re.sub(rb"\\([0-7]{3})", lambda octal: bytes([int(octal[1], 8)]), parts[4])
+        mounts[Path(os.fsdecode(point))] = filesystem.split()[:1] == [b"tmpfs"] and b"ro" in parts[5].split(b",")
+    return mounts
+
+
+def unfrozen_protected_launch(directory: Path, checkouts: Iterable[Path]) -> str | None:
+    """A running protected launch that would see a new entry of ``directory``, or None.
+
+    ``plan_protected_execution`` decides once, at launch, what a worker may
+    see; a checkout that appears later is covered only where that launch froze
+    the directory it appears in.  The kernel's own mount tables say so: a
+    process with a mount in one of ``checkouts`` (or in ``directory``) runs
+    under such a plan, and must have the plan's read-only tmpfs on
+    ``directory`` itself.  Anything unreadable is an answer of "unfrozen".
+    """
+    guarded = (directory, *checkouts)
+    try:
+        judged = {Path("/proc/self/mountinfo").read_bytes()}
+        processes = [entry for entry in Path("/proc").iterdir() if entry.name.isdigit()]
+    except OSError:
+        return "the running mount tables are unreadable"
+    for process in processes:
+        try:
+            raw = (process / "mountinfo").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as error:
+            if error.errno == errno.EINVAL:  # exited, not yet reaped: it has no mounts left
+                continue
+            return f"the mount table of pid {process.name} is unreadable"
+        if raw in judged:
+            continue
+        judged.add(raw)
+        try:
+            mounts = _mount_table(raw)
+        except (IndexError, ValueError):
+            return f"the mount table of pid {process.name} is unreadable"
+        if not mounts.get(directory) and any(_is_within(point, root) for point in mounts for root in guarded):
+            return f"protected launch pid {process.name} has not frozen {directory}"
+    return None
 
 
 _PROBE_SOURCE = r"""
