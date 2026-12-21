@@ -61,6 +61,12 @@ def _is_valid_sha256_hex(val: Any) -> bool:
         return False
 
 
+def _realized_m6_revenue(record: dict[str, Any]) -> Any:
+    """Return the reported M6 revenue; zero is a reported value, not a missing one."""
+    keys = ("realized_m6_net_revenue", "realized_180d_net_revenue", "m6_outcome", "realized_m6_revenue")
+    return next((record[key] for key in keys if record.get(key) is not None), None)
+
+
 @dataclass(frozen=True)
 class SiteScorePredictionRecord:
     """Canonical SiteScore prediction evidence record."""
@@ -699,15 +705,17 @@ def verify_sitescore_prediction_source(
         if exact_matches == len(outcomes_with_pred):
             errors.append(f"Illegal y_pred=y_true substitution detected: all {len(outcomes_with_pred)} predictions exactly match realized 90d net revenue")
 
+    # Zero is twice zero whatever the source did, so zero-revenue stores say nothing about a multiplier.
     m6_outcomes = [
         r for r in records
-        if _is_finite_float(r.get("realized_m6_net_revenue") or r.get("realized_180d_net_revenue"))
+        if _is_finite_float(_realized_m6_revenue(r))
         and _is_finite_float(r.get("realized_90d_net_revenue"))
+        and float(r["realized_90d_net_revenue"]) != 0.0
     ]
     if m6_outcomes and len(m6_outcomes) >= 5:
         fixed_mult_matches = sum(
             1 for r in m6_outcomes
-            if float(r.get("realized_m6_net_revenue") or r.get("realized_180d_net_revenue")) == float(r["realized_90d_net_revenue"]) * 2.0
+            if float(_realized_m6_revenue(r)) == float(r["realized_90d_net_revenue"]) * 2.0
         )
         if fixed_mult_matches == len(m6_outcomes):
             errors.append(f"Illegal fixed multiplier horizon metric detected: all {len(m6_outcomes)} M6 outcomes are exactly 2.0x 90d revenue")
@@ -716,7 +724,7 @@ def verify_sitescore_prediction_source(
         r for r in records
         if r.get("store_age_days") is not None
         and int(r.get("store_age_days", 0)) >= 180
-        and not _is_finite_float(r.get("realized_m6_net_revenue") or r.get("realized_180d_net_revenue") or r.get("m6_outcome") or r.get("realized_m6_revenue"))
+        and not _is_finite_float(_realized_m6_revenue(r))
         and r.get("m6_covered") is True
     ]
     if age_substituted:

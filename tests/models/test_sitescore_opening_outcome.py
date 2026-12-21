@@ -372,6 +372,15 @@ def test_sitescore_model_card_generation():
         ({"opened_on": "2025-12-13", "m12_days": 365}, 1),
         ({"opened_on": "2025-12-13", "label_covered_days": 90, "label_horizon_days": 90, "m6_days": 180, "m12_days": 365}, 1),
         ({"store_age_days": 400, "90d_days": 90, "m6_days": 100, "m6_covered": False}, 1),
+        # A long window proves the first 90 days only when it observed every day the store lived in it;
+        # otherwise the missing days may fall inside them.
+        ({"store_age_days": 400, "m6_days": 179}, 0),
+        ({"store_age_days": 400, "m12_days": 364}, 0),
+        ({"store_age_days": 200, "m6_days": 120}, 0),
+        ({"store_age_days": 200, "m6_days": 179, "m12_days": 199}, 0),
+        ({"store_age_days": 400, "m6_days": 179, "m12_days": 365}, 1),
+        ({"store_age_days": 120, "m6_days": 120}, 1),
+        ({"store_age_days": 200, "m12_days": 200}, 1),
         # A nominal horizon alone proves nothing without the view's completeness score.
         ({"opened_on": "2025-12-13", "label_horizon_days": 90}, 0),
     ],
@@ -752,7 +761,11 @@ def test_conflicting_predictions_for_one_horizon_are_never_picked_by_row_order(m
     assert (population["matched"], population["mae"]) == ((0, 1, 0), (None, 5.0, None))
 
 
-@pytest.mark.parametrize("flags", [{}, {"90d_covered": True, "m6_covered": True, "m12_covered": True}])
+@pytest.mark.parametrize("flags", [
+    {},
+    {"90d_covered": True, "m6_covered": True, "m12_covered": True},
+    {"90d_covered": True, "m6_covered": True, "m12_covered": True, "store_age_days": 365},
+])
 def test_six_complete_zero_revenue_rows_verify_with_and_without_a_prediction_source(monkeypatch, flags):
     # D. Runner and verifier read the same rows the same way.
     stores = [_view_row(f"store-{index}", **flags) for index in range(6)]
@@ -1095,6 +1108,26 @@ def test_entry_points_agree_on_the_real_postgresql_view(intake_blank_db, monkeyp
         for value, expected in (("NULL::boolean", everyone), ("true", everyone), ("false", nobody)):
             _backfill({**windows, **revenue, **_flags(value)})
             assert _check()[2]["mature"] == expected, value
+        # Windows against a store exactly 90 days old: none may exceed its age.
+        day90 = '{"opened_on": "2026-09-14", "label_maturity_time": "2026-12-13T00:00:00+00:00"}'
+        for columns, expected in (
+            ({"90d_days": "90"}, (eligible, 0, 0)),
+            ({"90d_days": "90", "store_age_days": age}, (eligible, 0, 0)),
+            ({"90d_days": "90", "store_age_days": "400"}, nobody),  # the reported age contradicts opened_on
+            ({"90d_days": "90", "m6_days": "180"}, nobody),
+            ({"90d_days": "90", "m12_days": "365"}, nobody),
+            ({"label_covered_days": "400"}, nobody),
+        ):
+            _backfill({**revenue, **columns}, day90)
+            assert _check()[2]["mature"] == expected, columns
+        # A partial long window may miss days inside the first 90, so it proves no 90d label. The view's
+        # completeness score is cleared so only the long windows can prove the 90d window.
+        for columns, expected in (
+            ({"m6_days": "179"}, (0, 0, eligible)),
+            ({"m6_days": "179", "m12_days": "365"}, (eligible, 0, eligible)),
+        ):
+            _backfill({**revenue, **columns}, '{"data_quality_score": null}')
+            assert _check()[2]["mature"] == expected, columns
         # D. Without a predictions table the disabled verdict recomputes without errors.
         _backfill({**windows, **revenue})
         result, _, _ = _check()
@@ -3456,7 +3489,10 @@ def test_inventory_horizon_maturity_respects_all_known_age_bounds():
         dict(row, realized_180d_net_revenue=None, realized_365d_net_revenue=None),
     ]
     result = run_benchmark_from_inventory(records=batch_records)
-    assert result.mature_label_count == 2  # the last row reports windows but no store age
+    # Only the 120-day store whose windows observed its whole life is 90d mature: the 400-day store's
+    # partial windows (179 of 180, 364 of 365 days) may miss days inside its first 90, and the last
+    # row reports windows but no store age.
+    assert result.mature_label_count == 1
     card = build_sitescore_opening_outcome_model_card(result)
     receipt = build_sitescore_gate2_receipt(result, model_card=card)
     assert receipt["is_governed_disabled"]

@@ -115,7 +115,8 @@ MATURITY_90D_DEFINITION = (
     "(90d_days or label_covered_days) "
     "OR (canonical view data_quality_score == 1.0 AND label_horizon_days "
     "AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') "
-    "OR (m6_days or m12_days with neither m6_covered nor m12_covered set to False) "
+    "OR (m6_days >= min(180, observable_age_days) or m12_days >= min(365, observable_age_days), "
+    "with neither m6_covered nor m12_covered set to False) "
     "AND 90d_covered is not False; "
     "store_age_days or opened_on alone never proves a complete 90d window, and a window alone never proves store age; "
     "each source row counts once and only a 90d prediction is matched to the 90d label; "
@@ -1591,9 +1592,14 @@ def evaluate_sitescore_opening_outcome_benchmark(
         # The view's nominal horizon needs its completeness score (checked above).
         if _NOMINAL_WINDOW_FIELD in provided and r.get("data_quality_score") is not None:
             return True
-        # Longer-horizon coverage may prove 90d observation only when not marked incomplete.
-        return bool(provided & {"m6_days", "m12_days"}) and all(
-            r.get(flag) in (None, True) for flag in ("m6_covered", "m12_covered")
+        # A longer window covers the first 90 days only when it observed every day the store lived in it
+        # (its full horizon, or the whole store age if younger) and is not marked incomplete; a partial
+        # count could be missing days inside the first 90.
+        if any(r.get(flag) not in (None, True) for flag in ("m6_covered", "m12_covered")):
+            return False
+        return any(
+            field_name in provided and r[field_name] >= min(horizon, observable_days)
+            for field_name, horizon in (("m6_days", 180), ("m12_days", 365))
         )
 
     # Build eligible outcome records first so M6/M12 legacy rules remain intact
