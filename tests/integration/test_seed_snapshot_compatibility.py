@@ -4272,3 +4272,123 @@ def test_canonical_daily_ledger_digest_covers_every_admission_field_and_event_ti
             history,
         )
     ) == base_full
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_readback_reports_zero_admitted_rows_with_affected_origin_receipts(
+    intake_blank_db,
+    tmp_path: Path,
+) -> None:
+    """Codex round-5 #3: one store, 56 consecutive days, the only complete 4-week window
+    holds one order corrected after that window. Training stays refused, but the existing
+    readback path still emits zero admitted rows plus the affected-origin/reason receipts."""
+    from models.model_ready.contracts import DataBounds
+    from product_ops.modeling.forecast_training import (
+        HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON,
+        ForecastHorizonContractError,
+        expand_forecast_horizon_rows,
+    )
+    from product_ops.modeling.install_views import ModelReadyViewInstaller
+    from tests.integration.test_model_ready_materialization import (
+        _insert_settled_utc_order_run,
+        _insert_store_txn,
+        _install_forecast_canonical_schema,
+        _PsycopgClient,
+        _utc_at,
+        _uuid,
+    )
+
+    readback = _load_readback_module()
+    spec = readback.forecast_simulated_spec(store_count=1, order_history_days=56, seed=20261111)
+    tenant_id = uuid.UUID(str(spec.tenant_id))
+    store_id = _uuid("store:zero-row-correction")
+    start_day = date(2026, 1, 1)
+    total_days = 56
+    end_day = start_day + timedelta(days=total_days - 1)
+    model_spec = MODEL_SPECS["forecastops"]
+    bounds = DataBounds(_utc_at(start_day, 0), _utc_at(end_day + timedelta(days=1), 0), 100_000)
+
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        connection.execute(
+            "ALTER TABLE data_plane.canonical_lineage ADD COLUMN content_sha256 TEXT"
+        )
+        connection.execute(
+            """
+            INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on, source_store_id)
+            VALUES (%s, %s, 'laundry', %s, 'ZR-STORE')
+            """,
+            (store_id, tenant_id, date(2025, 1, 1)),
+        )
+        txn_ids: dict[date, uuid.UUID] = {}
+        for offset in range(total_days):
+            day = start_day + timedelta(days=offset)
+            run_id = _insert_settled_utc_order_run(connection, day, name_prefix="zr")
+            txn_ids[day] = _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_id,
+                run_id=run_id,
+                day=day,
+                label=f"zr-{offset}",
+                net_amount=300.0 + offset,
+            )
+        connection.execute(
+            "UPDATE data_plane.canonical_lineage SET content_sha256 = md5(source_id)"
+        )
+        ModelReadyViewInstaller(_PsycopgClient(connection)).install()
+        # One order inside the only complete 4-week window is corrected after the window.
+        corr_time = _utc_at(end_day + timedelta(days=3), 12)
+        connection.execute(
+            "UPDATE core.transactions SET net_amount = net_amount + 1, "
+            "observation_time = %s, ingested_at = %s WHERE transaction_id = %s",
+            (corr_time, corr_time, txn_ids[start_day + timedelta(days=40)]),
+        )
+
+    params = {**intake_blank_db.server.admin_params, "dbname": intake_blank_db.dbname}
+    capture: dict[str, object] = {}
+    state = readback._collect_readback_state(
+        params=params,
+        spec=spec,
+        model_spec=model_spec,
+        bounds=bounds,
+        first_utc_day=start_day,
+        last_utc_day=end_day,
+        expected_orders=total_days,
+        scenario_events=(),
+        snapshot_db_path=tmp_path / "zero-row-snapshot.db",
+        snapshot_run_id="zero-row-readback",
+        out_loaded_rows=capture,
+    )
+    contract = state["training_contract"]
+    assert contract["status"] == "loaded"
+    assert contract["daily_rows"] > 0
+    assert contract["horizon_rows"] == 0
+    assert contract["training_rejection_reason"] == (
+        "horizon label maturity cannot exceed declared horizon observation window"
+    )
+    assert contract["excluded_horizon_sample_count"] >= 1
+    assert contract["excluded_horizon_reason_counts"] == {
+        HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON: contract["excluded_horizon_sample_count"]
+    }
+    affected = contract["excluded_horizon_samples"]
+    assert {s["store_id"] for s in affected} == {str(store_id)}
+    assert any(s["horizon_weeks"] == 4 for s in affected)
+    assert contract["affected_origin_dates"] == sorted({s["origin_date"] for s in affected})
+    # Maturity threshold unchanged: every excluded label matures after its horizon window.
+    for sample in affected:
+        assert datetime.fromisoformat(sample["label_maturity_time"]) > datetime.fromisoformat(
+            sample["prediction_origin_time"]
+        ) + timedelta(weeks=sample["horizon_weeks"])
+    assert state["dataset_snapshot"]["status"] == "not_materialized"
+    assert state["dataset_snapshot"]["admitted_horizon_rows"] == 0
+    assert state["dataset_snapshot"]["training_rejection_reason"] == contract[
+        "training_rejection_reason"
+    ]
+    assert "dataset_snapshot" not in capture
+    # The training entry still refuses the batch with the same reason.
+    with pytest.raises(ForecastHorizonContractError, match="cannot exceed declared horizon"):
+        expand_forecast_horizon_rows(capture["rows"])
+    assert state["canonical_daily_ledger"]["fields"] == list(
+        readback.CANONICAL_DAILY_LEDGER_FIELDS
+    )

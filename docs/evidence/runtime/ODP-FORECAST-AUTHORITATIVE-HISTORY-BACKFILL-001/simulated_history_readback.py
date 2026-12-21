@@ -4105,6 +4105,10 @@ def _collect_readback_state(
             "horizon_rows": len(expanded),
             "horizon_rows_by_weeks": {str(k): v for k, v in sorted(per_horizon.items())},
             "historical_correction_policy": expansion.policy.value,
+            "training_rejection_reason": expansion.training_rejection_reason(),
+            "affected_origin_dates": sorted(
+                {s.origin_date.isoformat() for s in expansion.excluded_samples}
+            ),
             "excluded_horizon_sample_count": len(expansion.excluded_samples),
             "excluded_horizon_reason_counts": dict(
                 sorted(Counter(s.reason for s in expansion.excluded_samples).items())
@@ -4118,6 +4122,15 @@ def _collect_readback_state(
             ),
             "inventory": inventory.to_dict(),
         }
+    if loaded is not None and not expanded:
+        # Every complete origin was excluded by the correction policy: keep the zero
+        # admitted rows and the affected-origin receipts; training stays refused.
+        dataset_snapshot_summary = {
+            "status": "not_materialized",
+            "training_rejection_reason": expansion.training_rejection_reason(),
+            "admitted_horizon_rows": 0,
+        }
+    elif loaded is not None:
         snapshot_as_of = max(r["label_maturity_time"] for r in expanded)
         if snapshot_as_of > loaded.as_of_time:
             raise SimulatedDataValidationError(
@@ -5307,7 +5320,7 @@ def _validate_forecast_daily_rows_for_batch(
     forecast_dataset_snapshot: Any | None = None,
     as_of_time: datetime,
     historical_correction_policy: HistoricalCorrectionPolicy,
-) -> tuple[Any, str, bool]:
+) -> tuple[Any, str | None, bool]:
     """Validate Forecast daily rows against manifest period, canonical lineage, and persisted snapshot."""
     from modules.learninghub.domain.dataset_snapshot import build_dataset_snapshot
     from product_ops.modeling.release import prepare_model_rows
@@ -5542,6 +5555,17 @@ def _validate_forecast_daily_rows_for_batch(
         forecast_loaded.rows,
         historical_correction_policy=historical_correction_policy,
     )
+    if not expansion.rows:
+        # The correction policy excluded every complete origin: no snapshot can exist, the
+        # readback reports zero admitted rows with the affected-origin receipts, and the
+        # training entry (expand_forecast_horizon_rows) still refuses this batch.
+        if forecast_dataset_snapshot is not None:
+            raise SimulatedDataValidationError(
+                "FORECAST_SNAPSHOT_MISMATCH",
+                f"Persisted dataset snapshot {forecast_dataset_snapshot.dataset_snapshot_id} exists "
+                "for a batch with zero admitted horizon rows",
+            )
+        return expansion, None, False
     snapshot_as_of = max(r["label_maturity_time"] for r in expansion.rows)
     if snapshot_as_of > as_of_time:
         raise SimulatedDataValidationError(
@@ -6192,7 +6216,7 @@ def build_cross_module_simulated_reconciliation(
         forecast_exclusion_counts = dict(exp_summary["exclusion_reason_counts"])
         expanded_store_ids = sorted({str(row["store_id"]) for row in expansion.rows})
         forecast_summary = {
-            "status": "expanded",
+            "status": "expanded" if expansion.rows else "no_admitted_rows",
             "dataset_version": spec.dataset_version,
             "manifest_version_sha256": manifest_version_sha256,
             "dataset_snapshot_id": forecast_snapshot_id,
@@ -6209,6 +6233,7 @@ def build_cross_module_simulated_reconciliation(
                 for k, v in exp_summary.items()
                 if k != "excluded_samples"
             },
+            "excluded_horizon_samples": exp_summary["excluded_samples"],
         }
 
     market_context: dict[str, Any] = {
