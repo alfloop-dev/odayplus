@@ -272,12 +272,17 @@ else:
 
         # The BFF is a consumer of the released data-platform read facade.
         # Resolve it at app composition time so the route never creates an
-        # implicit empty transport. Live deployments must inject the facade or
-        # transport supplied by the platform integration; local app startup may
-        # use an explicit in-memory replay solely to keep the API shell bootable.
+        # implicit empty transport. Live deployments read the platform's
+        # durable publication store (ODAY_PUBLISHED_PRODUCTS_ROOT, the same
+        # binding the platform writer publishes to) unless a transport is
+        # injected; local app startup without that binding may use an explicit
+        # in-memory replay solely to keep the API shell bootable.
         from modules.external_data.application.market_data_facade import MarketDataFacade
         from modules.external_data.infrastructure.data_platform_client import (
             InMemoryDataPlatformTransport,
+        )
+        from modules.external_data.infrastructure.published_product_store import (
+            PublishedProductStoreTransport,
         )
         from modules.market_intelligence_api.application.service import MarketIntelligenceService
 
@@ -287,6 +292,10 @@ else:
         market_intelligence_unavailable_reason: str | None = None
         if market_intelligence_service is None:
             if market_intelligence_facade is None and market_intelligence_repository is None:
+                if market_intelligence_transport is None:
+                    market_intelligence_transport = (
+                        PublishedProductStoreTransport.from_environment()
+                    )
                 if market_intelligence_transport is not None:
                     market_intelligence_facade = MarketDataFacade(
                         transport=market_intelligence_transport,
