@@ -526,6 +526,20 @@ describe("Find Areas geocoder wiring (W11 / UX-SCR-EXP-001)", () => {
     expect(lastHref).not.toContain("panel=market-intelligence");
   });
 
+  it("switches views from the lens rail so the map stays flush with both side rails", () => {
+    renderFindAreas("expansion-manager");
+
+    const toggle = screen.getByTestId("network-find-areas-view-toggle");
+    const lensRail = screen.getByTestId("find-areas-lens-list").parentElement?.parentElement;
+    expect(lensRail).toContainElement(toggle);
+    // Package 10 geometry: nothing may sit above the map inside its column.
+    const mapFrame = screen.getByTestId("find-areas-map-frame");
+    expect(mapFrame.previousElementSibling).toBeNull();
+
+    fireEvent.click(screen.getByTestId("find-areas-view-market-intelligence"));
+    expect(navigation.push.mock.calls.at(-1)?.[0]).toContain("panel=market-intelligence");
+  });
+
   it("surfaces Market Intelligence 503 unavailable errors honestly instead of fake empty success", async () => {
     navigation.search = "ws=network&tab=areas&panel=market-intelligence";
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {

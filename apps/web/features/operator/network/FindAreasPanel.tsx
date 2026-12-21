@@ -213,6 +213,38 @@ export function FindAreasPanel({
             ))}
           </div>
         </section>
+        {onChangeFindAreasView ? (
+          <section className={styles.card} aria-labelledby="find-areas-view-title">
+            <h3 className={styles.cardKicker} id="find-areas-view-title">
+              檢視
+            </h3>
+            <div
+              aria-label="找區域檢視切換"
+              className={styles.lensList}
+              data-testid="network-find-areas-view-toggle"
+              role="group"
+            >
+              <button
+                aria-pressed={activeFindAreasView === "map"}
+                className={styles.lensButton}
+                data-testid="find-areas-view-map"
+                onClick={() => onChangeFindAreasView("map")}
+                type="button"
+              >
+                地圖／熱區
+              </button>
+              <button
+                aria-pressed={activeFindAreasView === "market-intelligence"}
+                className={styles.lensButton}
+                data-testid="find-areas-view-market-intelligence"
+                onClick={() => onChangeFindAreasView("market-intelligence")}
+                type="button"
+              >
+                市場資料
+              </button>
+            </div>
+          </section>
+        ) : null}
         <section className={`${styles.card} ${styles.legend}`} aria-labelledby="find-areas-legend-title">
           <h3 className={styles.cardKicker} id="find-areas-legend-title">
             圖例
@@ -251,29 +283,6 @@ export function FindAreasPanel({
       </div>
 
       <div className={styles.center}>
-        {onChangeFindAreasView ? (
-          <div aria-label="找區域檢視切換" data-testid="network-find-areas-view-toggle" role="group">
-            <button
-              aria-pressed={activeFindAreasView === "map"}
-              className={styles.lensButton}
-              data-testid="find-areas-view-map"
-              onClick={() => onChangeFindAreasView("map")}
-              type="button"
-            >
-              找區域地圖／熱區
-            </button>
-            <button
-              aria-pressed={activeFindAreasView === "market-intelligence"}
-              className={styles.lensButton}
-              data-testid="find-areas-view-market-intelligence"
-              onClick={() => onChangeFindAreasView("market-intelligence")}
-              type="button"
-            >
-              市場資料 / Market Intelligence
-            </button>
-          </div>
-        ) : null}
-
         {activeFindAreasView === "market-intelligence" && marketIntelligenceSlot ? (
           <div data-testid="find-areas-market-intelligence-slot">
             {marketIntelligenceSlot}
