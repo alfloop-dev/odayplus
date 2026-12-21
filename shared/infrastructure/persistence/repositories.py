@@ -1826,7 +1826,20 @@ class DurableLearningHubRepository:
     # -- validation runs --------------------------------------------------
 
     def save_validation_run(self, validation_run: ValidationRun) -> ValidationRun:
-        with self.release_recovery_guard(validation_run.model_name):
+        from modules.learninghub.infrastructure.repositories import (
+            assert_validation_run_binding,
+            validation_runs_match,
+        )
+
+        with self.validation_run_guard(validation_run.model_name, validation_run.validation_run_id):
+            if self._store.put_if_absent(
+                self._VALIDATIONS, validation_run.validation_run_id, validation_run
+            ):
+                return validation_run
+            existing = self.get_validation_run(validation_run.validation_run_id)
+            assert_validation_run_binding(existing, validation_run)
+            if existing is not None and validation_runs_match(existing, validation_run):
+                return existing
             self._store.put(self._VALIDATIONS, validation_run.validation_run_id, validation_run)
             return validation_run
 
@@ -2260,6 +2273,19 @@ class DurableLearningHubRepository:
                 engine.query_one(
                     "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
                     (f"{self._BACKTEST_RECEIPTS_BY_ID}:{receipt_id}",),
+                )
+            yield
+
+    @contextmanager
+    def validation_run_guard(self, model_name: str, validation_run_id: str) -> Iterator[None]:
+        """Hold the model writer key, then the validation-run ID shared by all models."""
+
+        engine = self._store.engine
+        with self.release_recovery_guard(model_name):
+            if getattr(engine, "dialect", None) == "postgresql":
+                engine.query_one(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(?, 0)) AS locked",
+                    (f"{self._VALIDATIONS}:{validation_run_id}",),
                 )
             yield
 

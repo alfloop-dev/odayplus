@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+import math
+import numbers
+from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
+from fractions import Fraction
 from threading import RLock
 from typing import Any, Protocol, runtime_checkable
 
@@ -133,6 +137,110 @@ def assert_release_saga_fence(
         )
 
 
+def assert_validation_run_binding(
+    stored: ValidationRun | None,
+    incoming: ValidationRun,
+) -> None:
+    """Reject rebinding an existing global validation_run_id to another identity."""
+
+    if stored is None:
+        return
+    stored_identity = (stored.model_name, stored.model_version, stored.dataset_snapshot_id)
+    incoming_identity = (
+        incoming.model_name,
+        incoming.model_version,
+        incoming.dataset_snapshot_id,
+    )
+    if stored_identity != incoming_identity:
+        raise LearningHubReleaseConflict(
+            f"validation_run_id {incoming.validation_run_id!r} is already bound to "
+            f"{stored.model_name}:{stored.model_version} "
+            f"(dataset {stored.dataset_snapshot_id!r}) and cannot be rebound to "
+            f"{incoming.model_name}:{incoming.model_version} "
+            f"(dataset {incoming.dataset_snapshot_id!r})"
+        )
+
+
+def _is_bool_value(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    return type(value).__module__ == "numpy" and type(value).__name__ in {"bool", "bool_"}
+
+
+def _exact_real(value: Any) -> Any:
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    if isinstance(value, (Decimal, Fraction)):
+        return value
+    try:
+        return Fraction(*value.as_integer_ratio())
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+    except ValueError:
+        return math.nan
+
+
+def _same_number(left: Any, right: Any) -> bool:
+    if not all(isinstance(value, (numbers.Real, Decimal)) for value in (left, right)):
+        return _same_number(left.real, right.real) and _same_number(left.imag, right.imag)
+    left, right = _exact_real(left), _exact_real(right)
+    left_nan, right_nan = (
+        value.is_nan() if isinstance(value, Decimal) else value != value
+        for value in (left, right)
+    )
+    if left_nan or right_nan:
+        return left_nan and right_nan
+    return left == right
+
+
+def _same_validation_value(left: Any, right: Any) -> bool:
+    if _is_bool_value(left) or _is_bool_value(right):
+        return _is_bool_value(left) and _is_bool_value(right) and bool(left) == bool(right)
+    if isinstance(left, numbers.Number) and isinstance(right, numbers.Number):
+        return _same_number(left, right)
+    if is_dataclass(left) and not isinstance(left, type):
+        return type(left) is type(right) and all(
+            _same_validation_value(getattr(left, f.name), getattr(right, f.name))
+            for f in fields(left)
+        )
+    if isinstance(left, Mapping):
+        return (
+            isinstance(right, Mapping)
+            and left.keys() == right.keys()
+            and all(_same_validation_value(left[key], right[key]) for key in left)
+        )
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_validation_value(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return bool(left == right)
+
+
+def validation_runs_match(left: ValidationRun, right: ValidationRun) -> bool:
+    """Compare all ValidationRun fields exactly (handling NaN and list/tuple normalization)."""
+
+    return all(
+        _same_validation_value(getattr(left, name), getattr(right, name))
+        for name in (
+            "validation_run_id",
+            "model_name",
+            "model_version",
+            "dataset_snapshot_id",
+            "status",
+            "metrics",
+            "baseline_metrics",
+            "thresholds",
+            "segment_metrics",
+            "calibration_summary",
+            "failed_rules",
+            "created_at",
+            "decision_policy_version_id",
+        )
+    )
+
+
 @runtime_checkable
 class LearningHubRepository(Protocol):
     """Storage-neutral persistence surface for the Learning Hub registry.
@@ -191,6 +299,11 @@ class LearningHubRepository(Protocol):
         model_name: str,
         receipt_id: str,
     ) -> AbstractContextManager[None]: ...
+    def validation_run_guard(
+        self,
+        model_name: str,
+        validation_run_id: str,
+    ) -> AbstractContextManager[None]: ...
     def save_monitoring_evaluation(
         self, evaluation: MonitoringEvaluation
     ) -> MonitoringEvaluation: ...
@@ -244,6 +357,7 @@ class InMemoryLearningHubRepository:
     _release_locks: dict[str, RLock] = field(default_factory=dict, repr=False)
     _release_locks_guard: RLock = field(default_factory=RLock, repr=False)
     _backtest_receipt_lock: RLock = field(default_factory=RLock, repr=False)
+    _validation_run_lock: RLock = field(default_factory=RLock, repr=False)
 
     def save_dataset_snapshot(self, snapshot: DatasetSnapshot) -> DatasetSnapshot:
         self._datasets[snapshot.dataset_snapshot_id] = snapshot
@@ -287,11 +401,17 @@ class InMemoryLearningHubRepository:
         return self._model_cards.get((model_name, version))
 
     def save_validation_run(self, validation_run: ValidationRun) -> ValidationRun:
-        self._validation_runs[validation_run.validation_run_id] = validation_run
-        return validation_run
+        with self.validation_run_guard(validation_run.model_name, validation_run.validation_run_id):
+            existing = self._validation_runs.get(validation_run.validation_run_id)
+            assert_validation_run_binding(existing, validation_run)
+            if existing is not None and validation_runs_match(existing, validation_run):
+                return deepcopy(existing)
+            stored = deepcopy(validation_run)
+            self._validation_runs[validation_run.validation_run_id] = stored
+            return deepcopy(stored)
 
     def get_validation_run(self, validation_run_id: str) -> ValidationRun | None:
-        return self._validation_runs.get(validation_run_id)
+        return deepcopy(self._validation_runs.get(validation_run_id))
 
     def save_backtest_receipt(self, receipt: BacktestReceipt) -> BacktestReceipt:
         # A frozen receipt still holds mutable mappings. Store and return private
@@ -467,6 +587,21 @@ class InMemoryLearningHubRepository:
                 self._backtest_receipts.update(latest)
                 raise
 
+    @contextmanager
+    def validation_run_guard(self, model_name: str, validation_run_id: str) -> Iterator[None]:
+        """Hold the model writer key, then the validation-run-ID lock shared by all models."""
+
+        with self.release_recovery_guard(model_name), self._validation_run_lock:
+            existing = self._validation_runs.get(validation_run_id)
+            try:
+                yield
+            except BaseException:
+                if existing is None:
+                    self._validation_runs.pop(validation_run_id, None)
+                else:
+                    self._validation_runs[validation_run_id] = existing
+                raise
+
     def save_monitoring_evaluation(self, evaluation: MonitoringEvaluation) -> MonitoringEvaluation:
         self._monitoring_evaluations[evaluation.evaluation_id] = evaluation
         return evaluation
@@ -566,4 +701,6 @@ __all__ = [
     "ReleaseDecisionRecord",
     "ReleaseSagaState",
     "assert_release_saga_fence",
+    "assert_validation_run_binding",
+    "validation_runs_match",
 ]

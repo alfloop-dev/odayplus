@@ -17,6 +17,7 @@ from infra.mlflow.runtime import MlflowServerSettings, MlflowServerSettingsError
 from models.shared_ml import (
     MetricThreshold,
     ModelAlias,
+    ModelCardApproval,
     ModelStage,
     SegmentMetric,
     ValidationStatus,
@@ -4675,15 +4676,122 @@ def test_preparation_failure_invalidates_previous_passed_unreleased_candidate(
     try:
         repository = DurableLearningHubRepository(SqliteDocumentStore(reopened))
         reader = LearningHubService(repository=repository, audit_log=DurableAuditLog(reopened))
-        for release_type in (ReleaseType.CANARY, ReleaseType.FULL):
+        for release_type in (ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL):
             with pytest.raises(LearningHubError, match="backtest gate failed"):
                 _request_isolated_release(
                     reader, version=candidate.version, release_type=release_type,
                     rollback_target=candidate.version, approval_id=f"missing-{release_type.value}",
                 )
+        # Even #2002 automated-validation-gate SHADOW must fail when the latest receipt is FAILED.
+        card = repository.get_model_card(spec.model_name, candidate.version)
+        repository.save_model_card(
+            replace(
+                card,
+                approvals=tuple(card.approvals)
+                + (
+                    ModelCardApproval(
+                        approver="ml-training-operator",
+                        role="automated-validation-gate",
+                    ),
+                ),
+            )
+        )
+        with pytest.raises(LearningHubError, match="backtest gate failed"):
+            reader.request_release(
+                model_name=spec.model_name,
+                version=candidate.version,
+                release_type=ReleaseType.SHADOW,
+                reason="isolated auto-gate shadow release test",
+                approval_id="missing-shadow-auto-gate",
+                rollback_target=None,
+                monitoring_window="48h",
+                success_criteria=("low error",),
+                fail_criteria=("drift",),
+                affected_modules=("forecastops",),
+                requested_by="ml-training-operator",
+                approved_by="ml-training-operator",
+                expected_release_revision=repository.get_release_revision(spec.model_name),
+                idempotency_key="missing-shadow-auto-gate",
+            )
         assert all(repository.get_alias(spec.model_name, alias) is None for alias in ModelAlias)
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("quality_field", ["data_quality_score", "confidence"])
+def test_promote_shadow_rejects_failed_retrain_and_preserves_qualified_auto_gate(
+    quality_field: str,
+) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    application = _promotion_application()
+    enable_model_publish(application.service, tenant_id="tenant-modeling")
+    repository = application.service.repository
+    policy = default_model_performance_drift_policy()
+    failed_version = "2026.07.24.shadow-failed"
+    _register_promotable_candidate(application, failed_version)
+    mv = repository.get_model_version(spec.model_name, failed_version)
+    application.service.evaluate_backtest(
+        model_name=spec.model_name,
+        model_version=failed_version,
+        dataset_snapshot_id=mv.dataset_snapshot_id,
+        code_version=mv.git_sha,
+        metrics={"normalized_mae": 0.11, "p80_coverage": 0.82},
+        baseline_metrics={"normalized_mae": 0.15, "p80_coverage": 0.78},
+        decision_policy=policy,
+    )
+    rows = _raw_forecast_rows(200)
+    rows[0][quality_field] = None
+    with pytest.raises((DatasetQualityAdmissionError, ModelReadyDataError)):
+        _policy_application(application.service, _loaded(rows)).train(
+            spec=spec, version=failed_version, bounds=DataBounds(
+                datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 7, 1, tzinfo=UTC), 1000
+            )
+        )
+    assert repository.get_backtest_receipt(spec.model_name, failed_version).status is ValidationStatus.FAILED
+    approvals_before = repository.get_model_card(spec.model_name, failed_version).approvals
+
+    with pytest.raises(LearningHubError, match="backtest gate failed"):
+        application.promote(
+            spec=spec,
+            version=failed_version,
+            approval_payload=_approval(
+                model_version=failed_version,
+                release_type="shadow",
+                role="automated-validation-gate",
+                approver="ml-training-operator",
+            ),
+            rollback_target=None,
+        )
+    assert repository.get_model_card(spec.model_name, failed_version).approvals == approvals_before
+    assert repository.get_alias(spec.model_name, ModelAlias.SHADOW) is None
+
+    # A separate qualified version still succeeds for SHADOW with automated-validation-gate.
+    good_version = "2026.07.25.shadow-ok"
+    _register_promotable_candidate(application, good_version)
+    good_mv = repository.get_model_version(spec.model_name, good_version)
+    application.service.evaluate_backtest(
+        model_name=spec.model_name,
+        model_version=good_version,
+        dataset_snapshot_id=good_mv.dataset_snapshot_id,
+        code_version=good_mv.git_sha,
+        metrics={"normalized_mae": 0.11, "p80_coverage": 0.82},
+        baseline_metrics={"normalized_mae": 0.15, "p80_coverage": 0.78},
+        decision_policy=policy,
+    )
+    promoted = application.promote(
+        spec=spec,
+        version=good_version,
+        approval_payload=_approval(
+            approval_id="MRB-2026-0099",
+            model_version=good_version,
+            release_type="shadow",
+            role="automated-validation-gate",
+            approver="ml-training-operator",
+        ),
+        rollback_target=None,
+    )
+    assert promoted["status"] == "promoted"
+    assert repository.get_alias(spec.model_name, ModelAlias.SHADOW).version == good_version
 
 
 @pytest.mark.parametrize("quality_field", ["data_quality_score", "confidence"])

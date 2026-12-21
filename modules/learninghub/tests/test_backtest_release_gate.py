@@ -4009,3 +4009,148 @@ def test_passing_backtest_receipt_cannot_bypass_validation_model_or_version_bind
     finally:
         if engine is not None:
             engine.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_shadow_rejects_failed_backtest_while_qualified_auto_gate_passes(
+    tmp_path: Path, durable: bool
+) -> None:
+    engine = SqliteEngine(str(tmp_path / "shadow-backtest.db")) if durable else None
+    try:
+        repository = (
+            DurableLearningHubRepository(SqliteDocumentStore(engine))
+            if durable
+            else InMemoryLearningHubRepository()
+        )
+        audit_log = DurableAuditLog(engine) if durable else InMemoryAuditLog()
+        service, repo = _setup_service(repository, audit_log=audit_log)
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        policy = default_model_performance_drift_policy()
+        failed_candidate = prepare_candidate(service, "1.0.0", decision_policy=policy)
+        good_candidate = prepare_candidate(service, "1.1.0", decision_policy=policy)
+        assert repo.get_backtest_receipt(failed_candidate.model_name, "1.0.0").passed
+
+        # Re-evaluating the unreleased DEV candidate to FAILED supersedes its PASSED receipt.
+        failed = service.evaluate_backtest(
+            model_name=failed_candidate.model_name,
+            model_version="1.0.0",
+            dataset_snapshot_id=failed_candidate.dataset_snapshot_id,
+            code_version=failed_candidate.git_sha,
+            metrics={"normalized_mae": 0.90, "p80_coverage": 0.40},
+            baseline_metrics={"normalized_mae": 0.20, "p80_coverage": 0.80},
+            decision_policy=policy,
+        )
+        assert failed.status is ValidationStatus.FAILED
+
+        card = repo.get_model_card(failed_candidate.model_name, "1.0.0")
+        repo.save_model_card(
+            replace(
+                card,
+                approvals=tuple(card.approvals)
+                + (
+                    ModelCardApproval(
+                        approver="ml-owner", role="automated-validation-gate"
+                    ),
+                ),
+            )
+        )
+        for requested_by, approved_by, approval_id in (
+            ("ml-owner", "reviewer-a", "shadow-failed-human"),
+            ("ml-owner", "ml-owner", "shadow-failed-auto"),
+        ):
+            with pytest.raises(LearningHubError, match="backtest gate failed"):
+                _request_release(
+                    service,
+                    model_name=failed_candidate.model_name,
+                    version="1.0.0",
+                    release_type=ReleaseType.SHADOW,
+                    reason="must reject failed retrain even for shadow",
+                    approval_id=approval_id,
+                    rollback_target=None,
+                    monitoring_window="24h",
+                    success_criteria=("ok",),
+                    fail_criteria=("failed",),
+                    requested_by=requested_by,
+                    approved_by=approved_by,
+                )
+        assert repo.get_alias(failed_candidate.model_name, ModelAlias.SHADOW) is None
+
+        # A separate qualified candidate still passes SHADOW with automated-validation-gate.
+        good_card = repo.get_model_card(good_candidate.model_name, "1.1.0")
+        repo.save_model_card(
+            replace(
+                good_card,
+                approvals=tuple(good_card.approvals)
+                + (
+                    ModelCardApproval(
+                        approver="ml-owner", role="automated-validation-gate"
+                    ),
+                ),
+            )
+        )
+        decision = _request_release(
+            service,
+            model_name=good_candidate.model_name,
+            version="1.1.0",
+            release_type=ReleaseType.SHADOW,
+            reason="qualified shadow automated gate",
+            approval_id="shadow-qualified-auto",
+            rollback_target=None,
+            monitoring_window="24h",
+            success_criteria=("ok",),
+            fail_criteria=("drift",),
+            requested_by="ml-owner",
+            approved_by="ml-owner",
+        )
+        assert decision.release_type is ReleaseType.SHADOW
+        assert repo.get_alias(good_candidate.model_name, ModelAlias.SHADOW).version == "1.1.0"
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("backend", ["in-memory", "sqlite", _POSTGRES_BACKEND])
+@pytest.mark.parametrize("rebind_field", ["model_name", "model_version", "dataset_snapshot_id"])
+def test_validation_run_id_rebind_rejected_atomically_across_backends(
+    tmp_path: Path, backend: str, rebind_field: str
+) -> None:
+    from modules.learninghub.infrastructure.repositories import LearningHubReleaseConflict
+
+    engine = None
+    try:
+        if backend == "in-memory":
+            repo = InMemoryLearningHubRepository()
+            audit_log = InMemoryAuditLog()
+            service = LearningHubService(
+                repository=repo, registry=MlflowRegistryAdapter(repo), audit_log=audit_log
+            )
+        else:
+            config = _release_process_config(tmp_path, backend)
+            engine, service = _connect_release_process(config)
+            repo = service.repository
+        model_name = (
+            DEFAULT_MODEL_NAME if backend == "in-memory" else config["model_name"]
+        )
+        policy = model_performance_policy_for_model(model_name)
+        candidate = prepare_candidate(
+            service, "1.0.0", model_name=model_name, decision_policy=policy
+        )
+        orig_card = repo.get_model_card(model_name, "1.0.0")
+        orig_run = repo.get_validation_run(orig_card.validation_run_id)
+        assert orig_run is not None
+
+        # Identical replay is idempotent.
+        assert repo.save_validation_run(orig_run) == orig_run
+
+        changes = {
+            "model_name": {"model_name": "other_model_rebind"},
+            "model_version": {"model_version": "9.9.9"},
+            "dataset_snapshot_id": {"dataset_snapshot_id": "other-snapshot-rebind"},
+        }[rebind_field]
+        conflict_run = replace(orig_run, **changes)
+        with pytest.raises(LearningHubReleaseConflict, match="already bound to"):
+            repo.save_validation_run(conflict_run)
+        assert repo.get_validation_run(orig_run.validation_run_id) == orig_run
+    finally:
+        if engine is not None:
+            engine.close()

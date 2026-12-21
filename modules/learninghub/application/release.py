@@ -74,6 +74,8 @@ from modules.learninghub.infrastructure.repositories import (
     LearningHubReleaseConflict,
     LearningHubReleaseFenced,
     assert_release_saga_fence,
+    assert_validation_run_binding,
+    validation_runs_match,
 )
 from modules.learninghub.runtime import (
     LearningHubRuntimeConfigurationError,
@@ -419,7 +421,10 @@ class LearningHubService:
             min_training_records=min_training_records,
             decision_policy=decision_policy,
         )
-        return self.repository.save_validation_run(validation_run)
+        try:
+            return self.repository.save_validation_run(validation_run)
+        except LearningHubReleaseConflict as exc:
+            raise LearningHubConflictError(str(exc)) from exc
 
     @staticmethod
     def _assert_validation_binding(
@@ -469,7 +474,22 @@ class LearningHubService:
             model_card=model_card,
             validation_run=validation_run,
         )
-        self.repository.save_validation_run(validation_run)
+        try:
+            with self.repository.validation_run_guard(
+                model_version.model_name, validation_run.validation_run_id
+            ):
+                existing = self.repository.get_validation_run(validation_run.validation_run_id)
+                assert_validation_run_binding(existing, validation_run)
+                if existing is not None:
+                    if not validation_runs_match(existing, validation_run):
+                        raise LearningHubConflictError(
+                            f"validation run {validation_run.validation_run_id!r} already "
+                            "registered with different evidence"
+                        )
+                else:
+                    self.repository.save_validation_run(validation_run)
+        except LearningHubReleaseConflict as exc:
+            raise LearningHubConflictError(str(exc)) from exc
         self.repository.save_model_card(model_card)
 
         if isinstance(self.artifact_store, LocalModelArtifactStore):
@@ -1109,19 +1129,24 @@ class LearningHubService:
                     alias_mutations = [(released_alias, version)]
             saga = self._save_saga(saga, state=ReleaseSagaState.MODEL_STATE_APPLIED)
             with self._release_effects(saga):
-                # Re-read governance for every release type: the global run ID
-                # or the version's receipt may have changed since model state.
-                self._release_governance_metadata(
+                # Re-read governance for every release type: the card, named approval,
+                # validation run, or backtest receipt may have changed since model state.
+                latest_governance = self._release_governance_metadata(
                     model_name=model_name,
                     version=released_version,
                     saga=saga,
                     command=command,
                 )
+                if latest_governance != governance:
+                    raise LearningHubError(
+                        f"release governance for {model_name}:{released_version} changed "
+                        "after model state was staged"
+                    )
                 self._synchronize_aliases(model_name, alias_mutations)
                 self.registry.assert_release_governance(
                     model_name=model_name,
                     version=released_version,
-                    expected=governance,
+                    expected=latest_governance,
                     alias=released_alias,
                 )
             saga = self._save_saga(saga, state=ReleaseSagaState.ALIASES_APPLIED)
@@ -1232,6 +1257,37 @@ class LearningHubService:
             raise LearningHubError(
                 f"release target {model_name}:{version} requires an approved model card"
             )
+        release_type = ReleaseType(command["release_type"])
+        decision = command["decision"]
+        if release_type is ReleaseType.ROLLBACK:
+            source_card = self._require_model_card(model_name, str(command["version"]))
+            self._assert_release_authority(
+                model_card=source_card,
+                release_type=release_type,
+                requested_by=str(command["requested_by"]),
+                approved_by=str(command["approved_by"]),
+            )
+        else:
+            self._assert_release_authority(
+                model_card=model_card,
+                release_type=release_type,
+                requested_by=str(command["requested_by"]),
+                approved_by=str(command["approved_by"]),
+            )
+        card_checksum = _model_card_checksum(model_card)
+        if (
+            decision.model_name != model_name
+            or decision.to_version != version
+            or decision.dataset_snapshot_id != model_version.dataset_snapshot_id
+            or decision.feature_schema_version != model_version.feature_schema_version
+            or decision.label_version != model_version.label_version
+            or decision.model_artifact_uri != model_version.artifact_uri
+            or decision.model_card_checksum != card_checksum
+        ):
+            raise LearningHubError(
+                f"release target {model_name}:{version} model card or lineage changed "
+                "after release intent was recorded"
+            )
         metadata = {
             "release_id": saga.release_id,
             "release_revision": saga.release_revision,
@@ -1239,18 +1295,17 @@ class LearningHubService:
             "release_scope": "global",
             "requested_by": str(command["requested_by"]),
             "release_approved_by": str(command["approved_by"]),
-            "model_card_checksum": _model_card_checksum(model_card),
+            "model_card_checksum": card_checksum,
             "validation_run_id": model_card.validation_run_id,
             "validation_status": validation_run.status.value,
         }
-        if ReleaseType(command["release_type"]) in {ReleaseType.FULL, ReleaseType.CANARY}:
+        if release_type in {ReleaseType.FULL, ReleaseType.CANARY}:
             backtest_receipt = self._assert_backtest_gate(
                 model_version=model_version,
                 model_card=model_card,
                 validation_run=validation_run,
-                release_type=ReleaseType(command["release_type"]),
+                release_type=release_type,
             )
-            decision = command["decision"]
             if (
                 decision.model_name != model_name
                 or decision.to_version != version
@@ -1260,8 +1315,24 @@ class LearningHubService:
                 raise LearningHubError(
                     "backtest receipt bound to release decision was superseded or does not match target"
                 )
+        elif release_type is ReleaseType.SHADOW:
+            backtest_receipt = self.repository.get_backtest_receipt(model_name, version)
+            if backtest_receipt is not None:
+                backtest_receipt = self._assert_backtest_gate(
+                    model_version=model_version,
+                    model_card=model_card,
+                    validation_run=validation_run,
+                    release_type=release_type,
+                )
+            expected_receipt_id = (
+                backtest_receipt.receipt_id if backtest_receipt is not None else None
+            )
+            if decision.backtest_receipt_id != expected_receipt_id:
+                raise LearningHubError(
+                    "backtest receipt bound to release decision was superseded or does not match target"
+                )
         else:
-            # SHADOW and ROLLBACK retain their existing admission semantics.
+            # ROLLBACK retains its existing admission semantics.
             backtest_receipt = self.repository.get_backtest_receipt(model_name, version)
         if backtest_receipt is not None:
             metadata["backtest_receipt_id"] = backtest_receipt.receipt_id
@@ -2391,6 +2462,20 @@ class LearningHubService:
                 validation_run=validation_run,
                 release_type=release_type,
             )
+        elif release_type is ReleaseType.SHADOW:
+            if (
+                self.repository.get_backtest_receipt(
+                    model_version.model_name,
+                    model_version.version,
+                )
+                is not None
+            ):
+                self._assert_backtest_gate(
+                    model_version=model_version,
+                    model_card=model_card,
+                    validation_run=validation_run,
+                    release_type=release_type,
+                )
 
     def _assert_backtest_gate(
         self,

@@ -729,6 +729,16 @@ class BoundedModelTrainingRelease:
             model_card=model_card,
             validation_run=validation,
         )
+        if release_type in {ReleaseType.FULL, ReleaseType.CANARY} or (
+            release_type is ReleaseType.SHADOW
+            and self.service.repository.get_backtest_receipt(spec.model_name, version) is not None
+        ):
+            self.service._assert_backtest_gate(
+                model_version=model_version,
+                model_card=model_card,
+                validation_run=validation,
+                release_type=release_type,
+            )
         model_artifact_sha256 = str(model_version.monitoring_config.get("artifact_sha256") or "")
         if not model_artifact_sha256 or not self.artifact_store.verify_uri(
             model_version.artifact_uri,
