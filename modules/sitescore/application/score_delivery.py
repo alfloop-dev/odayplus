@@ -370,6 +370,19 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
             head = documents.locked(documents.HEADS, row["payload"]["candidate_site_id"])
             documents.cas(documents.HEADS, row["payload"]["candidate_site_id"], head["version"],
                           {**head, "active_request_id": None, "latest_succeeded_request_id": request_id})
+        elif (
+            row["status"] in {"FAILED", "DEAD_LETTER"}
+            and isinstance(row.get("last_error"), dict)
+            and row["last_error"].get("code") == "SITESCORE_DECISION_CONTEXT_CHANGED"
+        ):
+            head = documents.locked(documents.HEADS, row["payload"]["candidate_site_id"])
+            if head and head.get("active_request_id") == request_id:
+                documents.cas(
+                    documents.HEADS,
+                    row["payload"]["candidate_site_id"],
+                    head["version"],
+                    {**head, "active_request_id": None},
+                )
 
     def _audit(self, row: dict, intake: dict, action: str, actor: str, *, result: str = "SUCCEEDED") -> None:
         audit_id = str(uuid4())

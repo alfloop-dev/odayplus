@@ -547,8 +547,11 @@ def test_sitescore_report_service_production_wires_all_three_services_complete_g
 
         assert first.recommendation == SiteScoreRecommendation.GO
         assert first.has_financial_result is True
-        assert first.payback_period is not None and first.payback_p50_months is not None
-        assert first.payback_period.p10 <= first.payback_p50_months <= first.payback_period.p90
+        # Deterministic scenarios are never fabricated into probabilistic P10/P90 intervals.
+        assert first.payback_period is None
+        assert first.payback_p50_months == pytest.approx(
+            first.economics_assessment["metrics"]["simple_payback"]["payback_months"]
+        )
         assert first.buildout_capex == pytest.approx(
             first.economics_assessment["assumptions"]["total_equipment_capex"]
             + first.economics_assessment["assumptions"]["total_fitout_capex"]
@@ -815,3 +818,188 @@ def test_production_scoring_never_invokes_legacy_payback_or_leaks_legacy_factors
             poc_engine.close()
     finally:
         engine.close()
+
+
+def test_sitescore_v3_decoded_site_market_context_document_via_data_platform_client():
+    from modules.external_data.infrastructure.data_platform_client import (
+        DataPlatformClient,
+        InMemoryDataPlatformTransport,
+    )
+    from modules.sitescore.v3.application.service import extract_component_score
+
+    site_id = "SITE-DECODED-001"
+    tenant_id = "tenant-decoded-001"
+    manifest_id = "mf-decoded-001"
+    wire_doc = {
+        "contract_version": "emgi.site-market-context.v1",
+        "document_id": "smc-doc-decoded-001",
+        "product_version": "0.4.1",
+        "generated_at": "2026-12-21T00:00:00Z",
+        "period_grain": "MONTHLY",
+        "period_key": "2026-12",
+        "tenant_id": tenant_id,
+        "contexts": [
+            {
+                "context_id": "ctx-decoded-001",
+                "period_grain": "MONTHLY",
+                "period_key": "2026-12",
+                "component_manifest_refs": [
+                    {
+                        "component_id": "comp-decoded-001",
+                        "component_kind": "CUSTOM",
+                        "contract_id": "emgi.site-market-context.v1",
+                        "sha256": "a" * 64,
+                        "feature_manifest_id": manifest_id,
+                    }
+                ],
+                "identity": {
+                    "site_id": site_id,
+                    "site_name": "Decoded Test Site",
+                    "latitude": 25.033964,
+                    "longitude": 121.564468,
+                    "primary_h3_index": "8928308280fffff",
+                    "h3_resolution": 9,
+                    "metadata": {"zoning": "commercial"},
+                },
+                "catchment": {
+                    "catchment_id": "cat-decoded-001",
+                    "travel_mode": "pedestrian",
+                    "cutoff_seconds": 600,
+                    "routing_engine": "valhalla",
+                    "graph_version": "v1.0",
+                    "status": "available",
+                    "h3_cells": ["8928308280fffff"],
+                    "h3_resolution": 9,
+                    "total_cells_count": 1,
+                    "geom": {
+                        "type": "Polygon",
+                        "coordinates": [
+                            [
+                                [121.5, 25.0],
+                                [121.6, 25.0],
+                                [121.6, 25.1],
+                                [121.5, 25.1],
+                                [121.5, 25.0],
+                            ]
+                        ],
+                    },
+                },
+                "demand": {"status": "available", "total_population": 45_000.0, "density_per_sq_km": 18_000.0},
+                "poi": {"status": "available", "total_poi_count": 300},
+                "competitor": {"status": "available", "active_competitors": 1, "competitor_density_per_sq_km": 0.5},
+                "rent": {"status": "available", "median_rent_per_ping": 1_400.0},
+                "listing": {"status": "available", "average_area_ping": 28.0, "median_asking_rent_per_ping": 1_400.0},
+                "mobility": {"status": "available"},
+                "traffic": {"status": "available"},
+                "event": {"status": "available", "active_events_count": 0, "events": []},
+                "coverage": {"overall_readiness": "ready", "domain_coverage": {"GEOGRAPHY": "complete"}, "has_gaps": False, "readiness_reasons": []},
+                "source_support": {"source_dataset_ids": ["ds-1"], "observation_count": 100, "sample_count": 100},
+                "metadata": {
+                    "sitescore_components": {
+                        "demand_score": 0.85,
+                        "format_score": 0.9,
+                        "ramp_score": 0.8,
+                        "cannibalization_score": 0.1,
+                        "economics_score": 0.9,
+                        "policy_score": 1.0,
+                    }
+                },
+            }
+        ],
+        "source_support": {"source_dataset_ids": ["ds-1"], "observation_count": 100, "sample_count": 100},
+    }
+    survey = {
+        "survey_id": "survey-decoded-001",
+        "target_entity_id": site_id,
+        "survey_type": "PHYSICAL_FEASIBILITY",
+        "review_status": "APPROVED",
+        "attributes": {
+            "legal_use_restrictions": "NONE",
+            "frontage_meters": 5.0,
+            "utilities_power_capacity_amp": 100,
+            "utilities_water_pressure_psi": 40,
+            "utilities_drainage_available": True,
+            "flood_risk_level": "LOW",
+            "loading_zone_available": True,
+            "temporary_stop_allowed": True,
+        },
+    }
+
+    transport = InMemoryDataPlatformTransport()
+    transport.store_document("emgi.site-market-context.v1", "smc-doc-decoded-001", wire_doc)
+    client = DataPlatformClient(transport=transport)
+    decoded = client.get_site_market_context_document(site_id=site_id, tenant_id=tenant_id)
+    assert "demand_score" not in decoded.to_dict()["contexts"][0]
+
+    feasibility_doc = SiteFeasibilityService().evaluate_feasibility(
+        site_id=site_id, market_context=decoded, surveys=[survey], tenant_id=tenant_id,
+    )
+    economics_doc = SiteEconomicsService(registry=synthetic_g2_registry()).evaluate_site_market_context(
+        market_context=decoded, tenant_id=tenant_id, site_id=site_id,
+        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0),
+    )
+    v3_doc = SiteScoreV3Service().evaluate(
+        site_id=site_id, manifest_id=manifest_id, market_context=decoded,
+        feasibility_doc=feasibility_doc, economics_doc=economics_doc, tenant_id=tenant_id,
+    )
+    assert v3_doc.assessment.availability == ScoreAvailability.AVAILABLE
+    assert v3_doc.assessment.readiness == DecisionReadiness.READY
+    assert v3_doc.assessment.decision == SiteScoreDecision.GO
+    assert v3_doc.assessment.components is not None
+    assert v3_doc.assessment.components.demand_score == 0.85
+    assert (
+        v3_doc.source_market_context_sha256
+        == feasibility_doc.metadata["source_market_context_sha256"]
+        == economics_doc.source_market_context_sha256
+    )
+
+    # Without metadata.sitescore_components, decoded doc stays UNAVAILABLE_MISSING_INPUT / INCOMPLETE.
+    empty_meta = {**wire_doc, "document_id": "smc-doc-decoded-empty", "contexts": [{**wire_doc["contexts"][0], "metadata": {}}]}
+    t2 = InMemoryDataPlatformTransport()
+    t2.store_document("emgi.site-market-context.v1", "smc-doc-decoded-empty", empty_meta)
+    decoded_empty = DataPlatformClient(transport=t2).get_site_market_context_document(site_id=site_id, tenant_id=tenant_id)
+    v3_empty = SiteScoreV3Service().evaluate(
+        site_id=site_id, manifest_id=manifest_id, market_context=decoded_empty,
+        feasibility_doc=feasibility_doc, economics_doc=economics_doc, tenant_id=tenant_id,
+    )
+    assert v3_empty.assessment.availability == ScoreAvailability.UNAVAILABLE_MISSING_INPUT
+    assert v3_empty.assessment.decision == SiteScoreDecision.INCOMPLETE
+
+    # Conflicting top-level vs metadata.sitescore_components or invalid values fail closed.
+    assert extract_component_score({"demand_score": 0.8, "metadata": {"sitescore_components": {"demand_score": 0.2}}}, "demand_score") == (None, False)
+    assert extract_component_score({"metadata": {"sitescore_components": {"demand_score": True}}}, "demand_score") == (None, False)
+    assert extract_component_score({"metadata": {"demand_score": 0.8, "sitescore_components": {"demand_score": 0.8}}}, "demand_score") == (0.8, True)
+    assert extract_component_score({"metadata": {"demand_score": "0.8"}}, "demand_score") == (None, False)
+
+
+def test_derive_payback_interval_preserves_unknown_and_right_censored_semantics():
+    from types import SimpleNamespace
+
+    from modules.sitescore.application.reporting import _derive_payback_interval
+
+    # Uncensored base payback exposes only base simple payback, never fabricating P10/P90.
+    uncensored_doc = SimpleNamespace(
+        metrics=SimpleNamespace(simple_payback=SimpleNamespace(is_censored=False, payback_months=24.5)),
+        scenarios={
+            "optimistic": SimpleNamespace(is_payback_censored=False, simple_payback_months=18.0),
+            "pessimistic": SimpleNamespace(is_payback_censored=True, simple_payback_months=None),
+        },
+    )
+    assert _derive_payback_interval(uncensored_doc) == (None, 24.5)
+
+    # Censored base payback stays (None, None) without backfilling from optimistic/horizon.
+    censored_doc = SimpleNamespace(
+        metrics=SimpleNamespace(simple_payback=SimpleNamespace(is_censored=True, payback_months=None)),
+        scenarios={
+            "optimistic": SimpleNamespace(is_payback_censored=False, simple_payback_months=40.0),
+            "pessimistic": SimpleNamespace(is_payback_censored=True, simple_payback_months=None),
+        },
+    )
+    assert _derive_payback_interval(censored_doc) == (None, None)
+
+    # Non-finite or missing base payback stays (None, None).
+    nonfinite_doc = SimpleNamespace(
+        metrics=SimpleNamespace(simple_payback=SimpleNamespace(is_censored=False, payback_months=float("inf"))),
+        scenarios={},
+    )
+    assert _derive_payback_interval(nonfinite_doc) == (None, None)

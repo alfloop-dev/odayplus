@@ -486,3 +486,50 @@ def test_saved_wired_report_exposes_v3_feasibility_economics_via_sitescore_get_e
         assert versions[-1]["sitescore_v3_assessment"]["document_id"] == "v3-doc-api-1"
         assert versions[-1]["economics_assessment"]["metrics"]["levered_npv"] == 1_250_000.0
         assert versions[-1]["feasibility_assessment"]["metadata"]["approved_survey_ids"] == ["survey-api-1"]
+
+
+def test_build_persistence_shares_env_wired_facade_and_format_registry(tmp_path, monkeypatch):
+    import json
+
+    from apps.api.oday_api.main import create_app
+    from shared.infrastructure.persistence.factory import (
+        MARKET_DATA_DOCUMENTS_PATH_ENV,
+        TARGET_FORMAT_REGISTRY_PATH_ENV,
+        build_persistence,
+    )
+    from tests.site_economics_fixtures import synthetic_g2_format
+
+    # Unconfigured env leaves market_data_facade None (preserves fail-closed readiness gate).
+    monkeypatch.delenv(MARKET_DATA_DOCUMENTS_PATH_ENV, raising=False)
+    monkeypatch.delenv(TARGET_FORMAT_REGISTRY_PATH_ENV, raising=False)
+    unconfigured = build_persistence(mode="memory")
+    assert unconfigured.market_data_facade is None
+    assert unconfigured.target_format_registry is None
+
+    # Configured env wires shared MarketDataFacade and TargetFormatRegistry through build_persistence.
+    docs_dir = tmp_path / "market_data"
+    docs_dir.mkdir()
+    formats_path = tmp_path / "formats.json"
+    formats_path.write_text(
+        json.dumps([synthetic_g2_format().to_dict()]),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(MARKET_DATA_DOCUMENTS_PATH_ENV, str(docs_dir))
+    monkeypatch.setenv(TARGET_FORMAT_REGISTRY_PATH_ENV, str(formats_path))
+    monkeypatch.delenv("ODP_REQUIRE_LIVE_DATA", raising=False)
+
+    bundle = build_persistence(mode="durable", db_path=tmp_path / "env-wired.sqlite3")
+    try:
+        assert bundle.market_data_facade is not None
+        assert bundle.market_data_facade.auth_engine.audit_log is bundle.audit_log
+        assert bundle.target_format_registry is not None
+        assert bundle.format_registry().get("ODAY_G2").format_version == "2.0.0-engineering"
+
+        app = create_app(
+            persistence=bundle,
+            external_provider_validation=SimpleNamespace(ok=True, errors=(), mode="live"),
+        )
+        assert app.state.market_intelligence_service is not None
+        assert app.state.market_intelligence_service.repository.facade is bundle.market_data_facade
+    finally:
+        bundle.engine.close()

@@ -229,6 +229,39 @@ def _check_document_provenance(
     return True
 
 
+def extract_component_score(context: Mapping[str, Any], field_name: str) -> tuple[float | None, bool]:
+    """Extract a single finite numeric component score from a selected context.
+
+    Checks only the selected child context (never the root document envelope)
+    across the legacy top-level field, ``metadata.sitescore_components``, and
+    ``metadata``. Fails closed on invalid values or conflicting declarations.
+    """
+    declared: list[Any] = []
+    if field_name in context:
+        declared.append(context[field_name])
+    metadata = context.get("metadata")
+    if isinstance(metadata, Mapping):
+        nested = metadata.get("sitescore_components")
+        if isinstance(nested, Mapping) and field_name in nested:
+            declared.append(nested[field_name])
+        if field_name in metadata:
+            declared.append(metadata[field_name])
+    if not declared:
+        return None, False
+    numeric_values: list[float] = []
+    for value in declared:
+        try:
+            valid = type(value) in (int, float) and math.isfinite(value)
+        except OverflowError:
+            valid = False
+        if not valid:
+            return None, False
+        numeric_values.append(float(value))
+    if len(set(numeric_values)) > 1:
+        return None, False
+    return numeric_values[0], True
+
+
 def _set_incomplete(
     current: DecisionReadiness,
     incomplete: DecisionReadiness,
@@ -337,13 +370,9 @@ class SiteScoreV3Service:
         scores: dict[str, float] = {}
         missing_fields = []
         for field in fields:
-            value = market_context_values.get(field)
-            try:
-                valid = type(value) in (int, float) and math.isfinite(value)
-            except OverflowError:
-                valid = False
-            if valid:
-                scores[field] = float(value)
+            value, valid = extract_component_score(market_context_values, field)
+            if valid and value is not None:
+                scores[field] = value
             else:
                 missing_fields.append(field)
         if not market_context_ready or missing_fields:

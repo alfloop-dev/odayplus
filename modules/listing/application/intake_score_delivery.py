@@ -871,6 +871,9 @@ class IntakeScoreJobRepository:
                 self._repository(tenant_id).save_candidate(candidate)
                 if native:
                     candidate = self._candidate(tenant_id, candidate.candidate_site.candidate_site_id)
+            _, decision_context_pin = self._resolve_decision_context(
+                tenant_id, candidate, actor_id=actor_id,
+            )
             payload = deepcopy(row["payload"])
             payload["generation"] += 1
             payload.pop("model_admission", None)
@@ -879,6 +882,7 @@ class IntakeScoreJobRepository:
             payload["admission"] = admission
             payload["retry_policy"] = retry_policy
             payload["parent_fingerprint"] = self._fingerprint(intake, promotion, candidate)
+            payload["decision_context_pin"] = decision_context_pin
             token = self._signed(job_id, tenant_id, payload["generation"])
             self._update(row, status="QUEUED", payload=payload, fence_token=row["fence_token"] + 1,
                          cancellation_requested_at=None, last_error=None, next_attempt_at=None,

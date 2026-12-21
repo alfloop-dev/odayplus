@@ -26,6 +26,53 @@ const SUB_SCORE_LABELS: Array<[keyof ScoreCard["subScores"], string]> = [
   ["access", "可及性／停車"],
 ];
 
+const V3_COMPONENT_LABELS: Array<[keyof import("./networkScoringTypes").SiteScoreV3Components, string]> = [
+  ["demand_score", "需求分數"],
+  ["format_score", "店型適配"],
+  ["ramp_score", "爬坡表現"],
+  ["cannibalization_score", "稀釋風險"],
+  ["economics_score", "財務評分"],
+  ["policy_score", "政策合規"],
+];
+
+const SCENARIO_LABELS: Record<string, string> = {
+  optimistic: "樂觀（確定性情境）",
+  base: "基準（確定性情境）",
+  pessimistic: "保守（確定性情境）",
+};
+
+function decisionTone(value?: string | null): "good" | "watch" | "risk" {
+  if (value === "GO" || value === "FEASIBLE" || value === "READY" || value === "AVAILABLE" || value === "available") {
+    return "good";
+  }
+  if (value === "NO_GO" || value === "INFEASIBLE" || value === "REJECT") {
+    return "risk";
+  }
+  return "watch";
+}
+
+function formatMetricMoney(value?: number | null): string {
+  return typeof value === "number" && Number.isFinite(value) ? money(value) : "未知";
+}
+
+function formatMetricPercent(value?: number | null): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? `${(value * 100).toFixed(1)}%`
+    : "未知";
+}
+
+function formatPayback(months?: number | null, censored?: boolean | null): string {
+  if (censored) return "觀測窗內未回收（右截尾）";
+  if (typeof months === "number" && Number.isFinite(months)) return `${months} 個月`;
+  return "未知";
+}
+
+function formatProvenanceValue(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "未提供";
+  if (Array.isArray(value)) return value.length ? value.join("、") : "無";
+  return String(value);
+}
+
 export function SiteScorePanel({
   busyCandidateId,
   candidates,
@@ -325,6 +372,115 @@ function ScoreReport({
           <strong>{card.conditionTitle}</strong>
           <ul className={styles.missingList}>{card.conditions.map((item) => <li key={item}>{item}</li>)}</ul>
         </div>
+      ) : null}
+
+      {card.sitescoreV3 ? (
+        <section className={styles.scoreCard} data-testid="sitescore-v3-section" aria-label="SiteScore v3 綜合決策">
+          <div className={styles.filterTitle}>SiteScore v3 綜合決策</div>
+          <dl className={styles.scoreMeta}>
+            <div><dt>決策</dt><dd><ToneBadge tone={decisionTone(card.sitescoreV3.decision)}>{card.sitescoreV3.decision ?? "未知"}</ToneBadge></dd></div>
+            <div><dt>就緒度</dt><dd>{card.sitescoreV3.readiness ?? "未知"}</dd></div>
+            <div><dt>可用性</dt><dd>{card.sitescoreV3.availability ?? "未知"}</dd></div>
+            <div><dt>Manifest</dt><dd>{card.sitescoreV3.manifestId || "未提供"}</dd></div>
+          </dl>
+          {card.sitescoreV3.components ? (
+            <div className={styles.subScoreGrid} aria-label="SiteScore v3 components">
+              {V3_COMPONENT_LABELS.map(([key, label]) => (
+                <div className={styles.gateRowItem} key={key}>
+                  <span>{label}</span>
+                  <small className={styles.muted}>{card.sitescoreV3?.components?.[key] ?? "未知"}</small>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {card.sitescoreV3.reasons?.length ? (
+            <ul className={styles.missingList}>{card.sitescoreV3.reasons.map((item) => <li key={item}>{item}</li>)}</ul>
+          ) : null}
+        </section>
+      ) : null}
+
+      {card.feasibility ? (
+        <section className={styles.scoreCard} data-testid="sitescore-feasibility-section" aria-label="場址物理可行性">
+          <div className={styles.filterTitle}>場址物理可行性</div>
+          <dl className={styles.scoreMeta}>
+            <div><dt>適配建議</dt><dd><ToneBadge tone={decisionTone(card.feasibility.recommendation)}>{card.feasibility.recommendation ?? "未知"}</ToneBadge></dd></div>
+            <div><dt>可否綁定決策</dt><dd>{card.feasibility.bindingRecommendationAllowed === true ? "允許" : card.feasibility.bindingRecommendationAllowed === false ? "不允許" : "未知"}</dd></div>
+            <div><dt>核准現勘</dt><dd>{card.feasibility.approvedSurveyIds?.length ? card.feasibility.approvedSurveyIds.join("、") : "無"}</dd></div>
+            <div><dt>規則版本</dt><dd>{card.feasibility.policyVersion ?? "未知"}</dd></div>
+          </dl>
+          {card.feasibility.reasons?.length ? (
+            <ul className={styles.missingList}>{card.feasibility.reasons.map((item) => <li key={item}>{item}</li>)}</ul>
+          ) : null}
+        </section>
+      ) : null}
+
+      {card.economics ? (
+        <section className={styles.scoreCard} data-testid="sitescore-economics-section" aria-label="新店財務與現金流">
+          <div className={styles.filterTitle}>新店財務與現金流</div>
+          <dl className={styles.scoreMeta}>
+            <div><dt>狀態</dt><dd><ToneBadge tone={decisionTone(card.economics.status)}>{card.economics.status ?? "未知"}</ToneBadge></dd></div>
+            <div><dt>建議</dt><dd>{card.economics.recommendation ?? "未知"}</dd></div>
+            <div><dt>店型／假設版</dt><dd>{card.economics.assumptionVersion ?? ([card.economics.formatCode, card.economics.formatVersion].filter(Boolean).join("@") || "未知")}</dd></div>
+            <div><dt>現金流期數</dt><dd>{Array.isArray(card.economics.monthlySchedule) ? `${card.economics.monthlySchedule.length} 個月` : "未知"}</dd></div>
+          </dl>
+          {card.economics.status === "available" && card.economics.metrics ? (
+            <dl className={styles.scoreMeta}>
+              <div><dt>槓桿後 NPV</dt><dd>{formatMetricMoney(card.economics.metrics.levered_npv)}</dd></div>
+              <div><dt>無槓桿 NPV</dt><dd>{formatMetricMoney(card.economics.metrics.unlevered_npv)}</dd></div>
+              <div><dt>槓桿後 IRR</dt><dd>{formatMetricPercent(card.economics.metrics.levered_irr)}</dd></div>
+              <div><dt>月均 EBITDA</dt><dd>{formatMetricMoney(card.economics.metrics.average_monthly_ebitda)}</dd></div>
+              <div><dt>期初現金流出</dt><dd>{formatMetricMoney(card.economics.metrics.total_initial_cash_outlay)}</dd></div>
+              <div><dt>簡單回本期</dt><dd>{formatPayback(card.economics.metrics.simple_payback?.payback_months, card.economics.metrics.simple_payback?.is_censored)}</dd></div>
+            </dl>
+          ) : null}
+          {card.economics.scenarios && Object.keys(card.economics.scenarios).length ? (
+            <div className={styles.subScoreGrid} aria-label="確定性財務情境">
+              {Object.entries(card.economics.scenarios).map(([name, scenario]) => (
+                <div className={styles.gateRowItem} key={name}>
+                  <span>{SCENARIO_LABELS[name] ?? `${name}（確定性情境）`}</span>
+                  <small className={styles.muted}>
+                    NPV {formatMetricMoney(scenario.levered_npv)} · 回本 {formatPayback(scenario.simple_payback_months, scenario.is_payback_censored)}
+                  </small>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {card.economics.errorCode ? (
+            <p className={styles.muted}>錯誤代碼：{card.economics.errorCode}</p>
+          ) : null}
+          {card.economics.missingFields?.length ? (
+            <p className={styles.muted}>缺少欄位：{card.economics.missingFields.join("、")}</p>
+          ) : null}
+          {card.economics.riskFactors?.length ? (
+            <ul className={styles.missingList}>{card.economics.riskFactors.map((item) => <li key={item}>{item}</li>)}</ul>
+          ) : null}
+        </section>
+      ) : null}
+
+      {card.decisionProvenance ? (
+        <section className={styles.scoreCard} data-testid="sitescore-provenance-section" aria-label="決策來源與版本">
+          <div className={styles.filterTitle}>決策來源與版本</div>
+          <dl className={styles.scoreMeta}>
+            <div><dt>報告版本</dt><dd>{card.reportVersion ?? "未知"}</dd></div>
+            <div><dt>Manifest</dt><dd>{formatProvenanceValue(card.decisionProvenance.manifest_id)}</dd></div>
+            <div><dt>市場內容 SHA-256</dt><dd>{formatProvenanceValue(card.decisionProvenance.market_context_sha256)}</dd></div>
+            <div><dt>核准現勘</dt><dd>{formatProvenanceValue(card.decisionProvenance.approved_survey_ids)}</dd></div>
+            <div><dt>財務假設版</dt><dd>{formatProvenanceValue(card.decisionProvenance.assumption_version)}</dd></div>
+          </dl>
+        </section>
+      ) : null}
+
+      {card.missingDataReasons?.length ? (
+        <section className={styles.scoreCard} data-testid="sitescore-missing-reasons-section" aria-label="缺資料逐欄原因">
+          <div className={styles.filterTitle}>缺資料逐欄原因</div>
+          <ul className={styles.missingList}>
+            {card.missingDataReasons.map((item, idx) => (
+              <li key={`${item.domain}-${item.field}-${item.code}-${idx}`}>
+                <strong>{item.domain}.{item.field}</strong>（{item.code}）：{item.reason}
+              </li>
+            ))}
+          </ul>
+        </section>
       ) : null}
 
       {requireRescoreReason ? (

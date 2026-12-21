@@ -68,7 +68,10 @@ from modules.sitescore.runtime import (
     SiteScoreRuntimeConfigurationError,
     sitescore_production_required,
 )
-from modules.sitescore.v3.application.service import SiteScoreV3Service
+from modules.sitescore.v3.application.service import (
+    SiteScoreV3Service,
+    extract_component_score,
+)
 from modules.sitescore.v3.domain.contracts import validate_sitescore_v3_document
 from modules.sitescore.v3.domain.models import (
     DecisionReadiness,
@@ -491,30 +494,23 @@ def _simulation_overrides(ctx: SiteScoreDecisionContext) -> SimulationOverrides:
 
 
 def _derive_payback_interval(economics_doc: Any) -> tuple[Interval | None, float | None]:
+    """Return base simple payback without fabricating P10/P90 quantiles.
+
+    SiteEconomicsService emits deterministic sensitivity scenarios (optimistic,
+    base, pessimistic), not probabilistic P10/P50/P90 quantiles, and scenarios
+    may be right-censored beyond the horizon. Keep ``payback_period`` as
+    ``None`` and expose only the uncensored finite base simple payback months.
+    """
     simple = economics_doc.metrics.simple_payback
     if simple.is_censored or simple.payback_months is None:
         return None, None
-    p50 = float(simple.payback_months)
+    try:
+        p50 = float(simple.payback_months)
+    except (TypeError, ValueError, OverflowError):
+        return None, None
     if not math.isfinite(p50):
         return None, None
-    scenarios = economics_doc.scenarios or {}
-    opt = scenarios.get("optimistic")
-    pess = scenarios.get("pessimistic")
-    opt_val = (
-        float(opt.simple_payback_months)
-        if opt is not None and not opt.is_payback_censored and opt.simple_payback_months is not None
-        else p50
-    )
-    pess_val = (
-        float(pess.simple_payback_months)
-        if pess is not None and not pess.is_payback_censored and pess.simple_payback_months is not None
-        else p50
-    )
-    if not (math.isfinite(opt_val) and math.isfinite(pess_val)):
-        return Interval(p10=p50, p50=p50, p90=p50), p50
-    p10 = min(opt_val, p50, pess_val)
-    p90 = max(opt_val, p50, pess_val)
-    return Interval(p10=p10, p50=p50, p90=p90), p50
+    return None, p50
 
 
 def _unavailable_economics_payload(
@@ -659,11 +655,7 @@ def _collect_missing_data_reasons(
         except (SiteEconomicsInputError, TypeError, ValueError):
             selected_ctx = ctx.market_context if isinstance(ctx.market_context, Mapping) else {}
         for field_name in _V3_COMPONENT_FIELDS:
-            val = selected_ctx.get(field_name)
-            try:
-                valid = type(val) in (int, float) and math.isfinite(val)
-            except OverflowError:
-                valid = False
+            _, valid = extract_component_score(selected_ctx, field_name)
             if not valid:
                 add(
                     "sitescore_v3",

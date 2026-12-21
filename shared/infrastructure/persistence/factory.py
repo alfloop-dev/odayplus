@@ -18,7 +18,9 @@ before this task, so default behaviour is unchanged.
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,198 @@ _MEMORY_MODES = {"memory"}
 _POSTGRES_MODES = {"postgres", "postgresql"}
 _SUPPORTED_MODES = _MEMORY_MODES | _DURABLE_MODES | _POSTGRES_MODES
 _TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
+MARKET_DATA_DOCUMENTS_PATH_ENV = "ODAY_MARKET_DATA_DOCUMENTS_PATH"
+TARGET_FORMAT_REGISTRY_PATH_ENV = "ODAY_TARGET_FORMAT_REGISTRY_PATH"
+
+
+class _FileBackedDataPlatformTransport:
+    """DataPlatformTransport backed by governed JSON document file(s) on disk.
+
+    Re-reads from disk on every request so newly published document versions
+    are visible across API, worker, and process restarts without hidden caches.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        if not path.exists():
+            raise RuntimeError(
+                f"{MARKET_DATA_DOCUMENTS_PATH_ENV} path does not exist: {path}"
+            )
+        if not (path.is_file() or path.is_dir()):
+            raise RuntimeError(
+                f"{MARKET_DATA_DOCUMENTS_PATH_ENV} path must be a file or directory: {path}"
+            )
+        if path.is_file():
+            try:
+                with path.open("rb"):
+                    pass
+            except OSError as exc:
+                raise RuntimeError(
+                    f"{MARKET_DATA_DOCUMENTS_PATH_ENV} file is not readable: {path}"
+                ) from exc
+        else:
+            try:
+                list(path.iterdir())
+            except OSError as exc:
+                raise RuntimeError(
+                    f"{MARKET_DATA_DOCUMENTS_PATH_ENV} directory is not readable: {path}"
+                ) from exc
+
+    def _load_transport(self) -> Any:
+        from modules.external_data.infrastructure.data_platform_client import (
+            DataPlatformValidationError,
+            InMemoryDataPlatformTransport,
+        )
+
+        transport = InMemoryDataPlatformTransport()
+        files = (
+            [self._path]
+            if self._path.is_file()
+            else sorted(
+                p for p in self._path.iterdir() if p.is_file() and p.suffix == ".json"
+            )
+        )
+        doc_index = 0
+        for file_path in files:
+            try:
+                raw_text = file_path.read_text(encoding="utf-8")
+                parsed = json.loads(raw_text)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise DataPlatformValidationError(
+                    f"Failed to read market data document JSON from {file_path.name}: {exc}",
+                    details={"file": file_path.name},
+                ) from exc
+            if isinstance(parsed, dict) and isinstance(parsed.get("documents"), list):
+                docs: list[Any] = list(parsed["documents"])
+            elif isinstance(parsed, dict):
+                docs = [parsed]
+            elif isinstance(parsed, list):
+                docs = parsed
+            else:
+                raise DataPlatformValidationError(
+                    f"Market data JSON file {file_path.name} must contain an object, list, or documents envelope",
+                    details={"file": file_path.name},
+                )
+            for item in docs:
+                if not isinstance(item, dict):
+                    raise DataPlatformValidationError(
+                        f"Market data document entry in {file_path.name} must be a JSON object",
+                        details={"file": file_path.name, "index": doc_index},
+                    )
+                contract_id = item.get("contract_version") or item.get("contract_id")
+                if not isinstance(contract_id, str) or not contract_id.strip():
+                    raise DataPlatformValidationError(
+                        f"Market data document entry in {file_path.name} missing contract_version/contract_id",
+                        details={"file": file_path.name, "index": doc_index},
+                    )
+                doc_id = (
+                    item.get("document_id")
+                    or item.get("profile_id")
+                    or item.get("surface_id")
+                    or item.get("plan_id")
+                    or f"doc-{doc_index}"
+                )
+                if not isinstance(doc_id, str) or not doc_id.strip():
+                    raise DataPlatformValidationError(
+                        f"Market data document entry in {file_path.name} has invalid document id",
+                        details={"file": file_path.name, "index": doc_index},
+                    )
+                transport.store_document(contract_id.strip(), doc_id.strip(), item)
+                doc_index += 1
+        return transport
+
+    def fetch_document(
+        self,
+        contract_id: str,
+        *,
+        document_id: str | None = None,
+        params: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any] | None:
+        return self._load_transport().fetch_document(
+            contract_id,
+            document_id=document_id,
+            params=params,
+        )
+
+    def query_records(
+        self,
+        contract_id: str,
+        *,
+        filter_params: Mapping[str, Any] | None = None,
+    ) -> Sequence[Mapping[str, Any]]:
+        return self._load_transport().query_records(
+            contract_id,
+            filter_params=filter_params,
+        )
+
+
+def _build_market_data_facade_from_env(audit_log: Any) -> Any:
+    """Build the shared MarketDataFacade from env when configured, else None."""
+    raw_path = os.environ.get(MARKET_DATA_DOCUMENTS_PATH_ENV, "").strip()
+    if not raw_path:
+        return None
+    from modules.external_data.application.market_data_facade import MarketDataFacade
+    from modules.external_data.infrastructure.data_platform_client import (
+        DataPlatformClient,
+    )
+    from shared.auth.engine import AuthorizationEngine
+
+    transport = _FileBackedDataPlatformTransport(Path(raw_path))
+    client = DataPlatformClient(transport=transport)
+    return MarketDataFacade(
+        client=client,
+        auth_engine=AuthorizationEngine(audit_log=audit_log),
+    )
+
+
+def _build_target_format_registry_from_env() -> Any:
+    """Build a versioned TargetFormatRegistry from env when configured, else None."""
+    raw_path = os.environ.get(TARGET_FORMAT_REGISTRY_PATH_ENV, "").strip()
+    if not raw_path:
+        return None
+    from modules.site_economics.domain.formats import (
+        TargetFormatRegistry,
+        TargetFormatSpec,
+    )
+
+    path = Path(raw_path)
+    if not path.exists():
+        raise RuntimeError(
+            f"{TARGET_FORMAT_REGISTRY_PATH_ENV} path does not exist: {path}"
+        )
+    if path.is_file():
+        files = [path]
+    elif path.is_dir():
+        files = sorted(p for p in path.iterdir() if p.is_file() and p.suffix == ".json")
+    else:
+        raise RuntimeError(
+            f"{TARGET_FORMAT_REGISTRY_PATH_ENV} path must be a file or directory: {path}"
+        )
+    registry = TargetFormatRegistry()
+    for file_path in files:
+        try:
+            parsed = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Failed to read {TARGET_FORMAT_REGISTRY_PATH_ENV} file {file_path}: {exc}"
+            ) from exc
+        if isinstance(parsed, dict) and isinstance(parsed.get("formats"), list):
+            items: list[Any] = list(parsed["formats"])
+        elif isinstance(parsed, dict):
+            items = [parsed]
+        elif isinstance(parsed, list):
+            items = parsed
+        else:
+            raise RuntimeError(
+                f"{TARGET_FORMAT_REGISTRY_PATH_ENV} file {file_path} must contain a format object, list, or formats envelope"
+            )
+        for item in items:
+            if not isinstance(item, Mapping):
+                raise RuntimeError(
+                    f"{TARGET_FORMAT_REGISTRY_PATH_ENV} entry in {file_path} must be a JSON object"
+                )
+            registry.register(TargetFormatSpec.from_dict(item))
+    return registry
 
 
 @dataclass(frozen=True)
@@ -462,7 +656,12 @@ def _default_decision_policy_repository() -> InMemoryDecisionPolicyRepository:
     )
 
 
-def _memory_bundle(worm_sink: AuditWormSink | None = None) -> PersistenceBundle:
+def _memory_bundle(
+    worm_sink: AuditWormSink | None = None,
+    *,
+    market_data_facade: Any = None,
+    target_format_registry: Any = None,
+) -> PersistenceBundle:
     from models.shared_ml.artifact_store import InMemoryArtifactStore
     from modules.adlift.infrastructure import InMemoryAdLiftRepository
     from modules.avm.infrastructure import InMemoryAVMRepository
@@ -526,6 +725,16 @@ def _memory_bundle(worm_sink: AuditWormSink | None = None) -> PersistenceBundle:
     mem_audit_log = InMemoryAuditLog(worm_sink=worm_sink)
     from shared.auth.feature_flags import default_registry
     memory_flags = default_registry()
+    resolved_facade = (
+        market_data_facade
+        if market_data_facade is not None
+        else _build_market_data_facade_from_env(mem_audit_log)
+    )
+    resolved_format_registry = (
+        target_format_registry
+        if target_format_registry is not None
+        else _build_target_format_registry_from_env()
+    )
 
     return PersistenceBundle(
         mode="memory",
@@ -570,11 +779,17 @@ def _memory_bundle(worm_sink: AuditWormSink | None = None) -> PersistenceBundle:
         outbox_repository=InMemoryOutboxRepository(),
         identity_store=mem_identity_store,
         session_service=mem_session_service,
+        market_data_facade=resolved_facade,
+        target_format_registry=resolved_format_registry,
     )
 
 
 def _durable_bundle(
-    db_path: str | Path, *, worm_sink: AuditWormSink | None = None
+    db_path: str | Path,
+    *,
+    worm_sink: AuditWormSink | None = None,
+    market_data_facade: Any = None,
+    target_format_registry: Any = None,
 ) -> PersistenceBundle:
     from modules.adlift.infrastructure.campaign_repository import DurableAdLiftCampaignRepository
     from modules.external_data.workers.scheduled_fetch import DurableExternalFetchStateStore
@@ -654,6 +869,20 @@ def _durable_bundle(
     )
     durable_audit_log = DurableAuditLog(engine, worm_sink=resolved_worm_sink)
     durable_manual_corr_repo = DurableManualCorrectionRepository(engine)
+    try:
+        resolved_facade = (
+            market_data_facade
+            if market_data_facade is not None
+            else _build_market_data_facade_from_env(durable_audit_log)
+        )
+        resolved_format_registry = (
+            target_format_registry
+            if target_format_registry is not None
+            else _build_target_format_registry_from_env()
+        )
+    except Exception:
+        engine.close()
+        raise
 
     return PersistenceBundle(
         mode="durable",
@@ -704,6 +933,8 @@ def _durable_bundle(
         engine=engine,
         identity_store=durable_identity_store,
         session_service=durable_session_service,
+        market_data_facade=resolved_facade,
+        target_format_registry=resolved_format_registry,
     )
 
 
@@ -711,6 +942,8 @@ def _postgres_bundle(
     database_url: str,
     *,
     worm_sink: AuditWormSink | None = None,
+    market_data_facade: Any = None,
+    target_format_registry: Any = None,
 ) -> PersistenceBundle:
     from modules.adlift.infrastructure.campaign_repository import DurableAdLiftCampaignRepository
     from modules.external_data.workers.scheduled_fetch import DurableExternalFetchStateStore
@@ -826,6 +1059,20 @@ def _postgres_bundle(
 
     pg_audit_log = DurableAuditLog(engine, worm_sink=resolved_worm_sink)
     pg_manual_corr_repo = DurableManualCorrectionRepository(engine)
+    try:
+        resolved_facade = (
+            market_data_facade
+            if market_data_facade is not None
+            else _build_market_data_facade_from_env(pg_audit_log)
+        )
+        resolved_format_registry = (
+            target_format_registry
+            if target_format_registry is not None
+            else _build_target_format_registry_from_env()
+        )
+    except Exception:
+        engine.close()
+        raise
     from shared.infrastructure.persistence.price_exploration import CanonicalPriceExplorationStore
 
     return PersistenceBundle(
@@ -884,6 +1131,8 @@ def _postgres_bundle(
         engine=engine,
         identity_store=pg_identity_store,
         session_service=pg_session_service,
+        market_data_facade=resolved_facade,
+        target_format_registry=resolved_format_registry,
     )
 
 
@@ -891,6 +1140,8 @@ def build_persistence(
     *,
     mode: str | None = None,
     db_path: str | Path | None = None,
+    market_data_facade: Any = None,
+    target_format_registry: Any = None,
 ) -> PersistenceBundle:
     """Build the persistence bundle for the configured backend.
 
@@ -913,6 +1164,11 @@ def build_persistence(
             "persistence bundle; memory and SQLite are local/test surrogates."
         )
     worm_sink = build_audit_worm_sink_from_env()
+    resolved_format_registry = (
+        target_format_registry
+        if target_format_registry is not None
+        else _build_target_format_registry_from_env()
+    )
     if resolved_mode in _POSTGRES_MODES:
         if db_path is not None:
             raise ValueError("db_path is only valid for SQLite persistence")
@@ -921,7 +1177,12 @@ def build_persistence(
             raise RuntimeError(
                 "ODAY_DATABASE_URL is required for PostgreSQL persistence"
             )
-        bundle = _postgres_bundle(resolved_url, worm_sink=worm_sink)
+        bundle = _postgres_bundle(
+            resolved_url,
+            worm_sink=worm_sink,
+            market_data_facade=market_data_facade,
+            target_format_registry=resolved_format_registry,
+        )
         if require_live_data and not bundle.is_production:
             bundle.engine.close()
             raise RuntimeError(
@@ -931,8 +1192,17 @@ def build_persistence(
         return bundle
     if resolved_mode in _DURABLE_MODES:
         resolved_path = db_path or os.environ.get("ODP_DB_PATH", DEFAULT_DB_PATH)
-        return _durable_bundle(resolved_path, worm_sink=worm_sink)
-    return _memory_bundle(worm_sink=worm_sink)
+        return _durable_bundle(
+            resolved_path,
+            worm_sink=worm_sink,
+            market_data_facade=market_data_facade,
+            target_format_registry=resolved_format_registry,
+        )
+    return _memory_bundle(
+        worm_sink=worm_sink,
+        market_data_facade=market_data_facade,
+        target_format_registry=resolved_format_registry,
+    )
 
 
 __all__ = ["DEFAULT_DB_PATH", "PersistenceBundle", "build_persistence"]
