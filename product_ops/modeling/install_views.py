@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .contracts import (
+    MODEL_SPECS,
     ModelTrainingConfigurationError,
     require_production_database_url,
 )
 
 MODEL_READY_SQL_PATH = Path(__file__).with_name("sql") / "model_ready_views.sql"
-MODEL_READY_CONTRACT_VERSION = "2026-07-26.3"
+MODEL_READY_CONTRACT_VERSION = "2026-12-21.1"
 
 REQUIRED_PREREQUISITE_COLUMNS: Mapping[str, tuple[str, ...]] = {
     "core.transactions": (
@@ -114,11 +115,13 @@ REQUIRED_PREREQUISITE_COLUMNS: Mapping[str, tuple[str, ...]] = {
     ),
 }
 
+# The loader's expected versions are the only Python copy: an installation this
+# module accepts is exactly one PostgresModelReadySource can admit.
 ACTIVE_VIEW_CONTRACTS: Mapping[str, str] = {
-    "model_ready.forecast_training_view": "forecast-training-view-v2",
-    "model_ready.candidate_site_view": "candidate-site-view-v2",
-    "model_ready.heatzone_training_view": "heatzone-training-view-v2",
+    MODEL_SPECS[key].relation: MODEL_SPECS[key].expected_view_version
+    for key in ("forecastops", "sitescore", "heatzone")
 }
+LISTING_PROPERTY_VIEW_VERSION = MODEL_SPECS["listing_property_avm"].expected_view_version
 FORECAST_INPUT_RELATIONS: Mapping[str, tuple[str, ...]] = {
     "model_ready.forecast_store_days": (
         "calendar_timezone", "tenant_id", "store_id", "business_date",
@@ -305,9 +308,12 @@ class ModelReadyViewPreflight:
                     "reason": "MATURE_REALIZED_TRANSACTION_OUTCOME_RELATION_MISSING",
                 },
                 "listing_property_avm": {
-                    "trainable": self.official_outcomes_ready,
+                    # The official source measures neither score, so snapshot
+                    # admission refuses every row even once the view installs.
+                    "contract_installable": self.official_outcomes_ready,
+                    "trainable": False,
                     "reason": (
-                        None
+                        "MODEL_READY_QUALITY_UNMEASURED"
                         if self.official_outcomes_ready
                         else "OFFICIAL_REAL_ESTATE_OUTCOME_RELATION_MISSING"
                     ),
@@ -406,6 +412,8 @@ class ModelReadyViewInstaller:
         _validate_sql_contract(sql)
         contracts_by_relation: dict[str, dict[str, Any]] = {}
         with self.client.transaction():
+            # Stable key: installers of different contract versions must exclude
+            # each other, so it does not follow MODEL_READY_CONTRACT_VERSION.
             self.client.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('oday-plus:model-ready-views:2026-07-26.3'))"
             )
@@ -488,7 +496,8 @@ class ModelReadyViewInstaller:
             )
             if (
                 not forecast
-                or forecast.get("view_version") != "forecast-training-view-v2"
+                or forecast.get("view_version")
+                != ACTIVE_VIEW_CONTRACTS["model_ready.forecast_training_view"]
                 or forecast.get("contract_state") != "ACTIVE"
                 or forecast.get("training_enabled") is not True
                 or forecast.get("installer_sha256") != digest
@@ -514,7 +523,7 @@ class ModelReadyViewInstaller:
                 if (
                     not listing_property_avm
                     or listing_property_avm.get("view_version")
-                    != "listing-property-valuation-view-v1"
+                    != LISTING_PROPERTY_VIEW_VERSION
                     or listing_property_avm.get("contract_state") != "ACTIVE"
                     or listing_property_avm.get("training_enabled") is not True
                     or listing_property_avm.get("installer_sha256") != digest
@@ -566,7 +575,7 @@ class ModelReadyViewInstaller:
             "avm_liquidity": dict(liquidity),
             "optional_outcome_models_trainable": {
                 "avm": False,
-                "listing_property_avm": preflight.official_outcomes_ready,
+                "listing_property_avm": False,
                 "sitescore": False,
                 "heatzone": False,
                 "avm-liquidity": False,
@@ -581,17 +590,17 @@ def _validate_sql_contract(sql: str) -> None:
         "CREATE OR REPLACE VIEW model_ready.heatzone_training_view",
         "FROM core.transactions AS txn",
         "data_plane.canonical_lineage",
-        "'forecast-training-view-v2'::text AS view_version",
         "AS feature_snapshot_time",
         "AS prediction_origin_time",
         "AS label_maturity_time",
-        "'candidate-site-view-v2'::text AS view_version",
-        "'heatzone-training-view-v2'::text AS view_version",
+        *(
+            f"'{version}'::text AS view_version"
+            for version in (*ACTIVE_VIEW_CONTRACTS.values(), LISTING_PROPERTY_VIEW_VERSION)
+        ),
         "AS is_training_eligible",
         "CREATE OR REPLACE VIEW model_ready.listing_property_valuation_view",
         "FROM external_data.real_estate_transactions AS outcome",
         "external_data.real_estate_ingestion_runs AS ingestion",
-        "'listing-property-valuation-view-v1'::text AS view_version",
         "total_price_twd::double precision AS realized_transaction_price",
         "'MATURE_REALIZED_TRANSACTION_OUTCOME_RELATION_MISSING'",
         "'OFFICIAL_SALE_OUTCOME_HAS_NO_MARKETING_INTERVAL'",

@@ -213,7 +213,7 @@ def test_forecast_sql_requires_eof_proven_partitions_for_target_and_prior_days()
     assert "split_part(completion.partition_key, '__'" not in body
     # A per-chunk completion flag would reject legitimately resumed partitions.
     assert "bool_and(ingestion.partition_complete" not in body
-    assert "'forecast-training-view-v2'::text AS view_version" in training_view
+    assert "'forecast-training-view-v3'::text AS view_version" in training_view
 
 
 def test_sitescore_sql_has_fixed_mature_horizon_and_strict_prior_features() -> None:
@@ -328,6 +328,7 @@ def test_listing_property_valuation_view_sql_contract() -> None:
     body = sql.split(
         "CREATE OR REPLACE VIEW model_ready.listing_property_valuation_view AS", 1
     )[1].split("$listing_property_view$", 1)[0]
+    assert "'listing-property-valuation-view-v2'::text AS view_version" in body
     assert "NULL::double precision AS data_quality_score" in body
     assert "NULL::double precision AS confidence" in body
     assert "1.0::double precision AS data_quality_score" not in body

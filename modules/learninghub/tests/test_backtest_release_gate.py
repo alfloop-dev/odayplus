@@ -4132,9 +4132,7 @@ def test_validation_run_id_rebind_rejected_atomically_across_backends(
             DEFAULT_MODEL_NAME if backend == "in-memory" else config["model_name"]
         )
         policy = model_performance_policy_for_model(model_name)
-        candidate = prepare_candidate(
-            service, "1.0.0", model_name=model_name, decision_policy=policy
-        )
+        prepare_candidate(service, "1.0.0", model_name=model_name, decision_policy=policy)
         orig_card = repo.get_model_card(model_name, "1.0.0")
         orig_run = repo.get_validation_run(orig_card.validation_run_id)
         assert orig_run is not None

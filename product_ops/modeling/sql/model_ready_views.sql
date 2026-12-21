@@ -775,7 +775,7 @@ point_in_time AS (
 )
 SELECT
     'forecast_training_view'::text AS view_name,
-    'forecast-training-view-v2'::text AS view_version,
+    'forecast-training-view-v3'::text AS view_version,
     concat(tenant_id::text, ':', store_id::text, ':', date::text) AS entity_id,
     tenant_id,
     store_id,
@@ -1789,7 +1789,7 @@ official_sale_features AS (
 )
 SELECT
     'listing_property_valuation_view'::text AS view_name,
-    'listing-property-valuation-view-v1'::text AS view_version,
+    'listing-property-valuation-view-v2'::text AS view_version,
     concat(
         'tw-official-sale:',
         source_id,
@@ -1886,7 +1886,7 @@ INSERT INTO model_ready.view_contracts (
     (
         'model_ready.forecast_training_view',
         'forecast_training_view',
-        'forecast-training-view-v2',
+        'forecast-training-view-v3',
         ARRAY[
             'core.transactions',
             'core.stores',
@@ -1913,7 +1913,7 @@ INSERT INTO model_ready.view_contracts (
     (
         'model_ready.listing_property_valuation_view',
         'listing_property_valuation_view',
-        'listing-property-valuation-view-v1',
+        'listing-property-valuation-view-v2',
         CASE
             WHEN to_regclass('external_data.real_estate_transactions') IS NOT NULL
              AND to_regclass('external_data.real_estate_ingestion_runs') IS NOT NULL

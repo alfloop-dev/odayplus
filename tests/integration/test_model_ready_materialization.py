@@ -11,6 +11,7 @@ durable repositories/recorder against the same on-disk SQLite file.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sys
@@ -30,7 +31,7 @@ from modules.learninghub.domain import DatasetQualityAdmissionError, PointInTime
 from modules.learninghub.domain.dataset_snapshot import model_ready_record_from_mapping
 from modules.learninghub.infrastructure import InMemoryLearningHubRepository
 from product_ops.modeling.forecast_training import expand_forecast_horizon_rows
-from product_ops.modeling.install_views import ModelReadyViewInstaller
+from product_ops.modeling.install_views import MODEL_READY_SQL_PATH, ModelReadyViewInstaller
 from product_ops.modeling.release import _content_snapshot_id, _snapshot_payload, prepare_model_rows
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
@@ -1063,6 +1064,34 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                 source.load(spec, bounds)
 
 
+_SUPERSEDED_VIEW_VERSIONS = {
+    "forecastops": ("forecast-training-view-v3", "forecast-training-view-v2"),
+    "listing_property_avm": (
+        "listing-property-valuation-view-v2",
+        "listing-property-valuation-view-v1",
+    ),
+}
+
+
+def _install_view_projection(
+    client: _PsycopgClient, *, score: str, versions: dict[str, tuple[str, str]] | None = None
+) -> None:
+    """Install the canonical SQL with a constant where it now reports unknown."""
+    sql = MODEL_READY_SQL_PATH.read_text(encoding="utf-8")
+    for column, occurrences in (("confidence", 2), ("data_quality_score", 1)):
+        unknown = f"NULL::double precision AS {column}"
+        assert sql.count(unknown) == occurrences
+        sql = sql.replace(unknown, f"{score}::double precision AS {column}")
+    for current, superseded in (versions or {}).values():
+        assert sql.count(f"'{current}'") == 2
+        sql = sql.replace(f"'{current}'", f"'{superseded}'")
+    client.execute(sql)
+    client.execute(
+        "UPDATE model_ready.view_contracts SET installer_sha256 = ?",
+        (hashlib.sha256(sql.encode()).hexdigest(),),
+    )
+
+
 @pytest.mark.requires_live_env
 def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snapshot(intake_blank_db) -> None:
     """Source qualification is not a measurement of confidence or AVM quality."""
@@ -1104,9 +1133,54 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
             _insert_store_txn(connection, tenant_id=tenant, store_id=store, run_id=run,
                               day=day, label=f"quality-{offset}", net_amount=100.0)
         client = _PsycopgClient(connection)
-        ModelReadyViewInstaller(client).install()
         source = PostgresModelReadySource(client)
         bounds = DataBounds(_utc_at(start), datetime(2026, 7, 1, tzinfo=UTC), 1000)
+        keys = ("forecastops", "listing_property_avm")
+
+        # An installation that predates this contract still reports 1.0 as if it
+        # were measured. The loader must refuse it until the views are reinstalled.
+        _install_view_projection(client, score="1.0", versions=_SUPERSEDED_VIEW_VERSIONS)
+        for key in keys:
+            spec = MODEL_SPECS[key]
+            _, superseded = _SUPERSEDED_VIEW_VERSIONS[key]
+            assert client.query(
+                f"SELECT DISTINCT view_version, confidence FROM {spec.relation} "
+                "WHERE is_training_eligible"
+            ) == [{"view_version": superseded, "confidence": 1.0}]
+            stale = source.inventory(spec)
+            assert stale.contract_version == superseded
+            assert stale.blocked_reason == "MODEL_READY_CONTRACT_VERSION_MISMATCH"
+            assert not stale.loadable and not stale.ready
+            with pytest.raises(ModelReadyDataError, match="CONTRACT_VERSION_MISMATCH"):
+                source.load(spec, bounds)
+            # Relabelling only the registry row does not admit the old view body.
+            with connection.transaction(force_rollback=True):
+                client.execute(
+                    "UPDATE model_ready.view_contracts SET view_version = ? WHERE relation_name = ?",
+                    (spec.expected_view_version, spec.relation),
+                )
+                assert source.inventory(spec).total_row_count == 0
+                with pytest.raises(ModelReadyDataError, match="not trainable"):
+                    source.load(spec, bounds)
+
+        # A source that did measure zero stays zero and counts as measured.
+        with connection.transaction(force_rollback=True):
+            _install_view_projection(client, score="0.0")
+            for key in keys:
+                spec = MODEL_SPECS[key]
+                zero = source.inventory(spec)
+                assert zero.ready and zero.blocked_reason is None
+                assert zero.quality_measured_row_count == zero.labeled_row_count > 0
+                assert {row["confidence"] for row in source.load(spec, bounds).rows} == {0.0}
+
+        ModelReadyViewInstaller(client).install()
+        for key in keys:
+            unknown = source.inventory(MODEL_SPECS[key])
+            assert unknown.contract_version == MODEL_SPECS[key].expected_view_version
+            assert unknown.loadable and unknown.labeled_row_count > 0
+            assert unknown.quality_measured_row_count == 0
+            assert not unknown.ready
+            assert unknown.blocked_reason == "MODEL_READY_QUALITY_UNMEASURED"
         for key, unknown_fields in (
             ("forecastops", ("confidence",)),
             ("listing_property_avm", ("data_quality_score", "confidence")),

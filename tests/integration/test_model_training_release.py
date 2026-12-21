@@ -134,7 +134,7 @@ class FakeQueryClient:
         exists: bool = True,
         registry_exists: bool = True,
         contract_trainable: bool = True,
-        contract_version: str = "forecast-training-view-v2",
+        contract_version: str = "forecast-training-view-v3",
         blocked_reason: str | None = None,
     ) -> None:
         self.columns = columns
@@ -170,6 +170,10 @@ class FakeQueryClient:
         return {
             "eligible_count": len(self.rows),
             "labeled_count": len(self.rows),
+            "quality_measured_count": sum(
+                row.get("data_quality_score") is not None and row.get("confidence") is not None
+                for row in self.rows
+            ),
             "temporal_min": "2026-01-01",
             "temporal_max": "2026-06-30",
         }
@@ -270,7 +274,7 @@ class FakeInstallationClient:
             self.contracts["model_ready.listing_property_valuation_view"] = {
                 "relation_name": "model_ready.listing_property_valuation_view",
                 "view_name": "listing_property_valuation_view",
-                "view_version": "listing-property-valuation-view-v1",
+                "view_version": "listing-property-valuation-view-v2",
                 "contract_state": "ACTIVE" if official_ready else "BLOCKED",
                 "training_enabled": official_ready,
                 "blocked_reason": (
@@ -399,7 +403,7 @@ def _raw_forecast_rows(count: int = 120) -> list[dict[str, Any]]:
         rows.append(
             {
                 "view_name": "forecast_training_view",
-                "view_version": "forecast-training-view-v2",
+                "view_version": "forecast-training-view-v3",
                 "entity_id": store_id,
                 "tenant_id": "tenant-1",
                 "feature_snapshot_time": observed,
@@ -537,7 +541,8 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "is_training_eligible" in lowered
     assert "tenant_id" in lowered
     assert "store_id" in lowered
-    assert "forecast-training-view-v2" in lowered
+    assert "forecast-training-view-v3" in lowered
+    assert "forecast-training-view-v2" not in lowered
     assert "authoritative_order_partitions" in lowered
     assert "proof.run_id = ingestion.run_id" in lowered
     assert "predecessor.window_start = successor.window_start" in lowered
@@ -569,7 +574,8 @@ def test_model_ready_sql_is_real_causal_and_activates_supported_outcomes() -> No
     assert "external_data.real_estate_ingestion_runs as ingestion" in lowered
     assert "government-open-data-license-v1" in lowered
     assert "total_price_twd::double precision as realized_transaction_price" in lowered
-    assert "listing-property-valuation-view-v1" in lowered
+    assert "listing-property-valuation-view-v2" in lowered
+    assert "listing-property-valuation-view-v1" not in lowered
     assert "official_sale_outcome_has_no_marketing_interval" in lowered
     assert "mature_realized_transaction_outcome_relation_missing" in lowered
     assert "mature_liquidity_event_relation_missing" in lowered
@@ -621,11 +627,20 @@ def test_model_ready_view_installer_preflights_and_applies_one_sql_transaction()
     inventory = preflight.to_dict()
     assert inventory["optional_outcome_models"]["sitescore"]["contract_installable"] is True
     assert inventory["optional_outcome_models"]["heatzone"]["contract_installable"] is True
+    # Installable is not trainable: the official source measures neither score.
+    assert inventory["optional_outcome_models"]["listing_property_avm"] == {
+        "contract_installable": True,
+        "trainable": False,
+        "reason": "MODEL_READY_QUALITY_UNMEASURED",
+    }
     assert (
         inventory["eligible_row_prerequisite_evidence"]["counts"]["stores_missing_opened_on"] == 30
     )
     result = installer.install()
     assert result["status"] == "installed"
+    assert result["forecast"]["view_version"] == "forecast-training-view-v3"
+    assert result["listing_property_avm"]["view_version"] == "listing-property-valuation-view-v2"
+    assert result["optional_outcome_models_trainable"]["listing_property_avm"] is False
     assert len(result["sql_sha256"]) == 64
     assert set(result["active_contracts"]) == {
         "model_ready.forecast_training_view",
@@ -707,6 +722,58 @@ def test_model_ready_view_install_rejects_non_active_geo_contract() -> None:
         ModelReadyViewInstaller(client).install()
     assert client.verification_transaction_states
     assert all(client.verification_transaction_states)
+
+
+@pytest.mark.parametrize(
+    ("relation", "stale_version", "message"),
+    (
+        (
+            "model_ready.forecast_training_view",
+            "forecast-training-view-v2",
+            "model_ready.forecast_training_view: version mismatch",
+        ),
+        (
+            "model_ready.listing_property_valuation_view",
+            "listing-property-valuation-view-v1",
+            "listing-property valuation view did not satisfy",
+        ),
+    ),
+)
+def test_model_ready_view_install_rejects_the_superseded_contract_version(
+    relation: str, stale_version: str, message: str
+) -> None:
+    class StaleContractClient(FakeInstallationClient):
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            super().execute(sql, params)
+            if "CREATE OR REPLACE VIEW model_ready.forecast_training_view" in sql:
+                self.contracts[relation]["view_version"] = stale_version
+
+    with pytest.raises(RuntimeError, match=message):
+        ModelReadyViewInstaller(StaleContractClient()).install()
+
+
+def test_inventory_reports_unmeasured_quality_instead_of_ready() -> None:
+    spec = MODEL_SPECS["forecastops"]
+    measured_zero = [
+        {**row, "data_quality_score": 0.0, "confidence": 0.0} for row in _raw_forecast_rows(120)
+    ]
+    unmeasured = [{**row, "confidence": None} for row in measured_zero]
+    partial = [*unmeasured[:40], *measured_zero[40:]]
+    for rows, measured, ready, trainable, reason in (
+        (measured_zero, 120, True, True, None),
+        (partial, 80, True, False, None),
+        (unmeasured, 0, False, False, "MODEL_READY_QUALITY_UNMEASURED"),
+    ):
+        application = _policy_application(LearningHubService(), _loaded(rows))
+        application.source = PostgresModelReadySource(
+            FakeQueryClient(columns=spec.required_columns, rows=rows)
+        )
+        item = application.inventory(spec)
+        assert item["labeled_row_count"] == 120
+        assert item["quality_measured_row_count"] == measured
+        assert item["ready"] is ready
+        assert item["trainable"] is trainable
+        assert item["blocked_reason"] == reason
 
 
 def test_model_ready_view_install_and_inventory_fail_closed(

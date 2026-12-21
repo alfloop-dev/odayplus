@@ -279,7 +279,10 @@ class BoundedModelTrainingRelease:
                 "validation": max(1, int(spec.minimum_rows * 0.20)),
                 "test": max(1, spec.minimum_rows - int(spec.minimum_rows * 0.80)),
             },
-            "trainable": inventory.ready and inventory.labeled_row_count >= spec.minimum_rows,
+            "trainable": (
+                inventory.ready
+                and (inventory.quality_measured_row_count or 0) >= spec.minimum_rows
+            ),
         }
 
     def train(
