@@ -3117,6 +3117,10 @@ def _handoff_has_legacy_review_provenance(
     if len(sent) != 1:
         return False
     identity = ("task_id", "from", "to", "created_at", "message")
+    if finalize:
+        # Equal-second restores can have equal delivery fields but different
+        # completion receipts. The chain matcher proves their transaction order.
+        identity += ("status", "resolved_at")
     alike = sum(
         isinstance(other, dict)
         and all(other.get(field) == handoff.get(field) for field in identity)
@@ -6964,6 +6968,9 @@ def parse_dependency_argument(raw: str | None) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+_REVIEW_FINALIZE_DEFAULT_MESSAGE = "Review approved. Owner must finalize this task to move it from review_approved to done."
+
+
 def ensure_review_finalize_handoff(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -6999,7 +7006,7 @@ def ensure_review_finalize_handoff(
             "task_id": task.get("id"),
             "from": canonical_agent_name(from_agent),
             "to": owner,
-            "message": message or "Review approved. Owner must finalize this task to move it from review_approved to done.",
+            "message": message or _REVIEW_FINALIZE_DEFAULT_MESSAGE,
             "status": "pending",
             "created_at": timestamp,
             "handoff_kind": "review_finalize",
@@ -10766,6 +10773,19 @@ def _matching_review_handoff_events(
         # submit_review itself records both the recipient and full candidate;
         # unlike the other old writers it needs no reconstructed role snapshot.
         return matches
+    if finalize:
+        # Append order cannot legitimize a duplicated receipt: that would turn
+        # a copied historical delivery into a second, apparently usable round.
+        receipt_fields = ("created_at", "message", "status", "resolved_at")
+        receipts = [
+            json.dumps([other.get(field) for field in receipt_fields], sort_keys=True)
+            for other in handoffs or []
+            if isinstance(other, dict) and other.get("task_id") == task_id
+            and (other.get("from"), other.get("to")) == (sender, target)
+            and not other.get("reason")
+        ]
+        if len(receipts) != len(set(receipts)):
+            return []
     owner = reviewer = None
     anchor: dict[str, Any] | None = None
     approval: tuple[dict[str, Any], str] | None = None
@@ -10776,8 +10796,11 @@ def _matching_review_handoff_events(
     seen_submissions: set[str] = set()
     had_verified_candidate = bool(task.get("last_approved_head") or task.get("approved_head"))
     entries = [entry for entry in logs if isinstance(entry, dict) and entry.get("task_id") == task_id]
-    used_deliveries: list[dict[str, Any]] = []
-    returned_delivery: dict[str, Any] | None = None
+    # Receipt indices follow the native writer's append order. Retain possible
+    # pairings until the next downgrade proves which return it settled; second-
+    # resolution clocks alone cannot distinguish adjacent transactions. Counts
+    # saturate at two: more than one complete pairing is ambiguous, not a grant.
+    return_paths: dict[int, int] | None = None
     for position, entry in enumerate(entries):
         timestamp = parse_timestamp(entry.get("ts"))
         if timestamp is None or (previous_ts is not None and timestamp < previous_ts):
@@ -10791,7 +10814,8 @@ def _matching_review_handoff_events(
         }:
             matches.clear()
             approval, approval_count = None, 0
-            delivery = downgrade = returned_delivery = None
+            delivery = downgrade = None
+            return_paths = None
         if finalize and kind in {"progress", "start"}:
             # Only the first owner command after an approval/restore actually
             # downgrades it and settles that delivery. Later ordinary progress
@@ -10826,7 +10850,8 @@ def _matching_review_handoff_events(
             if finalize and (not assigned or assigned_roles != (owner, reviewer)):
                 matches.clear()
                 approval, approval_count = None, 0
-                delivery = downgrade = returned_delivery = None
+                delivery = downgrade = None
+                return_paths = None
             owner, reviewer = assigned_roles
         elif kind == "branch_retargeted":
             anchor = None
@@ -10859,9 +10884,9 @@ def _matching_review_handoff_events(
                     and all(not review_independence_block_reason(author, reviewer)
                             for author in [anchor.get("submitted_by"), *(anchor.get("source_authors") or [])])):
                 approval = (anchor, reviewer)
-                returned_delivery = None
+                return_paths = None
                 delivery, downgrade = entry, None
-                if timestamp == created and entry.get("message") == handoff.get("message"):
+                if timestamp == created and (entry.get("message") or _REVIEW_FINALIZE_DEFAULT_MESSAGE) == handoff.get("message"):
                     matches.append(anchor)
                 else:
                     matches.clear()
@@ -10873,16 +10898,17 @@ def _matching_review_handoff_events(
             # The owner restores, but never signs. Old CLI writers logged this
             # command before sync independently timestamped the new delivery.
             # Prove the transaction from the retained signature, the owner's
-            # downgrade and its settled prior delivery, then the unique return
-            # receipt. No same-second assumption or elapsed-time allowance.
+            # downgrade and its settled prior delivery, then a unique complete
+            # chain of return receipts. No elapsed-time allowance; equal-second
+            # endpoints are disambiguated by settlement and append order.
             restore_delivery_count += 1
             prior = [
-                other for other in handoffs or []
+                (index, other) for index, other in enumerate(handoffs or [])
                 if isinstance(other, dict) and delivery and downgrade
                 and other.get("task_id") == task_id
                 and (other.get("from"), other.get("to")) == (reviewer, owner)
                 and other.get("status") == "done"
-                and other.get("message") == delivery.get("message")
+                and other.get("message") == (delivery.get("message") or _REVIEW_FINALIZE_DEFAULT_MESSAGE)
                 and not other.get("reason")
                 and (settled := parse_timestamp(other.get("resolved_at"))) is not None
                 and parse_timestamp(downgrade.get("ts")) <= settled <= timestamp
@@ -10891,10 +10917,10 @@ def _matching_review_handoff_events(
                 and (delivery.get("type") != "review_approved" or other.get("created_at") == delivery.get("ts"))
             ]
             returned = [
-                other for other in handoffs or []
+                (index, other) for index, other in enumerate(handoffs or [])
                 if isinstance(other, dict) and other.get("task_id") == task_id
                 and (other.get("from"), other.get("to")) == (reviewer, owner)
-                and other.get("message") == entry.get("message")
+                and other.get("message") == (entry.get("message") or _REVIEW_FINALIZE_DEFAULT_MESSAGE)
                 and not other.get("reason")
                 and (return_created := parse_timestamp(other.get("created_at"))) is not None
                 and return_created >= timestamp
@@ -10908,20 +10934,26 @@ def _matching_review_handoff_events(
                     and (owner, reviewer) == (target, sender)
                     and reviewer == task.get("last_approved_by")
                     and entry.get("agent") == owner
-                    and entry.get("approved_head") == anchor.get("remote_sha")
-                    and len(prior) == len(returned) == 1
-                    and not any(other is prior[0] for other in used_deliveries)
-                    and prior[0] is not returned[0]
-                    and (returned_delivery is None or prior[0] is returned_delivery)):
-                used_deliveries.append(prior[0])
-                returned_delivery = returned[0]
-                delivery, downgrade = entry, None
+                    and entry.get("approved_head") == anchor.get("remote_sha")):
+                next_paths: dict[int, int] = {}
+                for prior_index, _ in prior:
+                    count = 1 if return_paths is None else return_paths.get(prior_index, 0)
+                    for return_index, _ in returned:
+                        # A return is appended after the delivery it replaces.
+                        # This also prevents reuse across equal-second rounds.
+                        if count and return_index > prior_index:
+                            next_paths[return_index] = min(2, next_paths.get(return_index, 0) + count)
+                return_paths = next_paths
+                delivery, downgrade = (entry if next_paths else None), None
                 matches.clear()
-                if returned[0] == handoff:
+                if sum(next_paths.values()) == 1 and any(
+                    index in next_paths and other == handoff for index, other in returned
+                ):
                     matches.append(anchor)
             else:
                 matches.clear()
                 delivery = downgrade = None
+                return_paths = {}
         elif not finalize and kind in {"handoff", "re_review"} and timestamp == created:
             unpublished_request = kind == "re_review" and submission is None and not had_verified_candidate
             if (anchor is None and not unpublished_request) or (owner, reviewer) != (sender, target):

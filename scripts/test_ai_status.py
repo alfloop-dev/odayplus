@@ -5,6 +5,7 @@ import ast
 import contextlib
 import copy
 import io
+import itertools
 import json
 import os
 import shutil
@@ -403,10 +404,15 @@ def legacy_review_receipt(mode: str, evolution: str | None = None) -> tuple[dict
     return {"tasks": [task], "handoffs": handoffs, "blockers": []}, logs
 
 
+LEGACY_FINALIZE_DEFAULT_MESSAGE = "Review approved. Owner must finalize this task to move it from review_approved to done."
+
+
 def legacy_finalize_receipt(
     *, rerecord_roles: bool = False, optional_pin_correction: bool = False, restored_approval: bool = False,
     restore_via_start: bool = False, delayed_restore_sync: bool = False,
     settlement_crosses_second: bool = False, extra_progress: bool = False, restore_rounds: int = 1,
+    adjacent_rounds: bool = False, same_second: bool = False,
+    approval_message: str = "Independent reviewer approved", restore_message: str = "Restore unchanged approved candidate",
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Frozen submit_review -> approve output from dev 0679807da153803da6d0dfcbea967cd03761f1e3.
 
@@ -443,6 +449,8 @@ def legacy_finalize_receipt(
         {"ts": "2026-12-20T12:00:02Z", "agent": "Claude", "type": "review_approved", "task_id": "REG-002",
          "message": "Independent reviewer approved"},
     ]
+    task["next"] = logs[-1]["message"] = approval_message
+    handoffs[-1]["message"] = approval_message or LEGACY_FINALIZE_DEFAULT_MESSAGE
     if optional_pin_correction:
         # Also captured from blob c9c77b642e54aacd472a88c4f03843123e0d5b2f:
         # native product assign(pin) -> assign(pin=None) -> submit_review ->
@@ -485,8 +493,12 @@ def legacy_finalize_receipt(
             return f"2026-12-20T12:00:{second:02d}Z"
 
         version = 0
+        returned_second = 3
         for cycle in range(restore_rounds):
-            second = 3 + cycle * 10
+            second = returned_second if adjacent_rounds and cycle else 3 + cycle * 10
+            if same_second:
+                second = 3
+
             progress = {"ts": clock(second), "agent": "Human/Ops", "type": "start" if restore_via_start else "progress",
                         "task_id": "REG-002", "message": "Spurious downgrade"}
             if not restore_via_start:
@@ -502,13 +514,15 @@ def legacy_finalize_receipt(
                             "task_id": "REG-002", "message": "Ordinary progress"}
                 logs.append(ordinary)
                 task.update(task_event_version=version, last_task_event=copy.deepcopy(ordinary))
-            restored = {"ts": clock(second + (3 if extra_progress else 1)), "agent": "Human/Ops", "type": "restore_approved",
-                        "task_id": "REG-002", "message": "Restore unchanged approved candidate", "approved_head": sha}
+            restore_second = second if same_second or (adjacent_rounds and cycle) else second + (3 if extra_progress else 1)
+            returned_second = restore_second + int(delayed_restore_sync)
+            restored = {"ts": clock(restore_second), "agent": "Human/Ops", "type": "restore_approved",
+                        "task_id": "REG-002", "message": restore_message, "approved_head": sha}
             task.update(next=restored["message"], last_update=restored["ts"],
                         review_notes_zh=["Independent reviewer approved"])
             handoffs.append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
-                             "message": restored["message"], "status": "pending",
-                             "created_at": clock(second + (3 if extra_progress else 1) + int(delayed_restore_sync))})
+                             "message": restored["message"] or LEGACY_FINALIZE_DEFAULT_MESSAGE, "status": "pending",
+                             "created_at": clock(returned_second)})
             logs.append(restored)
     return {"agents": [], "tasks": [task], "handoffs": handoffs, "blockers": []}, logs
 
@@ -2927,7 +2941,14 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                  settlement_crosses_second=crossed, extra_progress=extra, restore_rounds=rounds)
             for start in (False, True) for delayed in (False, True) for crossed in (False, True)
             for extra in (False, True) for rounds in (1, 2)
-        )]
+        ), *(
+            dict(restored_approval=True, restore_via_start=start, delayed_restore_sync=delayed,
+                 adjacent_rounds=True, same_second=same, restore_rounds=rounds,
+                 approval_message=approved, restore_message=restored)
+            for start in (False, True) for delayed, same in ((False, False), (True, False), (False, True))
+            for rounds in ((2, 3) if delayed else (2,)) for approved in ("Independent reviewer approved", "")
+            for restored in ("Restore unchanged approved candidate", "")
+        ), dict(approval_message="")]
         for legacy, independent in ((history, independent) for history in histories for independent in (False, True)):
             with self.subTest(legacy=legacy, independent=independent), tempfile.TemporaryDirectory() as directory:
                 board = copy.deepcopy(self.state)
@@ -3386,6 +3407,63 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         ai_status.command_done(board, [task["id"], "Do not bypass evidence"])
                     self.assertEqual(board, before)
                     collect.assert_not_called()
+
+    def test_legacy_adjacent_restores_require_unique_complete_receipts(self) -> None:
+        cases = ("missing_first_return", "missing_last_return", "missing_first_downgrade", "missing_approval",
+                 "duplicate_settled", "duplicate_pending", "reversed_returns", "wrong_signer",
+                 "independent_default_message", "indistinguishable_completed_rounds")
+        for case, via_start, delayed, empty in itertools.product(cases, (False, True), (False, True), (False, True)):
+            with self.subTest(case=case, start=via_start, delayed=delayed, empty=empty), tempfile.TemporaryDirectory() as directory:
+                board, logs = legacy_finalize_receipt(
+                    restored_approval=True, restore_via_start=via_start, adjacent_rounds=True,
+                    delayed_restore_sync=delayed if case != "indistinguishable_completed_rounds" else False,
+                    restore_rounds=3 if case == "indistinguishable_completed_rounds" else 2,
+                    approval_message="" if empty else "Independent reviewer approved",
+                    restore_message="" if empty else "Restore unchanged approved candidate")
+                task = board["tasks"][0]
+                if case == "missing_first_return":
+                    board["handoffs"].pop(2)
+                elif case == "missing_last_return":
+                    board["handoffs"].pop()
+                    board["handoffs"].append({"task_id": task["id"], "from": "Claude", "to": "Human/Ops",
+                                              "status": "pending", "message": LEGACY_FINALIZE_DEFAULT_MESSAGE})
+                elif case == "missing_first_downgrade":
+                    logs.pop(3)
+                elif case == "missing_approval":
+                    logs.pop(2)
+                elif case == "duplicate_settled":
+                    board["handoffs"].append(copy.deepcopy(board["handoffs"][2]))
+                elif case == "duplicate_pending":
+                    board["handoffs"].append(copy.deepcopy(board["handoffs"][-1]))
+                elif case == "reversed_returns":
+                    board["handoffs"][2:4] = reversed(board["handoffs"][2:4])
+                elif case == "wrong_signer":
+                    logs[2]["agent"] = "Human/Ops"
+                elif case == "independent_default_message":
+                    board["handoffs"].append({"task_id": task["id"], "from": "Claude", "to": "Human/Ops",
+                                              "status": "pending", "message": LEGACY_FINALIZE_DEFAULT_MESSAGE,
+                                              "created_at": "2026-12-20T12:00:08Z"})
+                log_file = Path(directory) / "activity.jsonl"
+                log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                with (
+                    mock.patch.object(ai_status, "LOG_FILE", log_file),
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value=task["approved_head"]),
+                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"),
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
+                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                ):
+                    before = copy.deepcopy(board)
+                    for _ in range(3):
+                        ai_status.normalize_handoffs(board)
+                        self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
+                        self.assertEqual(ai_status.task_review_status_payload(task, "review_approved", state=board)["state"], "pending")
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_re_review(board, [task["id"], "Keep independent obligations"])
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_done(board, [task["id"], "Do not finalize incomplete evidence"])
+                    collect.assert_not_called()
+                    self.assertEqual(board, before)
 
     def test_legacy_finalize_provenance_survives_native_log_rotation(self) -> None:
         for keep_lines in (0, 1, 2):
