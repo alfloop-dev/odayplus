@@ -14,7 +14,6 @@ from models.sitescore.opening_outcome import (
     build_sitescore_gate2_receipt,
     build_sitescore_opening_outcome_model_card,
     evaluate_sitescore_opening_outcome_benchmark,
-    normalize_candidate_site_inventory_row,
 )
 
 DEFAULT_EVIDENCE_DIR = Path(__file__).resolve().parents[2] / "docs" / "evidence" / "models"
@@ -53,10 +52,7 @@ def run_benchmark_from_inventory(
                 query = build_discovery_inventory_sql(has_predictions_table=cur.fetchone()[0] is not None)
                 cur.execute(query)
                 columns = [column.name for column in cur.description]
-                fetched = [
-                    normalize_candidate_site_inventory_row(dict(zip(columns, row, strict=True)))
-                    for row in cur.fetchall()
-                ]
+                fetched = [dict(zip(columns, row, strict=True)) for row in cur.fetchall()]
                 return evaluate_sitescore_opening_outcome_benchmark(
                     fetched,
                     prediction_receipt=prediction_receipt,

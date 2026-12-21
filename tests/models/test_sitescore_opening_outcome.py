@@ -315,7 +315,7 @@ def test_sitescore_model_card_generation():
         ({"opened_on": "2026-09-14", "90d_days": 401}, 0),  # contradictory > observable age
         ({"opened_on": "2026-09-14", "store_age_days": 400, "90d_days": 400}, 0),  # contradicts opened_on
         ({"opened_on": "2026-09-15", "90d_days": 90}, 0),
-        ({"m6_days": 180, "m12_days": 365}, 1),
+        ({"m6_days": 180, "m12_days": 365}, 0),  # windows without any store age
         ({"opened_on": "2025-01-01", "m6_days": 180, "m6_covered": False}, 0),  # incomplete M6 cannot prove 90d
         ({"m6_days": 180, "m6_covered": False}, 0),  # Round-2 Blocker 1b reproducer
         ({"m12_days": 365, "m12_covered": False}, 0),  # incomplete M12 cannot prove 90d
@@ -324,6 +324,10 @@ def test_sitescore_model_card_generation():
         ({"m12_days": 89, "opened_on": "2025-01-01"}, 0),
         ({"90d_days": 89, "store_age_days": 400}, 0),
         ({"90d_days": 90, "store_age_days": 400}, 1),
+        ({"90d_days": 90}, 0),  # a window is not a store age
+        ({"opened_on": "2026-09-14", "store_age_days": 400, "90d_days": 90}, 0),  # age contradicts opened_on
+        ({"opened_on": "2025-01-01", "store_age_days": 90, "90d_days": 90}, 0),  # smaller age cannot be reconciled
+        ({"opened_on": "2026-09-14", "store_age_days": 90, "90d_days": 90}, 1),
         ({"90d_days": 400, "opened_on": "2026-09-15", "store_age_days": 400}, 0),
         ({"90d_days": 400, "opened_on": "2026-12-14", "store_age_days": 400}, 0),
         ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 90, "exclusion_reason": None}, 1),
@@ -515,6 +519,7 @@ def test_sitescore_opening_outcome_age_alone_never_satisfies_coverage():
         include_bounds=True,
     )
     for r in records:
+        r["opened_on"] = None
         r["store_age_days"] = 500
 
     result = evaluate_sitescore_opening_outcome_benchmark(records, provenance="authenticated_governed_records")
@@ -828,9 +833,9 @@ def test_inventory_db_rows_apply_same_fixed_90d_maturity(monkeypatch):
     pg_verif_90 = verify_sitescore_gate2_receipt(
         pg_receipt_90, model_card_artifact=pg_card_90, dataset_manifest=handback_sql_rows,
     )
-    # Without a prediction receipt, pg16_query fails closed ONLY on prediction source auth — zero manifest drift!
-    non_auth_errors_90 = [e for e in pg_verif_90.errors if not e.startswith("Prediction source verification failed:")]
-    assert non_auth_errors_90 == [], non_auth_errors_90
+    # Without a prediction receipt the disabled verdict recomputes cleanly and stays disabled.
+    assert pg_verif_90.errors == ()
+    assert (day90.status, day90.reason_code) == ("GOVERNED_DISABLED", "MISSING_GOVERNED_LINEAGE")
 
     assert executed_queries[-1] == day90.handback_payload["discovery_inventory_query"]
 
@@ -911,9 +916,8 @@ def test_inventory_with_predictions_table_reconciles_with_its_handback_query(mon
         manifest = _handback_rows(result, view_rows)
         receipt, card = _json_receipt(result, prediction_receipt)
         verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=manifest)
-        # Without a prediction receipt only the prediction-source authority check may fail.
-        errors = [e for e in verification.errors if has_table or not e.startswith("Prediction source verification failed:")]
-        assert errors == []
+        assert verification.errors == ()
+        assert result.status == "GOVERNED_DISABLED"
 
         # A manifest read through a different query is not the receipt's population.
         for lost in ("realized_180d_net_revenue", "m12_days", "label_covered_days"):
@@ -960,7 +964,7 @@ def test_inventory_and_handback_query_run_against_the_real_postgresql_view(intak
         manifest = _rows_as_dicts(connection, result.handback_payload["discovery_inventory_query"])
         receipt, card = _json_receipt(result, prediction_receipt)
         errors = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=manifest).errors
-        return result, manifest, [e for e in errors if not e.startswith("Prediction source verification failed:")]
+        return result, manifest, errors
 
     with intake_blank_db.connect() as connection:
         _install_minimal_authoritative_schema(connection)
@@ -968,7 +972,7 @@ def test_inventory_and_handback_query_run_against_the_real_postgresql_view(intak
         connection.execute(MODEL_READY_SQL)
 
         deployed, manifest, errors = _run(connection)
-        assert errors == []
+        assert errors == ()
         eligible = {str(row["store_id"]) for row in manifest if row["is_training_eligible"]}
         assert {str(target_a), str(target_c)} <= eligible
         assert deployed.mature_label_count == len(eligible)  # target_c is a legitimate zero-revenue label
@@ -984,7 +988,7 @@ def test_inventory_and_handback_query_run_against_the_real_postgresql_view(intak
             """
         )
         backfilled, _, errors = _run(connection)
-        assert errors == []
+        assert errors == ()
         assert backfilled.discovery_inventory_query == deployed.discovery_inventory_query
         assert (backfilled.mature_label_count, backfilled.m6_mature_count, backfilled.m12_mature_count) == (
             (len(eligible),) * 3
@@ -1001,7 +1005,7 @@ def test_inventory_and_handback_query_run_against_the_real_postgresql_view(intak
             """
         )
         predicted, manifest, errors = _run(connection)
-        assert errors == []
+        assert errors == ()
         assert (predicted.matched_prediction_count, predicted.interval_bounds_count) == ((len(eligible),) * 2)
         assert not predicted.prediction_source_verified  # table rows alone are not an authority
 
@@ -1015,8 +1019,111 @@ def test_inventory_and_handback_query_run_against_the_real_postgresql_view(intak
             artifact_lineage_id="sitescore-artifact-v1", observed_at=observed,
         )
         verified, _, errors = _run(connection, source)
-        assert errors == []
+        assert errors == ()
         assert verified.prediction_source_verified
+
+
+@pytest.mark.requires_live_env
+def test_entry_points_agree_on_the_real_postgresql_view(intake_blank_db, monkeypatch):
+    """Cases A to D on the deployed view: the database query, its rows and its handback agree."""
+    from tests.integration.test_model_ready_geo_views import (
+        MODEL_READY_SQL,
+        _install_minimal_authoritative_schema,
+        _rows_as_dicts,
+        _seed_point_in_time_history,
+    )
+
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    age = "(DATE '2026-12-13' - deployed.opened_on)"
+    windows = {"90d_days": "90", "m6_days": "180", "m12_days": "365"}
+    revenue = {"realized_180d_net_revenue": "0::numeric", "realized_365d_net_revenue": "0::numeric"}
+
+    def _flags(value: str) -> dict[str, str]:
+        return {"90d_covered": value, "m6_covered": value, "m12_covered": value}
+
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        _seed_point_in_time_history(connection)
+        connection.execute(MODEL_READY_SQL)
+        connection.execute("ALTER VIEW model_ready.candidate_site_view RENAME TO candidate_site_view_deployed")
+
+        def _backfill(columns: dict[str, str], view_overrides: str = "{}") -> None:
+            """Add backfilled columns to the deployed view, optionally replacing some of its own values."""
+            added = "".join(f', {sql} AS "{name}"' for name, sql in columns.items())
+            connection.execute("DROP VIEW IF EXISTS model_ready.candidate_site_view")
+            connection.execute(
+                f"""
+                CREATE VIEW model_ready.candidate_site_view AS
+                SELECT deployed.*{added}
+                FROM model_ready.candidate_site_view_deployed source
+                CROSS JOIN LATERAL jsonb_populate_record(
+                    NULL::model_ready.candidate_site_view_deployed, to_jsonb(source) || '{view_overrides}'::jsonb
+                ) deployed
+                """
+            )
+
+        def _check(prediction_receipt: dict[str, Any] | None = None):
+            result = run_benchmark_from_inventory(
+                db_url=intake_blank_db.url(), prediction_receipt=prediction_receipt, observed_at=_MATRIX_OBSERVED,
+            )
+            assert result.provenance == "pg16_query", result.db_error
+            rows = _rows_as_dicts(connection, result.handback_payload["discovery_inventory_query"])
+            handback = json.loads(json.dumps(rows, default=str))
+            receipt, card = _json_receipt(result, prediction_receipt)
+            for ordered in (rows, rows[::-1], handback, handback[::-1]):
+                direct = run_benchmark_from_inventory(records=ordered, observed_at=_MATRIX_OBSERVED)
+                assert _population(direct) == _population(result)
+                verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=ordered)
+                assert verification.errors == ()
+            assert result.status == "GOVERNED_DISABLED"
+            return result, rows, _population(result)
+
+        _backfill({})
+        _, rows, population = _check()
+        eligible = sum(1 for row in rows if row["is_training_eligible"])
+        assert eligible >= 2
+        assert population["mature"] == (eligible, 0, 0)
+
+        everyone, nobody = (eligible,) * 3, (0, 0, 0)
+        # A. Store age.
+        for store_age, expected in ((age, everyone), (f"{age} + 1", (0, eligible, eligible)), (f"{age} - 1", (0, eligible, eligible))):
+            _backfill({**windows, **revenue, "store_age_days": store_age})
+            assert _check()[2]["mature"] == expected, store_age
+        _backfill({"90d_days": "90"}, '{"opened_on": null}')
+        assert _check()[2]["mature"] == nobody
+        # B. Coverage flags.
+        for value, expected in (("NULL::boolean", everyone), ("true", everyone), ("false", nobody)):
+            _backfill({**windows, **revenue, **_flags(value)})
+            assert _check()[2]["mature"] == expected, value
+        # D. Without a predictions table the disabled verdict recomputes without errors.
+        _backfill({**windows, **revenue})
+        result, _, _ = _check()
+        assert result.reason_code == "MISSING_GOVERNED_LINEAGE"
+
+        # C. One prediction per horizon and store.
+        connection.execute(
+            """
+            CREATE TABLE model_ready.sitescore_predictions AS
+                SELECT entity_id, store_id, opened_on AS prediction_as_of, 'candidate-site-view-v2'::text AS model_version,
+                       horizon.code AS horizon_code, horizon.value AS predicted_revenue, 0::double precision AS p10,
+                       horizon.value * 2 AS p90, horizon.value AS p50,
+                       'sitescore-snapshot-v1'::text AS dataset_snapshot_id, 'sitescore-artifact-v1'::text AS artifact_lineage_id
+                FROM model_ready.candidate_site_view
+                CROSS JOIN (VALUES ('90d'::text, 1::double precision), ('M6', 999), ('M12', 5)) AS horizon (code, value);
+            """
+        )
+        result, rows, population = _check()
+        stores = len({str(row["store_id"]) for row in rows})
+        assert len(rows) == 3 * stores
+        assert (population["observed"], population["mature"], population["matched"]) == (stores, everyone, everyone)
+        assert population["mae"][1:] == (999.0, 5.0)
+        assert not result.prediction_source_verified
+        # D. The same rows with an authoritative prediction receipt.
+        verified, _, with_source = _check(_prediction_source([
+            {**row, "store_id": str(row["store_id"]), "opened_on": str(row["opened_on"])} for row in rows
+        ]))
+        assert verified.prediction_source_verified
+        assert with_source == population
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), "90", 90.5, True])
@@ -2176,7 +2283,6 @@ def test_sitescore_verifier_rejects_rebound_synthetic_segment_metrics_b3():
             "is_training_eligible": True,
             "realized_90d_net_revenue": 100000.0,
             "90d_days": 90,
-            "store_age_days": 200,
             "predicted_revenue": 105000.0,
             "p10": 80000.0,
             "p90": 120000.0,
@@ -2595,7 +2701,6 @@ def test_sitescore_gate2_receipt_verifier_re_review_58be4d4e_probes_b1_b2_b3():
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": 110.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -2610,7 +2715,6 @@ def test_sitescore_gate2_receipt_verifier_re_review_58be4d4e_probes_b1_b2_b3():
             "realized_180d_net_revenue": 400.0,
             "realized_365d_net_revenue": 800.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": 190.0,
             "p10": 160.0,
             "p90": 240.0,
@@ -2728,7 +2832,6 @@ def test_sitescore_gate2_receipt_verifier_re_review_e94db743_probes_b1_b2_b3_b4(
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": 110.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -2743,7 +2846,6 @@ def test_sitescore_gate2_receipt_verifier_re_review_e94db743_probes_b1_b2_b3_b4(
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": None,
         },
     ]
@@ -2860,7 +2962,6 @@ def test_sitescore_gate2_receipt_verifier_re_review_97043588_probes_b1_b2_b3():
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": 110.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -2875,7 +2976,6 @@ def test_sitescore_gate2_receipt_verifier_re_review_97043588_probes_b1_b2_b3():
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": None,
         },
     ]
@@ -2989,7 +3089,6 @@ def test_sitescore_gate2_receipt_verifier_re_review_d20d7483_probes_b1_b2_b3():
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": 100.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -3004,7 +3103,6 @@ def test_sitescore_gate2_receipt_verifier_re_review_d20d7483_probes_b1_b2_b3():
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": None,
         },
     ]
@@ -3201,7 +3299,6 @@ def test_sitescore_verifier_rejects_rebound_aggregate_forgery_against_unchanged_
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": 100.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -3216,7 +3313,6 @@ def test_sitescore_verifier_rejects_rebound_aggregate_forgery_against_unchanged_
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": None,
         },
     ]
@@ -3283,7 +3379,6 @@ def test_sitescore_verifier_rejects_rebound_m6_coverage_forgery_against_unchange
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": 100.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -3298,7 +3393,6 @@ def test_sitescore_verifier_rejects_rebound_m6_coverage_forgery_against_unchange
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
             "90d_days": 90,
-            "store_age_days": 400,
             "predicted_revenue": 300.0,
             "p10": 240.0,
             "p90": 360.0,
@@ -3362,7 +3456,7 @@ def test_inventory_horizon_maturity_respects_all_known_age_bounds():
         dict(row, realized_180d_net_revenue=None, realized_365d_net_revenue=None),
     ]
     result = run_benchmark_from_inventory(records=batch_records)
-    assert result.mature_label_count == 3
+    assert result.mature_label_count == 2  # the last row reports windows but no store age
     card = build_sitescore_opening_outcome_model_card(result)
     receipt = build_sitescore_gate2_receipt(result, model_card=card)
     assert receipt["is_governed_disabled"]
@@ -3495,7 +3589,7 @@ def test_opening_date_caps_reported_age_at_observation():
 def test_timezone_aware_observed_at_uses_utc_date_across_day_boundary(monkeypatch):
     _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, 0, tzinfo=UTC))
 
-    # M6/M12 maturity here is governed purely by opened_on / store_age_days vs observed_at.
+    # M6/M12 maturity here is governed purely by opened_on vs observed_at.
     base_row = dict(
         is_training_eligible=True,
         **{"90d_days": 90},
@@ -3504,8 +3598,8 @@ def test_timezone_aware_observed_at_uses_utc_date_across_day_boundary(monkeypatc
         realized_365d_net_revenue=30,
     )
     records = [
-        dict(base_row, store_id="store-a", opened_on="2026-06-16", store_age_days=180),
-        dict(base_row, store_id="store-b", opened_on="2025-12-13", store_age_days=365),
+        dict(base_row, store_id="store-a", opened_on="2026-06-16"),
+        dict(base_row, store_id="store-b", opened_on="2025-12-13"),
     ]
 
     utc_2026_12_13_variants = [
@@ -5197,9 +5291,9 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
                 rec.pop("predicted_m6_revenue", None)
                 rec.pop("predicted_m12_revenue", None)
         if omit_idx139_opened:
-            # Without any known opening date, reported observation days are the only age evidence.
+            # Without any known opening date, the reported store age is the only age evidence.
             recs[139].pop("opened_on", None)
-            recs[139].update(m6_days=200, m12_days=380)
+            recs[139].update(m6_days=200, m12_days=380, store_age_days=380)
         return recs
 
     source_opened_full = _make_source_opened_on_200_records()
@@ -5233,6 +5327,15 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     assert receipt_f_missing["gate_status"] == "PASSED"
     assert verif_f_missing.is_valid is True, verif_f_missing.errors
     assert verif_f_missing.reason_code == "RECEIPT_VALIDATED"
+
+    # With neither an opening date nor a store age, observation windows no longer make the 200th label mature.
+    ageless = copy.deepcopy(caller_truly_missing)
+    ageless[139].pop("store_age_days")
+    res_f_ageless, _, verif_f_ageless = _run_and_verify(ageless, ageless)
+    assert res_f_ageless.mature_label_count == 199
+    assert (res_f_ageless.m6_mature_count, res_f_ageless.m12_mature_count) == (140, 140)
+    assert res_f_ageless.reason_code == "MATURE_LABELS_BELOW_THRESHOLD"
+    assert verif_f_ageless.is_valid is True, verif_f_ageless.errors
 
     unverified_missing_opened = evaluate_sitescore_opening_outcome_benchmark(
         [
@@ -5350,12 +5453,12 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     )
     for idx, rec in enumerate(missing_opened_orig):
         rec["horizon_code"] = "90d"
-        rec["store_age_days"] = 380  # consistent with the reported m12_days window
         if idx >= 139:
             rec.pop("predicted_m6_revenue", None)
             rec.pop("predicted_m12_revenue", None)
         if idx in (198, 199):
             rec.pop("opened_on", None)
+            rec["store_age_days"] = 380  # the only age these rows report, consistent with m12_days
 
     pred_receipt_h1 = build_sitescore_prediction_source_receipt(
         missing_opened_orig,
