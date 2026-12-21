@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from fastapi import status
 from fastapi.testclient import TestClient
 
@@ -13,6 +14,7 @@ from tests.integration.test_priceops_activation_feature_flag import (
 from tests.integration.test_priceops_activation_feature_flag import (
     headers as actor_headers,
 )
+from tests.integration.test_priceops_atomic_commands import effects
 from tests.integration.test_priceops_command_authority import proposal
 
 activation_context = context
@@ -139,35 +141,101 @@ def test_priceops_runtime_error_does_not_leak_raw_message(monkeypatch) -> None:
     assert "PriceOps plan transition failed" in response.json()["detail"]
 
 
-def test_transition_audit_matches_durable_history_on_replay(activation_context) -> None:
+DEFAULT_REASONS = {
+    "simulate": "demand and margin simulation",
+    "simulate-scenario": "candidate scenario simulation",
+    "optimize": "constrained price optimization",
+    "submit": "submitted for pilot approval",
+    "rollback": "explicit rollback",
+}
+
+
+@pytest.mark.parametrize(
+    ("sent", "effective"),
+    [
+        ({}, None),
+        ({"reason": " \t\n "}, None),
+        ({"reason": "reviewed margin limits"}, "reviewed margin limits"),
+        ({"reason": "  reviewed margin limits \n"}, "reviewed margin limits"),
+    ],
+    ids=["omitted", "blank", "plain", "padded"],
+)
+def test_effective_reason_is_identical_in_history_and_audit(activation_context, sent, effective) -> None:
     case = activation_context
     enable_with_two_verified_admins(case)
     plan_id = "audit-reasons"
     created = case.client.post("/priceops/plans", json=proposal(plan_id))
     assert created.status_code == 201, created.text
-    for operation, body in (
+
+    def history():
+        return case.repository.get_plan(plan_id).status_history
+
+    for operation, extra in (
         ("simulate", {}),
-        ("optimize", {"reason": "constrain price change"}),
+        ("simulate-scenario", {"candidate_prices": {"new-item": 80}}),
+        ("optimize", {}),
         ("submit", {}),
-        ("approve", {"actor_id": "reviewer", "reason": "reviewed pilot limits"}),
-        ("activate", {"executor": "pricer"}),
+        ("approve", {"actor_id": "forged"}),
+        ("activate", {"executor": "forged"}),
+        ("rollback", {}),
     ):
         path = f"/priceops/plans/{plan_id}/{operation}"
-        headers = actor_headers("reviewer" if operation == "approve" else "pricer")
-        headers["Idempotency-Key"] = f"audit-{operation}"
-        headers["x-correlation-id"] = f"corr-{operation}"
-        first = case.client.post(path, headers=headers, json=body)
+        actor = "reviewer" if operation == "approve" else "pricer"
+        command_headers = {
+            **actor_headers(actor),
+            "Idempotency-Key": f"audit-{operation}",
+            "x-correlation-id": f"corr-{operation}",
+        }
+        body = {**extra, **sent}
+        before_history = history()
+        before = effects(case.engine)
+
+        for denied_actor, denied_status in (("admin-a", 403), ("foreign-pricer", 404)):
+            denied = case.client.post(path, headers=actor_headers(denied_actor), json=body)
+            assert denied.status_code == denied_status, denied.text
+            assert effects(case.engine) == before
+
+        if operation == "approve" and effective is None:
+            # Approval has no default: refuse without state, audit or receipt,
+            # leaving the same key usable for a decision that carries a reason.
+            refused = case.client.post(path, headers=command_headers, json=body)
+            assert refused.status_code == 422, refused.text
+            assert effects(case.engine) == before
+            body = {**extra, "reason": " independently reviewed "}
+            expected = "independently reviewed"
+        elif operation == "activate":
+            # The activation contract has no caller reason; the service owns it.
+            expected = "price treatment executed"
+        else:
+            expected = effective or DEFAULT_REASONS[operation]
+
+        first = case.client.post(path, headers=command_headers, json=body)
         assert first.status_code == 200, first.text
         payload = first.json()
-        history = case.repository.get_plan(plan_id).status_history
-        before = [e for e in case.audit.list_events() if e.event_type.startswith("priceops.")]
-        replay = case.client.post(path, headers=headers, json=body)
+        after_history = history()
+        if operation == "simulate-scenario":
+            assert after_history == before_history
+        else:
+            assert after_history[:-1] == before_history
+            assert after_history[-1].reason == expected
+            assert after_history[-1].actor == actor
+        (event,) = (e for e in case.audit.list_events() if e.event_id == payload["audit_event_id"])
+        assert event.metadata["reason"] == expected
+        assert event.actor == actor
+        assert event.correlation_id == payload["correlation_id"] == f"corr-{operation}"
+
+        committed = effects(case.engine)
+        assert len(committed["audits"]) == len(before["audits"]) + 1
+        replay = case.client.post(path, headers=command_headers, json=body)
         assert replay.status_code == 200, replay.text
         assert replay.json()["idempotent_replay"] is True
         assert replay.json()["audit_event_id"] == payload["audit_event_id"]
-        assert case.repository.get_plan(plan_id).status_history == history
-        assert [e for e in case.audit.list_events() if e.event_type.startswith("priceops.")] == before
-        (event,) = (item for item in before if item.event_id == payload["audit_event_id"])
-        assert event.correlation_id == payload["correlation_id"] == f"corr-{operation}"
-        assert event.metadata["reason"] == history[-1].reason
-        assert history[-1].reason
+        assert replay.json()["correlation_id"] == payload["correlation_id"]
+        assert effects(case.engine) == committed
+
+        if operation != "activate" and body.get("reason", "") != expected:
+            # Fingerprints cover the original body, so existing receipts keep
+            # matching: spelling out the effective reason is a different command.
+            conflict = case.client.post(path, headers=command_headers, json={**body, "reason": expected})
+            assert conflict.status_code == 409, conflict.text
+            assert effects(case.engine) == committed

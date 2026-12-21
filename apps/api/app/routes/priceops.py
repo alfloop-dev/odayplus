@@ -841,7 +841,7 @@ else:
             request: Request,
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
-            reason = body.reason or "demand and margin simulation"
+            reason = _effective_reason(body.reason, "demand and margin simulation")
             return _run(
                 lambda: service.simulate(
                     plan_id,
@@ -868,12 +868,13 @@ else:
             request: Request,
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
+            reason = _effective_reason(body.reason, "candidate scenario simulation")
             return _run(
                 lambda: service.simulate_scenario(
                     plan_id,
                     candidate_prices=body.candidate_prices,
                     actor=body.actor,
-                    reason=body.reason or "candidate scenario simulation",
+                    reason=reason,
                     generated_at=_parse_time(body.occurred_at),
                 ),
                 active_audit_log,
@@ -885,6 +886,7 @@ else:
                 tenant_id=tenant_id(request),
                 idempotency_key=idempotency_key,
                 body=body,
+                transition_reason=reason,
             )
 
         @router.post("/plans/{plan_id}/decision-writeback", dependencies=[Depends(require_plan_permission(Action.APPROVE))])
@@ -931,7 +933,7 @@ else:
             request: Request,
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
-            reason = body.reason or "constrained price optimization"
+            reason = _effective_reason(body.reason, "constrained price optimization")
             return _run(
                 lambda: service.optimize(
                     plan_id,
@@ -969,7 +971,7 @@ else:
                 tenant=principal.tenant_id,
                 error_prefix="PRICEOPS_SUBMIT",
             )
-            reason = body.reason or "submitted for pilot approval"
+            reason = _effective_reason(body.reason, "submitted for pilot approval")
             return _run(
                 lambda: service.submit_for_approval(
                     plan_id,
@@ -999,7 +1001,9 @@ else:
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
             require_independent_approval(plan_id, body.decision, request)
-            reason = body.reason
+            # No default: the service refuses a blank decision reason inside the
+            # command, after receipt lookup and before any write.
+            reason = _effective_reason(body.reason)
             return _run(
                 lambda: service.approve(
                     plan_id,
@@ -1216,11 +1220,12 @@ else:
             request: Request,
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
+            reason = _effective_reason(body.reason, "explicit rollback")
             return _run(
                 lambda: service.rollback(
                     plan_id,
                     actor=body.actor,
-                    reason=body.reason or "explicit rollback",
+                    reason=reason,
                     occurred_at=_parse_time(body.occurred_at),
                 ),
                 active_audit_log,
@@ -1232,6 +1237,7 @@ else:
                 tenant_id=tenant_id(request),
                 idempotency_key=idempotency_key,
                 body=body,
+                transition_reason=reason,
             )
 
         # -- Exploration Gates & Bandit (ODP-FR-PRICE-006) -------------------
@@ -1483,6 +1489,14 @@ else:
         if not value:
             return None
         return _parse_required_time(value)
+
+    def _effective_reason(reason: str, default: str = "") -> str:
+        """Return the reason a command records in both history and audit.
+
+        Routes derive this instead of rewriting the request body, which remains
+        the original input to the command receipt fingerprint.
+        """
+        return reason.strip() or default
 
     def _to_dict_or_none(value: Any) -> dict[str, Any] | None:
         if value is None:
