@@ -9017,6 +9017,18 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "operator_packages_audit_event_id_mismatch",
         "export_audit_event_id_mismatch",
         "exporter_readback_foreign_coverage_complete_false",
+        "decision_refusal_exporter_exports_missing",
+        "decision_refusal_operator_packages_missing",
+        "cross_refusal_exporter_exports_missing",
+        "cross_refusal_operator_packages_missing",
+        "cross_refusal_foreign_exports_missing",
+        "cross_refusal_foreign_operator_packages_missing",
+        "decision_refusal_exporter_exports_none",
+        "cross_refusal_foreign_operator_packages_none",
+        "decision_refusal_exporter_exports_count_mismatch",
+        "cross_refusal_foreign_exports_count_mismatch",
+        "cross_refusal_exporter_exports_foreign_decision",
+        "cross_refusal_operator_packages_foreign_decision",
     ],
 )
 def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
@@ -9163,11 +9175,13 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["exporter_readback"]["count"] = len(
             gov["captured"]["exporter_readback"]["exports"]
         )
+        gov["captured"]["decision_role_export_denied"]["exporter_exports"].insert(0, deepcopy(prior))
         gov["captured"]["decision_role_export_denied"]["exporter_exports_count"] = len(
-            gov["captured"]["exporter_read"]["exports"]
+            gov["captured"]["decision_role_export_denied"]["exporter_exports"]
         )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_exports"].insert(0, deepcopy(prior))
         gov["captured"]["cross_tenant_export_denied"]["exporter_exports_count"] = len(
-            gov["captured"]["exporter_read"]["exports"]
+            gov["captured"]["cross_tenant_export_denied"]["exporter_exports"]
         )
     elif fault == "before_and_after_op_packages_foreign_tenantId":
         prior = {
@@ -9183,11 +9197,17 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["exporter_readback"]["operator_packages_count"] = len(
             gov["captured"]["exporter_readback"]["operator_packages"]
         )
+        gov["captured"]["decision_role_export_denied"]["exporter_operator_packages"].insert(
+            0, deepcopy(prior)
+        )
         gov["captured"]["decision_role_export_denied"]["exporter_operator_packages_count"] = len(
-            gov["captured"]["exporter_read"]["operator_packages"]
+            gov["captured"]["decision_role_export_denied"]["exporter_operator_packages"]
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages"].insert(
+            0, deepcopy(prior)
         )
         gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages_count"] = len(
-            gov["captured"]["exporter_read"]["operator_packages"]
+            gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages"]
         )
     elif fault == "foreign_exports_home_tenant_id":
         prior = {
@@ -9195,12 +9215,13 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
             "decision_id": "sitescore-decision-foreign-prior",
             "tenant_id": fixtures.TENANT,
         }
-        gov["captured"]["foreign_exporter_read"]["exports"].append(prior)
+        gov["captured"]["foreign_exporter_read"]["exports"].append(deepcopy(prior))
         gov["captured"]["foreign_exporter_read"]["count"] = len(
             gov["captured"]["foreign_exporter_read"]["exports"]
         )
+        gov["captured"]["cross_tenant_export_denied"]["foreign_exports"].append(deepcopy(prior))
         gov["captured"]["cross_tenant_export_denied"]["foreign_exports_count"] = len(
-            gov["captured"]["foreign_exporter_read"]["exports"]
+            gov["captured"]["cross_tenant_export_denied"]["foreign_exports"]
         )
     elif fault == "foreign_op_packages_home_tenantId":
         prior = {
@@ -9208,12 +9229,15 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
             "decisionId": "sitescore-decision-foreign-prior",
             "tenantId": fixtures.TENANT,
         }
-        gov["captured"]["foreign_exporter_read"]["operator_packages"].append(prior)
+        gov["captured"]["foreign_exporter_read"]["operator_packages"].append(deepcopy(prior))
         gov["captured"]["foreign_exporter_read"]["operator_packages_count"] = len(
             gov["captured"]["foreign_exporter_read"]["operator_packages"]
         )
+        gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages"].append(
+            deepcopy(prior)
+        )
         gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages_count"] = len(
-            gov["captured"]["foreign_exporter_read"]["operator_packages"]
+            gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages"]
         )
     elif fault == "exporter_read_coverage_missing":
         gov["captured"]["exporter_read"].pop("observer_coverage")
@@ -9273,6 +9297,63 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["exporter_readback"]["foreign_ledger"].pop("observer_coverage")
     elif fault == "exporter_readback_foreign_coverage_complete_false":
         gov["captured"]["exporter_readback"]["foreign_ledger"]["observer_coverage"]["complete"] = False
+    elif fault == "decision_refusal_exporter_exports_missing":
+        gov["captured"]["decision_role_export_denied"].pop("exporter_exports")
+    elif fault == "decision_refusal_operator_packages_missing":
+        gov["captured"]["decision_role_export_denied"].pop("exporter_operator_packages")
+    elif fault == "cross_refusal_exporter_exports_missing":
+        gov["captured"]["cross_tenant_export_denied"].pop("exporter_exports")
+    elif fault == "cross_refusal_operator_packages_missing":
+        gov["captured"]["cross_tenant_export_denied"].pop("exporter_operator_packages")
+    elif fault == "cross_refusal_foreign_exports_missing":
+        gov["captured"]["cross_tenant_export_denied"].pop("foreign_exports")
+    elif fault == "cross_refusal_foreign_operator_packages_missing":
+        gov["captured"]["cross_tenant_export_denied"].pop("foreign_operator_packages")
+    elif fault == "decision_refusal_exporter_exports_none":
+        gov["captured"]["decision_role_export_denied"]["exporter_exports"] = None
+    elif fault == "cross_refusal_foreign_operator_packages_none":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages"] = None
+    elif fault == "decision_refusal_exporter_exports_count_mismatch":
+        gov["captured"]["decision_role_export_denied"]["exporter_exports_count"] = 99
+    elif fault == "cross_refusal_foreign_exports_count_mismatch":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_exports_count"] = 99
+    elif fault == "cross_refusal_exporter_exports_foreign_decision":
+        foreign_id = gov["scope"]["foreign_records"]["evidence_decision_id"]
+        gov["captured"]["cross_tenant_export_denied"]["exporter_exports"].append(
+            {
+                "export_id": "evd-foreign-leak",
+                "decision_id": foreign_id,
+                "reason": "Leaked foreign decision",
+                "generated_at": "2026-06-01T09:00:00+00:00",
+                "period_start": "2026-05-01T00:00:00+00:00",
+                "period_end": "2026-05-31T23:59:59+00:00",
+                "retain_until": "2031-06-01T09:00:00+00:00",
+                "legal_hold": False,
+                "purged_at": None,
+                "delivery_status": "pending",
+                "external_acknowledged": False,
+                "download_ready": False,
+            }
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_exports_count"] = 1
+    elif fault == "cross_refusal_operator_packages_foreign_decision":
+        foreign_id = gov["scope"]["foreign_records"]["evidence_decision_id"]
+        gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages"].append(
+            {
+                "id": "evd-foreign-op-leak",
+                "decisionId": foreign_id,
+                "reason": "Leaked foreign decision",
+                "t": "2026-06-01T09:00:00+00:00",
+                "range": "2026-05-01T00:00:00+00:00 – 2026-05-31T23:59:59+00:00",
+                "retainUntil": "2031-06-01T09:00:00+00:00",
+                "legalHold": False,
+                "purgedAt": None,
+                "deliveryStatus": "pending",
+                "externalAcknowledged": False,
+                "downloadReady": False,
+            }
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages_count"] = 1
     else:
         gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "pdf"
     _resealed_refusal(receipt, "governance")
@@ -9434,24 +9515,187 @@ def test_governance_receipt_enforces_sequential_canonical_and_operator_delivery_
     receipt, _, _ = fixtures.run(web)
     _assert_full(receipt)
 
-    # Positive: preflight canonical pending -> operator delivered -> readback delivered,
+    # Positive: preflight canonical pending -> operator delivered -> all subsequent reads delivered,
     # and new export canonical readback pending -> operator readback delivered.
+    def _set_canonical(row: dict[str, Any], status: str) -> None:
+        delivered = status == "delivered"
+        row.update(
+            delivery_status=status,
+            external_acknowledged=delivered,
+            download_ready=delivered,
+        )
+
+    def _set_operator(row: dict[str, Any], status: str) -> None:
+        delivered = status == "delivered"
+        row.update(
+            deliveryStatus=status,
+            externalAcknowledged=delivered,
+            downloadReady=delivered,
+        )
+
+    def _home_stages(cap: dict[str, Any]) -> list[tuple[dict[str, Any], bool]]:
+        return [
+            (cap["exporter_read"]["exports"][0], False),
+            (cap["exporter_read"]["operator_packages"][0], True),
+            (cap["decision_role_export_denied"]["exporter_exports"][0], False),
+            (cap["decision_role_export_denied"]["exporter_operator_packages"][0], True),
+            (cap["cross_tenant_export_denied"]["exporter_exports"][0], False),
+            (cap["cross_tenant_export_denied"]["exporter_operator_packages"][0], True),
+            (cap["exporter_readback"]["exports"][0], False),
+            (cap["exporter_readback"]["operator_packages"][0], True),
+        ]
+
+    def _apply_home_states(cap: dict[str, Any], states: list[str]) -> None:
+        for (row, is_op), state in zip(_home_stages(cap), states, strict=True):
+            (_set_operator if is_op else _set_canonical)(row, state)
+
+    def _apply_foreign_states(cap: dict[str, Any], states: list[str]) -> None:
+        stages = [
+            (cap["foreign_exporter_read"]["exports"][0], False),
+            (cap["foreign_exporter_read"]["operator_packages"][0], True),
+            (cap["cross_tenant_export_denied"]["foreign_exports"][0], False),
+            (cap["cross_tenant_export_denied"]["foreign_operator_packages"][0], True),
+        ]
+        for (row, is_op), state in zip(stages, states, strict=True):
+            (_set_operator if is_op else _set_canonical)(row, state)
+
     valid_prog = deepcopy(receipt)
     cap = valid_prog["journeys"]["governance"]["captured"]
-    cap["exporter_read"]["operator_packages"][0].update(
-        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    _apply_home_states(
+        cap,
+        [
+            "pending",
+            "delivered",
+            "delivered",
+            "delivered",
+            "delivered",
+            "delivered",
+            "delivered",
+            "delivered",
+        ],
     )
-    cap["exporter_readback"]["exports"][0].update(
-        delivery_status="delivered", external_acknowledged=True, download_ready=True
-    )
-    cap["exporter_readback"]["operator_packages"][0].update(
-        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
-    )
-    cap["exporter_readback"]["operator_packages"][-1].update(
-        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
-    )
+    _set_operator(cap["exporter_readback"]["operator_packages"][-1], "delivered")
     fixtures.reseal(valid_prog)
     _assert_full(valid_prog)
+
+    # Positive: valid mid-probe completion for both home (H3->H4) and foreign (F2->F3, F3->F4).
+    for home_states, foreign_states in (
+        (
+            [
+                "pending",
+                "pending",
+                "pending",
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+            ],
+            ["pending", "pending", "delivered", "delivered"],
+        ),
+        (
+            [
+                "pending",
+                "pending",
+                "pending",
+                "pending",
+                "pending",
+                "delivered",
+                "delivered",
+                "delivered",
+            ],
+            ["pending", "pending", "pending", "delivered"],
+        ),
+    ):
+        valid_mid = deepcopy(receipt)
+        cm = valid_mid["journeys"]["governance"]["captured"]
+        _apply_home_states(cm, home_states)
+        _apply_foreign_states(cm, foreign_states)
+        _set_operator(cm["exporter_readback"]["operator_packages"][-1], "delivered")
+        fixtures.reseal(valid_mid)
+        _assert_full(valid_mid)
+
+    # 0. Exact Codex counterexample (constant count): H1,H2,H3 pending -> H4 delivered ->
+    # H5 pending -> H6,H7,H8 delivered.
+    bad_codex = deepcopy(receipt)
+    _apply_home_states(
+        bad_codex["journeys"]["governance"]["captured"],
+        [
+            "pending",
+            "pending",
+            "pending",
+            "delivered",
+            "pending",
+            "delivered",
+            "delivered",
+            "delivered",
+        ],
+    )
+    _resealed_refusal(bad_codex, "governance")
+
+    # 0b. All other intermediate home regressions (constant count).
+    for bad_states in (
+        ["pending", "delivered", "pending", "delivered", "delivered", "delivered", "delivered", "delivered"],
+        ["pending", "pending", "delivered", "pending", "delivered", "delivered", "delivered", "delivered"],
+        ["pending", "pending", "pending", "pending", "delivered", "pending", "delivered", "delivered"],
+        ["pending", "pending", "pending", "pending", "pending", "delivered", "pending", "delivered"],
+    ):
+        bad_mid = deepcopy(receipt)
+        _apply_home_states(bad_mid["journeys"]["governance"]["captured"], bad_states)
+        _resealed_refusal(bad_mid, "governance")
+
+    # 0c. Intermediate foreign regressions (constant count).
+    for bad_foreign_states in (
+        ["pending", "delivered", "pending", "delivered"],
+        ["pending", "pending", "delivered", "pending"],
+    ):
+        bad_fmid = deepcopy(receipt)
+        _apply_foreign_states(bad_fmid["journeys"]["governance"]["captured"], bad_foreign_states)
+        _resealed_refusal(bad_fmid, "governance")
+
+    # 0d. Missing or null intermediate segments when prior rows are present.
+    for cap_key, field in (
+        ("decision_role_export_denied", "exporter_exports"),
+        ("decision_role_export_denied", "exporter_operator_packages"),
+        ("cross_tenant_export_denied", "exporter_exports"),
+        ("cross_tenant_export_denied", "exporter_operator_packages"),
+        ("cross_tenant_export_denied", "foreign_exports"),
+        ("cross_tenant_export_denied", "foreign_operator_packages"),
+    ):
+        bad_missing = deepcopy(receipt)
+        bad_missing["journeys"]["governance"]["captured"][cap_key].pop(field)
+        _resealed_refusal(bad_missing, "governance")
+
+    # 0e. Intermediate misbinding / cross-tenant leakage / count mismatch.
+    bad_reason = deepcopy(receipt)
+    bad_reason["journeys"]["governance"]["captured"]["decision_role_export_denied"][
+        "exporter_exports"
+    ][0]["reason"] = "tampered-mid-probe"
+    _resealed_refusal(bad_reason, "governance")
+
+    bad_foreign_reason = deepcopy(receipt)
+    bad_foreign_reason["journeys"]["governance"]["captured"]["cross_tenant_export_denied"][
+        "foreign_exports"
+    ][0]["export_id"] = "evd-foreign-replaced"
+    _resealed_refusal(bad_foreign_reason, "governance")
+
+    bad_home_tenant = deepcopy(receipt)
+    bad_home_tenant["journeys"]["governance"]["captured"]["decision_role_export_denied"][
+        "exporter_exports"
+    ][0]["tenant_id"] = fixtures.FOREIGN_TENANT
+    _resealed_refusal(bad_home_tenant, "governance")
+
+    bad_foreign_tenant = deepcopy(receipt)
+    bad_foreign_tenant["journeys"]["governance"]["captured"]["cross_tenant_export_denied"][
+        "foreign_operator_packages"
+    ][0]["tenantId"] = fixtures.TENANT
+    _resealed_refusal(bad_foreign_tenant, "governance")
+
+    bad_mid_count = deepcopy(receipt)
+    bad_mid_count["journeys"]["governance"]["captured"]["cross_tenant_export_denied"][
+        "exporter_operator_packages_count"
+    ] = 99
+    _resealed_refusal(bad_mid_count, "governance")
 
     # 1. New export delivered in canonical readback -> pending in operator readback.
     bad_new = deepcopy(receipt)
@@ -9496,6 +9740,18 @@ def test_governance_receipt_enforces_sequential_canonical_and_operator_delivery_
     bad_cross_stage = deepcopy(receipt)
     c4 = bad_cross_stage["journeys"]["governance"]["captured"]
     c4["exporter_read"]["operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    c4["decision_role_export_denied"]["exporter_exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c4["decision_role_export_denied"]["exporter_operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    c4["cross_tenant_export_denied"]["exporter_exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c4["cross_tenant_export_denied"]["exporter_operator_packages"][0].update(
         deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
     )
     c4["exporter_readback"]["exports"][0].update(

@@ -9499,6 +9499,11 @@ def test_canonical_governance_worker_delivers_between_canonical_and_operator_rea
         ("prior_export_delivered_then_pending_readback", "readback:exporter_served_decision"),
         ("prior_export_delivered_then_pending_preflight", "read:governance_history"),
         ("prior_export_delivered_then_pending_refusal", "negative:decision_role_export_denied"),
+        ("codex_h4_delivered_then_h5_pending", "negative:cross_tenant_export_denied"),
+        ("cross_probe_h5_delivered_then_h6_pending", "negative:cross_tenant_export_denied"),
+        ("cross_probe_f2_delivered_then_f3_pending", "negative:cross_tenant_export_denied"),
+        ("cross_probe_f3_delivered_then_f4_pending", "negative:cross_tenant_export_denied"),
+        ("cross_probe_h6_delivered_then_h7_pending", "readback:exporter_evidence_exports"),
         ("wrong_audit_event_id_on_operator_readback", "readback:exporter_served_decision"),
     ],
 )
@@ -9525,12 +9530,25 @@ def test_governance_runner_rejects_sequential_delivery_regressions_and_wrong_aud
         "external_acknowledged": scenario == "prior_export_delivered_then_pending_preflight",
         "download_ready": scenario == "prior_export_delivered_then_pending_preflight",
     }
+    foreign_prior = {
+        **deepcopy(prior),
+        "_requested_by": account_id("foreign.auditor"),
+        "_tenant_id": FOREIGN_TENANT,
+        "export_id": "evd-foreign-prior-seq-check",
+        "decision_id": "sitescore-decision-foreign-prior-seq",
+        "reason": "Prior foreign canonical retained export",
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
 
     class SequentialRegressionWeb(BusinessWeb):
         def __init__(self) -> None:
             super().__init__()
             self._canonical_gets = 0
             self._operator_gets = 0
+            self._foreign_canonical_gets = 0
+            self._foreign_operator_gets = 0
             self._created_id: str | None = None
 
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
@@ -9538,7 +9556,9 @@ def test_governance_runner_rejects_sequential_delivery_regressions_and_wrong_aud
             headers = {
                 str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
             }
-            is_home_exporter = "odp_session=sess-governance.auditor" in headers.get("cookie", "")
+            cookie = headers.get("cookie", "")
+            is_home_exporter = "odp_session=sess-governance.auditor" in cookie
+            is_foreign_exporter = "odp_session=sess-foreign.auditor" in cookie
             resp = super().request(method, path, **kwargs)
             if (
                 method == "POST"
@@ -9562,13 +9582,10 @@ def test_governance_runner_rejects_sequential_delivery_regressions_and_wrong_aud
                 if (
                     scenario == "prior_export_delivered_then_pending_refusal"
                     and self._canonical_gets == 2
-                ):
-                    for row in resp.payload["exports"]:
-                        if row["export_id"] == prior["export_id"]:
-                            row["delivery_status"] = "delivered"
-                            row["external_acknowledged"] = True
-                            row["download_ready"] = True
-                elif (
+                ) or (
+                    scenario == "cross_probe_h5_delivered_then_h6_pending"
+                    and self._canonical_gets == 3
+                ) or (
                     scenario == "prior_export_delivered_then_pending_readback"
                     and self._created_id is not None
                 ):
@@ -9585,17 +9602,26 @@ def test_governance_runner_rejects_sequential_delivery_regressions_and_wrong_aud
             ):
                 self._operator_gets += 1
                 if (
-                    scenario == "prior_export_delivered_then_pending_preflight"
-                    and self._operator_gets == 1
+                    scenario == "codex_h4_delivered_then_h5_pending"
+                    and self._operator_gets == 2
+                ) or (
+                    scenario == "cross_probe_h6_delivered_then_h7_pending"
+                    and self._operator_gets == 3
                 ):
                     for item in resp.payload["items"]:
                         if item["id"] == prior["export_id"]:
-                            item["deliveryStatus"] = "pending"
-                            item["externalAcknowledged"] = False
-                            item["downloadReady"] = False
+                            item["deliveryStatus"] = "delivered"
+                            item["externalAcknowledged"] = True
+                            item["downloadReady"] = True
                 elif (
+                    scenario == "prior_export_delivered_then_pending_preflight"
+                    and self._operator_gets == 1
+                ) or (
                     scenario == "prior_export_delivered_then_pending_refusal"
                     and self._operator_gets == 2
+                ) or (
+                    scenario == "cross_probe_h5_delivered_then_h6_pending"
+                    and self._operator_gets == 3
                 ):
                     for item in resp.payload["items"]:
                         if item["id"] == prior["export_id"]:
@@ -9623,10 +9649,42 @@ def test_governance_runner_rejects_sequential_delivery_regressions_and_wrong_aud
                             and item["id"] == self._created_id
                         ):
                             item["auditEventId"] = "evt-wrong-audit-id"
+            elif (
+                method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_foreign_exporter
+                and resp.status == 200
+            ):
+                self._foreign_canonical_gets += 1
+                if (
+                    scenario == "cross_probe_f3_delivered_then_f4_pending"
+                    and self._foreign_canonical_gets == 2
+                ):
+                    for row in resp.payload["exports"]:
+                        if row["export_id"] == foreign_prior["export_id"]:
+                            row["delivery_status"] = "delivered"
+                            row["external_acknowledged"] = True
+                            row["download_ready"] = True
+            elif (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and is_foreign_exporter
+                and resp.status == 200
+            ):
+                self._foreign_operator_gets += 1
+                if (
+                    scenario == "cross_probe_f2_delivered_then_f3_pending"
+                    and self._foreign_operator_gets == 1
+                ):
+                    for item in resp.payload["items"]:
+                        if item["id"] == foreign_prior["export_id"]:
+                            item["deliveryStatus"] = "delivered"
+                            item["externalAcknowledged"] = True
+                            item["downloadReady"] = True
             return resp
 
     web = SequentialRegressionWeb()
-    web.evidence_exports = [deepcopy(prior)]
+    web.evidence_exports = [deepcopy(prior), deepcopy(foreign_prior)]
     receipt, _, _ = run(web, selection=["governance"])
     entry = receipt["journeys"]["governance"]
     expected_status = (
@@ -9637,3 +9695,106 @@ def test_governance_runner_rejects_sequential_delivery_regressions_and_wrong_aud
         scenario,
         blockers(receipt, "governance"),
     )
+
+
+def test_governance_runner_and_receipt_accept_mid_probe_delivery_completion_home_and_foreign() -> None:
+    """Valid pending -> delivered completion mid-probe passes runner and full receipt chain."""
+    prior = {
+        "_requested_by": account_id("governance.auditor"),
+        "export_id": "evd-prior-mid-probe-home",
+        "decision_id": "sitescore-decision-prior-mid-home",
+        "reason": "Prior home canonical retained export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+    foreign_prior = {
+        **deepcopy(prior),
+        "_requested_by": account_id("foreign.auditor"),
+        "_tenant_id": FOREIGN_TENANT,
+        "export_id": "evd-prior-mid-probe-foreign",
+        "decision_id": "sitescore-decision-prior-mid-foreign",
+        "reason": "Prior foreign canonical retained export",
+    }
+
+    class MidProbeDeliveryWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._home_canonical_gets = 0
+            self._foreign_operator_gets = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            cookie = headers.get("cookie", "")
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            is_foreign = "odp_session=sess-foreign.auditor" in cookie
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_home
+                and resp.status == 200
+            ):
+                self._home_canonical_gets += 1
+                # Complete home prior export delivery between H3 (decision probe canonical)
+                # and H4 (decision probe operator).
+                if self._home_canonical_gets == 2:
+                    self.evidence_exports[0].update(
+                        delivery_status="delivered",
+                        external_acknowledged=True,
+                        download_ready=True,
+                    )
+            elif (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and is_foreign
+                and resp.status == 200
+            ):
+                self._foreign_operator_gets += 1
+                # Complete foreign prior export delivery between F2 (preflight operator)
+                # and F3 (cross-tenant probe canonical).
+                if self._foreign_operator_gets == 1:
+                    self.evidence_exports[1].update(
+                        delivery_status="delivered",
+                        external_acknowledged=True,
+                        download_ready=True,
+                    )
+            return resp
+
+    web = MidProbeDeliveryWeb()
+    web.evidence_exports = [deepcopy(prior), deepcopy(foreign_prior)]
+    receipt, _, _ = run(web, selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "PASSED", entry["first_failure"]
+    cap = entry["captured"]
+    assert cap["exporter_read"]["exports"][0]["delivery_status"] == "pending"
+    assert cap["exporter_read"]["operator_packages"][0]["deliveryStatus"] == "pending"
+    assert cap["decision_role_export_denied"]["exporter_exports"][0]["delivery_status"] == "pending"
+    assert (
+        cap["decision_role_export_denied"]["exporter_operator_packages"][0]["deliveryStatus"]
+        == "delivered"
+    )
+    assert cap["cross_tenant_export_denied"]["exporter_exports"][0]["delivery_status"] == "delivered"
+    assert (
+        cap["cross_tenant_export_denied"]["exporter_operator_packages"][0]["deliveryStatus"]
+        == "delivered"
+    )
+    assert cap["foreign_exporter_read"]["exports"][0]["delivery_status"] == "pending"
+    assert cap["foreign_exporter_read"]["operator_packages"][0]["deliveryStatus"] == "pending"
+    assert cap["cross_tenant_export_denied"]["foreign_exports"][0]["delivery_status"] == "delivered"
+    assert (
+        cap["cross_tenant_export_denied"]["foreign_operator_packages"][0]["deliveryStatus"]
+        == "delivered"
+    )
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
