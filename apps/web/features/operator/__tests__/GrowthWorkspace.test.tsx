@@ -1708,6 +1708,74 @@ describe("GrowthWorkspace API loading", () => {
     expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
   });
 
+  it("judges a matured OBSERVING AdLift action from its saved report, without caller-filled numbers", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const matured = {
+      ...GROWTH_ITEMS[0],
+      id: "growth-adlift-observing-1",
+      kind: "adlift" as const,
+      sourceRecommendationId: undefined,
+      status: "OBSERVING" as const,
+      campaignId: "camp-formal-1",
+      adliftJobId: null,
+      interventionId: "int-formal-1",
+      // The action itself holds no lift or rung: the saved report is the basis.
+      observedLift: null,
+      evidenceLevel: null,
+      observation: { status: "MATURE" as const, startedAt: "2026-05-11T00:00:00+00:00",
+        endsAt: "2026-05-25T00:00:00+00:00", days: 14, observedAt: "2026-06-01T00:00:00+00:00" },
+      adlift: {
+        status: "AVAILABLE" as const, campaignId: "camp-formal-1", jobId: "job-formal-1", jobStatus: "succeeded",
+        reportId: "adlift-report-formal", reportVersion: 3, reportStage: "OUTCOME",
+        readinessReportId: "adlift-report-ready", interventionId: "int-formal-1", interventionIds: ["int-formal-1"],
+        dataSource: "SIMULATED" as const, banditEnabled: false, maturityStatus: "MATURE" as const,
+        observationMature: true, outcomeQualified: true, disqualificationReasons: [], mismatchReasons: [],
+        accessDeniedReasons: [], effectiveControlCount: 1, controlStoreIds: ["c-clean"], preTrendStatus: "PASS",
+        placeboStatus: "PASS", incrementalRevenue: 6000, incrementalGrossMargin: 3000, surfaceRevenue: 17000,
+        iromi: 3.0, evidenceLevel: "L3", observedLift: 54.55, causalClaimAllowed: true, recommendation: "SCALE",
+        uncertaintyReasons: [],
+      },
+    };
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({
+      id: matured.id, growth_outcome: "EFFECTIVE", status: "CLOSED", correlation_id: "synthetic-formal-close",
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<GrowthWorkspace apiData={{ availability: "ready", freshness: FIXTURE_FRESHNESS, fromApi: true,
+      segments: SEGMENTS, recommendations: [], items: [matured] }} searchParams={{ item: matured.id }} />);
+
+    // No disabled "觀察中" step stands between the matured read and the judgement.
+    expect(screen.queryByTestId("growth-transition-action")).not.toBeInTheDocument();
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "true");
+    fireEvent.click(screen.getByTestId("growth-outcome-open"));
+    const dialog = screen.getByRole("dialog", { name: "活動成效判斷" });
+    expect(dialog).toHaveTextContent("+54.5%");
+    fireEvent.change(within(dialog).getByLabelText("判斷理由（寫入 Decision Log）"), { target: { value: "正式結果達標" } });
+    fireEvent.click(screen.getByTestId("growth-close-button"));
+    await screen.findByTestId("growth-closeout-success");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain(`/actions/${matured.id}/outcome`);
+    const sent = JSON.parse(String((init as RequestInit).body));
+    expect(sent).toMatchObject({ outcome: "EFFECTIVE", requiredAction: "CLOSE", rationale: "正式結果達標" });
+    // The server takes the lift and rung from the same saved report; the browser restates none.
+    expect(sent.observedLift).toBeNull();
+    expect(sent.evidenceLevel).toBeNull();
+  });
+
+  it("keeps an immature OBSERVING action on observation instead of offering a judgement", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const observing = {
+      ...GROWTH_ITEMS[0], id: "growth-observing-immature", status: "OBSERVING" as const,
+      observedLift: null, evidenceLevel: null,
+      observation: { status: "OBSERVING" as const, startedAt: "2026-05-11T00:00:00+00:00",
+        endsAt: "2026-05-25T00:00:00+00:00", days: 14, observedAt: "2026-05-20T00:00:00+00:00" },
+    };
+    render(<GrowthWorkspace apiData={{ availability: "ready", freshness: FIXTURE_FRESHNESS, fromApi: true,
+      segments: SEGMENTS, recommendations: [], items: [observing] }} searchParams={{ item: observing.id }} />);
+    expect(screen.getByTestId("growth-transition-action")).toBeDisabled();
+    expect(screen.queryByTestId("growth-outcome-open")).not.toBeInTheDocument();
+  });
+
   it("sends AdLift bindings through the normal draft builder flow", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);

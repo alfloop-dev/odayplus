@@ -3893,7 +3893,7 @@ def test_placebo_failure_blocks_intervention_sweep_and_growth_outcome_and_refres
     assert matured.effect.can_claim_causal is False
     assert matured.effect.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
 
-    # Create Growth action linked to this exact failing report/job/intervention, drive to OUTCOME_READY.
+    # Create Growth action linked to this exact failing report/job/intervention and observe it.
     created = client.post(
         "/api/v1/operator/growth/actions",
         json={
@@ -3910,7 +3910,7 @@ def test_placebo_failure_blocks_intervention_sweep_and_growth_outcome_and_refres
     )
     assert created.status_code == 200, created.text
     action_id = created.json()["id"]
-    # Advance through Growth lifecycle to a matured OUTCOME_READY state.
+    # Advance through the Growth lifecycle the workspace drives, up to OBSERVING.
     sub = client.post(
         f"/api/v1/operator/growth/actions/{action_id}/submit",
         json={},
@@ -3951,21 +3951,25 @@ def test_placebo_failure_blocks_intervention_sweep_and_growth_outcome_and_refres
             return datetime.now(tz or UTC) + timedelta(days=20)
 
     monkeypatch.setattr(growth_module, "datetime", _MatureGrowthClock)
-    ready_t = client.post(
-        f"/api/v1/operator/growth/actions/{action_id}/transition",
-        json={"targetStatus": "OUTCOME_READY"},
-        headers={**exec_hdr, "Idempotency-Key": "growth-placebo-ready"},
-    )
-    assert ready_t.status_code == 200, ready_t.text
 
-    # Attempt to record EFFECTIVE/L3 against the placebo-failing report: must persist INCONCLUSIVE.
+    # A caller-supplied lift or rung the saved report does not show is refused.
+    for key, numbers in (("lift", {"observedLift": 12.0}), ("rung", {"evidenceLevel": "L3"})):
+        contradicted = client.post(
+            f"/api/v1/operator/growth/actions/{action_id}/outcome",
+            json={"outcome": "EFFECTIVE", "requiredAction": "CLOSE", **numbers,
+                  "rationale": "Caller numbers that the report does not support"},
+            headers={**growth_hdr, "Idempotency-Key": f"growth-placebo-contradicted-{key}"},
+        )
+        assert contradicted.status_code == 409, contradicted.text
+        assert "ADLIFT_OUTCOME_CONTRADICTS_REPORT" in contradicted.text
+    assert client.get(f"/api/v1/operator/growth/actions/{action_id}", headers=growth_hdr).json()["status"] == "OBSERVING"
+
+    # Asking for EFFECTIVE on the matured placebo-failing report persists INCONCLUSIVE.
     outcome_resp = client.post(
         f"/api/v1/operator/growth/actions/{action_id}/outcome",
         json={
             "outcome": "EFFECTIVE",
             "requiredAction": "CLOSE",
-            "observedLift": 12.0,
-            "evidenceLevel": "L3",
             "rationale": "Attempted causal claim on placebo-failed report",
         },
         headers={**growth_hdr, "Idempotency-Key": "growth-placebo-outcome"},
@@ -4221,9 +4225,8 @@ def test_one_growth_action_goes_from_draft_to_its_matured_formal_result(tmp_path
 
         # Elapsed windows alone never turn approval evidence into a result.
         monkeypatch.setattr(growth_module, "_now_iso", lambda: (started + timedelta(days=22)).isoformat())
-        assert _growth_post(c, f"/actions/{action_id}/transition", {"targetStatus": "OUTCOME_READY"},
-            actor="executor").status_code == 200
         waiting = _growth_read(c, action_id)
+        assert waiting["status"] == "OBSERVING" and waiting["observation"]["status"] == "MATURE"
         assert waiting["adlift"]["reportStage"] == "READINESS"
         assert waiting["closeoutGate"]["canClose"] is False and waiting["closeoutGate"]["outcome"] == "PENDING"
 
@@ -4248,17 +4251,65 @@ def test_one_growth_action_goes_from_draft_to_its_matured_formal_result(tmp_path
         assert result["maturityStatus"] == "MATURE" and result["outcomeQualified"] is True
         assert result["auditEventId"] == c.bundle.intervention_repository.get(native).effect.audit_event_id
         assert result["causalClaimAllowed"] is True and result["incrementalRevenue"] == formal["incremental_revenue"]
+        # The verdict basis is the saved report itself: its lift over the counterfactual and its rung.
+        lift = round(formal["incremental_revenue"] / (formal["surface_revenue"] - formal["incremental_revenue"]) * 100, 2)
+        assert formal["evidence_level"] == "L3"
+        assert (result["observedLift"], result["evidenceLevel"]) == (lift, "L3")
+        matured = _growth_read(c, action_id)
+        # Still OBSERVING: the workspace judges it from here, with no separate OUTCOME_READY step.
+        assert matured["status"] == "OBSERVING"
+        assert matured["closeoutGate"] == {**matured["closeoutGate"], "outcome": "EFFECTIVE", "canClose": True}
+
+        for numbers in ({"observedLift": 12.0}, {"evidenceLevel": "L2"}, {"observedLift": lift, "evidenceLevel": "L2"}):
+            contradicted = _growth_post(c, f"/actions/{action_id}/outcome", {"outcome": "EFFECTIVE",
+                "requiredAction": "CLOSE", "rationale": "與報表不符的數值", **numbers})
+            assert contradicted.status_code == 409, contradicted.text
+            assert "ADLIFT_OUTCOME_CONTRADICTS_REPORT" in contradicted.text
+        assert _growth_read(c, action_id)["status"] == "OBSERVING"
 
         closed = _growth_post(c, f"/actions/{action_id}/outcome", {"outcome": "EFFECTIVE", "requiredAction": "CLOSE",
-            "observedLift": 12.0, "evidenceLevel": "L3", "rationale": "模擬正式結果"})
+            "rationale": "模擬正式結果"})
         assert closed.status_code == 200 and closed.json()["status"] == "CLOSED", closed.text
+        assert closed.json()["auditEvent"]["metadata"]["observedLift"] == lift
+        assert closed.json()["auditEvent"]["metadata"]["evidenceLevel"] == "L3"
+        # Restating the report's own numbers is not a contradiction.
+        restated = _growth_post(c, f"/actions/{action_id}/outcome", {"outcome": "EFFECTIVE", "requiredAction": "CLOSE",
+            "observedLift": lift, "evidenceLevel": "L3", "rationale": "模擬正式結果（重述）"})
+        assert restated.status_code == 200 and restated.json()["status"] == "CLOSED", restated.text
         assert closed.json()["auditEvent"]["metadata"]["adliftReportId"] == formal["report_id"]
         final = _growth_read(c, action_id)
+        assert (final["observedLift"], final["evidenceLevel"]) == (lift, "L3")
         # The closed verdict now names its exact evidence.
         assert (final["adliftReportId"], final["adliftReportVersion"], final["adliftJobId"]) == (
             formal["report_id"], formal["report_version"], job.json()["job_id"])
         assert final["adlift"]["reportId"] == formal["report_id"] and final["closeoutGate"]["canClose"] is True
         assert [i.intervention_id for i in c.bundle.intervention_repository.list_all()] == [native]
+
+
+def test_growth_report_version_without_identity_is_a_controlled_refusal(tmp_path, monkeypatch) -> None:
+    """(E) adliftReportVersion alone names no report: create and transition answer 409, never 500."""
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    with native_api.case(tmp_path / "growth-version-only.sqlite3", monkeypatch) as c:
+        _mount_growth(c)
+        listed = c.client.get(GROWTH + "/actions", headers=native_api._headers("growth-owner")).json()["count"]
+        refused = _growth_draft(c, {"adliftReportVersion": 1})
+        assert refused.status_code == 409, refused.text
+        assert "report_identity_required" in refused.text
+        assert c.client.get(GROWTH + "/actions", headers=native_api._headers("growth-owner")).json()["count"] == listed
+
+        draft = _growth_draft(c, {})
+        assert draft.status_code == 200, draft.text
+        action_id = draft.json()["id"]
+        approval = _growth_post(c, f"/actions/{action_id}/submit", {})
+        assert approval.status_code == 200, approval.text
+        assert _growth_post(c, f"/approvals/{approval.json()['approval']['id']}/decision",
+            {"decision": "approved", "reason": "模擬核准"}).status_code == 200
+        moved = _growth_post(c, f"/actions/{action_id}/transition",
+            {"targetStatus": "EXECUTED", "adliftReportVersion": 1}, actor="executor")
+        assert moved.status_code == 409, moved.text
+        assert "report_identity_required" in moved.text
+        assert _growth_read(c, action_id)["status"] == "APPROVED"
 
 
 def test_growth_reads_and_writes_keep_the_adlift_and_intervention_owners_authority(tmp_path, monkeypatch) -> None:
