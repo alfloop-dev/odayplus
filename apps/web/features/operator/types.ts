@@ -199,6 +199,7 @@ export type OperationalDimensionDefinition = {
   denominatorLabel: string;
   denominatorUnit?: string;
   metricValueLabel?: string;
+  metricValueUnit?: "ratio";
   formulaLabel?: string;
   window: string;
   operator: "<=" | ">=";

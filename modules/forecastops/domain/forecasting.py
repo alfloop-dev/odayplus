@@ -96,6 +96,9 @@ class OperationalDimensionSpec:
     numerator_unit: str = ""
     denominator_unit: str = ""
     metric_value_label: str = ""
+    # Both relative deviations and direct ratios are dimensionless. ``unit``
+    # describes the observed/forecast quantity, not the policy comparison.
+    metric_value_unit: str = "ratio"
     formula_label: str = ""
     model_trained: bool = False
 
@@ -111,6 +114,7 @@ class OperationalDimensionSpec:
             "denominator_label": self.denominator_label,
             "denominator_unit": self.denominator_unit,
             "metric_value_label": self.metric_value_label,
+            "metric_value_unit": self.metric_value_unit,
             "formula_label": self.formula_label,
             "window": self.window,
             "operator": self.operator,
@@ -140,6 +144,7 @@ class OperationalDimensionSpec:
             "denominatorLabel": self.denominator_label,
             "denominatorUnit": self.denominator_unit,
             "metricValueLabel": self.metric_value_label,
+            "metricValueUnit": self.metric_value_unit,
             "formulaLabel": self.formula_label,
             "window": self.window,
             "operator": self.operator,

@@ -5,6 +5,7 @@ export type OperationalDimensionSpec = OperationalDimensionDefinition & {
   alertReasonCode: string;
   actualLabel: string;
   baselineLabel: string;
+  metricValueUnit: "ratio";
 };
 
 export const OPERATIONAL_DIMENSION_SPECS: Record<OperationalDimensionKey, OperationalDimensionSpec> = {
@@ -19,6 +20,7 @@ export const OPERATIONAL_DIMENSION_SPECS: Record<OperationalDimensionKey, Operat
     denominatorLabel: "SiteScore P50 基準營收",
     denominatorUnit: "TWD",
     metricValueLabel: "相對基準差距",
+    metricValueUnit: "ratio",
     formulaLabel: "(實際營收 - SiteScore P50 基準) / SiteScore P50 基準",
     window: "7d_trailing",
     operator: "<=",
@@ -38,6 +40,7 @@ export const OPERATIONAL_DIMENSION_SPECS: Record<OperationalDimensionKey, Operat
     denominatorLabel: "基準單位費用",
     denominatorUnit: "TWD/unit",
     metricValueLabel: "相對基準偏離",
+    metricValueUnit: "ratio",
     formulaLabel: "(實際單位費用 - 基準單位費用) / 基準單位費用",
     window: "rolling_7d",
     operator: ">=",
@@ -57,6 +60,7 @@ export const OPERATIONAL_DIMENSION_SPECS: Record<OperationalDimensionKey, Operat
     denominatorLabel: "總服務訂單數",
     denominatorUnit: "筆",
     metricValueLabel: "客服主題客訴比率",
+    metricValueUnit: "ratio",
     formulaLabel: "主題客訴案件數 / 總服務訂單數",
     window: "rolling_7d",
     operator: ">=",
@@ -76,6 +80,7 @@ export const OPERATIONAL_DIMENSION_SPECS: Record<OperationalDimensionKey, Operat
     denominatorLabel: "應稼動總分鐘數",
     denominatorUnit: "分鐘",
     metricValueLabel: "設備停機比率",
+    metricValueUnit: "ratio",
     formulaLabel: "設備停機總分鐘數 / 應稼動總分鐘數",
     window: "rolling_24h",
     operator: ">=",
@@ -210,7 +215,8 @@ function isRecordedForecast(value: unknown): value is RecordedForecast {
     if (!object(value.dimension)
       || value.dimension.key !== value.targetMetric
       || value.dimension.lightDimension !== spec.lightDimension
-      || value.dimension.unit !== spec.unit) {
+      || value.dimension.unit !== spec.unit
+      || (value.dimension.metricValueUnit !== undefined && value.dimension.metricValueUnit !== spec.metricValueUnit)) {
       return false;
     }
   }
@@ -401,7 +407,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       "store_id", "horizon_weeks", "p10", "p50", "p90",
       "metric_value", "metric_numerator", "metric_denominator",
       "numerator_label", "numerator_unit", "denominator_label", "denominator_unit",
-      "metric_unit", "target_metric", "dimension_label", "light_dimension", "observation_window",
+      "metric_value_unit", "forecast_unit", "target_metric", "dimension_label", "light_dimension", "observation_window",
       "forecast_output_id", "prediction_run_id", "feature_version", "policy_version_id",
       "prediction_origin_time", "scored_at", "source_snapshot_ids", "source_event_ids",
       "data_provenance", "model_trained", "data_quality_score", "data_staleness_days",
@@ -416,7 +422,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       metricValue, metricNumerator, metricDenominator,
       spec?.numeratorLabel ?? null, spec?.numeratorUnit ?? null,
       spec?.denominatorLabel ?? null, spec?.denominatorUnit ?? null,
-      spec?.unit ?? null, forecast.targetMetric, spec?.label ?? null,
+      spec?.metricValueUnit ?? null, spec?.unit ?? null, forecast.targetMetric, spec?.label ?? null,
       spec?.lightDimension ?? null, spec?.window ?? null,
       forecast.forecastOutputId, forecast.predictionRunId, forecast.featureVersion, forecast.policy.versionId,
       forecast.predictionOriginTime, forecast.scoredAt,
@@ -442,7 +448,8 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     "model_name", "model_stage", "model_engine", "artifact_sha256", "dataset_snapshot_id", "feature_schema_version", "label_version", "registry_version",
     "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
     "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run", "threshold_alert_level_at_run", "alert_reason_code",
-    "target_metric", "dimension_label", "light_dimension", "metric_unit", "denominator_label", "observation_window",
+    "target_metric", "dimension_label", "light_dimension", "forecast_unit", "denominator_label", "observation_window",
+    "metric_value_unit",
   ], ...forecast.bands.map(band => [
     storeId, band.horizonWeeks, band.p10, band.p50, band.p90, forecast.actualRevenue, forecast.siteScoreBaselineP50,
     forecast.forecastOutputId, forecast.predictionRunId, model?.model_id ?? null, model?.model_version ?? null,
@@ -458,6 +465,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     saved?.thresholdAlertLevel ?? null, saved?.alertReasonCode ?? null,
     forecast.targetMetric, spec?.label ?? null, spec?.lightDimension ?? null,
     spec?.unit ?? null, spec?.denominatorLabel ?? null, spec?.window ?? null,
+    spec?.metricValueUnit ?? null,
   ])];
   return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }

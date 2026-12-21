@@ -873,6 +873,8 @@ def test_same_batch_four_dimensions_worker_readback_replay_and_summary_isolation
         assert data["targetMetric"] == metric
         assert data["dimension"]["lightDimension"] == light
         assert data["dimension"]["unit"] == unit
+        assert data["dimension"]["metricValueUnit"] == "ratio"
+        assert alert.evidence_json["metric_definition"]["metric_value_unit"] == "ratio"
         assert data["metricValue"] == value
         assert data["metricNumerator"] == num
         assert data["metricDenominator"] == den

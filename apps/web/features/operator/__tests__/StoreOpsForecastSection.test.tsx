@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StoreOpsForecastSection } from "../StoreOpsForecastSection";
 import {
-  parseCurrentForecast, readCurrentForecast, visibleForecastCsv,
+  operationalDimensionSpec, parseCurrentForecast, readCurrentForecast, visibleForecastCsv,
   type ForecastBand, type ForecastReadGuardFactory, type RecordedForecast,
 } from "../storeOpsForecastClient";
 
@@ -530,8 +530,13 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     if (parsed.state !== "ready") throw new Error("Expected revenue payload to parse");
     const csv = visibleForecastCsv(parsed.forecast, STORE);
     expect(csv).toContain('"actual_revenue","sitescore_baseline_p50"');
-    expect(csv).toContain('"target_metric","dimension_label","light_dimension","metric_unit","denominator_label","observation_window"');
+    expect(csv).toContain('"target_metric","dimension_label","light_dimension","forecast_unit","denominator_label","observation_window","metric_value_unit"');
     expect(csv).toContain('"revenue","營收","demand","TWD"');
+    const cells = csv.replace(/^\uFEFF/, "").trimEnd().split("\r\n").map(line => line.slice(1, -1).split('\",\"'));
+    const row = Object.fromEntries(cells[0].map((key, index) => [key, cells[1][index]]));
+    expect(row.forecast_unit).toBe("TWD");
+    expect(row.sitescore_gap_ratio).toBe("-1");
+    expect(row.metric_value_unit).toBe("ratio");
   });
 
   it.each([
@@ -547,6 +552,8 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     data.metricNumerator = num;
     data.metricDenominator = den;
     data.metricValue = val;
+    const p50 = metric === "unit_cost" ? num : val;
+    data.bands = HORIZONS.map(horizonWeeks => ({ horizonWeeks, p10: p50 * 0.8, p50, p90: p50 * 1.2 }));
     data.sourceEventIds = [`sim-${metric}-1`];
     data.dataProvenance = "SIMULATED";
     data.modelTrained = false;
@@ -562,8 +569,8 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     };
     data.dimension = {
       key: metric, lightDimension: light, label, unit,
-      metricKind: metric === "unit_cost" ? "deviation" : "ratio",
-      denominatorLabel: "test-denom", window: "rolling_7d",
+      metricKind: metric === "unit_cost" ? "deviation" : "ratio", metricValueUnit: "ratio",
+      denominatorLabel: "test-denom", window: metric === "equipment_downtime" ? "rolling_24h" : "rolling_7d",
       operator: ">=", source: `forecastops.alerts.${metric}`,
     };
     data.dataStalenessDays = 1;
@@ -596,6 +603,15 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     expect(csv).toContain('"source_event_ids","data_provenance","model_trained"');
     expect(csv).toContain(`"${val}","${num}","${den}"`);
     expect(csv).toContain(`"sim-${metric}-1","SIMULATED","false"`);
+    const cells = csv.replace(/^\uFEFF/, "").trimEnd().split("\r\n").map(line => line.slice(1, -1).split('\",\"'));
+    const row = Object.fromEntries(cells[0].map((key, index) => [key, cells[1][index]]));
+    expect(row.metric_value).toBe(String(val));
+    expect(row.metric_value_unit).toBe("ratio");
+    expect(row.forecast_unit).toBe(unit);
+    expect(row.p50).toBe(String(p50));
+    expect(row.numerator_unit).toBe(operationalDimensionSpec(metric)?.numeratorUnit);
+    expect(row.denominator_unit).toBe(operationalDimensionSpec(metric)?.denominatorUnit);
+    expect(row.observation_window).toBe(data.dimension.window);
 
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
     const owner = ownerLease();
@@ -604,12 +620,36 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     expect(screen.getByText(new RegExp(`營運維度：${label}（${metric}）`))).toBeVisible();
     expect(screen.getByText(primaryCopy)).toBeVisible();
     expect(screen.getByText(secondaryCopy)).toBeVisible();
+    expect(screen.getByText(/CSV 保留原始比率（0.25 = 25%）/)).toBeVisible();
+    const table = screen.getByRole("table");
+    const bandRows = within(table).getAllByRole("row").slice(1);
+    for (const bandRow of bandRows) {
+      expect(within(bandRow).getAllByRole("cell").map(cell => cell.textContent)).toEqual(
+        metric === "unit_cost"
+          ? [expect.stringMatching(/週/), "12", "15", "18"]
+          : [expect.stringMatching(/週/), "20%", "25%", "30%"],
+      );
+    }
+    const chart = screen.getByRole("img", { name: /四個預測週期/ });
+    expect(chart.querySelector("title")?.textContent).toBe(metric === "unit_cost"
+      ? "4 週：P10 12、P50 15、P90 18" : "4 週：P10 20%、P50 25%、P90 30%");
     if (metric !== "unit_cost") {
       expect(screen.queryByText(/相對基準差距/)).not.toBeInTheDocument();
     }
     fireEvent.click(screen.getByText("版本與來源"));
     expect(screen.getByText(`sim-${metric}-1`)).toBeVisible();
   });
+
+  it.each(["revenue", "unit_cost", "cs_topic", "equipment_downtime"] as const)(
+    "rejects a dimensionally wrong metric value unit for %s", metric => {
+      const value = envelope();
+      const spec = operationalDimensionSpec(metric)!;
+      value.forecast.data.targetMetric = metric;
+      value.forecast.data.dimension = { ...spec };
+      (value.forecast.data.dimension as Record<string, unknown>).metricValueUnit = spec.unit === "ratio" ? "minutes" : spec.unit;
+      expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
+    },
+  );
 
   it("still rejects revenue when modelBinding is null even with producerBinding", () => {
     const data = forecast();

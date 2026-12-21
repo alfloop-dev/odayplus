@@ -17,6 +17,8 @@ type Props = {
 const money = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 2 });
 const amount = (value: number | null) => value === null ? "未提供" : money.format(value);
 const percent = (value: number) => Number.isFinite(value * 100) ? `${amount(value * 100)}%` : `${value}（比例）`;
+const quantity = (value: number | null, unit: string) => value === null ? "未提供"
+  : unit === "ratio" ? percent(value) : amount(value);
 
 /** Four actual horizon observations; no daily interpolation or invented series. */
 function ForecastBandChart({ forecast }: { forecast: RecordedForecast }) {
@@ -53,7 +55,7 @@ function ForecastBandChart({ forecast }: { forecast: RecordedForecast }) {
         y1={y(baselineValue)} y2={y(baselineValue)}
         stroke="var(--tone-accent)" strokeDasharray="4,4" /> : null}
       {forecast.bands.map((band, index) => <g key={band.horizonWeeks}>
-        <title>{`${band.horizonWeeks} 週：P10 ${band.p10}、P50 ${band.p50}、P90 ${band.p90}`}</title>
+        <title>{`${band.horizonWeeks} 週：P10 ${quantity(band.p10, spec?.unit ?? "TWD")}、P50 ${quantity(band.p50, spec?.unit ?? "TWD")}、P90 ${quantity(band.p90, spec?.unit ?? "TWD")}`}</title>
         <line x1={x(index)} x2={x(index)} y1={y(band.p10)} y2={y(band.p90)} stroke="var(--tone-info)" strokeWidth={3} />
         <line x1={x(index) - 5} x2={x(index) + 5} y1={y(band.p10)} y2={y(band.p10)} stroke="var(--tone-info)" />
         <line x1={x(index) - 5} x2={x(index) + 5} y1={y(band.p90)} y2={y(band.p90)} stroke="var(--tone-info)" />
@@ -159,7 +161,7 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
     : "門市營收預測 · 4／8／12／24 週";
   const unit = spec?.unit ?? "TWD";
   const tableSummary = spec && spec.key !== "revenue"
-    ? `四個原始週期的 P10／P50／P90（${unit}），非每日序列`
+    ? `四個原始週期的 P10／P50／P90（${unit === "ratio" ? "%" : unit}），非每日序列`
     : "四個原始預測週期的 P10／P50／P90（TWD），非每日營收序列";
   const numerator = forecast ? (forecast.metricNumerator ?? forecast.actualRevenue) : 0;
   const denominator = forecast ? (forecast.metricDenominator ?? forecast.siteScoreBaselineP50) : null;
@@ -168,9 +170,9 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
   const sourceEventIds = forecast?.sourceEventIds ?? forecast?.producerBinding?.sourceEventIds ?? [];
   const columns: TableColumnSpec<ForecastBand>[] = [
     { id: "horizon", header: "預測週期", render: row => `${row.horizonWeeks} 週` },
-    { id: "p10", header: "P10", render: row => amount(row.p10), align: "end" },
-    { id: "p50", header: "P50", render: row => amount(row.p50), align: "end" },
-    { id: "p90", header: "P90", render: row => amount(row.p90), align: "end" },
+    { id: "p10", header: "P10", render: row => quantity(row.p10, unit), align: "end" },
+    { id: "p50", header: "P50", render: row => quantity(row.p50, unit), align: "end" },
+    { id: "p90", header: "P90", render: row => quantity(row.p90, unit), align: "end" },
   ];
   const exportVisible = async () => {
     if (!forecast || exporting || context.current !== contextKey) return;
@@ -213,7 +215,10 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
           <p>實際營收：{amount(forecast.actualRevenue)}；SiteScore P50 基準：{amount(forecast.siteScoreBaselineP50)}（{unit}）。</p>
           <p>軌跡：{forecast.trajectoryClass}；相對基準差距：{percent(forecast.siteScoreGapRatio)}；轉折機率：{percent(forecast.turningPointProbability)}。</p>
         </>}
-        {spec ? <p role="status">營運維度：{spec.label}（{spec.key}）；單位：{spec.unit}；觀測窗：{spec.window}；分母：{spec.denominatorLabel}。</p> : null}
+        {spec ? <>
+          <p role="status">營運維度：{spec.label}（{spec.key}）；觀測量單位：{spec.unit}；比較值單位：{spec.metricValueUnit}；觀測窗：{spec.window}；分母：{spec.denominatorLabel}。</p>
+          <p>比率於畫面以百分比呈現，CSV 保留原始比率（0.25 = 25%）；金額與單位費用不轉為百分比。</p>
+        </> : null}
         <p role="status">資料品質：{forecast.dataQualityScore ?? "未提供"}；來源距預測日：{forecast.dataStalenessDays === null ? "未提供" : `${forecast.dataStalenessDays} 天`}。</p>
         <ForecastBandChart forecast={forecast} />
         <Table columns={columns} data={forecast.bands} density="compact" getRowKey={row => String(row.horizonWeeks)}
@@ -226,6 +231,7 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
             {spec ? <>
               <dt>營運維度／單位／觀測窗</dt><dd>{spec.label}（{spec.key}）／{spec.unit}／{spec.window}</dd>
               <dt>分母定義</dt><dd>{spec.denominatorLabel}</dd>
+              <dt>比較值單位</dt><dd>{spec.metricValueUnit}</dd>
             </> : null}
             <dt>預測執行</dt><dd>{forecast.predictionRunId}</dd>
             <dt>輸出／版本</dt><dd>{forecast.forecastOutputId}／{forecast.forecastVersion}</dd>
