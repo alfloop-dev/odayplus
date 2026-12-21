@@ -4,6 +4,7 @@ import math
 import os
 import sys
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,11 +24,15 @@ def run_benchmark_from_inventory(
     db_url: str | None = None,
     records: Sequence[dict[str, Any]] | None = None,
     prediction_receipt: dict[str, Any] | None = None,
+    *,
+    observed_at: str | datetime | None = None,
 ) -> Any:
     """Load inventory records or evaluate provided candidate site records."""
     if records is not None:
         provenance = "provided_records" if records else "no_source"
-        return evaluate_sitescore_opening_outcome_benchmark(records, prediction_receipt=prediction_receipt, provenance=provenance)
+        return evaluate_sitescore_opening_outcome_benchmark(
+            records, prediction_receipt=prediction_receipt, provenance=provenance, observed_at=observed_at,
+        )
 
     # In PG16 environment if DB URL is provided
     if db_url and "postgresql" in db_url.lower():
@@ -95,15 +100,17 @@ def run_benchmark_from_inventory(
                         "dataset_snapshot_id": str(row[16]) if row[16] else None,
                         "artifact_lineage_id": str(row[17]) if row[17] else None,
                     })
-                return evaluate_sitescore_opening_outcome_benchmark(fetched, prediction_receipt=prediction_receipt, provenance="pg16_query")
+                return evaluate_sitescore_opening_outcome_benchmark(
+                    fetched, prediction_receipt=prediction_receipt, provenance="pg16_query", observed_at=observed_at,
+                )
         except Exception as exc:
             print(f"Notice: PostgreSQL inventory query failed ({exc}); failing closed.", file=sys.stderr)
             return evaluate_sitescore_opening_outcome_benchmark(
-                [], provenance="unreachable_db", db_error=str(exc)
+                [], provenance="unreachable_db", db_error=str(exc), observed_at=observed_at,
             )
 
     # Default inventory check (no source provided)
-    return evaluate_sitescore_opening_outcome_benchmark([], provenance="no_source")
+    return evaluate_sitescore_opening_outcome_benchmark([], provenance="no_source", observed_at=observed_at)
 
 
 def write_evidence_markdown(
@@ -234,10 +241,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional PostgreSQL database URL",
     )
 
+    parser.add_argument(
+        "--observed-at",
+        help="ISO observation timestamp for reproducible maturity evaluation (defaults to current UTC time)",
+    )
+
     args = parser.parse_args(argv)
 
     db_url = args.db_url or os.getenv("ODAY_DATABASE_URL") or os.getenv("ODP_DATABASE_URL")
-    benchmark_result = run_benchmark_from_inventory(db_url=db_url)
+    benchmark_result = run_benchmark_from_inventory(db_url=db_url, observed_at=args.observed_at)
 
     model_card = build_sitescore_opening_outcome_model_card(
         benchmark_result,

@@ -298,6 +298,101 @@ def test_sitescore_model_card_generation():
     assert dict_card["metrics_summary"]["m6_coverage_ratio"] == 1.0
 
 
+@pytest.mark.parametrize(
+    ("evidence", "expected"),
+    [
+        ({"opened_on": "2026-09-15"}, 0),  # 89 days, even with a zero label
+        ({"opened_on": "2026-09-14"}, 1),  # exactly 90 days
+        ({"store_age_days": 89}, 0),
+        ({"store_age_days": 90}, 1),
+        ({"90d_days": 89, "store_age_days": 400}, 0),
+        ({"90d_days": 90, "store_age_days": 400}, 1),
+        ({"90d_days": 400, "opened_on": "2026-09-15", "store_age_days": 400}, 0),
+        ({"90d_days": 400, "opened_on": "2026-12-14", "store_age_days": 400}, 0),
+        ({"opened_on": "invalid", "store_age_days": 400}, 0),
+        ({"opened_on": "   ", "store_age_days": 400}, 0),
+        ({"opened_on": False, "store_age_days": 400}, 0),
+        ({"opened_on": "", "store_age_days": 90}, 1),
+        ({"90d_days": float("inf"), "store_age_days": 400}, 0),
+        ({"90d_days": True, "store_age_days": 400}, 0),
+        ({"90d_days": "90", "store_age_days": 400}, 0),
+        ({"store_age_days": float("nan")}, 0),
+        ({}, 0),
+    ],
+)
+def test_90d_maturity_uses_age_and_complete_window_before_all_aggregates(monkeypatch, evidence, expected):
+    observed = "2026-12-13T00:00:00Z"
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    records = [dict(
+        is_training_eligible=True, realized_90d_net_revenue=0, predicted_revenue=0,
+        p10=0, p90=0, m6_days=400, m12_days=400,
+        realized_180d_net_revenue=0, realized_365d_net_revenue=0, **evidence,
+    )]
+    result = run_benchmark_from_inventory(records=records, observed_at=observed)
+    assert (result.observed_count, result.eligible_count) == (1, 1)
+    assert result.mature_label_count == expected
+    assert result.matched_prediction_count == expected
+    assert result.interval_bounds_count == expected
+    assert result.in_p80_count == expected
+    assert sum(segment["record_count"] for segment in result.segment_metrics) == expected
+    if not expected:
+        assert (result.m6_mature_count, result.m12_mature_count) == (0, 0)
+        assert result.mature_population_digest == "UNAVAILABLE"
+        assert result.calibration_summary["measured_90d_mae"] is None
+    card = build_sitescore_opening_outcome_model_card(result)
+    receipt = json.loads(json.dumps(build_sitescore_gate2_receipt(result, model_card=card), allow_nan=False))
+    assert receipt["handback"]["outcome_backfill_contract"]["mature_count"] == expected
+    definition = receipt["handback"]["outcome_backfill_contract"]["maturity_definition"]
+    assert "effective_90d_days >= 90" in definition
+    assert "opened_on calendar date" in definition
+    verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=records)
+    assert verification.is_valid, verification.errors
+
+
+@pytest.mark.parametrize("observed", ["invalid", "", 0, False, [], {}])
+def test_90d_invalid_explicit_as_of_never_defaults_to_now(observed):
+    result = run_benchmark_from_inventory(records=[dict(
+        is_training_eligible=True, opened_on="2025-01-01", store_age_days=400,
+        realized_90d_net_revenue=0, realized_180d_net_revenue=0, realized_365d_net_revenue=0,
+    )], observed_at=observed)
+    assert (result.mature_label_count, result.m6_mature_count, result.m12_mature_count) == (0, 0, 0)
+    assert not result.is_gate2_passed
+
+
+def test_90d_timezone_boundary_and_receipt_recomputation(monkeypatch):
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    records = [dict(
+        store_id="boundary", is_training_eligible=True, opened_on="2026-09-14T00:00:00+08:00",
+        store_age_days=400, **{"90d_days": 400}, realized_90d_net_revenue=0, predicted_revenue=0,
+    )]
+    for observed, expected in [
+        ("2026-12-13T00:00:00Z", 1),
+        ("2026-12-12T20:00:00-04:00", 1),
+        ("2026-12-13T08:00:00+08:00", 1),
+        (datetime(2026, 12, 13, 8, tzinfo=timezone(timedelta(hours=8))), 1),
+        ("2026-12-13T00:00:00+08:00", 0),
+    ]:
+        result = run_benchmark_from_inventory(records=records, observed_at=observed)
+        assert result.mature_label_count == expected
+        card = build_sitescore_opening_outcome_model_card(result)
+        receipt = build_sitescore_gate2_receipt(result, model_card=card)
+        verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=records)
+        assert verification.is_valid, verification.errors
+        # An explicit window remains bound even when actual store age caps it.
+        changed = [dict(records[0], **{"90d_days": 401})]
+        if expected:
+            changed_result = run_benchmark_from_inventory(records=changed, observed_at=observed)
+            assert changed_result.mature_label_count == expected
+            assert changed_result.mature_population_digest != result.mature_population_digest
+            verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=changed)
+            assert not verification.is_valid
+        changed = [dict(records[0], opened_on="2026-09-15")]
+        if expected:
+            verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=changed)
+            assert not verification.is_valid
+            assert any("mature_label_count" in error for error in verification.errors)
+
+
 def test_sitescore_opening_outcome_null_vs_zero_outcomes():
     # B1 regression test: PostgreSQL NULL realized_90d_net_revenue remains None and is excluded, while numeric 0.0 remains a mature label
     null_record = {

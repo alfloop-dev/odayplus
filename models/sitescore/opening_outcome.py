@@ -25,6 +25,12 @@ GATE2_RECEIPT_SCHEMA_VERSION = 1
 GATE2_RECEIPT_KIND = "sitescore-opening-outcome-gate2-receipt"
 CANONICAL_INVENTORY_VERSION = "candidate-site-view-v2"
 CANONICAL_SOURCE_CONTRACT = f"model_ready.candidate_site_view@{CANONICAL_INVENTORY_VERSION}"
+MATURITY_90D_DEFINITION = (
+    "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL "
+    "AND realized_90d_net_revenue >= 0; effective_90d_days = "
+    "min(available 90d_days, store_age_days, UTC observed_at date - opened_on calendar date); "
+    "at least one age/window bound is required; invalid supplied bounds or dates reject maturity"
+)
 
 
 def compute_population_aggregate_digest(
@@ -443,7 +449,7 @@ def _build_canonical_manifest_record(
     # when a different bound caps maturity (or when all bounds are invalid).
     age_evidence = {
         key: _canonical_age_evidence_value(r[key])
-        for key in ("m6_days", "m12_days", "store_age_days")
+        for key in ("90d_days", "m6_days", "m12_days", "store_age_days")
         if key in r
     }
     return [identity, eligible, opened_on, m6_days, m12_days, m6_cov, m12_cov, r90, rm6, rm12, pred, p10, p90, fmt, age_evidence]
@@ -941,7 +947,7 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
                 "freshness_timestamp": "UNVERIFIED",
                 "evidence_owner": "UNVERIFIED",
                 "eligibility_definition": "is_training_eligible IS True or eligible IS True",
-                "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0",
+                "maturity_definition": MATURITY_90D_DEFINITION,
                 "m6_maturity_definition": "store_age_days >= 180 AND realized_180d_net_revenue IS NOT NULL AND realized_180d_net_revenue >= 0",
                 "m12_maturity_definition": "store_age_days >= 365 AND realized_365d_net_revenue IS NOT NULL AND realized_365d_net_revenue >= 0",
                 "observed_count": self.observed_count,
@@ -961,6 +967,11 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
                     "artifact_lineage_id",
                     "evidence_owner",
                     "source_freshness_timestamp",
+                    "maturity_definition",
+                    "opened_on",
+                    "store_age_days",
+                    "90d_days",
+                    "realized_90d_net_revenue",
                     "m6_maturity_definition",
                     "m12_maturity_definition",
                     "realized_180d_net_revenue",
@@ -1181,13 +1192,6 @@ def evaluate_sitescore_opening_outcome_benchmark(
 
     eligible_count = sum(1 for r in records if _is_strictly_eligible(r))
 
-    mature_records = [
-        r for r in records
-        if _is_strictly_eligible(r)
-        and _is_valid_realized_outcome(r.get("realized_90d_net_revenue"))
-    ]
-    mature_label_count = len(mature_records)
-
     ref_date: date | None
     observed_at_iso: str | None = None
     if isinstance(observed_at, str):
@@ -1196,10 +1200,13 @@ def evaluate_sitescore_opening_outcome_benchmark(
     elif isinstance(observed_at, _DATETIME_TYPE):
         observed_at_iso = observed_at.isoformat().replace("+00:00", "Z")
         ref_date = _to_utc_date(observed_at)
-    else:
+    elif observed_at is None:
         now = datetime.now(UTC)
         ref_date = now.date()
         observed_at_iso = now.isoformat().replace("+00:00", "Z")
+    else:
+        # An explicitly invalid as_of must not silently become today's date.
+        ref_date = None
 
     def get_days_elapsed(r: dict[str, Any], key: str) -> int | None:
         # A reported window can limit observation time but cannot extend store age.
@@ -1219,6 +1226,17 @@ def evaluate_sitescore_opening_outcome_benchmark(
                 return None
             bounds.append((ref_date - opened_date).days)
         return min(bounds, default=None)
+
+    # Build the sole mature cohort only after validating observation date, store
+    # age and any explicit 90d window. Missing outcomes are never imputed as zero.
+    mature_records = [
+        r for r in records
+        if _is_strictly_eligible(r)
+        and _is_valid_realized_outcome(r.get("realized_90d_net_revenue"))
+        and (days := get_days_elapsed(r, "90d_days")) is not None
+        and days >= 90
+    ]
+    mature_label_count = len(mature_records)
 
     def has_explicit_m6_outcome(r: dict[str, Any]) -> bool:
         # Must have explicit realized M6 outcome data AND store age >= 180 days
@@ -2524,7 +2542,7 @@ def verify_sitescore_gate2_receipt(
 
             # B2: Pin and validate authoritative outcome backfill contract definitions
             EXPECTED_ELIGIBILITY_DEF = "is_training_eligible IS True or eligible IS True"
-            EXPECTED_MATURITY_DEF = "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0"
+            EXPECTED_MATURITY_DEF = MATURITY_90D_DEFINITION
             EXPECTED_M6_MATURITY_DEF = "store_age_days >= 180 AND realized_180d_net_revenue IS NOT NULL AND realized_180d_net_revenue >= 0"
             EXPECTED_M12_MATURITY_DEF = "store_age_days >= 365 AND realized_365d_net_revenue IS NOT NULL AND realized_365d_net_revenue >= 0"
 
@@ -2540,7 +2558,8 @@ def verify_sitescore_gate2_receipt(
             req_bc_fields = {
                 "authoritative_source_identity", "query_id", "dataset_snapshot_hash",
                 "artifact_lineage_id", "evidence_owner", "source_freshness_timestamp",
-                "m6_maturity_definition", "m12_maturity_definition", "realized_180d_net_revenue",
+                "maturity_definition", "opened_on", "store_age_days", "90d_days",
+                "realized_90d_net_revenue", "m6_maturity_definition", "m12_maturity_definition", "realized_180d_net_revenue",
                 "realized_365d_net_revenue", "observed_count", "eligible_count",
                 "m6_mature_count", "m12_mature_count", "matched_prediction_count",
                 "interval_bounds_count", "in_p80_count"
