@@ -7,7 +7,8 @@ const MARKET_INTELLIGENCE_DEEP_LINK =
 
 async function expectMarketIntelligenceInNetwork(page: Page) {
   // One panel only, mounted inside the Network workspace and nowhere else.
-  await expect(page.getByTestId("market-intelligence-panel")).toHaveCount(1);
+  // The workspace chunk loads lazily; a cold dev server compiles it first.
+  await expect(page.getByTestId("market-intelligence-panel")).toHaveCount(1, { timeout: 15_000 });
   const panel = page
     .getByTestId("network-find-areas-workspace")
     .getByTestId("market-intelligence-panel");
