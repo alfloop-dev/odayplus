@@ -13,7 +13,13 @@ export const OPERATIONAL_DIMENSION_SPECS: Record<OperationalDimensionKey, Operat
     lightDimension: "demand",
     label: "營收",
     unit: "TWD",
-    denominatorLabel: "SiteScore P50 基準營收 (TWD)",
+    metricKind: "deviation",
+    numeratorLabel: "實際營收",
+    numeratorUnit: "TWD",
+    denominatorLabel: "SiteScore P50 基準營收",
+    denominatorUnit: "TWD",
+    metricValueLabel: "相對基準差距",
+    formulaLabel: "(實際營收 - SiteScore P50 基準) / SiteScore P50 基準",
     window: "7d_trailing",
     operator: "<=",
     source: "forecastops.alerts",
@@ -26,7 +32,13 @@ export const OPERATIONAL_DIMENSION_SPECS: Record<OperationalDimensionKey, Operat
     lightDimension: "margin",
     label: "費用單位量",
     unit: "TWD/unit",
-    denominatorLabel: "服務單位量 (cycles) / 基準單位費用",
+    metricKind: "deviation",
+    numeratorLabel: "實際單位費用",
+    numeratorUnit: "TWD/unit",
+    denominatorLabel: "基準單位費用",
+    denominatorUnit: "TWD/unit",
+    metricValueLabel: "相對基準偏離",
+    formulaLabel: "(實際單位費用 - 基準單位費用) / 基準單位費用",
     window: "rolling_7d",
     operator: ">=",
     source: "forecastops.alerts.unit_cost",
@@ -39,26 +51,38 @@ export const OPERATIONAL_DIMENSION_SPECS: Record<OperationalDimensionKey, Operat
     lightDimension: "staffing",
     label: "客服主題",
     unit: "ratio",
-    denominatorLabel: "總服務量 / 訂單數",
+    metricKind: "ratio",
+    numeratorLabel: "主題客訴案件數",
+    numeratorUnit: "件",
+    denominatorLabel: "總服務訂單數",
+    denominatorUnit: "筆",
+    metricValueLabel: "客服主題客訴比率",
+    formulaLabel: "主題客訴案件數 / 總服務訂單數",
     window: "rolling_7d",
     operator: ">=",
     source: "forecastops.alerts.cs_topic",
     alertReasonCode: "cs_topic_spike",
     actualLabel: "客服主題客訴比率",
-    baselineLabel: "基準分母（訂單數）",
+    baselineLabel: "總服務訂單數",
   },
   equipment_downtime: {
     key: "equipment_downtime",
     lightDimension: "operations",
     label: "設備停機",
     unit: "ratio",
-    denominatorLabel: "應稼動總分鐘數 (scheduled_minutes)",
+    metricKind: "ratio",
+    numeratorLabel: "設備停機總分鐘數",
+    numeratorUnit: "分鐘",
+    denominatorLabel: "應稼動總分鐘數",
+    denominatorUnit: "分鐘",
+    metricValueLabel: "設備停機比率",
+    formulaLabel: "設備停機總分鐘數 / 應稼動總分鐘數",
     window: "rolling_24h",
     operator: ">=",
     source: "forecastops.alerts.equipment_downtime",
     alertReasonCode: "equipment_downtime_excess",
     actualLabel: "設備停機比率",
-    baselineLabel: "基準分母（應稼動分鐘）",
+    baselineLabel: "應稼動總分鐘數",
   },
 };
 
@@ -100,18 +124,33 @@ export type RecommendationAtAlert = { state: "recorded"; reason: null; data: {
   policy: { id: string; version: string; versionId: string }; createdAt: string;
   handoffStatus: "proposed" | "dispatched"; actionIds: SavedForecastAction[];
 } } | { state: "unavailable"; reason: "RECORDED_RECOMMENDATION_UNAVAILABLE"; data: null };
+export type RecordedProducerBinding = {
+  producerKind: "operational_event_rule";
+  engine: string;
+  producerName: string;
+  producerVersion: string;
+  modelTrained: false;
+  dataProvenance: string;
+  sourceEventIds: string[];
+  calculationDetails?: Record<string, unknown>;
+};
 export type RecordedForecast = {
   alertId: string; forecastOutputId: string; predictionRunId: string; forecastVersion: number;
   targetMetric: OperationalDimensionKey; dimension?: OperationalDimensionDefinition;
   bands: ForecastBand[]; actualRevenue: number; siteScoreBaselineP50: number | null;
   siteScoreGapRatio: number; trajectoryClass: string; turningPointProbability: number;
+  metricValue?: number | null; metricNumerator?: number | null; metricDenominator?: number | null;
+  sourceEventIds?: string[]; dataProvenance?: string | null; modelTrained?: boolean;
+  calculationDetails?: Record<string, unknown>;
   predictionOriginTime: string; scoredAt: string; featureVersion: string; sourceSnapshotIds: string[];
   dataQualityScore: number | null; dataStalenessDays: number | null;
   featureSnapshotTime?: string; qualityAtRun?: QualityAtRun;
   alertAtRun?: AlertAtRun; recommendationAtAlert?: RecommendationAtAlert;
   rootCause?: { state: "unavailable"; reason: "ROOT_CAUSE_CANDIDATE_UNPRODUCED";
     causeCandidate: null; evidenceStrength: null; dataConfidence: null };
-  modelBinding: RecordedModelBinding; policy: { id: string; version: string; versionId: string };
+  modelBinding: RecordedModelBinding | null;
+  producerBinding?: RecordedProducerBinding | null;
+  policy: { id: string; version: string; versionId: string };
 };
 export type ForecastReadResult = { state: "ready"; forecast: RecordedForecast }
   | { state: "unavailable"; reason: string }
@@ -152,6 +191,17 @@ function isModelBinding(value: unknown): value is RecordedModelBinding {
     && ["model_approved_at", "binding_resolved_at"].every(key => value[key] === null || awareTime(value[key]));
 }
 
+function isEventProducerBinding(value: unknown): value is RecordedProducerBinding {
+  return object(value)
+    && value.producerKind === "operational_event_rule"
+    && ["engine", "producerName", "producerVersion", "dataProvenance"].every(key => text(value[key]))
+    && value.engine !== "baseline"
+    && value.modelTrained === false
+    && Array.isArray(value.sourceEventIds) && value.sourceEventIds.length > 0
+    && value.sourceEventIds.every(text)
+    && (value.calculationDetails === undefined || object(value.calculationDetails));
+}
+
 function isRecordedForecast(value: unknown): value is RecordedForecast {
   if (!object(value)) return false;
   const spec = operationalDimensionSpec(value.targetMetric);
@@ -164,6 +214,18 @@ function isRecordedForecast(value: unknown): value is RecordedForecast {
       return false;
     }
   }
+  const hasValidBinding = spec.key === "revenue"
+    ? isModelBinding(value.modelBinding)
+    : isModelBinding(value.modelBinding)
+      || (value.modelBinding === null && isEventProducerBinding(value.producerBinding));
+  if (!hasValidBinding) return false;
+  if (value.metricValue !== undefined && !nullableFinite(value.metricValue)) return false;
+  if (value.metricNumerator !== undefined && !nullableFinite(value.metricNumerator)) return false;
+  if (value.metricDenominator !== undefined && !nullableFinite(value.metricDenominator)) return false;
+  if (value.sourceEventIds !== undefined && !(Array.isArray(value.sourceEventIds) && value.sourceEventIds.every(text))) return false;
+  if (value.dataProvenance !== undefined && !nullableText(value.dataProvenance)) return false;
+  if (value.modelTrained !== undefined && typeof value.modelTrained !== "boolean") return false;
+  if (value.calculationDetails !== undefined && !object(value.calculationDetails)) return false;
   const policy = value.policy;
   return ["alertId", "forecastOutputId", "predictionRunId", "trajectoryClass", "featureVersion"].every(key => text(value[key]))
     && finite(value.forecastVersion) && Number.isInteger(value.forecastVersion) && value.forecastVersion > 0
@@ -175,7 +237,7 @@ function isRecordedForecast(value: unknown): value is RecordedForecast {
       && Number.isInteger(value.dataStalenessDays) && value.dataStalenessDays >= 0)
     && awareTime(value.predictionOriginTime) && awareTime(value.scoredAt)
     && Array.isArray(value.sourceSnapshotIds) && value.sourceSnapshotIds.length > 0 && value.sourceSnapshotIds.every(text)
-    && isModelBinding(value.modelBinding) && object(policy)
+    && object(policy)
     && ["id", "version", "versionId"].every(key => text(policy[key]));
 }
 
@@ -324,6 +386,54 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
   const quality = recordedQualityAtRun(forecast);
   const saved = quality.state === "recorded" ? quality.data : null;
   const spec = operationalDimensionSpec(forecast.targetMetric);
+  const model = forecast.modelBinding;
+  const producer = forecast.producerBinding ?? null;
+  const featureSnapshotTime = forecast.featureSnapshotTime && awareTime(forecast.featureSnapshotTime)
+    ? forecast.featureSnapshotTime : null;
+  if (forecast.targetMetric !== "revenue") {
+    const metricValue = forecast.metricValue ?? forecast.siteScoreGapRatio;
+    const metricNumerator = forecast.metricNumerator ?? forecast.actualRevenue;
+    const metricDenominator = forecast.metricDenominator ?? forecast.siteScoreBaselineP50;
+    const sourceEventIds = forecast.sourceEventIds ?? producer?.sourceEventIds ?? [];
+    const dataProvenance = forecast.dataProvenance ?? producer?.dataProvenance ?? null;
+    const modelTrained = forecast.modelTrained ?? (model !== null);
+    const rows: (string | number | null)[][] = [[
+      "store_id", "horizon_weeks", "p10", "p50", "p90",
+      "metric_value", "metric_numerator", "metric_denominator",
+      "numerator_label", "numerator_unit", "denominator_label", "denominator_unit",
+      "metric_unit", "target_metric", "dimension_label", "light_dimension", "observation_window",
+      "forecast_output_id", "prediction_run_id", "feature_version", "policy_version_id",
+      "prediction_origin_time", "scored_at", "source_snapshot_ids", "source_event_ids",
+      "data_provenance", "model_trained", "data_quality_score", "data_staleness_days",
+      "producer_kind", "producer_name", "producer_version",
+      "model_id", "model_name", "model_version", "model_stage", "model_engine",
+      "artifact_sha256", "dataset_snapshot_id", "feature_schema_version", "label_version", "registry_version",
+      "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
+      "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run",
+      "threshold_alert_level_at_run", "alert_reason_code",
+    ], ...forecast.bands.map(band => [
+      storeId, band.horizonWeeks, band.p10, band.p50, band.p90,
+      metricValue, metricNumerator, metricDenominator,
+      spec?.numeratorLabel ?? null, spec?.numeratorUnit ?? null,
+      spec?.denominatorLabel ?? null, spec?.denominatorUnit ?? null,
+      spec?.unit ?? null, forecast.targetMetric, spec?.label ?? null,
+      spec?.lightDimension ?? null, spec?.window ?? null,
+      forecast.forecastOutputId, forecast.predictionRunId, forecast.featureVersion, forecast.policy.versionId,
+      forecast.predictionOriginTime, forecast.scoredAt,
+      forecast.sourceSnapshotIds.join(";"), sourceEventIds.join(";"),
+      dataProvenance, String(modelTrained), forecast.dataQualityScore, forecast.dataStalenessDays,
+      producer?.producerKind ?? null, producer?.producerName ?? null, producer?.producerVersion ?? null,
+      model?.model_id ?? null, model?.model_name ?? null, model?.model_version ?? null,
+      model?.model_stage ?? null, model?.model_engine ?? producer?.engine ?? null,
+      model?.artifact_sha256 ?? null, model?.dataset_snapshot_id ?? null,
+      model?.feature_schema_version ?? null, model?.label_version ?? null, model?.registry_version ?? null,
+      featureSnapshotTime,
+      quality.state, saved?.evaluatedAt ?? null, saved?.maxStalenessDays ?? null,
+      saved ? String(saved.violated) : null, saved?.onViolation ?? null, saved?.actualAlertLevel ?? null,
+      saved?.thresholdAlertLevel ?? null, saved?.alertReasonCode ?? null,
+    ])];
+    return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+  }
   const rows: (string | number | null)[][] = [[
     "store_id", "horizon_weeks", "p10", "p50", "p90", "actual_revenue", "sitescore_baseline_p50",
     "forecast_output_id", "prediction_run_id", "model_id", "model_version", "feature_version",
@@ -335,14 +445,14 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     "target_metric", "dimension_label", "light_dimension", "metric_unit", "denominator_label", "observation_window",
   ], ...forecast.bands.map(band => [
     storeId, band.horizonWeeks, band.p10, band.p50, band.p90, forecast.actualRevenue, forecast.siteScoreBaselineP50,
-    forecast.forecastOutputId, forecast.predictionRunId, forecast.modelBinding.model_id, forecast.modelBinding.model_version,
+    forecast.forecastOutputId, forecast.predictionRunId, model?.model_id ?? null, model?.model_version ?? null,
     forecast.featureVersion, forecast.policy.versionId, forecast.predictionOriginTime, forecast.scoredAt,
     forecast.sourceSnapshotIds.join(";"),
     forecast.trajectoryClass, forecast.siteScoreGapRatio, forecast.turningPointProbability, forecast.dataQualityScore, forecast.dataStalenessDays,
-    forecast.modelBinding.model_name, forecast.modelBinding.model_stage, forecast.modelBinding.model_engine,
-    forecast.modelBinding.artifact_sha256, forecast.modelBinding.dataset_snapshot_id, forecast.modelBinding.feature_schema_version,
-    forecast.modelBinding.label_version, forecast.modelBinding.registry_version,
-    forecast.featureSnapshotTime && awareTime(forecast.featureSnapshotTime) ? forecast.featureSnapshotTime : null,
+    model?.model_name ?? null, model?.model_stage ?? null, model?.model_engine ?? null,
+    model?.artifact_sha256 ?? null, model?.dataset_snapshot_id ?? null, model?.feature_schema_version ?? null,
+    model?.label_version ?? null, model?.registry_version ?? null,
+    featureSnapshotTime,
     quality.state, saved?.evaluatedAt ?? null, saved?.maxStalenessDays ?? null,
     saved ? String(saved.violated) : null, saved?.onViolation ?? null, saved?.actualAlertLevel ?? null,
     saved?.thresholdAlertLevel ?? null, saved?.alertReasonCode ?? null,

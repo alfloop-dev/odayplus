@@ -102,9 +102,9 @@ describe("Store Ops actual Forecast consumer", () => {
     ["missing run", value => { value.forecast.data.predictionRunId = ""; }],
     ["naive origin", value => { value.forecast.data.predictionOriginTime = "2026-10-15T00:00:00"; }],
     ["malformed origin", value => { value.forecast.data.predictionOriginTime = "2026-02-30T00:00:00Z"; }],
-    ["baseline", value => { value.forecast.data.modelBinding.model_engine = "baseline"; }],
-    ["missing model identity", value => { value.forecast.data.modelBinding.model_id = ""; }],
-    ["missing artifact evidence", value => { value.forecast.data.modelBinding.artifact_sha256 = "invalid"; }],
+    ["baseline", value => { value.forecast.data.modelBinding!.model_engine = "baseline"; }],
+    ["missing model identity", value => { value.forecast.data.modelBinding!.model_id = ""; }],
+    ["missing artifact evidence", value => { value.forecast.data.modelBinding!.artifact_sha256 = "invalid"; }],
     ["missing source", value => { value.forecast.data.sourceSnapshotIds = []; }],
   ];
   it.each(malformed)("rejects %s without synthesizing another horizon or source", (_name, mutate) => {
@@ -333,7 +333,7 @@ it.each(malformedQuality)("keeps %s saved-quality evidence unknown while preserv
 });
 
 it("retains unknown quality for an explicit shadow binding without a saved guard or score", async () => {
-  const value = envelope(); value.forecast.data.modelBinding.model_stage = "shadow";
+  const value = envelope(); value.forecast.data.modelBinding!.model_stage = "shadow";
   vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
   const owner = ownerLease();
   render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
@@ -513,25 +513,65 @@ it("masks the saved advice immediately across current workspace owner A-B-A epoc
 });
 
 describe("W28 four operational dimensions in Forecast client, view, and CSV", () => {
-  it.each([
-    ["revenue", "demand", "營收", "TWD", "sitescore_gap", "launch_local_promotion"],
-    ["unit_cost", "margin", "費用單位量", "TWD/unit", "unit_cost_deviation", "review_unit_cost_drivers"],
-    ["cs_topic", "staffing", "客服主題", "ratio", "cs_topic_spike", "triage_cs_topic_cluster"],
-    ["equipment_downtime", "operations", "設備停機", "ratio", "equipment_downtime_excess", "dispatch_equipment_maintenance"],
-  ] as const)("accepts %s across parser, quality guard, recommendation, UI, and CSV export", async (metric, light, label, unit, reasonCode, actionId) => {
+  it("accepts revenue with registered modelBinding and preserves legacy CSV columns", async () => {
     const data = forecast();
-    data.targetMetric = metric;
-    data.dimension = {
-      key: metric, lightDimension: light, label, unit,
-      denominatorLabel: "test-denom", window: "rolling_7d",
-      operator: metric === "revenue" ? "<=" : ">=", source: metric === "revenue" ? "forecastops.alerts" : `forecastops.alerts.${metric}`,
-    };
     data.dataStalenessDays = 1;
     data.featureSnapshotTime = "2026-10-14T00:00:00+00:00";
     data.qualityAtRun = { state: "recorded", reason: null, data: {
       alertId: data.alertId, forecastOutputId: data.forecastOutputId, predictionRunId: data.predictionRunId,
       policy: data.policy, evaluatedAt: data.scoredAt, featureSnapshotTime: data.featureSnapshotTime,
       maxStalenessDays: 2, stalenessDays: 1, violated: false,
+      onViolation: "SUPPRESS_HIGH_CONFIDENCE", actualAlertLevel: "red",
+      thresholdAlertLevel: "red", alertReasonCode: "sitescore_gap",
+    } };
+    const value = { ...envelope(), forecast: { ...envelope().forecast, data } };
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    expect(parsed.state).toBe("ready");
+    if (parsed.state !== "ready") throw new Error("Expected revenue payload to parse");
+    const csv = visibleForecastCsv(parsed.forecast, STORE);
+    expect(csv).toContain('"actual_revenue","sitescore_baseline_p50"');
+    expect(csv).toContain('"target_metric","dimension_label","light_dimension","metric_unit","denominator_label","observation_window"');
+    expect(csv).toContain('"revenue","營收","demand","TWD"');
+  });
+
+  it.each([
+    ["unit_cost", "margin", "費用單位量", "TWD/unit", "unit_cost_deviation", "review_unit_cost_drivers", 15, 10, 0.5, /實際單位費用：15 TWD\/unit；基準單位費用：10 TWD\/unit/, /相對基準偏離：50%/],
+    ["cs_topic", "staffing", "客服主題", "ratio", "cs_topic_spike", "triage_cs_topic_cluster", 25, 100, 0.25, /客服主題客訴比率：25%（主題客訴案件數：25 件 ／ 總服務訂單數：100 筆）/, /計算方式：主題客訴案件數 \/ 總服務訂單數；來源型態：SIMULATED（未訓練模型）/],
+    ["equipment_downtime", "operations", "設備停機", "ratio", "equipment_downtime_excess", "dispatch_equipment_maintenance", 250, 1000, 0.25, /設備停機比率：25%（設備停機總分鐘數：250 分鐘 ／ 應稼動總分鐘數：1,000 分鐘）/, /計算方式：設備停機總分鐘數 \/ 應稼動總分鐘數；來源型態：SIMULATED（未訓練模型）/],
+  ] as const)("renders %s with producerBinding, exact ratio/numerator/denominator, and non-revenue CSV", async (metric, light, label, unit, reasonCode, actionId, num, den, val, primaryCopy, secondaryCopy) => {
+    const data = forecast();
+    data.targetMetric = metric;
+    data.actualRevenue = num;
+    data.siteScoreBaselineP50 = den;
+    data.siteScoreGapRatio = val;
+    data.metricNumerator = num;
+    data.metricDenominator = den;
+    data.metricValue = val;
+    data.sourceEventIds = [`sim-${metric}-1`];
+    data.dataProvenance = "SIMULATED";
+    data.modelTrained = false;
+    data.modelBinding = null;
+    data.producerBinding = {
+      producerKind: "operational_event_rule",
+      engine: "operational_event_producer",
+      producerName: `operational_dimension_${metric}`,
+      producerVersion: `operational-event-producer-${metric}-v1`,
+      modelTrained: false,
+      dataProvenance: "SIMULATED",
+      sourceEventIds: [`sim-${metric}-1`],
+    };
+    data.dimension = {
+      key: metric, lightDimension: light, label, unit,
+      metricKind: metric === "unit_cost" ? "deviation" : "ratio",
+      denominatorLabel: "test-denom", window: "rolling_7d",
+      operator: ">=", source: `forecastops.alerts.${metric}`,
+    };
+    data.dataStalenessDays = 1;
+    data.featureSnapshotTime = "2026-10-14T00:00:00+00:00";
+    data.qualityAtRun = { state: "recorded", reason: null, data: {
+      alertId: data.alertId, forecastOutputId: data.forecastOutputId, predictionRunId: data.predictionRunId,
+      policy: data.policy, evaluatedAt: data.scoredAt, featureSnapshotTime: data.featureSnapshotTime,
+      maxStalenessDays: metric === "equipment_downtime" ? 1 : 2, stalenessDays: 1, violated: false,
       onViolation: "SUPPRESS_HIGH_CONFIDENCE", actualAlertLevel: "red",
       thresholdAlertLevel: "red", alertReasonCode: reasonCode,
     } };
@@ -549,14 +589,42 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     if (parsed.state !== "ready") throw new Error("Expected dimension payload to parse");
 
     const csv = visibleForecastCsv(parsed.forecast, STORE);
-    expect(csv).toContain('"target_metric","dimension_label","light_dimension","metric_unit","denominator_label","observation_window"');
-    expect(csv).toContain(`"${metric}","${label}","${light}","${unit}"`);
+    expect(csv).not.toContain('"actual_revenue"');
+    expect(csv).not.toContain('"sitescore_baseline_p50"');
+    expect(csv).not.toContain('"sitescore_gap_ratio"');
+    expect(csv).toContain('"metric_value","metric_numerator","metric_denominator"');
+    expect(csv).toContain('"source_event_ids","data_provenance","model_trained"');
+    expect(csv).toContain(`"${val}","${num}","${den}"`);
+    expect(csv).toContain(`"sim-${metric}-1","SIMULATED","false"`);
 
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
     const owner = ownerLease();
     render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
     expect(await screen.findByTestId("forecast-quality-at-run")).toBeVisible();
     expect(screen.getByText(new RegExp(`營運維度：${label}（${metric}）`))).toBeVisible();
+    expect(screen.getByText(primaryCopy)).toBeVisible();
+    expect(screen.getByText(secondaryCopy)).toBeVisible();
+    if (metric !== "unit_cost") {
+      expect(screen.queryByText(/相對基準差距/)).not.toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByText("版本與來源"));
+    expect(screen.getByText(`sim-${metric}-1`)).toBeVisible();
+  });
+
+  it("still rejects revenue when modelBinding is null even with producerBinding", () => {
+    const data = forecast();
+    data.modelBinding = null;
+    data.producerBinding = {
+      producerKind: "operational_event_rule",
+      engine: "operational_event_producer",
+      producerName: "operational_dimension_revenue",
+      producerVersion: "v1",
+      modelTrained: false,
+      dataProvenance: "SIMULATED",
+      sourceEventIds: ["sim-rev-1"],
+    };
+    const value = { ...envelope(), forecast: { ...envelope().forecast, data } };
+    expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
   });
 
   it("still rejects an unsupported targetMetric", () => {

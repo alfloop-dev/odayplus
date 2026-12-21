@@ -28,9 +28,12 @@ from modules.forecastops.domain.forecasting import (
     ForecastOutput,
     ForecastSeries,
     InterventionHandoff,
+    OperationalDimension,
     StoreDayObservation,
     build_store_timeseries,
     forecast_stores,
+    prediction_identity,
+    resolve_operational_dimension,
 )
 from modules.forecastops.infrastructure.forecast_engines import create_forecast_engine
 from modules.forecastops.infrastructure.repositories import (
@@ -117,7 +120,7 @@ class ForecastOpsService:
         policy_repository: DecisionPolicyRepository | None = None,
     ) -> ForecastOpsResult:
         from datetime import UTC
-        from uuid import NAMESPACE_URL, uuid4, uuid5
+        from uuid import uuid4
 
         from shared.domain import ForecastOutput as CanonicalForecastOutput
         from shared.domain import Prediction, PredictionRun
@@ -186,23 +189,45 @@ class ForecastOpsService:
         saved_forecasts = tuple(self.repository.save_forecast(forecast) for forecast in forecasts)
 
         if saved_forecasts:
-            feature_snapshots = [
-                datetime.combine(
-                    max(item.observations, key=lambda value: value.business_date).business_date
-                    + timedelta(days=1),
-                    time.min,
-                    tzinfo=UTC,
-                )
-                for item in normalized_inputs
-                if item.observations
-            ]
+            feature_snapshots: list[datetime] = []
+            for item in normalized_inputs:
+                if item.observations:
+                    feature_snapshots.append(
+                        datetime.combine(
+                            max(item.observations, key=lambda value: value.business_date).business_date
+                            + timedelta(days=1),
+                            time.min,
+                            tzinfo=UTC,
+                        )
+                    )
+                elif item.operational_events:
+                    eligible_dates = [
+                        event.business_date
+                        for event in item.operational_events
+                        if event.business_date <= origin.date()
+                    ]
+                    if eligible_dates:
+                        candidate_snapshot = datetime.combine(
+                            max(eligible_dates) + timedelta(days=1),
+                            time.min,
+                            tzinfo=UTC,
+                        )
+                        feature_snapshots.append(min(candidate_snapshot, origin))
             feature_snapshot_time = max(feature_snapshots, default=origin)
             selected_horizons = sorted(
                 {f"w{item.horizon_days // 7}" for item in normalized_inputs}
             )
+            run_model_version_id = next(
+                (
+                    forecast.model_version
+                    for forecast in saved_forecasts
+                    if forecast.target_metric == OperationalDimension.REVENUE.value
+                ),
+                saved_forecasts[0].model_version,
+            )
             run = PredictionRun(
                 prediction_run_id=run_id,
-                model_version_id=saved_forecasts[0].model_version,
+                model_version_id=run_model_version_id,
                 feature_snapshot_time=feature_snapshot_time,
                 prediction_origin_time=origin,
                 prediction_horizon=",".join(selected_horizons),
@@ -211,6 +236,11 @@ class ForecastOpsService:
             self.repository.save_prediction_run(tenant_id, run)
 
             for f in saved_forecasts:
+                spec = resolve_operational_dimension(f.target_metric)
+                if spec is None or spec.dimension.value != f.target_metric:
+                    raise ForecastOpsError(
+                        f"Unsupported operational dimension '{f.target_metric}'"
+                    )
                 canonical_forecast = CanonicalForecastOutput(
                     forecast_output_id=f.forecast_output_id,
                     store_id=f.store_id,
@@ -227,18 +257,20 @@ class ForecastOpsService:
                 self.repository.save_canonical_forecast(tenant_id, canonical_forecast)
 
                 pred = Prediction(
-                    prediction_id=(
-                        "prediction-"
-                        f"{uuid5(NAMESPACE_URL, f'{run_id}:{f.store_id}:w{f.horizon_days // 7}')}"
+                    prediction_id=prediction_identity(
+                        run_id,
+                        f.store_id,
+                        f.horizon_days // 7,
+                        f.target_metric,
                     ),
                     prediction_run_id=run_id,
                     entity_type="store",
                     entity_id=f.store_id,
-                    target_name="revenue",
+                    target_name=f.target_metric,
                     p10_value=f.p10,
                     p50_value=f.p50,
                     p90_value=f.p90,
-                    unit="TWD",
+                    unit=spec.unit,
                     explanation_json={
                         "engine_name": f.engine_name,
                         "model_name": f.model_name,

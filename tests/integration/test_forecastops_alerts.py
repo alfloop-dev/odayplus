@@ -809,3 +809,221 @@ def test_dimension_event_producers_reject_cross_tenant_and_cross_store_events() 
             policy_repository=policy_repo,
         )
 
+
+def test_equipment_downtime_staleness_override_matches_between_event_and_policy_paths() -> None:
+    from datetime import timedelta
+
+    from modules.forecastops.domain.forecasting import (
+        EquipmentDowntimeEvent,
+        ForecastBand,
+        ForecastOutput,
+        evaluate_equipment_downtime_events,
+        evaluate_forecast_alert_policy,
+    )
+
+    policy_repo = _policy_repository()
+    policy = default_forecast_alert_policy(TENANT_ID)
+    as_of = datetime(2026, 10, 15, 10, 0, tzinfo=UTC)
+    two_days_old = as_of.date() - timedelta(days=2)
+
+    event_alert, _handoff = evaluate_equipment_downtime_events(
+        tenant_id=TENANT_ID,
+        store_id="store-eq-stale-2d",
+        events=[
+            EquipmentDowntimeEvent(
+                "ev-eq-2d", TENANT_ID, "store-eq-stale-2d", two_days_old,
+                "M-1", 250.0, 1000.0, fault_code="E-502", source_snapshot_ids=("sim-eq-2d",),
+            )
+        ],
+        as_of=as_of,
+        policy_repository=policy_repo,
+    )
+    band = ForecastBand(p10=0.25, p50=0.25, p90=0.25)
+    direct_output = ForecastOutput(
+        forecast_output_id="out-eq-2d",
+        tenant_id=TENANT_ID,
+        store_id="store-eq-stale-2d",
+        prediction_run_id="run-eq-2d",
+        horizon_days=28,
+        target_metric="equipment_downtime",
+        p10=0.25, p50=0.25, p90=0.25,
+        w4=band, w8=band, w12=band, w24=band,
+        trajectory_class="plateau",
+        turning_point_probability=0.0,
+        sitescore_gap_ratio=0.25,
+        actual_revenue=250.0,
+        sitescore_baseline_p50=1000.0,
+        model_version="operational-event-producer-equipment_downtime-v1",
+        feature_version="v1",
+        policy_version=policy.policy_label,
+        prediction_origin_time=as_of,
+        scored_at=as_of,
+        data_staleness_days=2,
+        observation_count=1,
+        metric_numerator=250.0,
+        metric_denominator=1000.0,
+        metric_value=0.25,
+    )
+    direct_eval = evaluate_forecast_alert_policy(policy, direct_output)
+    assert event_alert.alert_level is AlertLevel.ORANGE
+    assert event_alert.alert_reason_code == "data_quality_stale"
+    assert event_alert.evidence_json["data_quality_guard"] == {
+        "max_staleness_days": 1,
+        "staleness_days": 2,
+        "violated": True,
+        "on_violation": "SUPPRESS_HIGH_CONFIDENCE",
+    }
+    assert direct_eval.alert_level is event_alert.alert_level
+    assert direct_eval.alert_reason_code == event_alert.alert_reason_code
+    assert direct_eval.quality_guard == event_alert.evidence_json["data_quality_guard"]
+
+
+def test_same_batch_four_dimensions_persist_isolated_predictions_in_durable_repo(tmp_path) -> None:
+    from datetime import timedelta
+
+    from modules.forecastops.domain.forecasting import (
+        CustomerServiceTopicEvent,
+        EquipmentDowntimeEvent,
+        UnitCostEvent,
+    )
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.repositories import DurableForecastOpsRepository
+
+    engine = SqliteEngine(tmp_path / "four-dim-durable.sqlite")
+    try:
+        repo = DurableForecastOpsRepository(SqliteDocumentStore(engine))
+        service = ForecastOpsService(
+            repository=repo,
+            runtime_mode="local",
+            policy_repository=_policy_repository(),
+        )
+        as_of = datetime(2026, 10, 15, 0, 0, tzinfo=UTC)
+        store_id = "store-4d-durable"
+        run_id = "run-4d-durable"
+        result = service.forecast(
+            [
+                ForecastInput(
+                    tenant_id=TENANT_ID,
+                    store_id=store_id,
+                    target_metric="revenue",
+                    prediction_origin_time=as_of,
+                    observations=(
+                        StoreDayObservation(
+                            store_id=store_id,
+                            business_date=(as_of - timedelta(days=1)).date(),
+                            actual_revenue=60_000.0,
+                            site_score_baseline_p50=100_000.0,
+                            source_snapshot_ids=("sim-rev",),
+                        ),
+                    ),
+                ),
+                ForecastInput(
+                    tenant_id=TENANT_ID,
+                    store_id=store_id,
+                    target_metric="unit_cost",
+                    prediction_origin_time=as_of,
+                    operational_events=(
+                        UnitCostEvent("uc-d1", TENANT_ID, store_id, (as_of - timedelta(days=1)).date(), 1500.0, 100.0, 10.0, ("sim-uc",)),
+                    ),
+                ),
+                ForecastInput(
+                    tenant_id=TENANT_ID,
+                    store_id=store_id,
+                    target_metric="cs_topic",
+                    prediction_origin_time=as_of,
+                    operational_events=(
+                        CustomerServiceTopicEvent("cs-d1", TENANT_ID, store_id, (as_of - timedelta(days=1)).date(), "refund", 25, 100, ("sim-cs",)),
+                    ),
+                ),
+                ForecastInput(
+                    tenant_id=TENANT_ID,
+                    store_id=store_id,
+                    target_metric="equipment_downtime",
+                    prediction_origin_time=as_of,
+                    operational_events=(
+                        EquipmentDowntimeEvent("eq-d1", TENANT_ID, store_id, (as_of - timedelta(days=1)).date(), "M-1", 250.0, 1000.0, source_snapshot_ids=("sim-eq",)),
+                    ),
+                ),
+            ],
+            prediction_origin_time=as_of,
+            prediction_run_id=run_id,
+            scored_at=as_of,
+        )
+        assert len(result.forecasts) == 4
+        preds = repo.get_predictions(TENANT_ID, run_id)
+        assert len(preds) == 4
+        assert {(p.target_name, p.unit) for p in preds} == {
+            ("revenue", "TWD"),
+            ("unit_cost", "TWD/unit"),
+            ("cs_topic", "ratio"),
+            ("equipment_downtime", "ratio"),
+        }
+    finally:
+        engine.close()
+
+
+def test_worker_handle_forecast_rejects_cross_tenant_and_cross_store_operational_events() -> None:
+    from types import SimpleNamespace
+
+    from apps.worker.oday_worker.handlers import handle_forecast
+    from shared.jobs.queue import JobRecord
+
+    repo = InMemoryForecastOpsRepository()
+    persistence = SimpleNamespace(
+        forecastops_repository=repo,
+        forecastops_policy_repository=_policy_repository(),
+    )
+    with pytest.raises(ForecastOpsError, match="tenant"):
+        handle_forecast(
+            JobRecord(
+                job_id="bad-tenant-ev",
+                job_type="forecast",
+                payload={
+                    "store_id": "store-1",
+                    "tenant_id": TENANT_ID,
+                    "unit_cost_events": [
+                        {
+                            "event_id": "e-bad-tenant",
+                            "tenant_id": "other-tenant",
+                            "store_id": "store-1",
+                            "business_date": "2026-10-14",
+                            "total_cost": 100.0,
+                            "service_units": 10.0,
+                            "baseline_unit_cost": 8.0,
+                        }
+                    ],
+                },
+                correlation_id="corr-bad-tenant",
+                created_at=datetime(2026, 10, 15, tzinfo=UTC),
+            ),
+            persistence,
+        )
+    with pytest.raises(ForecastOpsError, match="store"):
+        handle_forecast(
+            JobRecord(
+                job_id="bad-store-ev",
+                job_type="forecast",
+                payload={
+                    "store_id": "store-1",
+                    "tenant_id": TENANT_ID,
+                    "operational_events": {
+                        "cs_topic": [
+                            {
+                                "event_id": "e-bad-store",
+                                "tenant_id": TENANT_ID,
+                                "store_id": "other-store",
+                                "business_date": "2026-10-14",
+                                "topic": "refund",
+                                "topic_case_count": 5,
+                                "total_service_orders": 100,
+                            }
+                        ]
+                    },
+                },
+                correlation_id="corr-bad-store",
+                created_at=datetime(2026, 10, 15, tzinfo=UTC),
+            ),
+            persistence,
+        )
+

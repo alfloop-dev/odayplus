@@ -193,7 +193,13 @@ export type OperationalDimensionDefinition = {
   lightDimension: StoreOpsLightDimension;
   label: string;
   unit: string;
+  metricKind?: "deviation" | "ratio";
+  numeratorLabel?: string;
+  numeratorUnit?: string;
   denominatorLabel: string;
+  denominatorUnit?: string;
+  metricValueLabel?: string;
+  formulaLabel?: string;
   window: string;
   operator: "<=" | ">=";
   source: string;

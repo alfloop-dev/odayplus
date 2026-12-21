@@ -21,13 +21,22 @@ const percent = (value: number) => Number.isFinite(value * 100) ? `${amount(valu
 /** Four actual horizon observations; no daily interpolation or invented series. */
 function ForecastBandChart({ forecast }: { forecast: RecordedForecast }) {
   const spec = operationalDimensionSpec(forecast.targetMetric);
-  const actualLegend = spec ? `${spec.actualLabel}記錄值` : "實際營收記錄值";
+  const isRatioMetric = spec?.metricKind === "ratio";
+  const observedValue = isRatioMetric
+    ? (forecast.metricValue ?? forecast.siteScoreGapRatio)
+    : (forecast.metricNumerator ?? forecast.actualRevenue);
+  const baselineValue = isRatioMetric
+    ? null
+    : (forecast.metricDenominator ?? forecast.siteScoreBaselineP50);
+  const actualLegend = isRatioMetric
+    ? `${spec?.metricValueLabel ?? spec?.label ?? "比率"}記錄值`
+    : spec ? `${spec.actualLabel}記錄值` : "實際營收記錄值";
   const baselineLegend = spec?.baselineLabel ?? "SiteScore P50 基準";
   // Reuse the original forecast chart dimensions and inherited shell tokens.
   const width = 540, height = 140, paddingX = 40, paddingY = 20;
   const values = forecast.bands.flatMap(row => [row.p10, row.p50, row.p90]);
-  values.push(forecast.actualRevenue);
-  if (forecast.siteScoreBaselineP50 !== null) values.push(forecast.siteScoreBaselineP50);
+  values.push(observedValue);
+  if (baselineValue !== null) values.push(baselineValue);
   // Normalize visual coordinates first so finite extreme values do not
   // overflow max-min. This changes no displayed or exported value.
   const scale = Math.max(...values.map(Math.abs)) || 1;
@@ -39,9 +48,9 @@ function ForecastBandChart({ forecast }: { forecast: RecordedForecast }) {
     <svg width="100%" height={height} viewBox={`0 0 ${width} ${height}`} role="img"
       aria-label="四個預測週期的 P10 至 P90 區間與 P50；完整數值見下方資料表">
       <line x1={paddingX} x2={width - paddingX} y1={height - paddingY} y2={height - paddingY} stroke="var(--operator-border)" />
-      <line x1={paddingX} x2={width - paddingX} y1={y(forecast.actualRevenue)} y2={y(forecast.actualRevenue)} stroke="var(--tone-success)" />
-      {forecast.siteScoreBaselineP50 !== null ? <line x1={paddingX} x2={width - paddingX}
-        y1={y(forecast.siteScoreBaselineP50)} y2={y(forecast.siteScoreBaselineP50)}
+      <line x1={paddingX} x2={width - paddingX} y1={y(observedValue)} y2={y(observedValue)} stroke="var(--tone-success)" />
+      {baselineValue !== null ? <line x1={paddingX} x2={width - paddingX}
+        y1={y(baselineValue)} y2={y(baselineValue)}
         stroke="var(--tone-accent)" strokeDasharray="4,4" /> : null}
       {forecast.bands.map((band, index) => <g key={band.horizonWeeks}>
         <title>{`${band.horizonWeeks} 週：P10 ${band.p10}、P50 ${band.p50}、P90 ${band.p90}`}</title>
@@ -55,7 +64,7 @@ function ForecastBandChart({ forecast }: { forecast: RecordedForecast }) {
     <div className={styles.chartLegend}>
       <span className={styles.legendItem}><i style={{ background: "var(--tone-info)" }} />P10–P90 區間／P50 點</span>
       <span className={styles.legendItem}><i style={{ background: "var(--tone-success)" }} />{actualLegend}</span>
-      {forecast.siteScoreBaselineP50 !== null ? <span className={styles.legendItem}><i style={{ background: "var(--tone-accent)" }} />{baselineLegend}</span> : null}
+      {baselineValue !== null ? <span className={styles.legendItem}><i style={{ background: "var(--tone-accent)" }} />{baselineLegend}</span> : null}
     </div>
   </>;
 }
@@ -146,14 +155,17 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
   const forecast = result?.state === "ready" ? result.forecast : null;
   const spec = forecast ? operationalDimensionSpec(forecast.targetMetric) : null;
   const heading = spec && spec.key !== "revenue"
-    ? `門市${spec.label}預測 · 4／8／12／24 週`
+    ? (forecast?.modelBinding ? `門市${spec.label}預測 · 4／8／12／24 週` : `門市${spec.label}指標觀測`)
     : "門市營收預測 · 4／8／12／24 週";
   const unit = spec?.unit ?? "TWD";
-  const actualLabel = spec?.actualLabel ?? "實際營收";
-  const baselineLabel = spec?.baselineLabel ?? "SiteScore P50 基準";
   const tableSummary = spec && spec.key !== "revenue"
-    ? `四個原始預測週期的 P10／P50／P90（${unit}），非每日序列`
+    ? `四個原始週期的 P10／P50／P90（${unit}），非每日序列`
     : "四個原始預測週期的 P10／P50／P90（TWD），非每日營收序列";
+  const numerator = forecast ? (forecast.metricNumerator ?? forecast.actualRevenue) : 0;
+  const denominator = forecast ? (forecast.metricDenominator ?? forecast.siteScoreBaselineP50) : null;
+  const metricVal = forecast ? (forecast.metricValue ?? forecast.siteScoreGapRatio) : 0;
+  const dataProvenance = forecast?.dataProvenance ?? forecast?.producerBinding?.dataProvenance ?? "未提供";
+  const sourceEventIds = forecast?.sourceEventIds ?? forecast?.producerBinding?.sourceEventIds ?? [];
   const columns: TableColumnSpec<ForecastBand>[] = [
     { id: "horizon", header: "預測週期", render: row => `${row.horizonWeeks} 週` },
     { id: "p10", header: "P10", render: row => amount(row.p10), align: "end" },
@@ -191,8 +203,16 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
         <p role="status">{result.state === "error" ? result.message : "此事件尚無可核對的預測資料；原事件工作流程仍可使用。"}</p>
         <Button size="sm" onClick={() => setRetry(value => value + 1)}>重新讀取預測</Button>
       </> : <>
-        <p>{actualLabel}：{amount(forecast.actualRevenue)}；{baselineLabel}：{amount(forecast.siteScoreBaselineP50)}（{unit}）。</p>
-        <p>軌跡：{forecast.trajectoryClass}；相對基準差距：{percent(forecast.siteScoreGapRatio)}；轉折機率：{percent(forecast.turningPointProbability)}。</p>
+        {spec?.metricKind === "ratio" ? <>
+          <p>{spec.metricValueLabel}：{percent(metricVal)}（{spec.numeratorLabel}：{amount(numerator)} {spec.numeratorUnit} ／ {spec.denominatorLabel}：{amount(denominator)} {spec.denominatorUnit}）。</p>
+          <p>計算方式：{spec.formulaLabel}；來源型態：{dataProvenance}{forecast.modelBinding === null ? "（未訓練模型）" : ""}。</p>
+        </> : spec?.key === "unit_cost" ? <>
+          <p>實際單位費用：{amount(numerator)} {unit}；基準單位費用：{amount(denominator)} {unit}。</p>
+          <p>相對基準偏離：{percent(metricVal)}；計算方式：{spec.formulaLabel}{forecast.modelBinding !== null ? `；軌跡：${forecast.trajectoryClass}；轉折機率：${percent(forecast.turningPointProbability)}` : `；來源型態：${dataProvenance}（未訓練模型）`}。</p>
+        </> : <>
+          <p>實際營收：{amount(forecast.actualRevenue)}；SiteScore P50 基準：{amount(forecast.siteScoreBaselineP50)}（{unit}）。</p>
+          <p>軌跡：{forecast.trajectoryClass}；相對基準差距：{percent(forecast.siteScoreGapRatio)}；轉折機率：{percent(forecast.turningPointProbability)}。</p>
+        </>}
         {spec ? <p role="status">營運維度：{spec.label}（{spec.key}）；單位：{spec.unit}；觀測窗：{spec.window}；分母：{spec.denominatorLabel}。</p> : null}
         <p role="status">資料品質：{forecast.dataQualityScore ?? "未提供"}；來源距預測日：{forecast.dataStalenessDays === null ? "未提供" : `${forecast.dataStalenessDays} 天`}。</p>
         <ForecastBandChart forecast={forecast} />
@@ -210,11 +230,19 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
             <dt>預測執行</dt><dd>{forecast.predictionRunId}</dd>
             <dt>輸出／版本</dt><dd>{forecast.forecastOutputId}／{forecast.forecastVersion}</dd>
             <dt>預測起點</dt><dd>{forecast.predictionOriginTime}</dd><dt>評分時間</dt><dd>{forecast.scoredAt}</dd>
-            <dt>模型</dt><dd>{forecast.modelBinding.model_name}／{forecast.modelBinding.model_version}／{forecast.modelBinding.model_id}</dd>
-            <dt>執行引擎／登錄版本</dt><dd>{forecast.modelBinding.model_engine}／{forecast.modelBinding.registry_version ?? "未提供"}</dd>
-            <dt>執行時模型階段</dt><dd>{forecast.modelBinding.model_stage}</dd>
-            <dt>模型檔 SHA256</dt><dd>{forecast.modelBinding.artifact_sha256}</dd>
-            <dt>資料集／特徵 schema／標籤版本</dt><dd>{forecast.modelBinding.dataset_snapshot_id}／{forecast.modelBinding.feature_schema_version}／{forecast.modelBinding.label_version}</dd>
+            {forecast.modelBinding !== null ? <>
+              <dt>模型</dt><dd>{forecast.modelBinding.model_name}／{forecast.modelBinding.model_version}／{forecast.modelBinding.model_id}</dd>
+              <dt>執行引擎／登錄版本</dt><dd>{forecast.modelBinding.model_engine}／{forecast.modelBinding.registry_version ?? "未提供"}</dd>
+              <dt>執行時模型階段</dt><dd>{forecast.modelBinding.model_stage}</dd>
+              <dt>模型檔 SHA256</dt><dd>{forecast.modelBinding.artifact_sha256}</dd>
+              <dt>資料集／特徵 schema／標籤版本</dt><dd>{forecast.modelBinding.dataset_snapshot_id}／{forecast.modelBinding.feature_schema_version}／{forecast.modelBinding.label_version}</dd>
+            </> : forecast.producerBinding ? <>
+              <dt>計算來源</dt><dd>{forecast.producerBinding.producerKind}（{forecast.producerBinding.engine}）</dd>
+              <dt>產生器／版本</dt><dd>{forecast.producerBinding.producerName}／{forecast.producerBinding.producerVersion}</dd>
+              <dt>資料來源型態</dt><dd>{dataProvenance}</dd>
+              <dt>模型訓練狀態</dt><dd>未訓練模型（規則計算）</dd>
+              <dt>原始事件</dt><dd>{sourceEventIds.join("、")}</dd>
+            </> : null}
             <dt>特徵版本</dt><dd>{forecast.featureVersion}</dd>
             <dt>告警政策</dt><dd>{forecast.policy.id}／{forecast.policy.version}／{forecast.policy.versionId}</dd>
             <dt>來源快照</dt><dd>{forecast.sourceSnapshotIds.join("、")}</dd>

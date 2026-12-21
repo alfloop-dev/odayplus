@@ -266,6 +266,40 @@ function issueForecastLightDimension(candidate: Issue): StoreOpsLightDimension |
   return spec ? spec.lightDimension : null;
 }
 
+type IssueQuickCategory = "equipment" | "voice" | "revenue" | "cost";
+
+function classifyIssueQuickCategory(
+  candidate: Issue,
+  activeEvidence: EvidenceItem[],
+): IssueQuickCategory | null {
+  if (candidate.source === "forecastOps") {
+    const forecastDim = issueForecastLightDimension(candidate);
+    if (forecastDim === "operations") return "equipment";
+    if (forecastDim === "staffing") return "voice";
+    if (forecastDim === "margin") return "cost";
+    return "revenue";
+  }
+  if (candidate.source === "iot") return "equipment";
+  if (
+    candidate.source === "googleReview" ||
+    candidate.source === "csCase" ||
+    candidate.source === "camera" ||
+    candidate.source === "cleaning"
+  ) {
+    return "voice";
+  }
+  if (candidate.source === "payment") return "revenue";
+  const kinds = new Set(
+    activeEvidence
+      .filter((item) => item.issueId === candidate.id)
+      .map((item) => item.kind),
+  );
+  if (kinds.has("iot")) return "equipment";
+  if (kinds.has("googleReview") || kinds.has("csCase")) return "voice";
+  if (kinds.has("payment") || kinds.has("forecastOps")) return "revenue";
+  return null;
+}
+
 function hasAvailableHealthSlot(value: unknown): value is StoreHealthSlotAvailability {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const slot = value as Record<string, unknown>;
@@ -943,27 +977,13 @@ export function DesignStoreOpsWorkspace({
     }
     if (activeQuickFilter === "equipment" || activeQuickFilter === "voice"
       || activeQuickFilter === "revenue" || activeQuickFilter === "cost") {
-      const marginRedStoreIds = new Set(
-        activeStores.filter((store) => store.lights.margin === "red").map((store) => store.id),
+      result = result.filter(
+        (candidate) => classifyIssueQuickCategory(candidate, activeEvidence) === activeQuickFilter,
       );
-      result = result.filter((candidate) => {
-        const forecastDim = issueForecastLightDimension(candidate);
-        if (activeQuickFilter === "equipment") {
-          return candidate.source === "iot" || forecastDim === "operations";
-        }
-        if (activeQuickFilter === "voice") {
-          return candidate.source === "googleReview" || candidate.source === "csCase"
-            || forecastDim === "staffing";
-        }
-        if (activeQuickFilter === "revenue") {
-          return candidate.source === "payment"
-            || candidate.source === "forecastOps" && (forecastDim === null || forecastDim === "demand");
-        }
-        return forecastDim === "margin" || marginRedStoreIds.has(candidate.storeId);
-      });
     }
     return result;
   }, [
+    activeEvidence,
     activeQuickFilter,
     activeStores,
     apiState,
@@ -1129,48 +1149,9 @@ export function DesignStoreOpsWorkspace({
       cost: 0,
     };
     issueSource.forEach((candidate) => {
-      const forecastDim = issueForecastLightDimension(candidate);
-      if (forecastDim === "operations") {
-        counts.equipment += 1;
-        return;
-      }
-      if (forecastDim === "staffing") {
-        counts.voice += 1;
-        return;
-      }
-      if (forecastDim === "margin") {
-        counts.cost += 1;
-        return;
-      }
-      if (forecastDim === "demand") {
-        counts.revenue += 1;
-        return;
-      }
-      const kinds = new Set(
-        activeEvidence
-          .filter((item) => item.issueId === candidate.id)
-          .map((item) => item.kind),
-      );
-      if (candidate.source === "iot" || kinds.has("iot")) {
-        counts.equipment += 1;
-      } else if (
-        candidate.source === "googleReview" ||
-        candidate.source === "csCase" ||
-        candidate.source === "camera" ||
-        candidate.source === "cleaning" ||
-        kinds.has("googleReview") ||
-        kinds.has("csCase")
-      ) {
-        counts.voice += 1;
-      } else if (
-        candidate.source === "payment" ||
-        candidate.source === "forecastOps" ||
-        kinds.has("payment") ||
-        kinds.has("forecastOps")
-      ) {
-        counts.revenue += 1;
-      } else {
-        counts.cost += 1;
+      const category = classifyIssueQuickCategory(candidate, activeEvidence);
+      if (category !== null) {
+        counts[category] += 1;
       }
     });
     const total = Math.max(issueSource.length, 1);

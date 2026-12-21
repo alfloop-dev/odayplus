@@ -24,6 +24,7 @@ from modules.forecastops.domain.forecasting import (
     LIGHT_DIMENSION_SPECS,
     alert_is_unknown_observation,
     resolve_alert_dimension,
+    resolve_operational_dimension,
 )
 from modules.opsboard.domain.store_ops_reviews import (
     WORKFLOW_RECORD_TYPES,
@@ -1673,6 +1674,9 @@ class StoreOpsService:
             if normalized_light and normalized_light_status:
                 if store.get("lights", {}).get(normalized_light) != normalized_light_status:
                     continue
+                issue_dim = _issue_light_dimension(issue)
+                if issue_dim is not None and issue_dim != normalized_light:
+                    continue
             if normalized_query:
                 haystack = " ".join(
                     [
@@ -1895,6 +1899,29 @@ def _sorted_audit_events(state: Mapping[str, Any]) -> list[dict[str, Any]]:
     )
 
 
+def _issue_light_dimension(issue: Mapping[str, Any]) -> str | None:
+    source_ref = issue.get("sourceRef")
+    if isinstance(source_ref, Mapping):
+        light_dim = source_ref.get("lightDimension")
+        if isinstance(light_dim, str) and light_dim in _LIGHT_DIMENSIONS:
+            return light_dim
+        dim_key = source_ref.get("dimension")
+        if isinstance(dim_key, str) and dim_key.strip():
+            spec = resolve_operational_dimension(dim_key)
+            if spec is not None:
+                return spec.light_dimension
+        if issue.get("source") == "forecastOps" and source_ref.get("kind") == "forecastops.alert":
+            return "demand"
+    source = issue.get("source")
+    if source == "iot":
+        return "operations"
+    if source in {"csCase", "googleReview"}:
+        return "staffing"
+    if source == "payment":
+        return "demand"
+    return None
+
+
 def _four_light_summary(
     *,
     stores: Iterable[Mapping[str, Any]],
@@ -1916,7 +1943,12 @@ def _four_light_summary(
                 unavailable_count += 1
                 continue
             counts[light_status] += 1
-            issue_counts[light_status] += len(issues_by_store.get(str(store.get("id")), []))
+            store_issues = issues_by_store.get(str(store.get("id")), [])
+            issue_counts[light_status] += sum(
+                1
+                for issue in store_issues
+                if _issue_light_dimension(issue) in {dimension, None}
+            )
         spec = LIGHT_DIMENSION_SPECS[dimension]
         summary.append(
             {
