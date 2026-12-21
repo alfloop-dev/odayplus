@@ -112,6 +112,7 @@ DEFAULT_RELEASE_LEASE_SECONDS = 300.0
 # Roles that may carry a release approval, mirroring the approval-document
 # contract enforced by ``product_ops/modeling/contracts.require_approval_document``.
 _GOVERNANCE_APPROVAL_ROLES = frozenset({"model-review-board", "model-risk-owner"})
+_SHADOW_AUTOMATED_APPROVAL_ROLE = "automated-validation-gate"
 
 _BACKTEST_RECEIPT_EVENT_TYPE = "learninghub.backtest_receipt.v1"
 
@@ -416,6 +417,40 @@ class LearningHubService:
         )
         return self.repository.save_validation_run(validation_run)
 
+    @staticmethod
+    def _assert_validation_binding(
+        *,
+        model_version: ModelVersion,
+        model_card: ModelCard,
+        validation_run: ValidationRun,
+    ) -> None:
+        if model_card.model_name != model_version.model_name:
+            raise LearningHubError(
+                f"model card model name {model_card.model_name!r} does not match "
+                f"model version {model_version.model_name!r}"
+            )
+        if model_card.model_version != model_version.version:
+            raise LearningHubError(
+                f"model card version {model_card.model_version!r} does not match "
+                f"model version {model_version.version!r}"
+            )
+        if model_card.dataset_snapshot_id != model_version.dataset_snapshot_id:
+            raise LearningHubError("model card dataset does not match model version")
+        if model_card.validation_run_id != validation_run.validation_run_id:
+            raise LearningHubError("model card validation run does not match")
+        if validation_run.model_name != model_version.model_name:
+            raise LearningHubError(
+                f"validation run model name {validation_run.model_name!r} does not match "
+                f"model version {model_version.model_name!r}"
+            )
+        if validation_run.model_version != model_version.version:
+            raise LearningHubError(
+                f"validation run version {validation_run.model_version!r} does not match "
+                f"model version {model_version.version!r}"
+            )
+        if validation_run.dataset_snapshot_id != model_version.dataset_snapshot_id:
+            raise LearningHubError("validation run dataset does not match model version")
+
     def register_model_version(
         self,
         *,
@@ -425,12 +460,11 @@ class LearningHubService:
     ) -> ModelVersion:
         if self.production_required:
             self.registry.validate_production_model_version(model_version)
-        if validation_run.dataset_snapshot_id != model_version.dataset_snapshot_id:
-            raise LearningHubError("validation run dataset does not match model version")
-        if model_card.validation_run_id != validation_run.validation_run_id:
-            raise LearningHubError("model card validation run does not match")
-        if model_card.dataset_snapshot_id != model_version.dataset_snapshot_id:
-            raise LearningHubError("model card dataset does not match model version")
+        self._assert_validation_binding(
+            model_version=model_version,
+            model_card=model_card,
+            validation_run=validation_run,
+        )
         self.repository.save_validation_run(validation_run)
         self.repository.save_model_card(model_card)
 
@@ -748,6 +782,12 @@ class LearningHubService:
             rollback_card = self._require_model_card(model_name, rollback_target)
             if not rollback_card.is_approved:
                 raise LearningHubError("rollback target requires approved model card")
+            rollback_validation = self._require_validation_run(rollback_card.validation_run_id)
+            self._assert_validation_binding(
+                model_version=rollback_version,
+                model_card=rollback_card,
+                validation_run=rollback_validation,
+            )
         else:
             rollback_version = None
 
@@ -2317,8 +2357,14 @@ class LearningHubService:
     ) -> None:
         if not approval_id:
             raise LearningHubError("release requires approval_id")
+        self._assert_validation_binding(
+            model_version=model_version,
+            model_card=model_card,
+            validation_run=validation_run,
+        )
         self._assert_release_authority(
             model_card=model_card,
+            release_type=release_type,
             requested_by=requested_by,
             approved_by=approved_by,
         )
@@ -2420,6 +2466,7 @@ class LearningHubService:
     def _assert_release_authority(
         *,
         model_card: ModelCard,
+        release_type: ReleaseType = ReleaseType.FULL,
         requested_by: str,
         approved_by: str,
     ) -> None:
@@ -2428,8 +2475,10 @@ class LearningHubService:
         ``requested_by`` is the authenticated caller (the API layer refuses to
         take it from the request body) and ``approved_by`` must name an approver
         already recorded on the model card in a governance role. Self-review is
-        rejected, so a single identity can never both request and approve a
-        production release.
+        rejected for human governance roles and all Tier 2 releases
+        (CANARY/FULL/ROLLBACK). SHADOW releases additionally allow the
+        ``automated-validation-gate`` role, mirroring
+        ``models.model_ready.contracts.require_approval_document``.
         """
 
         requester = str(requested_by or "").strip()
@@ -2438,12 +2487,35 @@ class LearningHubService:
             raise LearningHubError("release requires an authenticated requested_by actor")
         if not approver:
             raise LearningHubError("release requires an approved_by actor")
-        if requester == approver:
-            raise LearningHubError("model release self-review is prohibited")
         approvals = [
             approval for approval in model_card.approvals if approval.decision == "approved"
         ]
         matching = [approval for approval in approvals if approval.approver == approver]
+        if release_type is ReleaseType.SHADOW:
+            if not matching:
+                if requester == approver:
+                    raise LearningHubError("model release self-review is prohibited")
+                raise LearningHubError(
+                    f"approved_by {approver!r} does not match a recorded model card approval"
+                )
+            has_automated_gate = any(
+                approval.role == _SHADOW_AUTOMATED_APPROVAL_ROLE for approval in matching
+            )
+            has_governance_role = any(
+                approval.role in _GOVERNANCE_APPROVAL_ROLES for approval in matching
+            )
+            if not (has_automated_gate or has_governance_role):
+                raise LearningHubError(
+                    f"model card approval by {approver!r} is not held in a governance role "
+                    + " or ".join(
+                        sorted((*_GOVERNANCE_APPROVAL_ROLES, _SHADOW_AUTOMATED_APPROVAL_ROLE))
+                    )
+                )
+            if not has_automated_gate and requester == approver:
+                raise LearningHubError("model release self-review is prohibited")
+            return
+        if requester == approver:
+            raise LearningHubError("model release self-review is prohibited")
         if not matching:
             raise LearningHubError(
                 f"approved_by {approver!r} does not match a recorded model card approval"

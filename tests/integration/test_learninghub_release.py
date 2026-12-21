@@ -2207,3 +2207,319 @@ def test_monitor_http_real_numeric_zero_and_optional_baseline_keep_trusted_actor
     assert events[0].correlation_id == "corr-monitor-raw-wire"
     assert repository.get_release_decision(decision.release_id) == decision
     assert repository.get_alias(decision.model_name, ModelAlias.PRODUCTION) is None
+
+
+def test_register_model_version_rejects_mismatched_card_and_validation_identity() -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(
+        repository=repository,
+        registry=registry,
+        audit_log=InMemoryAuditLog(),
+    )
+    snapshot = service.register_dataset_snapshot(_rows(), dataset_snapshot_id="shared-snap-reg")
+    other_snapshot = service.register_dataset_snapshot(
+        _rows(), dataset_snapshot_id="other-snap-reg"
+    )
+    thresholds = (MetricThreshold("w4_smape", max_value=0.12),)
+    candidate = _model_version("2.0.0", snapshot.dataset_snapshot_id)
+    valid_run = service.validate_candidate(
+        model_name=candidate.model_name,
+        model_version=candidate.version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        metrics={"w4_smape": 0.10, "p80_coverage": 0.82},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+        thresholds=thresholds,
+    )
+    wrong_model_run = service.validate_candidate(
+        model_name="other_model_name",
+        model_version=candidate.version,
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        metrics={"w4_smape": 0.10, "p80_coverage": 0.82},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+        thresholds=thresholds,
+    )
+    wrong_version_run = service.validate_candidate(
+        model_name=candidate.model_name,
+        model_version="9.9.9",
+        dataset_snapshot_id=snapshot.dataset_snapshot_id,
+        metrics={"w4_smape": 0.10, "p80_coverage": 0.82},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+        thresholds=thresholds,
+    )
+    wrong_snapshot_run = service.validate_candidate(
+        model_name=candidate.model_name,
+        model_version=candidate.version,
+        dataset_snapshot_id=other_snapshot.dataset_snapshot_id,
+        metrics={"w4_smape": 0.10, "p80_coverage": 0.82},
+        baseline_metrics={"w4_smape": 0.15, "p80_coverage": 0.78},
+        thresholds=thresholds,
+    )
+    valid_card = _model_card(
+        candidate.version,
+        snapshot.dataset_snapshot_id,
+        valid_run.validation_run_id,
+    )
+
+    cases = [
+        (
+            replace(valid_card, validation_run_id=wrong_model_run.validation_run_id),
+            wrong_model_run,
+            "validation run model name",
+        ),
+        (
+            replace(valid_card, validation_run_id=wrong_version_run.validation_run_id),
+            wrong_version_run,
+            "validation run version",
+        ),
+        (
+            replace(valid_card, validation_run_id=wrong_snapshot_run.validation_run_id),
+            wrong_snapshot_run,
+            "validation run dataset does not match model version",
+        ),
+        (
+            replace(valid_card, model_name="other_model_name"),
+            valid_run,
+            "model card model name",
+        ),
+        (
+            replace(valid_card, model_version="9.9.9"),
+            valid_run,
+            "model card version",
+        ),
+        (
+            replace(valid_card, dataset_snapshot_id=other_snapshot.dataset_snapshot_id),
+            valid_run,
+            "model card dataset does not match model version",
+        ),
+        (
+            replace(valid_card, validation_run_id="vr-mismatch"),
+            valid_run,
+            "model card validation run does not match",
+        ),
+    ]
+    for bad_card, bad_run, expected_error in cases:
+        with pytest.raises(LearningHubError, match=expected_error):
+            service.register_model_version(
+                model_version=candidate,
+                model_card=bad_card,
+                validation_run=bad_run,
+            )
+        assert repository.get_model_version(candidate.model_name, candidate.version) is None
+        assert repository.get_model_card(candidate.model_name, candidate.version) is None
+
+    client = _release_api_client(repository, registry)
+    response = client.get(
+        f"/learninghub/models/{candidate.model_name}",
+        headers=auth_headers(Role.MODEL_OWNER, subject="ml-owner"),
+    )
+    assert response.status_code == 200
+    assert response.json()["versions"] == []
+
+
+@pytest.mark.parametrize(
+    "release_type",
+    [ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL],
+)
+@pytest.mark.parametrize(
+    "mismatch_kind,error_pattern",
+    [
+        ("validation_model_name", "validation run model name"),
+        ("validation_model_version", "validation run version"),
+        ("validation_snapshot", "validation run dataset does not match model version"),
+        ("card_model_name", "model card model name"),
+        ("card_model_version", "model card version"),
+        ("card_snapshot", "model card dataset does not match model version"),
+    ],
+)
+def test_release_gate_rejects_mismatched_validation_and_card_after_restart(
+    tmp_path,
+    release_type: ReleaseType,
+    mismatch_kind: str,
+    error_pattern: str,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    db_path = tmp_path / "validation-binding.db"
+    engine = SqliteEngine(str(db_path))
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(engine))
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository,
+            registry=registry,
+            audit_log=DurableAuditLog(engine),
+        )
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        v1 = _prepare_candidate(service, "1.0.0")
+        v2 = _prepare_candidate(service, "1.1.0")
+        other_snapshot = service.register_dataset_snapshot(
+            _rows(), dataset_snapshot_id="other-snap-gate"
+        )
+        card_v1 = repository.get_model_card(v1.model_name, v1.version)
+        val_v1 = repository.get_validation_run(card_v1.validation_run_id)
+        val_v2 = repository.get_validation_run(
+            repository.get_model_card(v2.model_name, v2.version).validation_run_id
+        )
+
+        # Put a valid passing validation run on the SAME dataset snapshot under a different model.
+        if mismatch_kind == "validation_model_name":
+            foreign = replace(
+                val_v1,
+                validation_run_id="vr-foreign-model",
+                model_name="other_model_name",
+            )
+            repository.save_validation_run(foreign)
+            repository.save_model_card(
+                replace(card_v1, validation_run_id=foreign.validation_run_id)
+            )
+        elif mismatch_kind == "validation_model_version":
+            repository.save_model_card(
+                replace(card_v1, validation_run_id=val_v2.validation_run_id)
+            )
+        elif mismatch_kind == "validation_snapshot":
+            other_run = replace(
+                val_v1,
+                validation_run_id="vr-other-snapshot",
+                dataset_snapshot_id=other_snapshot.dataset_snapshot_id,
+            )
+            repository.save_validation_run(other_run)
+            repository.save_model_card(
+                replace(card_v1, validation_run_id=other_run.validation_run_id)
+            )
+        elif mismatch_kind == "card_model_name":
+            repository._store.put(
+                repository._CARDS,
+                f"{v1.model_name}:{v1.version}",
+                replace(card_v1, model_name="other_model_name"),
+                group_key=v1.model_name,
+            )
+        elif mismatch_kind == "card_model_version":
+            repository._store.put(
+                repository._CARDS,
+                f"{v1.model_name}:{v1.version}",
+                replace(card_v1, model_version="9.9.9"),
+                group_key=v1.model_name,
+            )
+        elif mismatch_kind == "card_snapshot":
+            repository.save_model_card(
+                replace(card_v1, dataset_snapshot_id=other_snapshot.dataset_snapshot_id)
+            )
+    finally:
+        engine.close()
+
+    reopened = SqliteEngine(str(db_path))
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(reopened))
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository,
+            registry=registry,
+            audit_log=DurableAuditLog(reopened),
+        )
+        with pytest.raises(LearningHubError, match=error_pattern):
+            _request_release(
+                service,
+                model_name=v1.model_name,
+                version=v1.version,
+                release_type=release_type,
+                reason="must reject mismatched validation/card identity",
+                approval_id=f"approval-mismatch-{release_type.value}-{mismatch_kind}",
+                rollback_target=v1.version,
+                monitoring_window="48h",
+                success_criteria=("binding matches",),
+                fail_criteria=("binding mismatch accepted",),
+            )
+        assert repository.get_release_revision(v1.model_name) == 0
+        assert repository.list_release_sagas(v1.model_name) == []
+        for alias in ModelAlias:
+            assert repository.get_alias(v1.model_name, alias) is None
+
+        client = _release_api_client(repository, registry)
+        response = client.get(
+            f"/learninghub/models/{v1.model_name}",
+            headers=auth_headers(Role.MODEL_OWNER, subject="ml-owner"),
+        )
+        assert response.status_code == 200
+        by_version = {item["version"]: item for item in response.json()["versions"]}
+        assert "validation_run" not in by_version[v1.version]
+        assert by_version[v2.version]["validation_run"]["validation_run_id"] == val_v2.validation_run_id
+    finally:
+        reopened.close()
+
+
+def test_request_release_shadow_automated_gate_vs_tier2_governance_boundary() -> None:
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(
+        repository=repository,
+        registry=registry,
+        audit_log=InMemoryAuditLog(),
+    )
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    candidate = _prepare_candidate(service, "1.0.0")
+    card = repository.get_model_card(candidate.model_name, candidate.version)
+    repository.save_model_card(
+        replace(
+            card,
+            approvals=(
+                ModelCardApproval(
+                    approver="ml-owner",
+                    role="automated-validation-gate",
+                ),
+            ),
+        )
+    )
+
+    for prod_type in (ReleaseType.CANARY, ReleaseType.FULL):
+        with pytest.raises(LearningHubError, match="self-review is prohibited"):
+            _request_release(
+                service,
+                model_name=candidate.model_name,
+                version=candidate.version,
+                release_type=prod_type,
+                reason="automated gate must not self-approve prod",
+                approval_id=f"approval-auto-deny-{prod_type.value}",
+                rollback_target=candidate.version,
+                monitoring_window="48h",
+                success_criteria=("ok",),
+                fail_criteria=("fail",),
+                requested_by="ml-owner",
+                approved_by="ml-owner",
+            )
+        with pytest.raises(LearningHubError, match="governance role"):
+            _request_release(
+                service,
+                model_name=candidate.model_name,
+                version=candidate.version,
+                release_type=prod_type,
+                reason="automated gate must not approve prod even with distinct requester",
+                approval_id=f"approval-auto-role-deny-{prod_type.value}",
+                rollback_target=candidate.version,
+                monitoring_window="48h",
+                success_criteria=("ok",),
+                fail_criteria=("fail",),
+                requested_by="other-operator",
+                approved_by="ml-owner",
+            )
+
+    decision = _request_release(
+        service,
+        model_name=candidate.model_name,
+        version=candidate.version,
+        release_type=ReleaseType.SHADOW,
+        reason="tier 1 shadow automated validation gate",
+        approval_id="approval-auto-shadow-ok",
+        rollback_target=None,
+        monitoring_window="24h",
+        success_criteria=("shadow ok",),
+        fail_criteria=("shadow fail",),
+        requested_by="ml-owner",
+        approved_by="ml-owner",
+    )
+    assert decision.release_type is ReleaseType.SHADOW
+    assert repository.get_alias(candidate.model_name, ModelAlias.SHADOW).version == candidate.version

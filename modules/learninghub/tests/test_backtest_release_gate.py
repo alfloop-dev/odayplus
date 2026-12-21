@@ -3929,3 +3929,83 @@ def test_another_connection_between_release_steps_stops_the_alias_switch(
     finally:
         engine_a.close()
         engine_b.close()
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
+def test_passing_backtest_receipt_cannot_bypass_validation_model_or_version_binding(
+    tmp_path: Path, durable: bool
+) -> None:
+    engine = SqliteEngine(str(tmp_path / "backtest-val-bind.db")) if durable else None
+    try:
+        repository = (
+            DurableLearningHubRepository(SqliteDocumentStore(engine))
+            if durable
+            else InMemoryLearningHubRepository()
+        )
+        audit_log = DurableAuditLog(engine) if durable else InMemoryAuditLog()
+        service, repository = _setup_service(repository, audit_log=audit_log)
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        v1 = prepare_candidate(service, "1.0.0")
+        v2 = prepare_candidate(service, "1.1.0")
+        card_v1 = repository.get_model_card(v1.model_name, v1.version)
+        val_v1 = repository.get_validation_run(card_v1.validation_run_id)
+        val_v2_same_snap = replace(
+            val_v1,
+            validation_run_id="vr-v2-same-snapshot",
+            model_version=v2.version,
+        )
+        assert repository.get_backtest_receipt(v1.model_name, v1.version).passed
+
+        # Register path rejects another version's or model's validation run on same snapshot.
+        foreign_val = replace(
+            val_v1,
+            validation_run_id="vr-foreign-backtest",
+            model_name="other_model_name",
+        )
+        for bad_run, expected_error in (
+            (val_v2_same_snap, "validation run version"),
+            (foreign_val, "validation run model name"),
+        ):
+            with pytest.raises(LearningHubError, match=expected_error):
+                service.register_model_version(
+                    model_version=v1,
+                    model_card=replace(card_v1, validation_run_id=bad_run.validation_run_id),
+                    validation_run=bad_run,
+                )
+
+        # Even with a valid passing backtest receipt, release gate rejects mismatched validation run.
+        repository.save_validation_run(val_v2_same_snap)
+        repository.save_validation_run(foreign_val)
+        for bad_run, expected_error in (
+            (val_v2_same_snap, "validation run version"),
+            (foreign_val, "validation run model name"),
+        ):
+            repository.save_model_card(
+                replace(card_v1, validation_run_id=bad_run.validation_run_id)
+            )
+            with pytest.raises(LearningHubError, match=expected_error):
+                _request_release(
+                    service,
+                    model_name=v1.model_name,
+                    version=v1.version,
+                    release_type=ReleaseType.FULL,
+                    reason="mismatched validation run with passing backtest",
+                    approval_id=f"approval-val-bind-{bad_run.validation_run_id}",
+                    rollback_target=v1.version,
+                    monitoring_window="48h",
+                    success_criteria=("ok",),
+                    fail_criteria=("fail",),
+                )
+            assert repository.get_release_revision(v1.model_name) == 0
+            assert repository.get_alias(v1.model_name, ModelAlias.PRODUCTION) is None
+        if durable:
+            reopened = SqliteEngine(str(tmp_path / "backtest-val-bind.db"))
+            try:
+                reopened_repo = DurableLearningHubRepository(SqliteDocumentStore(reopened))
+                assert reopened_repo.get_alias(v1.model_name, ModelAlias.PRODUCTION) is None
+                assert reopened_repo.get_release_revision(v1.model_name) == 0
+            finally:
+                reopened.close()
+    finally:
+        if engine is not None:
+            engine.close()

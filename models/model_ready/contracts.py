@@ -120,6 +120,8 @@ class ModelSpec:
             "feature_snapshot_time",
             "prediction_origin_time",
             "source_snapshot_ids",
+            "data_quality_score",
+            "confidence",
             "is_training_eligible",
         )
         optional_event = (self.event_column,) if self.event_column else ()
