@@ -4608,6 +4608,7 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
             "review_churn_decision_event", "review_churn_supervisor_decision",
             "review_churn_reassigned_at_count", "review_churn_last_reassigned_at",
             "review_churn_previous_owner", "review_churn_epoch_failed_owners",
+            "review_churn_continuation_consumed_at",
             "review_churn_escalated_at", "review_churn_escalated_at_count",
             "review_reopen_count", "last_review_reopen_at", "last_reopened_reason",
             "last_reopen_category", "last_reopened_at", "human_continuation_approval",
@@ -12987,10 +12988,18 @@ class ActivityLogRotationTests(unittest.TestCase):
                 log.touch()
                 self.assertEqual(ai_status.load_logs(include_archives=True), [event] * 12)
                 archives = list((root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob("*.gz"))
-                # When physical rotation order cannot be established, history
-                # is ambiguous; do not invent an order from identical payloads.
+                # Native numeric collision suffixes still prove the order
+                # within one rotator when filesystem mtimes have coarse resolution.
                 for archive in archives:
                     os.utime(archive, ns=(1_000_000_000, 1_000_000_000))
+                self.assertEqual(ai_status.load_logs(include_archives=True), [event] * 12)
+                # Across different rotators an unresolvable time tie is truly
+                # ambiguous; do not invent order from identical payloads.
+                log.write_text(json.dumps(event) + "\n")
+                with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1), mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0):
+                    writer_archive = ai_status.maybe_rotate_activity_log()
+                self.assertIsNotNone(writer_archive)
+                os.utime(writer_archive, ns=(1_000_000_000, 1_000_000_000))
                 with self.assertRaisesRegex(ValueError, "ambiguous.*rotation order"):
                     ai_status.load_logs(include_archives=True)
 

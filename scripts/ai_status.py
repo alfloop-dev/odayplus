@@ -4010,9 +4010,22 @@ def load_logs(*, strict: bool = False, include_archives: bool = False) -> list[d
         # completion order, not filename lexicography or event timestamps,
         # preserves the append order across interleaved rotations.
         archives = sorted(writer_archives | supervisor_archives, key=lambda path: path.stat().st_mtime_ns)
-        stamps = [path.stat().st_mtime_ns for path in archives]
-        if len(stamps) != len(set(stamps)):
-            raise ValueError("ambiguous activity archive rotation order")
+        groups: dict[int, list[Path]] = {}
+        for archive in archives:
+            groups.setdefault(archive.stat().st_mtime_ns, []).append(archive)
+        archives = []
+        for group in groups.values():
+            if len(group) > 1:
+                if any(path in writer_archives for path in group) and any(path in supervisor_archives for path in group):
+                    raise ValueError("ambiguous activity archive rotation order")
+                # Within one rotator, its stamp and numeric collision suffix
+                # prove order even on filesystems with coarse mtime precision.
+                def native_order(path: Path) -> tuple[str, int]:
+                    match = re.fullmatch(r"(.+?)(?:-(\d+))?(?:\.jsonl)?\.gz", path.name)
+                    assert match is not None
+                    return match[1], int(match[2] or 0)
+                group.sort(key=native_order)
+            archives.extend(group)
         retained_tail = False
         for archive in archives:
             with gzip.open(archive, "rt", encoding="utf-8") as handle:
@@ -6620,6 +6633,7 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         "review_churn_last_reassigned_at",
         "review_churn_previous_owner",
         "review_churn_epoch_failed_owners",
+        "review_churn_continuation_consumed_at",
         "review_churn_escalated_at",
         "review_churn_escalated_at_count",
         "review_reopen_count",
