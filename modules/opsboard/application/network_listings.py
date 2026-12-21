@@ -1764,7 +1764,11 @@ class NetworkListingService:
         h3_res_9 = _derive_h3_res_9(latitude, longitude, selected.get("h3Index"))
         manual_override = action == "low_confidence_override" or needs_review
 
-        from modules.listing.domain.models import CandidateSiteDraft, ListingDedupKey, ListingPipelineStatus
+        from modules.listing.domain.models import (
+            CandidateSiteDraft,
+            ListingDedupKey,
+            ListingPipelineStatus,
+        )
         from shared.domain.models import AddressLocation, CandidateSite, Listing
 
         existing_candidate: dict[str, Any] | None = None
