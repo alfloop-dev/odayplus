@@ -41,6 +41,7 @@ from uuid import uuid4
 from modules.netplan.domain.planning import CandidateSiteInput
 from modules.site_economics.application.context_inputs import (
     SiteEconomicsInputError,
+    compute_assumptions_sha256,
     content_sha256,
     select_market_context,
 )
@@ -139,6 +140,21 @@ def _text(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
     return None
+
+
+def _parse_utc_instant(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
 
 
 def _number(value: Any) -> float | None:
@@ -298,6 +314,7 @@ class DecisionEvidence:
     market_context_sha256: str | None
     policy_versions: tuple[tuple[str, str], ...] = ()
     refs: tuple[EvidenceRef, ...] = ()
+    financial_basis: tuple[tuple[str, Any], ...] = ()
 
     @property
     def snapshot_ids(self) -> tuple[str, ...]:
@@ -310,7 +327,7 @@ class DecisionEvidence:
         return None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "manifest_id": self.manifest_id,
             "market_context_id": self.market_context_id,
             "market_context_sha256": self.market_context_sha256,
@@ -318,6 +335,9 @@ class DecisionEvidence:
             "refs": [ref.to_dict() for ref in self.refs],
             "snapshot_ids": list(self.snapshot_ids),
         }
+        if self.financial_basis:
+            payload["financial_basis"] = dict(self.financial_basis)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -601,6 +621,9 @@ class NetPlanEmgiIntegrationService:
 
         self._check_feasibility(feasibility_doc, market_context_id, verdict)
         self._check_economics(economics_doc, market_context_id, verdict)
+        financial_basis = self._check_financial_basis(
+            context, market_context, economics_doc, verdict
+        )
         actual_context_hash = _market_context_digest(context, market_context)
         if actual_context_hash is None or _field(economics_doc, "source_market_context_sha256") != actual_context_hash:
             verdict.downgrade(CandidateAdmission.WITHHELD_PROVENANCE,
@@ -632,6 +655,7 @@ class NetPlanEmgiIntegrationService:
             sitescore_doc=sitescore_doc,
             feasibility_doc=feasibility_doc,
             economics_doc=economics_doc,
+            financial_basis=financial_basis,
         )
         if evidence.policy_version("feasibility_gate") is None:
             verdict.downgrade(
@@ -795,6 +819,157 @@ class NetPlanEmgiIntegrationService:
                 f"Economics decision is unrecognized: {recommendation}.",
             )
 
+    def _check_financial_basis(
+        self,
+        context: Mapping[str, Any],
+        market_context: Any,
+        economics_doc: Any,
+        verdict: _Verdict,
+    ) -> tuple[tuple[str, Any], ...]:
+        """Verify versioned as_of/currency/period/assumption/source bindings without recomputing SiteEconomics."""
+
+        def _ctx_value(name: str) -> Any:
+            if name in context and context[name] is not None:
+                return context[name]
+            root = _as_mapping(market_context)
+            if name in root and root[name] is not None:
+                return root[name]
+            return None
+
+        ctx_as_of_raw = _ctx_value("as_of")
+        ctx_currency_raw = _ctx_value("currency")
+        ctx_period_grain_raw = _ctx_value("period_grain")
+        ctx_period_key_raw = _ctx_value("period_key")
+        ctx_dataset_version = _text(_ctx_value("dataset_version"))
+        ctx_source_version = _text(_ctx_value("source_version"))
+        ctx_product_version = _text(_ctx_value("product_version"))
+        expected_sv = ctx_dataset_version or ctx_source_version or ctx_product_version
+
+        econ_meta = _as_mapping(_field(economics_doc, "metadata"))
+        fb = _as_mapping(econ_meta.get("financial_basis"))
+        if not fb:
+            if (
+                ctx_as_of_raw is not None
+                or ctx_currency_raw is not None
+                or ctx_dataset_version is not None
+                or ctx_source_version is not None
+            ):
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics document is missing versioned financial_basis metadata.",
+                )
+            return ()
+
+        fb_as_of = _parse_utc_instant(fb.get("as_of"))
+        if fb_as_of is None:
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis as_of is missing or invalid.",
+            )
+        elif ctx_as_of_raw is not None:
+            ctx_as_of = _parse_utc_instant(ctx_as_of_raw)
+            if ctx_as_of is None or fb_as_of != ctx_as_of:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis as_of mismatch.",
+                )
+
+        fb_currency = _text(fb.get("currency"))
+        if fb_currency is None:
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis currency is missing.",
+            )
+        elif ctx_currency_raw is not None and fb_currency != _text(ctx_currency_raw):
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis currency mismatch.",
+            )
+
+        fb_period_grain = _text(fb.get("period_grain"))
+        if ctx_period_grain_raw is not None and fb_period_grain != _text(ctx_period_grain_raw):
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis period_grain mismatch.",
+            )
+
+        fb_period_key = _text(fb.get("period_key"))
+        if ctx_period_key_raw is not None and fb_period_key != _text(ctx_period_key_raw):
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis period_key mismatch.",
+            )
+
+        fb_source_version = _text(fb.get("source_version"))
+        if expected_sv is not None and fb_source_version != expected_sv:
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis source_version mismatch.",
+            )
+
+        doc_horizon = _field(economics_doc, "horizon_months")
+        if doc_horizon is not None and fb.get("horizon_months") != doc_horizon:
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis horizon_months mismatch.",
+            )
+
+        fb_assumption_version = _text(fb.get("assumption_version"))
+        if fb_assumption_version is None:
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis assumption_version is missing.",
+            )
+
+        fb_assumptions_sha = _text(fb.get("assumptions_sha256"))
+        if fb_assumptions_sha is None:
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis assumptions_sha256 is missing.",
+            )
+        else:
+            assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
+            discount_rate = _field(economics_doc, "annual_discount_rate")
+            target_format_sha = _text(econ_meta.get("target_format_sha256"))
+            operating_snapshot = _as_mapping(econ_meta.get("operating_parameters_snapshot"))
+            if (
+                assumptions_map
+                and doc_horizon is not None
+                and discount_rate is not None
+                and target_format_sha is not None
+                and operating_snapshot
+                and fb_currency is not None
+            ):
+                try:
+                    expected_hash = compute_assumptions_sha256(
+                        assumptions=dict(assumptions_map),
+                        target_format_sha256=target_format_sha,
+                        operating_parameters_snapshot=dict(operating_snapshot),
+                        horizon_months=int(doc_horizon),
+                        annual_discount_rate=float(discount_rate),
+                        currency=fb_currency,
+                    )
+                except (SiteEconomicsInputError, TypeError, ValueError):
+                    expected_hash = None
+                if expected_hash is None or expected_hash != fb_assumptions_sha:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Economics financial basis assumptions content hash mismatch.",
+                    )
+
+        return (
+            ("as_of", fb_as_of.isoformat() if fb_as_of is not None else fb.get("as_of")),
+            ("currency", fb_currency),
+            ("period_unit", _text(fb.get("period_unit"))),
+            ("period_grain", fb_period_grain),
+            ("period_key", fb_period_key),
+            ("horizon_months", fb.get("horizon_months")),
+            ("lease_term_months", fb.get("lease_term_months")),
+            ("assumption_version", fb_assumption_version),
+            ("assumptions_sha256", fb_assumptions_sha),
+            ("source_version", fb_source_version),
+        )
+
     def _check_sitescore(
         self,
         document: Any,
@@ -896,6 +1071,7 @@ class NetPlanEmgiIntegrationService:
         sitescore_doc: Any,
         feasibility_doc: Any,
         economics_doc: Any,
+        financial_basis: tuple[tuple[str, Any], ...] = (),
     ) -> DecisionEvidence:
         policy_versions: list[tuple[str, str]] = [
             ("netplan_emgi_integration", self.policy.policy_version)
@@ -908,6 +1084,11 @@ class NetPlanEmgiIntegrationService:
         economics_engine = _text(_field(economics_doc, "engine_version"))
         if economics_engine is not None:
             policy_versions.append(("economics_engine", economics_engine))
+        fb_map = dict(financial_basis)
+        if fb_map.get("assumption_version"):
+            policy_versions.append(("economics_assumption", str(fb_map["assumption_version"])))
+        if fb_map.get("source_version"):
+            policy_versions.append(("economics_source_version", str(fb_map["source_version"])))
         sitescore_version = _text(_field(sitescore_doc, "contract_version"))
         if sitescore_version is not None:
             policy_versions.append(("sitescore_contract", sitescore_version))
@@ -936,6 +1117,7 @@ class NetPlanEmgiIntegrationService:
             market_context_sha256=market_context_digest,
             policy_versions=tuple(policy_versions),
             refs=refs,
+            financial_basis=financial_basis,
         )
 
     @staticmethod

@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from modules.site_economics.application.context_inputs import (
     INPUT_POLICY_VERSION,
+    SiteEconomicsInputError,
+    compute_assumptions_sha256,
     content_sha256,
     context_number,
     numeric_input,
@@ -45,6 +47,134 @@ try:
 except ImportError:
     SiteMarketContext = Any  # type: ignore[misc,assignment]
     SiteMarketContextDocument = Any  # type: ignore[misc,assignment]
+
+
+_SUPPORTED_CURRENCIES = frozenset({"TWD"})
+
+
+def _normalize_as_of(value: str | datetime, field: str) -> str:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip() and value == value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise SiteEconomicsInputError("SITE_ECONOMICS_AS_OF_INVALID", field) from exc
+    else:
+        raise SiteEconomicsInputError("SITE_ECONOMICS_AS_OF_INVALID", field)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise SiteEconomicsInputError("SITE_ECONOMICS_AS_OF_INVALID", field)
+    return parsed.astimezone(UTC).isoformat()
+
+
+def _strict_optional_text(value: Any, field: str) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str or not value or value != value.strip():
+        raise SiteEconomicsInputError("SITE_ECONOMICS_IDENTITY_INVALID", field)
+    return value
+
+
+def _resolve_financial_basis(
+    *,
+    evaluated_at: str,
+    horizon_months: int,
+    lease_term_months: int,
+    annual_discount_rate: float,
+    format_spec: TargetFormatSpec,
+    assumptions: SimulationAssumptionsSnapshot,
+    target_format_sha256: str,
+    operating_parameters_snapshot: Mapping[str, Any],
+    as_of: str | datetime | None = None,
+    currency: str | None = None,
+    source_version: str | None = None,
+    assumption_version: str | None = None,
+    context_data: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    explicit_as_of = _normalize_as_of(as_of, "as_of") if as_of is not None else None
+    ctx_as_of_raw = context_data.get("as_of") if context_data is not None else None
+    ctx_as_of = _normalize_as_of(ctx_as_of_raw, "market_context.as_of") if ctx_as_of_raw is not None else None
+    if explicit_as_of is not None and ctx_as_of is not None and explicit_as_of != ctx_as_of:
+        raise SiteEconomicsInputError("SITE_ECONOMICS_AS_OF_MISMATCH", "as_of")
+    resolved_as_of = explicit_as_of or ctx_as_of or _normalize_as_of(evaluated_at, "evaluated_at")
+
+    if currency is not None:
+        explicit_currency = _strict_optional_text(currency, "currency")
+        if explicit_currency not in _SUPPORTED_CURRENCIES:
+            raise SiteEconomicsInputError("SITE_ECONOMICS_CURRENCY_UNSUPPORTED", "currency")
+        resolved_currency = explicit_currency
+    else:
+        resolved_currency = "TWD"
+
+    if context_data is not None and context_data.get("currency") is not None:
+        ctx_currency = _strict_optional_text(context_data.get("currency"), "market_context.currency")
+        if ctx_currency != resolved_currency:
+            raise SiteEconomicsInputError("SITE_ECONOMICS_CURRENCY_MISMATCH", "currency")
+
+    ctx_period_grain = (
+        _strict_optional_text(context_data.get("period_grain"), "market_context.period_grain")
+        if context_data is not None
+        else None
+    )
+    period_grain = ctx_period_grain if ctx_period_grain is not None else "month"
+    period_key = (
+        _strict_optional_text(context_data.get("period_key"), "market_context.period_key")
+        if context_data is not None
+        else None
+    )
+
+    ctx_ds = (
+        _strict_optional_text(context_data.get("dataset_version"), "market_context.dataset_version")
+        if context_data is not None
+        else None
+    )
+    ctx_sv = (
+        _strict_optional_text(context_data.get("source_version"), "market_context.source_version")
+        if context_data is not None
+        else None
+    )
+    ctx_pv = (
+        _strict_optional_text(context_data.get("product_version"), "market_context.product_version")
+        if context_data is not None
+        else None
+    )
+    if ctx_ds is not None and ctx_sv is not None and ctx_ds != ctx_sv:
+        raise SiteEconomicsInputError("SITE_ECONOMICS_SOURCE_VERSION_MISMATCH", "source_version")
+    ctx_version = ctx_ds if ctx_ds is not None else (ctx_sv if ctx_sv is not None else ctx_pv)
+    explicit_sv = _strict_optional_text(source_version, "source_version")
+    if explicit_sv is not None and ctx_version is not None and explicit_sv != ctx_version:
+        raise SiteEconomicsInputError("SITE_ECONOMICS_SOURCE_VERSION_MISMATCH", "source_version")
+    resolved_source_version = explicit_sv if explicit_sv is not None else ctx_version
+
+    assumptions_sha256 = compute_assumptions_sha256(
+        assumptions=assumptions.to_dict(),
+        target_format_sha256=target_format_sha256,
+        operating_parameters_snapshot=operating_parameters_snapshot,
+        horizon_months=int(horizon_months),
+        annual_discount_rate=float(annual_discount_rate),
+        currency=resolved_currency,
+    )
+    explicit_av = _strict_optional_text(assumption_version, "assumption_version")
+    resolved_assumption_version = (
+        explicit_av
+        if explicit_av is not None
+        else f"{format_spec.format_code}:{format_spec.format_version}:{assumptions_sha256[:12]}"
+    )
+
+    return {
+        "as_of": resolved_as_of,
+        "currency": resolved_currency,
+        "period_unit": "month",
+        "period_grain": period_grain,
+        "period_key": period_key,
+        "horizon_months": int(horizon_months),
+        "lease_term_months": int(lease_term_months),
+        "assumption_version": resolved_assumption_version,
+        "assumptions_sha256": assumptions_sha256,
+        "source_version": resolved_source_version,
+        "valuation_perspective": "greenfield_cashflow_dcf_tax_shield",
+        "depreciation_semantics": "straight_line_tax_shield_over_useful_life",
+    }
 
 
 def _format_metadata(
@@ -104,6 +234,11 @@ class SiteEconomicsService:
         overrides: SimulationOverrides | None = None,
         horizon_months: int = 60,
         annual_discount_rate: float = 0.08,
+        *,
+        as_of: str | datetime | None = None,
+        currency: str | None = None,
+        source_version: str | None = None,
+        assumption_version: str | None = None,
     ) -> SiteEconomicsDocument:
         """Evaluate site economics from direct physical / financial parameters."""
         eff_area = (
@@ -182,6 +317,22 @@ class SiteEconomicsService:
         scenarios = self._generate_scenarios(sim_input, base_res=base_res)
 
         assumptions = self._build_assumptions_snapshot(sim_input, base_res.metrics)
+        evaluated_at = datetime.now(UTC).isoformat()
+        fmt_meta = _format_metadata(format_spec, operating_params)
+        financial_basis = _resolve_financial_basis(
+            evaluated_at=evaluated_at,
+            horizon_months=horizon_months,
+            lease_term_months=operating_params.lease_term_months,
+            annual_discount_rate=sim_input.annual_discount_rate,
+            format_spec=format_spec,
+            assumptions=assumptions,
+            target_format_sha256=fmt_meta["target_format_sha256"],
+            operating_parameters_snapshot=fmt_meta["operating_parameters_snapshot"],
+            as_of=as_of,
+            currency=currency,
+            source_version=source_version,
+            assumption_version=assumption_version,
+        )
 
         return SiteEconomicsDocument(
             document_id=f"econ-doc-{site_id}-{uuid4().hex[:8]}",
@@ -189,7 +340,7 @@ class SiteEconomicsService:
             tenant_id=tenant_id,
             format_code=format_spec.format_code,
             format_version=format_spec.format_version,
-            evaluated_at=datetime.now(UTC).isoformat(),
+            evaluated_at=evaluated_at,
             horizon_months=horizon_months,
             annual_discount_rate=sim_input.annual_discount_rate,
             metrics=base_res.metrics,
@@ -199,7 +350,8 @@ class SiteEconomicsService:
             scenarios=scenarios,
             engine_version=ENGINE_VERSION,
             metadata={
-                **_format_metadata(format_spec, operating_params),
+                **fmt_meta,
+                "financial_basis": financial_basis,
                 **({"input_origins": origins} if origins else {}),
             },
         )
@@ -213,6 +365,10 @@ class SiteEconomicsService:
         annual_discount_rate: float = 0.08,
         *,
         site_id: str | None = None,
+        as_of: str | datetime | None = None,
+        currency: str | None = None,
+        source_version: str | None = None,
+        assumption_version: str | None = None,
     ) -> SiteEconomicsDocument:
         """Evaluate site economics using released emgi.site-market-context.v1 contract model."""
         snapshot = select_market_context(market_context, site_id=site_id, tenant_id=tenant_id)
@@ -327,6 +483,23 @@ class SiteEconomicsService:
         scenarios = self._generate_scenarios(sim_input, base_res=base_res)
 
         assumptions = self._build_assumptions_snapshot(sim_input, base_res.metrics)
+        evaluated_at = datetime.now(UTC).isoformat()
+        fmt_meta = _format_metadata(format_spec, operating_params)
+        financial_basis = _resolve_financial_basis(
+            evaluated_at=evaluated_at,
+            horizon_months=horizon_months,
+            lease_term_months=operating_params.lease_term_months,
+            annual_discount_rate=sim_input.annual_discount_rate,
+            format_spec=format_spec,
+            assumptions=assumptions,
+            target_format_sha256=fmt_meta["target_format_sha256"],
+            operating_parameters_snapshot=fmt_meta["operating_parameters_snapshot"],
+            as_of=as_of,
+            currency=currency,
+            source_version=source_version,
+            assumption_version=assumption_version,
+            context_data=ctx_data,
+        )
 
         return SiteEconomicsDocument(
             document_id=f"econ-doc-{site_id}-{uuid4().hex[:8]}",
@@ -334,7 +507,7 @@ class SiteEconomicsService:
             tenant_id=tenant_id,
             format_code=format_spec.format_code,
             format_version=format_spec.format_version,
-            evaluated_at=datetime.now(UTC).isoformat(),
+            evaluated_at=evaluated_at,
             horizon_months=horizon_months,
             annual_discount_rate=sim_input.annual_discount_rate,
             source_market_context_id=ctx_id,
@@ -346,7 +519,8 @@ class SiteEconomicsService:
             scenarios=scenarios,
             engine_version=ENGINE_VERSION,
             metadata={
-                **_format_metadata(format_spec, operating_params),
+                **fmt_meta,
+                "financial_basis": financial_basis,
                 "input_policy_version": INPUT_POLICY_VERSION,
                 "input_origins": origins,
                 "source_market_context_document_id": snapshot.document_id,

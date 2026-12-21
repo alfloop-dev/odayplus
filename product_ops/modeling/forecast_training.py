@@ -2,23 +2,114 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from enum import StrEnum
 from statistics import fmean
 from typing import Any
 from uuid import UUID
 
 from modules.forecastops.model_contract import FORECASTOPS_HORIZON_WEEKS
 
+HISTORICAL_CORRECTION_EXCLUSION_REASON = (
+    "HISTORICAL_CORRECTION_LABEL_MATURITY_PRECEDES_PREDICTION_ORIGIN"
+)
+
 
 class ForecastHorizonContractError(ValueError):
     """Raised when daily rows cannot produce leakage-safe horizon targets."""
 
 
-def expand_forecast_horizon_rows(
+class HistoricalCorrectionPolicy(StrEnum):
+    """Explicit policy for mid-series historical order corrections."""
+
+    EXCLUDE_AFFECTED_ORIGINS = "exclude_affected_origins"
+    FAIL_BATCH = "fail_batch"
+
+
+@dataclass(frozen=True)
+class ExcludedForecastHorizonSample:
+    """Audit record for a horizon sample excluded by the correction policy."""
+
+    entity_id: str
+    tenant_id: str
+    store_id: str
+    origin_date: date
+    horizon_weeks: int
+    feature_snapshot_time: datetime
+    prediction_origin_time: datetime
+    label_maturity_time: datetime
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entity_id": self.entity_id,
+            "tenant_id": self.tenant_id,
+            "store_id": self.store_id,
+            "origin_date": self.origin_date.isoformat(),
+            "horizon_weeks": self.horizon_weeks,
+            "feature_snapshot_time": self.feature_snapshot_time.isoformat(),
+            "prediction_origin_time": self.prediction_origin_time.isoformat(),
+            "label_maturity_time": self.label_maturity_time.isoformat(),
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class ForecastHorizonExpansionResult:
+    """Admitted horizon rows plus audit records of any excluded samples."""
+
+    rows: tuple[dict[str, Any], ...]
+    excluded_samples: tuple[ExcludedForecastHorizonSample, ...]
+    policy: HistoricalCorrectionPolicy
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "policy": self.policy.value,
+            "admitted_count": len(self.rows),
+            "excluded_count": len(self.excluded_samples),
+            "exclusion_reason_counts": dict(
+                sorted(Counter(s.reason for s in self.excluded_samples).items())
+            ),
+            "affected_stores": sorted({s.store_id for s in self.excluded_samples}),
+            "affected_origin_dates": sorted(
+                {s.origin_date.isoformat() for s in self.excluded_samples}
+            ),
+            "excluded_samples": [s.to_dict() for s in self.excluded_samples],
+        }
+
+
+def expand_forecast_horizon_samples(
     rows: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, Any], ...]:
+    *,
+    historical_correction_policy: HistoricalCorrectionPolicy = (
+        HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
+    ),
+) -> ForecastHorizonExpansionResult:
+    """Expand daily model-ready rows into leakage-safe horizon targets.
+
+    Under ``EXCLUDE_AFFECTED_ORIGINS``, a sample whose label window already
+    completed on or after its calendar horizon end yet precedes an updated
+    ``prediction_origin_time`` (because a historical mid-series order inside
+    its 28-day prior feature window was corrected later) is excluded with an
+    explicit audit record rather than aborting unrelated healthy origins.
+    Genuinely premature labels (before the calendar horizon end) and feature
+    timestamps violating ``feature_snapshot_time < prediction_origin_time``
+    always fail closed.
+    """
+    try:
+        policy = (
+            historical_correction_policy
+            if isinstance(historical_correction_policy, HistoricalCorrectionPolicy)
+            else HistoricalCorrectionPolicy(historical_correction_policy)
+        )
+    except ValueError as exc:
+        raise ForecastHorizonContractError(
+            f"unsupported historical_correction_policy: {historical_correction_policy!r}"
+        ) from exc
+
     grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
     for row in rows:
         if "is_training_eligible" in row and row["is_training_eligible"] is not True:
@@ -34,6 +125,7 @@ def expand_forecast_horizon_rows(
         grouped[(tenant_id, store_id)].append(row)
 
     expanded: list[dict[str, Any]] = []
+    excluded_samples: list[ExcludedForecastHorizonSample] = []
     for (tenant_id, store_id), store_rows in sorted(grouped.items()):
         ordered = sorted(store_rows, key=lambda row: _date(row.get("date")))
         dates = [_date(row.get("date")) for row in ordered]
@@ -63,10 +155,36 @@ def expand_forecast_horizon_rows(
                     raise ForecastHorizonContractError(
                         "feature_snapshot_time must precede prediction_origin_time"
                     )
+                entity_id = (
+                    f"{tenant_id}:{store_id}:{origin_date.isoformat()}:w{horizon_weeks}"
+                )
+                horizon_calendar_end = datetime.combine(
+                    origin_date + timedelta(days=horizon_days),
+                    time.min,
+                    tzinfo=UTC,
+                )
                 if label_maturity_time < prediction_origin_time:
-                    raise ForecastHorizonContractError(
-                        "horizon label maturity cannot precede prediction origin"
+                    if (
+                        label_maturity_time < horizon_calendar_end
+                        or policy is HistoricalCorrectionPolicy.FAIL_BATCH
+                    ):
+                        raise ForecastHorizonContractError(
+                            "horizon label maturity cannot precede prediction origin"
+                        )
+                    excluded_samples.append(
+                        ExcludedForecastHorizonSample(
+                            entity_id=entity_id,
+                            tenant_id=tenant_id,
+                            store_id=store_id,
+                            origin_date=origin_date,
+                            horizon_weeks=horizon_weeks,
+                            feature_snapshot_time=feature_snapshot_time,
+                            prediction_origin_time=prediction_origin_time,
+                            label_maturity_time=label_maturity_time,
+                            reason=HISTORICAL_CORRECTION_EXCLUSION_REASON,
+                        )
                     )
+                    continue
                 window_source_ids: set[str] = set()
                 for row in window:
                     row_source_ids = _source_ids(row.get("source_snapshot_ids"))
@@ -79,9 +197,7 @@ def expand_forecast_horizon_rows(
                 expanded.append(
                     {
                         **origin,
-                        "entity_id": (
-                            f"{tenant_id}:{store_id}:{origin_date.isoformat()}:w{horizon_weeks}"
-                        ),
+                        "entity_id": entity_id,
                         "feature_snapshot_time": feature_snapshot_time,
                         "prediction_origin_time": prediction_origin_time,
                         "label_maturity_time": label_maturity_time,
@@ -91,20 +207,51 @@ def expand_forecast_horizon_rows(
                     }
                 )
     if not expanded:
+        if excluded_samples:
+            raise ForecastHorizonContractError(
+                "horizon label maturity cannot precede prediction origin"
+            )
         raise ForecastHorizonContractError(
             "daily forecast rows do not contain a complete canonical horizon window"
         )
-    return tuple(
-        sorted(
-            expanded,
-            key=lambda row: (
-                _date(row["date"]),
-                str(row["tenant_id"]),
-                str(row["store_id"]),
-                int(row["horizon_weeks"]),
-            ),
-        )
+    return ForecastHorizonExpansionResult(
+        rows=tuple(
+            sorted(
+                expanded,
+                key=lambda row: (
+                    _date(row["date"]),
+                    str(row["tenant_id"]),
+                    str(row["store_id"]),
+                    int(row["horizon_weeks"]),
+                ),
+            )
+        ),
+        excluded_samples=tuple(
+            sorted(
+                excluded_samples,
+                key=lambda sample: (
+                    sample.origin_date,
+                    sample.tenant_id,
+                    sample.store_id,
+                    sample.horizon_weeks,
+                ),
+            )
+        ),
+        policy=policy,
     )
+
+
+def expand_forecast_horizon_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    historical_correction_policy: HistoricalCorrectionPolicy = (
+        HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
+    ),
+) -> tuple[dict[str, Any], ...]:
+    return expand_forecast_horizon_samples(
+        rows,
+        historical_correction_policy=historical_correction_policy,
+    ).rows
 
 
 def _date(value: Any) -> date:
@@ -164,4 +311,12 @@ def _source_ids(value: Any) -> tuple[str, ...]:
     return tuple(normalized_ids)
 
 
-__all__ = ["ForecastHorizonContractError", "expand_forecast_horizon_rows"]
+__all__ = [
+    "HISTORICAL_CORRECTION_EXCLUSION_REASON",
+    "ExcludedForecastHorizonSample",
+    "ForecastHorizonContractError",
+    "ForecastHorizonExpansionResult",
+    "HistoricalCorrectionPolicy",
+    "expand_forecast_horizon_rows",
+    "expand_forecast_horizon_samples",
+]

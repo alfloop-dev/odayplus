@@ -45,6 +45,29 @@ def content_sha256(value: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def compute_assumptions_sha256(
+    *,
+    assumptions: Mapping[str, Any],
+    target_format_sha256: str,
+    operating_parameters_snapshot: Mapping[str, Any],
+    horizon_months: int,
+    annual_discount_rate: float,
+    currency: str,
+) -> str:
+    """Canonical SHA256 binding economics assumptions, format, operating parameters, period and currency."""
+    operating_parameters_sha256 = content_sha256(operating_parameters_snapshot)
+    return content_sha256(
+        {
+            "assumptions": dict(assumptions),
+            "target_format_sha256": str(target_format_sha256),
+            "operating_parameters_sha256": operating_parameters_sha256,
+            "horizon_months": int(horizon_months),
+            "annual_discount_rate": float(annual_discount_rate),
+            "currency": str(currency),
+        }
+    )
+
+
 def _text(value: Any, field: str) -> str:
     if type(value) is not str or not value or value != value.strip():
         raise SiteEconomicsInputError("SITE_ECONOMICS_IDENTITY_INVALID", field)
