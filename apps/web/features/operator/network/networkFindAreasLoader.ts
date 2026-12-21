@@ -155,6 +155,14 @@ function adaptCandidate(raw: Record<string, unknown>): Candidate {
     "recommendation" in raw ? raw["recommendation"] : raw["final_recommendation"],
   );
 
+  const geocodePrecision = recordedString(raw, "geocodePrecision", "geocode_precision");
+  const rawGeocodeVersion = raw["geocodeVersion"] ?? raw["geocode_version"];
+  const geocodeVersion = typeof rawGeocodeVersion === "number" && Number.isInteger(rawGeocodeVersion) && rawGeocodeVersion >= 1
+    ? rawGeocodeVersion : undefined;
+  const rawProvenance = raw["geocodeProvenance"] ?? raw["geocode_provenance"];
+  const geocodeProvenance = rawProvenance && typeof rawProvenance === "object" && !Array.isArray(rawProvenance)
+    ? rawProvenance : undefined;
+
   return {
     id,
     listingId: (raw["listing_id"] as string | undefined) ?? (raw["listingId"] as string | undefined),
@@ -168,6 +176,9 @@ function adaptCandidate(raw: Record<string, unknown>): Candidate {
     latitude: finiteNumber(raw["latitude"]),
     longitude: finiteNumber(raw["longitude"]),
     geocodeConfidence: finiteNumber(raw["geocodeConfidence"]),
+    ...(geocodePrecision ? { geocodePrecision } : {}),
+    ...(geocodeVersion !== undefined ? { geocodeVersion } : {}),
+    ...(geocodeProvenance ? { geocodeProvenance } : {}),
     h3Index: recordedString(raw, "h3Index", "h3_index"),
     status: (raw["siteStatus"] as Candidate["status"]) ?? (raw["status"] as Candidate["status"]) ?? "new",
     score: measuredScore("score" in raw ? raw["score"] : raw["composite_score"]),

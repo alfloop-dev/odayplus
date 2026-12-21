@@ -5,6 +5,8 @@ import {
   assessCandidate,
   assessCandidates,
   coordinatesInMarket,
+  evaluateBillableGeocodeTrigger,
+  isTrustedGeocodeProvider,
   normalizeAddress,
   precisionTier,
   requiresExplicitReview,
@@ -238,5 +240,40 @@ describe("riskSummaryFor", () => {
 
   it("still states that a clean selection is audited", () => {
     expect(riskSummaryFor(assessCandidate(candidate(), QUERY))).toContain("Audit");
+  });
+});
+
+describe("billing guard and provider trust (#1418)", () => {
+  it("allows create and genuine modify triggers", () => {
+    expect(
+      evaluateBillableGeocodeTrigger({ query: "台北市信義區松仁路96號", addressChangeKind: "create" }),
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateBillableGeocodeTrigger({
+        query: "台北市信義區松仁路100號",
+        previousAddress: "台北市信義區松仁路96號",
+        addressChangeKind: "modify",
+      }),
+    ).toEqual({ allowed: true });
+  });
+
+  it("blocks unchanged or normalization-equivalent addresses", () => {
+    expect(
+      evaluateBillableGeocodeTrigger({ query: "台北市信義區松仁路96號", addressChangeKind: "unchanged" }),
+    ).toMatchObject({ allowed: false, code: "ODP-GEOCODER-UNCHANGED-ADDRESS" });
+    expect(
+      evaluateBillableGeocodeTrigger({
+        query: "臺北市信義區松仁路96號 1F",
+        previousAddress: "台北市信義區松仁路96號",
+        addressChangeKind: "modify",
+      }),
+    ).toMatchObject({ allowed: false, code: "ODP-GEOCODER-UNCHANGED-ADDRESS" });
+  });
+
+  it("rejects placeholder/mock provider identifiers", () => {
+    expect(isTrustedGeocodeProvider("geocode.primary_api")).toBe(true);
+    for (const bad of ["", "unknown", "unconfigured", "mock", "fixture", "local", "fallback", "estimated"]) {
+      expect(isTrustedGeocodeProvider(bad), bad).toBe(false);
+    }
   });
 });

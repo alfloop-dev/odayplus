@@ -60,6 +60,14 @@ export type GeocoderSearchPanelProps = {
   searchImpl?: typeof searchAddress;
   /** Test seam mirroring isGeocoderConfigured(). */
   configuredOverride?: boolean;
+  /** Previously persisted address used to enforce #1418 unchanged-address guard. */
+  persistedAddress?: string | null;
+  /** True while the parent is persisting the adopted candidate or rejection. */
+  submitting?: boolean;
+  /** Structured error returned when persisting the adoption/rejection fails. */
+  persistError?: GeocoderApiError | null;
+  /** Optional callback invoked when the operator cancels their selection. */
+  onCancelSelection?: () => void;
 };
 
 const NO_PERMISSION_NOTE = "你的角色不可使用地址定位搜尋，請改由展店角色操作。";
@@ -73,6 +81,10 @@ export function GeocoderSearchPanel({
   onAudit,
   searchImpl = searchAddress,
   configuredOverride,
+  persistedAddress = null,
+  submitting = false,
+  persistError = null,
+  onCancelSelection,
 }: GeocoderSearchPanelProps) {
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
@@ -89,6 +101,9 @@ export function GeocoderSearchPanel({
   // The query that produced `result`, so the admin-mismatch comparison is made
   // against the address actually searched and not whatever is in the box now.
   const searchedQueryRef = useRef("");
+  // Normalized address of the latest successful search, preventing duplicate
+  // billable lookups for the exact same address (#1418).
+  const lastSuccessfulNormalizedRef = useRef<string | null>(null);
 
   const assessments = useMemo(() => {
     if (!result) return [];
@@ -115,13 +130,23 @@ export function GeocoderSearchPanel({
     setReviewAcknowledged(false);
     setReviewReason("");
     setLocalError(null);
-  }, []);
+    onCancelSelection?.();
+  }, [onCancelSelection]);
 
   const handleSearch = useCallback(async () => {
-    if (busy || !canSearch) return;
+    if (busy || submitting || !canSearch) return;
     const validated = validateQuery(query);
     if (!validated.ok) {
       setLocalError(validated.message);
+      return;
+    }
+    const normalizedQuery = normalizeAddress(validated.value).normalized;
+    const normalizedPersisted = persistedAddress ? normalizeAddress(persistedAddress).normalized : "";
+    if (
+      (normalizedPersisted && normalizedQuery === normalizedPersisted)
+      || (result !== null && !error && lastSuccessfulNormalizedRef.current === normalizedQuery)
+    ) {
+      setLocalError("地址未變更，依 #1418 規範不會重複呼叫計費定位服務。");
       return;
     }
     if (!configured) {
@@ -136,19 +161,24 @@ export function GeocoderSearchPanel({
     setBusy(true);
     setLocalError(null);
     resetSelection();
-    const outcome = await searchImpl(validated.value);
+    const outcome = await searchImpl(validated.value, {
+      addressChangeKind: persistedAddress ? "modify" : "create",
+      previousAddress: persistedAddress ?? undefined,
+    });
     searchedQueryRef.current = validated.value;
     if (outcome.ok) {
+      lastSuccessfulNormalizedRef.current = normalizeAddress(validated.value).normalized;
       setError(null);
       setResult(outcome.value);
     } else {
       // Clearing the previous result is the point: a stale candidate list under
       // a fresh error banner is exactly how a fabricated coordinate gets used.
+      lastSuccessfulNormalizedRef.current = null;
       setResult(null);
       setError(outcome.error);
     }
     setBusy(false);
-  }, [busy, canSearch, configured, query, resetSelection, searchImpl]);
+  }, [busy, canSearch, configured, error, persistedAddress, query, resetSelection, result, searchImpl, submitting]);
 
   const handleConfirm = useCallback(() => {
     if (!selected || !selectedAssessment || !canSelect) return;
@@ -267,6 +297,21 @@ export function GeocoderSearchPanel({
           </button>
         </div>
       </div>
+
+      {persistError ? (
+        <div className={styles.errorBlock} data-testid="geocoder-persist-error" role="alert">
+          <strong className={styles.errorSummary}>{persistError.summary}</strong>
+          <span className={styles.errorNext}>{persistError.nextAction}</span>
+          <span className={styles.errorMeta}>
+            錯誤代碼 {persistError.code}
+            {persistError.correlationId ? ` · correlation_id ${persistError.correlationId}` : ""}
+          </span>
+        </div>
+      ) : null}
+
+      {localError && !selected ? (
+        <div className={styles.errorText} data-testid="geocoder-local-error" role="alert">{localError}</div>
+      ) : null}
 
       {error ? (
         <div className={styles.errorBlock} data-testid="geocoder-error" role="alert">
@@ -400,11 +445,11 @@ export function GeocoderSearchPanel({
             <button
               className={styles.primaryButton}
               data-testid="geocoder-confirm"
-              disabled={!canSelect}
+              disabled={!canSelect || submitting}
               onClick={handleConfirm}
               type="button"
             >
-              {needsReview ? "確認覆核並採用座標" : "採用此座標"}
+              {submitting ? "保存中…" : needsReview ? "確認覆核並採用座標" : "採用此座標"}
             </button>
             <button
               className={styles.secondaryButton}
@@ -438,10 +483,11 @@ export function GeocoderSearchPanel({
           <button
             className={styles.secondaryButton}
             data-testid="geocoder-record-rejection"
+            disabled={submitting}
             onClick={handleRecordRejection}
             type="button"
           >
-            記錄為無法定位
+            {submitting ? "記錄中…" : "記錄為無法定位"}
           </button>
         </div>
       ) : null}

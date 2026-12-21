@@ -3,55 +3,20 @@ import React from "react";
 import { CandidateCompare } from "./CandidateCompare";
 import { MarketExplorer } from "./MarketExplorer";
 import { SiteDossier } from "./SiteDossier";
-import type { CoverageQuery } from "./api";
+import {
+  parseMarketIntelligenceParams,
+  shouldShowMarketIntelligence,
+  type MarketIntelligenceSearchParams,
+} from "./bffClient";
 
-export type MarketIntelligenceSearchParams = Record<
-  string,
-  string | string[] | undefined
->;
-
-function first(
-  params: MarketIntelligenceSearchParams,
-  name: string,
-): string | undefined {
-  const value = params[name];
-  return Array.isArray(value) ? value[0] : value;
-}
-
-function positiveInteger(value: string | undefined): number | undefined {
-  if (!value) return undefined;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-export function shouldShowMarketIntelligence(
-  params: MarketIntelligenceSearchParams,
-): boolean {
-  return (
-    first(params, "ws") === "network" &&
-    first(params, "panel") === "market-intelligence"
-  );
-}
+export { shouldShowMarketIntelligence, type MarketIntelligenceSearchParams };
 
 export function MarketIntelligencePanel({
   searchParams,
 }: {
   searchParams: MarketIntelligenceSearchParams;
 }) {
-  const siteId = first(searchParams, "site_id");
-  const siteIds = (first(searchParams, "site_ids") ?? "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
-  const filters: CoverageQuery = {
-    surface_id: first(searchParams, "surface_id"),
-    admin_code: first(searchParams, "admin_code"),
-    h3_index: first(searchParams, "h3_index"),
-    business_date: first(searchParams, "business_date"),
-    readiness: first(searchParams, "readiness"),
-    state: first(searchParams, "state"),
-    limit: positiveInteger(first(searchParams, "limit")),
-  };
+  const { filters, siteId, siteIds } = parseMarketIntelligenceParams(searchParams);
 
   return (
     <section aria-labelledby="market-intelligence-heading" data-testid="market-intelligence-panel">

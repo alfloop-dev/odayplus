@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CANONICAL_GEOCODE_ADOPT_PATH,
+  adoptGeocodeCandidate,
+  isFrozenProviderGatewayUrl,
   isGeocoderConfigured,
+  newGeocodeAdoptIdempotencyKey,
   parseSearchPayload,
   resolveGeocoderUrl,
   searchAddress,
   unconfiguredGeocoderError,
 } from "../geocoderClient";
+import type { GeocodeAuditEvent } from "../geocoderTypes";
 
 const ENDPOINT = "https://geocoder.internal.test/geocode";
 
@@ -72,6 +77,14 @@ describe("endpoint resolution", () => {
     vi.stubEnv("NEXT_PUBLIC_ODP_GEOCODER_URL", ENDPOINT);
     expect(resolveGeocoderUrl()).toBe(ENDPOINT);
     expect(isGeocoderConfigured()).toBe(true);
+  });
+
+  it("rejects the frozen provider-gateway URL so clients never bypass BFF", () => {
+    const gatewayUrl = "https://odp-provider-gateway-example.a.run.app/geocode";
+    expect(isFrozenProviderGatewayUrl(gatewayUrl)).toBe(true);
+    vi.stubEnv("NEXT_PUBLIC_ODP_GEOCODER_URL", gatewayUrl);
+    expect(resolveGeocoderUrl()).toBeNull();
+    expect(isGeocoderConfigured()).toBe(false);
   });
 });
 
@@ -276,5 +289,112 @@ describe("parseSearchPayload never fabricates a coordinate", () => {
       const result = parseSearchPayload(payload, "台北市中正區信義路", "corr-7");
       expect(result.candidates).toEqual([]);
     }
+  });
+});
+
+describe("#1418 billing guard and canonical adoption", () => {
+  const cleanAudit: GeocodeAuditEvent = {
+    action: "candidate_selected",
+    actorRoleId: "expansion-manager",
+    occurredAt: "2026-12-21T00:00:00Z",
+    correlationId: "corr-adopt-1",
+    addressRaw: "新北市新莊區興德路100號",
+    candidateId: "req-1#0",
+    selected: {
+      latitude: 25.036,
+      longitude: 121.45,
+      precision: "rooftop",
+      confidence: 0.96,
+      provider: "geocode.primary_api",
+      providerRequestId: "req-1",
+      formattedAddress: "新北市新莊區興德路100號",
+    },
+    flags: [],
+    requirement: "auto_selectable",
+    reviewReason: null,
+    reviewAcknowledged: false,
+    riskSummary: "audited",
+  };
+
+  it("blocks unchanged normalized address before contacting the server", async () => {
+    vi.stubEnv("NEXT_PUBLIC_ODP_GEOCODER_URL", ENDPOINT);
+    const fetchImpl = vi.fn();
+
+    const outcome = await searchAddress("台北市信義區松仁路96號1F", {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      previousAddress: "臺北市信義區松仁路96號",
+      addressChangeKind: "modify",
+    });
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.error.code).toBe("ODP-GEOCODER-UNCHANGED-ADDRESS");
+  });
+
+  it("posts adoption with Idempotency-Key and returns server receipt", async () => {
+    const key = newGeocodeAdoptIdempotencyKey("HZ-01");
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(url)).toBe(CANONICAL_GEOCODE_ADOPT_PATH);
+      const headers = new Headers(init?.headers);
+      expect(headers.get("Idempotency-Key")).toBe(key);
+      return jsonResponse({
+        status: "adopted",
+        created: true,
+        candidate: { id: "CS-GEO-1" },
+        listing: { id: "L-GEO-1" },
+        geocodeReceipt: { ...cleanAudit, adoptedAt: "2026-12-21T00:01:00Z", adoptedBy: "u-1", version: 1, manualOverride: false },
+        version: 1,
+        auditEvent: {},
+        correlationId: "corr-adopt-1",
+        replayed: false,
+      });
+    });
+
+    const result = await adoptGeocodeCandidate(
+      { audit: cleanAudit, heatZoneId: "HZ-01", idempotencyKey: key },
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.status).toBe("adopted");
+      expect(result.value.version).toBe(1);
+    }
+  });
+
+  it("refuses untrusted provider sources without sending a request", async () => {
+    const fetchImpl = vi.fn();
+    const result = await adoptGeocodeCandidate(
+      {
+        audit: {
+          ...cleanAudit,
+          selected: { ...cleanAudit.selected!, provider: "mock" },
+        },
+        heatZoneId: "HZ-01",
+        idempotencyKey: "geocode-adopt-test-key",
+      },
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
+    );
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(result.ok).toBe(false);
+    if (!result.ok && "error" in result) {
+      expect(result.error.code).toBe("ODP-GEOCODER-SOURCE-UNAVAILABLE");
+    }
+  });
+
+  it("discards adoption response when sessionGuard reports superseded context", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ status: "adopted", geocodeReceipt: {} }));
+    const result = await adoptGeocodeCandidate(
+      { audit: cleanAudit, heatZoneId: "HZ-01", idempotencyKey: "geocode-adopt-guard-key" },
+      {
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        sessionGuard: async () => false,
+      },
+    );
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(result).toEqual({ ok: false, superseded: true });
   });
 });

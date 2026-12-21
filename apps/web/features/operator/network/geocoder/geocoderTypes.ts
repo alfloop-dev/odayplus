@@ -95,6 +95,45 @@ export type GeocodeSearchResult = {
 /** What the operator did, recorded for audit. */
 export type GeocodeAuditAction = "candidate_selected" | "low_confidence_override" | "search_rejected";
 
+/** Why a billable geocoder lookup is being requested (#1418 billing guard). */
+export type GeocodeAddressChangeKind = "create" | "modify" | "unchanged";
+
+/** Server-persisted geocode provenance returned on canonical candidate readback. */
+export type GeocodeProvenanceRecord = {
+  action: GeocodeAuditAction;
+  addressRaw: string;
+  formattedAddress: string;
+  provider: string;
+  providerRequestId: string;
+  precision: string;
+  confidence: number | null;
+  observedAt: string;
+  adoptedAt: string;
+  adoptedBy: string;
+  actorRoleId: string;
+  flags: GeocodeQualityFlag[];
+  requirement: ReviewRequirement;
+  reviewReason: string | null;
+  reviewAcknowledged: boolean;
+  riskSummary: string;
+  correlationId: string;
+  version: number;
+  manualOverride: boolean;
+};
+
+/** Response envelope from POST /api/v1/operator/network-listings/geocode/adopt. */
+export type GeocodeAdoptionResponse = {
+  status: "adopted" | "rejected";
+  created: boolean;
+  candidate: Record<string, unknown> | null;
+  listing: Record<string, unknown> | null;
+  geocodeReceipt: GeocodeProvenanceRecord;
+  version: number;
+  auditEvent: Record<string, unknown>;
+  correlationId: string;
+  replayed: boolean;
+};
+
 /**
  * The audit event the console emits for a selection or override.
  *

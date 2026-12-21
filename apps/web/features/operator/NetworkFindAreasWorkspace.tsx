@@ -62,7 +62,23 @@ import { useCandidateScoreJobs } from "./network/useCandidateScoreJobs";
 import { CandidateWorkflowFacts } from "./network/CandidateWorkflowFacts";
 import { projectCandidateNativeWorkflow, resolveCandidateReviewTarget } from "./network/candidateNativeWorkflowProjection";
 import { hasNetworkListingsRenderShape, hasNetworkScoringRenderShape, hasCanonicalScoreSession, hasScoreExecutionContext, hasScoreExecutionReceipt, scoreExecutionCommandReceiptMatches, hasVerifiedCurrentScoreAdmission, readId, readObject } from "./network/networkReadValidation";
-import { FindAreasPanel } from "./network/FindAreasPanel";
+import { FindAreasPanel, type PersistedGeocodeCandidateView } from "./network/FindAreasPanel";
+import {
+  CANONICAL_GEOCODE_SEARCH_PATH,
+  adoptGeocodeCandidate,
+  newGeocodeAdoptIdempotencyKey,
+  searchAddress,
+  type CandidateAssessment,
+  type GeocodeAuditEvent,
+  type GeocodeCandidate,
+  type GeocodeProvenanceRecord,
+  type GeocoderApiError,
+} from "./network/geocoder";
+import { NetworkMarketIntelligencePanel } from "../../src/features/market-intelligence/NetworkMarketIntelligencePanel";
+import {
+  parseMarketIntelligenceParams,
+  serializeMarketIntelligenceParams,
+} from "../../src/features/market-intelligence/bffClient";
 import type { ListingSearchDialogProps } from "./network/ListingSearchDialog";
 import type { AreaPlanningDraftDialogProps } from "./network/AreaPlanningDraftDialog";
 import { canPerform as canPerformIntake } from "./network/intake/intakePermissions";
@@ -1152,6 +1168,88 @@ export function NetworkFindAreasWorkspace({
   const localSiteReviews = siteReviewsEffective;
   const localCandidates = candidates;
 
+  // Canonical geocoder adoption state, strictly cleared when tenant/account/role changes.
+  const [geocodeStateContextKey, setGeocodeStateContextKey] = useState(navigationContextKey);
+  const [geocodeSubmitting, setGeocodeSubmitting] = useState(false);
+  const [geocodePersistError, setGeocodePersistError] = useState<GeocoderApiError | null>(null);
+  const [geocodeRejectionReceipt, setGeocodeRejectionReceipt] = useState<GeocodeProvenanceRecord | null>(null);
+  const [selectedFindAreasCandidateId, setSelectedFindAreasCandidateId] = useState<string | null>(null);
+  const geocodeAttemptRef = useRef<{ contextKey: string; fingerprint: string; key: string } | null>(null);
+  useEffect(() => {
+    if (geocodeStateContextKey !== navigationContextKey) {
+      setGeocodeStateContextKey(navigationContextKey);
+      setGeocodeSubmitting(false);
+      setGeocodePersistError(null);
+      setGeocodeRejectionReceipt(null);
+      setSelectedFindAreasCandidateId(null);
+      geocodeAttemptRef.current = null;
+    }
+  }, [geocodeStateContextKey, navigationContextKey]);
+  const geocodeContextChanged = geocodeStateContextKey !== navigationContextKey;
+
+  const persistedGeocodeCandidates = useMemo<PersistedGeocodeCandidateView[]>(() => {
+    return localCandidates.flatMap((item) => {
+      const candidate = item as Candidate & {
+        geocodeVersion?: number;
+        geocodeProvenance?: GeocodeProvenanceRecord;
+      };
+      if (
+        typeof candidate.latitude !== "number"
+        || !Number.isFinite(candidate.latitude)
+        || typeof candidate.longitude !== "number"
+        || !Number.isFinite(candidate.longitude)
+        || !candidate.geocodeProvenance
+        || typeof candidate.geocodeProvenance !== "object"
+      ) {
+        return [];
+      }
+      return [{
+        candidateId: candidate.id,
+        heatZoneId: candidate.heatZoneId,
+        address: candidate.address,
+        latitude: candidate.latitude,
+        longitude: candidate.longitude,
+        version:
+          typeof candidate.geocodeVersion === "number" && Number.isInteger(candidate.geocodeVersion)
+            ? candidate.geocodeVersion
+            : candidate.geocodeProvenance.version || 1,
+        provenance: candidate.geocodeProvenance,
+      }];
+    });
+  }, [localCandidates]);
+
+  const searchParamsString = searchParams.toString();
+  const marketIntelligenceState = useMemo(
+    () => parseMarketIntelligenceParams(new URLSearchParams(searchParamsString)),
+    [searchParamsString],
+  );
+  const marketIntelligenceActive = searchParams.get("panel") === "market-intelligence";
+
+  const switchFindAreasView = useCallback((nextView: "map" | "market-intelligence", extra?: {
+    h3_index?: string | null;
+    heatZoneId?: string | null;
+  }) => {
+    const nextParams = serializeMarketIntelligenceParams(
+      new URLSearchParams(searchParams.toString()),
+      {
+        panel: nextView === "market-intelligence" ? "market-intelligence" : null,
+        ...(extra && "h3_index" in extra ? { h3_index: extra.h3_index ?? null } : {}),
+      },
+    );
+    nextParams.set("ws", "network");
+    if (extra?.heatZoneId) {
+      nextParams.set("heatZone", extra.heatZoneId);
+      nextParams.set("entity", extra.heatZoneId);
+    }
+    const href = buildNetworkTabHref(
+      pathname,
+      0,
+      nextParams,
+      typeof window === "undefined" ? "" : window.location.hash,
+    );
+    router.push(href, { scroll: false });
+  }, [pathname, router, searchParams]);
+
   const effectiveLens = activeLens ?? localLens;
   // An explicit valid request is the original selectedHeatZoneId argument; a
   // refused one reads unfiltered without choosing any zone for it.
@@ -2143,9 +2241,9 @@ export function NetworkFindAreasWorkspace({
     const generation = navigationContext.current.generation;
     const sequence = ++networkReadSequence.current;
     const read = await fetchNetworkSnapshot(effectiveSelectedId, effectiveLens, activeRoleId, snapshotReadGuard(), fetchImpl);
-    if ("superseded" in read) return;
+    if ("superseded" in read) return false;
     if (!navigationLocation.current.mounted || sequence !== networkReadSequence.current
-      || navigationContextKey !== navigationContext.current.key || generation !== navigationContext.current.generation) return;
+      || navigationContextKey !== navigationContext.current.key || generation !== navigationContext.current.generation) return false;
     setNetworkNavigationGeneration(generation);
     if (read.ok) {
       const inspection = inspectNetworkListingsSnapshot(read.snapshot);
@@ -2154,12 +2252,108 @@ export function NetworkFindAreasWorkspace({
       setNetworkLoadState(inspection);
       setNetworkApiError(null);
       setNetworkLoadFailure(null);
+      return true;
     } else {
       setNetworkSnapshot(null);
       setNetworkLoadFailure(read.failure);
       setNetworkLoadState("error");
+      return false;
     }
   }
+
+  const handleGeocoderSearch = useCallback<typeof searchAddress>(
+    (query, deps) => searchAddress(query, {
+      ...deps,
+      endpointUrl: CANONICAL_GEOCODE_SEARCH_PATH,
+      fetchImpl,
+      headers: { ...NETWORK_OPERATOR_HEADERS, ...(deps?.headers ?? {}) },
+      heatZoneId: selectedZone?.id ?? (effectiveSelectedId || null),
+    }),
+    [NETWORK_OPERATOR_HEADERS, effectiveSelectedId, fetchImpl, selectedZone?.id],
+  );
+
+  const persistGeocodeAudit = useCallback(async (audit: GeocodeAuditEvent) => {
+    const capturedContextKey = navigationContext.current.key;
+    const heatZoneId = selectedZone?.id ?? (effectiveSelectedId || null);
+    const fingerprint = JSON.stringify([
+      audit.action,
+      audit.addressRaw,
+      audit.candidateId,
+      audit.selected,
+      audit.flags,
+      audit.requirement,
+      audit.reviewReason,
+      audit.reviewAcknowledged,
+      heatZoneId,
+    ]);
+    let idempotencyKey: string;
+    if (
+      geocodeAttemptRef.current
+      && geocodeAttemptRef.current.contextKey === capturedContextKey
+      && geocodeAttemptRef.current.fingerprint === fingerprint
+    ) {
+      idempotencyKey = geocodeAttemptRef.current.key;
+    } else {
+      idempotencyKey = newGeocodeAdoptIdempotencyKey(heatZoneId ?? audit.action);
+      geocodeAttemptRef.current = { contextKey: capturedContextKey, fingerprint, key: idempotencyKey };
+    }
+
+    setGeocodeSubmitting(true);
+    setGeocodePersistError(null);
+    const result = await adoptGeocodeCandidate(
+      { audit, heatZoneId, idempotencyKey },
+      { fetchImpl, headers: NETWORK_OPERATOR_HEADERS, sessionGuard: snapshotReadGuard(false) },
+    );
+    if (!navigationLocation.current.mounted || capturedContextKey !== navigationContext.current.key) return;
+    if ("superseded" in result) {
+      setGeocodeSubmitting(false);
+      return;
+    }
+    if (!result.ok) {
+      setGeocodePersistError(result.error);
+      setGeocodeSubmitting(false);
+      return;
+    }
+
+    geocodeAttemptRef.current = null;
+    if (result.value.status === "rejected") {
+      setGeocodeRejectionReceipt(result.value.geocodeReceipt);
+      setGeocodeSubmitting(false);
+      return;
+    }
+
+    setGeocodeRejectionReceipt(null);
+    const refreshed = await reloadNetworkSnapshot();
+    if (!navigationLocation.current.mounted || capturedContextKey !== navigationContext.current.key) return;
+    if (!refreshed) {
+      setGeocodePersistError({
+        status: 0,
+        code: "ODP-GEOCODER-READBACK-FAILED",
+        summary: "座標已送出保存，但重新讀回最新候選點失敗。",
+        nextAction: "請重新整理頁面確認已保存的座標與來源。",
+        correlationId: result.value.correlationId || audit.correlationId || null,
+        occurredAt: new Date().toISOString(),
+        retryable: true,
+      });
+    }
+    setGeocodeSubmitting(false);
+  }, [NETWORK_OPERATOR_HEADERS, effectiveSelectedId, fetchImpl, selectedZone?.id, snapshotReadGuard]);
+
+  const handleAdoptGeocode = useCallback((selection: {
+    candidate: GeocodeCandidate;
+    assessment: CandidateAssessment;
+    audit: GeocodeAuditEvent;
+  }) => {
+    void persistGeocodeAudit(selection.audit);
+  }, [persistGeocodeAudit]);
+
+  const handleRejectGeocode = useCallback((audit: GeocodeAuditEvent) => {
+    void persistGeocodeAudit(audit);
+  }, [persistGeocodeAudit]);
+
+  const handleCancelGeocodeSelection = useCallback(() => {
+    setGeocodePersistError(null);
+  }, []);
 
   const navigationByListing = new Map((networkSnapshot?.listings ?? []).map((listing) => [
     listing.id,
@@ -2869,6 +3063,7 @@ export function NetworkFindAreasWorkspace({
           />
         ) : (
           <FindAreasPanel
+            activeFindAreasView={marketIntelligenceActive ? "market-intelligence" : "map"}
             activeRoleId={activeRoleId}
             canAddListing={canAddListingFromSelectedZone}
             fixturesAllowed={fixturesAllowed}
@@ -2879,6 +3074,70 @@ export function NetworkFindAreasWorkspace({
             heatZones={heatZones}
             listings={listingsEffective}
             candidates={localCandidates}
+            geocoderConfigured
+            geocoderSearchImpl={handleGeocoderSearch}
+            geocodePersistError={geocodeContextChanged ? null : geocodePersistError}
+            geocodeSubmitting={geocodeContextChanged ? false : geocodeSubmitting}
+            persistedGeocodeCandidates={persistedGeocodeCandidates}
+            persistedRejectionReceipt={geocodeContextChanged ? null : geocodeRejectionReceipt}
+            selectedCandidateId={
+              workflowCandidateId
+              ?? (geocodeContextChanged ? null : selectedFindAreasCandidateId)
+              ?? marketIntelligenceState.siteId
+              ?? null
+            }
+            onAdoptGeocode={handleAdoptGeocode}
+            onRejectGeocode={handleRejectGeocode}
+            onCancelGeocodeSelection={handleCancelGeocodeSelection}
+            onSelectCandidate={(candidateId) => {
+              setSelectedFindAreasCandidateId(candidateId);
+              changeActiveTab(0, { site_id: candidateId });
+            }}
+            onOpenCandidateWorkflow={(candidateId, targetTab) => changeActiveTab(
+              targetTab === "compare" ? 4 : 2,
+              {
+                [CANDIDATE_SELECTION_PARAM]: candidateId,
+                site_id: candidateId,
+                ...(targetTab === "compare" ? { site_ids: Array.from(new Set([...marketIntelligenceState.siteIds, candidateId])).join(",") } : {}),
+              },
+            )}
+            onChangeFindAreasView={(nextView) => switchFindAreasView(nextView)}
+            marketIntelligenceSlot={
+              activeTab === 0 && marketIntelligenceActive && allowedTabIndices.includes(0) ? (
+                <NetworkMarketIntelligencePanel
+                  activeRoleId={activeRoleId}
+                  candidates={localCandidates}
+                  contextKey={navigationContextKey}
+                  createReadGuard={() => snapshotReadGuard(false)}
+                  fetchImpl={fetchImpl}
+                  filters={marketIntelligenceState.filters}
+                  heatZones={heatZones}
+                  onOpenCandidate={(candidateId) => changeActiveTab(2, {
+                    [CANDIDATE_SELECTION_PARAM]: candidateId,
+                    site_id: candidateId,
+                  })}
+                  onOpenCompare={(candidateIds) => changeActiveTab(4, {
+                    site_ids: candidateIds.join(","),
+                    ...(candidateIds[0] ? { [CANDIDATE_SELECTION_PARAM]: candidateIds[0] } : {}),
+                  })}
+                  onSelectZone={(zoneOrH3) => {
+                    const matched = heatZones.find(
+                      (z) => z.id === zoneOrH3 || z.recordedMap?.h3 === zoneOrH3,
+                    );
+                    if (matched) setLocalSelectedId(matched.id);
+                    switchFindAreasView("map", {
+                      h3_index: matched?.recordedMap?.h3 ?? zoneOrH3,
+                      heatZoneId: matched?.id ?? null,
+                    });
+                  }}
+                  onSwitchToMap={() => switchFindAreasView("map")}
+                  selectedCandidateId={workflowCandidateId}
+                  selectedZoneId={selectedZone?.id ?? null}
+                  siteId={marketIntelligenceState.siteId}
+                  siteIds={marketIntelligenceState.siteIds}
+                />
+              ) : null
+            }
             onSelectZone={selectHeatZone}
             onOpenSurvey={fixturesAllowed ? undefined : (id) => {
               if (selectedZone?.id === id) surveyBinding.open({ kind: "HEAT_ZONE", id }, selectedZone.label, activeTab);

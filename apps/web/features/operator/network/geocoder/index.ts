@@ -7,13 +7,19 @@
 export { GeocoderSearchPanel } from "./GeocoderSearchPanel";
 export type { GeocoderSearchPanelProps } from "./GeocoderSearchPanel";
 export {
+  CANONICAL_GEOCODE_ADOPT_PATH,
+  CANONICAL_GEOCODE_SEARCH_PATH,
+  adoptGeocodeCandidate,
+  isFrozenProviderGatewayUrl,
   isGeocoderConfigured,
+  newGeocodeAdoptIdempotencyKey,
   parseSearchPayload,
   resolveGeocoderUrl,
   searchAddress,
+  unchangedAddressGeocodeError,
   unconfiguredGeocoderError,
 } from "./geocoderClient";
-export type { GeocoderApiError, GeocoderResult } from "./geocoderClient";
+export type { GeocoderAdoptResult, GeocoderApiError, GeocoderResult } from "./geocoderClient";
 export {
   LOW_CONFIDENCE_THRESHOLD,
   MARKET_LATITUDE_RANGE,
@@ -24,6 +30,8 @@ export {
   assessCandidate,
   assessCandidates,
   coordinatesInMarket,
+  evaluateBillableGeocodeTrigger,
+  isTrustedGeocodeProvider,
   normalizeAddress,
   precisionTier,
   requiresExplicitReview,
@@ -34,10 +42,13 @@ export {
 export { buildRejectionAuditEvent, buildSelectionAuditEvent } from "./geocoderAudit";
 export type {
   CandidateAssessment,
+  GeocodeAddressChangeKind,
+  GeocodeAdoptionResponse,
   GeocodeAuditAction,
   GeocodeAuditEvent,
   GeocodeCandidate,
   GeocodePrecision,
+  GeocodeProvenanceRecord,
   GeocodeQualityFlag,
   GeocodeSearchResult,
   ReviewRequirement,

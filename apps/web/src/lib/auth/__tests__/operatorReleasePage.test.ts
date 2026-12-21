@@ -12,9 +12,6 @@ vi.mock("../session", () => ({ webSessionCookieName: "__Host-oday_web_session" }
 vi.mock("../../../../features/operator/OperatorAdminConsole", () => ({ OperatorAdminConsole: vi.fn() }));
 vi.mock("../../../../features/operator/OperatorConsole", () => ({ OperatorConsole: vi.fn() }));
 vi.mock("../../../../features/operator/OperatorPasswordChange", () => ({ OperatorPasswordChange: vi.fn() }));
-vi.mock("../../../features/market-intelligence", () => ({
-  MarketIntelligencePanel: vi.fn(), shouldShowMarketIntelligence: () => false,
-}));
 
 afterEach(() => vi.resetAllMocks());
 
@@ -34,8 +31,25 @@ describe("canonical Operator page release notice wiring", () => {
   it.each(["password", "business"])("does not change %s routing or require runtime probes there", async view => {
     const page = await OperatorPage({ searchParams: Promise.resolve({ view }) });
     if (view === "password") expect(page.type).toBe(OperatorPasswordChange);
-    else expect(page.props.children[0].type).toBe(OperatorConsole);
+    else expect(page.type).toBe(OperatorConsole);
     expect(readOperatorReleaseStatus).not.toHaveBeenCalled();
     expect(cookies).not.toHaveBeenCalled();
+  });
+
+  it("converges legacy Market Intelligence deep links into the single OperatorConsole without dropping query params", async () => {
+    const page = await OperatorPage({
+      searchParams: Promise.resolve({
+        panel: "market-intelligence",
+        surface_id: "sf-1",
+        site_id: "CS-1001",
+      }),
+    });
+    expect(page.type).toBe(OperatorConsole);
+    expect(page.props.searchParams).toEqual({
+      ws: "network",
+      panel: "market-intelligence",
+      surface_id: "sf-1",
+      site_id: "CS-1001",
+    });
   });
 });

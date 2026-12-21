@@ -58,6 +58,7 @@ export type HeatZoneMapProps = {
   listings: Listing[];
   candidates: CandidateSite[];
   selectedZoneId: string;
+  selectedCandidateId?: string | null;
   freshness: Freshness;
   layerQuery?: string;
   productionMode?: boolean;
@@ -112,6 +113,7 @@ export function HeatZoneMap({
   listings,
   candidates,
   selectedZoneId,
+  selectedCandidateId = null,
   freshness,
   layerQuery,
   productionMode: productionModeProp,
@@ -138,11 +140,14 @@ export function HeatZoneMap({
   const [evidenceZoneId, setEvidenceZoneId] = useState(selectedZoneId);
   const previousSelectedZoneId = useRef(selectedZoneId);
   const boundaryConfig = useMemo(() => readMapBoundaryConfig(productionMode), [productionMode]);
+  const geocoderUrlBlocked =
+    !boundaryConfig.geocoderUrl
+    || boundaryConfig.geocoderUrl.startsWith("mock://")
+    || boundaryConfig.geocoderUrl.toLowerCase().includes("provider-gateway");
   const liveProviderConfigured =
     Boolean(boundaryConfig.tileUrl) &&
-    Boolean(boundaryConfig.geocoderUrl) &&
+    !geocoderUrlBlocked &&
     !boundaryConfig.tileUrl.startsWith("mock://") &&
-    !boundaryConfig.geocoderUrl.startsWith("mock://") &&
     !boundaryConfig.tileFault &&
     !boundaryConfig.geocoderFault;
   const productionMapReady = liveProviderConfigured && dataSource === "api" && !runtimeError;
@@ -198,10 +203,11 @@ export function HeatZoneMap({
       listings: visibleListings,
       candidates,
       selectedZoneId,
+      selectedCandidateId,
       visible: layers,
       lensScoreById,
     }),
-    [candidates, layers, lensScoreById, selectedZoneId, visibleListings, visibleZoneFeatures, visibleZones],
+    [candidates, layers, lensScoreById, selectedCandidateId, selectedZoneId, visibleListings, visibleZoneFeatures, visibleZones],
   );
   mapDataRef.current = {
     selectedZoneId,
@@ -442,7 +448,7 @@ export function HeatZoneMap({
           {!boundaryConfig.tileUrl || boundaryConfig.tileUrl.startsWith("mock://")
             ? "Live tile provider 未設定。 "
             : ""}
-          {!boundaryConfig.geocoderUrl || boundaryConfig.geocoderUrl.startsWith("mock://")
+          {geocoderUrlBlocked
             ? "Live geocoder 未設定。 "
             : ""}
           {dataSource !== "api" ? "HeatZone 圖層不是 API 資料。 " : ""}
@@ -463,6 +469,7 @@ export function HeatZoneMap({
       aria-label="Interactive HeatZone map"
       className={styles.mapShell}
       data-map-ready={mapReady ? "true" : "false"}
+      data-selected-candidate={selectedCandidateId ?? ""}
       data-selected-zone={selectedZoneId}
       data-testid="heat-zone-map"
     >
@@ -769,6 +776,7 @@ function buildDeckLayers({
   listings,
   candidates,
   selectedZoneId,
+  selectedCandidateId = null,
   visible,
   lensScoreById,
 }: {
@@ -777,6 +785,7 @@ function buildDeckLayers({
   listings: Listing[];
   candidates: CandidateSite[];
   selectedZoneId: string;
+  selectedCandidateId?: string | null;
   visible: LayerState;
   lensScoreById: Map<string, HeatZoneLensScore> | null;
 }) {
@@ -839,10 +848,11 @@ function buildDeckLayers({
       visible: visible.candidates,
       getPosition: (item) => item.coordinates,
       getFillColor: (item) => item.readiness === "ready" ? [107, 70, 193, 230] : [192, 86, 33, 230],
-      getLineColor: [255, 255, 255, 240],
-      getRadius: 360,
+      getLineColor: (item) => item.id === selectedCandidateId ? [23, 37, 84, 255] : [255, 255, 255, 240],
+      getRadius: (item) => item.id === selectedCandidateId ? 520 : 360,
       radiusUnits: "meters",
       lineWidthMinPixels: 1,
+      updateTriggers: { getLineColor: [selectedCandidateId], getRadius: [selectedCandidateId] },
       stroked: true,
       filled: true,
       pickable: true,
