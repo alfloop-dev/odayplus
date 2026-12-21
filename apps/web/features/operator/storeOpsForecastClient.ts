@@ -1,4 +1,74 @@
 import { payloadContainsSeedData } from "./operatorDataMode";
+import type { OperationalDimensionDefinition, OperationalDimensionKey } from "./types";
+
+export type OperationalDimensionSpec = OperationalDimensionDefinition & {
+  alertReasonCode: string;
+  actualLabel: string;
+  baselineLabel: string;
+};
+
+export const OPERATIONAL_DIMENSION_SPECS: Record<OperationalDimensionKey, OperationalDimensionSpec> = {
+  revenue: {
+    key: "revenue",
+    lightDimension: "demand",
+    label: "營收",
+    unit: "TWD",
+    denominatorLabel: "SiteScore P50 基準營收 (TWD)",
+    window: "7d_trailing",
+    operator: "<=",
+    source: "forecastops.alerts",
+    alertReasonCode: "sitescore_gap",
+    actualLabel: "實際營收",
+    baselineLabel: "SiteScore P50 基準",
+  },
+  unit_cost: {
+    key: "unit_cost",
+    lightDimension: "margin",
+    label: "費用單位量",
+    unit: "TWD/unit",
+    denominatorLabel: "服務單位量 (cycles) / 基準單位費用",
+    window: "rolling_7d",
+    operator: ">=",
+    source: "forecastops.alerts.unit_cost",
+    alertReasonCode: "unit_cost_deviation",
+    actualLabel: "實際單位費用",
+    baselineLabel: "基準單位費用",
+  },
+  cs_topic: {
+    key: "cs_topic",
+    lightDimension: "staffing",
+    label: "客服主題",
+    unit: "ratio",
+    denominatorLabel: "總服務量 / 訂單數",
+    window: "rolling_7d",
+    operator: ">=",
+    source: "forecastops.alerts.cs_topic",
+    alertReasonCode: "cs_topic_spike",
+    actualLabel: "客服主題客訴比率",
+    baselineLabel: "基準分母（訂單數）",
+  },
+  equipment_downtime: {
+    key: "equipment_downtime",
+    lightDimension: "operations",
+    label: "設備停機",
+    unit: "ratio",
+    denominatorLabel: "應稼動總分鐘數 (scheduled_minutes)",
+    window: "rolling_24h",
+    operator: ">=",
+    source: "forecastops.alerts.equipment_downtime",
+    alertReasonCode: "equipment_downtime_excess",
+    actualLabel: "設備停機比率",
+    baselineLabel: "基準分母（應稼動分鐘）",
+  },
+};
+
+export function operationalDimensionSpec(metric: unknown): OperationalDimensionSpec | null {
+  if (typeof metric !== "string") return null;
+  const normalized = metric.trim().toLowerCase();
+  return Object.hasOwn(OPERATIONAL_DIMENSION_SPECS, normalized)
+    ? OPERATIONAL_DIMENSION_SPECS[normalized as OperationalDimensionKey]
+    : null;
+}
 
 export type ForecastBand = { horizonWeeks: 4 | 8 | 12 | 24; p10: number; p50: number; p90: number };
 export type RecordedModelBinding = {
@@ -20,7 +90,8 @@ export type RecordedQualityGuard = {
 export type QualityAtRun = { state: "recorded"; reason: null; data: RecordedQualityGuard }
   | { state: "unavailable"; reason: "RECORDED_QUALITY_GUARD_UNAVAILABLE"; data: null };
 export type SavedForecastAction = "inspect_machine_uptime" | "review_staffing" | "open_recovery_plan"
-  | "launch_local_promotion" | "review_price_packaging" | "review_local_demand" | "create_intervention_candidate";
+  | "launch_local_promotion" | "review_price_packaging" | "review_local_demand" | "create_intervention_candidate"
+  | "review_unit_cost_drivers" | "triage_cs_topic_cluster" | "dispatch_equipment_maintenance";
 export type AlertAtRun = { state: "recorded"; reason: null; data: {
   alertId: string; level: "red" | "orange" | "yellow" | "green"; reasonCode: string; openedAt: string;
 } } | { state: "unavailable"; reason: "RECORDED_ALERT_EVIDENCE_UNAVAILABLE"; data: null };
@@ -31,7 +102,8 @@ export type RecommendationAtAlert = { state: "recorded"; reason: null; data: {
 } } | { state: "unavailable"; reason: "RECORDED_RECOMMENDATION_UNAVAILABLE"; data: null };
 export type RecordedForecast = {
   alertId: string; forecastOutputId: string; predictionRunId: string; forecastVersion: number;
-  targetMetric: string; bands: ForecastBand[]; actualRevenue: number; siteScoreBaselineP50: number | null;
+  targetMetric: OperationalDimensionKey; dimension?: OperationalDimensionDefinition;
+  bands: ForecastBand[]; actualRevenue: number; siteScoreBaselineP50: number | null;
   siteScoreGapRatio: number; trajectoryClass: string; turningPointProbability: number;
   predictionOriginTime: string; scoredAt: string; featureVersion: string; sourceSnapshotIds: string[];
   dataQualityScore: number | null; dataStalenessDays: number | null;
@@ -82,9 +154,18 @@ function isModelBinding(value: unknown): value is RecordedModelBinding {
 
 function isRecordedForecast(value: unknown): value is RecordedForecast {
   if (!object(value)) return false;
+  const spec = operationalDimensionSpec(value.targetMetric);
+  if (spec === null) return false;
+  if (value.dimension !== undefined) {
+    if (!object(value.dimension)
+      || value.dimension.key !== value.targetMetric
+      || value.dimension.lightDimension !== spec.lightDimension
+      || value.dimension.unit !== spec.unit) {
+      return false;
+    }
+  }
   const policy = value.policy;
-  return value.targetMetric === "revenue"
-    && ["alertId", "forecastOutputId", "predictionRunId", "trajectoryClass", "featureVersion"].every(key => text(value[key]))
+  return ["alertId", "forecastOutputId", "predictionRunId", "trajectoryClass", "featureVersion"].every(key => text(value[key]))
     && finite(value.forecastVersion) && Number.isInteger(value.forecastVersion) && value.forecastVersion > 0
     && Array.isArray(value.bands) && value.bands.length === 4
     && value.bands.every((band, index) => isBand(band) && band.horizonWeeks === [4, 8, 12, 24][index])
@@ -124,8 +205,10 @@ export function recordedQualityAtRun(forecast: RecordedForecast): QualityAtRun {
   const expectedLevel = saved.violated && saved.onViolation === "SUPPRESS_ALERT" ? "green"
     : saved.violated && saved.onViolation === "SUPPRESS_HIGH_CONFIDENCE" && saved.thresholdAlertLevel === "red"
       ? "orange" : saved.thresholdAlertLevel;
+  const spec = operationalDimensionSpec(forecast.targetMetric);
+  const normalReason = spec?.alertReasonCode ?? "sitescore_gap";
   const expectedReason = saved.violated && (saved.onViolation === "SUPPRESS_ALERT" || saved.thresholdAlertLevel === "red")
-    ? "data_quality_stale" : saved.thresholdAlertLevel === "green" ? "within_expected_band" : "sitescore_gap";
+    ? "data_quality_stale" : saved.thresholdAlertLevel === "green" ? "within_expected_band" : normalReason;
   if (saved.actualAlertLevel !== expectedLevel || saved.alertReasonCode !== expectedReason) return unavailable;
   return { state: "recorded", reason: null, data: {
     alertId: forecast.alertId, forecastOutputId: forecast.forecastOutputId, predictionRunId: forecast.predictionRunId,
@@ -152,6 +235,9 @@ const savedActionLabels: Record<SavedForecastAction, string> = {
   inspect_machine_uptime: "檢查設備可用率", review_staffing: "檢查現場人力", open_recovery_plan: "建立恢復計畫",
   launch_local_promotion: "評估在地促銷", review_price_packaging: "檢查價格與方案",
   review_local_demand: "檢查在地需求", create_intervention_candidate: "建立干預候選",
+  review_unit_cost_drivers: "檢視單位費用異常因子",
+  triage_cs_topic_cluster: "分流客服主題客訴",
+  dispatch_equipment_maintenance: "派工檢修異常設備",
 };
 export const savedForecastActionLabel = (action: SavedForecastAction) => savedActionLabels[action];
 const isSavedAction = (value: unknown): value is SavedForecastAction =>
@@ -237,6 +323,7 @@ function csvCell(value: string | number | null): string {
 export function visibleForecastCsv(forecast: RecordedForecast, storeId: string): string {
   const quality = recordedQualityAtRun(forecast);
   const saved = quality.state === "recorded" ? quality.data : null;
+  const spec = operationalDimensionSpec(forecast.targetMetric);
   const rows: (string | number | null)[][] = [[
     "store_id", "horizon_weeks", "p10", "p50", "p90", "actual_revenue", "sitescore_baseline_p50",
     "forecast_output_id", "prediction_run_id", "model_id", "model_version", "feature_version",
@@ -245,6 +332,7 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     "model_name", "model_stage", "model_engine", "artifact_sha256", "dataset_snapshot_id", "feature_schema_version", "label_version", "registry_version",
     "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
     "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run", "threshold_alert_level_at_run", "alert_reason_code",
+    "target_metric", "dimension_label", "light_dimension", "metric_unit", "denominator_label", "observation_window",
   ], ...forecast.bands.map(band => [
     storeId, band.horizonWeeks, band.p10, band.p50, band.p90, forecast.actualRevenue, forecast.siteScoreBaselineP50,
     forecast.forecastOutputId, forecast.predictionRunId, forecast.modelBinding.model_id, forecast.modelBinding.model_version,
@@ -258,6 +346,8 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     quality.state, saved?.evaluatedAt ?? null, saved?.maxStalenessDays ?? null,
     saved ? String(saved.violated) : null, saved?.onViolation ?? null, saved?.actualAlertLevel ?? null,
     saved?.thresholdAlertLevel ?? null, saved?.alertReasonCode ?? null,
+    forecast.targetMetric, spec?.label ?? null, spec?.lightDimension ?? null,
+    spec?.unit ?? null, spec?.denominatorLabel ?? null, spec?.window ?? null,
   ])];
   return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }

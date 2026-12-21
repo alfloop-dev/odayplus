@@ -20,6 +20,11 @@ from typing import Any, NoReturn, Protocol, TypeVar
 
 from pydantic import ValidationError
 
+from modules.forecastops.domain.forecasting import (
+    LIGHT_DIMENSION_SPECS,
+    alert_is_unknown_observation,
+    resolve_alert_dimension,
+)
 from modules.opsboard.domain.store_ops_reviews import (
     WORKFLOW_RECORD_TYPES,
     ActionSubmission,
@@ -166,16 +171,52 @@ def _validate_live_store_ops_state(state: Mapping[str, Any]) -> None:
                 raise StoreOpsLiveDataUnavailable("Store Ops risk score is invalid")
 
 
-def _unavailable_health_slot() -> dict[str, Any]:
-    return {
-        "state": "unavailable", "source": None,
-        "reasonCode": "CANONICAL_KPI_SOURCE_UNAVAILABLE", "message": "指標資料未取得",
+def _unavailable_health_slot(
+    dimension: str | None = None,
+    *,
+    source: str | None = None,
+    reason_code: str = "CANONICAL_KPI_SOURCE_UNAVAILABLE",
+    message: str | None = None,
+    record_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    spec = LIGHT_DIMENSION_SPECS.get(dimension) if dimension is not None else None
+    if spec is None:
+        return {
+            "state": "unavailable",
+            "source": source,
+            "reasonCode": reason_code,
+            "message": message or "指標資料未取得",
+        }
+    slot: dict[str, Any] = {
+        "state": "unavailable",
+        "source": source,
+        "reasonCode": reason_code,
+        "message": message or f"{spec.label} 指標資料未取得",
+        "dimension": spec.dimension.value,
+        "label": spec.label,
+        "unit": spec.unit,
+        "window": spec.window,
     }
+    if record_ids is not None:
+        slot["recordIds"] = record_ids
+    return slot
 
 
 def _alert_fact(alert: Any, key: str) -> Any:
     value = alert.get(key) if isinstance(alert, Mapping) else getattr(alert, key, None)
     return getattr(value, "value", value)
+
+
+def _alert_opened_at_key(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        except ValueError:
+            pass
+    return datetime.min.replace(tzinfo=UTC)
 
 
 def project_store_ops_health(
@@ -187,16 +228,20 @@ def project_store_ops_health(
     """Copy workflow data; only this read's canonical alerts can supply health.
 
     Stored colors, source names, flags and retained issue/evidence references
-    cannot establish a current observation. No current owner read means null
-    health, while the original issues and their complete histories stay usable.
-    An issue queue is not an equipment, staffing, margin or risk measurement.
+    cannot establish a current observation. Each operational dimension routes
+    exclusively to its own light slot so non-revenue alerts never masquerade
+    as revenue demand, and unknown/missing/zero-denominator observations stay
+    ``None`` (unavailable), never ``green``.
     """
     _validate_live_store_ops_state(state)
     result = _clone(state)
     for store in result["stores"]:
-        slots = {dimension: _unavailable_health_slot() for dimension in _LIGHT_DIMENSIONS}
+        slots = {dimension: _unavailable_health_slot(dimension) for dimension in _LIGHT_DIMENSIONS}
         lights: dict[str, str | None] = {dimension: None for dimension in _LIGHT_DIMENSIONS}
-        observations: list[tuple[str, str]] = []
+        by_dimension: dict[str, list[tuple[datetime, str, str | None, str | None]]] = {
+            dimension: [] for dimension in _LIGHT_DIMENSIONS
+        }
+        invalid_store_alerts = False
         if alerts_by_store is not None and tenant_id:
             current = alerts_by_store.get(str(store["id"]))
             invalid = current is None or not isinstance(current, (list, tuple))
@@ -213,7 +258,7 @@ def project_store_ops_health(
                     invalid = True
                     break
                 level = level.lower()
-                if level not in {"red", "orange", "yellow", "green"}:
+                if level not in {"red", "orange", "yellow", "green", "unknown"}:
                     invalid = True
                     break
                 status = _alert_fact(alert, "status")
@@ -222,23 +267,76 @@ def project_store_ops_health(
                     break
                 if status not in {"open", "acknowledged", "in_progress"}:
                     continue
-                observations.append((alert_id, "red" if level == "red" else "green" if level == "green" else "yellow"))
+                spec = resolve_alert_dimension(alert)
+                if spec is None:
+                    # Explicit unrecognized dimension fails closed; never dump into demand.
+                    continue
+                is_unknown, unknown_reason = alert_is_unknown_observation(alert)
+                opened_key = _alert_opened_at_key(_alert_fact(alert, "opened_at"))
+                if is_unknown or level == "unknown":
+                    by_dimension[spec.light_dimension].append(
+                        (opened_key, alert_id, None, unknown_reason or "missing_data")
+                    )
+                else:
+                    light_level = (
+                        "red" if level == "red" else "green" if level == "green" else "yellow"
+                    )
+                    by_dimension[spec.light_dimension].append(
+                        (opened_key, alert_id, light_level, None)
+                    )
             if invalid:
-                observations = []
+                invalid_store_alerts = True
+                for dim in _LIGHT_DIMENSIONS:
+                    by_dimension[dim] = []
                 slots["demand"]["reasonCode"] = "FORECASTOPS_OBSERVATION_UNAVAILABLE"
-        if observations:
-            levels = {level for _, level in observations}
-            lights["demand"] = "red" if "red" in levels else "yellow" if "yellow" in levels else "green"
-            slots["demand"] = {
-                "state": "available", "source": "forecastops.alerts",
-                "recordIds": sorted({key for key, _ in observations}),
-                "message": "本次 ForecastOps 政策觀測；其他指標資料未取得",
-            }
+
+        any_available = False
+        if not invalid_store_alerts:
+            for dim in _LIGHT_DIMENSIONS:
+                entries = by_dimension[dim]
+                if not entries:
+                    continue
+                latest_ts = max(entry[0] for entry in entries)
+                latest_entries = [entry for entry in entries if entry[0] == latest_ts]
+                observed = [(aid, lvl) for _, aid, lvl, _ in latest_entries if lvl is not None]
+                spec = LIGHT_DIMENSION_SPECS[dim]
+                if observed:
+                    levels = {lvl for _, lvl in observed}
+                    lights[dim] = (
+                        "red" if "red" in levels else "yellow" if "yellow" in levels else "green"
+                    )
+                    slots[dim] = {
+                        "state": "available",
+                        "source": spec.source,
+                        "recordIds": sorted({aid for aid, _ in observed}),
+                        "dimension": spec.dimension.value,
+                        "label": spec.label,
+                        "unit": spec.unit,
+                        "window": spec.window,
+                        "message": f"本次 {spec.label} 政策觀測",
+                    }
+                    any_available = True
+                else:
+                    unknown_ids = sorted({aid for _, aid, _, _ in latest_entries})
+                    reason = next(
+                        (r for _, _, _, r in latest_entries if r), "missing_data"
+                    ).upper()
+                    lights[dim] = None
+                    slots[dim] = _unavailable_health_slot(
+                        dim,
+                        source=spec.source,
+                        reason_code=reason,
+                        message=f"{spec.label} 資料不足或分母無效（unknown）",
+                        record_ids=unknown_ids,
+                    )
+
         store["lights"] = lights
         store["riskScore"] = None
         store["healthAvailability"] = {
-            "state": "degraded" if observations else "unavailable", "complete": False,
-            "lights": slots, "riskScore": _unavailable_health_slot(),
+            "state": "degraded" if any_available else "unavailable",
+            "complete": False,
+            "lights": slots,
+            "riskScore": _unavailable_health_slot(),
         }
     return result
 
@@ -1819,6 +1917,7 @@ def _four_light_summary(
                 continue
             counts[light_status] += 1
             issue_counts[light_status] += len(issues_by_store.get(str(store.get("id")), []))
+        spec = LIGHT_DIMENSION_SPECS[dimension]
         summary.append(
             {
                 "dimension": dimension,
@@ -1828,6 +1927,10 @@ def _four_light_summary(
                     "staffing": "Staffing",
                     "margin": "Margin",
                 }[dimension],
+                "operationalDimension": spec.dimension.value,
+                "operationalLabel": spec.label,
+                "unit": spec.unit,
+                "window": spec.window,
                 "counts": counts,
                 "issueCounts": issue_counts,
                 "unavailableCount": unavailable_count,

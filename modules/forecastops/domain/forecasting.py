@@ -5,7 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
-from enum import StrEnum
+from enum import Enum, StrEnum
 from typing import Any, Protocol
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -65,6 +65,227 @@ class AlertLevel(StrEnum):
     YELLOW = "yellow"
     ORANGE = "orange"
     RED = "red"
+    UNKNOWN = "unknown"
+
+
+class OperationalDimension(StrEnum):
+    REVENUE = "revenue"
+    UNIT_COST = "unit_cost"
+    CS_TOPIC = "cs_topic"
+    EQUIPMENT_DOWNTIME = "equipment_downtime"
+
+
+@dataclass(frozen=True)
+class OperationalDimensionSpec:
+    dimension: OperationalDimension
+    light_dimension: str
+    label: str
+    unit: str
+    numerator_label: str
+    denominator_label: str
+    window: str
+    operator: str
+    source: str
+    alert_reason_code: str
+    default_thresholds: Mapping[str, float]
+    default_max_staleness_days: int
+    window_days: int
+    actual_label: str
+    baseline_label: str
+    model_trained: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dimension": self.dimension.value,
+            "light_dimension": self.light_dimension,
+            "label": self.label,
+            "unit": self.unit,
+            "numerator_label": self.numerator_label,
+            "denominator_label": self.denominator_label,
+            "window": self.window,
+            "operator": self.operator,
+            "source": self.source,
+            "alert_reason_code": self.alert_reason_code,
+            "max_staleness_days": self.default_max_staleness_days,
+            "thresholds": [
+                {"level": level.upper(), "op": self.operator, "value": value}
+                for level, value in (
+                    ("red", self.default_thresholds["red"]),
+                    ("orange", self.default_thresholds["orange"]),
+                    ("yellow", self.default_thresholds["yellow"]),
+                )
+            ],
+            "model_trained": self.model_trained,
+        }
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.dimension.value,
+            "lightDimension": self.light_dimension,
+            "label": self.label,
+            "unit": self.unit,
+            "denominatorLabel": self.denominator_label,
+            "window": self.window,
+            "operator": self.operator,
+            "source": self.source,
+        }
+
+
+OPERATIONAL_DIMENSIONS: dict[str, OperationalDimensionSpec] = {
+    OperationalDimension.REVENUE.value: OperationalDimensionSpec(
+        dimension=OperationalDimension.REVENUE,
+        light_dimension="demand",
+        label="營收",
+        unit="TWD",
+        numerator_label="實際營收 - SiteScore P50 基準",
+        denominator_label="SiteScore P50 基準營收 (TWD)",
+        window="7d_trailing",
+        operator="<=",
+        source="forecastops.alerts",
+        alert_reason_code="sitescore_gap",
+        default_thresholds={"yellow": -0.10, "orange": -0.20, "red": -0.35},
+        default_max_staleness_days=2,
+        window_days=7,
+        actual_label="實際營收",
+        baseline_label="SiteScore P50 基準",
+    ),
+    OperationalDimension.UNIT_COST.value: OperationalDimensionSpec(
+        dimension=OperationalDimension.UNIT_COST,
+        light_dimension="margin",
+        label="費用單位量",
+        unit="TWD/unit",
+        numerator_label="總費用 - 基準單位費用 * 服務單位量",
+        denominator_label="服務單位量 (cycles) / 基準單位費用",
+        window="rolling_7d",
+        operator=">=",
+        source="forecastops.alerts.unit_cost",
+        alert_reason_code="unit_cost_deviation",
+        default_thresholds={"yellow": 0.10, "orange": 0.20, "red": 0.35},
+        default_max_staleness_days=2,
+        window_days=7,
+        actual_label="實際單位費用",
+        baseline_label="基準單位費用",
+    ),
+    OperationalDimension.CS_TOPIC.value: OperationalDimensionSpec(
+        dimension=OperationalDimension.CS_TOPIC,
+        light_dimension="staffing",
+        label="客服主題",
+        unit="ratio",
+        numerator_label="主題客訴案件數 (topic_case_count)",
+        denominator_label="總服務量 / 訂單數",
+        window="rolling_7d",
+        operator=">=",
+        source="forecastops.alerts.cs_topic",
+        alert_reason_code="cs_topic_spike",
+        default_thresholds={"yellow": 0.03, "orange": 0.06, "red": 0.10},
+        default_max_staleness_days=2,
+        window_days=7,
+        actual_label="客服主題客訴比率",
+        baseline_label="基準分母（訂單數）",
+    ),
+    OperationalDimension.EQUIPMENT_DOWNTIME.value: OperationalDimensionSpec(
+        dimension=OperationalDimension.EQUIPMENT_DOWNTIME,
+        light_dimension="operations",
+        label="設備停機",
+        unit="ratio",
+        numerator_label="設備停機總分鐘數 (downtime_minutes)",
+        denominator_label="應稼動總分鐘數 (scheduled_minutes)",
+        window="rolling_24h",
+        operator=">=",
+        source="forecastops.alerts.equipment_downtime",
+        alert_reason_code="equipment_downtime_excess",
+        default_thresholds={"yellow": 0.05, "orange": 0.12, "red": 0.20},
+        default_max_staleness_days=1,
+        window_days=1,
+        actual_label="設備停機比率",
+        baseline_label="基準分母（應稼動分鐘）",
+    ),
+}
+
+LIGHT_DIMENSION_SPECS: dict[str, OperationalDimensionSpec] = {
+    spec.light_dimension: spec for spec in OPERATIONAL_DIMENSIONS.values()
+}
+
+_REASON_CODE_TO_DIMENSION: dict[str, OperationalDimensionSpec] = {
+    spec.alert_reason_code: spec
+    for spec in OPERATIONAL_DIMENSIONS.values()
+    if spec.dimension is not OperationalDimension.REVENUE
+}
+
+FORECAST_RECOMMENDED_ACTIONS: tuple[str, ...] = (
+    "inspect_machine_uptime",
+    "review_staffing",
+    "open_recovery_plan",
+    "launch_local_promotion",
+    "review_price_packaging",
+    "review_local_demand",
+    "create_intervention_candidate",
+    "review_unit_cost_drivers",
+    "triage_cs_topic_cluster",
+    "dispatch_equipment_maintenance",
+)
+
+_UNKNOWN_REASON_CODES = frozenset({"missing_data", "zero_denominator", "missing_baseline"})
+
+
+def resolve_operational_dimension(key: str | None) -> OperationalDimensionSpec | None:
+    """Resolve either an operational dimension key or a Store Ops light key."""
+    normalized = str(key or "").strip().lower()
+    if not normalized:
+        return None
+    if normalized in OPERATIONAL_DIMENSIONS:
+        return OPERATIONAL_DIMENSIONS[normalized]
+    return LIGHT_DIMENSION_SPECS.get(normalized)
+
+
+def _alert_attr_or_key(alert: Any, key: str, default: Any = None) -> Any:
+    value = alert.get(key, default) if isinstance(alert, Mapping) else getattr(alert, key, default)
+    if isinstance(value, Enum):
+        return value.value
+    return default if value is None else value
+
+
+def resolve_alert_dimension(alert: Any) -> OperationalDimensionSpec | None:
+    """Determine which operational dimension owns an alert.
+
+    An explicit but unrecognized dimension marker returns ``None`` so callers
+    fail closed instead of silently coercing non-revenue alerts into ``demand``.
+    Legacy alerts without any dimension marker fall back to ``revenue``.
+    """
+    evidence = (
+        alert.get("evidence_json")
+        if isinstance(alert, Mapping)
+        else getattr(alert, "evidence_json", None)
+    )
+    if isinstance(evidence, Mapping):
+        for marker_key in ("light_dimension", "operational_dimension", "target_metric"):
+            if marker_key in evidence and evidence[marker_key] not in {None, ""}:
+                return resolve_operational_dimension(str(evidence[marker_key]))
+    reason = str(_alert_attr_or_key(alert, "alert_reason_code", "") or "").strip().lower()
+    if reason in _REASON_CODE_TO_DIMENSION:
+        return _REASON_CODE_TO_DIMENSION[reason]
+    return OPERATIONAL_DIMENSIONS[OperationalDimension.REVENUE.value]
+
+
+def alert_is_unknown_observation(alert: Any) -> tuple[bool, str | None]:
+    """Return ``(True, reason)`` when an alert represents unknown/unmeasurable data."""
+    level = str(_alert_attr_or_key(alert, "alert_level", "") or "").strip().lower()
+    evidence = (
+        alert.get("evidence_json")
+        if isinstance(alert, Mapping)
+        else getattr(alert, "evidence_json", None)
+    )
+    reason = str(_alert_attr_or_key(alert, "alert_reason_code", "") or "").strip().lower()
+    unknown_reason: str | None = None
+    observation_status = ""
+    if isinstance(evidence, Mapping):
+        observation_status = str(evidence.get("observation_status") or "").strip().lower()
+        raw_unknown_reason = evidence.get("unknown_reason")
+        if isinstance(raw_unknown_reason, str) and raw_unknown_reason.strip():
+            unknown_reason = raw_unknown_reason.strip().lower()
+    if level == AlertLevel.UNKNOWN.value or observation_status == "unknown" or reason in _UNKNOWN_REASON_CODES:
+        return True, unknown_reason or (reason if reason in _UNKNOWN_REASON_CODES else "missing_data")
+    return False, None
 
 
 def is_green_alert_level(level: object) -> bool:
@@ -78,6 +299,48 @@ def is_green_alert_level(level: object) -> bool:
     """
 
     return str(level or "").strip().lower() == AlertLevel.GREEN.value
+
+
+def is_unknown_alert_level(level: object) -> bool:
+    """Return whether a stored alert level is UNKNOWN (unmeasurable/missing data)."""
+
+    return str(level or "").strip().lower() == AlertLevel.UNKNOWN.value
+
+
+def is_actionable_alert_level(level: object) -> bool:
+    """Return whether a stored alert level is YELLOW, ORANGE, or RED."""
+
+    return str(level or "").strip().lower() in {
+        AlertLevel.YELLOW.value,
+        AlertLevel.ORANGE.value,
+        AlertLevel.RED.value,
+    }
+
+
+def forecast_output_identity(
+    prediction_run_id: str,
+    tenant_id: str,
+    store_id: str,
+    horizon_weeks: int,
+    target_metric: str = "revenue",
+) -> str:
+    """Stable forecast output ID preserving legacy revenue identities."""
+    if target_metric == OperationalDimension.REVENUE.value:
+        return _stable_id(
+            "forecast-output",
+            prediction_run_id,
+            tenant_id,
+            store_id,
+            f"w{horizon_weeks}",
+        )
+    return _stable_id(
+        "forecast-output",
+        prediction_run_id,
+        tenant_id,
+        store_id,
+        f"w{horizon_weeks}",
+        target_metric,
+    )
 
 
 class AlertDisposition(StrEnum):
@@ -116,6 +379,8 @@ class ForecastAlertPolicyEvaluation:
     alert_reason_code: str
     quality_guard: dict[str, Any] = field(default_factory=dict)
     threshold_alert_level: AlertLevel = AlertLevel.GREEN
+    observation_status: str = "observed"
+    unknown_reason: str | None = None
 
 
 def default_forecast_alert_policy(tenant_id: str) -> DecisionPolicy:
@@ -163,6 +428,9 @@ def default_forecast_alert_policy(tenant_id: str) -> DecisionPolicy:
             "data_quality_guard": {
                 "max_staleness_days": 2,
                 "on_violation": "SUPPRESS_HIGH_CONFIDENCE",
+            },
+            "operational_dimensions": {
+                key: spec.to_dict() for key, spec in OPERATIONAL_DIMENSIONS.items()
             },
         },
         declared_inputs=("sitescore_gap_ratio",),
@@ -338,6 +606,7 @@ class ForecastOutput:
     model_metadata: dict[str, Any] = field(default_factory=dict)
     data_staleness_days: int | None = None
     data_quality_score: float | None = None
+    observation_count: int | None = None
 
     def with_version(self, *, forecast_version: int, forecast_output_id: str) -> ForecastOutput:
         return ForecastOutput(
@@ -390,49 +659,51 @@ class ForecastOutput:
         }
 
 
-def evaluate_forecast_alert_policy(
-    policy: DecisionPolicy,
-    output: ForecastOutput,
+def _evaluate_metric_value(
+    *,
+    spec: OperationalDimensionSpec,
+    metric_value: float,
+    thresholds: Mapping[AlertLevel, float],
+    guard: tuple[int, str] | None,
+    staleness_days: int | None,
+    max_staleness_override: int | None = None,
+    policy_version_id: str,
 ) -> ForecastAlertPolicyEvaluation:
-    """Evaluate a versioned four-light policy without any threshold fallback.
-
-    The policy's threshold rows are the only source of alert levels. The data
-    quality guard is evaluated inside this policy evaluator so a stale series
-    cannot be treated as a high-confidence red alert by a separate caller-side
-    branch.
-    """
-
-    if policy.policy_kind != FORECAST_ALERT_POLICY_KIND:
+    if not math.isfinite(metric_value):
         raise ForecastAlertPolicyError(
-            f"cannot evaluate policy kind {policy.policy_kind!r} as a forecast alert policy"
+            f"policy {policy_version_id!r} cannot evaluate a non-finite metric value for {spec.dimension.value}"
         )
-    if not policy.reads("sitescore_gap_ratio"):
-        raise ForecastAlertPolicyError(
-            f"policy {policy.policy_version_id!r} does not declare sitescore_gap_ratio"
-        )
-
-    thresholds = _policy_thresholds(policy)
-    gap = output.sitescore_gap_ratio
-    if not math.isfinite(gap):
-        raise ForecastAlertPolicyError(
-            f"policy {policy.policy_version_id!r} cannot evaluate a non-finite sitescore gap"
-        )
-    if gap <= thresholds[AlertLevel.RED]:
-        threshold_level = AlertLevel.RED
-    elif gap <= thresholds[AlertLevel.ORANGE]:
-        threshold_level = AlertLevel.ORANGE
-    elif gap <= thresholds[AlertLevel.YELLOW]:
-        threshold_level = AlertLevel.YELLOW
+    if spec.operator == "<=":
+        if metric_value <= thresholds[AlertLevel.RED]:
+            threshold_level = AlertLevel.RED
+        elif metric_value <= thresholds[AlertLevel.ORANGE]:
+            threshold_level = AlertLevel.ORANGE
+        elif metric_value <= thresholds[AlertLevel.YELLOW]:
+            threshold_level = AlertLevel.YELLOW
+        else:
+            threshold_level = AlertLevel.GREEN
+    elif spec.operator == ">=":
+        if metric_value >= thresholds[AlertLevel.RED]:
+            threshold_level = AlertLevel.RED
+        elif metric_value >= thresholds[AlertLevel.ORANGE]:
+            threshold_level = AlertLevel.ORANGE
+        elif metric_value >= thresholds[AlertLevel.YELLOW]:
+            threshold_level = AlertLevel.YELLOW
+        else:
+            threshold_level = AlertLevel.GREEN
     else:
-        threshold_level = AlertLevel.GREEN
+        raise ForecastAlertPolicyError(
+            f"policy {policy_version_id!r} uses unsupported operator {spec.operator!r}"
+        )
 
-    guard = _policy_quality_guard(policy)
     guard_evidence: dict[str, Any] = {}
     level = threshold_level
-    reason = "sitescore_gap" if threshold_level is not AlertLevel.GREEN else "within_expected_band"
+    reason = spec.alert_reason_code if threshold_level is not AlertLevel.GREEN else "within_expected_band"
     if guard is not None:
-        max_staleness_days, action = guard
-        staleness_days = output.data_staleness_days
+        base_max_staleness, action = guard
+        max_staleness_days = (
+            max_staleness_override if max_staleness_override is not None else base_max_staleness
+        )
         violated = staleness_days is None or staleness_days > max_staleness_days
         guard_evidence = {
             "max_staleness_days": max_staleness_days,
@@ -454,7 +725,197 @@ def evaluate_forecast_alert_policy(
         alert_reason_code=reason,
         quality_guard=guard_evidence,
         threshold_alert_level=threshold_level,
+        observation_status="observed",
+        unknown_reason=None,
     )
+
+
+def evaluate_forecast_alert_policy(
+    policy: DecisionPolicy,
+    output: ForecastOutput,
+) -> ForecastAlertPolicyEvaluation:
+    """Evaluate a versioned four-light policy without any threshold fallback.
+
+    The policy's threshold rows are the only source of alert levels. The data
+    quality guard is evaluated inside this policy evaluator so a stale series
+    cannot be treated as a high-confidence red alert by a separate caller-side
+    branch. Missing observations or zero/missing denominators return UNKNOWN
+    rather than GREEN.
+    """
+
+    if policy.policy_kind != FORECAST_ALERT_POLICY_KIND:
+        raise ForecastAlertPolicyError(
+            f"cannot evaluate policy kind {policy.policy_kind!r} as a forecast alert policy"
+        )
+    spec = resolve_operational_dimension(output.target_metric)
+    if spec is None or spec.dimension.value != str(output.target_metric or "").strip().lower():
+        raise ForecastAlertPolicyError(
+            f"unsupported operational dimension {output.target_metric!r}"
+        )
+
+    if spec.dimension is OperationalDimension.REVENUE:
+        if not policy.reads("sitescore_gap_ratio"):
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} does not declare sitescore_gap_ratio"
+            )
+        thresholds = _policy_thresholds(policy)
+    else:
+        thresholds, _max_staleness_override = _policy_dimension_thresholds(policy, spec.dimension.value)
+
+    guard = _policy_quality_guard(policy)
+
+    if output.observation_count == 0:
+        return ForecastAlertPolicyEvaluation(
+            alert_level=AlertLevel.UNKNOWN,
+            alert_reason_code="missing_data",
+            quality_guard={},
+            threshold_alert_level=AlertLevel.UNKNOWN,
+            observation_status="unknown",
+            unknown_reason="missing_data",
+        )
+    if output.sitescore_baseline_p50 is None:
+        unknown_reason = (
+            "missing_baseline"
+            if spec.dimension in {OperationalDimension.REVENUE, OperationalDimension.UNIT_COST}
+            else "missing_data"
+        )
+        return ForecastAlertPolicyEvaluation(
+            alert_level=AlertLevel.UNKNOWN,
+            alert_reason_code=unknown_reason,
+            quality_guard={},
+            threshold_alert_level=AlertLevel.UNKNOWN,
+            observation_status="unknown",
+            unknown_reason=unknown_reason,
+        )
+    if not math.isfinite(output.sitescore_baseline_p50):
+        raise ForecastAlertPolicyError(
+            f"policy {policy.policy_version_id!r} cannot evaluate a non-finite denominator"
+        )
+    if output.sitescore_baseline_p50 <= 0:
+        return ForecastAlertPolicyEvaluation(
+            alert_level=AlertLevel.UNKNOWN,
+            alert_reason_code="zero_denominator",
+            quality_guard={},
+            threshold_alert_level=AlertLevel.UNKNOWN,
+            observation_status="unknown",
+            unknown_reason="zero_denominator",
+        )
+
+    return _evaluate_metric_value(
+        spec=spec,
+        metric_value=output.sitescore_gap_ratio,
+        thresholds=thresholds,
+        guard=guard,
+        staleness_days=output.data_staleness_days,
+        policy_version_id=policy.policy_version_id,
+    )
+
+
+def _policy_dimension_thresholds(
+    policy: DecisionPolicy,
+    dimension_key: str,
+) -> tuple[dict[AlertLevel, float], int | None]:
+    spec = OPERATIONAL_DIMENSIONS.get(dimension_key)
+    if spec is None:
+        raise ForecastAlertPolicyError(f"unsupported operational dimension {dimension_key!r}")
+    dimensions_cfg = policy.parameters.get("operational_dimensions")
+    if not isinstance(dimensions_cfg, Mapping):
+        raise ForecastAlertPolicyError(
+            f"policy {policy.policy_version_id!r} has no operational_dimensions configuration"
+        )
+    entry = dimensions_cfg.get(dimension_key)
+    if not isinstance(entry, Mapping):
+        raise ForecastAlertPolicyError(
+            f"policy {policy.policy_version_id!r} is missing operational dimension {dimension_key!r}"
+        )
+    raw_thresholds = entry.get("thresholds")
+    entries: list[tuple[str, Any]] = []
+    if isinstance(raw_thresholds, Mapping):
+        entries = [(str(level), value) for level, value in raw_thresholds.items()]
+    elif isinstance(raw_thresholds, Sequence) and not isinstance(raw_thresholds, (str, bytes)):
+        entries = [
+            (str(item.get("level", "")), item)
+            for item in raw_thresholds
+            if isinstance(item, Mapping)
+        ]
+    else:
+        raise ForecastAlertPolicyError(
+            f"policy {policy.policy_version_id!r} dimension {dimension_key!r} has no valid thresholds"
+        )
+
+    thresholds: dict[AlertLevel, float] = {}
+    for raw_level, raw_entry in entries:
+        try:
+            level = AlertLevel(str(raw_level).strip().lower())
+        except ValueError as exc:
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} dimension {dimension_key!r} contains an invalid alert level"
+            ) from exc
+        if level is AlertLevel.GREEN:
+            raise ForecastAlertPolicyError("forecast alert policy thresholds cannot define GREEN")
+        if level is AlertLevel.UNKNOWN:
+            raise ForecastAlertPolicyError("forecast alert policy thresholds cannot define UNKNOWN")
+        operator = spec.operator
+        value = raw_entry
+        if isinstance(raw_entry, Mapping):
+            operator = str(raw_entry.get("op") or spec.operator).strip()
+            value = raw_entry.get("value")
+        if operator != spec.operator:
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} dimension {dimension_key!r} only supports {spec.operator!r} thresholds"
+            )
+        try:
+            numeric_value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} dimension {dimension_key!r} has a non-numeric threshold"
+            ) from exc
+        if not math.isfinite(numeric_value):
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} dimension {dimension_key!r} has a non-finite threshold"
+            )
+        if level in thresholds:
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} dimension {dimension_key!r} defines {level.value} more than once"
+            )
+        thresholds[level] = numeric_value
+
+    missing = [
+        level.value
+        for level in (AlertLevel.RED, AlertLevel.ORANGE, AlertLevel.YELLOW)
+        if level not in thresholds
+    ]
+    if missing:
+        raise ForecastAlertPolicyError(
+            f"policy {policy.policy_version_id!r} dimension {dimension_key!r} is missing thresholds: {', '.join(missing)}"
+        )
+    if spec.operator == "<=":
+        ordered = thresholds[AlertLevel.RED] <= thresholds[AlertLevel.ORANGE] <= thresholds[AlertLevel.YELLOW]
+    else:
+        ordered = thresholds[AlertLevel.RED] >= thresholds[AlertLevel.ORANGE] >= thresholds[AlertLevel.YELLOW]
+    if not ordered:
+        raise ForecastAlertPolicyError(
+            f"policy {policy.policy_version_id!r} dimension {dimension_key!r} thresholds are not ordered from red to yellow"
+        )
+
+    max_staleness_override: int | None = None
+    raw_max_staleness = entry.get("max_staleness_days")
+    if raw_max_staleness is not None:
+        if isinstance(raw_max_staleness, bool):
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} dimension {dimension_key!r} has an invalid max_staleness_days"
+            )
+        try:
+            max_staleness_override = int(raw_max_staleness)
+        except (TypeError, ValueError) as exc:
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} dimension {dimension_key!r} has an invalid max_staleness_days"
+            ) from exc
+        if max_staleness_override < 0:
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} dimension {dimension_key!r} has an invalid max_staleness_days"
+            )
+    return thresholds, max_staleness_override
 
 
 def _policy_thresholds(policy: DecisionPolicy) -> dict[AlertLevel, float]:
@@ -483,6 +944,8 @@ def _policy_thresholds(policy: DecisionPolicy) -> dict[AlertLevel, float]:
             ) from exc
         if level is AlertLevel.GREEN:
             raise ForecastAlertPolicyError("forecast alert policy thresholds cannot define GREEN")
+        if level is AlertLevel.UNKNOWN:
+            raise ForecastAlertPolicyError("forecast alert policy thresholds cannot define UNKNOWN")
 
         input_name = "sitescore_gap_ratio"
         operator = "<="
@@ -943,6 +1406,7 @@ def _forecast_one(
     observations = forecast_input.observations
     data_staleness_days: int | None = None
     data_quality_score: float | None = None
+    observation_count: int | None = None
     if not observations:
         actual = 0.0
         baseline = None
@@ -1013,24 +1477,26 @@ def _forecast_one(
             f"ForecastOps horizon_days must be one of the canonical values: {supported}"
         )
     selected_band = bands[f"w{selected_horizon_weeks}"]
-    gap_ratio = _sitescore_gap_ratio(actual=actual, baseline=baseline)
+    spec = resolve_operational_dimension(forecast_input.target_metric)
+    if spec is None or spec.dimension.value != str(forecast_input.target_metric or "").strip().lower():
+        raise ForecastOpsError(f"Unsupported operational dimension '{forecast_input.target_metric}'")
+    if spec.dimension in {OperationalDimension.REVENUE, OperationalDimension.UNIT_COST}:
+        gap_ratio = _sitescore_gap_ratio(actual=actual, baseline=baseline)
+    else:
+        gap_ratio = _ratio_metric(numerator=actual, denominator=baseline)
     return ForecastOutput(
-        forecast_output_id=_stable_id(
-            "forecast-output",
+        forecast_output_id=forecast_output_identity(
             prediction_run_id,
             str(forecast_input.tenant_id),
             forecast_input.store_id,
-            # One store may be scored for several canonical horizons inside a
-            # single run; without the horizon in the identity the later inputs
-            # collide with the first and are silently dropped by the
-            # idempotent repository write.
-            f"w{selected_horizon_weeks}",
+            selected_horizon_weeks,
+            spec.dimension.value,
         ),
         tenant_id=str(forecast_input.tenant_id),
         store_id=forecast_input.store_id,
         prediction_run_id=prediction_run_id,
         horizon_days=forecast_input.horizon_days,
-        target_metric=forecast_input.target_metric,
+        target_metric=spec.dimension.value,
         p10=selected_band.p10,
         p50=selected_band.p50,
         p90=selected_band.p90,
@@ -1054,6 +1520,7 @@ def _forecast_one(
         model_metadata=model_metadata,
         data_staleness_days=data_staleness_days,
         data_quality_score=data_quality_score,
+        observation_count=len(observations),
     )
 
 
@@ -1073,6 +1540,11 @@ def _alert_for(
         tenant_id=output.tenant_id,
         at=_utc_datetime(opened_at),
     )
+    spec = resolve_operational_dimension(output.target_metric)
+    if spec is None or spec.dimension.value != str(output.target_metric or "").strip().lower():
+        raise ForecastAlertPolicyError(
+            f"unsupported operational dimension {output.target_metric!r}"
+        )
     evaluation = evaluate_forecast_alert_policy(policy, output)
     return Alert(
         alert_id=_stable_id(
@@ -1089,6 +1561,16 @@ def _alert_for(
             "forecast_p50": output.p50,
             "sitescore_baseline_p50": output.sitescore_baseline_p50,
             "sitescore_gap_ratio": output.sitescore_gap_ratio,
+            "target_metric": spec.dimension.value,
+            "operational_dimension": spec.dimension.value,
+            "light_dimension": spec.light_dimension,
+            "observation_status": evaluation.observation_status,
+            "unknown_reason": evaluation.unknown_reason,
+            "metric_definition": spec.to_dict(),
+            "metric_value": output.sitescore_gap_ratio,
+            "numerator": output.actual_revenue,
+            "denominator": output.sitescore_baseline_p50,
+            "source_snapshot_ids": list(output.source_snapshot_ids),
             "trajectory_class": output.trajectory_class,
             "engine_name": output.engine_name,
             "model_name": output.model_name,
@@ -1139,11 +1621,430 @@ def _handoff_for(
 
 
 def _recommended_actions(level: AlertLevel, output: ForecastOutput) -> list[str]:
+    return _recommended_actions_for_dimension(
+        level=level,
+        dimension_key=output.target_metric,
+        trajectory_class=output.trajectory_class,
+    )
+
+
+def _recommended_actions_for_dimension(
+    *,
+    level: AlertLevel,
+    dimension_key: str,
+    trajectory_class: str = "plateau",
+) -> list[str]:
+    spec = resolve_operational_dimension(dimension_key)
+    dim = spec.dimension if spec is not None else OperationalDimension.REVENUE
+    if dim is OperationalDimension.UNIT_COST:
+        return (
+            ["review_unit_cost_drivers", "open_recovery_plan"]
+            if level is AlertLevel.RED
+            else ["review_unit_cost_drivers", "create_intervention_candidate"]
+        )
+    if dim is OperationalDimension.CS_TOPIC:
+        return (
+            ["triage_cs_topic_cluster", "review_staffing", "open_recovery_plan"]
+            if level is AlertLevel.RED
+            else ["triage_cs_topic_cluster", "review_staffing"]
+        )
+    if dim is OperationalDimension.EQUIPMENT_DOWNTIME:
+        return (
+            ["dispatch_equipment_maintenance", "inspect_machine_uptime", "open_recovery_plan"]
+            if level is AlertLevel.RED
+            else ["dispatch_equipment_maintenance", "inspect_machine_uptime"]
+        )
     if level is AlertLevel.RED:
         return ["inspect_machine_uptime", "review_staffing", "open_recovery_plan"]
-    if output.trajectory_class == "declining":
+    if trajectory_class == "declining":
         return ["launch_local_promotion", "review_price_packaging"]
     return ["review_local_demand", "create_intervention_candidate"]
+
+
+@dataclass(frozen=True)
+class UnitCostEvent:
+    event_id: str
+    tenant_id: str
+    store_id: str
+    business_date: date
+    total_cost: float
+    service_units: float
+    baseline_unit_cost: float | None
+    source_snapshot_ids: tuple[str, ...] = ()
+    data_provenance: str = "SIMULATED"
+    data_quality_score: float | None = None
+
+
+@dataclass(frozen=True)
+class CustomerServiceTopicEvent:
+    event_id: str
+    tenant_id: str
+    store_id: str
+    business_date: date
+    topic: str
+    topic_case_count: int
+    total_service_orders: int
+    source_snapshot_ids: tuple[str, ...] = ()
+    data_provenance: str = "SIMULATED"
+    data_quality_score: float | None = None
+
+
+@dataclass(frozen=True)
+class EquipmentDowntimeEvent:
+    event_id: str
+    tenant_id: str
+    store_id: str
+    business_date: date
+    machine_id: str
+    downtime_minutes: float
+    scheduled_minutes: float
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    fault_code: str | None = None
+    source_snapshot_ids: tuple[str, ...] = ()
+    data_provenance: str = "SIMULATED"
+    data_quality_score: float | None = None
+
+
+def _evaluate_event_dimension(
+    *,
+    spec: OperationalDimensionSpec,
+    tenant_id: str,
+    store_id: str,
+    events: Sequence[Any],
+    as_of: datetime,
+    policy_repository: DecisionPolicyRepository | None,
+    run_id: str | None,
+    compute_metric: Any,
+) -> tuple[Alert, InterventionHandoff | None]:
+    normalized_tenant = str(tenant_id or "").strip()
+    normalized_store = str(store_id or "").strip()
+    if not normalized_tenant or not normalized_store:
+        raise ForecastOpsError(
+            "tenant_id and store_id are required for operational dimension evaluation"
+        )
+    if policy_repository is None:
+        raise ForecastAlertPolicyError(
+            "forecast alert policy_repository is required; refusing to produce an alert"
+        )
+    evaluated_at = _utc_datetime(as_of)
+    as_of_date = evaluated_at.date()
+    policy = resolve_policy(
+        policy_repository,
+        policy_kind=FORECAST_ALERT_POLICY_KIND,
+        tenant_id=normalized_tenant,
+        at=evaluated_at,
+    )
+    thresholds, max_staleness_override = _policy_dimension_thresholds(policy, spec.dimension.value)
+    guard = _policy_quality_guard(policy)
+
+    for event in events:
+        if str(event.tenant_id or "").strip() != normalized_tenant:
+            raise ForecastOpsError(
+                f"event {event.event_id!r} belongs to tenant {event.tenant_id!r}, expected {normalized_tenant!r}"
+            )
+        if str(event.store_id or "").strip() != normalized_store:
+            raise ForecastOpsError(
+                f"event {event.event_id!r} belongs to store {event.store_id!r}, expected {normalized_store!r}"
+            )
+
+    eligible = [event for event in events if event.business_date <= as_of_date]
+    source_event_ids: list[str] = []
+    source_snapshot_ids: list[str] = []
+    provenance_values: set[str] = set()
+    extra_evidence: dict[str, Any] = {}
+    numerator: float | None = None
+    denominator: float | None = None
+    metric_value: float | None = None
+    staleness_days: int | None = None
+    window_anchor_date: str | None = None
+
+    if not eligible:
+        evaluation = ForecastAlertPolicyEvaluation(
+            alert_level=AlertLevel.UNKNOWN,
+            alert_reason_code="missing_data",
+            quality_guard={},
+            threshold_alert_level=AlertLevel.UNKNOWN,
+            observation_status="unknown",
+            unknown_reason="missing_data",
+        )
+    else:
+        latest_date = max(event.business_date for event in eligible)
+        staleness_days = max((as_of_date - latest_date).days, 0)
+        window_anchor_date = latest_date.isoformat()
+        window_start = date.fromordinal(latest_date.toordinal() - (spec.window_days - 1))
+        window_events = sorted(
+            (event for event in eligible if window_start <= event.business_date <= latest_date),
+            key=lambda item: (item.business_date, item.event_id),
+        )
+        source_event_ids = [event.event_id for event in window_events]
+        source_snapshot_ids = sorted(
+            {snap for event in window_events for snap in event.source_snapshot_ids}
+        )
+        provenance_values = {str(event.data_provenance or "SIMULATED") for event in window_events}
+        computed = compute_metric(window_events)
+        numerator = computed["numerator"]
+        denominator = computed["denominator"]
+        metric_value = computed["metric_value"]
+        extra_evidence = dict(computed.get("extra") or {})
+        unknown_reason = computed.get("unknown_reason")
+        if unknown_reason is not None:
+            evaluation = ForecastAlertPolicyEvaluation(
+                alert_level=AlertLevel.UNKNOWN,
+                alert_reason_code=unknown_reason,
+                quality_guard={},
+                threshold_alert_level=AlertLevel.UNKNOWN,
+                observation_status="unknown",
+                unknown_reason=unknown_reason,
+            )
+        else:
+            evaluation = _evaluate_metric_value(
+                spec=spec,
+                metric_value=float(metric_value),
+                thresholds=thresholds,
+                guard=guard,
+                staleness_days=staleness_days,
+                max_staleness_override=max_staleness_override,
+                policy_version_id=policy.policy_version_id,
+            )
+
+    alert_id = _stable_id(
+        "forecast-alert",
+        spec.dimension.value,
+        normalized_tenant,
+        normalized_store,
+        run_id or evaluated_at.isoformat(),
+        policy.policy_version_id,
+    )
+    provenance = (
+        sorted(provenance_values)[0]
+        if len(provenance_values) == 1
+        else ("MIXED" if len(provenance_values) > 1 else "SIMULATED")
+    )
+    alert = Alert(
+        alert_id=alert_id,
+        tenant_id=normalized_tenant,
+        store_id=normalized_store,
+        alert_level=evaluation.alert_level,
+        alert_reason_code=evaluation.alert_reason_code,
+        evidence_json={
+            "target_metric": spec.dimension.value,
+            "operational_dimension": spec.dimension.value,
+            "light_dimension": spec.light_dimension,
+            "observation_status": evaluation.observation_status,
+            "unknown_reason": evaluation.unknown_reason,
+            "metric_definition": spec.to_dict(),
+            "metric_value": metric_value,
+            "numerator": numerator,
+            "denominator": denominator,
+            "source_event_ids": source_event_ids,
+            "source_snapshot_ids": source_snapshot_ids,
+            "data_provenance": provenance,
+            "model_trained": False,
+            "as_of": evaluated_at.isoformat(),
+            "window_anchor_date": window_anchor_date,
+            "staleness_days": staleness_days,
+            "policy_id": policy.policy_id,
+            "policy_version": policy.policy_label,
+            "policy_version_id": policy.policy_version_id,
+            "policy_semver": policy.policy_version,
+            "policy_parameters": dict(policy.parameters),
+            "data_quality_guard": evaluation.quality_guard,
+            "threshold_alert_level": evaluation.threshold_alert_level.value,
+            **extra_evidence,
+        },
+        opened_at=evaluated_at,
+        policy_id=policy.policy_id,
+        policy_version=policy.policy_label,
+        policy_version_id=policy.policy_version_id,
+    )
+    if alert.alert_level not in {AlertLevel.ORANGE, AlertLevel.RED}:
+        return alert, None
+    intervention_type = (
+        "maintenance"
+        if spec.dimension is OperationalDimension.EQUIPMENT_DOWNTIME
+        or alert.alert_level is AlertLevel.RED
+        else "operations"
+    )
+    handoff = InterventionHandoff(
+        handoff_id=_stable_id("intervention-handoff", alert.alert_id),
+        tenant_id=normalized_tenant,
+        alert_id=alert.alert_id,
+        store_id=normalized_store,
+        intervention_type=intervention_type,
+        eligibility_status="manual_review" if alert.alert_level is AlertLevel.RED else "eligible",
+        action_set_json={
+            "trigger_alert_level": alert.alert_level.value,
+            "trigger_reason_code": alert.alert_reason_code,
+            "recommended_actions": _recommended_actions_for_dimension(
+                level=alert.alert_level,
+                dimension_key=spec.dimension.value,
+            ),
+            "evidence": alert.evidence_json,
+        },
+        created_at=evaluated_at,
+    )
+    return alert, handoff
+
+
+def evaluate_unit_cost_events(
+    *,
+    tenant_id: str,
+    store_id: str,
+    events: Sequence[UnitCostEvent],
+    as_of: datetime,
+    policy_repository: DecisionPolicyRepository | None,
+    run_id: str | None = None,
+) -> tuple[Alert, InterventionHandoff | None]:
+    spec = OPERATIONAL_DIMENSIONS[OperationalDimension.UNIT_COST.value]
+
+    def _compute(window_events: list[UnitCostEvent]) -> dict[str, Any]:
+        total_cost = sum(float(event.total_cost) for event in window_events)
+        total_units = sum(float(event.service_units) for event in window_events)
+        baselines = [
+            event.baseline_unit_cost
+            for event in window_events
+            if event.baseline_unit_cost is not None
+        ]
+        if total_units <= 0:
+            return {
+                "numerator": total_cost,
+                "denominator": total_units,
+                "metric_value": None,
+                "unknown_reason": "zero_denominator",
+            }
+        if not baselines:
+            return {
+                "numerator": total_cost,
+                "denominator": None,
+                "metric_value": None,
+                "unknown_reason": "missing_baseline",
+            }
+        baseline_unit_cost = float(baselines[-1])
+        if baseline_unit_cost <= 0:
+            return {
+                "numerator": round(total_cost / total_units, 4),
+                "denominator": baseline_unit_cost,
+                "metric_value": None,
+                "unknown_reason": "zero_denominator",
+            }
+        actual_unit_cost = total_cost / total_units
+        deviation_ratio = round((actual_unit_cost - baseline_unit_cost) / baseline_unit_cost, 4)
+        return {
+            "numerator": round(actual_unit_cost, 4),
+            "denominator": round(baseline_unit_cost, 4),
+            "metric_value": deviation_ratio,
+            "extra": {
+                "total_cost": round(total_cost, 2),
+                "service_units": round(total_units, 2),
+            },
+        }
+
+    return _evaluate_event_dimension(
+        spec=spec,
+        tenant_id=tenant_id,
+        store_id=store_id,
+        events=events,
+        as_of=as_of,
+        policy_repository=policy_repository,
+        run_id=run_id,
+        compute_metric=_compute,
+    )
+
+
+def evaluate_cs_topic_events(
+    *,
+    tenant_id: str,
+    store_id: str,
+    events: Sequence[CustomerServiceTopicEvent],
+    as_of: datetime,
+    policy_repository: DecisionPolicyRepository | None,
+    run_id: str | None = None,
+) -> tuple[Alert, InterventionHandoff | None]:
+    spec = OPERATIONAL_DIMENSIONS[OperationalDimension.CS_TOPIC.value]
+
+    def _compute(window_events: list[CustomerServiceTopicEvent]) -> dict[str, Any]:
+        total_cases = sum(int(event.topic_case_count) for event in window_events)
+        # Sum distinct business_date order totals so multiple topics on the same day
+        # do not double-count the service order denominator.
+        daily_orders: dict[date, int] = {}
+        topic_counts: dict[str, int] = defaultdict(int)
+        for event in window_events:
+            topic_counts[str(event.topic)] += int(event.topic_case_count)
+            previous = daily_orders.get(event.business_date)
+            if previous is None or int(event.total_service_orders) > previous:
+                daily_orders[event.business_date] = int(event.total_service_orders)
+        total_orders = sum(daily_orders.values())
+        if total_orders <= 0:
+            return {
+                "numerator": total_cases,
+                "denominator": total_orders,
+                "metric_value": None,
+                "unknown_reason": "zero_denominator",
+                "extra": {"topic_counts": dict(sorted(topic_counts.items()))},
+            }
+        ratio = round(total_cases / total_orders, 4)
+        return {
+            "numerator": total_cases,
+            "denominator": total_orders,
+            "metric_value": ratio,
+            "extra": {"topic_counts": dict(sorted(topic_counts.items()))},
+        }
+
+    return _evaluate_event_dimension(
+        spec=spec,
+        tenant_id=tenant_id,
+        store_id=store_id,
+        events=events,
+        as_of=as_of,
+        policy_repository=policy_repository,
+        run_id=run_id,
+        compute_metric=_compute,
+    )
+
+
+def evaluate_equipment_downtime_events(
+    *,
+    tenant_id: str,
+    store_id: str,
+    events: Sequence[EquipmentDowntimeEvent],
+    as_of: datetime,
+    policy_repository: DecisionPolicyRepository | None,
+    run_id: str | None = None,
+) -> tuple[Alert, InterventionHandoff | None]:
+    spec = OPERATIONAL_DIMENSIONS[OperationalDimension.EQUIPMENT_DOWNTIME.value]
+
+    def _compute(window_events: list[EquipmentDowntimeEvent]) -> dict[str, Any]:
+        total_downtime = sum(float(event.downtime_minutes) for event in window_events)
+        total_scheduled = sum(float(event.scheduled_minutes) for event in window_events)
+        machine_ids = sorted({str(event.machine_id) for event in window_events})
+        fault_codes = sorted({str(event.fault_code) for event in window_events if event.fault_code})
+        if total_scheduled <= 0:
+            return {
+                "numerator": round(total_downtime, 2),
+                "denominator": round(total_scheduled, 2),
+                "metric_value": None,
+                "unknown_reason": "zero_denominator",
+                "extra": {"machine_ids": machine_ids, "fault_codes": fault_codes},
+            }
+        ratio = round(total_downtime / total_scheduled, 4)
+        return {
+            "numerator": round(total_downtime, 2),
+            "denominator": round(total_scheduled, 2),
+            "metric_value": ratio,
+            "extra": {"machine_ids": machine_ids, "fault_codes": fault_codes},
+        }
+
+    return _evaluate_event_dimension(
+        spec=spec,
+        tenant_id=tenant_id,
+        store_id=store_id,
+        events=events,
+        as_of=as_of,
+        policy_repository=policy_repository,
+        run_id=run_id,
+        compute_metric=_compute,
+    )
 
 
 def _stable_id(prefix: str, *parts: str) -> str:
@@ -1216,6 +2117,12 @@ def _sitescore_gap_ratio(*, actual: float, baseline: float | None) -> float:
     if baseline is None or baseline <= 0:
         return 0.0
     return round((actual - baseline) / baseline, 4)
+
+
+def _ratio_metric(*, numerator: float, denominator: float | None) -> float:
+    if denominator is None or denominator <= 0:
+        return 0.0
+    return round(numerator / denominator, 4)
 
 
 def _ordered_band(band: ForecastBand) -> ForecastBand:

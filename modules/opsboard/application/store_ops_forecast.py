@@ -12,11 +12,14 @@ from datetime import datetime
 from typing import Any
 
 from modules.forecastops.domain.forecasting import (
+    FORECAST_RECOMMENDED_ACTIONS,
     Alert,
     ForecastBand,
     ForecastOutput,
     InterventionHandoff,
     _stable_id,
+    forecast_output_identity,
+    resolve_operational_dimension,
 )
 from modules.opsboard.application.store_ops import StoreOpsLiveDataUnavailable
 from shared.domain.models import ForecastOutput as CanonicalForecastOutput
@@ -86,9 +89,16 @@ def _binding(output: ForecastOutput) -> dict[str, Any] | None:
 
 def _matches_alert(alert: Alert, output: ForecastOutput) -> bool:
     evidence = alert.evidence_json
+    if not isinstance(evidence, dict):
+        return False
+    if "target_metric" in evidence and evidence.get("target_metric") not in {None, ""}:
+        if evidence.get("target_metric") != output.target_metric:
+            return False
+    if "operational_dimension" in evidence and evidence.get("operational_dimension") not in {None, ""}:
+        if evidence.get("operational_dimension") != output.target_metric:
+            return False
     return (
-        isinstance(evidence, dict)
-        and evidence.get("policy_id") == alert.policy_id
+        evidence.get("policy_id") == alert.policy_id
         and evidence.get("policy_version") == alert.policy_version
         and evidence.get("policy_version_id") == alert.policy_version_id
         and all(evidence.get(key) == getattr(output, field) for key, field in (
@@ -104,6 +114,9 @@ def _matches_alert(alert: Alert, output: ForecastOutput) -> bool:
 def _joined_output(
     output: ForecastOutput, canonical: Any, run: Any, predictions: Any,
 ) -> bool:
+    spec = resolve_operational_dimension(output.target_metric)
+    if spec is None or spec.dimension.value != output.target_metric:
+        return False
     bands = [getattr(output, f"w{weeks}") for weeks in _WEEKS]
     if (
         type(output.horizon_days) is not int
@@ -153,10 +166,21 @@ def _joined_output(
     if len(matches) != 1:
         return False
     prediction = matches[0]
+    spec = resolve_operational_dimension(output.target_metric)
+    if spec is None:
+        return False
+    valid_target_unit = (
+        prediction.target_name == "revenue" and prediction.unit == "TWD"
+        if output.target_metric == "revenue"
+        else (
+            (prediction.target_name == output.target_metric and prediction.unit == spec.unit)
+            or (prediction.target_name == "revenue" and prediction.unit == "TWD")
+        )
+    )
     return (
         prediction.prediction_run_id == output.prediction_run_id
         and prediction.entity_type == "store" and prediction.entity_id == output.store_id
-        and prediction.target_name == "revenue" and prediction.unit == "TWD"
+        and valid_target_unit
         and (prediction.p10_value, prediction.p50_value, prediction.p90_value)
         == (output.p10, output.p50, output.p90)
         and prediction.explanation_json == {
@@ -201,11 +225,14 @@ def _quality_at_run(alert: Alert, output: ForecastOutput, run: PredictionRun) ->
         return unavailable
     # Verify internal consistency of this saved decision only. A contradiction
     # is unavailable evidence; never replace it with a newly computed decision.
+    spec = resolve_operational_dimension(output.target_metric)
+    if spec is None or spec.dimension.value != output.target_metric:
+        return unavailable
     threshold = evidence["threshold_alert_level"]
     if guard["violated"] != (guard["staleness_days"] is None or guard["staleness_days"] > maximum):
         return unavailable
     level = threshold
-    reason = "within_expected_band" if threshold == "green" else "sitescore_gap"
+    reason = "within_expected_band" if threshold == "green" else spec.alert_reason_code
     if guard["violated"] and action == "SUPPRESS_ALERT":
         level, reason = "green", "data_quality_stale"
     elif guard["violated"] and action == "SUPPRESS_HIGH_CONFIDENCE" and threshold == "red":
@@ -255,11 +282,7 @@ def _saved_recommendation(handoff: Any, alert: Alert, output: ForecastOutput) ->
     saved = handoff.action_set_json
     actions = saved.get("recommended_actions")
     # Original producer's action vocabulary, not another recommendation rule.
-    vocabulary = (
-        "inspect_machine_uptime", "review_staffing", "open_recovery_plan",
-        "launch_local_promotion", "review_price_packaging",
-        "review_local_demand", "create_intervention_candidate",
-    )
+    vocabulary = FORECAST_RECOMMENDED_ACTIONS
     if (
         saved.get("trigger_alert_level") != getattr(alert.alert_level, "value", None)
         or saved.get("trigger_reason_code") != alert.alert_reason_code
@@ -323,9 +346,12 @@ def current_issue_forecast(
         if len(candidates) != 1:
             return result
         output = candidates[0]
-        if type(output.horizon_days) is not int or output.forecast_output_id != _stable_id(
-            "forecast-output", output.prediction_run_id, tenant_id, output.store_id,
-            f"w{output.horizon_days // 7}",
+        if type(output.horizon_days) is not int or output.forecast_output_id != forecast_output_identity(
+            output.prediction_run_id,
+            tenant_id,
+            output.store_id,
+            output.horizon_days // 7,
+            output.target_metric,
         ) or not _matches_alert(alert, output):
             return result
         canonical = repository.get_canonical_forecast(tenant_id, output.forecast_output_id)
@@ -340,14 +366,18 @@ def current_issue_forecast(
         # being returned here or be silently ignored as an orphan.
         related = [row for row in history if row.tenant_id == tenant_id
                    and row.store_id == output.store_id
-                   and row.prediction_run_id == output.prediction_run_id]
+                   and row.prediction_run_id == output.prediction_run_id
+                   and row.target_metric == output.target_metric]
         counterparts = []
         from uuid import NAMESPACE_URL, uuid5
 
         for weeks in _WEEKS:
-            identity = _stable_id(
-                "forecast-output", output.prediction_run_id, tenant_id, output.store_id,
-                f"w{weeks}",
+            identity = forecast_output_identity(
+                output.prediction_run_id,
+                tenant_id,
+                output.store_id,
+                weeks,
+                output.target_metric,
             )
             domain = [row for row in related if row.horizon_days == weeks * 7]
             if any(row.forecast_output_id != identity for row in domain):
@@ -391,10 +421,14 @@ def current_issue_forecast(
         # Malformed retained values are not a model result. This contains no
         # database access; SQL failures above still roll back at the route.
         return result
+    spec = resolve_operational_dimension(output.target_metric)
+    if spec is None:
+        return result
     result.update(status="recorded", reason=None, data={
         "alertId": alert.alert_id, "forecastOutputId": output.forecast_output_id,
         "predictionRunId": output.prediction_run_id, "forecastVersion": output.forecast_version,
         "targetMetric": output.target_metric,
+        "dimension": spec.to_public_dict(),
         "bands": [{"horizonWeeks": weeks, **getattr(output, f"w{weeks}").to_dict()}
                   for weeks in _WEEKS],
         "actualRevenue": output.actual_revenue,

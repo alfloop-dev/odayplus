@@ -5,8 +5,8 @@ import { DataStatusBadge, Table, type TableColumnSpec } from "@oday-plus/ui";
 import { Button, StatusBadge } from "./components";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import {
-  readCurrentForecast, recordedQualityAtRun, visibleForecastCsv, type ForecastBand, type ForecastReadGuardFactory,
-  type ForecastReadResult, type RecordedForecast,
+  operationalDimensionSpec, readCurrentForecast, recordedQualityAtRun, visibleForecastCsv, type ForecastBand,
+  type ForecastReadGuardFactory, type ForecastReadResult, type RecordedForecast,
 } from "./storeOpsForecastClient";
 import styles from "./designAligned.module.css";
 
@@ -20,6 +20,9 @@ const percent = (value: number) => Number.isFinite(value * 100) ? `${amount(valu
 
 /** Four actual horizon observations; no daily interpolation or invented series. */
 function ForecastBandChart({ forecast }: { forecast: RecordedForecast }) {
+  const spec = operationalDimensionSpec(forecast.targetMetric);
+  const actualLegend = spec ? `${spec.actualLabel}記錄值` : "實際營收記錄值";
+  const baselineLegend = spec?.baselineLabel ?? "SiteScore P50 基準";
   // Reuse the original forecast chart dimensions and inherited shell tokens.
   const width = 540, height = 140, paddingX = 40, paddingY = 20;
   const values = forecast.bands.flatMap(row => [row.p10, row.p50, row.p90]);
@@ -51,8 +54,8 @@ function ForecastBandChart({ forecast }: { forecast: RecordedForecast }) {
     </svg>
     <div className={styles.chartLegend}>
       <span className={styles.legendItem}><i style={{ background: "var(--tone-info)" }} />P10–P90 區間／P50 點</span>
-      <span className={styles.legendItem}><i style={{ background: "var(--tone-success)" }} />實際營收記錄值</span>
-      {forecast.siteScoreBaselineP50 !== null ? <span className={styles.legendItem}><i style={{ background: "var(--tone-accent)" }} />SiteScore P50 基準</span> : null}
+      <span className={styles.legendItem}><i style={{ background: "var(--tone-success)" }} />{actualLegend}</span>
+      {forecast.siteScoreBaselineP50 !== null ? <span className={styles.legendItem}><i style={{ background: "var(--tone-accent)" }} />{baselineLegend}</span> : null}
     </div>
   </>;
 }
@@ -141,6 +144,16 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
   const { contextKey, context, generation, sourceGuard, result, setRetry,
     exportError, setExportError, exporting, setExporting } = read;
   const forecast = result?.state === "ready" ? result.forecast : null;
+  const spec = forecast ? operationalDimensionSpec(forecast.targetMetric) : null;
+  const heading = spec && spec.key !== "revenue"
+    ? `門市${spec.label}預測 · 4／8／12／24 週`
+    : "門市營收預測 · 4／8／12／24 週";
+  const unit = spec?.unit ?? "TWD";
+  const actualLabel = spec?.actualLabel ?? "實際營收";
+  const baselineLabel = spec?.baselineLabel ?? "SiteScore P50 基準";
+  const tableSummary = spec && spec.key !== "revenue"
+    ? `四個原始預測週期的 P10／P50／P90（${unit}），非每日序列`
+    : "四個原始預測週期的 P10／P50／P90（TWD），非每日營收序列";
   const columns: TableColumnSpec<ForecastBand>[] = [
     { id: "horizon", header: "預測週期", render: row => `${row.horizonWeeks} 週` },
     { id: "p10", header: "P10", render: row => amount(row.p10), align: "end" },
@@ -171,24 +184,29 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
 
   return <div className={styles.forecastChartSection} role="tabpanel" id="store-evidence-panel"
     aria-labelledby="store-evidence-tab-forecastOps" tabIndex={0} data-testid={forecast ? "store-forecast-recorded" : "store-forecast-unavailable"}>
-    <h4 id={title}>門市營收預測 · 4／8／12／24 週</h4>
+    <h4 id={title}>{heading}</h4>
     {showQuality ? <StoreOpsForecastQuality read={read} /> : null}
     {!result || result.state === "superseded" ? <p role="status">正在核對目前事件的預測來源。</p>
       : !forecast ? <>
         <p role="status">{result.state === "error" ? result.message : "此事件尚無可核對的預測資料；原事件工作流程仍可使用。"}</p>
         <Button size="sm" onClick={() => setRetry(value => value + 1)}>重新讀取預測</Button>
       </> : <>
-        <p>實際營收：{amount(forecast.actualRevenue)}；SiteScore P50 基準：{amount(forecast.siteScoreBaselineP50)}（TWD）。</p>
+        <p>{actualLabel}：{amount(forecast.actualRevenue)}；{baselineLabel}：{amount(forecast.siteScoreBaselineP50)}（{unit}）。</p>
         <p>軌跡：{forecast.trajectoryClass}；相對基準差距：{percent(forecast.siteScoreGapRatio)}；轉折機率：{percent(forecast.turningPointProbability)}。</p>
+        {spec ? <p role="status">營運維度：{spec.label}（{spec.key}）；單位：{spec.unit}；觀測窗：{spec.window}；分母：{spec.denominatorLabel}。</p> : null}
         <p role="status">資料品質：{forecast.dataQualityScore ?? "未提供"}；來源距預測日：{forecast.dataStalenessDays === null ? "未提供" : `${forecast.dataStalenessDays} 天`}。</p>
         <ForecastBandChart forecast={forecast} />
         <Table columns={columns} data={forecast.bands} density="compact" getRowKey={row => String(row.horizonWeeks)}
-          summary="四個原始預測週期的 P10／P50／P90（TWD），非每日營收序列" />
+          summary={tableSummary} />
         <Button size="sm" disabled={exporting} onClick={() => void exportVisible()}>匯出目前顯示的預測 CSV</Button>
         {exportError ? <p role="alert">匯出未完成，請重試。</p> : null}
         <details>
           <summary>版本與來源</summary>
           <dl>
+            {spec ? <>
+              <dt>營運維度／單位／觀測窗</dt><dd>{spec.label}（{spec.key}）／{spec.unit}／{spec.window}</dd>
+              <dt>分母定義</dt><dd>{spec.denominatorLabel}</dd>
+            </> : null}
             <dt>預測執行</dt><dd>{forecast.predictionRunId}</dd>
             <dt>輸出／版本</dt><dd>{forecast.forecastOutputId}／{forecast.forecastVersion}</dd>
             <dt>預測起點</dt><dd>{forecast.predictionOriginTime}</dd><dt>評分時間</dt><dd>{forecast.scoredAt}</dd>
