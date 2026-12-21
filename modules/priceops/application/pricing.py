@@ -523,8 +523,7 @@ class PriceOpsService:
         normalized_decision = normalize_approval_decision(decision)
         if normalized_decision not in {"approved", "rejected"}:
             raise ApprovalBlockedError("unsupported pricing approval decision")
-        if not reason.strip():
-            raise ApprovalBlockedError("decision reason is required")
+        require_decision_reason(reason)
         if normalized_decision == "approved":
             actor_blockers = self.approval_actor_blockers(plan_id, actor_id)
             if actor_blockers:
@@ -1163,6 +1162,16 @@ class PriceOpsService:
         return blockers
 
 
+def require_decision_reason(reason: str) -> None:
+    """Refuse an approval decision whose reason is blank.
+
+    ``PriceOpsService.approve`` enforces this; the approve route calls it
+    before reserving a command receipt so a refusal leaves the key unused.
+    """
+    if not reason.strip():
+        raise ApprovalBlockedError("decision reason is required")
+
+
 def normalize_approval_decision(decision: str) -> str:
     normalized = decision.strip().lower().replace("-", "_").replace(" ", "_")
     if normalized in {"approve", "approved"}:
@@ -1183,4 +1192,5 @@ __all__ = [
     "PriceOpsService",
     "StalePricePlanStateError",
     "normalize_approval_decision",
+    "require_decision_reason",
 ]

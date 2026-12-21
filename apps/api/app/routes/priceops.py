@@ -43,6 +43,7 @@ else:
         PriceOpsService,
         authorize_exploration,
         normalize_approval_decision,
+        require_decision_reason,
     )
     from modules.priceops.application.pricing import StalePricePlanStateError
     from modules.priceops.domain import (
@@ -1001,9 +1002,17 @@ else:
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
             require_independent_approval(plan_id, body.decision, request)
-            # No default: the service refuses a blank decision reason inside the
-            # command, after receipt lookup and before any write.
+            store, scoped_tenant = command_store(request), tenant_id(request)
+            # No default. Refuse a blank reason with the service's own rule before
+            # the receipt is reserved: process-local receipts cannot roll back,
+            # so a refusal inside the command would keep the key as FAILED.
             reason = _effective_reason(body.reason)
+            try:
+                require_decision_reason(reason)
+            except ApprovalBlockedError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+                ) from exc
             return _run(
                 lambda: service.approve(
                     plan_id,
@@ -1017,8 +1026,8 @@ else:
                 "priceops.approved.v1",
                 body.decision,
                 plan_id,
-                command_store=command_store(request),
-                tenant_id=tenant_id(request),
+                command_store=store,
+                tenant_id=scoped_tenant,
                 idempotency_key=idempotency_key,
                 body=body,
                 transition_reason=reason,

@@ -314,3 +314,100 @@ def test_activation_records_only_the_service_reason_and_replays_unchanged(activa
         assert replayed["audit_event_id"] == payload["audit_event_id"]
         assert effects(case.engine) == committed
         assert activation_receipt(case.engine, "activation-contract") == receipt
+
+
+def test_process_local_blank_approval_reason_leaves_no_receipt() -> None:
+    # The process-local receipt store has no rollback: a refusal after the
+    # key is reserved would leave a FAILED receipt that blocks the same key.
+    from shared.audit import InMemoryAuditLog
+    from shared.jobs.queue import InMemoryJobQueue
+
+    queue, audit = InMemoryJobQueue(), InMemoryAuditLog()
+    client = TestClient(
+        create_app(job_queue=queue, audit_log=audit),
+        headers={**PRICEOPS_HEADERS, "x-correlation-id": "corr-blank-approval"},
+    )
+    plan_id = "api-price-plan-blank-approval"
+    optimizer = client.post(
+        "/priceops/optimizer-jobs",
+        json={
+            "optimized_at": "2026-06-28T03:00:00Z",
+            "plans": [{
+                "tenant_id": "oday-tw",
+                "plan_id": plan_id,
+                "items": [{
+                    "item_id": "api-price-item-1",
+                    "store_id": "api-store-1",
+                    "machine_type": "washer-20kg",
+                    "unit_cost": 10.0,
+                    "current_price": 15.0,
+                    "baseline_demand": 500.0,
+                    "elasticity_value": -1.0,
+                    "applicable_min_price": 13.0,
+                    "applicable_max_price": 18.0,
+                    "margin_floor_ratio": 0.2,
+                    "max_increase_pct": 0.1,
+                }],
+            }],
+        },
+    )
+    assert optimizer.status_code == status.HTTP_202_ACCEPTED, optimizer.text
+    submit = client.post(
+        f"/priceops/plans/{plan_id}/submit",
+        json={"actor": "pricing-manager", "reason": "send plan to approval"},
+    )
+    assert submit.status_code == status.HTTP_200_OK, submit.text
+
+    path = f"/priceops/plans/{plan_id}/approve"
+    approver = {
+        **auth_headers(Role.PRICING_MANAGER, subject="independent-pricer"),
+        "Idempotency-Key": "blank-approval",
+    }
+    receipt_key = (
+        "command:v1:priceops:oday-tw:"
+        f"priceops:priceops.approved.v1:{plan_id}:blank-approval"
+    )
+
+    def state():
+        plan = client.get(f"/priceops/plans/{plan_id}")
+        assert plan.status_code == status.HTTP_200_OK, plan.text
+        jobs = {job_id: (job.status, job.version) for job_id, job in queue._jobs.items()}
+        # Authorization allow/deny records are per request; compare transitions.
+        events = [e.event_id for e in audit.list_events() if e.event_type.startswith("priceops.")]
+        return plan.json()["status_history"], events, jobs
+
+    before = state()
+    for blank in (" \t\n ", " "):
+        refused = client.post(path, headers=approver, json={"actor_id": "forged", "reason": blank})
+        assert refused.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY, refused.text
+        assert refused.json()["detail"] == "decision reason is required"
+        assert queue.get_by_idempotency_key(receipt_key) is None
+        assert state() == before
+
+    # Separation of duties still runs before the reason check.
+    own = client.post(path, json={"actor_id": "forged", "reason": " "})
+    assert own.status_code == status.HTTP_403_FORBIDDEN, own.text
+    assert state() == before
+
+    body = {"actor_id": "forged", "reason": " independently reviewed "}
+    approved = client.post(path, headers=approver, json=body)
+    assert approved.status_code == status.HTTP_200_OK, approved.text
+    payload = approved.json()
+    assert payload["idempotent_replay"] is False
+    history = client.get(f"/priceops/plans/{plan_id}").json()["status_history"]
+    assert history[-1]["reason"] == "independently reviewed"
+    assert history[-1]["actor"] == "independent-pricer"
+    (event,) = (e for e in audit.list_events() if e.event_id == payload["audit_event_id"])
+    assert event.metadata["reason"] == "independently reviewed"
+    committed = state()
+
+    replay = client.post(path, headers=approver, json=body)
+    assert replay.status_code == status.HTTP_200_OK, replay.text
+    assert replay.json()["idempotent_replay"] is True
+    assert replay.json()["audit_event_id"] == payload["audit_event_id"]
+    assert state() == committed
+
+    # A blank reason on the committed key is refused without touching it.
+    blank_again = client.post(path, headers=approver, json={"actor_id": "forged", "reason": " "})
+    assert blank_again.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY, blank_again.text
+    assert state() == committed
