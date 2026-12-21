@@ -22,7 +22,7 @@ import sys
 import urllib.parse
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_DNS, UUID, uuid4, uuid5
@@ -174,9 +174,14 @@ def account_id(username: str) -> str:
     return str(uuid5(NAMESPACE_DNS, username))
 
 
+def uuid4_like(name: str) -> str:
+    """A repeatable UUID that carries the version and variant bits of ``uuid4()``."""
+    return str(UUID(bytes=uuid5(NAMESPACE_DNS, name).bytes, version=4))
+
+
 def export_uuid(kind: str, sequence: int) -> str:
     """Stable UUIDs in the form the formal retained export issues (``str(uuid4())``)."""
-    return str(uuid5(NAMESPACE_DNS, f"offline-evidence-{kind}-{sequence:04d}"))
+    return uuid4_like(f"offline-evidence-{kind}-{sequence:04d}")
 
 
 def password_for(username: str) -> str:
@@ -12046,7 +12051,7 @@ def _r20_counterexample(rule: Any) -> Any:
         "nonempty_text": "   ",
         "text": {"leak": _R20_SENTINEL},
         "uuid": _R20_SENTINEL,
-        "uuid_text": _R20_SENTINEL,
+        "uuid4_text": _R20_SENTINEL,
     }[rule.kind]
 
 
@@ -12157,7 +12162,15 @@ def test_round20_canonical_history_contract_single_field_tamper_rejected(
 
 _R21_MISSING = object()
 #: Correctly formatted, but issued by nothing in these runs.
-_R22_OTHER_UUID = str(uuid5(NAMESPACE_DNS, "offline-evidence-never-issued"))
+_R22_OTHER_UUID = uuid4_like("offline-evidence-never-issued")
+#: Canonically spelled UUIDs that ``uuid4()`` cannot return.
+_R23_NOT_UUID4 = {
+    "nil": "00000000-0000-0000-0000-000000000000",
+    "max": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    "v1": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+    "v5": str(uuid5(NAMESPACE_DNS, "offline-evidence-not-uuid4")),
+    "v4_other_variant": "3f2504e0-4f89-41d3-0a0c-0305e82c3301",
+}
 
 
 def _r22_traceable(value: Any) -> bool:
@@ -12197,7 +12210,7 @@ def _r21_changed(rule: Any, value: Any) -> Any:
         return {**value, _R20_SENTINEL: _R20_SENTINEL}
     if rule.kind == "uuid":
         return account_id("governance.lead")
-    if rule.kind == "uuid_text":
+    if rule.kind == "uuid4_text":
         return _R22_OTHER_UUID
     return _R20_SENTINEL
 
@@ -12508,7 +12521,7 @@ def test_round21_every_export_contract_field_has_an_enforced_binding() -> None:
         | {f"export.{name}" for name in bj.GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT}
         | {
             f"authorized.{name}"
-            for name in (*bj.governance_export_outcome({}), "window", "program_label")
+            for name in (*bj.CANONICAL_EVIDENCE_EXPORT_FIELDS, "window")
         }
         | {
             "session.account_id",
@@ -12666,19 +12679,25 @@ def test_round20_export_field_contract_covers_every_formal_projection_field() ->
 #: audit event, authorization or preflight serves them, so their strict format is the whole
 #: check. A field may join this list only with a format that admits no free text.
 _R22_FORMAT_ONLY_FIELDS = {
-    "package.receiptId": "uuid_text",
-    "export.receipt_id": "uuid_text",
+    "package.receiptId": "uuid4_text",
+    "export.receipt_id": "uuid4_text",
     "package.artifactBytes": "positive_int",
     "export.artifact_bytes": "positive_int",
     "package.size": "nonempty_text",  # exactly f"{export.artifact_bytes} B"
 }
 _R22_DERIVED = {"derived.file": "export.export_id", "derived.size": "export.artifact_bytes"}
+#: An authorization may leave this condition out; the reply's own other copy then stands in, so
+#: it neither anchors a field nor breaks up a mutual pair.
+_R23_OPTIONAL_BINDINGS = {"authorized.expected_document_sha256": "package.artifactSha256"}
 _R22_OUTSIDE_PREFIXES = ("authorized.", "session.", "write.", "preflight.")
 
 
 def _r22_post_rules() -> dict[str, Any]:
+    """The POST contract as it applies when the authorization names no optional condition."""
     return {
-        f"{path or 'response'}.{name}": rule
+        f"{path or 'response'}.{name}": replace(
+            rule, binding=_R23_OPTIONAL_BINDINGS.get(rule.binding, rule.binding)
+        )
         for path, contract in bj.GOVERNANCE_EXPORT_POST_CONTRACT.items()
         for name, rule in contract.items()
     }
@@ -12729,7 +12748,7 @@ def test_round22_every_post_field_is_anchored_outside_the_reply_or_strictly_type
         "export.export_id",
         "export.receipt_id",
     ):
-        assert rules[name].kind == "uuid_text", name
+        assert rules[name].kind == "uuid4_text", name
 
 
 @pytest.mark.parametrize("binding", ["history.unserved", "export.unserved", "package.unserved"])
@@ -12751,6 +12770,7 @@ def test_round22_completeness_check_reports_a_new_unanchored_field(binding: str)
         "",
         UUID(_R22_OTHER_UUID),
         7,
+        *_R23_NOT_UUID4.values(),
     ],
 )
 def test_round22_strict_uuid_kind_accepts_only_the_issued_spelling(value: Any) -> None:
@@ -12943,3 +12963,184 @@ def test_round22_confirmed_export_is_committed_once_and_whole(
         ref for ref in r21_good_entry["audit_refs"] if ref["write"] == "export_evidence_package"
     ]
     assert ref["event_id"] == package["auditEventId"] == export_uuid("audit", 3)
+
+
+# -- round 23: distinct audit ids before saving, issued UUIDv4 ids, authorized digest -------
+
+
+class _R23ReusedAuthorizationWeb(BusinessWeb):
+    """The export's allow decision is served under the id of another request's event."""
+
+    def __init__(self, reused_id: str) -> None:
+        super().__init__()
+        self.reused_id = reused_id
+        self.renamed = 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+        resp = super().request(method, path, **kwargs)
+        if urllib.parse.urlsplit(path).path != "/api/v1/audit/events" or resp.status != 200:
+            return resp
+        payload = deepcopy(resp.payload)
+        events = payload.get("events", [])
+        if any(event["event_type"] == "audit.evidence_export.v1" for event in events):
+            for event in events:
+                if event["event_type"] == "security.authorization":
+                    event["event_id"] = self.reused_id
+                    self.renamed += 1
+        return Resp(resp.status, payload, headers=resp.headers)
+
+
+def _r23_event_ids(entry: dict[str, Any]) -> dict[str, str]:
+    """Event ids of other requests in a passing run; the double numbers them repeatably."""
+    (decision,) = [ref for ref in entry["audit_refs"] if ref["write"] == "decision"]
+    return {
+        "exporter_readback": entry["captured"]["exporter_readback"]["served_decision"]["event_id"],
+        "exporter_grant": entry["actor"]["verified_grants"]["exporter"]["event_id"],
+        "decision_write": decision["authorization_event_id"],
+    }
+
+
+@pytest.mark.parametrize("other", ["exporter_readback", "exporter_grant", "decision_write"])
+def test_round23_reused_authorization_event_id_keeps_nothing_of_the_export(
+    r21_good_entry: dict[str, Any], other: str
+) -> None:
+    """Reply, histories and export event all match, but one event id proves two requests."""
+    reused = _r23_event_ids(r21_good_entry)[other]
+    web = _R23ReusedAuthorizationWeb(reused)
+    entry, raw = _r21_run(web)
+    assert web.renamed
+    assert reused in {event["event_id"] for event in web.audit}
+    assert entry["status"] == "FAILED"
+    assert {row["check"] for row in entry["blockers"]} == {"audit:distinct_requests"}
+    _assert_no_unconfirmed_export_saved(entry)
+    assert [ref["write"] for ref in entry["audit_refs"]] == ["decision"]
+    assert entry["correlation_ids"]["export_evidence_package"]
+    new_row = web.evidence_exports[-1]
+    for unconfirmed in (
+        new_row["export_id"],
+        new_row["_audit_event_id"],
+        new_row["_record_hash"],
+        new_row["_bundle_checksum"],
+        new_row["_artifact_sha256"],
+        export_uuid("receipt", 3),
+    ):
+        assert unconfirmed not in raw, unconfirmed
+    assert _r21_problems(entry)
+
+    tampered = deepcopy(r21_good_entry)
+    for ref in tampered["audit_refs"]:
+        if ref["write"] == "export_evidence_package":
+            ref["authorization_event_id"] = reused
+    assert _r21_problems(tampered)
+
+
+def test_round23_ids_of_an_unsaved_export_cannot_prove_a_later_journey(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    """The withheld readback is not in the receipt, but its event id is still spent."""
+    reused = _r23_event_ids(r21_good_entry)["exporter_readback"]
+
+    class _ReusedLaterWeb(_R23ReusedAuthorizationWeb):
+        reused_later = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            if urllib.parse.urlsplit(path).path != "/api/v1/audit/events" or resp.status != 200:
+                return resp
+            events = resp.payload.get("events", [])
+            franchise_write = any(
+                event["event_type"] != "security.authorization"
+                and event["actor"] == account_id("franchisee.owner")
+                for event in events
+            )
+            for event in events if franchise_write else []:
+                if event["event_type"] == "security.authorization":
+                    event["event_id"] = self.reused_id
+                    self.reused_later += 1
+            return resp
+
+    web = _ReusedLaterWeb(reused)
+    _r16_seed_priors(web)
+    receipt, _, _ = run(web, selection=["governance", "franchise"])
+    assert web.renamed and web.reused_later
+    governance, franchise = (receipt["journeys"][name] for name in ("governance", "franchise"))
+    for entry in (governance, franchise):
+        assert entry["status"] == "FAILED"
+        assert {row["check"] for row in entry["blockers"]} == {"audit:distinct_requests"}
+    _assert_no_unconfirmed_export_saved(governance)
+
+
+@pytest.mark.parametrize("value", _R23_NOT_UUID4.values(), ids=_R23_NOT_UUID4)
+def test_round23_same_non_uuid4_in_both_receipt_ids_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any], value: str
+) -> None:
+    """The command receipt is only ever ``str(uuid4())``; no other source can refute the pair."""
+
+    def edit(payload: dict[str, Any]) -> bool:
+        payload["package"]["receiptId"] = value
+        payload["export"]["receipt_id"] = value
+        return True
+
+    web = _R21ReplyWeb("POST", _R20_EXPORT_POST_PATH, edit)
+    entry, raw = _r21_run(web)
+    assert web.edited == 1
+    assert entry["status"] == "FAILED"
+    assert {row["check"] for row in entry["blockers"]} == {"write:export_evidence_package:metadata"}
+    assert value not in raw
+    _assert_no_unconfirmed_export_saved(entry)
+
+    tampered = deepcopy(r21_good_entry)
+    assert edit(tampered["write_readbacks"]["export_evidence_package"])
+    assert _r21_problems(tampered)
+
+
+def _r23_run_with_digest(web: BusinessWeb, digest: str | None) -> tuple[dict[str, Any], str]:
+    _r16_seed_priors(web)
+    scope = scope_document()
+    body = scope["journeys"]["governance"]["writes"]["export_evidence_package"]["body"]
+    if digest is not None:
+        body["expectedDocumentSha256"] = digest
+    receipt, _, _ = run(web, scope=scope, selection=["governance"])
+    return receipt["journeys"]["governance"], json.dumps(receipt)
+
+
+def test_round23_authorized_document_digest_is_kept_and_compared(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    served = r21_good_entry["captured"]["evidence_export_artifact_sha256"]
+    assert (
+        "expected_document_sha256"
+        not in r21_good_entry["scope"]["authorized_outcomes"]["governance_export"]
+    )
+
+    entry, _ = _r23_run_with_digest(BusinessWeb(), served)
+    assert entry["status"] == "PASSED", entry["first_failure"]
+    outcome = entry["scope"]["authorized_outcomes"]["governance_export"]
+    assert outcome["expected_document_sha256"] == served
+    assert _r21_problems(entry) == []
+
+    # Reply, captures, both histories and the audit ref still agree with each other.
+    for other in ("0" * 64, served.upper(), "", None, 7):
+        tampered = deepcopy(entry)
+        tampered["scope"]["authorized_outcomes"]["governance_export"][
+            "expected_document_sha256"
+        ] = other
+        assert _r21_problems(tampered), other
+
+
+def test_round23_persisted_evidence_of_another_document_fails_the_authorized_digest() -> None:
+    """A mutually consistent reply, history and audit event of a document nobody authorized."""
+    authorized = "e" * 64
+    web = BusinessWeb()
+    entry, raw = _r23_run_with_digest(web, authorized)
+    new_row = web.evidence_exports[-1]
+    assert new_row["_artifact_sha256"] != authorized
+    assert entry["status"] == "FAILED"
+    assert {row["check"] for row in entry["blockers"]} == {"write:export_evidence_package:metadata"}
+    assert (
+        entry["scope"]["authorized_outcomes"]["governance_export"]["expected_document_sha256"]
+        == authorized
+    )
+    assert new_row["_artifact_sha256"] not in raw
+    _assert_no_unconfirmed_export_saved(entry)
+    assert _r21_problems(entry)
