@@ -1387,97 +1387,40 @@ def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> No
             pass
 
 
-def _canonical_task_event_refs(status: Any) -> tuple[dict[tuple[str, int], str], dict[str, int]]:
-    """Versioned task events the canonical board itself retains, and each task's version."""
-    refs: dict[tuple[str, int], str] = {}
-    versions: dict[str, int] = {}
+def _legacy_archive_refusal(archive: Path, destination: Path) -> str | None:
+    """Why ``archive`` cannot be handed over whole, or None.
 
-    def record(task_id: str, entry: Any) -> None:
-        if (
-            isinstance(entry, dict)
-            and entry.get("event_schema_version") == 1
-            and isinstance(entry.get("event_id"), str)
-            and type(entry.get("event_version")) is int
-            and entry["event_version"] > 0
-        ):
-            refs.setdefault((task_id, entry["event_version"]), entry["event_id"])
-
-    if not isinstance(status, dict):
-        return refs, versions
-    for task in status.get("tasks") or []:
-        if not isinstance(task, dict) or not isinstance(task.get("id"), str):
-            continue
-        task_id = task["id"]
-        if type(task.get("task_event_version")) is int:
-            versions[task_id] = task["task_event_version"]
-        record(task_id, task.get("last_task_event"))
-        for key in ("note_history", "review_reopen_history"):
-            for entry in task.get(key) or []:
-                record(task_id, entry)
-    for handoff in status.get("handoffs") or []:
-        if isinstance(handoff, dict) and isinstance(handoff.get("task_id"), str):
-            record(handoff["task_id"], handoff)
-    return refs, versions
-
-
-def _legacy_archive_binding_refusal(
-    archive: Path, refs: dict[tuple[str, int], str], versions: dict[str, int],
-) -> str | None:
-    """Why ``archive`` is not provably a rotation of this canonical log, or None.
-
-    Proof is the canonical board's own versioned task events: at least one
-    archived event must be retained there under the same task, version and
-    opaque id, and none may contradict it.  Directory, file name and
-    timestamps prove nothing on their own.
+    Binding the runtime to this canonical status root is the caller's proof;
+    this only refuses what readers could not merge as one rotation.
     """
+    if archive.is_symlink() or not archive.is_file():
+        return "not_a_regular_file"
+    if destination.exists() or destination.is_symlink():
+        return "name_conflict"
     try:
         with gzip.open(archive, "rt", encoding="utf-8") as handle:
             entries = [json.loads(line) for line in handle if line.strip()]
     except (OSError, EOFError, UnicodeDecodeError, ValueError) as exc:
         return f"unreadable:{type(exc).__name__}"
-    rotated_at = archive.stat().st_mtime
-    bound = 0
-    for entry in entries:
-        if not isinstance(entry, dict):
-            return "non_object_entry"
-        try:
-            ts = datetime.fromisoformat(str(entry.get("ts", "")).replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            ts = None
-        if ts is not None and ts > rotated_at + 1:
-            # Rotation completes after every write it moved.
-            return "entry_after_rotation"
-        task_id, event_id, version = entry.get("task_id"), entry.get("event_id"), entry.get("event_version")
-        if not (
-            entry.get("event_schema_version") == 1
-            and isinstance(task_id, str)
-            and isinstance(event_id, str)
-            and type(version) is int
-            and version > 0
-        ):
-            continue
-        retained = refs.get((task_id, version))
-        if retained is not None:
-            if retained != event_id:
-                return "contradicts_canonical_event"
-            bound += 1
-        elif task_id in versions and version > versions[task_id]:
-            return "event_beyond_canonical_version"
-    return None if bound else "no_canonical_event_binding"
+    if not all(isinstance(entry, dict) for entry in entries):
+        return "non_object_entry"
+    return None
 
 
 def adopt_legacy_activity_log_archives(config: dict[str, Any], legacy_root: Path) -> dict[str, list[Any]]:
-    """Move once, by copy, the Supervisor archives an older runtime rotated into
-    its own checkout (``legacy_root``) into this log's canonical archive dir.
+    """Copy, whole and once, the Supervisor archives an older runtime rotated
+    into its own checkout (``legacy_root``) into this log's canonical archive dir.
 
-    Call only while no writer of ``legacy_root`` runs.  Originals are never
-    modified.  An archive is adopted only when bound to the canonical board
-    (see ``_legacy_archive_binding_refusal``); unbound, conflicting or
-    unreadable ones stay where they are and are reported, so readers keep
-    failing closed on the history they would have carried.  Copies keep the
-    original bytes and rotation mtime, which is the order readers merge by.
-    Re-running is idempotent.  Any I/O failure removes every copy this call
-    made before re-raising.
+    The caller must already have proven that ``legacy_root`` is the runtime
+    that served this config's canonical status root, and must hold the
+    supervisor singleton lock with every writer of ``legacy_root`` stopped.
+    Originals are never modified.  Copies keep the original bytes and
+    rotation mtime, which is the order readers merge by; equal bytes are the
+    same rotation (gzip stamps its own write time), so re-running is
+    idempotent.  Before returning, every candidate is checked to be present
+    in the canonical dir with its bytes and mtime, rescanning for rotations
+    that appeared meanwhile.  Any failure removes every copy this call made
+    before re-raising.
     """
     log_path = config_path(config, "activity_log")
     canonical_dir = activity_log_archive_dir(log_path)
@@ -1485,52 +1428,56 @@ def adopt_legacy_activity_log_archives(config: dict[str, Any], legacy_root: Path
     result: dict[str, list[Any]] = {"adopted": [], "present": [], "unbound": []}
     if not legacy_dir.is_dir() or (canonical_dir.exists() and legacy_dir.samefile(canonical_dir)):
         return result
-    candidates = sorted(legacy_dir.glob(f"{log_path.stem}-*.jsonl.gz"))
-    if not candidates:
-        return result
-    status_file = config_path(config, "status_file")
+    pattern = f"{log_path.stem}-*.jsonl.gz"
+
+    def canonical_receipts() -> dict[str, int]:
+        if not canonical_dir.is_dir():
+            return {}
+        return {
+            hashlib.sha256(path.read_bytes()).hexdigest(): path.stat().st_mtime_ns
+            for path in canonical_dir.glob(pattern)
+        }
+
+    judged: set[Path] = set()
     try:
-        status = json.loads(status_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"canonical status is unreadable; legacy archives cannot be bound: {exc}") from exc
-    refs, versions = _canonical_task_event_refs(status)
-    # gzip stamps its own write time, so equal bytes are the same rotation.
-    existing = {
-        hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in canonical_dir.glob(f"{log_path.stem}-*.jsonl.gz")
-    } if canonical_dir.is_dir() else set()
-    try:
-        for archive in candidates:
-            if archive.is_symlink() or not archive.is_file():
-                result["unbound"].append((archive, "not_a_regular_file"))
-                continue
-            content = archive.read_bytes()
-            digest = hashlib.sha256(content).hexdigest()
-            destination = canonical_dir / archive.name
-            if digest in existing:
-                result["present"].append(archive)
-                continue
-            if destination.exists() or destination.is_symlink():
-                result["unbound"].append((archive, "name_conflict"))
-                continue
-            refusal = _legacy_archive_binding_refusal(archive, refs, versions)
-            if refusal:
-                result["unbound"].append((archive, refusal))
-                continue
-            canonical_dir.mkdir(parents=True, exist_ok=True)
-            temporary = canonical_dir / f".{archive.name}.adopting-{os.getpid()}"
-            try:
-                with temporary.open("wb") as handle:
-                    handle.write(content)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                original = archive.stat()
-                os.utime(temporary, ns=(original.st_atime_ns, original.st_mtime_ns))
-                os.link(temporary, destination)  # never replaces a concurrent file
-                result["adopted"].append(destination)
-            finally:
-                temporary.unlink(missing_ok=True)
-            existing.add(digest)
+        while True:
+            pending = [path for path in sorted(legacy_dir.glob(pattern)) if path not in judged]
+            if not pending:
+                break
+            existing = canonical_receipts()
+            for archive in pending:
+                judged.add(archive)
+                destination = canonical_dir / archive.name
+                content = archive.read_bytes() if archive.is_file() and not archive.is_symlink() else b""
+                digest = hashlib.sha256(content).hexdigest()
+                if content and digest in existing:
+                    result["present"].append(archive)
+                    continue
+                refusal = _legacy_archive_refusal(archive, destination)
+                if refusal:
+                    result["unbound"].append((archive, refusal))
+                    continue
+                canonical_dir.mkdir(parents=True, exist_ok=True)
+                temporary = canonical_dir / f".{archive.name}.adopting-{os.getpid()}"
+                try:
+                    with temporary.open("wb") as handle:
+                        handle.write(content)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    original = archive.stat()
+                    os.utime(temporary, ns=(original.st_atime_ns, original.st_mtime_ns))
+                    os.link(temporary, destination)  # never replaces a concurrent file
+                    result["adopted"].append(destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                existing[digest] = original.st_mtime_ns
+        # Readers must find every handed-over rotation exactly as rotated.
+        receipts = canonical_receipts()
+        for archive in [*result["present"], *(Path(path) for path in result["adopted"])]:
+            source = archive if archive in result["present"] else legacy_dir / archive.name
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            if receipts.get(digest) != source.stat().st_mtime_ns:
+                raise OSError(f"legacy archive {source} is not present unchanged in {canonical_dir}")
     except BaseException:
         discard_adopted_activity_log_archives(result["adopted"])
         raise

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -42,6 +43,9 @@ import worktree_cleanliness  # noqa: E402
 BWRAP_PROFILE_ARTIFACT = ".orchestrator/profiles/bwrap"
 INSTALLED_BWRAP_PROFILE = Path("/etc/apparmor.d/bwrap")
 SUPERVISOR_STOP_GRACE_SECONDS = 20.0
+# A watchdog may start the stopped version again before the rollout takes the lock.
+SWITCH_LOCK_TIMEOUT_SECONDS = 60.0
+SWITCH_LOCK_RETRY_SECONDS = 0.1
 # Proof needs one completed loop of the new process, which took 31s on the live
 # fleet on 2026-11-06 and grows with the amount of work queued.
 LOADED_RUNTIME_PROOF_TIMEOUT_SECONDS = 300.0
@@ -440,59 +444,114 @@ def stop_supervisors(runtime: Path) -> str | None:
     return f"supervisors of {runtime} did not stop: {remaining}" if remaining else None
 
 
+def previous_runtime_binding_refusal(
+    link: Path, previous: Path | None, status_root: Path, launcher_before: FileSnapshot,
+) -> str | None:
+    """Why ``previous`` is not proven to be the runtime of ``status_root``, or None.
+
+    The rollout knows the previous runtime only as the target of its stable
+    link.  That runtime served this canonical status root when the root's
+    status launcher is the one a rollout installed for the same link (and, on
+    watchdog installations, admission has verified the root's singleton is
+    held by that runtime's one supervisor or by nobody).  A runtime that is a
+    status root of its own may have rotated another root's log there.
+    """
+    if previous is None:
+        return "no_previous_runtime"
+    if previous == status_root:
+        return "previous_runtime_is_the_status_root"
+    if (previous / ".orchestrator" / "config.json").exists():
+        return "previous_runtime_has_its_own_status_root"
+    if not launcher_before.exists or launcher_before.content != status_launcher(link):
+        return "status_root_not_bound_to_runtime_link"
+    return None
+
+
 def adopt_previous_runtime_archives(
-    load_config: Callable[[], dict[str, Any]], previous_runtime: Path | None, target: Path, adopted: list[Path],
+    config: dict[str, Any], previous_runtime: Path | None, target: Path, binding_refusal: str | None,
+    adopted: list[Path], *, report_refusals: bool = True,
 ) -> None:
     """Hand the stopped runtime's Supervisor archives to the canonical archive.
 
     Runtimes before the canonical archive location rotated the canonical log
-    into their own checkout.  This runs once its writer has stopped and before
-    the selected runtime starts; ``adopted`` collects copies to discard if the
-    switch is rolled back.
+    into their own checkout.  Runs only under ``switch_lock`` with that
+    runtime's writers stopped and before the selected runtime is published;
+    ``adopted`` collects copies to discard if the switch is rolled back.  A
+    runtime not bound to this status root hands nothing over, so readers keep
+    failing closed on the history it holds.
     """
     if previous_runtime is None or previous_runtime == target:
         return
-    if not (previous_runtime / common.ACTIVITY_LOG_ARCHIVE_SUBDIR).is_dir():
+    legacy_dir = previous_runtime / common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+    if not legacy_dir.is_dir():
         return
-    outcome = common.adopt_legacy_activity_log_archives(load_config(), previous_runtime)
+    if binding_refusal:
+        if report_refusals:
+            print(f"legacy_archive_not_adopted={legacy_dir} reason={binding_refusal}")
+        return
+    running = common.iter_supervisor_pids(previous_runtime)
+    if running:
+        raise RuntimeError(f"supervisors of {previous_runtime} still running: {running}")
+    outcome = common.adopt_legacy_activity_log_archives(config, previous_runtime)
     adopted.extend(outcome["adopted"])
     for path in outcome["adopted"]:
         print(f"legacy_archive_adopted={path}")
-    for path, reason in outcome["unbound"]:
-        print(f"legacy_archive_not_adopted={path} reason={reason}")
+    if report_refusals:
+        for path, reason in outcome["unbound"]:
+            print(f"legacy_archive_not_adopted={path} reason={reason}")
 
 
-def restart_with_watchdog(
-    context: WatchdogContext, previous_runtime: Path | None, target: Path, target_sha: str, adopted: list[Path],
-) -> str | None:
-    """Replace only the supervisor; worker processes remain outside its lifetime.
+@contextlib.contextmanager
+def switch_lock(config: dict[str, Any], stop_users: Callable[[], str | None]) -> Iterator[None]:
+    """Hold the supervisor singleton lock while the selection changes.
+
+    It is the lock every supervisor version takes at startup and the one the
+    watchdog reads as liveness: while the rollout holds it, the watchdog
+    cannot free it and so starts no version, and a version started any other
+    way exits at once.  ``stop_users`` stops whichever version may hold it;
+    it is repeated if a watchdog started that version again before the lock
+    was taken.
+    """
+    path = common.supervisor_lock_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+", encoding="utf-8")
+    try:
+        deadline = time.monotonic() + SWITCH_LOCK_TIMEOUT_SECONDS
+        while True:
+            failure = stop_users()
+            if failure:
+                raise RuntimeError(failure)
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"supervisor lock {path} still held after stopping its users") from None
+                time.sleep(SWITCH_LOCK_RETRY_SECONDS)
+        yield
+    finally:
+        handle.close()
+
+
+def restart_with_watchdog(context: WatchdogContext, target: Path, target_sha: str) -> str | None:
+    """Start only the selected supervisor; worker processes remain outside its lifetime.
 
     The watchdog is the sole process manager on cron-based installations.  It
     starts from the stable runtime link and reads/writes state in the canonical
     status root, so a rollout does not introduce a systemd service alongside it.
-    Returns why the selected runtime is not proven to be serving, or None; by now
-    the link and launcher are switched, so an exception is one such reason too.
+    Returns why the selected runtime is not proven to be serving, or None.
     """
     try:
-        if previous_runtime is not None:
-            failure = stop_supervisors(previous_runtime)
-            if failure:
-                return failure
-        adopt_previous_runtime_archives(lambda: context.config, previous_runtime, target, adopted)
         return run_watchdog_and_prove(context, target, target_sha)
     except Exception as exc:
         return f"restart raised {type(exc).__name__}: {exc}"
 
 
-def recover_previous_runtime(context: WatchdogContext, previous_runtime: Path | None, target: Path) -> str:
-    """Report what actually serves after the link and launcher were restored."""
+def recover_previous_runtime(context: WatchdogContext, previous_runtime: Path | None) -> str:
+    """Start and report what actually serves after the selection was restored."""
+    if previous_runtime is None:
+        return "no previous runtime to restart"
     try:
-        if previous_runtime != target:
-            failure = stop_supervisors(target)
-            if failure:
-                return f"previous supervisor NOT verified: {failure}"
-        if previous_runtime is None:
-            return "no previous runtime to restart"
         previous_sha = git(previous_runtime, "rev-parse", "HEAD")
         failure = run_watchdog_and_prove(context, previous_runtime, previous_sha)
     except Exception as exc:
@@ -624,46 +683,100 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("refusing rollout: canonical protected paths changed before runtime switch")
 
     launcher_before = snapshot_file(launcher)
-    try:
-        # Install the stable entry point before changing the runtime symlink so
-        # every status writer immediately follows the same code plane.
-        replace_file(launcher, status_launcher(link), 0o755)
-        point_link(link, target)
-    except Exception:
-        restore_file(launcher, launcher_before)
-        restore_link(link, previous)
-        raise
-
-    adopted: list[Path] = []
+    binding_refusal = previous_runtime_binding_refusal(link, previous, status_root, launcher_before)
     if watchdog_context is not None:
-        failure = restart_with_watchdog(watchdog_context, previous, target, target_sha, adopted)
-    elif subprocess.run(["systemctl", "--user", "stop", args.service], text=True, check=False).returncode:
-        failure = f"systemctl stop {args.service} failed"
+        config = watchdog_context.config
+
+        def stop_previous() -> str | None:
+            return stop_supervisors(previous) if previous is not None else None
+
+        def stop_selected() -> str | None:
+            return stop_supervisors(target)
+
+        def start_selected() -> str | None:
+            return restart_with_watchdog(watchdog_context, target, target_sha)
+
+        def start_previous() -> str:
+            return recover_previous_runtime(watchdog_context, previous)
     else:
         try:
-            adopt_previous_runtime_archives(
-                lambda: load_status_config(status_root, live_config), previous, target, adopted,
-            )
-        except Exception as exc:
-            failure = f"legacy archive adoption raised {type(exc).__name__}: {exc}"
-        else:
-            started = subprocess.run(
-                ["systemctl", "--user", "start", args.service], text=True, check=False
-            ).returncode == 0
-            failure = None if started else f"systemctl start {args.service} failed"
+            config = load_status_config(status_root, live_config)
+        except (common.ConfigError, OSError, ValueError) as exc:
+            raise SystemExit(f"refusing rollout: unusable_config: {exc}") from exc
+
+        def systemctl(action: str) -> str | None:
+            completed = subprocess.run(["systemctl", "--user", action, args.service], text=True, check=False)
+            return f"systemctl {action} {args.service} failed" if completed.returncode else None
+
+        def stop_service(runtime: Path | None) -> str | None:
+            # The service unit is the process manager; a supervisor of the
+            # runtime started beside it would still hold the singleton.
+            return systemctl("stop") or (stop_supervisors(runtime) if runtime is not None else None)
+
+        def stop_previous() -> str | None:
+            return stop_service(previous)
+
+        def stop_selected() -> str | None:
+            return stop_service(target)
+
+        def start_selected() -> str | None:
+            return systemctl("start")
+
+        def start_previous() -> str:
+            failure = systemctl("start")
+            return f"previous service NOT started: {failure}" if failure else "previous service started"
+
+    def restore_selection() -> None:
+        restore_link(link, previous)
+        restore_file(launcher, launcher_before)
+
+    # Fixed order under one hold of the singleton lock: stop the previous
+    # version, hand its archives over and verify them, then publish the
+    # stable entry points.  Only after the lock is released can any version
+    # start, and only the selected one is reachable by then.
+    adopted: list[Path] = []
+    try:
+        with switch_lock(config, stop_previous):
+            try:
+                adopt_previous_runtime_archives(config, previous, target, binding_refusal, adopted)
+                # Install the stable entry point before changing the runtime
+                # symlink so every status writer follows the same code plane.
+                replace_file(launcher, status_launcher(link), 0o755)
+                point_link(link, target)
+                # A writer still running old code may have rotated meanwhile.
+                adopt_previous_runtime_archives(
+                    config, previous, target, binding_refusal, adopted, report_refusals=False,
+                )
+            except BaseException:
+                restore_selection()
+                common.discard_adopted_activity_log_archives(adopted)
+                raise
+    except Exception as exc:
+        failure = f"switch raised {type(exc).__name__}: {exc}"
+        raise SystemExit(
+            f"supervisor switch failed: {failure}; previous runtime and status launcher kept; {start_previous()}"
+        ) from exc
+
+    failure = start_selected()
     if failure is None:
         print(f"rollout complete: {link} -> {target}")
         return 0
 
-    restore_link(link, previous)
-    restore_file(launcher, launcher_before)
-    common.discard_adopted_activity_log_archives(adopted)
-    restored = f"supervisor restart failed: {failure}; restored previous runtime and status launcher"
-    if watchdog_context is not None:
-        raise SystemExit(f"{restored}; {recover_previous_runtime(watchdog_context, previous, target)}")
-    subprocess.run(["systemctl", "--user", "restart", args.service], text=True, check=False)
-    raise SystemExit(restored)
-
+    # Roll back in the reverse order: stop the selected version's users and
+    # take the lock, restore the selection, withdraw the handed-over copies,
+    # and only then start the previous version.
+    try:
+        with switch_lock(config, stop_selected):
+            restore_selection()
+            common.discard_adopted_activity_log_archives(adopted)
+    except Exception as exc:
+        raise SystemExit(
+            f"supervisor restart failed: {failure}; rollback NOT done, selected runtime left in place: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    raise SystemExit(
+        f"supervisor restart failed: {failure}; restored previous runtime and status launcher; {start_previous()}"
+    )
 
 if __name__ == "__main__":
     raise SystemExit(main())
