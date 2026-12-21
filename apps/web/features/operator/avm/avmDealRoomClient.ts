@@ -175,8 +175,8 @@ export function createAVMDealRoomClient(current: () => boolean, fetcher: typeof 
       await verify(detail.context);
       const mediaType = { json: "application/json", csv: "text/csv", pdf: "application/pdf" }[format];
       if (bytes.byteLength < 1 || response.headers.get("X-AVM-Export-Id") !== artifact.exportId
-        || response.headers.get("X-Content-SHA256") !== digest || response.headers.get("X-AVM-Canonical-SHA256") !== artifact.sha256
-        || !text(response.headers.get("X-AVM-Download-Audit-Id"))
+        || response.headers.get("X-Content-SHA256") !== digest
+        || response.headers.get("ETag") !== `"${digest}:${artifact.sha256}"`
         || response.headers.get("Content-Type")?.split(";")[0] !== mediaType
         || format === "json" && (digest !== artifact.sha256 || bytes.byteLength !== artifact.bytes)) invalid();
       return new Blob([bytes], { type: mediaType });

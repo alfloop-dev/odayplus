@@ -143,7 +143,7 @@ def create_avm_dealroom_router(*, factory, require_view, require_create, require
         return Response(content=row["content"], media_type=row["mediaType"],
             headers={"Content-Disposition": f'attachment; filename="{row["filename"]}"',
                      "X-Content-SHA256": row["sha256"], "X-AVM-Export-Id": row["exportId"],
-                     "X-AVM-Canonical-SHA256": row["canonicalSha256"],
+                     "ETag": f'"{row["sha256"]}:{row["canonicalSha256"]}"',
                      "X-AVM-Download-Audit-Id": row["auditEventId"],
                      "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 

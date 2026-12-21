@@ -639,7 +639,7 @@ def test_report_formats_read_exact_retained_version_and_hash_after_reopening_own
     for format, response in versions.items():
         assert response.status_code == 200, response.text
         assert response.headers["X-Content-SHA256"] == hashlib.sha256(response.content).hexdigest()
-        assert response.headers["X-AVM-Canonical-SHA256"] == artifact["sha256"]
+        assert response.headers["ETag"] == f'"{hashlib.sha256(response.content).hexdigest()}:{artifact["sha256"]}"'
         assert response.headers["Content-Disposition"].endswith(f'.{format}"')
         event = case.audit.get_event(response.headers["X-AVM-Download-Audit-Id"], tenant_id=TENANT)
         assert event.event_type == "avm.dataroom_downloaded.v1"

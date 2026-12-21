@@ -12,11 +12,14 @@ A newer valuation does not replace an earlier export's report/version.
   empty collections); it reuses the existing formula-safe evidence CSV writer.
 - PDF reuses the existing embedded-font, paginated evidence renderer. It is a
   recorded snapshot, **not** a newly calculated valuation or a complete report.
-- `X-Content-SHA256` identifies the downloaded representation;
-  `X-AVM-Canonical-SHA256` identifies the original retained JSON.
-  `X-AVM-Download-Audit-Id` references the same owner's transactional download
-  audit, binding both hashes and the original export audit. A generated response
-  is not an external archive acknowledgement or proof of client receipt.
+- `X-Content-SHA256` identifies the downloaded representation. The strong
+  `ETag` is `"<representation-sha256>:<canonical-json-sha256>"`, binding both
+  the selected bytes and original retained JSON. Both headers already pass
+  through the authenticated Web BFF; the browser checks both bindings.
+  The direct API's `X-AVM-Download-Audit-Id` references the same owner's
+  transactional download audit, binding both hashes and the original export
+  audit. A generated response is not an external archive acknowledgement or
+  proof of client receipt.
 - Unsupported formats are rejected. Missing renderer dependencies/fonts or
   unsupported glyphs remain unavailable, not empty successful downloads.
 

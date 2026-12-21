@@ -13,7 +13,8 @@ async function fixture(format: ReportFormat, changedHeader?: string) {
   const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
   const expected = { ...artifact, ...(format === "json" ? { sha256: digest, bytes: bytes.length } : {}) };
   const headers: Record<string, string> = { "X-AVM-Export-Id": expected.exportId, "X-Content-SHA256": digest,
-    "X-AVM-Canonical-SHA256": expected.sha256, "X-AVM-Download-Audit-Id": "actual-download-audit",
+    // Only headers already forwarded by the real authenticated BFF are used.
+    "ETag": `"${digest}:${expected.sha256}"`,
     "Content-Type": { json: "application/json", csv: "text/csv", pdf: "application/pdf" }[format] };
   if (changedHeader) headers[changedHeader] = "wrong-binding";
   const fetcher = vi.fn(async (input: RequestInfo | URL) => {
@@ -32,7 +33,7 @@ it.each(["json", "csv", "pdf"] as const)("verifies %s bytes and the original can
   expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(`/avm-export-abcd?format=${format}`))).toBe(true);
 });
 
-it.each(["X-AVM-Export-Id", "X-Content-SHA256", "X-AVM-Canonical-SHA256", "Content-Type"])("rejects a mismatched %s before download", async (header) => {
+it.each(["X-AVM-Export-Id", "X-Content-SHA256", "ETag", "Content-Type"])("rejects a mismatched %s before download", async (header) => {
   const { client, expected } = await fixture("pdf", header);
   await expect(client.download(detail, expected, "pdf")).rejects.toThrow("來源格式");
 });
