@@ -1811,7 +1811,6 @@ def test_decision_stack_initial_drift_authorized_replay_and_rescore_drift_recove
     bridge_database, monkeypatch, tmp_path
 ):
     from modules.listing.application.intake_score_delivery import IntakeScoreJobRepository
-    from shared.jobs.queue import JobFenceRejectedError
 
     docs_dir = _configure_env_decision_stack(tmp_path, monkeypatch)
     bundle = _bundle(bridge_database, monkeypatch)
@@ -1887,8 +1886,8 @@ def test_decision_stack_initial_drift_authorized_replay_and_rescore_drift_recove
         assert failed_req_1["status"] == "FAILED"
         assert failed_req_1["lastError"]["code"] == "SITESCORE_DECISION_CONTEXT_CHANGED"
 
-        # Old drifted request cannot be retried after active head release.
-        with pytest.raises(JobFenceRejectedError, match="SITESCORE_EXECUTION_OWNER_REJECTED"):
+        # The drifted request keeps its old pin and can never be replayed.
+        with pytest.raises(ScoreDeliveryDenied, match="SITESCORE_REPLAY_PINNED_INPUT_CHANGED"):
             delivery.retry_execution(
                 req_1["executionRequestId"],
                 principal=principal,
@@ -1910,6 +1909,74 @@ def test_decision_stack_initial_drift_authorized_replay_and_rescore_drift_recove
         assert _physical(bridge_database, job_id) == succeeded_init
     finally:
         restarted.engine.close()
+
+
+def test_decision_stack_other_failure_then_context_release_recovers_and_rejects_old_request(
+    bridge_database, monkeypatch, tmp_path
+):
+    from shared.jobs.queue import JobFenceRejectedError
+
+    docs_dir = _configure_env_decision_stack(tmp_path, monkeypatch)
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _promotion_client(bundle)
+        _, _, promotion = _approved_score(bridge_database, bundle, client)
+        candidate_id = promotion["candidate_site_id"]
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, promotion["site_score_job_id"]), bundle, model_runtime=runtime)
+        initial_job = _physical(bridge_database, promotion["site_score_job_id"])
+        bundle.assisted_intake_store.refresh(TENANT)
+        principal = Principal(MANAGER, frozenset({Role.EXPANSION_USER}), Scope(tenant_id=TENANT))
+        authority = SyntheticModelAuthority(bundle, runtime)
+        delivery = ScoreExecutionJobRepository(bundle, model_admission=authority)
+
+        # The request fails for a reason unrelated to its decision context.
+        stale = delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+        with bridge_database.connect() as connection:
+            connection.execute(
+                "UPDATE workflow.jobs SET cancellation_requested_at=now() WHERE job_id=%s", (stale["jobId"],)
+            )
+        handle_score_execution(_claim(bundle, stale["jobId"]), bundle, model_runtime=runtime, model_admission=authority)
+        cancelled = delivery.get_execution(stale["executionRequestId"], principal=principal)
+        assert cancelled["status"] == "CANCELLED"
+
+        # Unchanged sources keep the failed request authoritative: retry it, do not fork it.
+        context = delivery.execution_context(candidate_id, principal=principal)
+        assert context["activeExecutionRequest"]["executionRequestId"] == stale["executionRequestId"]
+        with pytest.raises(ScoreDeliveryConflict, match="ACTIVE_OR_FAILED"):
+            delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+
+        # A legitimately released source makes the old pin unusable but not the candidate.
+        _write_market_context_doc(
+            docs_dir, candidate_id, _released_market_context_doc(candidate_id, TENANT, manifest_id="mf-after-failure")
+        )
+        _seed_approved_physical_survey(
+            bundle, tenant_id=TENANT, candidate_site_id=candidate_id, survey_id="survey-after-failure"
+        )
+
+        def retry_stale():
+            return delivery.retry_execution(
+                stale["executionRequestId"], principal=principal,
+                expected_version=cancelled["actualVersion"], expected_job_version=cancelled["jobVersion"],
+                reason="Stale pin must stay rejected", idempotency_key=str(uuid4()), correlation_id=str(uuid4()),
+            )
+
+        with pytest.raises(ScoreDeliveryDenied, match="SITESCORE_REPLAY_PINNED_INPUT_CHANGED"):
+            retry_stale()
+        assert delivery.execution_context(candidate_id, principal=principal)["activeExecutionRequest"] is None
+        fresh = delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+        with pytest.raises(JobFenceRejectedError, match="SITESCORE_EXECUTION_OWNER_REJECTED"):
+            retry_stale()
+        handle_score_execution(_claim(bundle, fresh["jobId"]), bundle, model_runtime=runtime, model_admission=authority)
+        assert delivery.get_execution(fresh["executionRequestId"], principal=principal)["status"] == "SUCCEEDED"
+        latest = delivery._reports(TENANT).latest(candidate_id)
+        assert latest.report_version == 2
+        assert latest.decision_provenance["manifest_id"] == "mf-after-failure"
+        assert latest.recommendation.value == "GO"
+        assert delivery.get_execution(stale["executionRequestId"], principal=principal) == cancelled
+        assert _physical(bridge_database, promotion["site_score_job_id"]) == initial_job
+    finally:
+        bundle.engine.close()
 
 
 def test_decision_stack_missing_data_persists_per_field_reasons_after_restart(bridge_database, monkeypatch):

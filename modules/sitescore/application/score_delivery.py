@@ -206,16 +206,37 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                 return {"candidateSiteId": candidate_id, "reportId": report.report_id,
                         "reportVersion": report.report_version, "jobVersion": base["version"],
                         "originalJobId": str(original["job_id"]), "predecessorJobId": str(base["job_id"]),
-                        "activeExecutionRequest": self._active_receipt(principal.tenant_id, candidate_id)}
+                        "activeExecutionRequest": self._active_receipt(principal, candidate)}
 
-    def _active_receipt(self, tenant: str, candidate_id: str) -> dict | None:
-        documents = self._documents(tenant)
+    def _context_superseded(self, request: dict, candidate: Any, principal: Any) -> bool:
+        """Whether a failed request can never replay because its sources were re-released.
+
+        ``retry_execution`` rejects such a request for its stale pin, so it must
+        not keep blocking the candidate. Unchanged sources, or sources that
+        cannot be read, leave the failed request authoritative.
+        """
+        if (request.get("status") not in {"FAILED", "DEAD_LETTER", "CANCELLED"}
+                or "decision_context_pin" not in request):
+            return False
+        try:
+            _, current_pin = self._resolve_decision_context(
+                principal.tenant_id, candidate, principal=principal, actor_id=principal.subject_id,
+            )
+        except ScoreDeliveryDenied:
+            return False
+        return current_pin != request["decision_context_pin"]
+
+    def _active_receipt(self, principal: Any, candidate: Any) -> dict | None:
+        candidate_id = candidate.candidate_site.candidate_site_id
+        documents = self._documents(principal.tenant_id)
         head = documents.locked(documents.HEADS, candidate_id)
         if not head or head.get("active_request_id") is None:
             return None
         request = documents.locked(documents.REQUESTS, head["active_request_id"])
         if not request or request.get("candidate_site_id") != candidate_id:
             raise ScoreDeliveryUnavailable("SITESCORE_EXECUTION_RECEIPT_UNAVAILABLE")
+        if self._context_superseded(request, candidate, principal):
+            return None
         return self._request_receipt(request)
 
     def create_execution(self, command: Any, *, principal: Any) -> dict:
@@ -241,7 +262,8 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
             head = documents.locked(documents.HEADS, candidate_id)
             if head and head.get("active_request_id"):
                 active = documents.locked(documents.REQUESTS, head["active_request_id"])
-                if not active or active["status"] != "SUCCEEDED":
+                if not active or (active["status"] != "SUCCEEDED"
+                                  and not self._context_superseded(active, candidate, principal)):
                     raise ScoreDeliveryConflict("SITESCORE_EXECUTION_ACTIVE_OR_FAILED_REQUEST")
             with self._reports(tenant).report_guard(candidate_id):
                 predecessor, report = self._base(original, tenant, candidate_id)
@@ -370,19 +392,6 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
             head = documents.locked(documents.HEADS, row["payload"]["candidate_site_id"])
             documents.cas(documents.HEADS, row["payload"]["candidate_site_id"], head["version"],
                           {**head, "active_request_id": None, "latest_succeeded_request_id": request_id})
-        elif (
-            row["status"] in {"FAILED", "DEAD_LETTER"}
-            and isinstance(row.get("last_error"), dict)
-            and row["last_error"].get("code") == "SITESCORE_DECISION_CONTEXT_CHANGED"
-        ):
-            head = documents.locked(documents.HEADS, row["payload"]["candidate_site_id"])
-            if head and head.get("active_request_id") == request_id:
-                documents.cas(
-                    documents.HEADS,
-                    row["payload"]["candidate_site_id"],
-                    head["version"],
-                    {**head, "active_request_id": None},
-                )
 
     def _audit(self, row: dict, intake: dict, action: str, actor: str, *, result: str = "SUCCEEDED") -> None:
         audit_id = str(uuid4())
