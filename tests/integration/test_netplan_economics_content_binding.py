@@ -624,6 +624,12 @@ def test_outer_wrapper_version_change_cannot_relabel_old_economics_document(
         "tamper_context_period_grain_lowercase_month",
         "tamper_fb_lease_term_missing",
         "tamper_operating_snapshot_area_ping",
+        "drop_scenarios_key_and_bump_ebitda",
+        "tamper_assumptions_monthly_base_rent_zero",
+        "tamper_assumptions_demand_multiplier",
+        "tamper_assumptions_lease_deposit_months",
+        "tamper_assumptions_corporate_tax_rate",
+        "drop_scenarios_key_without_versioned_context",
     ],
 )
 def test_economics_internal_consistency_and_unit_tampers_withhold_candidate_input(
@@ -812,6 +818,60 @@ def test_economics_internal_consistency_and_unit_tampers_withhold_candidate_inpu
             float(bad_meta["operating_parameters_snapshot"]["area_ping"]) + 10.0
         )
         tampered_econ = replace(economics, metadata=bad_meta)
+    elif tamper == "drop_scenarios_key_and_bump_ebitda":
+        econ_dict = economics.to_dict()
+        econ_dict.pop("scenarios")
+        econ_dict["metrics"]["average_monthly_ebitda"] = 1_000_000.0
+        assert compute_economics_assumptions_sha256(econ_dict, currency="TWD") is None
+        tampered_econ = econ_dict
+    elif tamper == "tamper_assumptions_monthly_base_rent_zero":
+        econ_dict = economics.to_dict()
+        econ_dict["assumptions"]["monthly_base_rent"] = 0.0
+        assert compute_economics_assumptions_sha256(econ_dict, currency="TWD") is None
+        tampered_econ = econ_dict
+    elif tamper == "tamper_assumptions_demand_multiplier":
+        econ_dict = economics.to_dict()
+        econ_dict["assumptions"]["demand_multiplier"] = 9.9
+        assert compute_economics_assumptions_sha256(econ_dict, currency="TWD") is None
+        tampered_econ = econ_dict
+    elif tamper == "tamper_assumptions_lease_deposit_months":
+        econ_dict = economics.to_dict()
+        econ_dict["assumptions"]["lease_deposit_months"] = 12
+        assert compute_economics_assumptions_sha256(econ_dict, currency="TWD") is None
+        tampered_econ = econ_dict
+    elif tamper == "tamper_assumptions_corporate_tax_rate":
+        econ_dict = economics.to_dict()
+        econ_dict["assumptions"]["corporate_tax_rate"] = 0.01
+        assert compute_economics_assumptions_sha256(econ_dict, currency="TWD") is None
+        tampered_econ = econ_dict
+    elif tamper == "drop_scenarios_key_without_versioned_context":
+        unversioned_context = _market_context()
+        tampered_context = unversioned_context
+        feasibility = SiteFeasibilityService().evaluate_feasibility(
+            site_id=SITE_ID,
+            market_context=unversioned_context,
+            surveys=[_survey(SITE_ID)],
+            tenant_id=TENANT_ID,
+        )
+        unversioned_econ = SiteEconomicsService(
+            registry=synthetic_g2_registry()
+        ).evaluate_site_market_context(
+            market_context=unversioned_context,
+            tenant_id=TENANT_ID,
+            overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0),
+        )
+        sitescore = SiteScoreV3Service().evaluate(
+            site_id=SITE_ID,
+            manifest_id=MANIFEST_ID,
+            market_context=unversioned_context,
+            feasibility_doc=feasibility,
+            economics_doc=unversioned_econ,
+            tenant_id=TENANT_ID,
+        )
+        econ_dict = unversioned_econ.to_dict()
+        econ_dict.pop("scenarios")
+        assert compute_economics_assumptions_sha256(econ_dict, currency="TWD") is None
+        tampered_econ = econ_dict
 
     plan_doc = NetPlanEmgiIntegrationService().build_plan_document(
         tenant_id=TENANT_ID,

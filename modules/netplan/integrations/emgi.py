@@ -161,12 +161,131 @@ _VERSIONED_BASIS_FIELDS = (
 )
 
 
+def _numbers_close(left: Any, right: Any, *, abs_tol: float = 1e-6) -> bool:
+    left_num = _number(left)
+    right_num = _number(right)
+    return (
+        left_num is not None
+        and right_num is not None
+        and math.isclose(left_num, right_num, rel_tol=0.0, abs_tol=abs_tol)
+    )
+
+
+def _exact_int_equal(left: Any, right: Any) -> bool:
+    if (
+        isinstance(left, bool)
+        or isinstance(right, bool)
+        or left is None
+        or right is None
+    ):
+        return False
+    try:
+        return int(left) == int(right) and float(left) == int(left) and float(right) == int(right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _economics_cross_checks_consistent(
+    *,
+    assumptions_map: Mapping[str, Any],
+    operating_snapshot: Mapping[str, Any],
+    target_format_snapshot: Mapping[str, Any],
+    metrics_map: Mapping[str, Any],
+    base_scenario: Mapping[str, Any],
+) -> bool:
+    """Verify persisted SiteEconomics snapshots agree without recomputing SiteEconomics."""
+    if not (
+        assumptions_map
+        and operating_snapshot
+        and target_format_snapshot
+        and metrics_map
+        and base_scenario
+    ):
+        return False
+    if not (
+        _numbers_close(
+            operating_snapshot.get("monthly_base_rent"),
+            assumptions_map.get("monthly_base_rent"),
+        )
+        and _numbers_close(
+            operating_snapshot.get("area_ping"),
+            assumptions_map.get("area_ping"),
+        )
+        and _exact_int_equal(
+            operating_snapshot.get("lease_term_months"),
+            assumptions_map.get("lease_term_months"),
+        )
+        and _exact_int_equal(
+            operating_snapshot.get("lease_deposit_months"),
+            assumptions_map.get("lease_deposit_months"),
+        )
+        and _exact_int_equal(
+            operating_snapshot.get("rent_free_months"),
+            assumptions_map.get("rent_free_months"),
+        )
+    ):
+        return False
+    if not (
+        _numbers_close(
+            base_scenario.get("monthly_rent"),
+            assumptions_map.get("monthly_base_rent"),
+        )
+        and _numbers_close(
+            base_scenario.get("demand_multiplier"),
+            assumptions_map.get("demand_multiplier"),
+        )
+        and _numbers_close(
+            base_scenario.get("competitor_discount"),
+            assumptions_map.get("competitor_discount"),
+        )
+    ):
+        return False
+    financing_spec = _as_mapping(target_format_snapshot.get("financing_spec"))
+    tax_spec = _as_mapping(target_format_snapshot.get("tax_spec"))
+    residual_spec = _as_mapping(target_format_snapshot.get("residual_spec"))
+    if not (
+        _exact_int_equal(
+            financing_spec.get("loan_term_months"),
+            assumptions_map.get("loan_term_months"),
+        )
+        and _numbers_close(
+            tax_spec.get("corporate_tax_rate"),
+            assumptions_map.get("corporate_tax_rate"),
+        )
+        and _numbers_close(
+            residual_spec.get("equipment_salvage_ratio"),
+            assumptions_map.get("equipment_salvage_ratio"),
+        )
+    ):
+        return False
+    if not (
+        _numbers_close(
+            metrics_map.get("total_initial_cash_outlay"),
+            assumptions_map.get("total_initial_cash_outlay"),
+        )
+        and _numbers_close(
+            metrics_map.get("average_monthly_ebitda"),
+            base_scenario.get("average_monthly_ebitda"),
+        )
+        and _numbers_close(
+            metrics_map.get("levered_npv"),
+            base_scenario.get("levered_npv"),
+        )
+        and _numbers_close(
+            metrics_map.get("unlevered_npv"),
+            base_scenario.get("unlevered_npv"),
+        )
+    ):
+        return False
+    return True
+
+
 def compute_economics_assumptions_sha256(
     economics_doc: Any, *, currency: str = "TWD"
 ) -> str | None:
     """Hash a SiteEconomics document's persisted assumptions and snapshots without recomputing."""
 
-    if currency not in _SUPPORTED_CURRENCIES:
+    if economics_doc is None or currency not in _SUPPORTED_CURRENCIES:
         return None
     assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
     doc_horizon = _field(economics_doc, "horizon_months")
@@ -175,6 +294,9 @@ def compute_economics_assumptions_sha256(
     target_format_sha = _text(econ_meta.get("target_format_sha256"))
     target_format_snapshot = _as_mapping(econ_meta.get("target_format_snapshot"))
     operating_snapshot = _as_mapping(econ_meta.get("operating_parameters_snapshot"))
+    metrics_map = _as_mapping(_field(economics_doc, "metrics"))
+    scenarios_map = _as_mapping(_field(economics_doc, "scenarios"))
+    base_scenario = _as_mapping(scenarios_map.get("base"))
     doc_format_code = _text(_field(economics_doc, "format_code"))
     doc_format_version = _text(_field(economics_doc, "format_version"))
     assumptions_format_code = _text(assumptions_map.get("format_code"))
@@ -188,6 +310,8 @@ def compute_economics_assumptions_sha256(
         or target_format_sha is None
         or not target_format_snapshot
         or not operating_snapshot
+        or not metrics_map
+        or not base_scenario
         or doc_format_code is None
         or doc_format_version is None
         or doc_format_code != assumptions_format_code
@@ -196,23 +320,15 @@ def compute_economics_assumptions_sha256(
         or doc_format_version != snapshot_format_version
     ):
         return None
-    op_area_ping = _number(operating_snapshot.get("area_ping"))
-    assumptions_area_ping = _number(assumptions_map.get("area_ping"))
-    op_lease_raw = operating_snapshot.get("lease_term_months")
-    assumptions_lease_raw = assumptions_map.get("lease_term_months")
-    if (
-        op_area_ping is None
-        or assumptions_area_ping is None
-        or not math.isclose(op_area_ping, assumptions_area_ping, rel_tol=0.0, abs_tol=1e-6)
-        or isinstance(op_lease_raw, bool)
-        or isinstance(assumptions_lease_raw, bool)
-        or op_lease_raw is None
-        or assumptions_lease_raw is None
+    if not _economics_cross_checks_consistent(
+        assumptions_map=assumptions_map,
+        operating_snapshot=operating_snapshot,
+        target_format_snapshot=target_format_snapshot,
+        metrics_map=metrics_map,
+        base_scenario=base_scenario,
     ):
         return None
     try:
-        if int(op_lease_raw) != int(assumptions_lease_raw):
-            return None
         if content_sha256(dict(target_format_snapshot)) != target_format_sha:
             return None
         operating_parameters_sha256 = content_sha256(dict(operating_snapshot))
@@ -1045,6 +1161,7 @@ class NetPlanEmgiIntegrationService:
             )
 
         assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
+        operating_snapshot = _as_mapping(econ_meta.get("operating_parameters_snapshot"))
         doc_format_code = _text(_field(economics_doc, "format_code"))
         doc_format_version = _text(_field(economics_doc, "format_version"))
         if assumptions_map:
@@ -1060,6 +1177,32 @@ class NetPlanEmgiIntegrationService:
                 verdict.downgrade(
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics metrics total_initial_cash_outlay does not match persisted assumptions snapshot.",
+                )
+            if operating_snapshot and not (
+                _numbers_close(
+                    operating_snapshot.get("monthly_base_rent"),
+                    assumptions_map.get("monthly_base_rent"),
+                )
+                and _numbers_close(
+                    operating_snapshot.get("area_ping"),
+                    assumptions_map.get("area_ping"),
+                )
+                and _exact_int_equal(
+                    operating_snapshot.get("lease_term_months"),
+                    assumptions_map.get("lease_term_months"),
+                )
+                and _exact_int_equal(
+                    operating_snapshot.get("lease_deposit_months"),
+                    assumptions_map.get("lease_deposit_months"),
+                )
+                and _exact_int_equal(
+                    operating_snapshot.get("rent_free_months"),
+                    assumptions_map.get("rent_free_months"),
+                )
+            ):
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics operating_parameters_snapshot does not match persisted assumptions snapshot.",
                 )
             target_snapshot = _as_mapping(econ_meta.get("target_format_snapshot"))
             if (
@@ -1080,10 +1223,11 @@ class NetPlanEmgiIntegrationService:
                     "Economics format_code or format_version does not match persisted format snapshot.",
                 )
 
-        # Verify persisted metrics/decision match the persisted base scenario summary
+        # Verify persisted metrics/decision/assumptions match the persisted base scenario summary
         # without recomputing SiteEconomics.
         scenarios_map = _as_mapping(_field(economics_doc, "scenarios"))
         base_scenario = _as_mapping(scenarios_map.get("base"))
+        fb = _as_mapping(econ_meta.get("financial_basis"))
         if base_scenario:
             econ_metrics = _field(economics_doc, "metrics")
             metrics_ebitda = _number(_field(econ_metrics, "average_monthly_ebitda"))
@@ -1100,13 +1244,33 @@ class NetPlanEmgiIntegrationService:
             for metric_name in ("levered_npv", "unlevered_npv"):
                 metric_val = _number(_field(econ_metrics, metric_name))
                 base_val = _number(base_scenario.get(metric_name))
-                if metric_val is not None and base_val is not None and not math.isclose(
-                    metric_val, base_val, rel_tol=0.0, abs_tol=1e-6
+                if (
+                    metric_val is None
+                    or base_val is None
+                    or not math.isclose(metric_val, base_val, rel_tol=0.0, abs_tol=1e-6)
                 ):
                     verdict.downgrade(
                         CandidateAdmission.WITHHELD_PROVENANCE,
                         f"Economics metrics {metric_name} does not match persisted base scenario.",
                     )
+            if assumptions_map and not (
+                _numbers_close(
+                    base_scenario.get("monthly_rent"),
+                    assumptions_map.get("monthly_base_rent"),
+                )
+                and _numbers_close(
+                    base_scenario.get("demand_multiplier"),
+                    assumptions_map.get("demand_multiplier"),
+                )
+                and _numbers_close(
+                    base_scenario.get("competitor_discount"),
+                    assumptions_map.get("competitor_discount"),
+                )
+            ):
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics persisted base scenario does not match persisted assumptions snapshot.",
+                )
             doc_rec = _text(_field(_field(economics_doc, "decision"), "recommendation"))
             base_rec = _text(base_scenario.get("recommendation"))
             if doc_rec is not None and base_rec is not None and doc_rec != base_rec:
@@ -1114,13 +1278,17 @@ class NetPlanEmgiIntegrationService:
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics decision recommendation does not match persisted base scenario.",
                 )
-        elif assumptions_map and "scenarios" in _as_mapping(economics_doc):
+        elif (
+            assumptions_map
+            or has_versioned_context
+            or bool(fb)
+            or "scenarios" in _as_mapping(economics_doc)
+        ):
             verdict.downgrade(
                 CandidateAdmission.WITHHELD_PROVENANCE,
                 "Economics document is missing persisted base scenario summary.",
             )
 
-        fb = _as_mapping(econ_meta.get("financial_basis"))
         hash_currency = ctx_currency or _text(fb.get("currency")) or "TWD"
         computed_assumptions_sha = compute_economics_assumptions_sha256(
             economics_doc, currency=hash_currency

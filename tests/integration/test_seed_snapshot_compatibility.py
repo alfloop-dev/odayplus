@@ -2194,14 +2194,15 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     assert cli_cm["heatzone"]["manifest_version_sha256"] == cli_payload["manifest_version_sha256"]
     assert cli_cm["heatzone"]["status"] == "unknown_unmeasured"
     assert cli_cm["heatzone"]["prior_revenue_measured"] is False
-    # A 30-day manifest ending 2026-12-01 genuinely covers the 28d window (2026-11-03..2026-11-30),
-    # so 28d revenue is measured while 90d and score remain unknown (None).
+    # Backfilled on 2026-12-21 for as_of=2026-12-02: real observation_time >= cutoff,
+    # so both 28d and 90d revenues and score MUST remain unknown (None).
     assert cli_cm["heatzone"]["window_28d_covered_days"] == 28
-    assert cli_cm["heatzone"]["prior_28d_cell_net_revenue"] > 0
+    assert cli_cm["heatzone"]["prior_28d_cell_net_revenue"] is None
     assert cli_cm["heatzone"]["window_90d_covered_days"] < 90
     assert cli_cm["heatzone"]["prior_90d_cell_net_revenue"] is None
     assert cli_cm["heatzone"]["score"] is None
     assert "MISSING_90D_CALENDAR_DAYS" in cli_cm["heatzone"]["exclusion_reasons"]
+    assert "SOURCE_AVAILABLE_AFTER_CUTOFF" in cli_cm["heatzone"]["exclusion_reasons"]
     cli_cohorts = cli_payload["cohort_denominators"]
     assert cli_cohorts["forecast_transaction_cohort"]["eligible_daily_rows"] is None
     assert cli_cohorts["forecast_transaction_cohort"]["eligible_daily_rows_status"] == "unknown_unmeasured"
@@ -2394,21 +2395,196 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     assert rec_1["avm"]["fair_price"] == rec_2["avm"]["fair_price"]
     assert rec_1["sitescore_v3"]["decision"] == rec_2["sitescore_v3"]["decision"]
     assert rec_1["heatzone"] == rec_2["heatzone"]
-    assert rec_1["heatzone"]["status"] == "scored"
-    assert rec_1["heatzone"]["prior_revenue_measured"] is True
+    # Codex2 Finding #1: 210-day batch for as_of=2026-12-02 observed by unmodified MongoSource
+    # on 2026-12-21 has observation_time >= cutoff, so HeatZone MUST stay unknown_unmeasured.
+    assert rec_1["heatzone"]["status"] == "unknown_unmeasured"
+    assert rec_1["heatzone"]["prior_revenue_measured"] is False
     assert rec_1["heatzone"]["h3_index"] == pos_proof_1.place_geographies[pos_store_id]["h3_res_9"]
-    assert rec_1["heatzone"]["prior_90d_transaction_days"] == 90
     assert rec_1["heatzone"]["window_28d_covered_days"] == 28
     assert rec_1["heatzone"]["window_90d_covered_days"] == 90
+    assert rec_1["heatzone"]["prior_28d_cell_net_revenue"] is None
+    assert rec_1["heatzone"]["prior_90d_cell_net_revenue"] is None
+    assert rec_1["heatzone"]["prior_90d_transaction_days"] is None
+    assert rec_1["heatzone"]["score"] is None
+    assert "SOURCE_AVAILABLE_AFTER_CUTOFF" in rec_1["heatzone"]["exclusion_reasons"]
     assert rec_1["heatzone"]["manifest_version_sha256"] == pos_manifest_1["manifest_version_sha256"]
     assert rec_1["netplan"]["admission"] == "ADMITTED"
     assert rec_1["netplan"]["candidate_input"] is not None
     assert rec_1["netplan"]["candidate_input"] == rec_2["netplan"]["candidate_input"]
     assert rec_1["financial_reconciliation"]["reconciled"] is True
+    assert rec_1["financial_reconciliation"]["economics_netplan_opsboard_reconciled"] is True
+    assert rec_1["financial_reconciliation"]["avm_asset_scope_reconciled"] is True
     assert all(rec_1["financial_reconciliation"]["checks"].values())
+    assert rec_1["avm"]["perspective_reconciliation"]["asset_scope_status"] == "aligned"
+    assert rec_1["avm"]["perspective_reconciliation"]["shared_useful_life_months"] == 84
+    assert rec_1["avm"]["perspective_reconciliation"]["carrying_value_pooling_delta"] == 0.0
     assert rec_1["run_artifacts"]["netplan_document_digest"] == (
         rec_1["run_artifacts"]["opsboard_document_digest"]
     )
+
+    # Timely-observed batch (as_of = tomorrow 00:00Z, real unmodified MongoSource observation < cutoff):
+    # all 90d transactions and geography valid_from are available strictly before cutoff -> scored.
+    timely_as_of = (datetime.now(UTC).date() + timedelta(days=1)).isoformat()
+    timely_spec = readback.forecast_simulated_spec(
+        as_of=timely_as_of,
+        store_count=3,
+        order_history_days=210,
+        seed=20261111,
+    )
+    timely_dataset = synthetic.SyntheticDataset(
+        synthetic.SyntheticConfig(**timely_spec.to_synthetic_config_kwargs())
+    )
+    timely_documents = seeder.bson_documents(timely_dataset)
+    timely_place_ids = [
+        readback._native_source_id(SourceKind.PLACE, doc)
+        for doc in timely_documents.get(SourceKind.PLACE, [])
+    ]
+    timely_events = readback.default_simulated_scenario_events(timely_spec, timely_place_ids)
+    timely_manifest_1, timely_proof_1 = readback._build_simulated_manifest_receipt_with_proof(
+        timely_spec,
+        timely_documents,
+        generator_digests=digests,
+        scenario_events=timely_events,
+        filter_future=True,
+        replay=True,
+    )
+    timely_manifest_2, timely_proof_2 = readback._build_simulated_manifest_receipt_with_proof(
+        timely_spec,
+        timely_documents,
+        generator_digests=digests,
+        scenario_events=timely_events,
+        filter_future=True,
+        replay=True,
+    )
+    timely_rec_1 = readback.build_cross_module_simulated_reconciliation(
+        spec=timely_spec,
+        manifest=timely_manifest_1,
+        format_spec=format_spec,
+        canonical_batch_proof=timely_proof_1,
+    )
+    timely_rec_2 = readback.build_cross_module_simulated_reconciliation(
+        spec=timely_spec,
+        manifest=timely_manifest_2,
+        format_spec=format_spec,
+        canonical_batch_proof=timely_proof_2,
+    )
+    assert timely_rec_1["reconciliation_sha256"] == timely_rec_2["reconciliation_sha256"]
+    assert timely_rec_1["heatzone"]["status"] == "scored"
+    assert timely_rec_1["heatzone"]["prior_revenue_measured"] is True
+    assert timely_rec_1["heatzone"]["score"] is not None
+    assert timely_rec_1["heatzone"]["prior_90d_transaction_days"] == 90
+    assert timely_rec_1["heatzone"]["window_28d_covered_days"] == 28
+    assert timely_rec_1["heatzone"]["window_90d_covered_days"] == 90
+
+    # Missing availability clock (max_observation_time=None or missing valid_from) MUST stay unknown.
+    missing_obs_ledger = {k: dict(v) for k, v in timely_proof_1.daily_ledger.items()}
+    in_window_key = next(
+        (sid, day)
+        for (sid, day) in missing_obs_ledger
+        if timely_spec.as_of.date() - timedelta(days=91)
+        <= day
+        < timely_spec.as_of.date() - timedelta(days=1)
+    )
+    missing_obs_ledger[in_window_key]["max_observation_time"] = None
+    missing_obs_rec = readback.build_cross_module_simulated_reconciliation(
+        spec=timely_spec,
+        manifest=timely_manifest_1,
+        format_spec=format_spec,
+        canonical_batch_proof=replace(timely_proof_1, daily_ledger=missing_obs_ledger),
+    )
+    assert missing_obs_rec["heatzone"]["status"] == "unknown_unmeasured"
+    assert missing_obs_rec["heatzone"]["score"] is None
+    assert "AVAILABILITY_CLOCK_MISSING" in missing_obs_rec["heatzone"]["exclusion_reasons"]
+
+    # Missing geography valid_from also keeps HeatZone unknown_unmeasured.
+    timely_store_id = str(timely_manifest_1["store_inventory"][0]["store_id"])
+    missing_geo_map = {k: dict(v) for k, v in timely_proof_1.place_geographies.items()}
+    missing_geo_map[timely_store_id]["valid_from"] = None
+    missing_geo_sha = readback._compute_place_geography_proof_sha256(missing_geo_map)
+    missing_geo_rec_dict = {
+        **timely_manifest_1["reconciliation"],
+        "place_geography_by_store": missing_geo_map,
+        "place_geography_proof_sha256": missing_geo_sha,
+    }
+    missing_geo_core_sha = readback._compute_reconciliation_core_sha256(
+        first_utc_order_date=missing_geo_rec_dict["first_utc_order_date"],
+        last_utc_order_date=missing_geo_rec_dict["last_utc_order_date"],
+        settled_utc_dates_sha256=missing_geo_rec_dict["settled_utc_dates_sha256"],
+        daily_revenue_proof_sha256=missing_geo_rec_dict["daily_revenue_proof_sha256"],
+        place_geography_proof_sha256=missing_geo_sha,
+        snapshot_set_checksum_by_kind=missing_geo_rec_dict["snapshot_set_checksum_by_kind"],
+        per_kind_sha256=missing_geo_rec_dict["per_kind_sha256"],
+    )
+    missing_geo_manifest_core = {
+        "schema_version": readback.SIMULATION_SCHEMA_VERSION,
+        "config_sha256": timely_spec.config_sha256(),
+        "generator": {
+            "seed_commit": timely_manifest_1["generator"]["seed_commit"],
+            "sha256": timely_manifest_1["generator"]["sha256"],
+        },
+        "operational_content_sha256": timely_manifest_1["operational_content_sha256"],
+        "scenario_content_sha256": timely_manifest_1["scenario_content_sha256"],
+        "store_inventory_sha256": readback.sha256_json(timely_manifest_1["store_inventory"]),
+        "store_population_comparison_sha256": timely_manifest_1["store_population_comparison_sha256"],
+        "per_kind_sha256": dict(timely_manifest_1["per_kind_sha256"]),
+        "snapshot_set_checksum_by_kind": dict(timely_manifest_1["snapshot_set_checksum_by_kind"]),
+        "excluded_future_documents": timely_manifest_1["excluded_future_documents"],
+        "excluded_future_events": timely_manifest_1["excluded_future_events"],
+        "reconciliation_core_sha256": missing_geo_core_sha,
+    }
+    missing_geo_manifest = {
+        **timely_manifest_1,
+        "reconciliation": missing_geo_rec_dict,
+        "reconciliation_core_sha256": missing_geo_core_sha,
+        "manifest_version_sha256": readback.sha256_json(missing_geo_manifest_core),
+    }
+    missing_geo_rec = readback.build_cross_module_simulated_reconciliation(
+        spec=timely_spec,
+        manifest=missing_geo_manifest,
+        format_spec=format_spec,
+        canonical_batch_proof=replace(
+            timely_proof_1,
+            place_geographies=missing_geo_map,
+            place_geography_proof_sha256=missing_geo_sha,
+        ),
+    )
+    assert missing_geo_rec["heatzone"]["status"] == "unknown_unmeasured"
+    assert missing_geo_rec["heatzone"]["score"] is None
+    assert "AVAILABILITY_CLOCK_MISSING" in missing_geo_rec["heatzone"]["exclusion_reasons"]
+
+    # Codex2 Finding #5: _capital_asset_format() includes payment equipment (cost 2468, life 2m,
+    # residual 617); AVM MUST include the cost (no silent omission) and explicitly report
+    # heterogeneous useful-life pooling delta rather than falsely claiming shared useful life.
+    from tests.domain.test_site_economics import _capital_asset_format
+
+    cap_format = _capital_asset_format()
+    cap_rec = readback.build_cross_module_simulated_reconciliation(
+        spec=timely_spec,
+        manifest=timely_manifest_1,
+        format_spec=cap_format,
+        canonical_batch_proof=timely_proof_1,
+    )
+    cap_pr = cap_rec["avm"]["perspective_reconciliation"]
+    assert cap_pr["economics_capital_assets_capex"] == 2468.0
+    assert cap_pr["economics_equipment_original_cost"] == cap_pr["avm_equipment_original_cost"]
+    assert cap_pr["equipment_original_cost_delta"] == 0.0
+    assert cap_pr["equipment_salvage_value_delta"] == 0.0
+    assert cap_pr["economics_distinct_useful_life_months"] == [2, 84]
+    assert cap_pr["useful_life_scope_aligned"] is False
+    assert cap_pr["shared_useful_life_months"] is None
+    assert cap_pr["carrying_value_pooling_delta"] > 0.0
+    assert cap_pr["asset_scope_status"] == "divergent_useful_life_pooled"
+    assert any(
+        diff.get("asset_id") == "SYNTHETIC-PAYMENT-CONTROLLER"
+        for diff in cap_pr["scope_differences"]
+    )
+    assert cap_rec["financial_reconciliation"]["checks"]["avm_equipment_original_cost_equal"] is True
+    assert cap_rec["financial_reconciliation"]["checks"]["avm_equipment_salvage_value_equal"] is True
+    assert cap_rec["financial_reconciliation"]["checks"]["avm_useful_life_scope_exact_match"] is False
+    assert cap_rec["financial_reconciliation"]["checks"]["avm_carrying_value_pooling_delta_zero"] is False
+    assert cap_rec["financial_reconciliation"]["economics_netplan_opsboard_reconciled"] is True
+    assert cap_rec["financial_reconciliation"]["avm_asset_scope_reconciled"] is False
+    assert cap_rec["financial_reconciliation"]["reconciled"] is False
 
     # Every module output traces to the exact same dataset_version, manifest, tenant and store.
     assert rec_1["dataset_version"] == "sim-unified-v1"
@@ -2608,14 +2784,94 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
             canonical_batch_proof=pos_proof_1,
         )
 
-    # HeatZone counterexamples: stale window, missing calendar day gap, cross-tenant proof.
-    stale_proof = replace(
+    # Codex2 Finding #2: 30-day batch with forged 90-day settled_utc_dates MUST be rejected.
+    manifest_30d, proof_30d = readback._build_simulated_manifest_receipt_with_proof(
+        spec,
+        documents,
+        generator_digests=digests,
+        scenario_events=events,
+        filter_future=True,
+        replay=True,
+    )
+    forged_90d_dates = frozenset(
+        spec.as_of.date() - timedelta(days=i) for i in range(2, 92)
+    )
+    with pytest.raises(
+        readback.SimulatedDataValidationError,
+        match="BATCH_PROOF_SETTLED_DATES_MISMATCH",
+    ):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=manifest_30d,
+            format_spec=format_spec,
+            canonical_batch_proof=replace(proof_30d, settled_utc_dates=forged_90d_dates),
+        )
+
+    # Codex2 Finding #2: valid manifest WITHOUT reconciliation MUST reject canonical_batch_proof
+    # even when daily revenue and its self-reported digest are rewritten together.
+    no_rec_manifest = readback.build_simulated_snapshot_manifest(
+        pos_spec,
+        pos_documents,
+        generator_digests=digests,
+        scenario_events=pos_events,
+        filter_future=True,
+    )
+    assert "reconciliation" not in no_rec_manifest
+    rewritten_ledger = {k: dict(v) for k, v in pos_proof_1.daily_ledger.items()}
+    rewritten_ledger[first_key]["daily_net_revenue"] = (
+        float(rewritten_ledger[first_key]["daily_net_revenue"]) + 500.0
+    )
+    rewritten_proof = replace(
         pos_proof_1,
-        settled_utc_dates=frozenset(date(2026, 1, 1) + timedelta(days=i) for i in range(180)),
+        daily_ledger=rewritten_ledger,
+        daily_revenue_proof_sha256=readback._compute_daily_revenue_proof_sha256(rewritten_ledger),
+    )
+    with pytest.raises(
+        readback.SimulatedDataValidationError,
+        match="MANIFEST_RECONCILIATION_REQUIRED",
+    ):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=pos_spec,
+            manifest=no_rec_manifest,
+            format_spec=format_spec,
+            canonical_batch_proof=rewritten_proof,
+        )
+    no_rec_no_proof = readback.build_cross_module_simulated_reconciliation(
+        spec=pos_spec,
+        manifest=no_rec_manifest,
+        format_spec=format_spec,
+        canonical_batch_proof=None,
+    )
+    assert no_rec_no_proof["heatzone"]["status"] == "unknown_unmeasured"
+    assert "MANIFEST_RECONCILIATION_MISSING" in no_rec_no_proof["heatzone"]["exclusion_reasons"]
+    assert "CANONICAL_BATCH_PROOF_MISSING" in no_rec_no_proof["heatzone"]["exclusion_reasons"]
+
+    # HeatZone counterexamples: out-of-batch settled_utc_dates rejected; legitimate early subset,
+    # missing calendar day gap, and cross-tenant proof remain unknown or rejected.
+    with pytest.raises(
+        readback.SimulatedDataValidationError,
+        match="BATCH_PROOF_SETTLED_DATES_MISMATCH",
+    ):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=pos_spec,
+            manifest=pos_manifest_1,
+            format_spec=format_spec,
+            canonical_batch_proof=replace(
+                pos_proof_1,
+                settled_utc_dates=frozenset(date(2026, 1, 1) + timedelta(days=i) for i in range(180)),
+            ),
+        )
+    stale_proof = replace(
+        timely_proof_1,
+        settled_utc_dates=frozenset(
+            d
+            for d in timely_proof_1.settled_utc_dates
+            if d < timely_spec.as_of.date() - timedelta(days=91)
+        ),
     )
     stale_rec = readback.build_cross_module_simulated_reconciliation(
-        spec=pos_spec,
-        manifest=pos_manifest_1,
+        spec=timely_spec,
+        manifest=timely_manifest_1,
         format_spec=format_spec,
         canonical_batch_proof=stale_proof,
     )
@@ -2626,14 +2882,14 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     assert stale_rec["heatzone"]["score"] is None
     assert "MISSING_90D_CALENDAR_DAYS" in stale_rec["heatzone"]["exclusion_reasons"]
 
-    gap_day = pos_spec.as_of.date() - timedelta(days=10)
+    gap_day = timely_spec.as_of.date() - timedelta(days=10)
     gapped_proof = replace(
-        pos_proof_1,
-        settled_utc_dates=pos_proof_1.settled_utc_dates - {gap_day},
+        timely_proof_1,
+        settled_utc_dates=timely_proof_1.settled_utc_dates - {gap_day},
     )
     gapped_rec = readback.build_cross_module_simulated_reconciliation(
-        spec=pos_spec,
-        manifest=pos_manifest_1,
+        spec=timely_spec,
+        manifest=timely_manifest_1,
         format_spec=format_spec,
         canonical_batch_proof=gapped_proof,
     )
@@ -3102,7 +3358,7 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
         assert all(
             row["feature_snapshot_time"]
             < row["prediction_origin_time"]
-            <= row["label_maturity_time"]
+            < row["label_maturity_time"]
             <= row["prediction_origin_time"] + timedelta(weeks=int(row["horizon_weeks"]))
             for row in after_exp.rows
         )
@@ -3290,6 +3546,154 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
 
 
 @pytest.mark.requires_live_env
+def test_postgresql_forecast_historical_correction_exact_maturity_boundary_reaches_temporal_split(
+    intake_blank_db,
+) -> None:
+    """Codex2 Finding #3: label_maturity_time == prediction_origin_time excluded and healthy store reaches temporal split."""
+    from models.model_ready.contracts import MODEL_SPECS, DataBounds
+    from models.model_ready.storage import PostgresModelReadySource
+    from product_ops.modeling.forecast_training import (
+        HISTORICAL_CORRECTION_EXCLUSION_REASON,
+        ForecastHorizonContractError,
+        HistoricalCorrectionPolicy,
+        expand_forecast_horizon_samples,
+    )
+    from product_ops.modeling.install_views import ModelReadyViewInstaller
+    from product_ops.modeling.release import _temporal_split, prepare_model_rows
+    from tests.integration.test_model_ready_materialization import (
+        _insert_settled_utc_order_run,
+        _insert_store_txn,
+        _install_forecast_canonical_schema,
+        _PsycopgClient,
+        _utc_at,
+        _uuid,
+    )
+
+    tenant_id = _uuid("tenant:hist-corr-eq")
+    store_corrected = _uuid("store:hist-corr-eq-a")
+    store_healthy = _uuid("store:hist-corr-eq-b")
+    start_day = date(2026, 1, 1)
+    total_days = 150
+    end_day = start_day + timedelta(days=total_days - 1)
+    spec = MODEL_SPECS["forecastops"]
+    bounds = DataBounds(_utc_at(start_day, 0), _utc_at(end_day + timedelta(days=1), 0), 100_000)
+
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        for sid, code in ((store_corrected, "HCEQ-A"), (store_healthy, "HCEQ-B")):
+            connection.execute(
+                """
+                INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on, source_store_id)
+                VALUES (%s, %s, 'laundry', %s, %s)
+                """,
+                (sid, tenant_id, date(2025, 1, 1), code),
+            )
+        runs: dict[date, uuid.UUID] = {}
+        txn_ids_a: dict[date, uuid.UUID] = {}
+        for offset in range(total_days):
+            day = start_day + timedelta(days=offset)
+            runs[day] = _insert_settled_utc_order_run(
+                connection, day, name_prefix="hceq", processed_count=2, valid_loaded=2
+            )
+            txn_ids_a[day] = _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_corrected,
+                run_id=runs[day],
+                day=day,
+                label=f"hceq-a-{offset}",
+                net_amount=500.0 + offset,
+            )
+            _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_healthy,
+                run_id=runs[day],
+                day=day,
+                label=f"hceq-b-{offset}",
+                net_amount=400.0 + offset,
+            )
+
+        # Exact Codex2 counterexample: correct offset 90 with corr_time = start_day + 132d 00:02Z - 1us,
+        # making offset 104's 4-week prediction_origin_time == label_maturity_time.
+        corr_day = start_day + timedelta(days=90)
+        corr_time = (
+            datetime.combine(start_day + timedelta(days=132), datetime.min.time(), tzinfo=UTC)
+            + timedelta(minutes=2)
+            - timedelta(microseconds=1)
+        )
+        connection.execute(
+            "UPDATE core.transactions SET net_amount = net_amount + 1, "
+            "observation_time = %s, ingested_at = %s WHERE transaction_id = %s",
+            (corr_time, corr_time, txn_ids_a[corr_day]),
+        )
+
+        client = _PsycopgClient(connection)
+        ModelReadyViewInstaller(client).install()
+        source = PostgresModelReadySource(client)
+        loaded = source.load(spec, bounds)
+
+        origin_104 = start_day + timedelta(days=104)
+        row_104 = next(
+            r for r in loaded.rows if str(r["store_id"]) == str(store_corrected) and r["date"] == origin_104
+        )
+        window_104_maturity = max(
+            r["label_maturity_time"]
+            for r in loaded.rows
+            if str(r["store_id"]) == str(store_corrected)
+            and origin_104 <= r["date"] < origin_104 + timedelta(days=28)
+        )
+        assert row_104["prediction_origin_time"] == window_104_maturity
+
+        expanded = expand_forecast_horizon_samples(loaded.rows)
+        assert any(
+            s.store_id == str(store_corrected)
+            and s.origin_date == origin_104
+            and s.horizon_weeks == 4
+            and s.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON
+            for s in expanded.excluded_samples
+        )
+        assert all(
+            row["feature_snapshot_time"]
+            < row["prediction_origin_time"]
+            < row["label_maturity_time"]
+            <= row["prediction_origin_time"] + timedelta(weeks=int(row["horizon_weeks"]))
+            for row in expanded.rows
+        )
+
+        with pytest.raises(
+            ForecastHorizonContractError,
+            match="horizon label maturity cannot exceed declared horizon observation window",
+        ):
+            expand_forecast_horizon_samples(
+                loaded.rows,
+                historical_correction_policy=HistoricalCorrectionPolicy.FAIL_BATCH,
+            )
+
+        rows_from_104 = [
+            r
+            for r in loaded.rows
+            if str(r["store_id"]) == str(store_corrected) and r["date"] >= origin_104
+        ]
+        with pytest.raises(
+            ForecastHorizonContractError,
+            match="horizon label maturity cannot precede prediction origin",
+        ):
+            expand_forecast_horizon_samples(
+                rows_from_104,
+                historical_correction_policy=HistoricalCorrectionPolicy.FAIL_BATCH,
+            )
+
+        snapshot_as_of = max(r["label_maturity_time"] for r in expanded.rows)
+        prepared = prepare_model_rows(spec, replace(loaded, as_of_time=snapshot_as_of))
+        training_rows, holdout_rows = _temporal_split(prepared, holdout_fraction=0.2)
+        assert len(training_rows) >= 2
+        assert len(holdout_rows) >= 1
+        assert any(f":{store_healthy}:" in str(row.mapping["entity_id"]) for row in training_rows)
+        assert any(f":{store_healthy}:" in str(row.mapping["entity_id"]) for row in holdout_rows)
+
+
+@pytest.mark.requires_live_env
 def test_postgresql_readback_cli_cross_module_snapshot_reuse_and_rerun_idempotency(
     intake_blank_db,
     tmp_path: Path,
@@ -3315,8 +3719,10 @@ def test_postgresql_readback_cli_cross_module_snapshot_reuse_and_rerun_idempoten
     assert cm["forecast"]["dataset_snapshot_id"] == receipt["dataset_snapshot"]["dataset_snapshot_id"]
     assert cm["forecast"]["snapshot_reused_from_persisted_readback"] is True
     assert receipt["rerun_idempotency"]["idempotent"] is True
-    assert cm["heatzone"]["status"] == "scored"
-    assert cm["heatzone"]["prior_revenue_measured"] is True
+    assert cm["heatzone"]["status"] == "unknown_unmeasured"
+    assert cm["heatzone"]["prior_revenue_measured"] is False
+    assert cm["heatzone"]["score"] is None
+    assert "SOURCE_AVAILABLE_AFTER_CUTOFF" in cm["heatzone"]["exclusion_reasons"]
     assert cm["netplan"]["admission"] == "ADMITTED"
     assert cm["netplan"]["candidate_input"] is not None
     assert cm["financial_reconciliation"]["reconciled"] is True

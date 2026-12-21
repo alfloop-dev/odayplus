@@ -212,7 +212,7 @@ def expand_forecast_horizon_samples(
                         )
                 else:
                     causal_max_maturity = max([origin_label_maturity, *loaded_prior_maturities])
-                if label_maturity_time < prediction_origin_time:
+                if label_maturity_time <= prediction_origin_time:
                     if (
                         label_maturity_time < horizon_calendar_end
                         or policy is HistoricalCorrectionPolicy.FAIL_BATCH

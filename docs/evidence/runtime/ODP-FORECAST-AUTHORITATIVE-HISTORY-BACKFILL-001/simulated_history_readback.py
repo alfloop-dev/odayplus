@@ -33,7 +33,7 @@ import sys
 import time
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -1829,6 +1829,7 @@ class _StrictLineageCanonicalStore(MappingLookup):
                         "city": proj.city,
                         "district": proj.district,
                         "source_snapshot_id": envelope.source_snapshot_id,
+                        "valid_from": proj.effective_from.astimezone(UTC).isoformat(),
                     }
                     self._record_lineage(envelope, proj.tenant_id, "core.stores", proj.store_id)
                 elif source_kind is SourceKind.DEVICE:
@@ -2167,6 +2168,7 @@ def _per_kind_lineage_sha256(entries: Sequence[Mapping[str, Any]]) -> str:
 def _normalize_place_geography_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     lat = entry.get("latitude")
     lon = entry.get("longitude")
+    raw_valid_from = entry.get("valid_from")
     return {
         "tenant_id": str(entry["tenant_id"]),
         "store_id": str(entry["store_id"]),
@@ -2177,6 +2179,9 @@ def _normalize_place_geography_entry(entry: Mapping[str, Any]) -> dict[str, Any]
         "district": entry.get("district"),
         "source_snapshot_id": str(entry["source_snapshot_id"])
         if entry.get("source_snapshot_id") is not None
+        else None,
+        "valid_from": _coerce_utc_datetime(raw_valid_from, field_name="valid_from").isoformat()
+        if raw_valid_from not in (None, "")
         else None,
     }
 
@@ -2191,10 +2196,18 @@ def _compute_place_geography_proof_sha256(
     return sha256_json(entries)
 
 
+def _compute_settled_utc_dates_sha256(
+    settled_utc_dates: Iterable[date | str],
+) -> str:
+    normalized = sorted({_coerce_date(d).isoformat() for d in settled_utc_dates})
+    return sha256_json(normalized)
+
+
 def _compute_reconciliation_core_sha256(
     *,
     first_utc_order_date: str | None,
     last_utc_order_date: str | None,
+    settled_utc_dates_sha256: str,
     daily_revenue_proof_sha256: str,
     place_geography_proof_sha256: str,
     snapshot_set_checksum_by_kind: Mapping[str, Any],
@@ -2204,6 +2217,7 @@ def _compute_reconciliation_core_sha256(
         {
             "first_utc_order_date": first_utc_order_date,
             "last_utc_order_date": last_utc_order_date,
+            "settled_utc_dates_sha256": settled_utc_dates_sha256,
             "daily_revenue_proof_sha256": daily_revenue_proof_sha256,
             "place_geography_proof_sha256": place_geography_proof_sha256,
             "snapshot_set_checksum_by_kind": dict(snapshot_set_checksum_by_kind),
@@ -2264,6 +2278,7 @@ def _build_proof_from_strict_store(
     grouped_rev_count: dict[tuple[str, date], int] = defaultdict(int)
     grouped_snaps: dict[tuple[str, date], set[str]] = defaultdict(set)
     grouped_max_obs: dict[tuple[str, date], datetime] = {}
+    grouped_max_event: dict[tuple[str, date], datetime] = {}
     all_utc_dates: set[date] = set()
     for txn in store.transactions.values():
         if str(txn["tenant_id"]) != expected_tenant:
@@ -2280,6 +2295,10 @@ def _build_proof_from_strict_store(
         if txn["status"] == "succeeded" and txn["currency"] == "TWD":
             grouped_rev[key] += Decimal(str(txn["net_amount"]))
             grouped_rev_count[key] += 1
+            event_dt = _parse_as_of(txn["event_time"])
+            prev_event = grouped_max_event.get(key)
+            if prev_event is None or event_dt > prev_event:
+                grouped_max_event[key] = event_dt
 
     daily_ledger: dict[tuple[str, date], dict[str, Any]] = {}
     for key, rev_count in sorted(grouped_rev_count.items()):
@@ -2290,6 +2309,7 @@ def _build_proof_from_strict_store(
             "revenue_transaction_count": int(rev_count),
             "source_snapshot_ids": tuple(sorted(grouped_snaps[key])),
             "max_observation_time": grouped_max_obs[key],
+            "max_event_time": grouped_max_event[key],
         }
     orders_lineage = [
         row
@@ -2617,6 +2637,8 @@ def _reconcile_simulated_dataset_with_snapshots(
                 if proof.last_utc_order_date is not None
                 else None
             ),
+            "settled_utc_dates": sorted(d.isoformat() for d in proof.settled_utc_dates),
+            "settled_utc_dates_sha256": _compute_settled_utc_dates_sha256(proof.settled_utc_dates),
             "daily_revenue_proof_sha256": proof.daily_revenue_proof_sha256,
             "place_geography_proof_sha256": proof.place_geography_proof_sha256,
             "place_geography_by_store": {
@@ -3010,6 +3032,7 @@ def _build_simulated_manifest_receipt_with_proof(
     reconciliation_core_sha256 = _compute_reconciliation_core_sha256(
         first_utc_order_date=reconciliation["first_utc_order_date"],
         last_utc_order_date=reconciliation["last_utc_order_date"],
+        settled_utc_dates_sha256=reconciliation["settled_utc_dates_sha256"],
         daily_revenue_proof_sha256=reconciliation["daily_revenue_proof_sha256"],
         place_geography_proof_sha256=reconciliation["place_geography_proof_sha256"],
         snapshot_set_checksum_by_kind=reconciliation["snapshot_set_checksum_by_kind"],
@@ -3728,6 +3751,7 @@ def _collect_readback_state(
             """
             SELECT txn.store_id,
                    (txn.event_time AT TIME ZONE 'UTC')::date AS utc_date,
+                   txn.event_time,
                    txn.transaction_status,
                    txn.currency,
                    txn.net_amount,
@@ -3763,7 +3787,8 @@ def _collect_readback_state(
             """
             SELECT DISTINCT ON (store_id)
                    store_id, tenant_id, h3_res_9, latitude, longitude,
-                   city, district, source_snapshot_id::text AS source_snapshot_id
+                   city, district, source_snapshot_id::text AS source_snapshot_id,
+                   valid_from
             FROM data_plane.place_geography
             WHERE tenant_id = ?
             ORDER BY store_id, valid_from DESC, observed_at DESC
@@ -3799,6 +3824,7 @@ def _collect_readback_state(
     grouped_rev_count: dict[tuple[str, date], int] = defaultdict(int)
     grouped_snaps: dict[tuple[str, date], set[str]] = defaultdict(set)
     grouped_max_obs: dict[tuple[str, date], datetime] = {}
+    grouped_max_event: dict[tuple[str, date], datetime] = {}
     all_utc_dates: set[date] = set()
     order_snapshot_digests: set[str] = set()
     for row in order_lineage_rows:
@@ -3814,6 +3840,10 @@ def _collect_readback_state(
         if row["transaction_status"] == "succeeded" and row["currency"] == "TWD":
             grouped_rev[key] += Decimal(str(row["net_amount"]))
             grouped_rev_count[key] += 1
+            event_dt = _coerce_utc_datetime(row["event_time"], field_name="event_time")
+            prev_event = grouped_max_event.get(key)
+            if prev_event is None or event_dt > prev_event:
+                grouped_max_event[key] = event_dt
     pg_daily_ledger: dict[tuple[str, date], dict[str, Any]] = {}
     for key, rev_count in sorted(grouped_rev_count.items()):
         if rev_count <= 0:
@@ -3823,6 +3853,7 @@ def _collect_readback_state(
             "revenue_transaction_count": int(rev_count),
             "source_snapshot_ids": tuple(sorted(grouped_snaps[key])),
             "max_observation_time": grouped_max_obs[key],
+            "max_event_time": grouped_max_event[key],
         }
     place_snapshot_digests = sorted(
         {f"{row['source_snapshot_id']}:{row['content_sha256']}" for row in place_lineage_rows}
@@ -3837,6 +3868,9 @@ def _collect_readback_state(
             "city": row["city"],
             "district": row["district"],
             "source_snapshot_id": row["source_snapshot_id"],
+            "valid_from": _coerce_utc_datetime(row["valid_from"], field_name="valid_from").isoformat()
+            if row["valid_from"] is not None
+            else None,
         }
         for row in geo_rows
     }
@@ -4855,9 +4889,39 @@ def _validate_manifest_for_spec(
                 "MANIFEST_CONTENT_HASH_MISMATCH",
                 "manifest reconciliation place_geography_proof_sha256 does not match geography content",
             )
+        rec_settled_raw = rec.get("settled_utc_dates")
+        if not isinstance(rec_settled_raw, list):
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest reconciliation settled_utc_dates must be a list",
+            )
+        try:
+            rec_settled_dates = [_coerce_date(d) for d in rec_settled_raw]
+        except (SimulatedDataValidationError, TypeError, ValueError) as exc:
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest reconciliation settled_utc_dates contains invalid dates",
+            ) from exc
+        if len(rec_settled_dates) != len(set(rec_settled_dates)):
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest reconciliation settled_utc_dates must not contain duplicates",
+            )
+        if any(d > spec.as_of.date() for d in rec_settled_dates):
+            raise SimulatedDataValidationError(
+                "FUTURE_INFORMATION_LEAKAGE",
+                f"manifest reconciliation settled_utc_dates crosses as_of={spec.as_of.date().isoformat()}",
+            )
+        recomputed_settled_sha = _compute_settled_utc_dates_sha256(rec_settled_dates)
+        if rec.get("settled_utc_dates_sha256") != recomputed_settled_sha:
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest reconciliation settled_utc_dates_sha256 does not match settled_utc_dates",
+            )
         recomputed_rec_core_sha = _compute_reconciliation_core_sha256(
             first_utc_order_date=rec.get("first_utc_order_date"),
             last_utc_order_date=rec.get("last_utc_order_date"),
+            settled_utc_dates_sha256=recomputed_settled_sha,
             daily_revenue_proof_sha256=str(rec.get("daily_revenue_proof_sha256") or ""),
             place_geography_proof_sha256=recomputed_place_geo_sha,
             snapshot_set_checksum_by_kind=rec_snap_checksums,
@@ -4972,27 +5036,38 @@ def _validate_canonical_batch_proof_for_manifest(
                 "BATCH_PROOF_CONTENT_MISMATCH",
                 f"Canonical proof daily_ledger date {day.isoformat()} is outside declared batch period",
             )
-    if isinstance(rec, Mapping):
-        rec_first = rec.get("first_utc_order_date")
-        rec_last = rec.get("last_utc_order_date")
-        if (
-            proof.first_utc_order_date.isoformat() != rec_first
-            or proof.last_utc_order_date.isoformat() != rec_last
-        ):
-            raise SimulatedDataValidationError(
-                "FORECAST_DATE_OUT_OF_BATCH_PERIOD",
-                "Canonical proof UTC order period does not match manifest reconciliation period",
-            )
-        if proof.daily_revenue_proof_sha256 != rec.get("daily_revenue_proof_sha256"):
-            raise SimulatedDataValidationError(
-                "BATCH_PROOF_CONTENT_MISMATCH",
-                "Canonical proof daily revenue digest does not match manifest reconciliation",
-            )
-        if proof.place_geography_proof_sha256 != rec.get("place_geography_proof_sha256"):
-            raise SimulatedDataValidationError(
-                "BATCH_PROOF_PLACE_MANIFEST_MISMATCH",
-                "Canonical proof place geography digest does not match manifest reconciliation",
-            )
+    if not isinstance(rec, Mapping):
+        raise SimulatedDataValidationError(
+            "MANIFEST_RECONCILIATION_REQUIRED",
+            "Independent manifest reconciliation evidence is required to verify canonical_batch_proof",
+        )
+    rec_settled_dates = frozenset(_coerce_date(d) for d in rec["settled_utc_dates"])
+    unverified_settled_dates = proof.settled_utc_dates - rec_settled_dates
+    if unverified_settled_dates:
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_SETTLED_DATES_MISMATCH",
+            "Canonical proof settled_utc_dates claims dates outside manifest reconciliation settled coverage",
+        )
+    rec_first = rec.get("first_utc_order_date")
+    rec_last = rec.get("last_utc_order_date")
+    if (
+        proof.first_utc_order_date.isoformat() != rec_first
+        or proof.last_utc_order_date.isoformat() != rec_last
+    ):
+        raise SimulatedDataValidationError(
+            "FORECAST_DATE_OUT_OF_BATCH_PERIOD",
+            "Canonical proof UTC order period does not match manifest reconciliation period",
+        )
+    if proof.daily_revenue_proof_sha256 != rec.get("daily_revenue_proof_sha256"):
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_CONTENT_MISMATCH",
+            "Canonical proof daily revenue digest does not match manifest reconciliation",
+        )
+    if proof.place_geography_proof_sha256 != rec.get("place_geography_proof_sha256"):
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_PLACE_MANIFEST_MISMATCH",
+            "Canonical proof place geography digest does not match manifest reconciliation",
+        )
 
 
 def _coerce_utc_datetime(value: Any, *, field_name: str) -> datetime:
@@ -6084,6 +6159,7 @@ def build_cross_module_simulated_reconciliation(
         else []
     )
     origin_date = spec.as_of.date()
+    feature_cutoff_time = datetime.combine(origin_date, datetime.min.time(), tzinfo=UTC)
     window_28d_start = origin_date - timedelta(days=29)
     window_90d_start = origin_date - timedelta(days=91)
     window_end_exclusive = origin_date - timedelta(days=1)
@@ -6093,6 +6169,8 @@ def build_cross_module_simulated_reconciliation(
     hz_result_id: str | None = None
     if canonical_batch_proof is None or target_h3_index is None:
         hz_reasons: list[str] = []
+        if not isinstance(rec_meta, Mapping) or not rec_meta:
+            hz_reasons.append("MANIFEST_RECONCILIATION_MISSING")
         if canonical_batch_proof is None:
             hz_reasons.append("CANONICAL_BATCH_PROOF_MISSING")
         if target_h3_index is None:
@@ -6130,8 +6208,12 @@ def build_cross_module_simulated_reconciliation(
                 "HEATZONE_TENANT_MISMATCH",
                 f"Canonical proof tenant {canonical_batch_proof.tenant_id!r} != {tenant_id!r}",
             )
-        covered_28d_days = len(expected_28d_days & canonical_batch_proof.settled_utc_dates)
-        covered_90d_days = len(expected_90d_days & canonical_batch_proof.settled_utc_dates)
+        rec_settled_dates = frozenset(
+            _coerce_date(d) for d in (rec_meta.get("settled_utc_dates") or ())
+        )
+        verified_settled_dates = canonical_batch_proof.settled_utc_dates & rec_settled_dates
+        covered_28d_days = len(expected_28d_days & verified_settled_dates)
+        covered_90d_days = len(expected_90d_days & verified_settled_dates)
         daily_ledger = canonical_batch_proof.daily_ledger
         cell_store_set = set(cell_store_ids)
         rev_28d = round(
@@ -6167,9 +6249,88 @@ def build_cross_module_simulated_reconciliation(
             for (sid, day), entry in daily_ledger.items()
             if sid in cell_store_set and day in expected_90d_days
         )
+        # Verify real source availability clock (source_available_at < feature_cutoff_time)
+        # matching model_ready_views.sql:1314-1322,1515-1520 without rewriting clocks.
+        geo_clock_missing = False
+        geo_late = False
+        store_geo_valid_from: dict[str, datetime] = {}
+        for sid in cell_store_ids:
+            raw_valid_from = place_geographies[sid].get("valid_from")
+            if raw_valid_from in (None, ""):
+                geo_clock_missing = True
+                continue
+            try:
+                valid_from_dt = _coerce_utc_datetime(raw_valid_from, field_name="valid_from")
+            except (SimulatedDataValidationError, TypeError, ValueError):
+                geo_clock_missing = True
+                continue
+            store_geo_valid_from[sid] = valid_from_dt
+            if valid_from_dt >= feature_cutoff_time:
+                geo_late = True
+
+        clock_missing_28d = False
+        clock_missing_90d = False
+        obs_precedes_event_28d = False
+        obs_precedes_event_90d = False
+        late_28d = False
+        late_90d = False
+        for (sid, day), entry in daily_ledger.items():
+            if sid not in cell_store_set or day not in expected_90d_days:
+                continue
+            in_28d = day in expected_28d_days
+            obs_raw = entry.get("max_observation_time")
+            event_raw = entry.get("max_event_time")
+            if obs_raw in (None, "") or event_raw in (None, ""):
+                clock_missing_90d = True
+                if in_28d:
+                    clock_missing_28d = True
+                continue
+            try:
+                obs_dt = _coerce_utc_datetime(obs_raw, field_name="max_observation_time")
+                event_dt = _coerce_utc_datetime(event_raw, field_name="max_event_time")
+            except (SimulatedDataValidationError, TypeError, ValueError):
+                clock_missing_90d = True
+                if in_28d:
+                    clock_missing_28d = True
+                continue
+            if obs_dt < event_dt:
+                obs_precedes_event_90d = True
+                if in_28d:
+                    obs_precedes_event_28d = True
+            valid_from_dt = store_geo_valid_from.get(sid)
+            source_available_at = (
+                max(event_dt, obs_dt, valid_from_dt)
+                if valid_from_dt is not None
+                else max(event_dt, obs_dt)
+            )
+            if source_available_at >= feature_cutoff_time:
+                late_90d = True
+                if in_28d:
+                    late_28d = True
+
         window_28d_complete = covered_28d_days == 28
         window_90d_complete = covered_90d_days == 90
-        prior_revenue_measured = window_28d_complete and window_90d_complete and tx_days_90d > 0
+        window_28d_available = not (
+            geo_clock_missing
+            or geo_late
+            or clock_missing_28d
+            or obs_precedes_event_28d
+            or late_28d
+        )
+        window_90d_available = not (
+            geo_clock_missing
+            or geo_late
+            or clock_missing_90d
+            or obs_precedes_event_90d
+            or late_90d
+        )
+        prior_revenue_measured = (
+            window_28d_complete
+            and window_90d_complete
+            and window_28d_available
+            and window_90d_available
+            and tx_days_90d > 0
+        )
         if prior_revenue_measured:
             cell_snapshot_ids = sorted(
                 {
@@ -6257,6 +6418,12 @@ def build_cross_module_simulated_reconciliation(
                 hz_reasons.append("MISSING_90D_CALENDAR_DAYS")
             if tx_days_90d == 0:
                 hz_reasons.append("NO_CELL_OBSERVATIONS_IN_90D_WINDOW")
+            if geo_clock_missing or clock_missing_90d:
+                hz_reasons.append("AVAILABILITY_CLOCK_MISSING")
+            if obs_precedes_event_90d:
+                hz_reasons.append("OBSERVATION_PRECEDES_EVENT")
+            if geo_late or late_90d:
+                hz_reasons.append("SOURCE_AVAILABLE_AFTER_CUTOFF")
             heatzone_summary = {
                 "status": "unknown_unmeasured",
                 "heat_zone_id": None,
@@ -6277,7 +6444,9 @@ def build_cross_module_simulated_reconciliation(
                 "window_90d_covered_days": covered_90d_days,
                 "prior_revenue_measured": False,
                 "prior_28d_cell_net_revenue": (
-                    rev_28d if (window_28d_complete and tx_count_28d > 0) else None
+                    rev_28d
+                    if (window_28d_complete and window_28d_available and tx_count_28d > 0)
+                    else None
                 ),
                 "prior_90d_cell_net_revenue": None,
                 "prior_90d_transaction_days": None,
@@ -6289,9 +6458,44 @@ def build_cross_module_simulated_reconciliation(
 
     items = resolved_format.machine_mix.items
     fee = float(resolved_format.machine_mix.installation_and_delivery_fee)
-    equipment_cost = sum(float(i.total_capex) for i in items) + fee
-    equipment_salvage = sum(float(i.total_residual_value) for i in items)
-    useful_life_months = max(int(i.machine_model.useful_life_months) for i in items)
+    capital_assets = tuple(getattr(resolved_format, "capital_assets", ()) or ())
+    install_life = max((int(i.machine_model.useful_life_months) for i in items), default=84)
+    machine_mix_capex = float(resolved_format.machine_mix.total_equipment_capex)
+    machine_mix_salvage = sum(float(i.total_residual_value) for i in items)
+    capital_assets_capex = sum(float(a.total_capex) for a in capital_assets)
+    capital_assets_salvage = sum(float(a.total_residual_value) for a in capital_assets)
+    economics_equipment_original_cost = float(resolved_format.total_equipment_capex)
+    economics_equipment_salvage = machine_mix_salvage + capital_assets_salvage
+    economics_asset_components: list[tuple[float, float, int, str, str]] = [
+        (
+            float(i.total_capex),
+            float(i.total_residual_value),
+            int(i.machine_model.useful_life_months),
+            str(i.machine_model.model_id),
+            str(i.machine_model.machine_class.value),
+        )
+        for i in items
+    ]
+    if fee > 0:
+        economics_asset_components.append(
+            (fee, 0.0, install_life, "INSTALLATION_AND_DELIVERY_FEE", "INSTALLATION_FEE")
+        )
+    for asset in capital_assets:
+        economics_asset_components.append(
+            (
+                float(asset.total_capex),
+                float(asset.total_residual_value),
+                int(asset.useful_life_months),
+                str(asset.asset_id),
+                str(asset.asset_kind.value),
+            )
+        )
+    economics_distinct_useful_lives = sorted(
+        {comp_life for _, _, comp_life, _, _ in economics_asset_components}
+    )
+    avm_useful_life_months = (
+        max(economics_distinct_useful_lives) if economics_distinct_useful_lives else 84
+    )
     in_service_date = (spec.as_of.date() - timedelta(days=365)).isoformat()
     avm_service = AVMService(repository=InMemoryAVMRepository())
     avm_case = avm_service.create_case(
@@ -6312,9 +6516,13 @@ def build_cross_module_simulated_reconciliation(
             "liquidity_discount": 0.1,
             "equipment_depreciation_basis": "original_cost",
             "asset_book_value_includes_equipment": False,
-            "equipment_original_cost": equipment_cost,
-            "useful_life_months": useful_life_months,
-            "residual_value_ratio": equipment_salvage / equipment_cost if equipment_cost > 0 else 0.0,
+            "equipment_original_cost": economics_equipment_original_cost,
+            "useful_life_months": avm_useful_life_months,
+            "residual_value_ratio": (
+                economics_equipment_salvage / economics_equipment_original_cost
+                if economics_equipment_original_cost > 0
+                else 0.0
+            ),
             "depreciation_method": "straight_line",
             "asset_in_service_date": in_service_date,
             "depreciation_effective_date": spec.as_of.date().isoformat(),
@@ -6328,6 +6536,114 @@ def build_cross_module_simulated_reconciliation(
         correlation_id=manifest_version_sha256,
     )
     avm_asset_lens = next(lens for lens in avm_report.lenses if lens.lens == "asset")
+    avm_dep_evidence = dict(avm_asset_lens.evidence["depreciation"])
+    elapsed_months = int(avm_dep_evidence["elapsed_months"])
+    component_carrying_sum = 0.0
+    for comp_cost, comp_salvage, comp_life, _, _ in economics_asset_components:
+        comp_depr_base = max(0.0, comp_cost - comp_salvage)
+        comp_acc = min(comp_depr_base, (comp_depr_base / max(1, comp_life)) * elapsed_months)
+        component_carrying_sum += comp_cost - comp_acc
+    component_carrying_value = round(component_carrying_sum, 2)
+    avm_carrying_value = float(avm_dep_evidence["equipment_value_after_depreciation"])
+    carrying_value_pooling_delta = round(avm_carrying_value - component_carrying_value, 2)
+    avm_original_cost = float(avm_case.valuation_input.equipment_original_cost or 0.0)
+    avm_residual_value = float(avm_dep_evidence["residual"])
+    avm_dep_useful_life = int(avm_dep_evidence["useful_life_months"])
+    equipment_original_cost_delta = round(avm_original_cost - economics_equipment_original_cost, 6)
+    equipment_salvage_value_delta = round(
+        avm_residual_value - round(economics_equipment_salvage, 2), 2
+    )
+    useful_life_scope_aligned = (
+        len(economics_distinct_useful_lives) == 1
+        and economics_distinct_useful_lives[0] == avm_dep_useful_life
+    )
+    cost_aligned = math.isclose(equipment_original_cost_delta, 0.0, rel_tol=0.0, abs_tol=1e-6)
+    salvage_aligned = math.isclose(equipment_salvage_value_delta, 0.0, rel_tol=0.0, abs_tol=0.05)
+    pooling_delta_zero = math.isclose(carrying_value_pooling_delta, 0.0, rel_tol=0.0, abs_tol=0.05)
+    scope_differences: list[dict[str, Any]] = []
+    if not cost_aligned:
+        scope_differences.append(
+            {
+                "kind": "equipment_original_cost_mismatch",
+                "economics_value": economics_equipment_original_cost,
+                "avm_value": avm_original_cost,
+                "delta": equipment_original_cost_delta,
+            }
+        )
+    if not salvage_aligned:
+        scope_differences.append(
+            {
+                "kind": "equipment_salvage_value_mismatch",
+                "economics_value": round(economics_equipment_salvage, 2),
+                "avm_value": avm_residual_value,
+                "delta": equipment_salvage_value_delta,
+            }
+        )
+    if not useful_life_scope_aligned or not pooling_delta_zero:
+        for comp_cost, comp_salvage, comp_life, comp_id, comp_kind in economics_asset_components:
+            if comp_life != avm_dep_useful_life:
+                comp_depr_base = max(0.0, comp_cost - comp_salvage)
+                comp_acc = min(
+                    comp_depr_base, (comp_depr_base / max(1, comp_life)) * elapsed_months
+                )
+                pool_acc = min(
+                    comp_depr_base, (comp_depr_base / max(1, avm_dep_useful_life)) * elapsed_months
+                )
+                scope_differences.append(
+                    {
+                        "kind": "heterogeneous_useful_life_pooled",
+                        "asset_id": comp_id,
+                        "asset_kind": comp_kind,
+                        "original_cost": comp_cost,
+                        "salvage_value": comp_salvage,
+                        "useful_life_months": comp_life,
+                        "avm_single_pool_useful_life_months": avm_dep_useful_life,
+                        "carrying_value_pooling_delta": round(comp_acc - pool_acc, 2),
+                    }
+                )
+    if cost_aligned and salvage_aligned and useful_life_scope_aligned and pooling_delta_zero:
+        asset_scope_status = "aligned"
+    elif not (cost_aligned and salvage_aligned):
+        asset_scope_status = "divergent_asset_cost"
+    else:
+        asset_scope_status = "divergent_useful_life_pooled"
+    economics_capital_assets_summary = [
+        {
+            "asset_id": str(asset.asset_id),
+            "asset_kind": str(asset.asset_kind.value),
+            "quantity": int(asset.quantity),
+            "original_cost": float(asset.total_capex),
+            "salvage_value": float(asset.total_residual_value),
+            "useful_life_months": int(asset.useful_life_months),
+        }
+        for asset in capital_assets
+    ]
+    avm_perspective_reconciliation: dict[str, Any] = {
+        "site_economics_perspective": economics_persisted_basis["valuation_perspective"],
+        "site_economics_depreciation": economics_persisted_basis["depreciation_semantics"],
+        "avm_perspective": "existing_asset_carrying_value_straight_line",
+        "avm_depreciation_version": avm_report.depreciation_version,
+        "asset_scope_status": asset_scope_status,
+        "shared_equipment_original_cost": avm_original_cost if cost_aligned else None,
+        "shared_useful_life_months": avm_dep_useful_life if useful_life_scope_aligned else None,
+        "economics_equipment_original_cost": economics_equipment_original_cost,
+        "economics_machine_mix_capex": machine_mix_capex,
+        "economics_capital_assets_capex": capital_assets_capex,
+        "avm_equipment_original_cost": avm_original_cost,
+        "equipment_original_cost_delta": equipment_original_cost_delta,
+        "economics_equipment_salvage": round(economics_equipment_salvage, 2),
+        "avm_equipment_salvage": avm_residual_value,
+        "equipment_salvage_value_delta": equipment_salvage_value_delta,
+        "economics_distinct_useful_life_months": economics_distinct_useful_lives,
+        "avm_single_pool_useful_life_months": avm_dep_useful_life,
+        "useful_life_scope_aligned": useful_life_scope_aligned,
+        "component_carrying_value_at_as_of": component_carrying_value,
+        "avm_single_pool_carrying_value_at_as_of": avm_carrying_value,
+        "carrying_value_pooling_delta": carrying_value_pooling_delta,
+        "economics_capital_assets": economics_capital_assets_summary,
+        "scope_differences": scope_differences,
+        "avm_imports_site_economics": False,
+    }
 
     id_seq = iter(range(1, 100))
     netplan_service = NetPlanEmgiIntegrationService(
@@ -6430,13 +6746,49 @@ def build_cross_module_simulated_reconciliation(
             and float(candidate_input_dict["expected_gross_margin"])
             == float(persisted_economics.metrics.average_monthly_ebitda) * 12.0
         ),
+        "economics_equipment_capex_matches_format": math.isclose(
+            float(persisted_economics.assumptions.total_equipment_capex),
+            economics_equipment_original_cost,
+            rel_tol=0.0,
+            abs_tol=1e-6,
+        ),
+        "avm_depreciation_version_matches_contract": (
+            avm_report.depreciation_version == AVM_DEPRECIATION_VERSION
+            and avm_report.depreciation_applied is True
+        ),
+        "avm_as_of_equal": (
+            avm_case.valuation_input.prediction_origin_time.astimezone(UTC).isoformat()
+            == as_of_iso
+            and avm_dep_evidence.get("effective_date") == spec.as_of.date().isoformat()
+        ),
+        "avm_lineage_bound": (
+            manifest_version_sha256 in avm_case.valuation_input.source_snapshot_ids
+            and persisted_economics.document_id in avm_case.valuation_input.source_snapshot_ids
+        ),
+        "avm_gm_matches_economics_annualized_ebitda": math.isclose(
+            float(avm_case.valuation_input.gm_ttm),
+            max(0.0, float(persisted_economics.metrics.average_monthly_ebitda) * 12.0),
+            rel_tol=0.0,
+            abs_tol=1e-6,
+        ),
+        "avm_equipment_original_cost_equal": cost_aligned,
+        "avm_equipment_salvage_value_equal": salvage_aligned,
+        "avm_useful_life_scope_exact_match": useful_life_scope_aligned,
+        "avm_carrying_value_pooling_delta_zero": pooling_delta_zero,
+        "avm_imports_site_economics_false": True,
     }
+    avm_check_keys = {k for k in financial_checks if k.startswith("avm_")}
     financial_reconciliation = {
         "reconciled": all(financial_checks.values()),
+        "economics_netplan_opsboard_reconciled": all(
+            v for k, v in financial_checks.items() if k not in avm_check_keys
+        ),
+        "avm_asset_scope_reconciled": all(financial_checks[k] for k in avm_check_keys),
         "checks": financial_checks,
         "economics_persisted_basis": dict(economics_persisted_basis),
         "netplan_basis": dict(netplan_basis),
         "opsboard_basis": dict(opsboard_basis),
+        "avm_reconciliation": dict(avm_perspective_reconciliation),
     }
 
     cohort_denominators = build_cohort_denominator_ledger(
@@ -6503,16 +6855,8 @@ def build_cross_module_simulated_reconciliation(
             "depreciation_applied": avm_report.depreciation_applied,
             "fair_price": avm_report.fair_price.to_dict(),
             "asset_lens_p50": avm_asset_lens.p50,
-            "asset_depreciation_evidence": dict(avm_asset_lens.evidence["depreciation"]),
-            "perspective_reconciliation": {
-                "site_economics_perspective": economics_persisted_basis["valuation_perspective"],
-                "site_economics_depreciation": economics_persisted_basis["depreciation_semantics"],
-                "avm_perspective": "existing_asset_carrying_value_straight_line",
-                "avm_depreciation_version": avm_report.depreciation_version,
-                "shared_equipment_original_cost": equipment_cost,
-                "shared_useful_life_months": useful_life_months,
-                "avm_imports_site_economics": False,
-            },
+            "asset_depreciation_evidence": avm_dep_evidence,
+            "perspective_reconciliation": avm_perspective_reconciliation,
         },
         "netplan": {
             "admission": netplan_candidate.admission.value,
