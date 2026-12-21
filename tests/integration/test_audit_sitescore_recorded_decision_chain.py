@@ -36,7 +36,6 @@ from tests.unit.test_network_review_canonical_action_metadata import (
     install_real_related_producers,
 )
 
-
 # SiteEconomics reports carry deterministic base scenario months, not quantiles.
 ECONOMICS_PAYBACK_SHAPES = ("deterministic", "right_censored", "mixed")
 
@@ -185,7 +184,9 @@ def test_allowlist_detail_cannot_acquire_native_opaque_fields_after_construction
 
 @pytest.mark.parametrize("approved_chain", ["deterministic", "right_censored"], indirect=True)
 def test_economics_payback_reports_export_without_relabelling_base_months_as_quantile(approved_chain, tmp_path):
-    from modules.opsboard.audit.application.evidence_general_retention import general_retained_document_bytes
+    from modules.opsboard.audit.application.evidence_general_retention import (
+        general_retained_document_bytes,
+    )
     from tests.integration.test_audit_sitescore_general_recorded_chain import chain_export
     from tests.integration.test_audit_sitescore_general_retention import export
 
