@@ -4603,6 +4603,23 @@ class SourceAuthorReviewIndependenceTests(unittest.TestCase):
             r"does not record which reviewer signed it",
         )
 
+    def test_assignment_cannot_replace_decision_or_continuation_authority(self) -> None:
+        fields = (
+            "review_churn_decision_event", "review_churn_supervisor_decision",
+            "review_churn_reassigned_at_count", "review_churn_last_reassigned_at",
+            "review_churn_previous_owner", "review_churn_epoch_failed_owners",
+            "review_churn_escalated_at", "review_churn_escalated_at_count",
+            "review_reopen_count", "last_review_reopen_at", "last_reopened_reason",
+            "last_reopen_category", "last_reopened_at", "human_continuation_approval",
+            "human_continuation_approval_history", "blocker_provenance", "blocker_provenance_history",
+        )
+        for field in fields:
+            with self.subTest(field=field):
+                before = copy.deepcopy(self.state)
+                with self.assertRaisesRegex(SystemExit, "may not set review provenance"):
+                    self.assign_as("Claude", {field: None})
+                self.assertEqual(self.state, before)
+
     def test_assignment_metadata_cannot_clear_a_reviewer_reopen(self) -> None:
         """A genuine Codex2 approval that Codex2 then rejected stays rejected."""
         self.submit()
@@ -12956,6 +12973,26 @@ class ActivityLogRotationTests(unittest.TestCase):
         payload = ("x" * (size_per_line - 1)) + "\n"
         log_path.write_text(payload * line_count, encoding="utf-8")
         return log_path
+
+    def test_supervisor_rotation_does_not_deduplicate_distinct_identical_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "ai-activity-log.jsonl"
+            event = {"task_id": "REG-002", "agent": "Claude", "type": "approve", "message": "Same payload"}
+            config = {"paths": {"activity_log": str(log), "activity_log_rotate_bytes": 1}}
+            with mock.patch.object(ai_status, "LOG_FILE", log), mock.patch.object(ai_status.orchestrator_common, "ROOT", root):
+                for _ in range(12):
+                    log.write_text(json.dumps(event) + "\n")
+                    ai_status.orchestrator_common._rotate_activity_log_if_needed(config, log)
+                log.touch()
+                self.assertEqual(ai_status.load_logs(include_archives=True), [event] * 12)
+                archives = list((root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob("*.gz"))
+                # When physical rotation order cannot be established, history
+                # is ambiguous; do not invent an order from identical payloads.
+                for archive in archives:
+                    os.utime(archive, ns=(1_000_000_000, 1_000_000_000))
+                with self.assertRaisesRegex(ValueError, "ambiguous.*rotation order"):
+                    ai_status.load_logs(include_archives=True)
 
     def test_does_not_rotate_when_under_threshold(self) -> None:
         log_path = self._make_log(line_count=10)

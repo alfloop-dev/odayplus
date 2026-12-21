@@ -13566,6 +13566,58 @@ class WorkerReassignmentTests(unittest.TestCase):
             self.assertNotIn("waiting_for", released["tasks"][0])
             self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
 
+    def test_role_changes_require_native_orchestrator_decision_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(stack, Path(directory))
+            reopened = self._native("Claude", "reopen", "EVENT-1", "Fix implementation", "--reason=review_finding")
+            source = reopened["tasks"][0]["review_reopen_history"][-1]
+            self.assertTrue(supervisor.reassign_tasks_after_review_churn(config, state, reopened))
+            assigned = self._native("Antigravity", "assign", "EVENT-1", "Codex", "Claude")
+            self.assertTrue(any(e.event_id == source["event_id"] for e in ai_status.task_undecided_decision_events(assigned["tasks"][0], state=assigned)))
+            self.assertEqual(self._tick(config, state), [])
+            decided = self._native("Orchestrator", "assign", "EVENT-1", "Antigravity", "Claude")
+            notes = decided["tasks"][0]["note_history"]
+            self.assertEqual(notes[-1]["agent"], "Orchestrator")
+            self.assertEqual(notes[-1]["decided_event"]["event_id"], source["event_id"])
+            self.assertEqual(ai_status.task_undecided_decision_events(decided["tasks"][0], state=decided), [])
+            self.assertEqual(decided["tasks"][0]["status"], "in_progress")
+            self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
+
+    def test_role_repair_cas_uses_the_selection_snapshot(self) -> None:
+        native_sync = ai_status.sync_all
+        for entrypoint in ("integrity", "mainline"):
+            with self.subTest(entrypoint=entrypoint), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                config, path, state = self._enter_event_harness(
+                    stack, Path(directory), status="todo", owner="UnknownWorker", reviewer="Claude",
+                )
+                # Use the real native sync transaction (including its unique
+                # revision); suppress only unrelated derived documentation.
+                stack.enter_context(mock.patch.object(ai_status, "sync_all", side_effect=native_sync))
+                for name in ("sync_canonical_document_metadata", "write_current_work", "write_dashboard_bundle", "sync_docs_site"):
+                    stack.enter_context(mock.patch.object(ai_status, name))
+                snapshot = supervisor.load_status(config)
+                task = snapshot["tasks"][0]
+                winner = {}
+                def select_then_write(*_args: Any, winner=winner, **_kwargs: Any) -> str:
+                    winner.update(self._native("Orchestrator", "assign", "EVENT-1", "Codex", "Claude"))
+                    return "Antigravity"
+                with (
+                    mock.patch.object(supervisor, "first_viable_agent", side_effect=select_then_write) as select,
+                    mock.patch.object(supervisor, "write_activity_log") as log,
+                ):
+                    if entrypoint == "integrity":
+                        changed = supervisor.normalize_task_assignment_integrity(config, state, snapshot, task)
+                    else:
+                        changed = supervisor.normalize_mainline_task_assignment(
+                            config, task, {"EVENT-1": task}, status_snapshot=snapshot,
+                        )
+                    self.assertFalse(changed)
+                    select.assert_called_once()
+                    self.assertEqual([call.args[1]["type"] for call in log.call_args_list], ["stale_status_write_rejected"])
+                actual = json.loads(path.read_text())
+                self.assertEqual(actual, winner)
+                self.assertEqual((actual["tasks"][0]["owner"], actual["tasks"][0]["reviewer"]), ("Codex", "Claude"))
+
     def test_native_orchestrator_blocker_decision_resolves_only_its_source(self) -> None:
         for independent in (False, True):
             with self.subTest(independent=independent), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
