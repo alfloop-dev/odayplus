@@ -6030,12 +6030,6 @@ def run_once(
         finish_loop_stage_timing(state, "dispatch_and_queue", stage_started)
 
         stage_started = time.monotonic()
-        changed = poll_workers(config, state, provider_report=provider_report) or changed
-        changed = reconcile_queue_records(config, state) or changed
-        changed = prune_event_queue(config, state) or changed
-        finish_loop_stage_timing(state, "post_dispatch_poll", stage_started)
-
-        stage_started = time.monotonic()
         changed = sync_github_bus(config, state) or changed
         finish_loop_stage_timing(state, "github_bus", stage_started)
         # After the bus sync, so PR state is as fresh as this cycle can make it.
