@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -3135,7 +3136,6 @@ def test_legacy_origin_dev_pickled_report_and_job_readback_and_replay(tmp_path, 
     import json
     from dataclasses import replace
 
-    from modules.adlift.application import campaign_authority as authority_module
     from modules.adlift.domain.campaign_authority import (
         _CONTEXTUAL_MATCHED_CONTROL_KEYS,
         _CONTEXTUAL_MATCHING_REPORT_KEYS,
@@ -3361,8 +3361,6 @@ def test_w16_pit_knowability_missing_coverage_and_campaign_confounded_guards() -
 
 def test_campaign_authority_wires_canonical_intervention_events_into_analysis(tmp_path, monkeypatch) -> None:
     """run_bound_analysis merges canonical intervention events without trusting request contexts alone."""
-    from dataclasses import replace
-
     from modules.intervention.domain.lifecycle import (
         Intervention,
         InterventionKind,
