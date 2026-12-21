@@ -22,9 +22,9 @@ from modules.opsboard.application.store_ops_forecast import (
     current_issue_forecast,
     render_forecast_report,
 )
-from modules.opsboard.audit.application.evidence_artifact import EvidenceArtifactUnavailable
 from modules.opsboard.application.store_ops_native_summary import native_store_summary
 from modules.opsboard.application.store_ops_scope import ScopedStoreOpsRepository, binding_hash
+from modules.opsboard.audit.application.evidence_artifact import EvidenceArtifactUnavailable
 from modules.opsboard.domain.r4_dtos import AttachmentUploadRequest
 from shared.audit import AuditEvent, InMemoryAuditLog
 from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore

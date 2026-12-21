@@ -2010,7 +2010,7 @@ def test_canonical_governance_export_persists_delivers_and_reads_back_after_rest
                 fmt: reader3.artifact(principal3, pkg["id"], correlation_id=f"gov-parity-{fmt}", format=fmt)
                 for fmt in ("json", "csv", "pdf")
             }
-            for fmt, art in artifacts.items():
+            for _fmt, art in artifacts.items():
                 assert art.sha256 == hashlib.sha256(art.content).hexdigest()
             doc_json = json.loads(artifacts["json"].content)
             assert doc_json["sections"]["decision_log"][0]["decision_id"] == decision.decision_id
