@@ -3603,6 +3603,209 @@ def test_pre_treatment_flags_without_campaign_overlap_still_cap_the_claim(fault)
     assert report.control_candidates[0].event_status == ("confounded" if flagged == "c1" else "clean")
 
 
+def _canonical_coverage(sid, as_of, snapshots):
+    return {"store_id": sid, "event_status": "clean", "context_as_of": as_of, "source_snapshot_ids": snapshots}
+
+
+def test_clean_coverage_needs_valid_sources_spanning_the_matching_window(tmp_path, monkeypatch) -> None:
+    """(A) A [null], blank or unparseable source, or a first-day-only statement, leaves coverage unknown."""
+    from modules.adlift.domain.incrementality import StoreContext
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    first_day = run_incrementality(_campaign(_flat_observations(treatment_pre=1_000, treatment_post=1_300,
+        control_pre=1_000, control_post=1_100, treatment_stores=("t1",), control_stores=("c1",)),
+        treatment_stores=("t1",), control_stores=("c1",), store_contexts=(
+            StoreContext(store_id="t1", event_status="clean", context_as_of=date(2026, 5, 10)),
+            StoreContext(store_id="c1", event_status="clean", context_as_of=date(2026, 5, 1)))),
+        generated_at=GENERATED_AT)
+    assert first_day.control_candidates[0].event_status == "unknown"
+    assert first_day.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert first_day.causal_claim_allowed is False
+
+    with native_api.case(tmp_path / "coverage-sources.sqlite3", monkeypatch) as c:
+        campaign = native_api.create(c, stores=(native_api.STORE,))
+        ctrl = native_api.CONTROLS[1]
+        obs = _flat_observations(treatment_pre=1_000, treatment_post=1_300, control_pre=1_000,
+            control_post=1_100, treatment_stores=(native_api.STORE,), control_stores=(ctrl,))
+        everyone = (native_api.STORE, ctrl)
+        valid = ["events-2026-05-10"]
+        for key, as_of, snapshots, status, level in (
+            ("null-source", "2026-05-10", [None], "unknown", "L2"),
+            ("blank-source", "2026-05-10", ["", "  "], "unknown", "L2"),
+            ("mixed-source", "2026-05-10", ["events-2026-05-10", None], "unknown", "L2"),
+            ("string-source", "2026-05-10", "events-2026-05-10", "unknown", "L2"),
+            ("object-source", "2026-05-10", [{"id": "events-2026-05-10"}], "unknown", "L2"),
+            ("first-day-only", "2026-05-01", valid, "unknown", "L2"),
+            ("whole-window", "2026-05-10", valid, "clean", "L3"),
+        ):
+            resp = native_api.analyze(c, campaign, key="coverage-" + key, changes={
+                "candidate_control_store_ids": [ctrl], "observations": [m.to_dict() for m in obs],
+                "store_contexts": [_canonical_coverage(sid, as_of, snapshots) for sid in everyone]})
+            assert resp.status_code == 202, (key, resp.text)
+            report = resp.json()["reports"][0]
+            control = {d["store_id"]: d for d in report["control_candidates"]}[ctrl]
+            assert control["event_status"] == status, key
+            assert report["evidence_level"] == level, key
+            assert report["causal_claim_allowed"] is (level == "L3"), key
+            if status == "unknown":
+                assert "unknown_event_context" in report["uncertainty_reasons"], key
+
+
+def _seed_control_case(c, *, case_id, store_id, status, history, created_at, approval=None, version=1):
+    from modules.intervention.domain.lifecycle import (
+        ApprovalRecord,
+        Intervention,
+        InterventionKind,
+        InterventionTransition,
+        ObservationWindowSpec,
+    )
+
+    case = Intervention(
+        intervention_id=case_id, store_id=store_id, kind=InterventionKind.PROMOTION, status=status,
+        trigger_ref="synthetic_control_promotion", expected_outcome="Synthetic control-store promotion",
+        window_spec=ObservationWindowSpec(outcome_window_days=7, maturity_buffer_days=1), created_by="ops",
+        planned_start=datetime(2026, 5, 12, tzinfo=UTC), planned_end=datetime(2026, 5, 18, 23, 59, tzinfo=UTC),
+        created_at=created_at, version=version,
+        approval=None if approval is None else ApprovalRecord(approved=True, actor_id="reviewer",
+            decision_reason="synthetic", approved_at=approval, policy_version="v1"),
+        history=tuple(InterventionTransition(from_status=src, to_status=dst, actor="ops", action=dst.value.lower(),
+            reason="synthetic", at=at) for src, dst, at in history))
+    c.bundle.intervention_repository.save(case)
+
+
+def test_post_cutoff_case_events_leave_the_control_set_unchanged(tmp_path, monkeypatch) -> None:
+    """(B) Matching reads the case status provable at the cutoff; later approval/stop is contamination only."""
+    from modules.intervention.domain.lifecycle import InterventionStatus as S
+    from tests.integration import test_adlift_campaign_budget_authority as native_api
+
+    created = datetime(2026, 5, 5, 9, 0, tzinfo=UTC)
+    pending = [(S.CANDIDATE, S.PENDING_APPROVAL, created)]
+    approved_pre = [*pending, (S.PENDING_APPROVAL, S.APPROVED, datetime(2026, 5, 8, 9, 0, tzinfo=UTC))]
+    after_cutoff = datetime(2026, 5, 12, 9, 0, tzinfo=UTC)
+    scenarios = {
+        # Pending at the cutoff: approval on 05-12 cannot have shaped the control set.
+        "approved-after-cutoff": (
+            dict(status=S.PENDING_APPROVAL, history=pending),
+            dict(status=S.APPROVED, history=[*pending, (S.PENDING_APPROVAL, S.APPROVED, after_cutoff)],
+                 approval=after_cutoff, version=2)),
+        # Approved at the cutoff: stopping it on 05-12 cannot readmit the store.
+        "stopped-after-cutoff": (
+            dict(status=S.APPROVED, history=approved_pre, approval=approved_pre[-1][2]),
+            dict(status=S.STOPPED, history=[*approved_pre, (S.APPROVED, S.STOPPED, after_cutoff)],
+                 approval=approved_pre[-1][2], version=2)),
+    }
+    for name, (at_cutoff, later) in scenarios.items():
+        with native_api.case(tmp_path / f"cutoff-{name}.sqlite3", monkeypatch) as c:
+            campaign = native_api.create(c, stores=(native_api.STORE,))
+            ctrl = native_api.CONTROLS[1]
+            obs = _flat_observations(treatment_pre=1_000, treatment_post=1_300, control_pre=1_000,
+                control_post=1_100, treatment_stores=(native_api.STORE,), control_stores=(ctrl,))
+            coverage = [_canonical_coverage(sid, "2026-05-10", ["events-2026-05-10"])
+                for sid in (native_api.STORE, ctrl)]
+
+            changes = {"candidate_control_store_ids": [ctrl], "observations": [m.to_dict() for m in obs],
+                "store_contexts": coverage}
+            runs = []
+            for step, seeded in enumerate((at_cutoff, later)):
+                _seed_control_case(c, case_id="int-control-promo", store_id=ctrl, created_at=created, **seeded)
+                resp = native_api.analyze(c, campaign, key=f"cutoff-{name}-{step}", changes=changes)
+                assert resp.status_code == 202, (name, resp.text)
+                report = resp.json()["reports"][0]
+                runs.append((report, [(d["store_id"], d["status"], d["event_status"], d["reasons"])
+                    for d in report["control_candidates"]]))
+            (first, first_set), (second, second_set) = runs
+            assert second_set == first_set, name
+            assert second["control_store_ids"] == first["control_store_ids"], name
+            if name == "approved-after-cutoff":
+                # The store stays the control; the post-cutoff promotion contaminates the claim.
+                assert first["control_store_ids"] == [ctrl] and first["evidence_level"] == "L3"
+                assert {f["store_id"]: f["intervention_ids"] for f in second["contamination"]} == {
+                    ctrl: ["event:promotion"]}
+                assert second["evidence_level"] == "L2" and second["causal_claim_allowed"] is False
+            else:
+                assert first_set[0][1] == "excluded" and "confounding_event:promotion" in first_set[0][3]
+
+
+def test_partial_control_coverage_reports_the_estimated_cohort_and_never_claims_the_campaign() -> None:
+    """(C) One of two treatment stores matched: the report names its cohort and makes no campaign claim."""
+    from dataclasses import replace
+
+    from modules.adlift.domain.incrementality import StoreContext, StoreContextEvent
+
+    observations = []
+    for m in _flat_observations(treatment_pre=1_000, treatment_post=1_300, control_pre=1_000,
+            control_post=1_100, treatment_stores=("t1", "t2"), control_stores=("c1", "c2")):
+        day = m.business_date.day
+        if m.store_id == "t2" and day in PRE_DAYS:
+            # Diverging pre-trend outside the estimated cohort.
+            m = replace(m, revenue=600.0 + 80.0 * day, gross_margin=(600.0 + 80.0 * day) * GROSS_MARGIN_RATE)
+        if m.store_id in ("t1", "t2") and day in CAMPAIGN_DAYS:
+            m = replace(m, ad_spend=40.0 if m.store_id == "t1" else 60.0)
+        observations.append(m)
+    promo = StoreContextEvent(event_type="promotion", start_date=date(2026, 5, 12), end_date=date(2026, 5, 15),
+        known_at=date(2026, 5, 3))
+    contexts = (
+        *(StoreContext(store_id=sid, event_status="clean", context_as_of=date(2026, 5, 10))
+          for sid in ("t1", "t2", "c1")),
+        StoreContext(store_id="c2", events=(promo,), context_as_of=date(2026, 5, 10)),
+    )
+    report = run_incrementality(_campaign(observations, store_contexts=contexts), generated_at=GENERATED_AT)
+
+    assert report.control_store_ids == ("c1",)
+    assert report.estimation_scope == {
+        "estimated_treatment_store_ids": ["t1"],
+        "uncovered_treatment_store_ids": ["t2"],
+        "estimated_ad_spend": 400.0,
+        "spend_basis": "cohort_observed_panel_spend",
+    }
+    assert report.to_dict()["estimation_scope"] == report.estimation_scope
+    # The diagnostics, the effect and its denominator describe the same cohort.
+    assert report.pre_trend_status is PreTrendStatus.PASS
+    assert report.surface_revenue == 1_300 * 10
+    assert report.incremental_gross_margin == 1_000.0
+    assert report.iromi == 2.5
+    # Half the campaign has no counterfactual: no campaign-wide causal claim.
+    assert "partial_treatment_coverage" in report.uncertainty_reasons
+    assert report.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert report.causal_claim_allowed is False
+    assert report.recommendation is Recommendation.INCONCLUSIVE
+    assert report.label_registry_entry["can_claim_causal"] is False
+
+    full = run_incrementality(_campaign(_flat_observations(treatment_pre=1_000, treatment_post=1_300,
+        control_pre=1_000, control_post=1_100)), generated_at=GENERATED_AT)
+    assert full.estimation_scope["uncovered_treatment_store_ids"] == []
+    assert full.estimation_scope["spend_basis"] == "campaign_ad_spend"
+    assert full.evidence_level is EvidenceLevel.L3_DID_VALIDATED
+
+
+def test_same_day_context_snapshots_match_the_same_control_in_any_order() -> None:
+    """(D) 08:00 and 18:00 snapshots of one store and day are ordered by time, not by array position."""
+    from modules.adlift.domain.incrementality import StoreContext, match_controls_with_diagnostics
+
+    observations = _flat_observations(treatment_pre=1_000, treatment_post=1_300, control_pre=1_000,
+        control_post=1_100, treatment_stores=("t1",), control_stores=("c1", "c2"))
+    morning = StoreContext(store_id="t1", event_status="clean", avg_price=100.0,
+        context_as_of=datetime(2026, 5, 10, 8, 0, tzinfo=UTC), source_snapshot_ids=("price-t1-0800",))
+    evening = StoreContext(store_id="t1", event_status="clean", avg_price=200.0,
+        context_as_of=datetime(2026, 5, 10, 18, 0, tzinfo=UTC), source_snapshot_ids=("price-t1-1800",))
+    controls = (
+        StoreContext(store_id="c1", event_status="clean", avg_price=100.0, context_as_of=date(2026, 5, 10)),
+        StoreContext(store_id="c2", event_status="clean", avg_price=200.0, context_as_of=date(2026, 5, 10)),
+    )
+    results = []
+    for order in ((morning, evening), (evening, morning)):
+        for ctrl_order in (controls, controls[::-1]):
+            campaign = _campaign(observations, treatment_stores=("t1",), control_stores=("c1", "c2"),
+                store_contexts=(*order, *ctrl_order))
+            matching = match_controls_with_diagnostics(campaign)
+            report = run_incrementality(campaign, generated_at=GENERATED_AT)
+            results.append(([m.to_dict() for m in matching.matches], report.control_store_ids,
+                [ctx.to_dict() for ctx in report.context_sources]))
+    assert all(result == results[0] for result in results)
+    # The latest snapshot before the cutoff (18:00, price 200) is the one matched on.
+    assert results[0][1] == ("c2",)
+
+
 def test_placebo_failure_blocks_intervention_sweep_and_growth_outcome_and_refresh(monkeypatch) -> None:
     """A placebo-failing report stays non-causal after sweep AND cannot write EFFECTIVE to Growth/Decision Log."""
     from datetime import timedelta
