@@ -53,6 +53,8 @@ ORCHESTRATOR_SELECTION = (
     "tests/tooling",
     "infra",
     "tests/e2e/test_acceptance_coverage.py",
+    "tests/e2e/test_live_business_journeys.py",
+    "tests/e2e/test_live_journey_evidence_coverage.py",
 )
 MAX_SHARD_TIMEOUT_MINUTES = 15
 MATRIX_REFERENCE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
@@ -276,6 +278,8 @@ def test_the_largest_files_run_alone(ci_workflow: dict[str, Any], synthetic_sele
         ".orchestrator/test_dispatch_policy.py",
         ".orchestrator/test_watch_events.py",
         "scripts/test_ai_status.py",
+        "tests/e2e/test_live_business_journeys.py",
+        "tests/e2e/test_live_journey_evidence_coverage.py",
     ):
         assert path in alone, f"{path} must have a shard of its own"
 
