@@ -4642,6 +4642,51 @@ def test_production_loader_propagates_measured_sample_quality_and_confidence(
 
 
 @pytest.mark.parametrize("quality_field", ["data_quality_score", "confidence"])
+@pytest.mark.parametrize("invalid", [False, True], ids=["missing", "invalid"])
+def test_preparation_failure_invalidates_previous_passed_unreleased_candidate(
+    tmp_path: Path, quality_field: str, invalid: bool,
+) -> None:
+    spec = MODEL_SPECS["forecastops"]
+    engine, service = _release_backend(tmp_path, True)
+    try:
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        candidate = prepare_candidate(service, "1.0.0")
+        previous = service.repository.get_backtest_receipt(spec.model_name, candidate.version)
+        assert previous.passed
+        assert candidate.stage is ModelStage.DEV
+        rows = _raw_forecast_rows(200)
+        rows[0][quality_field] = "not-a-score" if invalid else None
+        loaded = _loaded(rows)
+        with pytest.raises((DatasetQualityAdmissionError, ModelReadyDataError)):
+            _policy_application(service, loaded).train(
+                spec=spec, version=candidate.version, bounds=loaded.bounds,
+            )
+        failed = service.repository.get_backtest_receipt(spec.model_name, candidate.version)
+        assert failed.status is ValidationStatus.FAILED
+        assert failed.receipt_id != previous.receipt_id
+        assert failed.metrics == {}
+        assert failed.calibration_summary["metrics_basis"] == "not_evaluated"
+        assert quality_field in failed.failed_rules[0].message
+        assert service.repository.get_model_version(spec.model_name, candidate.version) == candidate
+    finally:
+        engine.close()
+
+    reopened = SqliteEngine(str(tmp_path / "release.db"))
+    try:
+        repository = DurableLearningHubRepository(SqliteDocumentStore(reopened))
+        reader = LearningHubService(repository=repository, audit_log=DurableAuditLog(reopened))
+        for release_type in (ReleaseType.CANARY, ReleaseType.FULL):
+            with pytest.raises(LearningHubError, match="backtest gate failed"):
+                _request_isolated_release(
+                    reader, version=candidate.version, release_type=release_type,
+                    rollback_target=candidate.version, approval_id=f"missing-{release_type.value}",
+                )
+        assert all(repository.get_alias(spec.model_name, alias) is None for alias in ModelAlias)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("quality_field", ["data_quality_score", "confidence"])
 @pytest.mark.parametrize("mode", ["none", "omitted", "partial_none"])
 def test_missing_quality_or_confidence_stays_unknown_and_is_rejected_at_admission(
     quality_field: str,

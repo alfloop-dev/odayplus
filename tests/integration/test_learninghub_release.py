@@ -2452,6 +2452,106 @@ def test_release_gate_rejects_mismatched_validation_and_card_after_restart(
         reopened.close()
 
 
+@pytest.mark.parametrize("field,value", [("model_name", "other-model"), ("model_version", "9.9.9")])
+@pytest.mark.parametrize("phase", ["stage", "alias"])
+@pytest.mark.parametrize("release_type", [ReleaseType.SHADOW, ReleaseType.CANARY, ReleaseType.FULL])
+def test_release_rechecks_validation_binding_at_each_effect_boundary(
+    monkeypatch, field: str, value: str, phase: str, release_type: ReleaseType,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(repository=repository, registry=registry)
+    enable_model_publish(service, tenant_id="tenant-modeling")
+    previous = _prepare_candidate(service, "1.0.0")
+    _release_full(service, version=previous.version, rollback_target=previous.version)
+    candidate = _prepare_candidate(service, "1.1.0")
+    card = repository.get_model_card(candidate.model_name, candidate.version)
+    validation = repository.get_validation_run(card.validation_run_id)
+    save_saga = service._save_saga
+
+    def replace_validation_after_gate(saga, **changes):
+        saved = save_saga(saga, **changes)
+        if ((phase == "stage" and "attempt" in changes)
+            or (phase == "alias" and changes.get("state") is ReleaseSagaState.MODEL_STATE_APPLIED)):
+            repository.save_validation_run(replace(validation, **{field: value}))
+        return saved
+
+    monkeypatch.setattr(service, "_save_saga", replace_validation_after_gate)
+    with pytest.raises(LearningHubError, match="compensated") as error:
+        _request_release(
+            service, model_name=candidate.model_name, version=candidate.version,
+            release_type=release_type, reason="binding must be checked at each write boundary",
+            approval_id=f"replace-run-{phase}-{field}", rollback_target=previous.version,
+            monitoring_window="24h", success_criteria=("same validation",),
+            fail_criteria=("foreign validation",),
+        )
+    assert "validation run" in str(error.value.__cause__)
+    assert repository.get_model_version(candidate.model_name, candidate.version).stage is ModelStage.DEV
+    for alias in (ModelAlias.PRODUCTION, ModelAlias.CHAMPION):
+        assert repository.get_alias(candidate.model_name, alias).version == previous.version
+        assert registry.get_by_alias(model_name=candidate.model_name, alias=alias).version == previous.version
+    assert repository.get_alias(candidate.model_name, ModelAlias.SHADOW) is None
+    assert repository.get_alias(candidate.model_name, ModelAlias.CANARY) is None
+    response = _release_api_client(repository, registry).get(
+        f"/learninghub/models/{candidate.model_name}",
+        headers=auth_headers(Role.MODEL_OWNER, subject="ml-owner"),
+    )
+    assert response.status_code == 200
+    by_version = {item["version"]: item for item in response.json()["versions"]}
+    assert "validation_run" not in by_version[candidate.version]
+    assert by_version[previous.version]["validation_run"]["model_version"] == previous.version
+
+
+@pytest.mark.parametrize(
+    "release_type,role,approver,expected",
+    [
+        ("SHADOW", "automated-validation-gate", "ml-owner", 201),
+        ("SHADOW", "model-review-board", "ml-owner", 403),
+        ("SHADOW", "model-owner", "ml-owner", 422),
+        ("CANARY", "automated-validation-gate", "ml-owner", 403),
+        ("FULL", "automated-validation-gate", "ml-owner", 403),
+        ("ROLLBACK", "automated-validation-gate", "ml-owner", 403),
+        ("CANARY", "automated-validation-gate", "reviewer-a", 422),
+        ("FULL", "automated-validation-gate", "reviewer-a", 422),
+        ("CANARY", "model-review-board", "reviewer-a", 201),
+        ("FULL", "model-risk-owner", "reviewer-a", 201),
+    ],
+)
+def test_release_api_uses_recorded_approval_policy(
+    release_type: str, role: str, approver: str, expected: int,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    service = LearningHubService(repository=repository, registry=registry)
+    candidate = _prepare_candidate(service, "1.0.0")
+    card = repository.get_model_card(candidate.model_name, candidate.version)
+    repository.save_model_card(replace(card, approvals=(ModelCardApproval(approver=approver, role=role),)))
+    client = _release_api_client(repository, registry, publish_enabled=True)
+    headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+    body = _release_body(release_type=release_type, approved_by=approver)
+    spoofed = client.post("/learninghub/releases", json={**body, "requested_by": "other-actor"}, headers=headers)
+    assert spoofed.status_code == 403
+    assert spoofed.json()["detail"]["code"] == "UNTRUSTED_RELEASE_ACTOR"
+    response = client.post("/learninghub/releases", json=body, headers=headers)
+    assert response.status_code == expected, response.text
+    if expected == 201:
+        assert response.json()["requested_by"] == "ml-owner"
+        assert response.json()["approved_by"] == approver
+    elif expected == 403:
+        assert response.json()["detail"]["code"] == "MODEL_RELEASE_SELF_REVIEW"
+    else:
+        assert "governance role" in response.json()["detail"]
+    if expected != 201:
+        assert repository.get_release_revision(candidate.model_name) == 0
+        assert all(repository.get_alias(candidate.model_name, alias) is None for alias in ModelAlias)
+
+
 def test_request_release_shadow_automated_gate_vs_tier2_governance_boundary() -> None:
     repository = InMemoryLearningHubRepository()
     registry = MlflowRegistryAdapter(repository)

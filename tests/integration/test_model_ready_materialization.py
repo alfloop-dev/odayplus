@@ -1056,6 +1056,80 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                 source.load(spec, bounds)
 
 
+@pytest.mark.requires_live_env
+def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snapshot(intake_blank_db) -> None:
+    """Source qualification is not a measurement of confidence or AVM quality."""
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        # Minimal official-sale inputs, matching the columns the canonical view consumes.
+        connection.execute("""
+            CREATE SCHEMA external_data;
+            CREATE TABLE external_data.real_estate_ingestion_runs AS SELECT
+                'official-run'::text AS run_id, '25119'::text AS dataset_id,
+                'government-open-data-license-v1'::text AS license_id,
+                'official-v1'::text AS parser_version, repeat('a', 64)::text AS schema_sha256,
+                ('tw_moi_lvr_land_a:sha256:' || repeat('b', 64))::text AS source_snapshot_id,
+                '2026-06-01T00:00:00Z'::timestamptz AS fetched_at, 'SUCCEEDED'::text AS status;
+            CREATE TABLE external_data.real_estate_transactions AS SELECT
+                'official-run'::text AS last_seen_run_id, 'sale-1'::text AS transaction_id,
+                'tw_moi_lvr_land_a'::text AS source_id, 'taipei-2026'::text AS authority_partition,
+                'record-1'::text AS source_record_id, 'variant-1'::text AS source_variant_id,
+                2000 AS completion_year, '2026-05-01'::date AS transaction_date,
+                NULL::boolean AS has_elevator, 'Taipei'::text AS municipality,
+                'Xinyi'::text AS district, 'land-and-building'::text AS transaction_target,
+                10000000::numeric AS total_price_twd, 20::numeric AS land_area_sqm,
+                80::numeric AS building_area_sqm, 2 AS room_count, 1 AS hall_count,
+                1 AS bathroom_count, 'apartment'::text AS building_type,
+                'residential'::text AS main_use, 'concrete'::text AS main_material,
+                NULL::numeric AS parking_area_sqm;
+        """)
+        tenant, store = _uuid("tenant:quality"), _uuid("store:quality")
+        connection.execute(
+            "INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on) "
+            "VALUES (%s, %s, 'laundry', '2025-01-01')", (store, tenant),
+        )
+        start = date(2026, 1, 1)
+        for offset in range(70):
+            day = start + timedelta(days=offset)
+            run = _insert_settled_utc_order_run(connection, day, name_prefix="quality")
+            _insert_store_txn(connection, tenant_id=tenant, store_id=store, run_id=run,
+                              day=day, label=f"quality-{offset}", net_amount=100.0)
+        client = _PsycopgClient(connection)
+        ModelReadyViewInstaller(client).install()
+        source = PostgresModelReadySource(client)
+        bounds = DataBounds(_utc_at(start), datetime(2026, 7, 1, tzinfo=UTC), 1000)
+        for key, unknown_fields in (
+            ("forecastops", ("confidence",)),
+            ("listing_property_avm", ("data_quality_score", "confidence")),
+        ):
+            spec = MODEL_SPECS[key]
+            loaded = source.load(spec, bounds)
+            assert loaded.rows
+            for field in unknown_fields:
+                assert {row[field] for row in loaded.rows} == {None}
+            prepared = prepare_model_rows(spec, loaded)
+            materializer = DatasetSnapshotMaterializer(InMemoryLearningHubRepository())
+            snapshot = materializer.materialize(
+                [row.mapping for row in prepared], run_id=f"unknown-{key}",
+            ).snapshot
+            for field in unknown_fields:
+                assert {getattr(record, field) for record in snapshot.records} == {None}
+            # Explicitly measured fixture scores exercise the same loader's output
+            # mapping, not evidence that the official source measured these values.
+            for measured in (0.0, 0.25):
+                measured_loaded = replace(loaded, rows=tuple(
+                    {**row, **{field: measured for field in unknown_fields}} for row in loaded.rows
+                ))
+                measured_prepared = prepare_model_rows(spec, measured_loaded)
+                measured_snapshot = materializer.materialize(
+                    [row.mapping for row in measured_prepared],
+                    run_id=f"measured-{key}-{measured}",
+                ).snapshot
+                for field in unknown_fields:
+                    assert {getattr(record, field) for record in measured_snapshot.records} == {measured}
+                assert measured_snapshot.dataset_snapshot_id != snapshot.dataset_snapshot_id
+
+
 def test_classifier_refuses_transactions_without_an_explained_reason() -> None:
     readback = _load_readback()
     store_id = str(_uuid("store:unexplained"))
