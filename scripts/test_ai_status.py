@@ -3749,6 +3749,195 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 collect.assert_not_called()
             self.assertEqual(runtime_archive.read_bytes(), runtime_archive_bytes)
 
+    def _legacy_runtime_rotations(self, base: Path, segments: tuple[int, ...], *, writer_first: bool = False,
+                                  keep_lines: int = 0) -> tuple[Path, Path, dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+        """Canonical history rotated by a pre-canonical-archive runtime (origin/dev
+        1e1a353a: Supervisor archives under its own checkout ROOT), split from
+        the canonical status root.  ``segments`` ends each rotated archive."""
+        board, logs = legacy_finalize_receipt(restored_approval=True)
+        status_root, runtime_root = base / "status", base / "runtime"
+        (status_root / ".orchestrator").mkdir(parents=True)
+        runtime_root.mkdir()
+        (status_root / ".orchestrator" / "config.json").write_text(json.dumps(
+            {"paths": {"activity_log": "ai-activity-log.jsonl", "status_file": "ai-status.json"}}), encoding="utf-8")
+        (status_root / "ai-status.json").write_text(json.dumps(board), encoding="utf-8")
+        log_file = status_root / "ai-activity-log.jsonl"
+        log_file.write_text("")
+        env_patch = {k: v for k, v in os.environ.items() if k not in {
+            ai_status.orchestrator_common.CONFIG_PATH_ENV_VAR, ai_status.orchestrator_common.LEGACY_CONFIG_PATH_ENV_VAR}}
+        with mock.patch.dict(os.environ, env_patch, clear=True):
+            config = ai_status.orchestrator_common.load_config_for_status_root(status_root)
+        legacy_placement = lambda _log_path: runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR  # noqa: E731
+        with (
+            mock.patch.object(ai_status, "LOG_FILE", log_file),
+            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep_lines),
+            mock.patch.object(ai_status.orchestrator_common, "ACTIVITY_LOG_ROTATE_BYTES_DEFAULT", 1),
+            mock.patch.object(ai_status.orchestrator_common, "activity_log_archive_dir", legacy_placement),
+        ):
+            for idx, entry in enumerate(logs, start=1):
+                with log_file.open("a") as handle:
+                    handle.write(json.dumps(entry) + "\n")
+                if idx in segments:
+                    if writer_first and idx == segments[0]:
+                        self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
+                    else:
+                        ai_status.orchestrator_common._rotate_activity_log_if_needed(config, log_file)
+                        log_file.touch()
+        return status_root, runtime_root, config, board, logs
+
+    def _assert_legacy_closeout(self, status_root: Path, board: dict[str, Any], logs: list[dict[str, Any]], *,
+                                finalizes: bool) -> None:
+        task = board["tasks"][0]
+        with (
+            mock.patch.object(ai_status, "STATUS_ROOT", status_root),
+            mock.patch.object(ai_status, "LOG_FILE", status_root / "ai-activity-log.jsonl"),
+            mock.patch.object(ai_status, "resolve_task_sha", return_value=task["approved_head"]),
+            mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"),
+        ):
+            if finalizes:
+                self.assertEqual(ai_status.load_logs(include_archives=True), logs)
+            self.assertEqual(ai_status.task_review_gate_obligation_hold_reason(task, state=board) is None, finalizes)
+            self.assertEqual(ai_status.task_review_status_payload(task, "review_approved", state=board)["state"],
+                             "success" if finalizes else "pending")
+            with (
+                mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value={
+                    "verified_head": task["approved_head"],
+                    "pull_request": {"head_sha": task["approved_head"], "merge_commit": "d" * 40},
+                }) as collect,
+                mock.patch.object(ai_status, "archive_terminal_task_from_state"),
+                mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                mock.patch.object(ai_status, "append_log"),
+            ):
+                if finalizes:
+                    ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
+                else:
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
+                    collect.assert_not_called()
+
+    def test_legacy_split_root_supervisor_archives_are_adopted_once_for_gate_and_done(self) -> None:
+        # (rotation ends, writer rotates first, keep_lines): one whole-history
+        # archive; a writer archive before a legacy one; a legacy archive
+        # followed by a still-active tail.
+        for segments, writer_first, keep_lines in (((5,), False, 0), ((2, 5), True, 0), ((2, 5), True, 1),
+                                                   ((4,), False, 0)):
+            with (
+                self.subTest(segments=segments, writer_first=writer_first, keep_lines=keep_lines),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                status_root, runtime_root, config, board, logs = self._legacy_runtime_rotations(
+                    Path(directory), segments, writer_first=writer_first, keep_lines=keep_lines)
+                legacy_dir = runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+                originals = {path: path.read_bytes() for path in legacy_dir.iterdir()}
+                self.assertEqual(len(originals), 1)
+                # The candidate reads only the canonical archive: refused until handed over.
+                self._assert_legacy_closeout(status_root, board, logs, finalizes=False)
+
+                adopted = ai_status.orchestrator_common.adopt_legacy_activity_log_archives(config, runtime_root)
+                self.assertEqual(len(adopted["adopted"]), 1)
+                self.assertEqual(adopted["unbound"], [])
+                canonical = adopted["adopted"][0]
+                self.assertEqual(canonical.parent, ai_status.orchestrator_common.activity_log_archive_dir(
+                    status_root / "ai-activity-log.jsonl"))
+                (original,) = originals
+                self.assertEqual(canonical.read_bytes(), originals[original])
+                self.assertEqual(canonical.stat().st_mtime_ns, original.stat().st_mtime_ns)
+                self._assert_legacy_closeout(status_root, board, logs, finalizes=True)
+
+                # A repeated switch copies nothing again and keeps the history single.
+                again = ai_status.orchestrator_common.adopt_legacy_activity_log_archives(config, runtime_root)
+                self.assertEqual((again["adopted"], again["present"], again["unbound"]), ([], [original], []))
+                self.assertEqual({path: path.read_bytes() for path in legacy_dir.iterdir()}, originals)
+                self._assert_legacy_closeout(status_root, board, logs, finalizes=True)
+
+                independent = copy.deepcopy(board)
+                independent["handoffs"].append({"task_id": "REG-002", "from": "Codex", "to": "Human/Ops",
+                                                "status": "pending", "message": "Independent obligation"})
+                self._assert_legacy_closeout(status_root, independent, logs, finalizes=False)
+
+    def test_legacy_runtime_archives_without_canonical_binding_stay_unadopted(self) -> None:
+        import gzip as _gz
+
+        def rewrite(path: Path, mutate: Any) -> None:
+            stat = path.stat()
+            with _gz.open(path, "rt", encoding="utf-8") as handle:
+                entries = [json.loads(line) for line in handle if line.strip()]
+            mutate(entries)
+            with _gz.open(path, "wt", encoding="utf-8") as handle:
+                handle.writelines(json.dumps(entry) + "\n" for entry in entries)
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+        def other_root(entries: list[dict[str, Any]]) -> None:
+            entries[3]["event_id"] = "progress-from-another-root"
+
+        def missing_binding(entries: list[dict[str, Any]]) -> None:
+            for key in ("event_schema_version", "event_id", "event_version"):
+                entries[3].pop(key)
+
+        def future_version(entries: list[dict[str, Any]]) -> None:
+            entries.append({**entries[3], "event_id": "progress-2", "event_version": 2})
+
+        cases: dict[str, Any] = {
+            "contradicts_canonical_event": lambda path, _canonical: rewrite(path, other_root),
+            "no_canonical_event_binding": lambda path, _canonical: rewrite(path, missing_binding),
+            "event_beyond_canonical_version": lambda path, _canonical: rewrite(path, future_version),
+            "entry_after_rotation": lambda path, _canonical: os.utime(path, ns=(0, 0)),
+            "name_conflict": lambda path, canonical: (canonical.mkdir(parents=True, exist_ok=True),
+                                                      (canonical / path.name).write_bytes(b"other rotation")),
+            "not_a_regular_file": lambda path, _canonical: (path.rename(path.with_name("elsewhere.gz")),
+                                                            path.symlink_to(path.with_name("elsewhere.gz"))),
+        }
+        for reason, prepare in cases.items():
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                status_root, runtime_root, config, board, logs = self._legacy_runtime_rotations(Path(directory), (5,))
+                canonical_dir = ai_status.orchestrator_common.activity_log_archive_dir(status_root / "ai-activity-log.jsonl")
+                (legacy,) = (runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).iterdir()
+                prepare(legacy, canonical_dir)
+                before = sorted(canonical_dir.glob("*")) if canonical_dir.exists() else []
+                legacy_bytes = legacy.read_bytes()
+
+                outcome = ai_status.orchestrator_common.adopt_legacy_activity_log_archives(config, runtime_root)
+
+                self.assertEqual(outcome["adopted"], [])
+                self.assertEqual(outcome["unbound"], [(legacy, reason)])
+                self.assertEqual(sorted(canonical_dir.glob("*")) if canonical_dir.exists() else [], before)
+                self.assertEqual(legacy.read_bytes(), legacy_bytes)
+                self._assert_legacy_closeout(status_root, board, logs, finalizes=False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            # History the board cannot vouch for stays out, while the bound
+            # segment alone still leaves the receipts incomplete: fail closed.
+            status_root, runtime_root, config, board, logs = self._legacy_runtime_rotations(Path(directory), (3, 5))
+            outcome = ai_status.orchestrator_common.adopt_legacy_activity_log_archives(config, runtime_root)
+            self.assertEqual(len(outcome["adopted"]), 1)
+            self.assertEqual([reason for _path, reason in outcome["unbound"]], ["no_canonical_event_binding"])
+            self._assert_legacy_closeout(status_root, board, logs, finalizes=False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            # Any copy failure removes what the call already copied.
+            status_root, runtime_root, config, board, logs = self._legacy_runtime_rotations(Path(directory), (4, 5))
+            legacy_dir = runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+            # Bind the trailing single-entry segment too, so two copies are due.
+            for path in legacy_dir.iterdir():
+                rewrite(path, lambda entries: entries.append(dict(logs[3])) if len(entries) == 1 else None)
+            real_link = os.link
+            calls: list[object] = []
+
+            def link_fails_second(source: object, destination: object) -> None:
+                calls.append(destination)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+                real_link(source, destination)
+
+            with mock.patch.object(ai_status.orchestrator_common.os, "link", link_fails_second), \
+                    self.assertRaisesRegex(OSError, "disk full"):
+                ai_status.orchestrator_common.adopt_legacy_activity_log_archives(config, runtime_root)
+            canonical_dir = ai_status.orchestrator_common.activity_log_archive_dir(status_root / "ai-activity-log.jsonl")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(list(canonical_dir.glob("*")), [])
+
     def test_designated_human_ops_reviewer_submission_handoff_scope(self) -> None:
         sha = "a" * 40
         task = {

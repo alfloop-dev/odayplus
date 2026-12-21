@@ -25,7 +25,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -224,20 +224,24 @@ class WatchdogContext:
     settings: dict[str, Any]
 
 
-def load_watchdog_context(runtime_link: Path, target: Path, status_root: Path, config_file: Path, pid_file: Path) -> WatchdogContext:
+def load_status_config(status_root: Path, config_file: Path) -> dict[str, Any]:
     """Select config the way ``supervisor_watchdog.main`` will under the same env."""
-    env = watchdog_env(status_root, config_file)
     saved = os.environ.copy()
     os.environ.clear()
-    os.environ.update(env)
+    os.environ.update(watchdog_env(status_root, config_file))
     try:
         authoritative_root = common.authoritative_status_root()
         if authoritative_root is None:
             raise common.ConfigError(f"{status_root} has no .orchestrator/config.json")
-        config = common.load_config_for_status_root(authoritative_root)
+        return common.load_config_for_status_root(authoritative_root)
     finally:
         os.environ.clear()
         os.environ.update(saved)
+
+
+def load_watchdog_context(runtime_link: Path, target: Path, status_root: Path, config_file: Path, pid_file: Path) -> WatchdogContext:
+    env = watchdog_env(status_root, config_file)
+    config = load_status_config(status_root, config_file)
     settings = supervisor_watchdog.watchdog_settings(config)
     return WatchdogContext(runtime_link, target, config_file, pid_file, env, config, settings)
 
@@ -436,7 +440,31 @@ def stop_supervisors(runtime: Path) -> str | None:
     return f"supervisors of {runtime} did not stop: {remaining}" if remaining else None
 
 
-def restart_with_watchdog(context: WatchdogContext, previous_runtime: Path | None, target: Path, target_sha: str) -> str | None:
+def adopt_previous_runtime_archives(
+    load_config: Callable[[], dict[str, Any]], previous_runtime: Path | None, target: Path, adopted: list[Path],
+) -> None:
+    """Hand the stopped runtime's Supervisor archives to the canonical archive.
+
+    Runtimes before the canonical archive location rotated the canonical log
+    into their own checkout.  This runs once its writer has stopped and before
+    the selected runtime starts; ``adopted`` collects copies to discard if the
+    switch is rolled back.
+    """
+    if previous_runtime is None or previous_runtime == target:
+        return
+    if not (previous_runtime / common.ACTIVITY_LOG_ARCHIVE_SUBDIR).is_dir():
+        return
+    outcome = common.adopt_legacy_activity_log_archives(load_config(), previous_runtime)
+    adopted.extend(outcome["adopted"])
+    for path in outcome["adopted"]:
+        print(f"legacy_archive_adopted={path}")
+    for path, reason in outcome["unbound"]:
+        print(f"legacy_archive_not_adopted={path} reason={reason}")
+
+
+def restart_with_watchdog(
+    context: WatchdogContext, previous_runtime: Path | None, target: Path, target_sha: str, adopted: list[Path],
+) -> str | None:
     """Replace only the supervisor; worker processes remain outside its lifetime.
 
     The watchdog is the sole process manager on cron-based installations.  It
@@ -450,6 +478,7 @@ def restart_with_watchdog(context: WatchdogContext, previous_runtime: Path | Non
             failure = stop_supervisors(previous_runtime)
             if failure:
                 return failure
+        adopt_previous_runtime_archives(lambda: context.config, previous_runtime, target, adopted)
         return run_watchdog_and_prove(context, target, target_sha)
     except Exception as exc:
         return f"restart raised {type(exc).__name__}: {exc}"
@@ -605,19 +634,30 @@ def main(argv: list[str] | None = None) -> int:
         restore_link(link, previous)
         raise
 
+    adopted: list[Path] = []
     if watchdog_context is not None:
-        failure = restart_with_watchdog(watchdog_context, previous, target, target_sha)
+        failure = restart_with_watchdog(watchdog_context, previous, target, target_sha, adopted)
+    elif subprocess.run(["systemctl", "--user", "stop", args.service], text=True, check=False).returncode:
+        failure = f"systemctl stop {args.service} failed"
     else:
-        restarted = subprocess.run(
-            ["systemctl", "--user", "restart", args.service], text=True, check=False
-        ).returncode == 0
-        failure = None if restarted else f"systemctl restart {args.service} failed"
+        try:
+            adopt_previous_runtime_archives(
+                lambda: load_status_config(status_root, live_config), previous, target, adopted,
+            )
+        except Exception as exc:
+            failure = f"legacy archive adoption raised {type(exc).__name__}: {exc}"
+        else:
+            started = subprocess.run(
+                ["systemctl", "--user", "start", args.service], text=True, check=False
+            ).returncode == 0
+            failure = None if started else f"systemctl start {args.service} failed"
     if failure is None:
         print(f"rollout complete: {link} -> {target}")
         return 0
 
     restore_link(link, previous)
     restore_file(launcher, launcher_before)
+    common.discard_adopted_activity_log_archives(adopted)
     restored = f"supervisor restart failed: {failure}; restored previous runtime and status launcher"
     if watchdog_context is not None:
         raise SystemExit(f"{restored}; {recover_previous_runtime(watchdog_context, previous, target)}")

@@ -163,7 +163,7 @@ time.sleep(600)
 """
 
 
-class WatchdogRolloutTests(unittest.TestCase):
+class WatchdogRolloutHarness(unittest.TestCase):
     """Through the real entry, with the real watchdog as a real process."""
 
     def setUp(self) -> None:
@@ -288,6 +288,8 @@ class WatchdogRolloutTests(unittest.TestCase):
             self.assertIsNone(old.poll())
             self.assertEqual(self.pid_file.read_text().strip(), str(old.pid))
 
+
+class WatchdogRolloutTests(WatchdogRolloutHarness):
     def test_legitimate_restart_is_proven_on_the_selected_runtime(self) -> None:
         old = self.spawn_supervisor(self.previous)
         real_run = subprocess.run
@@ -787,6 +789,154 @@ class WatchdogRolloutTests(unittest.TestCase):
         with mock.patch.object(rollout.common, "iter_supervisor_pids", return_value=[pid + 1]), \
              mock.patch.object(rollout.supervisor_watchdog, "supervisor_lock_held", return_value=True):
             self.assertIn("heartbeat", rollout.loaded_runtime_failure(context, self.target, code_sha, digest, pid + 1))
+
+
+LEGACY_EVENT = {
+    "event_schema_version": 1, "event_id": "a1b2c3", "event_version": 3, "ts": "2026-12-20T12:00:00Z",
+    "agent": "Claude", "type": "note", "task_id": "LEG-1", "message": "Native note",
+}
+
+
+def write_gzip_lines(path: Path, entries: list[dict[str, object]], mtime_ns: int) -> bytes:
+    import gzip
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as handle:
+        for entry in entries:
+            handle.write(json.dumps(entry) + "\n")
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+    return path.read_bytes()
+
+
+class LegacyArchiveRolloutTests(WatchdogRolloutHarness):
+    """A runtime from before the canonical Supervisor archive location rotated the
+    canonical log into its own checkout; the switch hands that history over."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.status_root / "ai-status.json").write_text(json.dumps({
+            "tasks": [{"id": "LEG-1", "task_event_version": 3, "note_history": [LEGACY_EVENT]}],
+            "handoffs": [],
+        }))
+        self.log_path = self.status_root / ".orchestrator" / "activity.jsonl"
+        self.canonical_dir = rollout.common.activity_log_archive_dir(self.log_path)
+        self.legacy_dir = self.previous / rollout.common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+        rotated_ns = int(datetime(2026, 12, 20, 12, 5, tzinfo=UTC).timestamp() * 1e9)
+        self.bound = self.legacy_dir / "activity-20261220T120500Z.jsonl.gz"
+        self.bound_bytes = write_gzip_lines(self.bound, [LEGACY_EVENT], rotated_ns)
+        foreign_event = {**LEGACY_EVENT, "event_id": "other-root"}
+        self.foreign = self.legacy_dir / "activity-20261220T120600Z.jsonl.gz"
+        self.foreign_bytes = write_gzip_lines(self.foreign, [foreign_event], rotated_ns + 60 * 10**9)
+        self.rotated_ns = rotated_ns
+
+    def assert_originals_untouched(self) -> None:
+        self.assertEqual(self.bound.read_bytes(), self.bound_bytes)
+        self.assertEqual(self.foreign.read_bytes(), self.foreign_bytes)
+
+    def canonical_archives(self) -> list[str]:
+        return sorted(path.name for path in self.canonical_dir.glob("*")) if self.canonical_dir.exists() else []
+
+    def test_bound_archives_are_adopted_after_the_old_writer_stops_and_before_the_new_one_starts(self) -> None:
+        self.spawn_supervisor(self.previous)
+        real_adopt = rollout.common.adopt_legacy_activity_log_archives
+        observed: list[tuple[list[int], list[int]]] = []
+
+        def adopt(config: dict[str, object], legacy_root: Path) -> dict[str, list[object]]:
+            observed.append((
+                rollout.common.iter_supervisor_pids(self.previous), rollout.common.iter_supervisor_pids(self.target),
+            ))
+            return real_adopt(config, legacy_root)
+
+        with mock.patch.object(rollout.common, "adopt_legacy_activity_log_archives", adopt):
+            self.assertEqual(self.roll_out(), 0)
+            self.stop_everything()
+            # Re-entry over the same previous runtime copies nothing twice.
+            self.link.unlink()
+            self.link.symlink_to(self.previous)
+            self.spawn_supervisor(self.previous)
+            self.assertEqual(self.roll_out(), 0)
+
+        self.assertEqual(observed, [([], []), ([], [])])
+        self.assertEqual(self.canonical_archives(), [self.bound.name])
+        adopted = self.canonical_dir / self.bound.name
+        self.assertEqual(adopted.read_bytes(), self.bound_bytes)
+        self.assertEqual(adopted.stat().st_mtime_ns, self.rotated_ns)
+        self.assert_originals_untouched()
+        output = self.stdout.getvalue()
+        self.assertEqual(output.count(f"legacy_archive_adopted={adopted}"), 1)
+        self.assertIn(f"legacy_archive_not_adopted={self.foreign} reason=contradicts_canonical_event", output)
+
+    def test_failed_switch_discards_adopted_copies_and_restores_the_previous_supervisor(self) -> None:
+        (self.target / "scripts" / "run-supervisor-watchdog.sh").write_text("#!/usr/bin/env bash\nexit 3\n")
+        self.spawn_supervisor(self.previous)
+
+        with self.assertRaises(SystemExit) as caught:
+            self.roll_out()
+
+        self.assertIn("watchdog exited 3", str(caught.exception))
+        self.assertIn("previous supervisor verified", str(caught.exception))
+        self.assertIn("legacy_archive_adopted=", self.stdout.getvalue())
+        self.assertEqual(self.canonical_archives(), [])
+        self.assert_originals_untouched()
+        self.assertEqual(self.link.resolve(), self.previous)
+        self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
+
+    def test_partial_copy_failure_leaves_no_copy_and_restores_the_previous_supervisor(self) -> None:
+        second = self.legacy_dir / "activity-20261220T120700Z.jsonl.gz"
+        second_bytes = write_gzip_lines(second, [LEGACY_EVENT, {"ts": "2026-12-20T12:06:00Z"}], self.rotated_ns + 120 * 10**9)
+        real_link = os.link
+        calls: list[str] = []
+
+        def link_fails_second(source: object, destination: object, *args: object, **kwargs: object) -> None:
+            calls.append(str(destination))
+            if len(calls) == 2:
+                raise OSError("disk full")
+            real_link(source, destination, *args, **kwargs)
+
+        self.spawn_supervisor(self.previous)
+        with mock.patch.object(rollout.common.os, "link", link_fails_second), self.assertRaises(SystemExit) as caught:
+            self.roll_out()
+
+        self.assertIn("restart raised OSError: disk full", str(caught.exception))
+        self.assertIn("previous supervisor verified", str(caught.exception))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.canonical_archives(), [])
+        self.assert_originals_untouched()
+        self.assertEqual(second.read_bytes(), second_bytes)
+        self.assertEqual(self.link.resolve(), self.previous)
+        self.assertEqual(rollout.common.iter_supervisor_pids(self.target), [])
+        self.assertEqual(len(rollout.common.iter_supervisor_pids(self.previous)), 1)
+
+    def test_service_installation_adopts_between_stop_and_start(self) -> None:
+        commands: list[list[str]] = []
+        canonical_at_command: list[list[str]] = []
+
+        def systemctl(args: list[str], **kwargs: object) -> SimpleNamespace:
+            commands.append(args)
+            canonical_at_command.append(self.canonical_archives())
+            return SimpleNamespace(returncode=0)
+
+        with mock.patch.object(rollout.subprocess, "run", systemctl), contextlib.redirect_stdout(self.stdout):
+            self.assertEqual(rollout.main(rollout_args(self.source, self.parent, self.link, self.status_root)), 0)
+
+        self.assertEqual([command[2] for command in commands], ["stop", "start"])
+        self.assertEqual(canonical_at_command, [[], [self.bound.name]])
+        self.assert_originals_untouched()
+
+        # A failed start takes the copies back with the selection.
+        self.link.unlink()
+        self.link.symlink_to(self.previous)
+        (self.canonical_dir / self.bound.name).unlink()
+        results = iter((0, 1, 0))
+        commands.clear()
+        with mock.patch.object(
+            rollout.subprocess, "run", lambda args, **kwargs: (commands.append(args), SimpleNamespace(returncode=next(results)))[1]
+        ), self.assertRaisesRegex(SystemExit, "systemctl start pantheon-supervisor.service failed"):
+            rollout.main(rollout_args(self.source, self.parent, self.link, self.status_root))
+        self.assertEqual([command[2] for command in commands], ["stop", "start", "restart"])
+        self.assertEqual(self.canonical_archives(), [])
+        self.assertEqual(self.link.resolve(), self.previous)
+        self.assert_originals_untouched()
 
 
 class ProtectedRolloutPreflightTests(unittest.TestCase):
