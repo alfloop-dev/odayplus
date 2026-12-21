@@ -1745,6 +1745,12 @@ jobs:
       ODP_SCHEDULER_CRON: ${{ vars.ODP_SCHEDULER_CRON }}
       ODP_SCHEDULER_TIME_ZONE: ${{ vars.ODP_SCHEDULER_TIME_ZONE }}
       ODP_SNAPSHOT_BUCKET: ${{ vars.ODP_SNAPSHOT_BUCKET }}
+      # Read-only mount of the data platform's publication store into the API.
+      # Set all three or none: unset keeps market intelligence at 503, and the
+      # preflight refuses a partial binding.
+      ODAY_PUBLISHED_PRODUCTS_BUCKET: ${{ vars.ODAY_PUBLISHED_PRODUCTS_BUCKET }}
+      ODAY_PUBLISHED_PRODUCTS_PREFIX: ${{ vars.ODAY_PUBLISHED_PRODUCTS_PREFIX }}
+      ODAY_PUBLISHED_PRODUCTS_ROOT: ${{ vars.ODAY_PUBLISHED_PRODUCTS_ROOT }}
       ODP_AUDIT_WORM_SINK_URI: ${{ vars.ODP_AUDIT_WORM_SINK_URI }}
       ODP_AUDIT_WORM_WRITER_SERVICE_ACCOUNT: ${{ vars.ODP_AUDIT_WORM_WRITER_SERVICE_ACCOUNT }}
       ODP_AUDIT_WORM_RECOVERY_SERVICE_ACCOUNT: ${{ vars.ODP_AUDIT_WORM_RECOVERY_SERVICE_ACCOUNT }}

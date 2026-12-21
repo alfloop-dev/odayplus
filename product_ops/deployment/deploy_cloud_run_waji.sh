@@ -652,6 +652,10 @@ keys = [
     "ODP_AUTH_SUBJECT_ROLE_BINDINGS",
     "ODP_SCHEDULED_INGESTION_TENANT_ID",
     "ODP_TENANT_ID",
+    # Where the API reads published data products (see
+    # API_PUBLISHED_PRODUCTS_ARGS). The Jobs share this file but read neither.
+    "ODAY_PUBLISHED_PRODUCTS_ROOT",
+    "ODAY_PUBLISHED_PRODUCTS_PREFIX",
 ]
 payload = {key: os.environ[key] for key in keys if key in os.environ}
 # Keep the local issuer contract explicit in the API manifest. The plain
@@ -1096,6 +1100,25 @@ assert_candidate_unused "${API_TRAFFIC_SNAPSHOT}" "${API_REVISION_TAG}" "${API_S
 assert_candidate_unused "${WEB_TRAFFIC_SNAPSHOT}" "${WEB_REVISION_TAG}" "${WEB_SERVICE}-${REVISION_SUFFIX}"
 capture_scheduler_trigger "${SCHEDULER_SCHEDULE_NAME}" "${SCHEDULER_TRIGGER_SNAPSHOT}" with-job-binding
 capture_scheduler_trigger "${WORKER_SCHEDULE_NAME}" "${WORKER_TRIGGER_SNAPSHOT}" with-job-binding
+# The API reads the data platform's publication store through a read-only
+# Cloud Storage mount at ODAY_PUBLISHED_PRODUCTS_ROOT. The preflight has already
+# refused a partial binding, so the bucket alone says whether one is configured.
+# Cloud Run carries volumes over from the previous revision; clearing them first
+# leaves exactly this mount after a changed path or bucket, and none once the
+# binding is removed. The API uses no other volume (secrets arrive as env).
+# metadata-cache-ttl-secs=0: Cloud Storage FUSE otherwise caches object metadata
+# for 60 seconds, which would delay seeing a retracted publication.
+API_PUBLISHED_PRODUCTS_ARGS=()
+if [ -n "${ODAY_PUBLISHED_PRODUCTS_BUCKET:-}" ]; then
+  API_PUBLISHED_PRODUCTS_ARGS=(
+    --clear-volume-mounts
+    --clear-volumes
+    "--add-volume=name=published-products,type=cloud-storage,bucket=${ODAY_PUBLISHED_PRODUCTS_BUCKET},readonly=true,mount-options=metadata-cache-ttl-secs=0"
+    "--add-volume-mount=volume=published-products,mount-path=${ODAY_PUBLISHED_PRODUCTS_ROOT}"
+  )
+elif grep -qF '"gcsfuse.run.googleapis.com"' "${API_TRAFFIC_SNAPSHOT}"; then
+  API_PUBLISHED_PRODUCTS_ARGS=(--clear-volume-mounts --clear-volumes)
+fi
 OLD_API_URL="$(service_snapshot_url "${API_TRAFFIC_SNAPSHOT}")"
 OLD_WEB_URL="$(service_snapshot_url "${WEB_TRAFFIC_SNAPSHOT}")"
 ROLLBACK_ARMED=true
@@ -1189,6 +1212,7 @@ gcloud run deploy "${API_SERVICE}" \
   --add-cloudsql-instances="${GCP_CLOUD_SQL_INSTANCE}" \
   --env-vars-file="${API_ENV_FILE}" \
   --set-secrets="${API_SERVICE_SECRET_BINDINGS}" \
+  "${API_PUBLISHED_PRODUCTS_ARGS[@]}" \
   "${PROD_API_AUDIENCE_ARGS[@]}" \
   --labels="oday-release-sha=${ODAY_RELEASE_SHA},oday-data-binding=live" \
   --revision-suffix="${REVISION_SUFFIX}" \
@@ -1215,6 +1239,10 @@ if [ "${ODP_DEPLOY_ENV}" = "production" ]; then
 else
   prepare_private_api_transport "${API_SERVICE}" "${API_SERVICE_AUDIENCE}" "${PROD_API_EXTRA_INVOKERS[@]}"
 fi
+# Hold what Cloud Run recorded to the binding requested, before the candidate is
+# used for anything: read-only, the configured bucket, mounted where the API reads.
+run_locked_python product_ops/deployment/validate_cloud_run_live_deployment.py published-products-binding \
+  --service-description="${API_CANDIDATE_DESCRIPTION}"
 
 echo "Deploying immutable scheduler candidate Cloud Run Job..."
 gcloud run jobs deploy "${SCHEDULER_CANDIDATE_JOB}" \
