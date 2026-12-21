@@ -4877,6 +4877,8 @@ def _build_offline_canonical_governance_app(
         "foreign_export_service": foreign_ctx["export_service"],
         "audit": audit,
         "evidence_store": evidence_store,
+        "queue": queue,
+        "sink": sink,
         "decision": home_ctx["decision"],
         "foreign_decision": foreign_ctx["decision"],
         "pending_approval": pending_approval,
@@ -8903,3 +8905,359 @@ def test_cross_tenant_export_probe_routes_through_runner_send(
         assert entry["status"] == "FAILED", (status, entry["first_failure"])
         assert entry["negative_probes"]["cross_tenant_export_denied"] is False
         assert "negative:cross_tenant_export_denied" in blockers(receipt, "governance")
+
+
+def test_canonical_governance_journey_passes_with_worker_delivery_and_legacy_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from apps.worker.oday_worker.handlers import build_default_registry
+    from modules.opsboard.audit.application.evidence_export import AuditEvidenceExportService
+    from modules.opsboard.audit.domain.evidence import DecisionCard, EvidenceExportRequest
+    from shared.audit.integrity import canonical_json
+
+    env_parts = _build_offline_canonical_governance_app(
+        tmp_path, monkeypatch, foreign_distinct_period_and_version=True
+    )
+    try:
+        client = env_parts["client"]
+        gov_service = env_parts["gov_service"]
+        engine = env_parts["engine"]
+        queue = env_parts["queue"]
+        evidence_store = env_parts["evidence_store"]
+        audit = env_parts["audit"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        pending_approval = env_parts["pending_approval"]
+        token_for = env_parts["token_for"]
+
+        # 1. Seed formal legacy exports (home + foreign) into the SAME shared store & audit log.
+        legacy_svc = AuditEvidenceExportService(audit_log=audit, evidence_store=evidence_store)
+        now = datetime.now(UTC)
+        for prog_id, tid, sid, corr_id in (
+            ("legacy-shared-home-1", TENANT, account_id("governance.auditor"), "corr-leg-shared-h"),
+            ("legacy-shared-foreign-1", FOREIGN_TENANT, account_id("foreign.auditor"), "corr-leg-shared-f"),
+        ):
+            req = EvidenceExportRequest(
+                program_id=prog_id,
+                purpose=f"Legacy export {prog_id}",
+                requested_by=sid,
+                from_time=now - timedelta(days=2),
+                to_time=now,
+                correlation_ids=(corr_id,),
+                export_scope="decision_cards",
+                data_classification="confidential",
+                sensitive=False,
+                masking_profile="masked",
+                identity_boundary="http-principal:"
+                + canonical_json({"subject_id": sid, "tenant_id": tid}),
+            )
+            card = DecisionCard(
+                decision_id=f"card-{prog_id}",
+                decision_type="program_review",
+                module="opsboard",
+                title="Legacy Decision Card",
+                subject_ref=prog_id,
+                outcome="approved",
+                owner=sid,
+                decided_at=now - timedelta(days=1),
+                rationale="Shared legacy export rationale",
+                input_snapshot_id=f"snap-{prog_id}",
+                subsidy_requirements=("DECISION",),
+                approval_ref=f"apr-{prog_id}",
+            )
+            legacy_svc.export(req, decision_cards=(card,), generated_at=now)
+
+        # 2. Seed pre-existing pending canonical SiteScore exports (home + foreign).
+        def _seed_prior_canonical(actor_name: str, dec_obj: Any, idem_key: str, corr_id: str) -> str:
+            decided_at = dec_obj.history[-1].at
+            resp = client.post(
+                "/api/v1/operator/governance/evidence-package",
+                json={
+                    "dateFrom": (decided_at - timedelta(days=2)).isoformat(),
+                    "dateTo": (decided_at + timedelta(days=2)).isoformat(),
+                    "modules": ["SiteScore"],
+                    "contents": ["Decision Log", "Audit Trail"],
+                    "format": "json",
+                    "decisionId": dec_obj.decision_id,
+                    "expectedDecisionVersion": dec_obj.version,
+                    "reason": f"Prior pending canonical export {idem_key}",
+                },
+                headers={
+                    "authorization": f"Bearer {token_for(actor_name)}",
+                    "idempotency-key": idem_key,
+                    "x-correlation-id": corr_id,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()["export"]["export_id"]
+
+        prior_home_export_id = _seed_prior_canonical(
+            "governance.auditor", decision_obj, "prior-home-export-key", "corr-prior-home-export"
+        )
+        prior_foreign_export_id = _seed_prior_canonical(
+            "foreign.auditor",
+            foreign_decision_obj,
+            "prior-foreign-export-key",
+            "corr-prior-foreign-export",
+        )
+
+        # Real retained-evidence-delivery worker handler from default registry.
+        worker_registry = build_default_registry()
+        delivery_handler = worker_registry.get("retained-evidence-delivery")
+        persistence = SimpleNamespace(
+            engine=engine,
+            job_queue=queue,
+            evidence_store=evidence_store,
+            audit_log=audit,
+        )
+
+        def _deliver_export(tenant_id: str, export_id: str) -> None:
+            job = queue.get_by_idempotency_key(f"retained-evidence:{tenant_id}:{export_id}")
+            assert job is not None, (tenant_id, export_id)
+            delivery_handler(job, persistence)
+
+        delivered_events: list[str] = []
+        prior_delivered = False
+
+        class DeliveringCanonicalGovernanceWeb(BusinessWeb):
+            def __init__(self) -> None:
+                super().__init__()
+                self.governance = gov_service.snapshot()
+
+            def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+                nonlocal prior_delivered
+                bare = urllib.parse.urlsplit(path).path
+                if (
+                    bare.startswith("/api/v1/operator/governance/")
+                    or bare.startswith("/api/v1/audit/evidence/")
+                    or bare == "/api/v1/audit/events"
+                ):
+                    headers = {
+                        str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+                    }
+                    cookie = headers.get("cookie", "")
+                    actor = (
+                        cookie.split("odp_session=sess-", 1)[1]
+                        if "odp_session=sess-" in cookie
+                        else ""
+                    )
+                    # Deliver both pre-existing pending exports BEFORE refusal probe reads.
+                    if (
+                        not prior_delivered
+                        and method == "POST"
+                        and bare == "/api/v1/audit/evidence/export"
+                        and actor == "governance.lead"
+                    ):
+                        _deliver_export(TENANT, prior_home_export_id)
+                        _deliver_export(FOREIGN_TENANT, prior_foreign_export_id)
+                        prior_delivered = True
+                        delivered_events.append("priors")
+                    if actor:
+                        req_headers = {
+                            "authorization": f"Bearer {token_for(actor)}",
+                            "x-correlation-id": headers.get("x-correlation-id", "offline"),
+                        }
+                        if headers.get("x-operator-role"):
+                            req_headers["x-operator-role"] = headers["x-operator-role"]
+                        if headers.get("idempotency-key"):
+                            req_headers["idempotency-key"] = headers["idempotency-key"]
+                        real = client.request(
+                            method,
+                            path,
+                            json=kwargs.get("body") if method == "POST" else None,
+                            headers=req_headers,
+                        )
+                        try:
+                            resp_payload = real.json()
+                        except Exception:
+                            resp_payload = {"detail": real.text}
+                        # Deliver the newly created journey export BETWEEN POST and GET readback.
+                        if (
+                            method == "POST"
+                            and bare == "/api/v1/operator/governance/evidence-package"
+                            and real.status_code == 200
+                            and actor == "governance.auditor"
+                        ):
+                            new_export_id = resp_payload["export"]["export_id"]
+                            assert resp_payload["export"]["delivery_status"] == "pending"
+                            assert resp_payload["export"]["external_acknowledged"] is False
+                            assert resp_payload["export"]["download_ready"] is False
+                            _deliver_export(TENANT, new_export_id)
+                            delivered_events.append(f"new:{new_export_id}")
+                        return Resp(real.status_code, resp_payload)
+                return super().request(method, path, **kwargs)
+
+        decided_at = decision_obj.history[-1].at
+        tz_plus8 = timezone(timedelta(hours=8))
+        from_time = (decided_at - timedelta(days=2)).astimezone(tz_plus8).isoformat()
+        to_time = (decided_at + timedelta(days=2)).astimezone(tz_plus8).isoformat()
+
+        scope = scope_document()
+        entry = scope["journeys"]["governance"]
+        entry["actors"]["exporter"] = "governance.auditor"
+        entry["account_ids"]["exporter"] = account_id("governance.auditor")
+        entry["records"]["approval_id"] = pending_approval["id"]
+        entry["records"]["evidence_decision_id"] = decision_obj.decision_id
+        entry["foreign_records"]["evidence_decision_id"] = foreign_decision_obj.decision_id
+        entry["writes"]["decision"] = {
+            "action": "approve",
+            "body": {"action": "approve", "reason": "Offline scoped approval with worker delivery"},
+        }
+        entry["writes"]["export_evidence_package"] = {
+            "action": "export",
+            "body": {
+                "dateFrom": from_time,
+                "dateTo": to_time,
+                "modules": ["SiteScore"],
+                "contents": ["Decision Log", "Audit Trail"],
+                "format": "json",
+                "decisionId": decision_obj.decision_id,
+                "expectedDecisionVersion": decision_obj.version,
+                "reason": "Offline canonical governance export with worker delivery",
+            },
+        }
+        env = credential_env()
+        exp_prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+        env[f"{exp_prefix}_USERNAME"] = "governance.auditor"
+        env[f"{exp_prefix}_PASSWORD"] = password_for("governance.auditor")
+        web = DeliveringCanonicalGovernanceWeb()
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        result = receipt["journeys"]["governance"]
+        assert prior_delivered is True
+        assert result["status"] == "PASSED", result["first_failure"]
+        assert result["negative_probes"]["decision_role_export_denied"] is True
+        assert result["negative_probes"]["cross_tenant_export_denied"] is True
+
+        export_id = result["captured"]["evidence_export_id"]
+        assert f"new:{export_id}" in delivered_events
+
+        # Prior rows started pending and finished delivered; new row finished delivered.
+        before_home_row = next(
+            r for r in result["captured"]["exporter_read"]["exports"]
+            if r["export_id"] == prior_home_export_id
+        )
+        after_home_prior_row = next(
+            r for r in result["captured"]["exporter_readback"]["exports"]
+            if r["export_id"] == prior_home_export_id
+        )
+        after_home_new_row = next(
+            r for r in result["captured"]["exporter_readback"]["exports"]
+            if r["export_id"] == export_id
+        )
+        assert before_home_row["delivery_status"] == "pending"
+        assert after_home_prior_row["delivery_status"] == "delivered"
+        assert after_home_prior_row["external_acknowledged"] is True
+        assert after_home_prior_row["download_ready"] is True
+        assert after_home_new_row["delivery_status"] == "delivered"
+        assert after_home_new_row["external_acknowledged"] is True
+        assert after_home_new_row["download_ready"] is True
+
+        after_op_new_row = next(
+            r for r in result["captured"]["exporter_readback"]["operator_packages"]
+            if r["id"] == export_id
+        )
+        assert after_op_new_row["deliveryStatus"] == "delivered"
+        assert after_op_new_row["externalAcknowledged"] is True
+        assert after_op_new_row["downloadReady"] is True
+        assert after_op_new_row["auditEventId"] == result["captured"]["evidence_export_audit_event_id"]
+
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], result) == []
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    "bad_state",
+    [
+        ("delivered", False, False),
+        ("delivered", True, False),
+        ("delivered", False, True),
+        ("pending", True, False),
+        ("pending", False, True),
+        ("pending", True, True),
+    ],
+)
+def test_governance_export_readback_rejects_inconsistent_delivery_states(
+    bad_state: tuple[str, bool, bool],
+) -> None:
+    status_val, ack_val, ready_val = bad_state
+
+    class BadDeliveryStateWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            if (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and resp.status == 200
+            ):
+                for item in resp.payload.get("items", []):
+                    item["deliveryStatus"] = status_val
+                    item["externalAcknowledged"] = ack_val
+                    item["downloadReady"] = ready_val
+            return resp
+
+    receipt, _, _ = run(BadDeliveryStateWeb(), selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (bad_state, entry["first_failure"])
+    assert "readback:exporter_served_decision" in blockers(receipt, "governance")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["revert_delivered_to_pending", "mutate_reason_during_delivery", "inject_new_row_on_refusal"],
+)
+def test_governance_refusal_probe_rejects_illegal_prior_row_updates(mutation: str) -> None:
+    prior_status = "delivered" if mutation == "revert_delivered_to_pending" else "pending"
+    prior = {
+        "_requested_by": account_id("governance.auditor"),
+        "export_id": "evd-prior-delivery-check",
+        "decision_id": "sitescore-decision-prior-check",
+        "reason": "Prior canonical retained export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": prior_status,
+        "external_acknowledged": prior_status == "delivered",
+        "download_ready": prior_status == "delivered",
+    }
+
+    class MutatingPriorWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "POST"
+                and bare == "/api/v1/audit/evidence/export"
+                and resp.status == 403
+            ):
+                if mutation == "revert_delivered_to_pending":
+                    self.evidence_exports[0]["delivery_status"] = "pending"
+                    self.evidence_exports[0]["external_acknowledged"] = False
+                    self.evidence_exports[0]["download_ready"] = False
+                elif mutation == "mutate_reason_during_delivery":
+                    self.evidence_exports[0]["delivery_status"] = "delivered"
+                    self.evidence_exports[0]["external_acknowledged"] = True
+                    self.evidence_exports[0]["download_ready"] = True
+                    self.evidence_exports[0]["reason"] = "tampered reason"
+                elif mutation == "inject_new_row_on_refusal":
+                    extra = deepcopy(self.evidence_exports[0])
+                    extra["export_id"] = "evd-injected-during-refusal"
+                    self.evidence_exports.append(extra)
+            return resp
+
+    web = MutatingPriorWeb()
+    web.evidence_exports = [deepcopy(prior)]
+    receipt, _, _ = run(web, selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (mutation, entry["first_failure"])
+    assert "negative:decision_role_export_denied" in blockers(receipt, "governance")

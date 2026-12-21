@@ -1318,3 +1318,131 @@ def test_ledger_verifies_purged_home_record_positive_binding(case, tmp_path):
     assert ledger["tenant_retained_count"] == 1
     assert ledger["correlation_match_count"] == 1
     assert ledger["correlation_export_ids"] == [purged.export_id]
+
+
+def test_ledger_coexists_with_formal_legacy_exports_and_rejects_contradictions(case, tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from modules.opsboard.audit.application.evidence_export import AuditEvidenceExportService
+    from modules.opsboard.audit.domain.evidence import DecisionCard, EvidenceExportRequest
+    from shared.audit.integrity import canonical_json
+    from shared.audit.persistence import GovernedEvidenceOperation, tombstone_retained_evidence
+
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    _service, delivery, actor, _request, _sink = parts
+    now = datetime.now(UTC)
+    legacy_svc = AuditEvidenceExportService(
+        audit_log=delivery.audit_log, evidence_store=delivery.evidence_store
+    )
+
+    def _export_legacy(program_id: str, tenant_id: str, subject_id: str, corr_id: str):
+        req = EvidenceExportRequest(
+            program_id=program_id,
+            purpose=f"Legacy review {program_id}",
+            requested_by=subject_id,
+            from_time=now - timedelta(days=2),
+            to_time=now,
+            correlation_ids=(corr_id,),
+            export_scope="decision_cards",
+            data_classification="confidential",
+            sensitive=False,
+            masking_profile="masked",
+            identity_boundary="http-principal:"
+            + canonical_json({"subject_id": subject_id, "tenant_id": tenant_id}),
+        )
+        card = DecisionCard(
+            decision_id=f"card-{program_id}",
+            decision_type="review",
+            module="opsboard",
+            title="Legacy card",
+            subject_ref=program_id,
+            outcome="approved",
+            owner=subject_id,
+            decided_at=now - timedelta(days=1),
+            rationale="Legacy rationale",
+            input_snapshot_id=f"snap-{program_id}",
+            subsidy_requirements=("DECISION",),
+            approval_ref=f"apr-{program_id}",
+        )
+        bundle = legacy_svc.export(req, decision_cards=(card,), generated_at=now)
+        return delivery.evidence_store.get(bundle.export_id)
+
+    home_legacy = _export_legacy("prog-home-1", actor.tenant_id, actor.subject_id, "corr-leg-h1")
+    foreign_legacy = _export_legacy(
+        "prog-foreign-1", "other-legacy-tenant", "foreign.auditor", "corr-leg-f1"
+    )
+    purged_home = _export_legacy(
+        "prog-home-purged", actor.tenant_id, actor.subject_id, "corr-leg-hp"
+    )
+    tomb = tombstone_retained_evidence(
+        purged_home,
+        context=GovernedEvidenceOperation(
+            actor="retention.bot",
+            role="retention_manager",
+            reason="expired",
+            correlation_id="corr-purge-hp",
+            requested_at=now,
+        ),
+    )
+    delivery.engine.execute(
+        "UPDATE durable_evidence_bundles SET bundle_json = ?, purged_at = ?, "
+        "tombstone_hash = ?, governance_log_json = ?, governance_hash = ? WHERE export_id = ?",
+        (
+            json.dumps(tomb.bundle),
+            tomb.purged_at.isoformat(),
+            tomb.tombstone_hash,
+            json.dumps(list(tomb.governance_log)),
+            tomb.governance_hash,
+            purged_home.export_id,
+        ),
+    )
+
+    full_actor = replace(
+        actor, scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    restricted_actor = replace(
+        actor,
+        scope=replace(
+            actor.scope,
+            clearance=DataClassification.HIGHLY_RESTRICTED,
+            store_ids=frozenset({"other-store"}),
+        ),
+    )
+
+    assert reader._classify_record_tenant(home_legacy, tenant_id=actor.tenant_id) == (
+        "tenant",
+        True,
+    )
+    assert reader._classify_record_tenant(foreign_legacy, tenant_id=actor.tenant_id) == (
+        "foreign",
+        False,
+    )
+    purged_reloaded = delivery.evidence_store.get(purged_home.export_id)
+    assert reader._classify_record_tenant(purged_reloaded, tenant_id=actor.tenant_id) == (
+        "tenant",
+        True,
+    )
+
+    ledger = reader.tenant_retained_ledger(full_actor, correlation_id="corr-unrelated")
+    assert ledger["tenant_retained_count"] == 3  # canonical + home_legacy + purged_home
+    assert ledger["correlation_match_count"] == 0
+    assert ledger["observer_coverage"]["complete"] is True
+
+    # Candidate-restricted observer excludes legacy records cleanly (no 503).
+    r_ledger = reader.tenant_retained_ledger(restricted_actor, correlation_id="corr-leg-h1")
+    assert r_ledger["observer_coverage"]["complete"] is False
+    assert r_ledger["tenant_retained_count"] == 0
+    assert r_ledger["correlation_match_count"] == 0
+
+    # A legacy-shaped record carrying a canonical SiteScore decision ID fails closed.
+    colliding = _export_legacy(
+        record.program_id, actor.tenant_id, actor.subject_id, "corr-leg-collide"
+    )
+    assert reader._classify_record_tenant(colliding, tenant_id=actor.tenant_id) == (
+        "indeterminate",
+        True,
+    )
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        reader.tenant_retained_ledger(full_actor, correlation_id="corr-unrelated")

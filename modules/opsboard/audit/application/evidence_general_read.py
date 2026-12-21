@@ -25,9 +25,10 @@ from modules.opsboard.audit.application.sitescore_evidence import (
 )
 from shared.audit.durable_delivery import DurableAuditDelivery
 from shared.audit.events import AuditEvent
-from shared.audit.integrity import sha256_hex
+from shared.audit.integrity import sha256_hex, verify_audit_event_integrity
 from shared.audit.retained_delivery import JOB_TYPE, verified_retained_receipt
 from shared.auth import Action, DataClassification, Principal, rbac_allows
+from shared.infrastructure.persistence.audit_log import DurableAuditLog
 from shared.workflow.sitescore import SiteScoreDecision
 
 
@@ -52,6 +53,35 @@ LEDGER_OBSERVER_COVERAGE_KEYS: frozenset[str] = frozenset(
         "restricted_candidate_axes",
         "covers_all_candidates",
         "complete",
+    }
+)
+LEGACY_BUNDLE_KEYS: frozenset[str] = frozenset(
+    {
+        "export_id",
+        "program_id",
+        "purpose",
+        "requested_by",
+        "period_start",
+        "period_end",
+        "generated_at",
+        "policy_version",
+        "decision_cards",
+        "audit_events",
+        "subsidy_matrix",
+        "missing_requirements",
+        "bundle_checksum",
+        "audit_event_id",
+        "retention",
+        "export_governance",
+        "audit_chain",
+    }
+)
+CANONICAL_AUDIT_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "tenant_id",
+        "decision_id",
+        "candidate_id",
+        "retained_delivery_job_type",
     }
 )
 
@@ -320,7 +350,30 @@ class GeneralSiteScoreRetainedReader:
         return rows
 
     @staticmethod
-    def _extract_bundle_tenants(bundle: Any) -> tuple[str | None, str | None, bool]:
+    def _parse_legacy_http_boundary(raw: Any) -> tuple[str, str] | None:
+        if not isinstance(raw, str) or not raw.startswith("http-principal:"):
+            return None
+        try:
+            parsed = json.loads(raw.split("http-principal:", 1)[1])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed, dict) or set(parsed.keys()) != {"subject_id", "tenant_id"}:
+            return None
+        tenant_id = parsed.get("tenant_id")
+        subject_id = parsed.get("subject_id")
+        if (
+            not isinstance(tenant_id, str)
+            or not tenant_id.strip()
+            or tenant_id != tenant_id.strip()
+            or not isinstance(subject_id, str)
+            or not subject_id.strip()
+            or subject_id != subject_id.strip()
+        ):
+            return None
+        return tenant_id, subject_id
+
+    @classmethod
+    def _extract_bundle_tenants(cls, bundle: Any) -> tuple[str | None, str | None, bool]:
         if not isinstance(bundle, dict):
             return None, None, False
         has_invalid = False
@@ -343,45 +396,144 @@ class GeneralSiteScoreRetainedReader:
             and "identity_boundary" in governance
             and governance["identity_boundary"] is not None
         ):
-            raw_legacy_boundary = governance["identity_boundary"]
-            parsed = None
-            if isinstance(raw_legacy_boundary, str) and raw_legacy_boundary.startswith(
-                "http-principal:"
-            ):
-                try:
-                    parsed = json.loads(raw_legacy_boundary.split("http-principal:", 1)[1])
-                except (TypeError, ValueError):
-                    parsed = None
-            if (
-                isinstance(parsed, dict)
-                and isinstance(parsed.get("tenant_id"), str)
-                and parsed["tenant_id"].strip()
-            ):
-                legacy_tenant = parsed["tenant_id"].strip()
+            parsed_legacy = cls._parse_legacy_http_boundary(governance["identity_boundary"])
+            if parsed_legacy is not None:
+                legacy_tenant = parsed_legacy[0]
             else:
                 has_invalid = True
 
         return boundary_tenant, legacy_tenant, has_invalid
 
-    def _audit_event_tenant_row(self, event_id: str) -> str | None:
+    def _load_verified_audit_event_by_id(self, event_id: str) -> AuditEvent | None:
         try:
             row = self.service.engine.query_one(
-                "SELECT metadata_json FROM durable_audit_events WHERE event_id = ?",
+                "SELECT * FROM durable_audit_events WHERE event_id = ?",
                 (event_id,),
             )
             if row is None:
                 return None
-            raw_meta = row["metadata_json"]
-            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
-            if isinstance(meta, dict):
-                raw_tid = meta.get("tenant_id")
-                if isinstance(raw_tid, str) and raw_tid.strip():
-                    return raw_tid.strip()
-            return None
+            event = DurableAuditLog._row_to_event(row)
+            if not verify_audit_event_integrity(event):
+                raise SiteScoreEvidenceUnavailable(
+                    "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+                )
+            return event
+        except SiteScoreEvidenceUnavailable:
+            raise
         except Exception as exc:
             raise SiteScoreEvidenceUnavailable(
                 "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
             ) from exc
+
+    @classmethod
+    def _legacy_audit_event_matches_record(
+        cls, event: AuditEvent, record, *, tenant_id: str
+    ) -> bool:
+        metadata = event.metadata
+        if not isinstance(metadata, dict):
+            return False
+        if any(key in metadata for key in CANONICAL_AUDIT_METADATA_KEYS):
+            return False
+        parsed_boundary = cls._parse_legacy_http_boundary(metadata.get("identity_boundary"))
+        policy_version = metadata.get("policy_version")
+        return (
+            parsed_boundary == (tenant_id, record.requested_by)
+            and event.event_id == record.audit_event_id
+            and event.event_type == "audit.evidence_export.v1"
+            and event.action == "export"
+            and event.actor == record.requested_by
+            and event.resource == f"audit-evidence/{record.program_id}"
+            and event.outcome in {"ready", "incomplete"}
+            and event.correlation_id == record.correlation_id
+            and metadata.get("export_id") == record.export_id
+            and metadata.get("purpose") == record.purpose
+            and metadata.get("bundle_checksum") == record.bundle_checksum
+            and isinstance(policy_version, str)
+            and bool(policy_version.strip())
+        )
+
+    @classmethod
+    def _legacy_bundle_matches_record(
+        cls, record, event: AuditEvent, *, tenant_id: str
+    ) -> bool:
+        bundle = record.bundle
+        if not isinstance(bundle, dict):
+            return False
+        if record.purged_at is not None:
+            return (
+                bundle.get("purged") is True
+                and record.tombstone_hash is not None
+                and "identity_boundary" not in bundle
+                and "export_governance" not in bundle
+            )
+        if set(bundle.keys()) != LEGACY_BUNDLE_KEYS:
+            return False
+        governance = bundle.get("export_governance")
+        if not isinstance(governance, dict):
+            return False
+        raw_boundary = governance.get("identity_boundary")
+        decision_cards = bundle.get("decision_cards")
+        audit_events = bundle.get("audit_events")
+        subsidy_matrix = bundle.get("subsidy_matrix")
+        return (
+            raw_boundary == event.metadata.get("identity_boundary")
+            and cls._parse_legacy_http_boundary(raw_boundary) == (tenant_id, record.requested_by)
+            and bundle.get("export_id") == record.export_id
+            and bundle.get("program_id") == record.program_id
+            and bundle.get("purpose") == record.purpose
+            and bundle.get("requested_by") == record.requested_by
+            and bundle.get("audit_event_id") == record.audit_event_id
+            and bundle.get("bundle_checksum") == record.bundle_checksum
+            and bundle.get("policy_version") == event.metadata.get("policy_version")
+            and isinstance(decision_cards, list)
+            and bool(decision_cards)
+            and all(isinstance(row, dict) for row in decision_cards)
+            and isinstance(audit_events, list)
+            and all(isinstance(row, dict) for row in audit_events)
+            and isinstance(subsidy_matrix, list)
+            and all(isinstance(row, dict) for row in subsidy_matrix)
+        )
+
+    def _verified_legacy_export_for_tenant(self, record, *, tenant_id: str) -> bool:
+        if (
+            not isinstance(record.audit_event_id, str)
+            or not record.audit_event_id.strip()
+            or not isinstance(record.program_id, str)
+            or not record.program_id.strip()
+            or not isinstance(record.requested_by, str)
+            or not record.requested_by.strip()
+        ):
+            return False
+        if record.purged_at is None and (
+            not isinstance(record.bundle, dict) or set(record.bundle.keys()) != LEGACY_BUNDLE_KEYS
+        ):
+            return False
+        raw_event = self._load_verified_audit_event_by_id(record.audit_event_id)
+        if raw_event is None:
+            return False
+        if not self._legacy_audit_event_matches_record(raw_event, record, tenant_id=tenant_id):
+            return False
+        if not self._legacy_bundle_matches_record(record, raw_event, tenant_id=tenant_id):
+            return False
+        try:
+            intent = self.service.delivery.store.get(
+                "audit.retained_evidence_delivery", record.export_id
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_DELIVERY_UNAVAILABLE"
+            ) from exc
+        if intent is not None:
+            return False
+        try:
+            decision = self.service.admission.source_owner.decisions.get_decision(
+                record.program_id
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
+            ) from exc
+        return not isinstance(decision, SiteScoreDecision)
 
     def _observe_secondary_tenants(self, record, *, tenant_id: str) -> tuple[set[str], bool]:
         """Inspect secondary durable sources for tenant attribution and conflicts."""
@@ -389,6 +541,7 @@ class GeneralSiteScoreRetainedReader:
         has_program_id = isinstance(record.program_id, str) and bool(record.program_id.strip())
         observed_tenants: set[str] = set()
         has_invalid = False
+        matched_legacy_audit = False
 
         if has_audit_id:
             try:
@@ -406,9 +559,30 @@ class GeneralSiteScoreRetainedReader:
                     has_invalid = True
                     observed_tenants.add(tenant_id)
             else:
-                row_tenant = self._audit_event_tenant_row(record.audit_event_id)
-                if row_tenant is not None and row_tenant != tenant_id:
-                    observed_tenants.add(row_tenant)
+                raw_event = self._load_verified_audit_event_by_id(record.audit_event_id)
+                if raw_event is not None and isinstance(raw_event.metadata, dict):
+                    raw_tid = raw_event.metadata.get("tenant_id")
+                    if isinstance(raw_tid, str) and raw_tid.strip():
+                        if raw_tid.strip() != tenant_id:
+                            observed_tenants.add(raw_tid.strip())
+                    else:
+                        parsed_legacy = self._parse_legacy_http_boundary(
+                            raw_event.metadata.get("identity_boundary")
+                        )
+                        if parsed_legacy is not None:
+                            legacy_tid, _legacy_sid = parsed_legacy
+                            if legacy_tid != tenant_id:
+                                observed_tenants.add(legacy_tid)
+                            elif self._legacy_audit_event_matches_record(
+                                raw_event, record, tenant_id=tenant_id
+                            ) and self._legacy_bundle_matches_record(
+                                record, raw_event, tenant_id=tenant_id
+                            ):
+                                matched_legacy_audit = True
+                                observed_tenants.add(tenant_id)
+                            else:
+                                has_invalid = True
+                                observed_tenants.add(tenant_id)
 
         try:
             intent = self.service.delivery.store.get(
@@ -418,6 +592,9 @@ class GeneralSiteScoreRetainedReader:
             raise SiteScoreEvidenceUnavailable(
                 "CANONICAL_EVIDENCE_LEDGER_DELIVERY_UNAVAILABLE"
             ) from exc
+        if matched_legacy_audit and intent is not None:
+            has_invalid = True
+            observed_tenants.add(tenant_id)
         if intent is not None and not isinstance(intent, dict):
             has_invalid = True
             observed_tenants.add(tenant_id)
@@ -450,12 +627,12 @@ class GeneralSiteScoreRetainedReader:
                 raise SiteScoreEvidenceUnavailable(
                     "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
                 ) from exc
-            if (
-                isinstance(decision, SiteScoreDecision)
-                and isinstance(decision.tenant_id, str)
-                and decision.tenant_id.strip()
-            ):
-                observed_tenants.add(decision.tenant_id.strip())
+            if isinstance(decision, SiteScoreDecision):
+                if matched_legacy_audit:
+                    has_invalid = True
+                    observed_tenants.add(tenant_id)
+                if isinstance(decision.tenant_id, str) and decision.tenant_id.strip():
+                    observed_tenants.add(decision.tenant_id.strip())
 
         return observed_tenants, has_invalid
 
@@ -487,6 +664,22 @@ class GeneralSiteScoreRetainedReader:
             explicit_tid = next(iter(explicit_tenants))
             if explicit_tid != tenant_id:
                 return "foreign", False
+
+            if boundary_tenant is None and legacy_tenant == tenant_id:
+                if has_audit_id:
+                    try:
+                        canonical_event = self.service.delivery.audit_log.get_event(
+                            record.audit_event_id, tenant_id=tenant_id
+                        )
+                    except Exception as exc:
+                        raise SiteScoreEvidenceUnavailable(
+                            "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+                        ) from exc
+                    if canonical_event is not None:
+                        return "indeterminate", True
+                if self._verified_legacy_export_for_tenant(record, tenant_id=tenant_id):
+                    return "tenant", True
+                return "indeterminate", True
 
             if has_audit_id:
                 try:
@@ -628,6 +821,8 @@ class GeneralSiteScoreRetainedReader:
             if covers_all_candidates is None
             else covers_all_candidates
         )
+        if self._verified_legacy_export_for_tenant(record, tenant_id=tenant_id):
+            return unrestricted_candidates
 
         candidate_id, conflict_code = self._resolve_verified_candidate_binding(
             record, tenant_id=tenant_id

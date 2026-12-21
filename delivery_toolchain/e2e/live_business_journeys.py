@@ -3303,6 +3303,98 @@ def _governance_export_outcome_problems(
     return problems
 
 
+def _export_delivery_state_ok(
+    delivery_status: Any,
+    external_ack: Any,
+    download_ready: Any,
+    *,
+    purged: bool = False,
+) -> bool:
+    """Validate consistent retained-export delivery status flags."""
+    if type(external_ack) is not bool or type(download_ready) is not bool:
+        return False
+    if delivery_status == "pending":
+        return external_ack is False and download_ready is False
+    if delivery_status == "delivered":
+        return external_ack is True and download_ready is (not purged)
+    return False
+
+
+def _export_history_row_unchanged_or_delivered(
+    before_row: Any,
+    after_row: Any,
+    *,
+    operator_format: bool,
+) -> bool:
+    """Allow an existing export row to stay identical or transition pending -> delivered."""
+    if not isinstance(before_row, Mapping) or not isinstance(after_row, Mapping):
+        return False
+    if before_row == after_row:
+        return True
+    if set(before_row.keys()) != set(after_row.keys()):
+        return False
+    if operator_format:
+        status_key, ack_key, ready_key = (
+            "deliveryStatus",
+            "externalAcknowledged",
+            "downloadReady",
+        )
+        purged_key, hold_key = "purgedAt", "legalHold"
+    else:
+        status_key, ack_key, ready_key = (
+            "delivery_status",
+            "external_acknowledged",
+            "download_ready",
+        )
+        purged_key, hold_key = "purged_at", "legal_hold"
+    delivery_keys = {status_key, ack_key, ready_key}
+    if not delivery_keys.issubset(before_row.keys()):
+        return False
+    if before_row.get(purged_key) is not None or after_row.get(purged_key) is not None:
+        return False
+    if before_row.get(hold_key) is True or after_row.get(hold_key) is True:
+        return False
+    if not _export_delivery_state_ok(
+        before_row.get(status_key),
+        before_row.get(ack_key),
+        before_row.get(ready_key),
+        purged=False,
+    ) or before_row.get(status_key) != "pending":
+        return False
+    if not _export_delivery_state_ok(
+        after_row.get(status_key),
+        after_row.get(ack_key),
+        after_row.get(ready_key),
+        purged=False,
+    ) or after_row.get(status_key) != "delivered":
+        return False
+    return all(
+        after_row[key] == before_row[key]
+        for key in before_row.keys()
+        if key not in delivery_keys
+    )
+
+
+def _export_history_rows_unchanged_or_delivered(
+    before_rows: Any,
+    after_rows: Any,
+    *,
+    operator_format: bool,
+) -> bool:
+    """Validate existing history rows kept identity/order modulo pending -> delivered."""
+    return (
+        _object_rows(before_rows)
+        and _object_rows(after_rows)
+        and len(before_rows) == len(after_rows)
+        and all(
+            _export_history_row_unchanged_or_delivered(
+                before_row, after_row, operator_format=operator_format
+            )
+            for before_row, after_row in zip(before_rows, after_rows)
+        )
+    )
+
+
 def _operator_export_history_row_ok(
     row: Any,
     *,
@@ -3355,9 +3447,12 @@ def _operator_export_history_row_ok(
         and row.get("retentionPolicy") == OPERATOR_EXPORT_RETENTION_CLASS
         and row.get("legalHold") is False
         and row.get("purgedAt") is None
-        and row.get("deliveryStatus") == "pending"
-        and row.get("externalAcknowledged") is False
-        and row.get("downloadReady") is False
+        and _export_delivery_state_ok(
+            row.get("deliveryStatus"),
+            row.get("externalAcknowledged"),
+            row.get("downloadReady"),
+            purged=False,
+        )
     )
 
 
@@ -3370,9 +3465,6 @@ def _canonical_export_history_row_ok(
 ) -> bool:
     if not isinstance(row, Mapping):
         return False
-    delivery_status = row.get("delivery_status")
-    external_ack = row.get("external_acknowledged")
-    download_ready = row.get("download_ready")
     return (
         _nonempty_str(export_id)
         and _nonempty_str(decision_id)
@@ -3387,10 +3479,12 @@ def _canonical_export_history_row_ok(
         and _parse_iso_datetime(row.get("retain_until")) is not None
         and row.get("legal_hold") is False
         and row.get("purged_at") is None
-        and delivery_status in {"pending", "delivered"}
-        and isinstance(external_ack, bool)
-        and isinstance(download_ready, bool)
-        and (not download_ready or (delivery_status == "delivered" and external_ack is True))
+        and _export_delivery_state_ok(
+            row.get("delivery_status"),
+            row.get("external_acknowledged"),
+            row.get("download_ready"),
+            purged=False,
+        )
     )
 
 
@@ -7305,7 +7399,11 @@ class JourneyRunner:
             and len(exports) == len(before_exports) + 1
             and all(item.get("export_id") != export_id for item in before_exports)
             and len(matched) == 1
-            and [item for item in exports if item.get("export_id") != export_id] == before_exports
+            and _export_history_rows_unchanged_or_delivered(
+                before_exports,
+                [item for item in exports if item.get("export_id") != export_id],
+                operator_format=False,
+            )
             and _canonical_export_history_row_ok(
                 matched[0],
                 export_id=export_id,
@@ -7386,8 +7484,11 @@ class JourneyRunner:
             and len(op_packages_rows) == len(before_op_packages) + 1
             and all(item.get("id") != export_id for item in before_op_packages)
             and len(matched_op_packages) == 1
-            and [item for item in op_packages_rows if item.get("id") != export_id]
-            == before_op_packages
+            and _export_history_rows_unchanged_or_delivered(
+                before_op_packages,
+                [item for item in op_packages_rows if item.get("id") != export_id],
+                operator_format=True,
+            )
             and _operator_export_history_row_ok(
                 matched_op_packages[0],
                 export_id=export_id,
@@ -7908,12 +8009,21 @@ class JourneyRunner:
             if not op_packages_resp.failed and op_packages_resp.status == 200
             else None
         )
+        snap_packages_ok = (
+            snap.payload.get("evidencePackages") == self.before_payload.get("evidencePackages")
+            if self.before_payload.get("evidencePackages") is None
+            else _export_history_rows_unchanged_or_delivered(
+                self.before_payload.get("evidencePackages"),
+                snap.payload.get("evidencePackages"),
+                operator_format=True,
+            )
+        )
         snap_unchanged = (
             not snap.failed
             and snap.status == 200
             and self._is_bound_record(snap.payload)
             and _same_json(self.identity(snap.payload), before)
-            and snap.payload.get("evidencePackages") == self.before_payload.get("evidencePackages")
+            and snap_packages_ok
             and snap.payload.get("auditRows") == self.before_payload.get("auditRows")
         )
         if not snap_unchanged:
@@ -7923,7 +8033,9 @@ class JourneyRunner:
             and exports_resp.status == 200
             and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
             and _object_rows(exports_rows)
-            and exports_rows == before_exports
+            and _export_history_rows_unchanged_or_delivered(
+                before_exports, exports_rows, operator_format=False
+            )
         )
         if not exporter_exports_unchanged:
             reasons.append(f"exporter_exports_changed(status={exports_resp.status})")
@@ -7932,7 +8044,9 @@ class JourneyRunner:
             and op_packages_resp.status == 200
             and not _payload_tenant_mismatch(op_packages_resp.payload, self.scope.tenant_id)
             and _object_rows(op_packages_rows)
-            and op_packages_rows == before_op_packages
+            and _export_history_rows_unchanged_or_delivered(
+                before_op_packages, op_packages_rows, operator_format=True
+            )
         )
         if not exporter_op_packages_unchanged:
             reasons.append(f"exporter_operator_packages_changed(status={op_packages_resp.status})")
@@ -8199,7 +8313,9 @@ class JourneyRunner:
             and exports_resp.status == 200
             and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
             and _object_rows(exports_rows)
-            and exports_rows == before_exports
+            and _export_history_rows_unchanged_or_delivered(
+                before_exports, exports_rows, operator_format=False
+            )
             and not foreign_row_present
         )
         if not unchanged:
@@ -8211,7 +8327,9 @@ class JourneyRunner:
                 foreign_exports_resp.payload, self.scope.foreign_tenant_id
             )
             and _object_rows(foreign_exports_rows)
-            and foreign_exports_rows == before_foreign_exports
+            and _export_history_rows_unchanged_or_delivered(
+                before_foreign_exports, foreign_exports_rows, operator_format=False
+            )
         )
         if not foreign_unchanged:
             reasons.append(f"foreign_exports_changed(status={foreign_exports_resp.status})")
@@ -8220,7 +8338,9 @@ class JourneyRunner:
             and op_packages_resp.status == 200
             and not _payload_tenant_mismatch(op_packages_resp.payload, self.scope.tenant_id)
             and _object_rows(op_packages_rows)
-            and op_packages_rows == before_op_packages
+            and _export_history_rows_unchanged_or_delivered(
+                before_op_packages, op_packages_rows, operator_format=True
+            )
             and not foreign_op_row_present
         )
         if not op_unchanged:
@@ -8232,7 +8352,9 @@ class JourneyRunner:
                 foreign_op_packages_resp.payload, self.scope.foreign_tenant_id
             )
             and _object_rows(foreign_op_packages_rows)
-            and foreign_op_packages_rows == before_foreign_op_packages
+            and _export_history_rows_unchanged_or_delivered(
+                before_foreign_op_packages, foreign_op_packages_rows, operator_format=True
+            )
         )
         if not foreign_op_unchanged:
             reasons.append(
@@ -11778,7 +11900,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and len(after_exports) == len(before_exports) + 1
             and all(item.get("export_id") != export_id for item in before_exports)
             and len(matched_exports) == 1
-            and [item for item in after_exports if item.get("export_id") != export_id] == before_exports
+            and _export_history_rows_unchanged_or_delivered(
+                before_exports,
+                [item for item in after_exports if item.get("export_id") != export_id],
+                operator_format=False,
+            )
             and _canonical_export_history_row_ok(
                 matched_exports[0],
                 export_id=export_id,
@@ -11848,8 +11974,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and len(after_op_packages) == len(before_op_packages) + 1
             and all(item.get("id") != export_id for item in before_op_packages)
             and len(matched_op_packages) == 1
-            and [item for item in after_op_packages if item.get("id") != export_id]
-            == before_op_packages
+            and _export_history_rows_unchanged_or_delivered(
+                before_op_packages,
+                [item for item in after_op_packages if item.get("id") != export_id],
+                operator_format=True,
+            )
             and _operator_export_history_row_ok(
                 matched_op_packages[0],
                 export_id=export_id,

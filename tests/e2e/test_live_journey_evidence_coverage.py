@@ -9324,3 +9324,78 @@ def test_governance_preserves_existing_evidence_export_history_and_refuses_repla
     bad_web.evidence_exports = [deepcopy(prior)]
     bad_receipt, _, _ = fixtures.run(bad_web)
     _assert_only_journey_fails(bad_receipt, "governance", "readback:exporter_evidence_exports")
+
+
+def test_governance_receipt_accepts_delivered_new_and_prior_rows_and_rejects_illegal_transitions() -> None:
+    exporter_id = fixtures.account_id("governance.auditor")
+    prior = {
+        "_requested_by": exporter_id,
+        "export_id": "evd-export-prior-delivery",
+        "decision_id": "sitescore-decision-prior-0002",
+        "reason": "Prior pending export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+    web = fixtures.BusinessWeb()
+    web.evidence_exports = [deepcopy(prior)]
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+
+    # Valid transition: prior row pending -> delivered AND new export delivered.
+    gov = receipt["journeys"]["governance"]
+    for row in gov["captured"]["exporter_readback"]["exports"]:
+        row["delivery_status"] = "delivered"
+        row["external_acknowledged"] = True
+        row["download_ready"] = True
+    for row in gov["captured"]["exporter_readback"]["operator_packages"]:
+        row["deliveryStatus"] = "delivered"
+        row["externalAcknowledged"] = True
+        row["downloadReady"] = True
+    fixtures.reseal(receipt)
+    _assert_full(receipt)
+
+    # Illegal: mutate reason during pending -> delivered on prior canonical row.
+    bad_reason = deepcopy(receipt)
+    bad_reason["journeys"]["governance"]["captured"]["exporter_readback"]["exports"][0][
+        "reason"
+    ] = "tampered"
+    _resealed_refusal(bad_reason, "governance")
+
+    # Illegal: inconsistent delivered state on operator row (downloadReady=False).
+    bad_op_state = deepcopy(receipt)
+    bad_op_state["journeys"]["governance"]["captured"]["exporter_readback"]["operator_packages"][
+        -1
+    ]["downloadReady"] = False
+    _resealed_refusal(bad_op_state, "governance")
+
+    # Illegal: revert delivered -> pending on prior row.
+    bad_revert = deepcopy(receipt)
+    before_row = bad_revert["journeys"]["governance"]["captured"]["exporter_read"]["exports"][0]
+    before_row["delivery_status"] = "delivered"
+    before_row["external_acknowledged"] = True
+    before_row["download_ready"] = True
+    after_row = bad_revert["journeys"]["governance"]["captured"]["exporter_readback"]["exports"][0]
+    after_row["delivery_status"] = "pending"
+    after_row["external_acknowledged"] = False
+    after_row["download_ready"] = False
+    _resealed_refusal(bad_revert, "governance")
+
+    # Illegal: delivering a purged or legal-held prior row.
+    for flag_key, flag_val in (("purged_at", "2026-06-02T00:00:00+00:00"), ("legal_hold", True)):
+        bad_flag = deepcopy(receipt)
+        bad_flag["journeys"]["governance"]["captured"]["exporter_read"]["exports"][0][
+            flag_key
+        ] = flag_val
+        bad_flag["journeys"]["governance"]["captured"]["exporter_readback"]["exports"][0][
+            flag_key
+        ] = flag_val
+        _resealed_refusal(bad_flag, "governance")
