@@ -130,7 +130,6 @@ def test_search_geocode_enforces_1418_billing_guard_and_filters_invalid_rows(tmp
     # Create triggers provider and drops invalid/untrusted rows.
     res = svc.search_geocode(
         address="新北市新莊區興德路100號",
-        address_change_kind="create",
         actor_role_id="expansion_user",
         actor_name=ACTOR_A,
         correlation_id="corr-create",
@@ -140,25 +139,13 @@ def test_search_geocode_enforces_1418_billing_guard_and_filters_invalid_rows(tmp
     assert res["rejectedRowCount"] == 2
     assert len(calls) == 1
 
-    # Unchanged normalized address (#1418) must NOT invoke provider.
-    with pytest.raises(NetworkListingPolicyError, match="GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS"):
-        svc.search_geocode(
-            address="臺北市信義區松仁路96號1F",
-            address_change_kind="modify",
-            previous_address="台北市信義區松仁路96號",
-            actor_role_id="expansion_user",
-            actor_name=ACTOR_A,
-            correlation_id="corr-unchanged",
-            geocode_provider=provider,
-        )
-    assert len(calls) == 1
+    # The canonical #1418 guard is covered by
+    # test_search_billing_guard_compares_canonical_saved_address.
 
     # Unauthorized role denied before calling provider.
     with pytest.raises(PermissionError):
         svc.search_geocode(
             address="新北市新莊區興德路200號",
-            address_change_kind="modify",
-            previous_address="新北市新莊區興德路100號",
             actor_role_id="operations_manager",
             actor_name=ACTOR_A,
             correlation_id="corr-denied",
@@ -465,3 +452,264 @@ def test_geocode_http_routes_integration(tmp_path: Path) -> None:
     assert payload["status"] == "adopted"
     assert payload["candidate"]["latitude"] == 25.036
     assert payload["candidate"]["geocodeProvenance"]["provider"] == "geocode.primary_api"
+
+
+# --- W11 rework: approved provider wiring, server-side #1418, stable adoption ---
+
+
+def _adopt_with(
+    svc: NetworkListingService,
+    selected: dict[str, Any],
+    *,
+    key: str,
+    address: str = "新北市新莊區興德路100號",
+) -> dict[str, Any]:
+    return svc.adopt_geocode(
+        action="candidate_selected",
+        address_raw=address,
+        heat_zone_id="HZ-01",
+        selected=selected,
+        risk_summary="audited selection",
+        actor_role_id="expansion_user",
+        actor_name=ACTOR_A,
+        idempotency_key=key,
+        correlation_id=f"corr-{key}",
+    )
+
+
+def test_retry_after_lost_response_replays_saved_candidate_not_409(tmp_path: Path) -> None:
+    db_path = tmp_path / "lost-response.db"
+    _issue_result(_make_durable_service(db_path, TENANT_A), _clean_selected())
+    first = _adopt_with(
+        _make_durable_service(db_path, TENANT_A),
+        {**_clean_selected(), "observedAt": "2026-12-21T01:00:00.000Z"},
+        key="idem-lost",
+    )
+    assert first["created"] is True
+
+    # The browser never saw the response. The operator confirms again: the
+    # audit event is rebuilt, so its timestamp differs, but the adoption is
+    # the same one and must read back the saved candidate.
+    retried = _adopt_with(
+        _make_durable_service(db_path, TENANT_A),
+        {**_clean_selected(), "observedAt": "2026-12-21T01:00:07.000Z"},
+        key="idem-lost",
+    )
+    assert retried["replayed"] is True
+    assert retried["candidate"]["id"] == first["candidate"]["id"]
+
+    reloaded = _make_durable_service(db_path, TENANT_A)
+    reloaded._load_candidates()
+    assert [c["id"] for c in reloaded.snapshot(tenant_id=TENANT_A)["candidates"]] == [
+        first["candidate"]["id"]
+    ]
+
+
+def test_search_billing_guard_compares_canonical_saved_address(tmp_path: Path) -> None:
+    db_path = tmp_path / "billing.db"
+    _issue_result(_make_durable_service(db_path, TENANT_A), _clean_selected())
+    _adopt_with(_make_durable_service(db_path, TENANT_A), _clean_selected(), key="idem-saved")
+    calls: list[str] = []
+
+    def provider(address: str, corr_id: str) -> dict[str, Any]:
+        calls.append(address)
+        return {"results": [], "request_id": "req-x"}
+
+    svc = _make_durable_service(db_path, TENANT_A)
+    # The caller cannot claim a create (or omit the old address) to buy a
+    # lookup for an address the tenant already saved.
+    with pytest.raises(NetworkListingPolicyError, match="GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS"):
+        svc.search_geocode(
+            address="新北市新莊區興德路100號",
+            actor_role_id="expansion_user",
+            actor_name=ACTOR_A,
+            correlation_id="corr-forged-create",
+            geocode_provider=provider,
+        )
+    assert calls == []
+
+    # A genuinely new address is billable; another tenant's saved address is
+    # not this tenant's canonical state.
+    svc.search_geocode(
+        address="新北市新莊區興德路200號",
+        actor_role_id="expansion_user",
+        actor_name=ACTOR_A,
+        correlation_id="corr-new",
+        geocode_provider=provider,
+    )
+    _make_durable_service(db_path, TENANT_B).search_geocode(
+        address="新北市新莊區興德路100號",
+        actor_role_id="expansion_user",
+        actor_name=ACTOR_B,
+        correlation_id="corr-other-tenant",
+        geocode_provider=provider,
+    )
+    assert calls == ["新北市新莊區興德路200號", "新北市新莊區興德路100號"]
+
+
+def test_search_route_ignores_caller_change_kind_and_previous_address(tmp_path: Path) -> None:
+    db_path = tmp_path / "route-billing.db"
+    _issue_result(_make_durable_service(db_path, TENANT_A), _clean_selected())
+    _adopt_with(_make_durable_service(db_path, TENANT_A), _clean_selected(), key="idem-route")
+    calls: list[str] = []
+
+    def provider(address: str, corr_id: str) -> dict[str, Any]:
+        calls.append(address)
+        return {"results": []}
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def attach_principal(request: Request, call_next: Any) -> Any:
+        request.state.operator_principal = Principal(
+            subject_id=ACTOR_A,
+            roles=frozenset({Role.EXPANSION_USER}),
+            scope=Scope(tenant_id=TENANT_A),
+            authenticated=True,
+        )
+        return await call_next(request)
+
+    app.include_router(
+        create_network_listings_sub_router(
+            _make_durable_service(db_path, TENANT_A),
+            require_view_permission_fn=lambda: None,
+            require_write_permission_fn=lambda: None,
+            service_resolver=lambda _request: _make_durable_service(db_path, TENANT_A),
+            geocode_provider=provider,
+        )
+    )
+    client = TestClient(app)
+    forged = client.post(
+        "/network-listings/geocode/search",
+        json={
+            "address": "新北市新莊區興德路100號",
+            "addressChangeKind": "modify",
+            "previousAddress": "新北市新莊區興德路1號",
+        },
+        headers={"X-Correlation-Id": "corr-route-forged"},
+    )
+    assert forged.status_code == 422
+    assert "GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS" in forged.json()["detail"]
+    assert calls == []
+
+    claimed_unchanged = client.post(
+        "/network-listings/geocode/search",
+        json={"address": "新北市新莊區興德路300號", "addressChangeKind": "unchanged"},
+        headers={"X-Correlation-Id": "corr-route-new"},
+    )
+    assert claimed_unchanged.status_code == 200
+    assert calls == ["新北市新莊區興德路300號"]
+
+
+class _RecordingGeocodeClient:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+        self.addresses: list[str] = []
+
+    def geocode(self, *, provider: Any, credential: Any, normalized_address: Any,
+                correlation_id: str, retry_budget: int) -> dict[str, Any]:
+        assert credential is not None and credential.value == "live-test-key"
+        self.addresses.append(normalized_address.normalized_address)
+        return self.payload
+
+
+_LIVE_ENV = {
+    "ODP_EXTERNAL_PROVIDER_MODE": "live",
+    "ODP_GEOCODE_PROVIDER_URL": "http://geocode.invalid/v1",
+    "ODP_GEOCODE_PROVIDER_API_KEY": "live-test-key",
+}
+
+
+def test_approved_geocode_provider_adapts_primary_geocode_provider() -> None:
+    from apps.api.app.routes.operator_modules.network_listings import approved_geocode_provider
+
+    client = _RecordingGeocodeClient({
+        "result": {
+            "latitude": 25.036,
+            "longitude": 121.45,
+            "confidence": 0.95,
+            "precision": "rooftop",
+            "provider_id": "geocode.primary_api",
+            "formatted_address": "新北市新莊區興德路100號",
+        },
+        "request_id": "req-live-1",
+        "observed_at": "2026-12-21T00:00:00Z",
+    })
+    payload = approved_geocode_provider(env=_LIVE_ENV, client=client)(
+        "新北市新莊區興德路100號", "corr-live-1"
+    )
+    assert len(client.addresses) == 1
+    [row] = payload["results"]
+    assert row["latitude"] == 25.036 and row["longitude"] == 121.45
+    assert row["provider_id"] == "geocode.primary_api"
+    assert row["provider_request_id"] == "req-live-1"
+    assert row["precision"] == "rooftop" and row["confidence"] == 0.95
+    assert row["observed_at"].startswith("2026-12-21T00:00:00")
+
+    # An empty or malformed upstream body yields no coordinates at all.
+    assert approved_geocode_provider(env=_LIVE_ENV, client=_RecordingGeocodeClient({}))(
+        "新北市新莊區興德路100號", "corr-live-2"
+    )["results"] == []
+    assert approved_geocode_provider(
+        env=_LIVE_ENV, client=_RecordingGeocodeClient({"result": {"latitude": "x"}})
+    )("新北市新莊區興德路100號", "corr-live-3")["results"] == []
+
+
+@pytest.mark.parametrize(
+    ("env", "code"),
+    [
+        ({}, "ODP-GEOCODER-UNCONFIGURED"),
+        ({"ODP_EXTERNAL_PROVIDER_MODE": "fixture"}, "ODP-GEOCODER-UNCONFIGURED"),
+        ({"ODP_EXTERNAL_PROVIDER_MODE": "disabled"}, "ODP-GEOCODER-UNCONFIGURED"),
+        ({**_LIVE_ENV, "ODP_GEOCODE_PROVIDER_API_KEY": ""}, "ODP-GEOCODER-UNCONFIGURED"),
+        ({**_LIVE_ENV, "ODP_GEOCODE_PROVIDER_AUTH_STATUS": "revoked"}, "ODP-GEOCODER-UNCONFIGURED"),
+        ({**_LIVE_ENV, "ODP_GEOCODE_PROVIDER_URL": ""}, "ODP-GEOCODER-UNCONFIGURED"),
+    ],
+)
+def test_approved_geocode_provider_refuses_without_live_source(
+    env: dict[str, str], code: str
+) -> None:
+    from apps.api.app.routes.operator_modules.network_listings import approved_geocode_provider
+
+    # No fixture replay is ever served as product coordinates.
+    with pytest.raises(NetworkListingGeocodeUnavailable, match=code):
+        approved_geocode_provider(env=env)("新北市新莊區興德路100號", "corr-unconfigured")
+
+
+def test_approved_geocode_provider_maps_upstream_failure_to_unavailable() -> None:
+    from apps.api.app.routes.operator_modules.network_listings import approved_geocode_provider
+    from modules.external_data.providers.live import GeocodeProviderAuthError
+
+    class Refusing:
+        def geocode(self, **kwargs: Any) -> dict[str, Any]:
+            raise GeocodeProviderAuthError(
+                "refused", provider_id="geocode.primary_api",
+                correlation_id=kwargs["correlation_id"], code="unauthorized",
+            )
+
+    with pytest.raises(NetworkListingGeocodeUnavailable, match="ODP-GEOCODER-UNAVAILABLE"):
+        approved_geocode_provider(env=_LIVE_ENV, client=Refusing())(
+            "新北市新莊區興德路100號", "corr-refused"
+        )
+
+
+def test_both_operator_network_listing_mounts_inject_approved_geocode_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import apps.api.app.routes.operator_modules.network_listings as network_routes
+    from apps.api.app.routes.operator import create_operator_router
+    from modules.listing.infrastructure.repositories import InMemoryListingRepository
+
+    captured: list[Any] = []
+    original = network_routes.create_network_listings_sub_router
+
+    def capture(*args: Any, **kwargs: Any) -> Any:
+        captured.append(kwargs.get("geocode_provider"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(network_routes, "create_network_listings_sub_router", capture)
+    create_operator_router()
+    create_operator_router(listing_repository_for_tenant=lambda _tenant: InMemoryListingRepository())
+    assert len(captured) == 2
+    for provider in captured:
+        assert getattr(provider, "approved_provider_id", None) == "geocode.primary_api"

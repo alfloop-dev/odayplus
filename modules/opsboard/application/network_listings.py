@@ -1483,12 +1483,39 @@ class NetworkListingService:
         self._save_write(write, result)
         return result
 
+    def _saved_geocoded_address_record(self, normalized_address: str) -> str | None:
+        """Return the canonical record that already saves this address's coordinates."""
+        if not self._seed_fixtures:
+            self._load_listings()
+            self._load_candidates()
+        visible_tenant = self._tenant_id or "tenant-a"
+        for kind in ("candidates", "listings"):
+            for row in self._state[kind]:
+                if row.get("tenantId", visible_tenant) != visible_tenant:
+                    continue
+                lat, lng = row.get("latitude"), row.get("longitude")
+                if not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for v in (lat, lng)
+                ):
+                    continue
+                provenance = row.get("geocodeProvenance")
+                saved = [row.get("address")]
+                if isinstance(provenance, dict):
+                    saved.append(provenance.get("addressRaw"))
+                if any(
+                    isinstance(value, str)
+                    and value.strip()
+                    and _normalize_geocode_address(value) == normalized_address
+                    for value in saved
+                ):
+                    return str(row.get("id") or kind)
+        return None
+
     def search_geocode(
         self,
         *,
         address: str,
-        address_change_kind: str = "create",
-        previous_address: str | None = None,
         actor_role_id: str,
         actor_name: str | None,
         correlation_id: str | None,
@@ -1511,17 +1538,16 @@ class NetworkListingService:
                 f"GEOCODE_QUERY_INVALID: address must be at least {_GEOCODE_MIN_QUERY_LENGTH} characters"
             )
 
-        change_kind = (address_change_kind or "").strip().lower()
-        if change_kind not in {"create", "modify"}:
-            raise NetworkListingPolicyError(
-                "GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS: billable geocode lookup requires address create or modify (#1418)"
-            )
+        # #1418: a billable lookup is only for an address the tenant has not
+        # already saved. Decide that from canonical state, never from a change
+        # kind or previous address the caller sends.
         normalized = _normalize_geocode_address(trimmed)
-        if previous_address is not None and previous_address.strip():
-            if normalized == _normalize_geocode_address(previous_address):
-                raise NetworkListingPolicyError(
-                    "GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS: address is unchanged after normalization (#1418)"
-                )
+        saved_record_id = self._saved_geocoded_address_record(normalized)
+        if saved_record_id is not None:
+            raise NetworkListingPolicyError(
+                "GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS: address is unchanged after "
+                f"normalization; {saved_record_id} already saves its coordinates (#1418)"
+            )
 
         if geocode_provider is None:
             raise NetworkListingGeocodeUnavailable(
@@ -1618,7 +1644,7 @@ class NetworkListingService:
             correlation_id=corr_id,
             metadata={
                 "addressRaw": trimmed,
-                "addressChangeKind": change_kind,
+                "billingGuard": "address_not_saved",
                 "resultCount": len(valid_rows),
                 "rejectedRowCount": rejected_count,
                 "tenantId": self._tenant_id,
@@ -1669,12 +1695,19 @@ class NetworkListingService:
         trimmed_zone = (heat_zone_id or "").strip() or None
         trimmed_candidate_id = (candidate_id or "").strip() or None
 
+        # The fingerprint names the adoption, not the attempt: a browser retry
+        # rebuilds its audit timestamps, and the service never stores the
+        # caller's observedAt (it reads the issued search result instead).
         fingerprint = {
             "action": action,
             "addressRaw": trimmed_address,
             "heatZoneId": trimmed_zone,
             "candidateId": trimmed_candidate_id,
-            "selected": selected,
+            "selected": (
+                {key: value for key, value in selected.items() if key != "observedAt"}
+                if isinstance(selected, dict)
+                else selected
+            ),
             "flags": norm_flags,
             "requirement": requirement,
             "reviewReason": trimmed_reason or None,

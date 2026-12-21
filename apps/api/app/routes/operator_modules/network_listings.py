@@ -12,7 +12,8 @@ the HTTP boundary. They compose through apps.api.app.routes.operator.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -184,9 +185,78 @@ class IntakePromotePayload(RiskDisclosurePayload):
 class GeocodeSearchPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     address: str
+    # Accepted for contract compatibility only. The #1418 billing guard reads
+    # the tenant's canonical saved addresses and never trusts these values.
     addressChangeKind: Literal["create", "modify", "unchanged"] = "create"
     previousAddress: str | None = None
     heatZoneId: str | None = None
+
+
+def approved_geocode_provider(
+    *,
+    env: Mapping[str, str] | None = None,
+    client: Any | None = None,
+) -> Callable[[str, str], dict[str, Any]]:
+    """Adapt the registered ``geocode.primary_api`` provider for address search.
+
+    Only live mode may answer: fixture replay coordinates are test data and are
+    never offered for adoption. A disabled, unconfigured, or failing source
+    raises ``NetworkListingGeocodeUnavailable`` so nothing is saved.
+    """
+    from modules.external_data.connectors.provider_registry import (
+        ExternalProviderConfigError,
+        ExternalProviderMode,
+        external_provider_mode,
+    )
+    from modules.external_data.geo.pipeline import normalize_address
+    from modules.external_data.providers.live import (
+        GEOCODE_ENDPOINT_ENV_VAR,
+        GEOCODE_PROVIDER_ID,
+        ExternalProviderDisabledError,
+        GeocodeProviderError,
+        PrimaryGeocodeProvider,
+    )
+
+    unconfigured = (
+        f"ODP-GEOCODER-UNCONFIGURED: {GEOCODE_PROVIDER_ID} needs "
+        f"ODP_EXTERNAL_PROVIDER_MODE=live, {GEOCODE_ENDPOINT_ENV_VAR} and a usable "
+        "ODP_GEOCODE_PROVIDER_API_KEY"
+    )
+
+    def lookup(address: str, correlation_id: str) -> dict[str, Any]:
+        source_env = os.environ if env is None else env
+        mode = external_provider_mode(source_env)
+        if mode is not ExternalProviderMode.LIVE:
+            raise NetworkListingGeocodeUnavailable(unconfigured)
+        provider = PrimaryGeocodeProvider(
+            client=client, env=source_env, mode=mode, correlation_id=correlation_id,
+        )
+        try:
+            candidate, _payload = provider.lookup_with_payload(normalize_address(address))
+        except (ExternalProviderDisabledError, ExternalProviderConfigError) as exc:
+            raise NetworkListingGeocodeUnavailable(unconfigured) from exc
+        except GeocodeProviderError as exc:
+            if exc.code == "missing_endpoint":
+                raise NetworkListingGeocodeUnavailable(unconfigured) from exc
+            raise NetworkListingGeocodeUnavailable(
+                f"ODP-GEOCODER-UNAVAILABLE: {GEOCODE_PROVIDER_ID} refused or failed ({exc.code})"
+            ) from exc
+        rows: list[dict[str, Any]] = []
+        if candidate is not None and "malformed_provider_response" not in candidate.quality_flags:
+            observed = candidate.provider_observed_at
+            rows.append({
+                "latitude": candidate.latitude,
+                "longitude": candidate.longitude,
+                "precision": candidate.precision,
+                "confidence": candidate.confidence,
+                "provider_id": candidate.provider,
+                "provider_request_id": candidate.provider_request_id,
+                "observed_at": observed.isoformat() if observed is not None else None,
+            })
+        return {"results": rows, "upstream": GEOCODE_PROVIDER_ID}
+
+    lookup.approved_provider_id = GEOCODE_PROVIDER_ID  # type: ignore[attr-defined]
+    return lookup
 
 
 class GeocodeSelectedPayload(BaseModel):
@@ -1134,8 +1204,6 @@ def create_network_listings_sub_router(
                     raise
             return active_service(request).search_geocode(
                 address=body.address,
-                address_change_kind=body.addressChangeKind,
-                previous_address=body.previousAddress,
                 actor_role_id=actor_role_id,
                 actor_name=actor_name,
                 correlation_id=x_correlation_id,
