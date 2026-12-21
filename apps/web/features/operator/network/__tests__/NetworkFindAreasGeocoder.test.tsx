@@ -1,9 +1,12 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiBinding } from "../../../../src/lib/api/binding";
 import { NetworkFindAreasWorkspace } from "../../NetworkFindAreasWorkspace";
 import type { Candidate, OperatorHeatZone } from "../../types";
+import { NetworkMarketIntelligencePanel } from "../../../../src/features/market-intelligence/NetworkMarketIntelligencePanel";
 import {
   CANONICAL_GEOCODE_ADOPT_PATH,
   CANONICAL_GEOCODE_SEARCH_PATH,
@@ -538,6 +541,67 @@ describe("Find Areas geocoder wiring (W11 / UX-SCR-EXP-001)", () => {
 
     fireEvent.click(screen.getByTestId("find-areas-view-market-intelligence"));
     expect(navigation.push.mock.calls.at(-1)?.[0]).toContain("panel=market-intelligence");
+  });
+
+  it("settles a cold Market Intelligence deep link when mount effects are replayed", async () => {
+    navigation.search = "ws=network&tab=areas&panel=market-intelligence&site_id=site-1&site_ids=site-1,site-2";
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/market-intelligence/compare")) {
+        return new Response(JSON.stringify({
+          candidates: [],
+          missing_domains_by_candidate: {},
+          readiness_breakdown: {},
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.includes("/api/v1/market-intelligence/")) return new Response("{}", { status: 404 });
+      return new Response(JSON.stringify(makeSnapshot()), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    render(
+      <StrictMode>
+        <NetworkFindAreasWorkspace
+          activeRoleId="expansion-manager"
+          fetchImpl={fetchImpl as unknown as typeof fetch}
+          liveCandidates={unavailableCandidates}
+          liveHeatZones={unavailableHeatZones}
+        />
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("market-explorer-empty")).toBeInTheDocument();
+      expect(screen.getByTestId("site-dossier-empty")).toBeInTheDocument();
+      expect(screen.getByTestId("candidate-compare")).toBeInTheDocument();
+    });
+  });
+
+  it("does not claim empty Market Intelligence results before anything has been read", () => {
+    // Server markup is the frame before any effect has started a read.
+    const markup = renderToStaticMarkup(
+      <NetworkMarketIntelligencePanel
+        activeRoleId="expansion-manager"
+        candidates={[]}
+        contextKey="ctx"
+        filters={{}}
+        heatZones={[]}
+        onOpenCandidate={() => undefined}
+        onOpenCompare={() => undefined}
+        onSelectZone={() => undefined}
+        onSwitchToMap={() => undefined}
+        selectedCandidateId={null}
+        selectedZoneId={null}
+        siteId="site-1"
+        siteIds={["site-1"]}
+      />,
+    );
+    for (const section of ["market-explorer", "site-dossier", "candidate-compare"]) {
+      expect(markup).toContain(`data-testid="${section}-loading"`);
+      expect(markup).not.toContain(`data-testid="${section}-empty"`);
+    }
   });
 
   it("surfaces Market Intelligence 503 unavailable errors honestly instead of fake empty success", async () => {

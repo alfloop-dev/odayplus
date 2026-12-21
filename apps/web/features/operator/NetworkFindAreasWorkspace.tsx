@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
@@ -734,7 +734,10 @@ export function NetworkFindAreasWorkspace({
   if (navigationLocation.current.key !== navigationLocationKey) {
     navigationLocation.current = { ...navigationLocation.current, key: navigationLocationKey, version: navigationLocation.current.version + 1 };
   }
-  useEffect(() => {
+  // Layout effect: a child's passive effects run before this component's own,
+  // so a passive flag would still read "unmounted" when a mounting child panel
+  // captures its read guard, and that refused read is never reissued.
+  useLayoutEffect(() => {
     navigationLocation.current.mounted = true;
     return () => {
       navigationLocation.current.mounted = false;

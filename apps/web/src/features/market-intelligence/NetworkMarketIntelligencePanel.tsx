@@ -45,6 +45,11 @@ type SectionState<T> = {
 
 const EMPTY_SECTION = { status: "idle" as const, data: null, failure: null };
 
+/** Nothing has been read yet, so the section must not claim an empty result. */
+function isPending(section: SectionState<unknown>): boolean {
+  return section.status === "idle" || section.status === "loading";
+}
+
 export function NetworkMarketIntelligencePanel({
   activeRoleId,
   contextKey,
@@ -224,7 +229,7 @@ export function NetworkMarketIntelligencePanel({
         </div>
       </header>
 
-      {coverageState.status === "loading" || contextChanged ? (
+      {isPending(coverageState) || contextChanged ? (
         <div data-testid="market-explorer-loading" role="status">
           市場覆蓋資料載入中…
         </div>
@@ -276,7 +281,7 @@ export function NetworkMarketIntelligencePanel({
 
       {!effectiveSiteId ? (
         <p data-testid="site-dossier-prompt">Choose a site.</p>
-      ) : evidenceState.status === "loading" || contextChanged ? (
+      ) : isPending(evidenceState) || contextChanged ? (
         <div data-testid="site-dossier-loading" role="status">
           候選點佐證載入中…
         </div>
@@ -314,7 +319,7 @@ export function NetworkMarketIntelligencePanel({
 
       {effectiveSiteIds.length === 0 ? (
         <p data-testid="candidate-compare-prompt">Choose candidates.</p>
-      ) : compareState.status === "loading" || contextChanged ? (
+      ) : isPending(compareState) || contextChanged ? (
         <div data-testid="candidate-compare-loading" role="status">
           候選點比較載入中…
         </div>
