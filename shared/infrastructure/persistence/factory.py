@@ -91,6 +91,7 @@ class _FileBackedDataPlatformTransport:
             )
         )
         doc_index = 0
+        published: dict[tuple[str, str], Any] = {}
         for file_path in files:
             try:
                 raw_text = file_path.read_text(encoding="utf-8")
@@ -135,7 +136,15 @@ class _FileBackedDataPlatformTransport:
                         f"Market data document entry in {file_path.name} has invalid document id",
                         details={"file": file_path.name, "index": doc_index},
                     )
-                transport.store_document(contract_id.strip(), doc_id.strip(), item)
+                key = (contract_id.strip(), doc_id.strip())
+                if key not in published:
+                    published[key] = item
+                    transport.store_document(*key, item)
+                elif published[key] != item:
+                    # File order must never choose between two releases of one
+                    # document. Keep both published so the transport's own
+                    # distinct-payload rule rejects every read they both match.
+                    transport.store_record(key[0], item)
                 doc_index += 1
         return transport
 

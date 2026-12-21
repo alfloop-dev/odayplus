@@ -2264,6 +2264,8 @@ def test_decision_stack_source_read_failure_retries_same_work_and_never_releases
 def test_decision_stack_cross_tenant_market_context_denied_fail_closed(
     bridge_database, monkeypatch, tmp_path
 ):
+    """Every entry that reads a conflicting source fails closed and keeps its DENY audit."""
+    from modules.listing.application.intake_score_delivery import IntakeScoreJobRepository
     from modules.sitescore.application.reporting import resolve_decision_context
 
     docs_dir = _configure_env_decision_stack(tmp_path, monkeypatch)
@@ -2272,59 +2274,108 @@ def test_decision_stack_cross_tenant_market_context_denied_fail_closed(
         client = _promotion_client(bundle)
         _, _, promotion = _approved_score(bridge_database, bundle, client)
         candidate_id = promotion["candidate_site_id"]
-        runtime = RecordingRuntime()
-        handle_intake_score(_claim(bundle, promotion["site_score_job_id"]), bundle, model_runtime=runtime)
-        bundle.assisted_intake_store.refresh(TENANT)
-        principal = Principal(MANAGER, frozenset({Role.EXPANSION_USER}), Scope(tenant_id=TENANT))
-        authority = SyntheticModelAuthority(bundle, runtime)
-        delivery = ScoreExecutionJobRepository(bundle, model_admission=authority)
-
-        # Purely foreign-tenant document is never exposed to TENANT.
+        job_id = promotion["site_score_job_id"]
         foreign_tenant = str(uuid4())
+        conflicting = _released_market_context_doc(
+            candidate_id, foreign_tenant, manifest_id="mf-conflict", metadata_tenant_override=TENANT,
+        )
+        principal = Principal(MANAGER, frozenset({Role.EXPANSION_USER}), Scope(tenant_id=TENANT))
+
+        def denies():
+            return len([
+                ev for ev in bundle.audit_log.list_events()
+                if ev.resource == f"site_market_context_document/{candidate_id}" and ev.outcome == "deny"
+            ])
+
+        def jobs():
+            with bridge_database.connect() as connection:
+                return connection.execute(
+                    "SELECT job_id, status, version FROM workflow.jobs WHERE aggregate_id=%s ORDER BY job_id",
+                    (candidate_id,),
+                ).fetchall()
+
+        def conflict(active: bool) -> None:
+            path = docs_dir / f"{candidate_id}.json"
+            if active:
+                _write_market_context_doc(docs_dir, candidate_id, conflicting)
+            elif path.exists():
+                path.unlink()
+
+        # Worker claim: the job settles FAILED and its DENY audit commits.
+        conflict(True)
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, job_id), bundle, model_runtime=runtime)
+        failed = _physical(bridge_database, job_id)
+        assert failed["last_error"]["code"] == "SITESCORE_MARKET_CONTEXT_AUTHORIZATION_DENIED"
+        assert denies() == 1
+
+        # Initial authorized replay (HTTP retry owner).
+        initial = IntakeScoreJobRepository(bundle)
+
+        def replay():
+            return initial.retry_score(
+                job_id, tenant_id=TENANT, actor_id=MANAGER, expected_version=failed["version"],
+                checkpoint="SCORE_QUEUED", reason="Replay after the source is corrected",
+                override_retry_budget=False, risk_acknowledged=True,
+                correlation_id=str(uuid4()), request_key=str(uuid4()),
+            )
+
+        bundle.assisted_intake_store.refresh(TENANT)
+        promotion_before = deepcopy(bundle.assisted_intake_store.promotions[promotion["promotion_decision_id"]])
+        with pytest.raises(ScoreDeliveryDenied, match="SITESCORE_MARKET_CONTEXT_AUTHORIZATION_DENIED"):
+            replay()
+        assert denies() == 2
+        assert _physical(bridge_database, job_id) == failed
+        bundle.assisted_intake_store.refresh(TENANT)
+        assert bundle.assisted_intake_store.promotions[promotion["promotion_decision_id"]] == promotion_before
+        conflict(False)
+        replay()
+        handle_intake_score(_claim(bundle, job_id), bundle, model_runtime=runtime)
+        assert _physical(bridge_database, job_id)["status"] == "SUCCEEDED"
+        bundle.assisted_intake_store.refresh(TENANT)
+
+        # A purely foreign-tenant document is filtered, never exposed or denied.
         _write_market_context_doc(
-            docs_dir,
-            candidate_id,
-            _released_market_context_doc(candidate_id, foreign_tenant, manifest_id="mf-foreign", zoning="commercial"),
+            docs_dir, candidate_id, _released_market_context_doc(candidate_id, foreign_tenant, manifest_id="mf-foreign"),
         )
         filtered = resolve_decision_context(
-            bundle,
-            tenant_id=TENANT,
-            candidate_site_id=candidate_id,
-            target_format_code="ODAY_G2",
-            principal=principal,
+            bundle, tenant_id=TENANT, candidate_site_id=candidate_id, target_format_code="ODAY_G2", principal=principal,
         )
-        assert filtered.market_context is None
-        assert filtered.market_context_status == "missing"
+        assert filtered.market_context is None and filtered.market_context_status == "missing"
+        assert denies() == 2
+        conflict(False)
 
-        # Conflicting tenant identifiers in envelope fail closed with DENY audit event.
-        _write_market_context_doc(
-            docs_dir,
-            candidate_id,
-            _released_market_context_doc(
-                candidate_id,
-                foreign_tenant,
-                manifest_id="mf-conflict",
-                zoning="commercial",
-                metadata_tenant_override=TENANT,
-            ),
-        )
+        # Re-score create (HTTP create owner) writes nothing but the DENY audit.
+        authority = SyntheticModelAuthority(bundle, runtime)
+        delivery = ScoreExecutionJobRepository(bundle, model_admission=authority)
+        before_jobs = jobs()
+        conflict(True)
         with pytest.raises(ScoreDeliveryDenied, match="SITESCORE_MARKET_CONTEXT_AUTHORIZATION_DENIED"):
             delivery.create_execution(command(delivery, promotion, principal), principal=principal)
-        # create_execution runs inside PostgresEngine.lock's transaction, which rolls
-        # back on ScoreDeliveryDenied; direct read-only resolution commits the DENY audit.
-        with pytest.raises(ScoreDeliveryDenied, match="SITESCORE_MARKET_CONTEXT_AUTHORIZATION_DENIED"):
-            resolve_decision_context(
-                bundle,
-                tenant_id=TENANT,
-                candidate_site_id=candidate_id,
-                target_format_code="ODAY_G2",
-                principal=principal,
+        assert denies() == 3
+        assert jobs() == before_jobs
+        assert delivery.execution_context(candidate_id, principal=principal)["activeExecutionRequest"] is None
+        assert denies() == 3
+
+        # Re-score retry (HTTP retry owner) of a cancelled request.
+        conflict(False)
+        stale = delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+        with bridge_database.connect() as connection:
+            connection.execute(
+                "UPDATE workflow.jobs SET cancellation_requested_at=now() WHERE job_id=%s", (stale["jobId"],)
             )
-        denies = [
-            ev
-            for ev in bundle.audit_log.list_events()
-            if ev.resource == f"site_market_context_document/{candidate_id}" and ev.outcome == "deny"
-        ]
-        assert len(denies) >= 1
+        handle_score_execution(_claim(bundle, stale["jobId"]), bundle, model_runtime=runtime, model_admission=authority)
+        cancelled = delivery.get_execution(stale["executionRequestId"], principal=principal)
+        assert cancelled["status"] == "CANCELLED"
+        conflict(True)
+        with pytest.raises(ScoreDeliveryDenied, match="SITESCORE_MARKET_CONTEXT_AUTHORIZATION_DENIED"):
+            delivery.retry_execution(
+                stale["executionRequestId"], principal=principal,
+                expected_version=cancelled["actualVersion"], expected_job_version=cancelled["jobVersion"],
+                reason="Retry against a conflicting source", idempotency_key=str(uuid4()),
+                correlation_id=str(uuid4()),
+            )
+        assert denies() == 4
+        assert delivery.get_execution(stale["executionRequestId"], principal=principal) == cancelled
     finally:
         bundle.engine.close()

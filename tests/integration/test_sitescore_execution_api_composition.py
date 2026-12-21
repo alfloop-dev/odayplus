@@ -533,3 +533,42 @@ def test_build_persistence_shares_env_wired_facade_and_format_registry(tmp_path,
         assert app.state.market_intelligence_service.repository.facade is bundle.market_data_facade
     finally:
         bundle.engine.close()
+
+
+@pytest.mark.parametrize("file_order", ["original_first", "rerelease_first"])
+def test_file_backed_market_documents_reject_conflicting_duplicate_ids_in_any_order(tmp_path, file_order):
+    """File order never chooses between two releases sharing contract and document ID."""
+    import json
+    from copy import deepcopy
+
+    from modules.external_data.infrastructure.data_platform_client import (
+        DataPlatformClient,
+        DataPlatformValidationError,
+    )
+    from shared.infrastructure.persistence.factory import _FileBackedDataPlatformTransport
+    from tests.integration.test_sitescore_execution_postgresql import _released_market_context_doc
+
+    site, tenant = "site-duplicate-release", "tenant-duplicate-release"
+    original = _released_market_context_doc(site, tenant, manifest_id="mf-duplicate")
+    rereleased = deepcopy(original)
+    rereleased["generated_at"] = "2026-12-22T00:00:00Z"
+    rereleased["contexts"][0]["identity"]["metadata"]["zoning"] = "residential_only"
+    assert rereleased["document_id"] == original["document_id"]
+    first, second = (original, rereleased) if file_order == "original_first" else (rereleased, original)
+
+    identical = tmp_path / "identical"
+    identical.mkdir()
+    (identical / "a.json").write_text(json.dumps(original), encoding="utf-8")
+    (identical / "b.json").write_text(json.dumps({"documents": [original]}), encoding="utf-8")
+    same = DataPlatformClient(transport=_FileBackedDataPlatformTransport(identical))
+    assert same.get_site_market_context_document(site_id=site, tenant_id=tenant).document_id == original["document_id"]
+
+    conflicting = tmp_path / "conflicting"
+    conflicting.mkdir()
+    (conflicting / "a.json").write_text(json.dumps(first), encoding="utf-8")
+    (conflicting / "b.json").write_text(json.dumps(second), encoding="utf-8")
+    client = DataPlatformClient(transport=_FileBackedDataPlatformTransport(conflicting))
+    for lookup in ({"site_id": site, "tenant_id": tenant}, {"document_id": original["document_id"]}):
+        with pytest.raises(DataPlatformValidationError) as denied:
+            client.get_site_market_context_document(**lookup)
+        assert "document:ambiguous_target" in denied.value.details["integrity_violations"]

@@ -249,6 +249,7 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
         UUID(command.correlation_id)
         self._key()
         tenant, candidate_id = principal.tenant_id, command.candidate_site_id
+        denied: ScoreDeliveryDenied | None = None
         with self.engine.lock:
             self._serialize(tenant)
             original, intake, promotion, candidate = self._original(tenant, candidate_id)
@@ -277,59 +278,67 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                     raise ScoreDeliveryConflict("SITESCORE_EXECUTION_BASE_VERSION_CONFLICT")
                 self._current_inputs(tenant, candidate)
                 admission = validate_score_admission(self.engine, intake, candidate)
-                _, decision_context_pin = self._resolve_decision_context(
-                    tenant, candidate, principal=principal, actor_id=principal.subject_id,
-                )
-                now = self._now()
-                self._validate_pit(candidate, tenant, now, prediction_origin_time=now)
-                model = self._read_model()
-                request_id = str(uuid4())
-                job_id = str(uuid5(UUID(request_id), "sitescore"))
-                retry_policy = score_retry_policy()
-                request = {"execution_request_id": request_id, "tenant_id": tenant, "candidate_site_id": candidate_id,
-                           "listing_id": candidate.candidate_site.listing_id, "actor_id": principal.subject_id,
-                           "reason": command.reason, "correlation_id": command.correlation_id,
-                           "idempotency_key": command.idempotency_key, "command_sha256": command_sha,
-                           "version": 1, "status": "QUEUED", "job_version": 1, "job_id": job_id, "created_at": now.isoformat(),
-                           "original_job_id": str(original["job_id"]), "original_job_version": original["version"],
-                           "original_result": deepcopy(original["result"]), "predecessor_job_id": str(predecessor["job_id"]),
-                           "predecessor_job_version": predecessor["version"], "base_report_id": report.report_id,
-                           "base_report_version": report.report_version, "input_sha256": self._fingerprint(intake, promotion, candidate),
-                           "decision_context_pin": decision_context_pin,
-                           "model_admission": model, "admission": admission, "retry_policy": retry_policy,
-                           "result": None, "last_error": None}
-                with self.model_admission.guard(model, tenant_id=tenant):
-                    documents.insert(documents.REQUESTS, request_id, request)
-                    documents.insert(documents.KEYS, key_id, {"execution_request_id": request_id, "command_sha256": command_sha})
-                    new_head = {"tenant_id": tenant, "candidate_site_id": candidate_id, "active_request_id": request_id,
-                                "latest_succeeded_request_id": head.get("latest_succeeded_request_id") if head else None,
-                                "version": 1 if head is None else head["version"] + 1}
-                    if head is None:
-                        documents.insert(documents.HEADS, candidate_id, new_head)
-                    else:
-                        documents.cas(documents.HEADS, candidate_id, head["version"], new_head)
-                    payload = {"execution_request_id": request_id, "intake_id": intake["intake_id"],
-                               "promotion_decision_id": promotion["promotion_decision_id"], "candidate_site_id": candidate_id,
-                               "original_job_id": str(original["job_id"]), "actor_id": principal.subject_id,
-                               "generation": 1, "parent_fingerprint": request["input_sha256"],
+                try:
+                    _, decision_context_pin = self._resolve_decision_context(
+                        tenant, candidate, principal=principal, actor_id=principal.subject_id,
+                    )
+                except ScoreDeliveryDenied as exc:
+                    # Nothing was written before this source read. Leave the
+                    # transaction normally so the source owner's DENY audit commits,
+                    # then fail closed below.
+                    denied = exc
+                else:
+                    now = self._now()
+                    self._validate_pit(candidate, tenant, now, prediction_origin_time=now)
+                    model = self._read_model()
+                    request_id = str(uuid4())
+                    job_id = str(uuid5(UUID(request_id), "sitescore"))
+                    retry_policy = score_retry_policy()
+                    request = {"execution_request_id": request_id, "tenant_id": tenant, "candidate_site_id": candidate_id,
+                               "listing_id": candidate.candidate_site.listing_id, "actor_id": principal.subject_id,
+                               "reason": command.reason, "correlation_id": command.correlation_id,
+                               "idempotency_key": command.idempotency_key, "command_sha256": command_sha,
+                               "version": 1, "status": "QUEUED", "job_version": 1, "job_id": job_id, "created_at": now.isoformat(),
+                               "original_job_id": str(original["job_id"]), "original_job_version": original["version"],
+                               "original_result": deepcopy(original["result"]), "predecessor_job_id": str(predecessor["job_id"]),
+                               "predecessor_job_version": predecessor["version"], "base_report_id": report.report_id,
+                               "base_report_version": report.report_version, "input_sha256": self._fingerprint(intake, promotion, candidate),
                                "decision_context_pin": decision_context_pin,
-                               "prediction_origin_time": now.isoformat(), "admission": admission, "retry_policy": retry_policy}
-                    token = self._signed(job_id, tenant, 1)
-                    self.engine.execute("INSERT INTO workflow.jobs(job_id,tenant_id,job_type,aggregate_type,aggregate_id,status,checkpoint,max_attempts,timeout_at,payload,correlation_id,idempotency_key,attempt_token_sha256) VALUES(?,?,?,'candidate_site',?,'QUEUED','SCORE_QUEUED',?,?,?::jsonb,?,?,?)",
-                                        (job_id, tenant, self.job_type, candidate_id, retry_policy["max_attempts"], (now + timedelta(seconds=30)).isoformat(), json.dumps(payload), command.correlation_id, f"sitescore-execution:{tenant}:{request_id}", hashlib.sha256(token.encode()).hexdigest()))
-                    delivery, created = self.queue.enqueue(JobRequest(job_type=self.job_type, job_id=job_id,
-                        idempotency_key=f"sitescore-execution:{tenant}:{request_id}", payload={"job_id": job_id, "tenant_id": tenant, "attempt_token": token}), correlation_id=command.correlation_id)
-                    if not created or delivery.job_id != job_id:
-                        raise ScoreDeliveryConflict("SITESCORE_DELIVERY_RESERVATION_CONFLICT")
-                    self.engine.execute("UPDATE durable_jobs SET max_retries=? WHERE job_id=?", (retry_policy["max_attempts"], job_id))
-                    self._schedule_delivery(delivery, now)
-                    row = self._row(job_id, tenant)
-                    self.store.refresh(tenant)
-                    with self.store.transaction():
-                        self._audit(row, intake, "sitescore.execution_requested", principal.subject_id)
-                        self._event(row, "sitescore.requested", "sitescore_execution_service", "SiteScoreRequestedV1", {"candidate_site_id": candidate_id, "site_score_job_id": job_id, "promotion_decision_id": promotion["promotion_decision_id"], "gate_snapshot_sha256": promotion["gate_snapshot_sha256"]})
-                        self.store.flush()
-                return self._request_receipt(request, created=True)
+                               "model_admission": model, "admission": admission, "retry_policy": retry_policy,
+                               "result": None, "last_error": None}
+                    with self.model_admission.guard(model, tenant_id=tenant):
+                        documents.insert(documents.REQUESTS, request_id, request)
+                        documents.insert(documents.KEYS, key_id, {"execution_request_id": request_id, "command_sha256": command_sha})
+                        new_head = {"tenant_id": tenant, "candidate_site_id": candidate_id, "active_request_id": request_id,
+                                    "latest_succeeded_request_id": head.get("latest_succeeded_request_id") if head else None,
+                                    "version": 1 if head is None else head["version"] + 1}
+                        if head is None:
+                            documents.insert(documents.HEADS, candidate_id, new_head)
+                        else:
+                            documents.cas(documents.HEADS, candidate_id, head["version"], new_head)
+                        payload = {"execution_request_id": request_id, "intake_id": intake["intake_id"],
+                                   "promotion_decision_id": promotion["promotion_decision_id"], "candidate_site_id": candidate_id,
+                                   "original_job_id": str(original["job_id"]), "actor_id": principal.subject_id,
+                                   "generation": 1, "parent_fingerprint": request["input_sha256"],
+                                   "decision_context_pin": decision_context_pin,
+                                   "prediction_origin_time": now.isoformat(), "admission": admission, "retry_policy": retry_policy}
+                        token = self._signed(job_id, tenant, 1)
+                        self.engine.execute("INSERT INTO workflow.jobs(job_id,tenant_id,job_type,aggregate_type,aggregate_id,status,checkpoint,max_attempts,timeout_at,payload,correlation_id,idempotency_key,attempt_token_sha256) VALUES(?,?,?,'candidate_site',?,'QUEUED','SCORE_QUEUED',?,?,?::jsonb,?,?,?)",
+                                            (job_id, tenant, self.job_type, candidate_id, retry_policy["max_attempts"], (now + timedelta(seconds=30)).isoformat(), json.dumps(payload), command.correlation_id, f"sitescore-execution:{tenant}:{request_id}", hashlib.sha256(token.encode()).hexdigest()))
+                        delivery, created = self.queue.enqueue(JobRequest(job_type=self.job_type, job_id=job_id,
+                            idempotency_key=f"sitescore-execution:{tenant}:{request_id}", payload={"job_id": job_id, "tenant_id": tenant, "attempt_token": token}), correlation_id=command.correlation_id)
+                        if not created or delivery.job_id != job_id:
+                            raise ScoreDeliveryConflict("SITESCORE_DELIVERY_RESERVATION_CONFLICT")
+                        self.engine.execute("UPDATE durable_jobs SET max_retries=? WHERE job_id=?", (retry_policy["max_attempts"], job_id))
+                        self._schedule_delivery(delivery, now)
+                        row = self._row(job_id, tenant)
+                        self.store.refresh(tenant)
+                        with self.store.transaction():
+                            self._audit(row, intake, "sitescore.execution_requested", principal.subject_id)
+                            self._event(row, "sitescore.requested", "sitescore_execution_service", "SiteScoreRequestedV1", {"candidate_site_id": candidate_id, "site_score_job_id": job_id, "promotion_decision_id": promotion["promotion_decision_id"], "gate_snapshot_sha256": promotion["gate_snapshot_sha256"]})
+                            self.store.flush()
+                    return self._request_receipt(request, created=True)
+        raise denied
 
     def _parents(self, row: dict, *, live: bool = False):
         original = IntakeScoreJobRepository(self.persistence)
@@ -540,39 +549,48 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                     or validate_score_admission(self.engine, intake, candidate) != request["admission"]
                     or score_retry_policy() != request["retry_policy"]):
                 raise ScoreDeliveryDenied("SITESCORE_REPLAY_PINNED_INPUT_CHANGED")
+            denied: ScoreDeliveryDenied | None = None
             if "decision_context_pin" in request:
-                _, current_pin = self._resolve_decision_context(
-                    tenant, candidate, principal=principal, actor_id=principal.subject_id,
-                )
-                if (classify_decision_context(request["decision_context_pin"], current_pin)
-                        == DECISION_CONTEXT_SUPERSEDED):
-                    raise ScoreDeliveryDenied("SITESCORE_REPLAY_PINNED_INPUT_CHANGED")
-            with self._reports(tenant).report_guard(candidate.candidate_site.candidate_site_id):
-                latest = self._reports(tenant).latest(candidate.candidate_site.candidate_site_id)
-                if latest is None or latest.report_id != request["base_report_id"] or latest.report_version != request["base_report_version"]:
-                    raise ScoreDeliveryConflict("SITESCORE_EXECUTION_BASE_VERSION_CONFLICT")
-                with self.model_admission.guard(request["model_admission"], tenant_id=tenant):
-                    payload = deepcopy(row["payload"])
-                    payload["generation"] += 1
-                    payload["actor_id"] = principal.subject_id
-                    payload.pop("worker_acceptance", None)
-                    token = self._signed(str(row["job_id"]), tenant, payload["generation"])
-                    self._update(row, status="QUEUED", payload=payload, fence_token=row["fence_token"] + 1,
-                        cancellation_requested_at=None, last_error=None, next_attempt_at=None,
-                        attempt_token_sha256=hashlib.sha256(token.encode()).hexdigest())
-                    current = self.queue.get(str(row["job_id"]))
-                    if current is None or current.status not in {JobStatus.FAILED, JobStatus.CANCELLED}:
-                        raise ScoreDeliveryConflict("SITESCORE_REPLAY_DELIVERY_CONFLICT")
-                    update = self.engine.execute("UPDATE durable_jobs SET status=?,delivery_state=NULL,payload_json=?,version=version+1,fence_token=fence_token+1,locked_by=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error_message=NULL,available_at=? WHERE job_id=? AND version=? AND fence_token=?",
-                        (JobStatus.QUEUED.value, json.dumps({"job_id": str(row["job_id"]), "tenant_id": tenant, "attempt_token": token}), self._now().isoformat(), str(row["job_id"]), current.version, current.fence_token))
-                    if update.rowcount != 1:
-                        raise JobFenceRejectedError("SITESCORE_REPLAY_DELIVERY_CAS_REJECTED")
-                    documents.insert(documents.KEYS, key_id, {"execution_request_id": request_id, "command_sha256": command_sha})
-                    self._event(row, "job.replay_requested", "job_platform", "JobReplayRequestedV1", {
-                        "job_id": str(row["job_id"]), "checkpoint": "SCORE_QUEUED", "requested_by": principal.subject_id,
-                        "reason": reason, "override_retry_budget": False}, job_event=True)
-                    self._audit(row, intake, "sitescore.replay_requested", principal.subject_id)
-                    return self._request_receipt(documents.store.get(documents.REQUESTS, request_id))
+                try:
+                    _, current_pin = self._resolve_decision_context(
+                        tenant, candidate, principal=principal, actor_id=principal.subject_id,
+                    )
+                except ScoreDeliveryDenied as exc:
+                    # Nothing was written before this source read; commit only the
+                    # source owner's DENY audit, then fail closed below.
+                    denied = exc
+                else:
+                    if (classify_decision_context(request["decision_context_pin"], current_pin)
+                            == DECISION_CONTEXT_SUPERSEDED):
+                        raise ScoreDeliveryDenied("SITESCORE_REPLAY_PINNED_INPUT_CHANGED")
+            if denied is None:
+                with self._reports(tenant).report_guard(candidate.candidate_site.candidate_site_id):
+                    latest = self._reports(tenant).latest(candidate.candidate_site.candidate_site_id)
+                    if latest is None or latest.report_id != request["base_report_id"] or latest.report_version != request["base_report_version"]:
+                        raise ScoreDeliveryConflict("SITESCORE_EXECUTION_BASE_VERSION_CONFLICT")
+                    with self.model_admission.guard(request["model_admission"], tenant_id=tenant):
+                        payload = deepcopy(row["payload"])
+                        payload["generation"] += 1
+                        payload["actor_id"] = principal.subject_id
+                        payload.pop("worker_acceptance", None)
+                        token = self._signed(str(row["job_id"]), tenant, payload["generation"])
+                        self._update(row, status="QUEUED", payload=payload, fence_token=row["fence_token"] + 1,
+                            cancellation_requested_at=None, last_error=None, next_attempt_at=None,
+                            attempt_token_sha256=hashlib.sha256(token.encode()).hexdigest())
+                        current = self.queue.get(str(row["job_id"]))
+                        if current is None or current.status not in {JobStatus.FAILED, JobStatus.CANCELLED}:
+                            raise ScoreDeliveryConflict("SITESCORE_REPLAY_DELIVERY_CONFLICT")
+                        update = self.engine.execute("UPDATE durable_jobs SET status=?,delivery_state=NULL,payload_json=?,version=version+1,fence_token=fence_token+1,locked_by=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error_message=NULL,available_at=? WHERE job_id=? AND version=? AND fence_token=?",
+                            (JobStatus.QUEUED.value, json.dumps({"job_id": str(row["job_id"]), "tenant_id": tenant, "attempt_token": token}), self._now().isoformat(), str(row["job_id"]), current.version, current.fence_token))
+                        if update.rowcount != 1:
+                            raise JobFenceRejectedError("SITESCORE_REPLAY_DELIVERY_CAS_REJECTED")
+                        documents.insert(documents.KEYS, key_id, {"execution_request_id": request_id, "command_sha256": command_sha})
+                        self._event(row, "job.replay_requested", "job_platform", "JobReplayRequestedV1", {
+                            "job_id": str(row["job_id"]), "checkpoint": "SCORE_QUEUED", "requested_by": principal.subject_id,
+                            "reason": reason, "override_retry_budget": False}, job_event=True)
+                        self._audit(row, intake, "sitescore.replay_requested", principal.subject_id)
+                        return self._request_receipt(documents.store.get(documents.REQUESTS, request_id))
+        raise denied
 
     def _settle_failed(self, job: Any, row: dict, intake: dict, promotion: dict, candidate: Any, current: Any,
                        error_code: str, retryable: bool, *, exhausted: bool = False) -> None:
