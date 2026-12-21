@@ -21896,7 +21896,12 @@ class WorkerReassignmentTests(unittest.TestCase):
             dict(restored_approval=True, restore_via_start=start, delayed_restore_sync=delayed,
                  settlement_crosses_second=True, extra_progress=True, restore_rounds=2)
             for start in (False, True) for delayed in (False, True)
-        )]
+        ), *(
+            dict(restored_approval=True, restore_via_start=start, delayed_restore_sync=delayed,
+                 adjacent_rounds=True, same_second=same, restore_rounds=2,
+                 approval_message="", restore_message="")
+            for start in (False, True) for delayed, same in ((False, False), (True, False), (False, True))
+        ), dict(approval_message="")]
         for history, fault in ((history, fault) for history in histories
                                for fault in (None, "missing_approval", "duplicate_handoff", "independent_handoff", "independent_blocker")):
             with self.subTest(history=history, fault=fault), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
