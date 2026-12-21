@@ -1485,7 +1485,6 @@ def test_four_dimensions_route_independently_and_unknown_never_shows_green(
 ) -> None:
     from modules.forecastops.domain.forecasting import (
         CustomerServiceTopicEvent,
-        EquipmentDowntimeEvent,
         UnitCostEvent,
         default_forecast_alert_policy,
         evaluate_cs_topic_events,

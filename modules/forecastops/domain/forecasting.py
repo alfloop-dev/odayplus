@@ -1406,7 +1406,6 @@ def _forecast_one(
     observations = forecast_input.observations
     data_staleness_days: int | None = None
     data_quality_score: float | None = None
-    observation_count: int | None = None
     if not observations:
         actual = 0.0
         baseline = None
