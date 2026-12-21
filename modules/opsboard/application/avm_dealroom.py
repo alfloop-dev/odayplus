@@ -496,7 +496,7 @@ class ScopedAVMDealRoom:
                 item = self._retained_export(case_id, export_id)
                 try:
                     artifact = render_avm_report(item["content"], format)
-                except (EvidenceArtifactUnavailable, ValueError) as exc:
+                except (EvidenceArtifactUnavailable, ValueError, ImportError, OSError) as exc:
                     raise HTTPException(503, "AVM_REPORT_FORMAT_UNAVAILABLE") from exc
                 event = self.audit.record(AuditEvent(event_type="avm.dataroom_downloaded.v1",
                     actor=self.principal.subject_id, action="export", resource=f"avm/cases/{case_id}",

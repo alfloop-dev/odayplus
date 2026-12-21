@@ -371,8 +371,9 @@ def test_retained_export_checks_actual_bytes_and_actual_audit_before_download(ca
     assert b"tampered" not in download.content
 
 
+@pytest.mark.parametrize("format", ["json", "csv", "pdf"])
 @pytest.mark.parametrize("newer_formal_report", [False, True])
-def test_formal_download_rejects_exact_older_POC_export_even_with_newer_production_provenance(case, newer_formal_report):
+def test_formal_download_rejects_exact_older_POC_export_even_with_newer_production_provenance(case, newer_formal_report, format):
     approved = command(case, "approve", read(case)).json()["detail"]
     built = command(case, "build", approved).json()["detail"]
     exported = command(case, "export", built)
@@ -390,7 +391,7 @@ def test_formal_download_rejects_exact_older_POC_export_even_with_newer_producti
             execution_metadata={**previous.execution_metadata, "mode": "production_oss"}))
         assert later.valuation_version > previous.valuation_version
         assert later.report_id != previous.report_id
-    response = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}", headers=headers())
+    response = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format={format}", headers=headers())
     assert response.status_code == 503
     assert response.json()["detail"] == "AVM_PRODUCTION_REPORT_UNAVAILABLE"
     assert response.headers.get("X-Content-SHA256") is None
@@ -695,3 +696,36 @@ def test_report_formats_keep_current_tenant_store_role_and_actor_guards(case, fo
     assert case.client.get(path, headers=headers()).status_code == 404
     case.stores.save_store(store)
     assert case.client.get(path.replace("format=" + format, "format=html"), headers=headers()).status_code == 422
+
+
+@pytest.mark.parametrize("failure", [ImportError, FileNotFoundError])
+def test_report_missing_renderer_dependency_is_unavailable_not_a_blank_file(case, monkeypatch, failure):
+    approved = command(case, "approve", read(case)).json()["detail"]
+    built = command(case, "build", approved).json()["detail"]
+    artifact = command(case, "export", built).json()["receipt"]["artifact"]
+    def unavailable(*args, **kwargs):
+        raise failure("missing report renderer dependency")
+    monkeypatch.setattr("modules.avm.application.report_export.render_avm_report", unavailable)
+    response = case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format=pdf", headers=headers())
+    assert response.status_code == 503
+    assert response.json()["detail"] == "AVM_REPORT_FORMAT_UNAVAILABLE"
+    assert response.headers.get("Content-Disposition") is None
+    assert response.headers.get("X-Content-SHA256") is None
+    assert not any(event.event_type == "avm.dataroom_downloaded.v1" for event in case.audit.list_events())
+
+
+def test_report_download_audit_failure_does_not_return_a_file_or_commit_a_receipt(case, monkeypatch):
+    approved = command(case, "approve", read(case)).json()["detail"]
+    built = command(case, "build", approved).json()["detail"]
+    artifact = command(case, "export", built).json()["receipt"]["artifact"]
+    receipts = case.repository._store.list_all(ScopedAVMDealRoom._RECEIPTS)
+    original = case.audit.record
+    def unavailable(event):
+        if event.event_type == "avm.dataroom_downloaded.v1":
+            raise RuntimeError("download audit unavailable")
+        return original(event)
+    monkeypatch.setattr(case.audit, "record", unavailable)
+    with pytest.raises(RuntimeError, match="download audit unavailable"):
+        case.client.get(f"{BASE}/cases/{case.identity}/dataroom/exports/{artifact['exportId']}?format=csv", headers=headers())
+    assert case.repository._store.list_all(ScopedAVMDealRoom._RECEIPTS) == receipts
+    assert not any(event.event_type == "avm.dataroom_downloaded.v1" for event in case.audit.list_events())
