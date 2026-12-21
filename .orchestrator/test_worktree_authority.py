@@ -3461,18 +3461,23 @@ class SparseDriftRebuildTests(unittest.TestCase):
         worktree = self._pushed_task_checkout()
         head = self._out(worktree, "rev-parse", "HEAD")
         self._drift(worktree)
-        self.assertEqual([name for name in seen() if name.startswith(f"{worktree}/")], [])
+
+        def drifted_files() -> list[str]:
+            """Files of the drifted checkout this worker sees, wherever that checkout is now."""
+            checkouts = [name for name in seen() if not name.startswith(f"{self.checkout}/")]
+            return [name for name in checkouts if f"/{worktree.name}" in name]
+
+        self.assertEqual(drifted_files(), [])
 
         asked, ok, message = self._lease()
 
         self.assertIsNone(asked)
         self.assertTrue(ok, message)
         self._assert_rebuilt(worktree, head)
+        self.assertEqual(drifted_files(), [], "neither the rebuilt nor the retained checkout is visible")
+        self.assertIn(str(guard / "README.md"), seen(), "the worker still sees its own checkout")
         (retained,) = self._retained()
         self.assertTrue((retained / self.BODY).is_file())
-        names = seen()
-        self.assertIn(str(guard / "README.md"), names, "the worker still sees its own checkout")
-        self.assertEqual([name for name in names if name.startswith(str(worktree))], [])
         # The same launch does see a checkout outside the directory it froze.
         beside = Path(self.tmp.name) / "worktrees-retained"
         beside.mkdir()
