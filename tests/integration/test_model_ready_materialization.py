@@ -1066,6 +1066,7 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
             CREATE SCHEMA external_data;
             CREATE TABLE external_data.real_estate_ingestion_runs AS SELECT
                 'official-run'::text AS run_id, '25119'::text AS dataset_id,
+                'tw_moi_lvr_land_a'::text AS source_id,
                 'government-open-data-license-v1'::text AS license_id,
                 'official-v1'::text AS parser_version, repeat('a', 64)::text AS schema_sha256,
                 ('tw_moi_lvr_land_a:sha256:' || repeat('b', 64))::text AS source_snapshot_id,
@@ -1074,7 +1075,8 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
                 'official-run'::text AS last_seen_run_id, 'sale-1'::text AS transaction_id,
                 'tw_moi_lvr_land_a'::text AS source_id, 'taipei-2026'::text AS authority_partition,
                 'record-1'::text AS source_record_id, 'variant-1'::text AS source_variant_id,
-                2000 AS completion_year, '2026-05-01'::date AS transaction_date,
+                2000 AS completion_year, 1 AS completion_month,
+                '2000-01-01'::date AS completion_date, '2026-05-01'::date AS transaction_date,
                 NULL::boolean AS has_elevator, 'Taipei'::text AS municipality,
                 'Xinyi'::text AS district, 'land-and-building'::text AS transaction_target,
                 10000000::numeric AS total_price_twd, 20::numeric AS land_area_sqm,
