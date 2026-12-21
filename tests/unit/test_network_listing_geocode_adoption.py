@@ -615,7 +615,8 @@ class _RecordingGeocodeClient:
 
 _LIVE_ENV = {
     "ODP_EXTERNAL_PROVIDER_MODE": "live",
-    "ODP_GEOCODE_PROVIDER_URL": "http://geocode.invalid/v1",
+    "ODP_PRODUCTION_PROVIDER_IDS": "geocode.primary_api",
+    "ODP_GEOCODE_PROVIDER_URL": "https://geocode.synthetic.invalid/v1",
     "ODP_GEOCODE_PROVIDER_API_KEY": "live-test-key",
 }
 
@@ -664,6 +665,9 @@ def test_approved_geocode_provider_adapts_primary_geocode_provider() -> None:
         ({**_LIVE_ENV, "ODP_GEOCODE_PROVIDER_API_KEY": ""}, "ODP-GEOCODER-UNCONFIGURED"),
         ({**_LIVE_ENV, "ODP_GEOCODE_PROVIDER_AUTH_STATUS": "revoked"}, "ODP-GEOCODER-UNCONFIGURED"),
         ({**_LIVE_ENV, "ODP_GEOCODE_PROVIDER_URL": ""}, "ODP-GEOCODER-UNCONFIGURED"),
+        ({**_LIVE_ENV, "ODP_GEOCODE_PROVIDER_URL": "http://geocode.synthetic.invalid/v1"},
+         "ODP-GEOCODER-UNCONFIGURED"),
+        ({**_LIVE_ENV, "ODP_PRODUCTION_PROVIDER_IDS": "poi.commercial_api"}, "ODP-GEOCODER-UNCONFIGURED"),
     ],
 )
 def test_approved_geocode_provider_refuses_without_live_source(
@@ -713,3 +717,22 @@ def test_both_operator_network_listing_mounts_inject_approved_geocode_provider(
     assert len(captured) == 2
     for provider in captured:
         assert getattr(provider, "approved_provider_id", None) == "geocode.primary_api"
+
+
+def test_product_geocode_wiring_keeps_the_emgi_consumer_boundary() -> None:
+    """Product consumers reach the provider only through the factory composition."""
+    import json
+
+    policy = json.loads(
+        (Path(__file__).resolve().parents[2]
+         / "delivery_toolchain/governance/emgi-consumer-boundary.json").read_text(encoding="utf-8")
+    )
+    root = Path(__file__).resolve().parents[2]
+    for path in (
+        "apps/api/app/routes/operator.py",
+        "apps/api/app/routes/operator_modules/network_listings.py",
+        "modules/opsboard/application/network_listings.py",
+    ):
+        text = (root / path).read_text(encoding="utf-8")
+        for pattern in policy["forbidden_direct_reference_patterns"]:
+            assert pattern not in text, f"{path} references {pattern}"

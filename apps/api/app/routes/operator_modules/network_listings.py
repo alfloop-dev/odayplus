@@ -197,49 +197,57 @@ def approved_geocode_provider(
     env: Mapping[str, str] | None = None,
     client: Any | None = None,
 ) -> Callable[[str, str], dict[str, Any]]:
-    """Adapt the registered ``geocode.primary_api`` provider for address search.
+    """Adapt the admitted ``geocode.primary_api`` source for address search.
 
-    Only live mode may answer: fixture replay coordinates are test data and are
-    never offered for adoption. A disabled, unconfigured, or failing source
-    raises ``NetworkListingGeocodeUnavailable`` so nothing is saved.
+    Product code never imports the frozen provider packages. The persistence
+    factory's single composition point supplies the original provider types,
+    and the Listing Geo owner's ``admitted_provider()`` applies the original
+    live validation (mode, allowlist, licence, credential, HTTPS endpoint).
+    Fixture replay is never offered for adoption. Any refusal or upstream
+    failure raises ``NetworkListingGeocodeUnavailable`` so nothing is saved.
     """
-    from modules.external_data.connectors.provider_registry import (
-        ExternalProviderConfigError,
-        ExternalProviderMode,
-        external_provider_mode,
-    )
-    from modules.external_data.geo.pipeline import normalize_address
-    from modules.external_data.providers.live import (
-        GEOCODE_ENDPOINT_ENV_VAR,
-        GEOCODE_PROVIDER_ID,
-        ExternalProviderDisabledError,
-        GeocodeProviderError,
-        PrimaryGeocodeProvider,
-    )
+    from types import SimpleNamespace
 
+    from modules.external_data.geo.pipeline import normalize_address
+    from modules.listing.application.native_intake_retrieval_policy import (
+        GEO_PROVIDER_ID,
+        NativeIntakeGeoUnadmitted,
+    )
+    from modules.listing.application.pipeline import NativeIntakeGeoOwner
+    from shared.infrastructure.persistence.factory import native_intake_geo_provider
+
+    adapter = native_intake_geo_provider()
     unconfigured = (
-        f"ODP-GEOCODER-UNCONFIGURED: {GEOCODE_PROVIDER_ID} needs "
-        f"ODP_EXTERNAL_PROVIDER_MODE=live, {GEOCODE_ENDPOINT_ENV_VAR} and a usable "
-        "ODP_GEOCODE_PROVIDER_API_KEY"
+        f"ODP-GEOCODER-UNCONFIGURED: {GEO_PROVIDER_ID} is not admitted; it needs "
+        "ODP_EXTERNAL_PROVIDER_MODE=live, ODP_PRODUCTION_PROVIDER_IDS including it, an HTTPS "
+        f"{adapter.endpoint_env_var} and a usable ODP_GEOCODE_PROVIDER_API_KEY"
     )
 
     def lookup(address: str, correlation_id: str) -> dict[str, Any]:
         source_env = os.environ if env is None else env
-        mode = external_provider_mode(source_env)
-        if mode is not ExternalProviderMode.LIVE:
-            raise NetworkListingGeocodeUnavailable(unconfigured)
-        provider = PrimaryGeocodeProvider(
-            client=client, env=source_env, mode=mode, correlation_id=correlation_id,
+        # The owner only reads its injected adapter and env for admission.
+        owner = NativeIntakeGeoOwner(
+            SimpleNamespace(engine=None, queue=None, geo_provider=adapter), env=source_env,
+        )
+        try:
+            endpoint, _licence_end = owner.admitted_provider()
+        except NativeIntakeGeoUnadmitted as exc:
+            raise NetworkListingGeocodeUnavailable(f"{unconfigured} ({exc})") from exc
+        provider = adapter.provider_type(
+            client=client if client is not None else adapter.client_type(endpoint),
+            env=source_env,
+            mode=adapter.live_mode,
+            retry_budget=0,
+            correlation_id=correlation_id,
         )
         try:
             candidate, _payload = provider.lookup_with_payload(normalize_address(address))
-        except (ExternalProviderDisabledError, ExternalProviderConfigError) as exc:
+        except adapter.config_error as exc:
             raise NetworkListingGeocodeUnavailable(unconfigured) from exc
-        except GeocodeProviderError as exc:
-            if exc.code == "missing_endpoint":
-                raise NetworkListingGeocodeUnavailable(unconfigured) from exc
+        except adapter.provider_error as exc:
+            code = getattr(exc, "code", None) or "provider_error"
             raise NetworkListingGeocodeUnavailable(
-                f"ODP-GEOCODER-UNAVAILABLE: {GEOCODE_PROVIDER_ID} refused or failed ({exc.code})"
+                f"ODP-GEOCODER-UNAVAILABLE: {GEO_PROVIDER_ID} refused or failed ({code})"
             ) from exc
         rows: list[dict[str, Any]] = []
         if candidate is not None and "malformed_provider_response" not in candidate.quality_flags:
@@ -253,9 +261,9 @@ def approved_geocode_provider(
                 "provider_request_id": candidate.provider_request_id,
                 "observed_at": observed.isoformat() if observed is not None else None,
             })
-        return {"results": rows, "upstream": GEOCODE_PROVIDER_ID}
+        return {"results": rows, "upstream": GEO_PROVIDER_ID}
 
-    lookup.approved_provider_id = GEOCODE_PROVIDER_ID  # type: ignore[attr-defined]
+    lookup.approved_provider_id = GEO_PROVIDER_ID  # type: ignore[attr-defined]
     return lookup
 
 
