@@ -847,18 +847,10 @@ def test_ledger_observer_coverage_shares_single_owner_and_hides_restricted_indet
     from uuid import uuid4
 
     from modules.opsboard.audit.application import evidence_general_read as egr
-    from shared.audit import policy as audit_policy
     from shared.audit.integrity import canonical_json, sha256_hex
     from shared.audit.persistence import RetainedEvidence
 
-    assert egr.REQUIRED_FULL_LEDGER_CLASSIFICATION is audit_policy.REQUIRED_FULL_LEDGER_CLASSIFICATION
-    assert egr.CANDIDATE_SCOPE_AXES is audit_policy.LEDGER_CANDIDATE_SCOPE_AXES
-    assert egr.LEDGER_OBSERVER_COVERAGE_KEYS is audit_policy.LEDGER_OBSERVER_COVERAGE_KEYS
-    assert egr.ledger_observer_coverage is audit_policy.ledger_observer_coverage
-    assert egr.ledger_observer_coverage_complete is audit_policy.ledger_observer_coverage_complete
-    assert egr.ledger_observer_coverage_problems is audit_policy.ledger_observer_coverage_problems
-
-    # Shared contract validator accepts valid complete/incomplete payloads and rejects contradictions.
+    # Single-owner contract validator accepts valid complete/incomplete payloads and rejects contradictions.
     valid_complete = {
         "effective_classification": "HIGHLY_RESTRICTED",
         "required_classification": "HIGHLY_RESTRICTED",
@@ -877,8 +869,8 @@ def test_ledger_observer_coverage_shares_single_owner_and_hides_restricted_indet
         "covers_all_candidates": False,
         "complete": False,
     }
-    assert audit_policy.ledger_observer_coverage_contract_problems(valid_complete) == []
-    assert audit_policy.ledger_observer_coverage_contract_problems(valid_incomplete) == []
+    assert egr.ledger_observer_coverage_contract_problems(valid_complete) == []
+    assert egr.ledger_observer_coverage_contract_problems(valid_incomplete) == []
     for bad in (
         None,
         {},
@@ -897,7 +889,7 @@ def test_ledger_observer_coverage_shares_single_owner_and_hides_restricted_indet
         {**valid_complete, "candidate_scope": "restricted"},
         {**valid_complete, "required_classification": "CONFIDENTIAL"},
     ):
-        assert audit_policy.ledger_observer_coverage_contract_problems(bad), bad
+        assert egr.ledger_observer_coverage_contract_problems(bad), bad
 
     parts, record, _receipt, reader = delivered(case, tmp_path)
     _service, delivery, actor, _request, _sink = parts

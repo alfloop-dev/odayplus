@@ -6040,18 +6040,18 @@ def test_canonical_offline_restricted_or_candidate_hidden_export_on_refusal_neve
         env_parts["engine"].close()
 
 
-def test_ledger_observer_coverage_helper_parity() -> None:
+def test_ledger_observer_coverage_helper_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps.api.app.routes import audit as audit_routes
     from modules.opsboard.audit.application import evidence_general_read as egr
-    from shared.audit import policy as audit_policy
 
-    assert bj.REQUIRED_FULL_LEDGER_CLASSIFICATION is audit_policy.REQUIRED_FULL_LEDGER_CLASSIFICATION
-    assert egr.REQUIRED_FULL_LEDGER_CLASSIFICATION is audit_policy.REQUIRED_FULL_LEDGER_CLASSIFICATION
-    assert bj.LEDGER_OBSERVER_COVERAGE_KEYS is audit_policy.LEDGER_OBSERVER_COVERAGE_KEYS
-    assert egr.LEDGER_OBSERVER_COVERAGE_KEYS is audit_policy.LEDGER_OBSERVER_COVERAGE_KEYS
-    assert bj._ledger_observer_coverage_problems is audit_policy.ledger_observer_coverage_problems
-    assert egr.ledger_observer_coverage_problems is audit_policy.ledger_observer_coverage_problems
-    assert bj._ledger_observer_coverage_complete is audit_policy.ledger_observer_coverage_complete
-    assert egr.ledger_observer_coverage_complete is audit_policy.ledger_observer_coverage_complete
+    # Runner must not carry duplicated ledger coverage constants.
+    assert not hasattr(bj, "REQUIRED_FULL_LEDGER_CLASSIFICATION")
+    assert not hasattr(bj, "LEDGER_OBSERVER_COVERAGE_KEYS")
+    # HTTP route validator must bind to the exact single owner in evidence_general_read.
+    assert (
+        audit_routes.ledger_observer_coverage_contract_problems
+        is egr.ledger_observer_coverage_contract_problems
+    )
     valid = {
         "effective_classification": "HIGHLY_RESTRICTED",
         "required_classification": "HIGHLY_RESTRICTED",
@@ -6086,6 +6086,29 @@ def test_ledger_observer_coverage_helper_parity() -> None:
         assert bj._ledger_observer_coverage_problems(sample) == egr.ledger_observer_coverage_problems(
             sample
         ), sample
+
+    # Prove runtime delegation to evidence_general_read for both runner helpers.
+    calls: list[tuple[str, Any, Any]] = []
+    orig_problems = egr.ledger_observer_coverage_problems
+    orig_complete = egr.ledger_observer_coverage_complete
+
+    def spy_problems(coverage: Any, *, label: str = "ledger") -> list[str]:
+        calls.append(("problems", coverage, label))
+        return orig_problems(coverage, label=label)
+
+    def spy_complete(coverage: Any) -> bool:
+        calls.append(("complete", coverage, None))
+        return orig_complete(coverage)
+
+    monkeypatch.setattr(egr, "ledger_observer_coverage_problems", spy_problems)
+    monkeypatch.setattr(egr, "ledger_observer_coverage_complete", spy_complete)
+    assert bj._ledger_observer_coverage_problems(valid, label="probe") == []
+    assert bj._ledger_observer_coverage_complete(valid) is True
+    assert calls == [
+        ("problems", valid, "probe"),
+        ("complete", valid, None),
+        ("problems", valid, "ledger"),
+    ]
 
 
 @pytest.mark.parametrize("probe", ["canonical_403", "cross_404"])

@@ -106,18 +106,6 @@ from uuid import UUID, uuid4
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from shared.audit.policy import (  # noqa: E402
-    LEDGER_OBSERVER_COVERAGE_KEYS as LEDGER_OBSERVER_COVERAGE_KEYS,
-)
-from shared.audit.policy import (  # noqa: E402
-    REQUIRED_FULL_LEDGER_CLASSIFICATION as REQUIRED_FULL_LEDGER_CLASSIFICATION,
-)
-from shared.audit.policy import (  # noqa: E402
-    ledger_observer_coverage_complete as _ledger_observer_coverage_complete,
-)
-from shared.audit.policy import (  # noqa: E402
-    ledger_observer_coverage_problems as _ledger_observer_coverage_problems,
-)
 from shared.identity.invitation_provenance import (  # noqa: E402
     verify_business_invitation_provenance as _verify_business_invitation_provenance,
 )
@@ -3022,6 +3010,26 @@ CANONICAL_EVIDENCE_EXPORT_FIELDS: frozenset[str] = frozenset(
         "expected_document_sha256",
     }
 )
+
+
+def _ledger_observer_coverage_problems(coverage: Any, *, label: str = "ledger") -> list[str]:
+    """Delegate strictly to the single canonical ledger coverage owner."""
+    from modules.opsboard.audit.application.evidence_general_read import (
+        ledger_observer_coverage_problems,
+    )
+
+    return ledger_observer_coverage_problems(coverage, label=label)
+
+
+def _ledger_observer_coverage_complete(coverage: Any) -> bool:
+    """Delegate strictly to the single canonical ledger coverage owner."""
+    from modules.opsboard.audit.application.evidence_general_read import (
+        ledger_observer_coverage_complete,
+    )
+
+    return ledger_observer_coverage_complete(coverage)
+
+
 OPERATOR_EVIDENCE_EXPORT_FIELDS: frozenset[str] = frozenset(
     {
         "dateFrom",

@@ -21,7 +21,10 @@ from modules.opsboard.audit.application.evidence_general_admission import (
 from modules.opsboard.audit.application.evidence_general_preview import (
     GeneralSiteScoreEvidencePreview,
 )
-from modules.opsboard.audit.application.evidence_general_read import GeneralSiteScoreRetainedReader
+from modules.opsboard.audit.application.evidence_general_read import (
+    GeneralSiteScoreRetainedReader,
+    ledger_observer_coverage_contract_problems,
+)
 from modules.opsboard.audit.application.evidence_general_retention import (
     GeneralSiteScoreRetainedExport,
 )
@@ -43,7 +46,6 @@ from shared.audit.persistence import (
     GovernedEvidenceOperation,
     RetainedEvidence,
 )
-from shared.audit.policy import ledger_observer_coverage_contract_problems
 from shared.auth import Principal, Role
 
 try:
