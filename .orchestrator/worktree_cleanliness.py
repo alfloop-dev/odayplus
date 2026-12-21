@@ -267,6 +267,12 @@ def install_protected_body_sparse(
     return None
 
 
+#: The one checkout refusal a lease may answer by rebuilding the checkout
+#: (``drifted_checkout_loss_refusal``): the sparse patterns no longer equal the
+#: domain's, so nothing here can be trusted to keep a body out of the next read.
+SPARSE_PATTERN_DRIFT = "protected_body_not_excluded: sparse patterns differ from the protected body domain"
+
+
 def protected_body_checkout_refusal(
     worktree_path: Path | str,
     *,
@@ -332,7 +338,7 @@ def protected_body_checkout_refusal(
         if patterns is None:
             return "unreadable_metadata: sparse patterns"
         if patterns != list(protected_body_sparse_patterns(prefixes, frozen_paths=frozen_paths)):
-            return "protected_body_not_excluded: sparse patterns differ from the protected body domain"
+            return SPARSE_PATTERN_DRIFT
     for path in sorted(set(indexed) | set(tracked)):
         stages = indexed.get(path, [])
         if not stages:
@@ -368,6 +374,259 @@ def protected_body_checkout_refusal(
         if record and in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
             return f"protected_body_present: {path} is untracked domain content"
     return None
+
+
+_INDEX_DEBUG_LINES = 5  # ctime, mtime, dev+ino, uid+gid, size+flags: ``ls-files --debug``
+_U32 = 1 << 32
+
+
+def _index_entries_with_stat(cwd: Path) -> list[tuple[str, str, str, str, str, dict[str, int]]] | None:
+    """``(tag, mode, object, stage, path, stat)`` for every index entry; None when unreadable.
+
+    The recorded stat data is what Git itself compares ``lstat`` against
+    before it would ever hash a working file.
+    """
+    proc = _git_metadata(cwd, "ls-files", "-z", "-v", "--stage", "--debug")
+    if proc is None or proc.returncode != 0:
+        return None
+    chunks = proc.stdout.split(b"\0")
+    entries: list[tuple[str, str, str, str, str, dict[str, int]]] = []
+    header = chunks[0]
+    for chunk in chunks[1:]:
+        lines = chunk.split(b"\n", _INDEX_DEBUG_LINES)
+        if len(lines) != _INDEX_DEBUG_LINES + 1:
+            return None
+        meta, _, name = header.partition(b"\t")
+        fields = meta.decode("ascii", "replace").split()
+        if len(fields) != 4 or not name:
+            return None
+        stat_data: dict[str, int] = {}
+        try:
+            for line in lines[:_INDEX_DEBUG_LINES]:
+                for item in line.decode("ascii").strip().split("\t"):
+                    key, _, value = item.partition(": ")
+                    if key in {"ctime", "mtime"}:
+                        seconds, _, nanos = value.partition(":")
+                        stat_data[key] = int(seconds)
+                        stat_data[f"{key}_ns"] = int(nanos)
+                    elif key == "flags":
+                        stat_data[key] = int(value, 16)
+                    else:
+                        stat_data[key] = int(value)
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not {"ctime", "mtime", "ino", "uid", "gid", "size"} <= stat_data.keys():
+            return None
+        entries.append((*fields, os.fsdecode(name), stat_data))  # type: ignore[arg-type]
+        header = lines[_INDEX_DEBUG_LINES]
+    if header:
+        return None
+    return entries
+
+
+def _stat_matches_index(metadata: os.stat_result, mode: str, recorded: dict[str, int], index_mtime_ns: int) -> bool:
+    """Whether ``lstat`` alone proves this working file is what the index recorded.
+
+    A racily clean entry (written no earlier than the index itself) is never
+    proven here: Git would have to hash it, and that is a content read.
+    """
+    if mode == "120000":
+        kind_ok = stat.S_ISLNK(metadata.st_mode)
+    else:
+        kind_ok = stat.S_ISREG(metadata.st_mode) and bool(metadata.st_mode & 0o100) == (mode == "100755")
+    if not kind_ok:
+        return False
+    for key, value in (("mtime", metadata.st_mtime_ns), ("ctime", metadata.st_ctime_ns)):
+        if recorded[key] != (value // 1_000_000_000) % _U32:
+            return False
+        # An index written without nanoseconds records 0 for all of them.
+        if recorded[f"{key}_ns"] and recorded[f"{key}_ns"] != value % 1_000_000_000:
+            return False
+    if (
+        recorded["size"] != metadata.st_size % _U32
+        or recorded["ino"] != metadata.st_ino % _U32
+        or recorded["uid"] != metadata.st_uid % _U32
+        or recorded["gid"] != metadata.st_gid % _U32
+    ):
+        return False
+    entry_mtime_ns = recorded["mtime"] * 1_000_000_000 + recorded["mtime_ns"]
+    return entry_mtime_ns < index_mtime_ns
+
+
+def drifted_checkout_loss_refusal(
+    worktree_path: Path | str,
+    branch: str,
+    *,
+    materialized_paths: Iterable[object] | None = None,
+    prefixes: Iterable[str] | None = None,
+    frozen_paths: tuple[str, ...] = (),
+) -> tuple[str | None, str | None]:
+    """Why removing this checkout could lose work, or ``(None, HEAD)`` when it cannot.
+
+    Asked only of a checkout refused with ``SPARSE_PATTERN_DRIFT``: its sparse
+    patterns are no longer the domain's, so status, diff and every other
+    reader that may hash a working file stay off it.  Everything here is
+    metadata -- refs, the index with its recorded ``lstat`` data, tree
+    objects, untracked names -- and the answer is "nothing to lose" only when
+    every question has a positive answer:
+
+    * HEAD is attached to ``branch``, and the branch is exactly the commit
+      last fetched as ``origin/<branch>`` (pushed, nothing local beyond it);
+    * the index is unlocked, fully merged, carries no assume-unchanged entry
+      and records exactly HEAD's tree;
+    * every skip-worktree entry is absent from disk, and every other entry's
+      ``lstat`` equals what the index recorded and is not racily clean.  A
+      mismatch outside the domain is settled the way Git settles it, by
+      hashing that file; a domain body is never opened, so a mismatch there
+      refuses;
+    * every untracked name is a recorded orchestrator seed, or is ignored by
+      rules read from outside the domain.  An untracked domain entry refuses.
+
+    Anything unreadable refuses with the question that could not be answered.
+    """
+    prefixes = _domain_prefixes(prefixes)
+    root = Path(worktree_path)
+
+    def in_domain(path: str) -> bool:
+        return in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths)
+
+    attached = _git_metadata(root, "symbolic-ref", "--quiet", "HEAD")
+    if attached is None or attached.returncode != 0:
+        return "rebuild_refused: HEAD is not attached to a branch", None
+    if attached.stdout.decode("utf-8", "replace").strip() != f"refs/heads/{branch}":
+        return f"rebuild_refused: HEAD is not attached to {branch}", None
+    heads: dict[str, str | None] = {}
+    for label, ref in (("HEAD", "HEAD"), ("branch", f"refs/heads/{branch}"), ("pushed", f"refs/remotes/origin/{branch}")):
+        proc = _git_metadata(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        if proc is None or proc.returncode not in {0, 1}:
+            return f"rebuild_refused: unreadable_metadata: {ref}", None
+        heads[label] = proc.stdout.decode("ascii", "replace").strip() if proc.returncode == 0 else None
+    head = heads["HEAD"]
+    if not head or heads["branch"] != head:
+        return f"rebuild_refused: {branch} does not resolve to HEAD", None
+    if heads["pushed"] is None:
+        return f"rebuild_refused: {branch} at {head} has never been pushed (no origin/{branch})", None
+    if heads["pushed"] != head:
+        return f"rebuild_refused: local {branch} {head} is not the pushed origin/{branch} {heads['pushed']}", None
+
+    index_path = _git_metadata_path(root, "rev-parse", "--git-path", "index")
+    lock_path = _git_metadata_path(root, "rev-parse", "--git-path", "index.lock")
+    if index_path is None or lock_path is None:
+        return "rebuild_refused: unreadable_metadata: index location", None
+    if os.path.lexists(lock_path):
+        return "rebuild_refused: the index is locked by another Git process", None
+    try:
+        index_mtime_ns = index_path.stat().st_mtime_ns
+    except OSError:
+        return "rebuild_refused: unreadable_metadata: index", None
+    indexed = _index_entries_with_stat(root)
+    if indexed is None:
+        return "rebuild_refused: unreadable_metadata: index", None
+    tree = _git_metadata(root, "ls-tree", "-r", "-z", "--full-tree", head)
+    if tree is None or tree.returncode != 0:
+        return "rebuild_refused: unreadable_metadata: HEAD tree", None
+    tracked: dict[str, tuple[str, str]] = {}
+    for record in tree.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition(b"\t")
+        fields = meta.decode("ascii", "replace").split()
+        if len(fields) != 3:
+            return "rebuild_refused: unreadable_metadata: HEAD tree", None
+        tracked[os.fsdecode(name)] = (fields[0], fields[2])
+
+    to_hash: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tag, mode, object_id, stage, path, recorded in indexed:
+        if stage != "0":
+            return f"rebuild_refused: {path} is unmerged in the index", None
+        if tag not in {"H", "S"}:
+            return f"rebuild_refused: {path} carries index flag {tag!r}; its state is not proven by metadata", None
+        if mode == "160000":
+            return f"rebuild_refused: {path} is a submodule; its checkout is not proven by metadata", None
+        if tracked.get(path) != (mode, object_id):
+            return f"rebuild_refused: uncommitted index change at {path}", None
+        seen.add(path)
+        try:
+            metadata = (root / path).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            if tag == "S":
+                continue
+            return f"rebuild_refused: tracked {path} is missing from the checkout", None
+        except OSError:
+            return f"rebuild_refused: unreadable_metadata: worktree {path}", None
+        if tag == "S":
+            return f"rebuild_refused: skip-worktree {path} is present on disk", None
+        if _stat_matches_index(metadata, mode, recorded, index_mtime_ns):
+            continue
+        if in_domain(path):
+            return f"rebuild_refused: protected body {path} cannot be proven unchanged without reading it", None
+        if (
+            mode not in {"100644", "100755"}
+            or not stat.S_ISREG(metadata.st_mode)
+            or bool(metadata.st_mode & 0o100) != (mode == "100755")
+        ):
+            return f"rebuild_refused: {path} changed kind or mode", None
+        if "\n" in path:
+            return f"rebuild_refused: {path!r} cannot be hashed by name", None
+        to_hash.append((path, object_id))
+    if set(tracked) - seen:
+        return f"rebuild_refused: uncommitted removal of {sorted(set(tracked) - seen)[0]}", None
+    if to_hash:
+        try:
+            hashed = subprocess.run(
+                ["git", "hash-object", "--stdin-paths"],
+                cwd=root,
+                input=b"".join(os.fsencode(path) + b"\n" for path, _ in to_hash),
+                capture_output=True,
+                check=False,
+            )
+        except (OSError, ValueError):
+            hashed = None
+        if hashed is None or hashed.returncode != 0:
+            return "rebuild_refused: unreadable_metadata: working files outside the domain", None
+        digests = hashed.stdout.decode("ascii", "replace").split()
+        if len(digests) != len(to_hash):
+            return "rebuild_refused: unreadable_metadata: working files outside the domain", None
+        for (path, object_id), digest in zip(to_hash, digests):
+            if digest != object_id:
+                return f"rebuild_refused: uncommitted change to {path}", None
+
+    # No --exclude-standard: listing opens no ignore file at all, and every
+    # name is listed, so a domain entry inside an untracked directory is seen.
+    others = _git_metadata(root, "ls-files", "-z", "--others")
+    if others is None or others.returncode != 0:
+        return "rebuild_refused: unreadable_metadata: untracked entries", None
+    allowlist = normalize_materialized_paths(materialized_paths)
+    candidates: list[bytes] = []
+    for record in others.stdout.split(b"\0"):
+        if not record:
+            continue
+        path = os.fsdecode(record)
+        if in_domain(path):
+            return f"rebuild_refused: untracked protected-domain entry {path}", None
+        if not is_reusable_dirt_entry("??", path, root, allowlist):
+            candidates.append(record)
+    if candidates:
+        # Ancestors of a name outside the domain lie outside it too, so the
+        # ignore files consulted here are never domain bodies.
+        try:
+            checked = subprocess.run(
+                ["git", "check-ignore", "-z", "--stdin"],
+                cwd=root,
+                input=b"".join(record + b"\0" for record in candidates),
+                capture_output=True,
+                check=False,
+            )
+        except (OSError, ValueError):
+            checked = None
+        if checked is None or checked.returncode not in {0, 1}:
+            return "rebuild_refused: unreadable_metadata: ignore rules", None
+        ignored = set(checked.stdout.split(b"\0"))
+        for record in candidates:
+            if record not in ignored:
+                return f"rebuild_refused: untracked content {os.fsdecode(record)}", None
+    return None, head
 
 
 @dataclass(frozen=True)

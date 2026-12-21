@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -2715,6 +2716,380 @@ class WorktreeAuthorityShapeTests(unittest.TestCase):
                 settings.pop(key, None)
             migration.write_atomically(path, config)
             self.assertEqual(migration.load_object(path)["worker_worktrees"], {"root": "/tmp/leased"})
+
+
+class SparseDriftRebuildTests(unittest.TestCase):
+    """A checkout whose sparse patterns drifted is rebuilt only when nothing in it can be lost.
+
+    Real Git in a temporary repository with an origin; the domain body is a
+    synthetic file under the real ``tests/sources`` prefix.
+    """
+
+    TASK = "DRIFT-001"
+    BRANCH = "task/DRIFT-001"
+    BODY = "tests/sources/synthetic_case.txt"
+    # The standard six patterns, then one that expands the domain again.
+    EXPANDING_PATTERN = "/tests/sources/**"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="sparse-drift-")
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        (root / "gitconfig").write_text(
+            "[user]\n\tname = Test\n\temail = test@example.invalid\n", encoding="utf-8"
+        )
+        env = mock.patch.dict(
+            os.environ, {"GIT_CONFIG_GLOBAL": str(root / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.origin, seed, self.checkout = root / "origin.git", root / "seed", root / "checkout"
+        self._git(root, "init", "--bare", str(self.origin))
+        self._git(root, "init", "-b", "dev", str(seed))
+        (seed / "README.md").write_text("one\n", encoding="utf-8")
+        (seed / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+        (seed / self.BODY).parent.mkdir(parents=True)
+        (seed / self.BODY).write_text("synthetic body\n", encoding="utf-8")
+        self._git(seed, "add", ".")
+        self._git(seed, "commit", "-m", "base")
+        self._git(seed, "remote", "add", "origin", str(self.origin))
+        self._git(seed, "push", "-u", "origin", "dev")
+        self.base = self._out(seed, "rev-parse", "HEAD")
+        self._git(root, "clone", "--branch", "dev", str(self.origin), str(self.checkout))
+        self.state: dict = {}
+        self.logs: list[dict] = []
+
+    @staticmethod
+    def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, check=True)
+
+    def _out(self, cwd: Path, *args: str) -> str:
+        return self._git(cwd, *args).stdout.strip()
+
+    def _config(self) -> dict:
+        root = Path(self.tmp.name)
+        return {
+            "paths": {"status_file": str(root / "ai-status.json"), "activity_log": str(root / "activity.jsonl")},
+            "branch_workflow": {"task_branch_prefix": "task/", "dev_branch": "dev"},
+            "coordination": {
+                "repositories": {
+                    "pantheon": {"repo": None, "local_path": str(self.checkout), "default_branch": "dev"}
+                }
+            },
+            "worker_worktrees": {"root": str(root / "worktrees")},
+        }
+
+    def _lease(self, task_id: str | None = None) -> tuple[str | None, bool, str | None]:
+        """The read-only question, then the real lease, for one task."""
+        task_id = task_id or self.TASK
+        record = {"id": task_id, "owner": "Claude"}
+        config = self._config()
+        Path(config["paths"]["status_file"]).write_text(json.dumps({"tasks": [record]}), encoding="utf-8")
+        request = supervisor.DeliveryRequest(
+            agent_id="claude",
+            provider="claude",
+            delivery_mode="claude",
+            message="wake",
+            task_id=task_id,
+            reason="owned_in_progress_dispatch",
+            metadata={"task": record},
+        )
+        with (
+            mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
+            mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
+        ):
+            asked = worker_workspace.worker_workspace_lease_refusal(config, self.state, request, target_agent="Claude")
+            ok, message = supervisor.prepare_worker_workspace(
+                config, self.state, request, queue_event_id="event", target_agent="Claude", base_cache={}
+            )
+        return asked, ok, message
+
+    def _sparse_file(self, worktree: Path) -> Path:
+        return Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout"))
+
+    def _pushed_task_checkout(self) -> Path:
+        """The task's managed checkout, made by the native lease and pushed."""
+        asked, ok, message = self._lease()
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        worktree = Path(self.state["worker_worktrees"]["leases"][self.TASK]["path"])
+        (worktree / "work.txt").write_text("task work\n", encoding="utf-8")
+        self._git(worktree, "add", "work.txt")
+        self._git(worktree, "commit", "-m", "task work")
+        self._git(worktree, "push", "-u", "origin", self.BRANCH)
+        self.assertFalse(os.path.lexists(worktree / self.BODY))
+        return worktree
+
+    def _drift(self, worktree: Path) -> None:
+        """Append an expanding rule to the standard six and let Git apply it."""
+        sparse = self._sparse_file(worktree)
+        standard = list(worktree_cleanliness.protected_body_sparse_patterns())
+        self.assertEqual(len(standard), 6)
+        self.assertEqual(sparse.read_text(encoding="utf-8").split(), standard)
+        sparse.write_text("\n".join([*standard, self.EXPANDING_PATTERN]) + "\n", encoding="utf-8")
+        self._git(worktree, "sparse-checkout", "reapply")
+        self.assertTrue((worktree / self.BODY).is_file(), "the drifted rule materialized the domain body")
+        # Later Git activity rewrites the index after the files it recorded.
+        time.sleep(0.05)
+        self._git(worktree, "update-index", "--really-refresh")
+        self.assertEqual(
+            worktree_cleanliness.protected_body_checkout_refusal(worktree),
+            worktree_cleanliness.SPARSE_PATTERN_DRIFT,
+        )
+
+    def _assert_rebuilt(self, worktree: Path, head: str) -> None:
+        self.assertEqual(self._out(worktree, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+        self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+        self.assertEqual(self._out(self.checkout, "rev-parse", f"refs/heads/{self.BRANCH}"), head)
+        self.assertEqual(
+            self._sparse_file(worktree).read_text(encoding="utf-8").split(),
+            list(worktree_cleanliness.protected_body_sparse_patterns()),
+        )
+        self.assertFalse(os.path.lexists(worktree / self.BODY))
+        self.assertEqual(self._out(worktree, "ls-files", "-t", "--", self.BODY).split()[0], "S")
+        self.assertIsNone(worktree_cleanliness.protected_body_checkout_refusal(worktree, require_sparse=True))
+        self.assertEqual((worktree / "work.txt").read_text(encoding="utf-8"), "task work\n")
+
+    def _registrations(self, branch: str) -> list[str]:
+        records = worker_workspace._git_worktree_records(self.checkout)
+        return [r["worktree"] for r in records if r.get("branch") == f"refs/heads/{branch}"]
+
+    def _assert_kept(self, worktree: Path, refusal: str, asked: str | None, ok: bool, message: str | None) -> None:
+        """Refused with the concrete reason, by the question and the lease alike, and left as it was."""
+        self.assertIn(worktree_cleanliness.SPARSE_PATTERN_DRIFT, asked or "")
+        self.assertIn(refusal, asked or "")
+        self.assertFalse(ok)
+        self.assertIn(refusal, message or "")
+        self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+        self.assertIn(self.EXPANDING_PATTERN, self._sparse_file(worktree).read_text(encoding="utf-8").split())
+        self.assertEqual((worktree / self.BODY).read_text(encoding="utf-8"), self.body_text)
+        self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
+
+    body_text = "synthetic body\n"
+
+    def test_drifted_rules_refuse_every_reader_and_the_lease_streak_grows(self) -> None:
+        worktree = self._pushed_task_checkout()
+        (worktree / "wip.txt").write_text("unfinished\n", encoding="utf-8")
+        self._drift(worktree)
+        for round_number in (1, 2, 3):
+            asked, ok, message = self._lease()
+            self.assertFalse(ok)
+            self.assertIn(worktree_cleanliness.SPARSE_PATTERN_DRIFT, message or "")
+            (block,) = self.state["worker_worktree_lease_blocks"].values()
+            self.assertEqual(block["count"], round_number)
+            self.assertIn("rebuild_refused: untracked content wip.txt", block["refresh_status"])
+        self.assertEqual((worktree / "wip.txt").read_text(encoding="utf-8"), "unfinished\n")
+
+    def test_clean_pushed_checkout_is_rebuilt_at_the_same_branch_and_commit(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        (worktree / "pkg" / "__pycache__").mkdir(parents=True)
+        (worktree / "pkg" / "__pycache__" / "mod.pyc").write_bytes(b"ignored build output")
+        self._drift(worktree)
+        before = worktree_cleanliness.protected_body_sparse_patterns()
+
+        asked, ok, message = self._lease()
+
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self.assertEqual(Path(self.state["worker_worktrees"]["leases"][self.TASK]["path"]), worktree)
+        self._assert_rebuilt(worktree, head)
+        self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+        rebuilt = [event for event in self.logs if event.get("type") == "worker_worktree_rebuilt"]
+        self.assertEqual([event["message"] for event in rebuilt], [f"rebuilt_at_{head[:12]}"])
+        self.assertEqual(worktree_cleanliness.protected_body_sparse_patterns(), before, "the rule is not relaxed")
+
+    def test_rebuild_proof_never_reads_a_domain_body(self) -> None:
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        commands: list[list[str]] = []
+        stdin: list[bytes] = []
+        opened: list[str] = []
+        real_run, real_open = subprocess.run, open
+
+        def recording_run(args, *a, **kw):
+            commands.append([str(arg) for arg in args])
+            if isinstance(kw.get("input"), (bytes, str)):
+                stdin.append(kw["input"] if isinstance(kw["input"], bytes) else kw["input"].encode())
+            return real_run(args, *a, **kw)
+
+        def recording_open(file, *a, **kw):
+            opened.append(str(file))
+            return real_open(file, *a, **kw)
+
+        with mock.patch("subprocess.run", side_effect=recording_run), mock.patch("builtins.open", side_effect=recording_open):
+            refusal, head = worker_workspace._drift_rebuild_refusal(
+                self.state,
+                worker_workspace._resolve_worker_lease_target(
+                    self._config(),
+                    supervisor.DeliveryRequest(
+                        agent_id="claude", provider="claude", delivery_mode="claude", message="wake",
+                        task_id=self.TASK, reason="owned_in_progress_dispatch",
+                        metadata={"task": {"id": self.TASK}},
+                    ),
+                    worker_workspace.worker_worktree_settings(self._config()),
+                )[0],
+                worktree,
+                [],
+            )
+
+        self.assertIsNone(refusal)
+        self.assertEqual(head, self._out(worktree, "rev-parse", "HEAD"))
+        readers = {"status", "diff", "diff-files", "diff-index", "cat-file", "show", "update-index", "add", "grep"}
+        self.assertEqual([c for c in commands if c[:1] == ["git"] and readers & set(c[1:3])], [])
+        self.assertTrue(all(b"tests/sources" not in data for data in stdin), stdin)
+        self.assertEqual([path for path in opened if "tests/sources" in path], [])
+        self.assertTrue((worktree / self.BODY).is_file(), "the proof itself removes nothing")
+
+    def _refused_case(self, refusal: str, plant) -> None:
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        plant(worktree)
+        asked, ok, message = self._lease()
+        self._assert_kept(worktree, refusal, asked, ok, message)
+
+    def test_unpushed_commit_keeps_the_checkout(self) -> None:
+        def plant(worktree: Path) -> None:
+            (worktree / "later.txt").write_text("later\n", encoding="utf-8")
+            self._git(worktree, "add", "later.txt")
+            self._git(worktree, "commit", "-m", "not pushed")
+            time.sleep(0.05)
+            self._git(worktree, "update-index", "--really-refresh")
+
+        self._refused_case("is not the pushed origin/task/DRIFT-001", plant)
+
+    def test_branch_that_was_never_pushed_keeps_the_checkout(self) -> None:
+        def plant(_worktree: Path) -> None:
+            self._git(self.checkout, "update-ref", "-d", f"refs/remotes/origin/{self.BRANCH}")
+
+        self._refused_case("has never been pushed", plant)
+
+    def test_dirty_tracked_file_keeps_the_checkout(self) -> None:
+        self._refused_case(
+            "uncommitted change to README.md",
+            lambda worktree: (worktree / "README.md").write_text("changed\n", encoding="utf-8"),
+        )
+
+    def test_staged_change_keeps_the_checkout(self) -> None:
+        def plant(worktree: Path) -> None:
+            (worktree / "staged.txt").write_text("staged\n", encoding="utf-8")
+            self._git(worktree, "add", "staged.txt")
+
+        self._refused_case("uncommitted index change at staged.txt", plant)
+
+    def test_untracked_file_keeps_the_checkout(self) -> None:
+        self._refused_case(
+            "untracked content notes.txt",
+            lambda worktree: (worktree / "notes.txt").write_text("mine\n", encoding="utf-8"),
+        )
+
+    def test_untracked_domain_entry_keeps_the_checkout(self) -> None:
+        def plant(worktree: Path) -> None:
+            (worktree / "tests" / "sources" / "extra.txt").write_text("synthetic extra\n", encoding="utf-8")
+
+        self._refused_case("untracked protected-domain entry tests/sources/extra.txt", plant)
+
+    def test_changed_domain_body_is_refused_without_reading_it(self) -> None:
+        def plant(worktree: Path) -> None:
+            with (worktree / self.BODY).open("a", encoding="utf-8") as handle:
+                handle.write("edited\n")
+            self.body_text = "synthetic body\nedited\n"
+
+        self._refused_case(f"protected body {self.BODY} cannot be proven unchanged", plant)
+
+    def test_active_worker_lease_keeps_the_checkout(self) -> None:
+        def plant(worktree: Path) -> None:
+            self.state["workers"] = {"claude-1": {"status": "running", "workspace_path": str(worktree)}}
+
+        self._refused_case("active worker claude-1 holds this checkout", plant)
+
+    def test_locked_index_keeps_the_checkout(self) -> None:
+        def plant(worktree: Path) -> None:
+            Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index.lock")).touch()
+
+        self._refused_case("the index is locked", plant)
+
+    def test_unreadable_index_metadata_keeps_the_checkout(self) -> None:
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        with mock.patch.object(worktree_cleanliness, "_index_entries_with_stat", return_value=None):
+            asked, ok, message = self._lease()
+        self._assert_kept(worktree, "rebuild_refused: unreadable_metadata: index", asked, ok, message)
+
+    def test_failed_recreation_keeps_branch_and_commit_and_no_registration(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        with mock.patch.object(
+            worktree_cleanliness, "install_protected_body_sparse", return_value="sparse_exclusion_failed: injected"
+        ), mock.patch.object(worker_workspace, "install_protected_body_sparse", return_value="sparse_exclusion_failed: injected"):
+            _asked, ok, message = self._lease()
+        self.assertFalse(ok)
+        self.assertIn("rebuild_failed", message or "")
+        self.assertIn(f"{self.BRANCH} kept at {head}", message or "")
+        self.assertEqual(self._out(self.checkout, "rev-parse", f"refs/heads/{self.BRANCH}"), head)
+        self.assertEqual(self._registrations(self.BRANCH), [])
+        self.assertFalse(os.path.lexists(worktree))
+
+        asked, ok, message = self._lease()
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+
+    def test_half_made_registration_from_a_failed_recreation_is_removed(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        real_create = worker_workspace._create_worker_worktree
+
+        def created_then_refused(*args, **kwargs):
+            self.assertTrue(real_create(*args, **kwargs)[0])
+            return False, "injected refusal after registration"
+
+        with mock.patch.object(supervisor, "_create_worker_worktree", side_effect=created_then_refused):
+            _asked, ok, message = self._lease()
+        self.assertFalse(ok)
+        self.assertIn("injected refusal after registration", message or "")
+        self.assertEqual(self._out(self.checkout, "rev-parse", f"refs/heads/{self.BRANCH}"), head)
+        self.assertEqual(self._registrations(self.BRANCH), [])
+        self.assertFalse(os.path.lexists(worktree))
+
+    def test_repeated_dispatch_after_rebuild_keeps_one_lease_and_leaves_other_checkouts_alone(self) -> None:
+        asked, ok, message = self._lease("NORMAL-001")
+        self.assertTrue(ok, message)
+        normal = Path(self.state["worker_worktrees"]["leases"]["NORMAL-001"]["path"])
+        normal_index = Path(self._out(normal, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        normal_before = (
+            self._out(normal, "rev-parse", "HEAD"),
+            self._sparse_file(normal).read_bytes(),
+            normal_index.read_bytes(),
+            (normal / ".git").stat().st_ino,
+        )
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+
+        for _round in range(4):
+            asked, ok, message = self._lease()
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+
+        types = [event.get("type") for event in self.logs]
+        self.assertEqual(types.count("worker_worktree_rebuilt"), 1)
+        self.assertEqual(types.count("worker_worktree_rebuild_refused"), 0)
+        self.assertEqual(sorted(self.state["worker_worktrees"]["leases"]), ["DRIFT-001", "NORMAL-001"])
+        self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+        self._assert_rebuilt(worktree, head)
+        self.assertEqual(
+            (
+                self._out(normal, "rev-parse", "HEAD"),
+                self._sparse_file(normal).read_bytes(),
+                normal_index.read_bytes(),
+                (normal / ".git").stat().st_ino,
+            ),
+            normal_before,
+        )
+        self.assertEqual(self._registrations("task/NORMAL-001"), [str(normal)])
 
 
 if __name__ == "__main__":
