@@ -902,7 +902,10 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                 training_rows=tr_map,
             )
             inv = source.inventory(spec)
-            assert inv.ready is True
+            # Loadable, but the canonical view measures no confidence.
+            assert inv.loadable is True
+            assert inv.ready is False
+            assert inv.quality_measured_row_count == 0
             loaded = source.load(spec, bounds)
             expanded = expand_forecast_horizon_rows(loaded.rows)
             readback._verify_24w_contiguous_windows(loaded.rows, expanded)
