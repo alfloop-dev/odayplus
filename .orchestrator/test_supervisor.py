@@ -13538,6 +13538,55 @@ class WorkerReassignmentTests(unittest.TestCase):
         self.assertEqual(sum(h["to"] == "Orchestrator" for h in board["handoffs"]), handovers)
         return task
 
+    def test_bare_orchestrator_wait_is_not_owned_by_a_later_note(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            config, path, state = self._enter_event_harness(
+                stack, Path(directory), status="blocked", waiting_for="Orchestrator"
+            )
+            noted = self._native("Antigravity", "note", "EVENT-1", "Unrelated engineering update")
+            note = noted["tasks"][0]["note_history"][-1]
+            self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, noted))
+            decided = self._native(
+                "Orchestrator", "note", "EVENT-1", "Only the engineering update was decided",
+                f"--event-id={note['event_id']}", f"--event-version={note['event_version']}",
+            )
+            self.assertEqual((decided["tasks"][0]["status"], decided["tasks"][0]["waiting_for"]),
+                             ("blocked", "Orchestrator"))
+            self.assertIsNone(decided["tasks"][0].get("review_churn_decision_event"))
+            self.assertEqual(self._tick(config, state), [])
+            # The owner explicitly records the original obligation; deciding
+            # that exact native blocker, not an unrelated note, releases it.
+            blocked = self._native("Antigravity", "blocker", "EVENT-1", "Original engineering decision", "Orchestrator")
+            blocker = blocked["blockers"][-1]
+            released = self._native(
+                "Orchestrator", "note", "EVENT-1", "Original obligation resolved",
+                f"--event-id={blocker['event_id']}", f"--event-version={blocker['event_version']}",
+            )
+            self.assertEqual(released["tasks"][0]["status"], "in_progress")
+            self.assertNotIn("waiting_for", released["tasks"][0])
+            self.assertEqual(self._tick(config, state), [("antigravity", "owned_in_progress_dispatch")])
+
+    def test_native_orchestrator_blocker_decision_resolves_only_its_source(self) -> None:
+        for independent in (False, True):
+            with self.subTest(independent=independent), tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                config, path, state = self._enter_event_harness(stack, Path(directory), status="in_progress")
+                blocked = self._native("Antigravity", "blocker", "EVENT-1", "Select repair plan", "Orchestrator")
+                source = blocked["blockers"][-1]
+                if independent:
+                    blocked = self._native("Antigravity", "blocker", "EVENT-1", "Independent signoff", "Human/Ops")
+                decided = self._native(
+                    "Orchestrator", "note", "EVENT-1", "Repair plan selected",
+                    f"--event-id={source['event_id']}", f"--event-version={source['event_version']}",
+                )
+                self.assertEqual(decided["blockers"][0]["status"], "resolved")
+                self.assertFalse(supervisor.reassign_tasks_after_review_churn(config, state, decided))
+                self.assertEqual(self._tick(config, state), [] if independent else [("antigravity", "owned_in_progress_dispatch")])
+                if independent:
+                    self.assertEqual(decided["blockers"][-1]["status"], "open")
+                    self.assertEqual(decided["tasks"][0]["waiting_for"], "Human/Ops")
+                else:
+                    self.assertEqual(decided["tasks"][0]["status"], "in_progress")
+
     def test_first_reopen_with_explicit_wait_is_undispatchable_until_decided(self) -> None:
         for reason in ("review_finding", "stale_review_sha", "control_plane_recovery"):
             for interleave in ("none", "owner_progress", "log_rotation", "history_lost"):

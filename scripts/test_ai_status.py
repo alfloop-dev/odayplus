@@ -3472,17 +3472,45 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
 
     def test_legacy_finalize_provenance_survives_native_log_rotation(self) -> None:
         for keep_lines in (0, 1, 2):
-            with self.subTest(keep_lines=keep_lines), tempfile.TemporaryDirectory() as directory:
-                board, logs = legacy_finalize_receipt()
-                log_file = Path(directory) / "ai-activity-log.jsonl"
-                log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
-                with (
-                    mock.patch.object(ai_status, "LOG_FILE", log_file),
-                    mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
-                    mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep_lines),
-                ):
-                    self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
-                    self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board))
+            for rotations in (("writer",), ("supervisor",), ("writer", "supervisor"), ("supervisor", "writer")):
+                with self.subTest(keep_lines=keep_lines, rotations=rotations), tempfile.TemporaryDirectory() as directory:
+                    board, logs = legacy_finalize_receipt(restored_approval=True)
+                    root = Path(directory)
+                    log_file = root / "ai-activity-log.jsonl"
+                    log_file.write_text("")
+                    config = {"paths": {"activity_log": str(log_file), "activity_log_rotate_bytes": 1}}
+                    with (
+                        mock.patch.object(ai_status, "LOG_FILE", log_file),
+                        mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+                        mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep_lines),
+                        mock.patch.object(ai_status.orchestrator_common, "ROOT", root),
+                    ):
+                        # Each rotator acts on the real active file; writer
+                        # snapshots retain a tail, Supervisor snapshots do not.
+                        for idx, entry in enumerate(logs):
+                            with log_file.open("a") as handle:
+                                handle.write(json.dumps(entry) + "\n")
+                            if rotations[idx % len(rotations)] == "writer":
+                                self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
+                            else:
+                                ai_status.orchestrator_common._rotate_activity_log_if_needed(config, log_file)
+                                log_file.touch()
+                        self.assertEqual(ai_status.load_logs(include_archives=True), logs)
+                        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board))
+                        with (
+                            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                            mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value={
+                                "verified_head": board["tasks"][0]["approved_head"],
+                                "pull_request": {"head_sha": board["tasks"][0]["approved_head"], "merge_commit": "d" * 40},
+                            }),
+                            mock.patch.object(ai_status, "archive_terminal_task_from_state"),
+                            mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                            mock.patch.object(ai_status, "append_log"),
+                        ):
+                            ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
+                        independent = copy.deepcopy(board)
+                        independent["handoffs"].append({"task_id": "REG-002", "from": "Codex", "to": "Human/Ops", "status": "pending", "message": "Independent obligation"})
+                        self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(independent["tasks"][0], state=independent))
 
     def test_designated_human_ops_reviewer_submission_handoff_scope(self) -> None:
         sha = "a" * 40

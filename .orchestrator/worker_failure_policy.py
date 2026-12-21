@@ -2467,7 +2467,18 @@ def _task_has_active_non_worker_waiting_for(
     if not waiting_for:
         return False
     if allow_orchestrator and waiting_for == "Orchestrator":
-        return False
+        board = _board_snapshot_for_task_gates(config, task=task, status=status)
+        task_id = str(task.get("id") or "").strip()
+        decision_ref = _normalized_event_ref(task_id, task.get("review_churn_decision_event"))
+        if isinstance(board, dict) and decision_ref is not None and any(
+            _record_matches_event_ref(record, decision_ref)
+            and runtime_ai_status.canonical_agent_name(record.get(target)) == "Orchestrator"
+            for collection, target in (("blockers", "waiting_for"), ("handoffs", "to"))
+            for record in _dict_entries(board.get(collection))
+        ):
+            return False
+        # A bare explicit wait has no source linking it to the newer event.
+        # It must not be silently adopted by a scheduler-generated handover.
     workers = (
         known_workers
         if known_workers is not None

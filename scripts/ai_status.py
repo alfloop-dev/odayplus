@@ -1741,14 +1741,10 @@ def orchestrator_decision_covers_event(
     legacy_event_id: str = "",
     event_at: str = "",
     decision_event: dict[str, Any] | None = None,
-    reassigned: bool = False,
     reopen_count: int = 0,
 ) -> bool:
-    de_ref = _normalized_task_event_ref(task_id, decision_event) if isinstance(decision_event, dict) else None
     if event_version > 0 and event_id:
         if (event_id, event_version) in coverage.bound_v1_refs:
-            return True
-        if reassigned and de_ref == (task_id, event_id, event_version):
             return True
         return False
     if legacy_event_id and legacy_event_id in coverage.bound_legacy_ids:
@@ -1762,8 +1758,6 @@ def orchestrator_decision_covers_event(
             and _continuation_nonnegative_int(decision_event.get("review_reopen_count")) >= reopen_count
         )
         if presented:
-            if reassigned:
-                return True
             if (
                 decision_event.get("settled_by_event_id")
                 and handed_legacy_id
@@ -1825,7 +1819,6 @@ def _legacy_reopen_event_for_task(
     task_id: str,
     *,
     coverage: OrchestratorDecisionCoverage | None = None,
-    reassigned: bool = False,
 ) -> TaskDecisionEvent | None:
     """The reopen round no versioned event identifies, if one is still unaccounted for.
 
@@ -1870,7 +1863,6 @@ def _legacy_reopen_event_for_task(
                 event_id=de_ref[1],
                 event_version=de_ref[2],
                 decision_event=decision_event,
-                reassigned=reassigned,
                 reopen_count=reopen_count,
             )
         ):
@@ -1971,11 +1963,6 @@ def task_undecided_decision_events(
     decision_event = task.get("review_churn_decision_event")
     if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
         decision_event = {}
-    reassigned = bool(decision_event) and any(
-        orchestrator_common.normalize_agent_id(canonical_agent_name(decision_event.get(role)))
-        != orchestrator_common.normalize_agent_id(canonical_agent_name(task.get(role)))
-        for role in ("owner", "reviewer")
-    )
     reopen_count = orchestrator_common.substantive_review_reopen_count(task)
 
     events: list[TaskDecisionEvent] = []
@@ -2023,7 +2010,7 @@ def task_undecided_decision_events(
 
     if include_legacy_reopen:
         legacy = _legacy_reopen_event_for_task(
-            task, task_id, coverage=coverage, reassigned=reassigned
+            task, task_id, coverage=coverage
         )
         if legacy is not None:
             events.append(legacy)
@@ -2052,7 +2039,6 @@ def task_undecided_decision_events(
             legacy_event_id=event.legacy_id,
             event_at=event.at,
             decision_event=decision_event,
-            reassigned=reassigned,
             reopen_count=reopen_count,
         )
 
@@ -2073,7 +2059,6 @@ def task_undecided_decision_events(
                 legacy_event_id=de_ref[1] if de_ref[2] == 0 else "",
                 event_at=str(decision_event.get("at") or "").strip(),
                 decision_event=decision_event,
-                reassigned=reassigned,
                 reopen_count=reopen_count,
             ):
                 undecided.append(
@@ -2087,7 +2072,7 @@ def task_undecided_decision_events(
                         legacy_id=de_ref[1] if de_ref[2] == 0 else "",
                     )
                 )
-        elif not reassigned:
+        else:
             undecided.append(
                 TaskDecisionEvent(
                     kind="decision_event",
@@ -4017,16 +4002,32 @@ def load_logs(*, strict: bool = False, include_archives: bool = False) -> list[d
         # only a physical suffix/prefix overlap, not equal events within a file:
         # two native writes with identical payloads must remain ambiguous.
         history: list[dict[str, Any]] = []
-        for archive in sorted((LOG_FILE.parent / "archive" / "logs").glob(f"{LOG_FILE.name}-*.gz")):
+        writer_archives = set((LOG_FILE.parent / "archive" / "logs").glob(f"{LOG_FILE.name}-*.gz"))
+        supervisor_archives = set(
+            (LOG_FILE.parent / orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob(f"{LOG_FILE.stem}-*.jsonl.gz")
+        )
+        # The native rotators use different stamp formats/precisions. File
+        # completion order, not filename lexicography or event timestamps,
+        # preserves the append order across interleaved rotations.
+        archives = sorted(writer_archives | supervisor_archives, key=lambda path: path.stat().st_mtime_ns)
+        stamps = [path.stat().st_mtime_ns for path in archives]
+        if len(stamps) != len(set(stamps)):
+            raise ValueError("ambiguous activity archive rotation order")
+        retained_tail = False
+        for archive in archives:
             with gzip.open(archive, "rt", encoding="utf-8") as handle:
                 archived = [json.loads(line) for line in handle if line.strip()]
             if any(not isinstance(entry, dict) for entry in archived):
                 raise ValueError(f"non-object entry in activity archive {archive.name}")
-            overlap = min(len(history), len(archived))
+            overlap = min(len(history), len(archived)) if retained_tail else 0
             while overlap and history[-overlap:] != archived[:overlap]:
                 overlap -= 1
             history.extend(archived[overlap:])
-        overlap = min(len(history), len(logs))
+            # Only the status writer copies a retained suffix into the next
+            # active file. Supervisor moves the whole file, so equal native
+            # writes on opposite sides of that boundary are NOT duplicates.
+            retained_tail = archive in writer_archives
+        overlap = min(len(history), len(logs)) if retained_tail else 0
         while overlap and history[-overlap:] != logs[:overlap]:
             overlap -= 1
         return [*history, *logs[overlap:]]
@@ -4755,6 +4756,10 @@ def maybe_rotate_activity_log(path: Path | None = None) -> Path | None:
         return None
     timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H%MZ")
     archive_path = archive_dir / f"{log_path.name}-{timestamp}.gz"
+    counter = 1
+    while archive_path.exists():
+        archive_path = archive_dir / f"{log_path.name}-{timestamp}-{counter}.gz"
+        counter += 1
     try:
         data = log_path.read_bytes()
     except OSError:
@@ -6607,6 +6612,25 @@ REVIEW_PROVENANCE_FIELDS = frozenset(
         # work may name its successor, and only `assign` itself retires it.
         "handoff_authorization",
         "handoff_authorization_history",
+        # Decisions and one-use continuation receipts are authority, not
+        # assignment configuration. Only their native transactions write them.
+        "review_churn_decision_event",
+        "review_churn_supervisor_decision",
+        "review_churn_reassigned_at_count",
+        "review_churn_last_reassigned_at",
+        "review_churn_previous_owner",
+        "review_churn_epoch_failed_owners",
+        "review_churn_escalated_at",
+        "review_churn_escalated_at_count",
+        "review_reopen_count",
+        "last_review_reopen_at",
+        "last_reopened_reason",
+        "last_reopen_category",
+        "last_reopened_at",
+        "human_continuation_approval",
+        "human_continuation_approval_history",
+        "blocker_provenance",
+        "blocker_provenance_history",
     }
 )
 
@@ -11417,6 +11441,7 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
 
     timestamp = iso_now()
     superseded_audit: dict[str, Any] = {}
+    previous: dict[str, Any] = {}
     if task is None:
         validate_dependency_update(state, task_id, requested_dependencies)
         if archived_task_snapshot(task_id):
@@ -11487,6 +11512,26 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
                 ),
             }
         )
+    # A role difference is not adjudication. Only an explicit Orchestrator
+    # assignment records a decision on the currently handed event, using the
+    # same native note evidence and settlement path as an explicit bound note.
+    if actor == "Orchestrator" and previous and (
+        previous.get("owner") != owner or previous.get("reviewer") != reviewer
+    ):
+        handed_ref = _normalized_task_event_ref(task_id, task.get("review_churn_decision_event"))
+        if handed_ref is not None:
+            history = task.setdefault("note_history", [])
+            if not isinstance(history, list):
+                raise SystemExit("Invalid note_history; refusing to overwrite event evidence")
+            decision = task_command_event(
+                task, timestamp=timestamp, actor=actor, kind="note", message=log_entry["message"],
+                decided_event=_event_ref_to_dict(handed_ref),
+            )
+            history.append(deepcopy(decision))
+            _settle_orchestrator_decision_wait(
+                state, task, event=decision, timestamp=timestamp, actor=actor, bound_ref=handed_ref,
+            )
+            append_log(decision)
     append_log(log_entry)
     if requested_dependencies:
         append_log(
@@ -12085,10 +12130,31 @@ def _settle_orchestrator_decision_wait(
         return False
     task_id = str(task.get("id") or "").strip()
     decision_event = task.get("review_churn_decision_event")
-    if not isinstance(decision_event, dict) or str(decision_event.get("task_id") or "").strip() != task_id:
-        return False
     decision_ref = _normalized_task_event_ref(task_id, decision_event)
-    if decision_ref is None:
+    if decision_ref != bound_ref:
+        # An owner may hand a decision to Orchestrator using the native blocker
+        # command, without a scheduler-generated review-churn envelope. Its
+        # exact version is the authority; never adopt a bare task wait or a
+        # different event's obligation while deciding a new note.
+        native_blockers = [
+            blocker for blocker in _dict_entries(state.get("blockers"))
+            if _record_matches_task_event_ref(blocker, bound_ref)
+            and str(blocker.get("status") or "").lower() != "resolved"
+            and canonical_agent_name(blocker.get("waiting_for")) == "Orchestrator"
+            and not str(blocker.get("kind") or "").strip()
+            and not task_unresolved_human_or_independent_gate_reason(blocker)
+        ]
+        if len(native_blockers) == 1 and bound_ref[2] > 0:
+            source = native_blockers[0]
+            decision_event = build_orchestrator_decision_event(
+                task, TaskDecisionEvent("blocker", bound_ref[1], bound_ref[2],
+                                        str(source.get("created_at") or ""),
+                                        str(source.get("owner") or ""), str(source.get("message") or "")),
+                at=timestamp, wait_origin="native_blocker",
+            )
+            task["review_churn_decision_event"] = decision_event
+            decision_ref = bound_ref
+    if not isinstance(decision_event, dict) or decision_ref is None:
         return False
 
     was_waiting_orch = canonical_agent_name(task.get("waiting_for")) == "Orchestrator"
@@ -12118,7 +12184,7 @@ def _settle_orchestrator_decision_wait(
             and canonical_agent_name(handoff.get("to")) == "Orchestrator"
             and _record_matches_task_event_ref(handoff, decision_ref)
         ]
-        if not (was_waiting_orch or matching_blockers or matching_handoffs):
+        if not (matching_blockers or matching_handoffs):
             return False
 
         resolution_ref = f"orchestrator_decision_note:{event['event_id']}:v{event['event_version']}"

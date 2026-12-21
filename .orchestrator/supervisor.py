@@ -4131,6 +4131,7 @@ def normalize_task_assignment_integrity(
         new_waiting_for=new_waiting_for,
         handoff_to=new_owner if new_owner != owner else new_reviewer,
         handoff_from=owner if new_owner != owner else reviewer,
+        status_snapshot=status,
     ):
         return False
     write_activity_log(
@@ -4619,6 +4620,15 @@ def normalize_mainline_task_assignment(
 ) -> bool:
     if task_is_sidecar(task):
         return False
+    if status_snapshot is None:
+        status_snapshot = load_status(config)
+    # Selection and persistence must judge the same task revision. Never load
+    # a newer board at commit time and submit a replacement chosen on this one.
+    if not isinstance(status_snapshot, dict) or not any(
+        record == task for record in status_snapshot.get("tasks", [])
+        if isinstance(record, dict)
+    ):
+        return False
     settings = worker_reassignment_settings(config)
     task_id = str(task.get("id") or "").strip()
     if not task_id:
@@ -4736,7 +4746,7 @@ def normalize_mainline_task_assignment(
         handoff_to=handoff_target,
         handoff_from=handoff_source,
         resolve_open_blockers=reopen_blocked,
-        status_snapshot=status_snapshot if reopen_blocked else None,
+        status_snapshot=status_snapshot,
     ):
         return False
     write_activity_log(
