@@ -7,6 +7,7 @@ import contextlib
 import glob
 import hashlib
 import os
+import secrets
 import re
 import shutil
 import stat
@@ -656,20 +657,70 @@ def _registration_identity(path: Path) -> tuple[object, ...] | None:
     return (record, *((item.st_dev, item.st_ino, item.st_ctime_ns) for item in files))
 
 
-def _discard_new_worktree(repo_root: Path, path: Path, made: tuple[object, ...] | None) -> str | None:
-    """Remove the checkout this attempt registered as ``made``; why something is still there.
+class _NewRegistration:
+    """The registration one ``_create_worker_worktree`` call makes, known before Git makes it.
+
+    Git writes the lock reason (``nonce``) into the record right after creating
+    it, before the checkout's own link file, and keeps it until this call
+    takes the record's identity (``made``) and unlocks it.  Whenever a stop
+    lands, one of the two names the registration as this call's.
+    """
+
+    def __init__(self) -> None:
+        self.nonce = f"orchestrator-creating-{os.getpid()}-{secrets.token_hex(16)}"
+        self.made: tuple[object, ...] | None = None
+
+    def holds(self, repo_root: Path, path: Path, records: list[dict[str, str]]) -> bool:
+        if self.made is not None:
+            return _registration_identity(path) == self.made
+        try:
+            return any(
+                record.get("locked") == self.nonce and Path(record["worktree"]).resolve() == path.resolve()
+                for record in records
+                if record.get("worktree")
+            )
+        except (OSError, RuntimeError):
+            return False
+
+
+def _run_git_letting_it_undo(command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run Git; if this process is stopped meanwhile, Git gets to undo its own half-made work.
+
+    ``subprocess.run`` kills the child outright when the caller is interrupted
+    (a supervisor's SIGTERM handler raises ``SystemExit``).  ``git worktree
+    add`` removes a registration it had not finished making when it is
+    terminated, but not when it is killed, so it is terminated and waited for.
+    """
+    with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            stdout, stderr = process.communicate()
+        except BaseException:
+            process.terminate()
+            try:
+                process.wait(timeout=30)
+            except BaseException:
+                process.kill()
+                raise
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def _discard_new_worktree(repo_root: Path, path: Path, mine: _NewRegistration | None) -> str | None:
+    """Remove the checkout this attempt registered (``mine``); why something is still there.
 
     Anything else at ``path`` belongs to whoever put it there and is left untouched.
     """
     if not os.path.lexists(path) and not _worktree_registered_at(repo_root, path):
         return None
-    if _known_worktree_records(repo_root) is None:
+    records = _known_worktree_records(repo_root)
+    if records is None:
         return "the registered worktrees cannot be read; anything at the path is left untouched"
-    if made is None or _registration_identity(path) != made:
+    if mine is None or not mine.holds(repo_root, path, records):
         return f"{path} is held by something this attempt did not create, left untouched"
     try:
+        # Twice forced: a registration still locked with this attempt's own nonce goes too.
         proc = subprocess.run(
-            ["git", "worktree", "remove", "--force", str(path)],
+            ["git", "worktree", "remove", "--force", "--force", str(path)],
             cwd=repo_root,
             capture_output=True,
             text=True,
@@ -692,7 +743,7 @@ def _create_worker_worktree(
     *,
     protected_paths: Iterable[str] = (),
     frozen_base: str | None = None,
-    registered: list[tuple[object, ...] | None] | None = None,
+    registered: list[_NewRegistration] | None = None,
     expected_head: str | None = None,
 ) -> tuple[bool, str | None]:
     """Create a registered task worktree from an immutable base commit.
@@ -701,8 +752,9 @@ def _create_worker_worktree(
     to ``git clone``: a clone has its own common-dir and turns one registry
     repository into a second, competing source authority.
 
-    ``registered`` receives the identity of the registration this call made,
-    as soon as Git made it, whatever becomes of the call afterwards.
+    ``registered`` receives what names the registration this call makes
+    before Git is even asked to make it, so whatever becomes of the call
+    afterwards -- a supervisor stop included -- the caller can tell it apart.
     ``expected_head`` pins an existing branch to that exact commit.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -718,28 +770,32 @@ def _create_worker_worktree(
     if plan.refusal:
         return False, plan.refusal
     expected_sha, protected = plan.expected_sha, plan.protected
-    made: tuple[object, ...] | None = None
+    mine = _NewRegistration()
+    if registered is not None:
+        registered.append(mine)
 
     def _abandon(reason: str) -> tuple[bool, str]:
         # Nothing here is anyone's work yet: no lease has handed it out.
-        leftover = _discard_new_worktree(repo_root, path, made)
+        leftover = _discard_new_worktree(repo_root, path, mine)
         left = f"; the new registration could not be removed: {leftover}" if leftover else ""
         return False, f"Refusing worker worktree {path} for {branch}: {reason}{left}"
 
+    add, rest = list(plan.command[:3]), list(plan.command[3:])
     try:
-        proc = subprocess.run(
-            list(plan.command),
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = _run_git_letting_it_undo([*add, "--lock", "--reason", mine.nonce, *rest], repo_root)
         if proc.returncode != 0:
+            # Git removes a registration it failed to finish on its way out.
             details = (proc.stderr or proc.stdout or "").strip()
             return False, f"Failed to create worker worktree {path} for {branch}: {details}"
-        made = _registration_identity(path)
-        if registered is not None:
-            registered.append(made)
+        mine.made = _registration_identity(path)
+        if mine.made is None:
+            return _abandon("the new registration's link files cannot be read")
+        unlocked = _git_output(repo_root, "worktree", "unlock", str(path))[0]
+        records = _known_worktree_records(repo_root)
+        if unlocked != 0 or records is None or any(
+            "locked" in record and Path(record.get("worktree") or "/").resolve() == path.resolve() for record in records
+        ):
+            return _abandon("the new registration could not be unlocked")
 
         ref_rc, attached = _git_output(path, "symbolic-ref", "--quiet", "HEAD")
         if ref_rc != 0 or attached != f"refs/heads/{branch}":
@@ -3402,15 +3458,9 @@ def _drift_rebuild_refusal(
     records = _known_worktree_records(target.repo_root)
     if records is None:
         return DriftedCheckoutProof("rebuild_refused: the registered worktrees cannot be read")
-    # An interrupted move may have renamed the checkout before Git rewrote its record.
-    registered_as = {path, *((home,) if aside and _recorded_location(path) == home else ())}
-    for record in records:
-        if record.get("worktree") and Path(record["worktree"]).resolve() in registered_as:
-            if "locked" in record:
-                return DriftedCheckoutProof("rebuild_refused: the checkout registration is locked")
-            break
-    else:
-        return DriftedCheckoutProof("rebuild_refused: the checkout is not a registered worktree")
+    refusal = _sole_registration_refusal(target.repo_root, path, home, target.branch, records)
+    if refusal:
+        return DriftedCheckoutProof(f"rebuild_refused: {refusal}")
     active = {status.lower() for status in active_worker_statuses(config)}
     for worker_id, worker in (state.get("workers") or {}).items():
         if not isinstance(worker, dict):
@@ -3506,7 +3556,8 @@ def _interrupted_rebuild_checkout(target: WorkerLeaseTarget) -> Path | None:
     for candidate in candidates:
         if candidate.is_symlink() or not candidate.is_dir():
             continue
-        if _attached_branch(candidate) == target.branch:
+        # Only this repository's: a clone at such a name is somebody else's.
+        if _attached_branch(candidate) == target.branch and shares_git_common_dir(target.repo_root, candidate):
             return candidate
     return None
 
@@ -3520,6 +3571,56 @@ def _recorded_location(checkout: Path) -> Path | None:
         return Path((Path(admin) / "gitdir").read_text(encoding="utf-8").strip()).parent
     except (OSError, ValueError):
         return None
+
+
+def _sole_registration_refusal(
+    repo_root: Path, checkout: Path, home: Path, branch: str, records: list[dict[str, str]]
+) -> str | None:
+    """Why ``checkout`` is not this repository's one registration at its place, the only one holding ``branch``.
+
+    ``shares_git_common_dir`` alone decides the repository, as for every
+    reused checkout: a clone holding the same branch at the same commit is
+    not this repository's.  Exactly one of Git's records names ``checkout``
+    or ``home`` -- ``home`` stays in Git's record of a checkout a stopped
+    move renamed before Git rewrote it -- and the checkout's own link file
+    leads to that record.  No other record holds ``branch``, and that one is
+    not locked.  Metadata only.
+    """
+    if not shares_git_common_dir(repo_root, checkout):
+        return f"{checkout} is not a worktree of this repository"
+    try:
+        recorded = _recorded_location(checkout)
+        recorded = recorded.resolve() if recorded is not None else None
+        places = {checkout.resolve(), home.resolve()}
+        mine = [record for record in records if record.get("worktree") and Path(record["worktree"]).resolve() in places]
+    except (OSError, RuntimeError, ValueError):
+        return f"the registration of {checkout} cannot be resolved"
+    if recorded is None:
+        return f"{checkout} has no readable link to a registration"
+    if len(mine) != 1:
+        return f"{len(mine)} registrations name {checkout} or {home}"
+    if Path(mine[0]["worktree"]).resolve() != recorded:
+        return f"{checkout} links to the registration of {recorded}, not of {mine[0]['worktree']}"
+    for record in records:
+        if record is not mine[0] and _worktree_record_branch(record) == branch:
+            return f"{branch} is checked out at {record.get('worktree')}, left untouched"
+    if "locked" in mine[0]:
+        return "the checkout registration is locked"
+    return None
+
+
+def _head_state(checkout: Path) -> str:
+    """What ``checkout``'s HEAD is now, as Git reads it back."""
+    commit = _git_commit_oid(checkout, "HEAD")
+    if not commit:
+        return "with an unreadable HEAD"
+    attached = _attached_branch(checkout)
+    return f"attached to {attached} at {commit}" if attached else f"detached at {commit}"
+
+
+def _branch_state(repo_root: Path, branch: str, head: str) -> str:
+    tip = _git_commit_oid(repo_root, f"refs/heads/{branch}")
+    return f"{branch} kept at {head}" if tip == head else f"{branch} is now at {tip or 'no commit'}"
 
 
 def _drift_rebuild_preflight(
@@ -3609,35 +3710,43 @@ def _move_registered_worktree(repo_root: Path, source: Path, destination: Path) 
     return error
 
 
-def _reattach_refusal(repo_root: Path, checkout: Path, branch: str, head: str) -> str | None:
+def _reattach_refusal(repo_root: Path, checkout: Path, home: Path, branch: str, head: str) -> str | None:
     """Attach the detached ``checkout`` to ``branch`` again only where that is proven safe; else why not.
 
     Its index and files are ``head``'s, so it may hold the branch again only
-    while the branch is exactly ``head`` and no other checkout holds it.  The
+    while it is still detached at ``head``, the branch is exactly ``head``
+    and ``checkout`` is this repository's one registration
+    (``_sole_registration_refusal``) with no other holding the branch.  The
     answer is judged again once it is attached; a branch that moved in
-    between leaves it detached at ``head`` once more.
+    between leaves it detached at ``head`` once more, and whatever Git then
+    reads back is what the refusal reports.
     """
 
     def why_not() -> str | None:
         records = _known_worktree_records(repo_root)
         if records is None:
             return "the registered worktrees cannot be read"
-        for record in records:
-            if _worktree_record_branch(record) == branch and Path(record.get("worktree") or "/").resolve() != checkout:
-                return f"{branch} is checked out at {record.get('worktree')}, left untouched"
+        refusal = _sole_registration_refusal(repo_root, checkout, home, branch, records)
+        if refusal:
+            return refusal
         tip = _git_commit_oid(repo_root, f"refs/heads/{branch}")
         return None if tip == head else f"{branch} is now at {tip or 'no commit'}"
 
+    state = _head_state(checkout)
+    if state != f"detached at {head}":
+        return f"the old checkout is {state}, not detached at {head}"
     refusal = why_not()
     if refusal:
         return refusal
     _git_output(checkout, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
     refusal = why_not() or (
-        None if _attached_branch(checkout) == branch and _git_commit_oid(checkout, "HEAD") == head
-        else f"{branch} could not be attached at {head}"
+        None if _head_state(checkout) == f"attached to {branch} at {head}" else f"{branch} could not be attached at {head}"
     )
     if refusal:
         _git_output(checkout, "update-ref", "--no-deref", "HEAD", head)
+        state = _head_state(checkout)
+        if state != f"detached at {head}":
+            refusal += f"; it could not be detached again and is {state}"
     return refusal
 
 
@@ -3670,7 +3779,7 @@ def _rebuild_drifted_worker_worktree(
     repo_root, home, branch, head = target.repo_root, target.worktree_path, target.branch, proof.head
     path = worktree_path.resolve()
     retained = path if path != home else _retained_worktree_path(home)
-    registered: list[tuple[object, ...] | None] = []
+    registered: list[_NewRegistration] = []
 
     def _replacement_error() -> str | None:
         if path != home and _recorded_location(path) == home:
@@ -3706,32 +3815,56 @@ def _rebuild_drifted_worker_worktree(
         return None
 
     def _put_back(error: str) -> str:
+        """Undo this attempt as far as what Git reads back allows, and say where everything is."""
+        failed = f"rebuild_failed: {error}"
         if not os.path.lexists(retained):
-            return f"rebuild_failed: {error}; {branch} kept at {head}; the old checkout is still at {home}"
-        if _attached_branch(retained) is not None:  # never detached: nothing was created
-            moved = _move_registered_worktree(repo_root, retained, home)
-            where = f"is at {retained}, attached, and could not be moved back: {moved}" if moved else "is back in place"
-            return f"rebuild_failed: {error}; {branch} kept at {head}; the old checkout {where}"
+            # Never moved aside, or moved back by the failed move itself.
+            return (
+                f"{failed}; {_branch_state(repo_root, branch, head)}; "
+                f"the old checkout is still at {home}, {_head_state(home)}"
+            )
+        if _attached_branch(retained) is not None:
+            # Never detached, so nothing was created; it goes back only as
+            # exactly what was moved aside, still the branch's one checkout.
+            records = _known_worktree_records(repo_root)
+            refusal = (
+                "the registered worktrees cannot be read" if records is None
+                else _sole_registration_refusal(repo_root, retained, home, branch, records)
+            )
+            if not refusal and _head_state(retained) != f"attached to {branch} at {head}":
+                refusal = f"it is not {branch} at {head}"
+            if not refusal and _git_commit_oid(repo_root, f"refs/heads/{branch}") != head:
+                refusal = _branch_state(repo_root, branch, head)
+            moved = refusal or _move_registered_worktree(repo_root, retained, home)
+            if moved:
+                return (
+                    f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is at {retained}, "
+                    f"{_head_state(retained)}, and could not be moved back: {moved}"
+                )
+            return f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is back in place"
         stuck = _discard_new_worktree(repo_root, home, registered[0] if registered else None)
         if stuck:
             return (
-                f"rebuild_failed: {error}; the old checkout is at {retained}, detached at {head}, "
+                f"{failed}; the old checkout is at {retained}, {_head_state(retained)}, "
                 f"and could not be moved back: {stuck}"
             )
         # Attached first, where it is: a stop before the move back leaves what the next round finishes.
-        unattached = _reattach_refusal(repo_root, retained, branch, head)
-        moved = _move_registered_worktree(repo_root, retained, home)
+        unattached = _reattach_refusal(repo_root, retained, home, branch, head)
+        # It goes back only as Git reads it now: at ``head``, attached or not.
+        state = _head_state(retained)
+        moved = (
+            _move_registered_worktree(repo_root, retained, home)
+            if state in {f"detached at {head}", f"attached to {branch} at {head}"}
+            else f"it is not at {head}"
+        )
+        where = f"at {retained}, {_head_state(retained)}, and could not be moved back: {moved}" if moved else (
+            f"back at {home}, {_head_state(home)}"
+        )
         if unattached:
-            where = f"at {retained}, detached at {head}, could not be moved back: {moved}" if moved else (
-                f"back at {home}, detached at {head}"
-            )
-            return f"rebuild_failed: {error}; {unattached}; the old checkout is {where}"
+            return f"{failed}; {unattached}; the old checkout is {where}"
         if moved:
-            return (
-                f"rebuild_failed: {error}; {branch} kept at {head}; "
-                f"the old checkout is at {retained}, attached, and could not be moved back: {moved}"
-            )
-        return f"rebuild_failed: {error}; {branch} kept at {head}; the old checkout is back in place"
+            return f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is {where}"
+        return f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is back in place"
 
     try:
         error = _replacement_error()

@@ -501,32 +501,94 @@ def _seed_entry_proven(
     return False
 
 
+def _rule_file_refusal(path: Path, protected_name) -> str | None:
+    """Why Git may not open the ignore rules at ``path``; None when it may.
+
+    Absent, or a regular file of its own: no symlink, no second hard link,
+    and no trailing part of its real path a name ``protected_name`` refuses,
+    whichever checkout it lies in.  ``lstat`` only.
+    """
+    try:
+        real = path.parent.resolve() / path.name
+        metadata = real.lstat()
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError, ValueError):
+        return "its metadata cannot be read"
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        return "it is not a regular file of its own"
+    parts = real.parts[1:]
+    if any(protected_name("/".join(parts[index:])) for index in range(len(parts))):
+        return "it names protected content"
+    return None
+
+
+def _exclude_sources(root: Path, protected_name) -> tuple[str | None, Path | None]:
+    """``(refusal, excludes file)``: the rule files Git reads besides every ``.gitignore``, judged.
+
+    The repository's ``info/exclude`` and ``core.excludesFile`` (or its XDG
+    default) pass ``_rule_file_refusal`` before Git may open either, and the
+    excludes file judged is the one handed to Git by exact path.
+    """
+    # Not ``--path-format=absolute``: that resolves a symlink, and the link itself is what is judged.
+    exclude = _git_metadata(root, "rev-parse", "--git-path", "info/exclude")
+    configured = _git_metadata(root, "config", "--type=path", "--get", "core.excludesFile")
+    if exclude is None or exclude.returncode != 0 or configured is None or configured.returncode not in {0, 1}:
+        return "rebuild_refused: unreadable_metadata: exclude sources", None
+    sources = [Path(os.path.abspath(root / os.fsdecode(exclude.stdout).strip()))]
+    if configured.returncode == 0:
+        sources.append(Path(os.fsdecode(configured.stdout).strip()))
+    elif os.environ.get("XDG_CONFIG_HOME"):
+        sources.append(Path(os.environ["XDG_CONFIG_HOME"]) / "git" / "ignore")
+    elif os.environ.get("HOME"):
+        sources.append(Path(os.environ["HOME"]) / ".config" / "git" / "ignore")
+    for source in sources:
+        if not source.is_absolute():
+            return f"rebuild_refused: exclude rules {source} cannot be located", None
+        why = _rule_file_refusal(source, protected_name)
+        if why:
+            return f"rebuild_refused: exclude rules {source} may not be read: {why}", None
+    return None, (sources[1] if len(sources) > 1 else None)
+
+
 def _ignored_untracked_entries(
     root: Path,
     paths: Iterable[str],
     tracked: Iterable[str],
-    unreadable_rules,
+    protected_name,
 ) -> tuple[str | None, dict[str, str]]:
     """``(refusal, {path: the ignored entry it lies in})`` for untracked ``paths``.
 
     Git's own answer (``check-ignore``), asked one directory level at a time
     from the top, so a directory Git ignores is one answer for everything in
-    it and the ignore files inside it are never opened.  Before Git may open
-    the ``.gitignore`` of a directory, ``unreadable_rules`` judges that name;
-    one that may not be read refuses the whole question.
+    it and the ignore files inside it are never opened.  Every rule file Git
+    may open -- the ``.gitignore`` of each directory asked about, tracked or
+    not, and the repository's and the user's exclude files -- first passes
+    ``_rule_file_refusal``; one that does not refuses the whole question.
     """
     tracked = set(tracked)
     pending = sorted(set(paths))
     found: dict[str, str] = {}
+    if not pending:
+        return None, found
+    refusal, excludes_file = _exclude_sources(root, protected_name)
+    if refusal:
+        return refusal, {}
     depth = 0
     while pending:
         depth += 1
         level = sorted({"/".join(path.split("/")[:depth]) for path in pending})
         for directory in sorted({name.rpartition("/")[0] for name in level}):
             rules = f"{directory}/.gitignore" if directory else ".gitignore"
-            if (rules in tracked or os.path.lexists(root / rules)) and unreadable_rules(rules):
-                return f"rebuild_refused: ignore rules {rules} may not be read", {}
-        proc = _git_metadata_input(root, b"\0".join(os.fsencode(name) for name in level) + b"\0")
+            why = "it names protected content" if protected_name(rules) else None
+            if not why and os.path.lexists(root / rules) and not is_safe_context_destination(root, rules):
+                why = "it is not a regular file of its own"
+            why = why or _rule_file_refusal(root.resolve() / rules, protected_name)
+            if why:
+                return f"rebuild_refused: ignore rules {rules} may not be read: {why}", {}
+        proc = _git_metadata_input(
+            root, b"\0".join(os.fsencode(name) for name in level) + b"\0", excludes_file
+        )
         if proc is None or proc.returncode not in {0, 1}:
             return "rebuild_refused: unreadable_metadata: ignore rules", {}
         ignored = {os.fsdecode(name) for name in proc.stdout.split(b"\0") if name}
@@ -541,11 +603,21 @@ def _ignored_untracked_entries(
     return None, found
 
 
-def _git_metadata_input(cwd: Path, names: bytes) -> subprocess.CompletedProcess[bytes] | None:
-    """Which of these NUL-separated names Git ignores; it opens ignore files only, never the names."""
+def _git_metadata_input(
+    cwd: Path, names: bytes, excludes_file: Path | None
+) -> subprocess.CompletedProcess[bytes] | None:
+    """Which of these NUL-separated names Git ignores; it opens ignore files only, never the names.
+
+    ``excludes_file`` is the one ``_exclude_sources`` judged, or None for none at all.
+    """
+    pinned = str(excludes_file) if excludes_file is not None else os.devnull
     try:
         return subprocess.run(
-            ["git", "check-ignore", "--no-index", "--stdin", "-z"], cwd=cwd, input=names, capture_output=True, check=False
+            ["git", "-c", f"core.excludesFile={pinned}", "check-ignore", "--no-index", "--stdin", "-z"],
+            cwd=cwd,
+            input=names,
+            capture_output=True,
+            check=False,
         )
     except (OSError, ValueError):
         return None
@@ -704,9 +776,7 @@ def drifted_checkout_loss_refusal(
         root,
         [path for path in untracked if path not in written],
         tracked,
-        lambda rules: in_domain(rules)
-        or bool(protected_path_conflict(rules, protected_paths))
-        or (os.path.lexists(root / rules) and rules not in tracked and not is_safe_context_destination(root, rules)),
+        lambda name: in_domain(name) or bool(protected_path_conflict(name, protected_paths)),
     )
     if refusal:
         return DriftedCheckoutProof(refusal)
@@ -1221,6 +1291,40 @@ def _registered_worktrees(cwd: Path) -> list[Path]:
     return roots
 
 
+def _relocated_checkouts(directories: Iterable[Path], common_dir: Path) -> list[Path]:
+    """Every directory directly in ``directories`` whose ``.git`` link leads into ``common_dir``'s worktrees.
+
+    Only the link file is read, never anything else of the checkout.  A link
+    that cannot be read refuses the launch rather than leave a checkout out.
+    A shared top-level directory (``_UNSHADOWABLE``) is never a managed one
+    and is not searched.
+    """
+    registrations = common_dir / "worktrees"
+    found: list[Path] = []
+    for directory in sorted(set(directories) - _UNSHADOWABLE):
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise ProtectedExecutionUnavailable(f"{directory} cannot be listed: {error}") from None
+        for entry in entries:
+            link = Path(entry.path) / ".git"
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                if not stat.S_ISREG(link.lstat().st_mode):
+                    continue
+                kind, _, admin = link.read_text(encoding="utf-8").strip().partition(": ")
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except (OSError, UnicodeDecodeError) as error:
+                raise ProtectedExecutionUnavailable(f"{link} cannot be read: {error}") from None
+            if kind == "gitdir" and Path(admin).resolve().parent == registrations:
+                found.append(Path(entry.path).resolve())
+    return found
+
+
 def _shadow_operation(directory: Path) -> tuple:
     """Freeze which entries ``directory`` has; existing entries keep their access."""
     children: list[tuple[str, str, str | None]] = []
@@ -1272,6 +1376,7 @@ def plan_protected_execution(
         except (OSError, RuntimeError):
             raise ProtectedExecutionUnavailable(f"alias root {item} cannot be resolved") from None
     roots: list[Path] = [workspace]
+    vacated: list[Path] = []
     for root in [*_registered_worktrees(workspace), *aliases]:
         try:
             resolved = Path(root).resolve()
@@ -1279,10 +1384,20 @@ def plan_protected_execution(
             raise ProtectedExecutionUnavailable(f"registered root {root} cannot be resolved") from None
         if resolved not in roots and resolved.is_dir():
             roots.append(resolved)
+        elif not os.path.lexists(resolved):
+            vacated.append(resolved)
 
     common_dir = _git_metadata_path(workspace, "rev-parse", "--git-common-dir")
     if common_dir is None:
         raise ProtectedExecutionUnavailable("workspace Git common directory cannot be resolved")
+    if vacated:
+        # A checkout renamed before Git rewrote its record (a stopped ``git
+        # worktree move``) is listed only where it was.  Its own link file
+        # still leads into this repository, so it is found beside the place it
+        # left, or beside this workspace, and covered like any other checkout.
+        for found in _relocated_checkouts({workspace.parent, *(path.parent for path in vacated)}, common_dir):
+            if found not in roots:
+                roots.append(found)
     required = (workspace, *aliases)
     if runner_root is not None:
         try:

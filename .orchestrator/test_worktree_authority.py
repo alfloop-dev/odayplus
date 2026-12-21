@@ -1822,7 +1822,16 @@ class ProtectedWorktreeLifecycleTests(unittest.TestCase):
             commands.append(list(args))
             return real_run(args, *a, **kw)
 
-        with mock.patch("subprocess.run", side_effect=recording_run):
+        real_add = worker_workspace._run_git_letting_it_undo
+
+        def recording_add(command, cwd):
+            commands.append(list(command))
+            return real_add(command, cwd)
+
+        with (
+            mock.patch("subprocess.run", side_effect=recording_run),
+            mock.patch.object(worker_workspace, "_run_git_letting_it_undo", side_effect=recording_add),
+        ):
             ok, error = supervisor._create_worker_worktree(
                 self.repo, worktree, "task/PROT-NEW-001", self.base, protected_paths=PROTECTED
             )
@@ -4071,6 +4080,293 @@ class SparseDriftRebuildTests(unittest.TestCase):
             self._assert_kept(
                 worktree, "rebuild_refused: ignore rules .gitignore may not be read", asked, ok, message
             )
+
+    # --- round 6: who made a registration, what the rollback reads back, -----
+    # --- which repository a checkout is of, and which rules Git opens -------
+
+    def _stopped_lease(self, patcher) -> None:
+        """One lease under the supervisor's own SIGTERM handler, stopped where ``patcher`` sends it."""
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        try:
+            supervisor.install_termination_logging(self._config())
+            with patcher, mock.patch.object(supervisor, "console_log"), self.assertRaises(SystemExit) as stopped:
+                self._lease()
+        finally:
+            for number, handler in handlers.items():
+                signal.signal(number, handler)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+
+    def test_supervisor_stopped_once_git_registered_the_new_checkout_recovers_next_round(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("signal handlers belong to the main thread")
+        real_add, real_identity = worker_workspace._run_git_letting_it_undo, worker_workspace._registration_identity
+
+        def stopped_when_git_returned(command, cwd):
+            done = real_add(command, cwd)
+            os.kill(os.getpid(), signal.SIGTERM)  # the handler raises before the identity is taken
+            return done
+
+        def stopped_while_reading_the_identity(path):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return real_identity(path)
+
+        windows = {
+            "git returned": mock.patch.object(
+                worker_workspace, "_run_git_letting_it_undo", side_effect=stopped_when_git_returned
+            ),
+            "identity being read": mock.patch.object(
+                worker_workspace, "_registration_identity", side_effect=stopped_while_reading_the_identity
+            ),
+        }
+        for window, patcher in windows.items():
+            with self.subTest(window):
+                self.setUp()
+                worktree = self._pushed_task_checkout()
+                head = self._out(worktree, "rev-parse", "HEAD")
+                self._drift(worktree)
+                index, files = self._index(worktree), self._hashes(worktree)
+                registered_by_git = []
+                real_records = worker_workspace._known_worktree_records
+
+                def records(repo_root, seen=registered_by_git, real_records=real_records):
+                    found = real_records(repo_root)
+                    seen.extend(r for r in found or () if str(r.get("locked", "")).startswith("orchestrator-creating-"))
+                    return found
+
+                with mock.patch.object(worker_workspace, "_known_worktree_records", side_effect=records):
+                    self._stopped_lease(patcher)
+                self.assertTrue(registered_by_git, "the stop came after Git had registered the new checkout")
+                self.assertEqual(self._rebuilds(), 0)
+                # No half-made registration: the old checkout is back, attached, whole.
+                self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+                self.assertNotIn("locked", self._out(self.checkout, "worktree", "list", "--porcelain"))
+                self.assertEqual(self._retained(), [])
+                self.assertEqual(self._out(worktree, "symbolic-ref", "HEAD"), f"refs/heads/{self.BRANCH}")
+                self.assertEqual(self._out(worktree, "rev-parse", "HEAD"), head)
+                self.assertEqual((self._index(worktree), self._hashes(worktree)), (index, files))
+                self._assert_recovered(worktree, head, index)
+
+    def test_registration_locked_by_another_attempt_is_never_taken_for_this_one(self) -> None:
+        path = Path(self.tmp.name) / "worktrees" / "pantheon" / "new-003"
+        self._git(self.checkout, "worktree", "add", "--lock", "--reason", "orchestrator-creating-1-other", str(path), "-b", "task/NEW-003", self.base)
+        records = worker_workspace._git_worktree_records(self.checkout)
+        self.assertIn(
+            "held by something this attempt did not create",
+            worker_workspace._discard_new_worktree(self.checkout, path, worker_workspace._NewRegistration()) or "",
+        )
+        self.assertFalse(worker_workspace._NewRegistration().holds(self.checkout, path, records))
+        self.assertEqual(self._registrations("task/NEW-003"), [str(path)])
+
+    def _scripted_git(self, script):
+        """Every Git command runs, except that ``script(args)`` may answer one in its place."""
+        real_run = subprocess.run
+
+        def run(args, *a, **kw):
+            answer = script(list(args)) if isinstance(args, (list, tuple)) else None
+            return answer if answer is not None else real_run(args, *a, **kw)
+
+        return mock.patch("subprocess.run", side_effect=run)
+
+    def test_old_checkout_goes_back_only_as_git_reads_it_back(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        index, ref = self._index(worktree), f"refs/heads/{self.BRANCH}"
+        later = self._out(self.checkout, "commit-tree", f"{self.base}^{{tree}}", "-p", head, "-m", "someone else's")
+        detach = ["git", "update-ref", "--no-deref", "HEAD", head]
+
+        with self.subTest("never detached, and the branch moved meanwhile"):
+
+            def moved_instead_of_detached(args):
+                if args == detach:
+                    self._git(self.checkout, "update-ref", ref, later)
+                    return subprocess.CompletedProcess(args, 1, "", "injected")
+                return None
+
+            with self._scripted_git(moved_instead_of_detached):
+                _asked, ok, message = self._lease()
+            self.assertFalse(ok)
+            (retained,) = self._retained()
+            self.assertIn(f"the old checkout could not be detached at {head}", message or "")
+            self.assertIn(
+                f"the old checkout is at {retained}, attached to {self.BRANCH} at {later}, and could not be moved back",
+                message or "",
+            )
+            self.assertIn(f"{self.BRANCH} is now at {later}", message or "")
+            self.assertNotIn("back in place", message or "")
+            self.assertNotIn(f"kept at {head}", message or "")
+            self.assertEqual(self._registrations(self.BRANCH), [str(retained)])
+            self.assertFalse(os.path.lexists(worktree))
+            self.assertEqual(self._index(retained), index)
+            self.assertEqual((retained / self.BODY).read_text(encoding="utf-8"), self.body_text)
+            # As a person would: the branch back, the checkout back.
+            self._git(self.checkout, "update-ref", ref, head)
+            self._git(self.checkout, "worktree", "move", str(retained), str(worktree))
+
+        with self.subTest("reattached, then the branch moved, and the detach back failed"):
+            calls: list[int] = []
+            attached: list[int] = []
+            real_run = subprocess.run
+
+            def moved_once_attached(args):
+                if attached == [1]:  # the first Git command after the attach
+                    attached.append(2)
+                    real_run(["git", "update-ref", ref, later], cwd=self.checkout, check=True)
+                if args == ["git", "symbolic-ref", "HEAD", ref]:
+                    attached.append(1)
+                if args == detach:
+                    calls.append(1)
+                    if len(calls) == 2:
+                        return subprocess.CompletedProcess(args, 1, "", "injected")
+                return None
+
+            with self._scripted_git(moved_once_attached), self._raced_creation(lambda: None, after=True):
+                _asked, ok, message = self._lease()
+            self.assertFalse(ok)
+            (retained,) = self._retained()
+            self.assertIn(
+                f"{self.BRANCH} is now at {later}; it could not be detached again and is attached to {self.BRANCH} at {later}",
+                message or "",
+            )
+            self.assertIn(
+                f"the old checkout is at {retained}, attached to {self.BRANCH} at {later}, "
+                f"and could not be moved back: it is not at {head}",
+                message or "",
+            )
+            self.assertNotIn(f"detached at {head}", message or "")
+            self.assertNotIn("back in place", message or "")
+            self.assertEqual(self._registrations(self.BRANCH), [str(retained)])
+            self.assertFalse(os.path.lexists(worktree))
+            self.assertEqual(self._index(retained), index)
+
+    def test_clone_beside_the_checkout_is_never_taken_for_it(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        clone = worktree.with_name(f"{worktree.name}.retained_20261221T000000000000Z")
+        self._git(Path(self.tmp.name), "clone", "--branch", self.BRANCH, str(self.origin), str(clone))
+        self.assertEqual(self._out(clone, "rev-parse", "HEAD"), head)
+        self.assertEqual(self._out(clone, "symbolic-ref", "--short", "HEAD"), self.BRANCH)
+        before = self._hashes(clone)
+        records = worker_workspace._git_worktree_records(self.checkout)
+        self.assertEqual(
+            worker_workspace._sole_registration_refusal(self.checkout, clone, worktree, self.BRANCH, records),
+            f"{clone} is not a worktree of this repository",
+        )
+
+        asked, ok, message = self._lease()
+
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+        self.assertEqual(self._hashes(clone), before)
+        self.assertEqual(self._out(clone, "symbolic-ref", "--short", "HEAD"), self.BRANCH)
+        self.assertEqual(self._rebuilds(), 1)
+        self.assertNotIn(str(clone), [r["worktree"] for r in worker_workspace._git_worktree_records(self.checkout)])
+
+    def test_branch_registered_twice_refuses_before_anything_moves(self) -> None:
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                self.setUp()
+                theirs = Path(self.tmp.name) / "their-checkout"
+                worktree = self._pushed_task_checkout()
+                self._drift(worktree)
+                aside = self._interrupted(worktree, recorded=recorded)
+                # A second checkout holding the same branch, made the way Git cannot refuse.
+                self._git(self.checkout, "worktree", "add", "--detach", str(theirs), self.base)
+                self._git(theirs, "symbolic-ref", "HEAD", f"refs/heads/{self.BRANCH}")
+                before = (self._out(self.checkout, "worktree", "list", "--porcelain"), self._hashes(aside), self._index(aside))
+                asked, ok, message = self._lease()
+                refusal = f"rebuild_refused: {self.BRANCH} is checked out at {theirs}, left untouched"
+                self.assertIn(refusal, asked or "")
+                self.assertFalse(ok)
+                self.assertIn(refusal, message or "")
+                self.assertEqual(self._rebuilds(), 0)
+                self.assertEqual(self._retained(), [aside])
+                self.assertFalse(os.path.lexists(worktree))
+                self.assertEqual(
+                    (self._out(self.checkout, "worktree", "list", "--porcelain"), self._hashes(aside), self._index(aside)),
+                    before,
+                )
+                self.assertEqual(self._out(aside, "symbolic-ref", "--short", "HEAD"), self.BRANCH)
+
+    def test_protected_launch_hides_a_checkout_git_still_records_where_it_was(self) -> None:
+        _asked, ok, message = self._lease("GUARD-004")
+        self.assertTrue(ok, message)
+        guard = Path(self.state["worker_worktrees"]["leases"]["GUARD-004"]["path"])
+        worktree = self._pushed_task_checkout()
+        self._drift(worktree)
+        aside = self._interrupted(worktree, recorded=False)
+        self.assertNotIn(str(aside), [r["worktree"] for r in worker_workspace._git_worktree_records(self.checkout)])
+
+        plan = worktree_cleanliness.plan_protected_execution(guard, [self.BODY])
+        self.assertIn(("hide", aside), plan.operations)
+        # Launched while Git still records the checkout where it was.
+        seen = self._protected_worker(guard)
+        self.assertEqual([name for name in seen() if aside.name in name], [])
+        self.assertIn(str(guard / "README.md"), seen())
+
+    def test_every_rule_file_git_would_open_is_judged_first(self) -> None:
+        worktree = self._pushed_task_checkout()
+        (worktree / "pkg" / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+        # Linked before Git records it, so the index's stat data matches the file.
+        elsewhere = Path(self.tmp.name) / "second-name-of-the-rules"
+        os.link(worktree / "pkg" / ".gitignore", elsewhere)
+        self._git(worktree, "add", "pkg/.gitignore")
+        self._git(worktree, "commit", "-m", "nested rules")
+        self._git(worktree, "push", "origin", self.BRANCH)
+        (worktree / "pkg" / "__pycache__").mkdir()
+        (worktree / "pkg" / "__pycache__" / "mod.pyc").write_bytes(b"synthetic")
+        self._drift(worktree)
+        exclude = Path(self._out(self.checkout, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+
+        with self.subTest("a tracked .gitignore with a second hard link"):
+            asked, ok, message = self._lease()
+            self._assert_kept(
+                worktree,
+                "rebuild_refused: ignore rules pkg/.gitignore may not be read: it is not a regular file of its own",
+                asked,
+                ok,
+                message,
+            )
+        # Unlinking changes the file's ctime: a fresh copy, recorded again, as a person would.
+        elsewhere.unlink()
+        rules = (worktree / "pkg" / ".gitignore").read_bytes()
+        (worktree / "pkg" / ".gitignore").unlink()
+        (worktree / "pkg" / ".gitignore").write_bytes(rules)
+        self._git(worktree, "update-index", "--really-refresh")
+
+        cases = {
+            "info/exclude as a symlink to a domain body": (
+                lambda: (exclude.unlink(missing_ok=True), exclude.symlink_to(worktree / self.BODY)),
+                f"rebuild_refused: exclude rules {exclude} may not be read: it is not a regular file of its own",
+                lambda: exclude.unlink(),
+            ),
+            "core.excludesFile naming a domain body": (
+                lambda: self._git(self.checkout, "config", "core.excludesFile", str(worktree / self.BODY)),
+                f"rebuild_refused: exclude rules {worktree / self.BODY} may not be read: it names protected content",
+                lambda: self._git(self.checkout, "config", "--unset", "core.excludesFile"),
+            ),
+        }
+        for name, (plant, refusal, clear) in cases.items():
+            with self.subTest(name):
+                plant()
+                asked, ok, message = self._lease()
+                self._assert_kept(worktree, refusal, asked, ok, message)
+                clear()
+
+        with self.subTest("ordinary exclude rules still count"):
+            exclude.write_text("scratch/\n", encoding="utf-8")
+            (worktree / "scratch").mkdir()
+            (worktree / "scratch" / "local.dat").write_bytes(b"only copy")
+            asked, ok, message = self._lease()
+            self.assertIsNone(asked)
+            self.assertTrue(ok, message)
+            (retained,) = self._retained()
+            (event,) = [e for e in self.logs if e.get("type") == "worker_worktree_rebuilt"]
+            self.assertEqual(event["retained_ignored"].get("scratch"), 1)
+            self.assertEqual((retained / "scratch" / "local.dat").read_bytes(), b"only copy")
 
 
 if __name__ == "__main__":
