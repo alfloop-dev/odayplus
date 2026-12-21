@@ -178,15 +178,18 @@ jobs:
   # largest run alone, and `rest` runs every other selected path with those
   # files ignored, so together they select exactly what the former single
   # `pytest -m "not requires_live_env" .orchestrator delivery_toolchain scripts
-  # tests/tooling infra tests/e2e/test_acceptance_coverage.py` step did.
+  # tests/tooling infra tests/e2e/test_acceptance_coverage.py
+  # tests/e2e/test_live_business_journeys.py
+  # tests/e2e/test_live_journey_evidence_coverage.py` step did.
   # tests/tooling/test_ci_orchestrator_parallel.py proves no file is repeated
   # or omitted and that a failed, cancelled or skipped shard fails the check.
   #
   # Allocation follows measured per-file time of the former single selection
   # (local JUnit, same marker filter, 1262s in total): test_ai_status,
-  # test_worker_failure_policy, test_supervisor, test_watch_events and
-  # test_dispatch_policy run alone; `orchestrator-other` runs the rest of
-  # `.orchestrator`; `tooling` runs `tests/tooling`; `rest` runs
+  # test_worker_failure_policy, test_supervisor, test_watch_events,
+  # test_dispatch_policy, test_live_business_journeys and
+  # test_live_journey_evidence_coverage run alone; `orchestrator-other` runs the
+  # rest of `.orchestrator`; `tooling` runs `tests/tooling`; `rest` runs
   # `delivery_toolchain`, the rest of `scripts`, `infra` and
   # `tests/e2e/test_acceptance_coverage.py` plus the repository-wide governance
   # checks.
@@ -229,6 +232,10 @@ jobs:
             tests: >-
               --ignore=scripts/test_ai_status.py
               delivery_toolchain scripts infra tests/e2e/test_acceptance_coverage.py
+          - shard: live-business-journeys
+            tests: tests/e2e/test_live_business_journeys.py
+          - shard: live-journey-evidence-coverage
+            tests: tests/e2e/test_live_journey_evidence_coverage.py
     env:
       ODP_FROZEN_REVIEW_PATH: ${{ needs.freeze-policy.outputs.path }}
     steps:
@@ -459,9 +466,11 @@ jobs:
       # ephemeral staging Terraform/harness tests. They must run here: the `product`
       # job is skipped for development_tooling scope, so a tooling/infra-only change
       # would otherwise land on dev with these tests never run. The pure
-      # receipt-module unit file tests/e2e/test_acceptance_coverage.py exercises
-      # delivery_toolchain/e2e, which that same scope admits, so it is owned here
-      # too; product-lint-unit ignores the exact file so it runs once.
+      # receipt-module unit file tests/e2e/test_acceptance_coverage.py and the
+      # two offline journey runner suites tests/e2e/test_live_business_journeys.py
+      # and tests/e2e/test_live_journey_evidence_coverage.py exercise
+      # delivery_toolchain/e2e, which that same scope admits, so they are owned
+      # here too; product-lint-unit ignores those exact files so each runs once.
       # `test_supervisor.py` isolates `PANTHEON_STATUS_ROOT` / `ORCH_STATUS_ROOT`
       # to a fresh temp directory before importing `ai_status`. In the former
       # monolithic pytest run, an alphabetically earlier `.orchestrator` test
@@ -790,8 +799,8 @@ jobs:
       # Delivery-tooling tests have one owner: the unconditional
       # orchestrator-shard runs above, reported by the required orchestrator
       # check. Exclude that same directory and the exact
-      # receipt-module file it also owns, so product changes do not execute the
-      # identical tooling cases a second time.
+      # receipt-module and offline journey runner files it also owns, so product
+      # changes do not execute the identical tooling cases a second time.
       # tests/security has one owner too: the required product-security job,
       # whose `make security` runs `pytest tests/security` with no marker
       # filter, a superset of this lane's selection there. Executing it here as
@@ -804,7 +813,7 @@ jobs:
           ODP_TEST_LANE: unit
           ODP_TEST_PART: ${{ matrix.part }}
           ODP_TEST_RECEIPT: ${{ runner.temp }}/receipt.json
-        run: uv run pytest -m "not requires_live_env and not performance" --ignore=tests/tooling --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py tests modules apps shared models -n auto
+        run: uv run pytest -m "not requires_live_env and not performance" --ignore=tests/tooling --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py --ignore=tests/e2e/test_live_business_journeys.py --ignore=tests/e2e/test_live_journey_evidence_coverage.py tests modules apps shared models -n auto
 
       - name: Record unit coverage and timings
         if: matrix.part != 'lint'
