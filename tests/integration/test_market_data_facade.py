@@ -11,6 +11,8 @@ Acceptance Criteria:
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 from dataclasses import fields, replace
 from typing import Any
 
@@ -32,11 +34,15 @@ from modules.external_data.infrastructure.data_platform_client import (
     _DOMAIN_SUPPORT_FIELDS,
     DataPlatformClient,
     DataPlatformClientError,
+    DataPlatformConnectionError,
     DataPlatformDocumentNotFoundError,
     DataPlatformIntegrityError,
     DataPlatformTenantConflictError,
     DataPlatformValidationError,
     InMemoryDataPlatformTransport,
+)
+from modules.external_data.infrastructure.published_product_store import (
+    PublishedProductStoreTransport,
 )
 from packages.oday_data_contracts_client.models import (
     EMGIPlatformFoundationConfig,
@@ -757,6 +763,210 @@ def test_client_works_with_custom_transport_protocol(sample_site_context_payload
     ctx = custom_client.get_site_market_context("site-taipei-001", period_grain=PeriodGrain.MONTHLY, period_key="2026-08")
     assert isinstance(ctx, SiteMarketContext)
     assert ctx.identity.site_id == "site-taipei-001"
+
+
+# ---------------------------------------------------------------------------
+# Durable publication store (platform DurableProductPublisher layout)
+# ---------------------------------------------------------------------------
+
+_SMC = "emgi.site-market-context.v1"
+
+
+def _publish(
+    root: Any,
+    doc: dict[str, Any],
+    *,
+    version: int = 1,
+    status: str = "active",
+    tenant_id: str | None = "tenant-alpha",
+    snapshot_id: str = "snap-2026-08-a",
+    logical_key: str = "site-taipei-001:2026-08",
+    raw: bytes | None = None,
+    entries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Write one version the way the platform writer lays it out on disk."""
+    store = root / "published_products"
+    body = raw if raw is not None else json.dumps(doc, sort_keys=True).encode("utf-8")
+    sha = hashlib.sha256(body).hexdigest()
+    doc_path = store / "documents" / _SMC / logical_key.replace(":", "_") / f"v{version}" / f"{sha}.json"
+    doc_path.parent.mkdir(parents=True, exist_ok=True)
+    doc_path.write_bytes(body)
+    entry = {
+        "contract_id": _SMC,
+        "logical_key": logical_key,
+        "document_id": doc.get("document_id", "doc"),
+        "version": version,
+        "snapshot_id": snapshot_id,
+        "lineage_id": f"lineage-{snapshot_id}",
+        "document_sha256": sha,
+        "document_size_bytes": len(body),
+        # The writer records an absolute URI of its own host.
+        "document_uri": f"file:///writer-host/var/object_store/published_products/documents/"
+        f"{doc_path.relative_to(store / 'documents').as_posix()}",
+        "manifest_id": f"manifest-{version}",
+        "manifest_digest": "0" * 64,
+        "manifest_uri": "file:///writer-host/manifest.json",
+        "component_count": 0,
+        "published_at": "2026-08-14T00:00:00Z",
+        "period_key": "2026-08",
+        "tenant_id": tenant_id,
+        "status": status,
+    }
+    index_path = store / "index" / f"{_SMC}.json"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    versions = entries if entries is not None else []
+    versions.append(entry)
+    index_path.write_text(json.dumps({"contract_id": _SMC, "versions": versions}), encoding="utf-8")
+    return entry
+
+
+def _store_facade(root: Any) -> MarketDataFacade:
+    # A fresh transport and client per call: nothing survives in process memory.
+    return MarketDataFacade(
+        client=DataPlatformClient(transport=PublishedProductStoreTransport(root)),
+        enforce_auth=True,
+    )
+
+
+def _read_site_context(root: Any, principal: Principal) -> SiteMarketContext:
+    return _store_facade(root).get_site_market_context(
+        "site-taipei-001",
+        period_grain=PeriodGrain.MONTHLY,
+        period_key="2026-08",
+        tenant_id="tenant-alpha",
+        principal=principal,
+    )
+
+
+def test_published_store_reads_back_same_release_after_restart(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    entry = _publish(tmp_path, sample_site_context_payload)
+
+    first = _read_site_context(tmp_path, expansion_principal)
+    restarted = _read_site_context(tmp_path, expansion_principal)
+
+    assert first == restarted
+    assert restarted.identity.site_id == "site-taipei-001"
+    served = PublishedProductStoreTransport(tmp_path).active_entries(_SMC)
+    assert [(e["snapshot_id"], e["version"], e["document_sha256"]) for e in served] == [
+        (entry["snapshot_id"], 1, entry["document_sha256"])
+    ]
+    doc = PublishedProductStoreTransport(tmp_path).fetch_document(
+        _SMC, params={"site_id": "site-taipei-001", "tenant_id": "tenant-alpha"}
+    )
+    assert doc is not None
+    assert hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest() == entry[
+        "document_sha256"
+    ]
+
+
+def test_published_store_serves_only_the_active_version(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    old = copy.deepcopy(sample_site_context_payload)
+    old["document_id"] = "smc-doc-old"
+    entries: list[dict[str, Any]] = []
+    _publish(tmp_path, old, status="superseded", snapshot_id="snap-old", entries=entries)
+    _publish(tmp_path, sample_site_context_payload, version=2, entries=entries)
+
+    served = PublishedProductStoreTransport(tmp_path).active_entries(_SMC)
+    assert [(e["version"], e["snapshot_id"]) for e in served] == [(2, "snap-2026-08-a")]
+    assert _read_site_context(tmp_path, expansion_principal).identity.site_id == "site-taipei-001"
+
+
+@pytest.mark.parametrize("status", ["retracted", "suspended", "superseded"])
+def test_published_store_rejects_withdrawn_or_expired_versions(
+    tmp_path, sample_site_context_payload, expansion_principal, status
+):
+    _publish(tmp_path, sample_site_context_payload, status=status)
+    with pytest.raises(MarketDataNotFoundError):
+        _read_site_context(tmp_path, expansion_principal)
+
+
+def test_published_store_rejects_wrong_tenant(
+    tmp_path, sample_site_context_payload, expansion_principal, foreign_tenant_principal
+):
+    _publish(tmp_path, sample_site_context_payload)
+    with pytest.raises(MarketDataAuthorizationError):
+        _read_site_context(tmp_path, foreign_tenant_principal)
+
+    mislabelled = tmp_path / "mislabelled"
+    _publish(mislabelled, sample_site_context_payload, tenant_id="tenant-beta")
+    with pytest.raises(DataPlatformTenantConflictError):
+        PublishedProductStoreTransport(mislabelled).fetch_document(
+            _SMC, params={"site_id": "site-taipei-001"}
+        )
+
+
+def test_published_store_rejects_wrong_contract_version(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    doc = copy.deepcopy(sample_site_context_payload)
+    doc["contract_version"] = "emgi.site-market-context.v2"
+    _publish(tmp_path, doc)
+    with pytest.raises((MarketDataValidationError, MarketDataFacadeError)):
+        _read_site_context(tmp_path, expansion_principal)
+
+
+def test_published_store_rejects_corrupted_bytes(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    entry = _publish(tmp_path, sample_site_context_payload)
+    store = tmp_path / "published_products" / "documents"
+    doc_path = store / entry["document_uri"].split("/published_products/documents/", 1)[1]
+    doc_path.write_bytes(doc_path.read_bytes().replace(b"tenant-alpha", b"tenant-alphA"))
+
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+    with pytest.raises(MarketDataFacadeError):
+        _read_site_context(tmp_path, expansion_principal)
+
+
+def test_published_store_rejects_missing_bytes_and_unsafe_uri(
+    tmp_path, sample_site_context_payload
+):
+    entry = _publish(tmp_path, sample_site_context_payload)
+    escaped = dict(entry, document_uri="file:///x/published_products/documents/../../etc/passwd")
+    index_path = tmp_path / "published_products" / "index" / f"{_SMC}.json"
+    index_path.write_text(json.dumps({"contract_id": _SMC, "versions": [escaped]}))
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+
+    missing = dict(entry, document_uri=entry["document_uri"].replace(".json", "-gone.json"))
+    index_path.write_text(json.dumps({"contract_id": _SMC, "versions": [missing]}))
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+
+
+def test_published_store_rejects_ambiguous_or_corrupt_ledger(
+    tmp_path, sample_site_context_payload
+):
+    entries: list[dict[str, Any]] = []
+    _publish(tmp_path, sample_site_context_payload, entries=entries)
+    _publish(tmp_path, sample_site_context_payload, version=2, entries=entries)
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+
+    index_path = tmp_path / "published_products" / "index" / f"{_SMC}.json"
+    index_path.write_text("{not json")
+    with pytest.raises(DataPlatformIntegrityError):
+        PublishedProductStoreTransport(tmp_path).query_records(_SMC)
+
+
+def test_published_store_unreachable_is_a_transport_failure(tmp_path, expansion_principal):
+    with pytest.raises(DataPlatformConnectionError):
+        PublishedProductStoreTransport(tmp_path / "unmounted").fetch_document(_SMC)
+    with pytest.raises(MarketDataFacadeError):
+        _read_site_context(tmp_path / "unmounted", expansion_principal)
+
+
+def test_published_store_binding_comes_from_platform_publish_env(tmp_path):
+    assert PublishedProductStoreTransport.from_environment({}) is None
+    bound = PublishedProductStoreTransport.from_environment(
+        {"ODAY_PUBLISHED_PRODUCTS_ROOT": str(tmp_path), "ODAY_PUBLISHED_PRODUCTS_PREFIX": "/p/"}
+    )
+    assert bound is not None and bound.store_dir == tmp_path / "p"
 
 
 # ===========================================================================

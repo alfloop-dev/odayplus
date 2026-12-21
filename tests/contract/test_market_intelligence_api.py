@@ -1933,6 +1933,87 @@ def test_production_create_app_gates_only_market_intelligence_without_binding(
         bundle.engine.close()
 
 
+def test_production_create_app_reads_platform_publication_store_across_restart(
+    monkeypatch: Any,
+    tmp_path: Path,
+    sample_site_context_payload: dict[str, Any],
+) -> None:
+    """The publish-store binding serves the released document after a rebuild."""
+
+    import hashlib
+
+    from apps.api.oday_api.main import create_app
+    from shared.infrastructure.persistence.factory import _durable_bundle
+    from tests.production_composition_binding import bind_offline_score_participants
+
+    contract_id = "emgi.site-market-context.v1"
+    store = tmp_path / "published" / "published_products"
+    body = json.dumps(sample_site_context_payload, sort_keys=True).encode("utf-8")
+    sha = hashlib.sha256(body).hexdigest()
+    relative = f"{contract_id}/site-taipei-001_2026-08/v1/{sha}.json"
+    (store / "documents" / relative).parent.mkdir(parents=True)
+    (store / "documents" / relative).write_bytes(body)
+    (store / "index").mkdir()
+    (store / "index" / f"{contract_id}.json").write_text(
+        json.dumps(
+            {
+                "contract_id": contract_id,
+                "versions": [
+                    {
+                        "contract_id": contract_id,
+                        "logical_key": "site-taipei-001:2026-08",
+                        "document_id": sample_site_context_payload["document_id"],
+                        "version": 1,
+                        "snapshot_id": "snap-2026-08-a",
+                        "document_sha256": sha,
+                        "document_size_bytes": len(body),
+                        "document_uri": "gs://platform-bucket/published_products/documents/"
+                        + relative,
+                        "tenant_id": TENANT_ALPHA,
+                        "status": "active",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    monkeypatch.setenv("ODAY_PUBLISHED_PRODUCTS_ROOT", str(tmp_path / "published"))
+    monkeypatch.delenv("ODAY_PUBLISHED_PRODUCTS_PREFIX", raising=False)
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+
+    durable = _durable_bundle(tmp_path / "market-intelligence-store.sqlite3")
+    bundle = bind_offline_score_participants(durable)
+    try:
+        bodies = []
+        for _ in range(2):  # the second app is a fresh process-level composition
+            app = create_app(persistence=bundle)
+            assert app.state.market_intelligence_service is not None
+            with TestClient(app) as client:
+                resp = client.get(
+                    "/api/v1/market-intelligence/sites/site-taipei-001/context",
+                    headers=HEADERS_EXPANSION_ALPHA,
+                )
+                assert resp.status_code == 200, resp.text
+                bodies.append(resp.json())
+        assert bodies[0] == bodies[1]
+        assert bodies[0]["identity"]["site_id"] == "site-taipei-001"
+
+        # A corrupted published byte is refused, never served.
+        (store / "documents" / relative).write_bytes(body.replace(b"Xinyi", b"Xinyy"))
+        app = create_app(persistence=bundle)
+        with TestClient(app) as client:
+            resp = client.get(
+                "/api/v1/market-intelligence/sites/site-taipei-001/context",
+                headers=HEADERS_EXPANSION_ALPHA,
+            )
+            assert resp.status_code >= 500, resp.text
+            assert "Xinyy" not in resp.text
+    finally:
+        bundle.engine.close()
+
+
 @pytest.mark.parametrize(
     ("route", "contract_id", "fixture_name", "malformed_field"),
     [
