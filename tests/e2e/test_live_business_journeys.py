@@ -1555,6 +1555,7 @@ class BusinessWeb:
                 "deliveryStatus": export_meta["delivery_status"],
                 "externalAcknowledged": export_meta["external_acknowledged"],
                 "downloadReady": export_meta["download_ready"],
+                "receiptId": export_meta["receipt_id"],
             }
             return Resp(
                 200,
@@ -11798,3 +11799,502 @@ def test_round19_operator_history_positive_records_verified_distinct_correlation
         assert type(container[count_key]) is int
         assert container[count_key] == len(container[rows_key])
     assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+
+
+# -- round 20: single formal export field contract ---------------------------------------
+
+_R20_SENTINEL = "SENTINEL-RAW-R20-CONTRACT-LEAK"
+_R20_OPERATOR_HISTORY_PATH = "/api/v1/operator/governance/evidence-packages"
+_R20_CANONICAL_HISTORY_PATH = "/api/v1/audit/evidence/exports"
+_R20_EXPORT_POST_PATH = "/api/v1/operator/governance/evidence-package"
+_R20_TENANT_COOKIES = {
+    "home": "odp_session=sess-governance.auditor",
+    "foreign": "odp_session=sess-foreign.auditor",
+}
+_R20_PRIOR_IDS = {"home": "evd-r16-home-prior", "foreign": "evd-r16-foreign-prior"}
+
+
+class _R20TamperWeb(BusinessWeb):
+    """Rewrite one served field consistently on every matching response (stable history)."""
+
+    def __init__(
+        self,
+        *,
+        path: str,
+        method: str = "GET",
+        tenant: str | None = None,
+        row_id: str | None = None,
+        section: str | None = None,
+        field_name: str,
+        value: Any,
+    ) -> None:
+        super().__init__()
+        self._t_path = path
+        self._t_method = method
+        self._t_cookie = _R20_TENANT_COOKIES[tenant] if tenant else None
+        self._t_row_id = row_id
+        self._t_section = section
+        self._t_field = field_name
+        self._t_value = value
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+        resp = super().request(method, path, **kwargs)
+        if (
+            method != self._t_method
+            or urllib.parse.urlsplit(path).path != self._t_path
+            or resp.status != 200
+        ):
+            return resp
+        cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+        if self._t_cookie is not None and self._t_cookie not in cookie:
+            return resp
+        payload = deepcopy(resp.payload)
+        if self._t_row_id is not None:
+            rows = payload.get("items") if "items" in payload else payload.get("exports")
+            id_key = "id" if "items" in payload else "export_id"
+            for row in rows or []:
+                if row.get(id_key) == self._t_row_id:
+                    row[self._t_field] = deepcopy(self._t_value)
+        else:
+            payload[self._t_section][self._t_field] = deepcopy(self._t_value)
+        return Resp(resp.status, payload, headers=resp.headers)
+
+
+def _r20_tamper_captured_rows(
+    entry: dict[str, Any], *, row_id: str, operator_format: bool, field_name: str, value: Any
+) -> int:
+    """Rewrite every captured copy of one history row inside a receipt entry."""
+    id_key = "id" if operator_format else "export_id"
+    marker = "operator_packages" if operator_format else "exports"
+    touched = 0
+
+    def walk(node: Any) -> None:
+        nonlocal touched
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if (
+                    isinstance(key, str)
+                    and key.endswith(marker)
+                    and isinstance(child, list)
+                ):
+                    for row in child:
+                        if isinstance(row, dict) and row.get(id_key) == row_id:
+                            row[field_name] = deepcopy(value)
+                            touched += 1
+                else:
+                    walk(child)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+
+    walk(entry["captured"])
+    return touched
+
+
+@pytest.mark.parametrize(
+    ("served_version", "authorized_version", "expect_pass"),
+    [
+        (3, 3, True),
+        (3.0, 3, False),
+        (True, 1, False),
+        (1, 1, True),
+    ],
+)
+def test_round20_export_post_decision_version_must_be_strict_integer(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    served_version: Any,
+    authorized_version: int,
+    expect_pass: bool,
+) -> None:
+    """Round-19 Finding 1: POST package.decisionVersion rejects 3.0 and true before saving."""
+    web = _R20TamperWeb(
+        path=_R20_EXPORT_POST_PATH,
+        method="POST",
+        section="package",
+        field_name="decisionVersion",
+        value=served_version,
+    )
+    _r16_seed_priors(web)
+    web.evidence_source["decision_version"] = authorized_version
+    scope_doc = scope_document()
+    scope_doc["journeys"]["governance"]["writes"]["export_evidence_package"]["body"][
+        "expectedDecisionVersion"
+    ] = authorized_version
+    tag = f"r20-post-version-{type(served_version).__name__}-{authorized_version}"
+    rc, _raw, receipt = _r19_run_governance_with_scope(
+        clean_env, tmp_path, monkeypatch, web, tag, scope_doc
+    )
+    entry = receipt["journeys"]["governance"]
+    if expect_pass:
+        assert rc == 0, entry["first_failure"]
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+        return
+    assert rc == 1, entry
+    assert entry["status"] == "FAILED"
+    assert "write:export_evidence_package:metadata" in blockers(receipt, "governance")
+    for key in _R18_ALL_CAPTURE_KEYS:
+        assert key not in entry["captured"], key
+    assert "export_evidence_package" not in entry["write_readbacks"]
+
+
+_R20_DIGEST_FIELDS = ("sourceDigest", "artifactSha256", "bundleChecksum", "recordHash")
+
+
+@pytest.mark.parametrize("tenant", ["home", "foreign"])
+@pytest.mark.parametrize("field_name", _R20_DIGEST_FIELDS)
+@pytest.mark.parametrize(
+    "bad_value",
+    [_R20_SENTINEL, "E" * 64, "f" * 63, "g" * 64],
+    ids=["sentinel", "uppercase", "short", "nonhex"],
+)
+def test_round20_stable_operator_history_digest_must_be_lowercase_hex64(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tenant: str,
+    field_name: str,
+    bad_value: str,
+) -> None:
+    """Round-19 Finding 2: stable non-hex digests in either tenant's history fail runner and gate."""
+    web = _R20TamperWeb(
+        path=_R20_OPERATOR_HISTORY_PATH,
+        tenant=tenant,
+        row_id=_R20_PRIOR_IDS[tenant],
+        field_name=field_name,
+        value=bad_value,
+    )
+    _r16_seed_priors(web)
+    tag = f"r20-digest-{tenant}-{field_name}-{len(bad_value)}-{bad_value[:1]}"
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, tag)
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (tenant, field_name, entry["first_failure"])
+    assert entry["status"] == "FAILED"
+    assert "read:governance_history" in blockers(receipt, "governance")
+    assert bad_value not in raw_text, "raw digest value leaked into receipt"
+
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _good_raw, good_receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, good_web, f"{tag}-good"
+    )
+    assert good_rc == 0
+    tampered = deepcopy(good_receipt["journeys"]["governance"])
+    assert _r20_tamper_captured_rows(
+        tampered,
+        row_id=_R20_PRIOR_IDS[tenant],
+        operator_format=True,
+        field_name=field_name,
+        value=bad_value,
+    )
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+
+
+def _r20_counterexample(rule: Any) -> Any:
+    """One single-field contract violation per kind; strings carry the leak sentinel."""
+    return {
+        "hex64": "E" * 64,
+        "positive_int": 3.0,
+        "bool": 0,
+        "instant": _R20_SENTINEL,
+        "instant_range": _R20_SENTINEL,
+        "enum": _R20_SENTINEL,
+        "text_list": [_R20_SENTINEL, 7],
+        "object": [_R20_SENTINEL],
+        "trimmed_id": f" {_R20_SENTINEL} ",
+        "nonempty_text": "   ",
+        "text": {"leak": _R20_SENTINEL},
+    }[rule.kind]
+
+
+def _r20_contract_cases(contract: Any) -> list[Any]:
+    cases = []
+    for name, rule in contract.items():
+        cases.append(pytest.param(name, _r20_counterexample(rule), id=f"{name}-{rule.kind}"))
+        if not rule.nullable:
+            cases.append(pytest.param(name, None, id=f"{name}-null"))
+    return cases
+
+
+def _r20_leak_values(value: Any) -> list[str]:
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    if isinstance(value, (list, dict)):
+        return [_R20_SENTINEL] if _R20_SENTINEL in json.dumps(value) else []
+    return []
+
+
+def _r20_assert_history_tamper_rejected(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    path: str,
+    operator_format: bool,
+    field_name: str,
+    value: Any,
+) -> None:
+    web = _R20TamperWeb(
+        path=path, tenant="home", row_id=_R20_PRIOR_IDS["home"], field_name=field_name, value=value
+    )
+    _r16_seed_priors(web)
+    tag = f"r20-{'op' if operator_format else 'canon'}-{field_name}-{type(value).__name__}"
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, tag)
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (field_name, entry["first_failure"])
+    assert entry["status"] == "FAILED"
+    assert "read:governance_history" in blockers(receipt, "governance"), blockers(
+        receipt, "governance"
+    )
+    for leaked in _r20_leak_values(value):
+        assert leaked not in raw_text, (field_name, "raw history value leaked into receipt")
+
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _good_raw, good_receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, good_web, f"{tag}-good"
+    )
+    assert good_rc == 0
+    tampered = deepcopy(good_receipt["journeys"]["governance"])
+    assert _r20_tamper_captured_rows(
+        tampered,
+        row_id=_R20_PRIOR_IDS["home"],
+        operator_format=operator_format,
+        field_name=field_name,
+        value=value,
+    )
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered), field_name
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"), _r20_contract_cases(bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT)
+)
+def test_round20_operator_history_contract_single_field_tamper_rejected(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    value: Any,
+) -> None:
+    """Every operator history contract field: one tamper fails the runner and the gate."""
+    _r20_assert_history_tamper_rejected(
+        clean_env,
+        tmp_path,
+        monkeypatch,
+        path=_R20_OPERATOR_HISTORY_PATH,
+        operator_format=True,
+        field_name=field_name,
+        value=value,
+    )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"), _r20_contract_cases(bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT)
+)
+def test_round20_canonical_history_contract_single_field_tamper_rejected(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    value: Any,
+) -> None:
+    """Every canonical history contract field: one tamper fails the runner and the gate."""
+    _r20_assert_history_tamper_rejected(
+        clean_env,
+        tmp_path,
+        monkeypatch,
+        path=_R20_CANONICAL_HISTORY_PATH,
+        operator_format=False,
+        field_name=field_name,
+        value=value,
+    )
+
+
+@pytest.mark.parametrize(
+    ("section", "field_name", "value"),
+    [
+        pytest.param("package", *case.values, id=f"package-{case.id}")
+        for case in _r20_contract_cases(bj.GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT)
+    ]
+    + [
+        pytest.param("export", *case.values, id=f"export-{case.id}")
+        for case in _r20_contract_cases(bj.GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT)
+    ],
+)
+def test_round20_export_post_contract_single_field_tamper_rejected_before_capture(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    section: str,
+    field_name: str,
+    value: Any,
+) -> None:
+    """Every POST package/export contract field: one tamper fails before anything is captured."""
+    web = _R20TamperWeb(
+        path=_R20_EXPORT_POST_PATH,
+        method="POST",
+        section=section,
+        field_name=field_name,
+        value=value,
+    )
+    _r16_seed_priors(web)
+    tag = f"r20-post-{section}-{field_name}-{type(value).__name__}"
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, tag)
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (section, field_name, entry["first_failure"])
+    assert entry["status"] == "FAILED"
+    assert {
+        "write:export_evidence_package",
+        "write:export_evidence_package:metadata",
+    } & set(blockers(receipt, "governance")), blockers(receipt, "governance")
+    for key in _R18_ALL_CAPTURE_KEYS:
+        assert key not in entry["captured"], (section, field_name, key)
+    assert "export_evidence_package" not in entry["write_readbacks"]
+    for leaked in _r20_leak_values(value):
+        assert leaked not in raw_text, (section, field_name, "raw POST value leaked into receipt")
+
+
+@pytest.mark.parametrize(
+    "capture_key",
+    [
+        "evidence_export_source_digest",
+        "evidence_export_bundle_checksum",
+        "evidence_export_artifact_sha256",
+        "evidence_export_record_hash",
+    ],
+)
+def test_round20_gate_rejects_non_hex_post_capture(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capture_key: str,
+) -> None:
+    """Gate side of the POST contract: captured export digests must stay lowercase hex64."""
+    web = BusinessWeb()
+    _r16_seed_priors(web)
+    rc, _raw, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r20-gate-post-{capture_key}"
+    )
+    assert rc == 0
+    tampered = deepcopy(receipt["journeys"]["governance"])
+    tampered["captured"][capture_key] = tampered["captured"][capture_key].upper()
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+
+
+def _r20_formal_projection_inputs(*, metadata: bool, purged: bool) -> tuple[Any, Any]:
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    generated = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    bundle = (
+        {
+            "selection": {
+                "selector": {"sections": ["decision_log", "audit"], "expected_decision_version": 3},
+                "program_label": "Q4-Board-Pack",
+            },
+            "source_digest": "c" * 64,
+            "artifact_sha256": "d" * 64,
+        }
+        if metadata
+        else None
+    )
+    record = SimpleNamespace(
+        export_id="evd-r20-formal",
+        period_start=generated - timedelta(days=7),
+        period_end=generated,
+        generated_at=generated,
+        requested_by=account_id("governance.auditor"),
+        program_id="sitescore-decision-r20",
+        purpose="Quarterly audit",
+        audit_event_id="evt-r20-formal",
+        correlation_id="corr-r20-formal",
+        bundle_checksum="a" * 64,
+        record_hash="b" * 64,
+        data_classification="confidential",
+        retention_class=bj.OPERATOR_EXPORT_RETENTION_CLASS,
+        retain_until=generated + timedelta(days=5 * 365),
+        legal_hold=False,
+        purged_at=generated + timedelta(days=1) if purged else None,
+        bundle=bundle,
+        export_scope="decision_log,audit",
+    )
+    return record, SimpleNamespace(metadata={})
+
+
+def _r20_assert_contract_matches_projection(
+    rows: list[dict[str, Any]], contract: Any, label: str
+) -> None:
+    for row in rows:
+        assert set(row) == set(contract), (label, sorted(set(row) ^ set(contract)))
+        assert bj.export_field_contract_violations(row, contract, label=label, exact_keys=True) == ()
+    nulls = {name for row in rows for name, value in row.items() if value is None}
+    nullable = {name for name, rule in contract.items() if rule.nullable}
+    assert nulls == nullable, (label, sorted(nulls ^ nullable))
+    assert all(rule.kind in bj.EXPORT_FIELD_KINDS and rule.source for rule in contract.values())
+
+
+def test_round20_export_field_contract_covers_every_formal_projection_field() -> None:
+    """Completeness: an unregistered or wrongly nullable formal projection field fails."""
+    from modules.opsboard.application.governance import (
+        _canonical_evidence_history_row,
+        _canonical_export_package_record,
+    )
+    from modules.opsboard.audit.application.evidence_general_read import (
+        GeneralSiteScoreRetainedReader,
+    )
+
+    pending = {"delivery_status": "pending", "external_acknowledged": False, "download_ready": False}
+    delivered = {"delivery_status": "delivered", "external_acknowledged": True, "download_ready": False}
+    history_rows = []
+    package_rows = []
+    canonical_rows = []
+    for metadata, purged in ((True, False), (False, True)):
+        record, event = _r20_formal_projection_inputs(metadata=metadata, purged=purged)
+        summary = delivered if purged else pending
+        history_rows.append(_canonical_evidence_history_row(record, event, summary))
+        canonical_rows.append(
+            GeneralSiteScoreRetainedReader._summary(
+                record,
+                {"status": summary["delivery_status"], "receipt": {"id": "r"} if purged else None},
+            )
+        )
+        if not purged:
+            package_rows.append(
+                _canonical_export_package_record(
+                    record,
+                    event,
+                    {
+                        "artifact_bytes": 512,
+                        "artifact_sha256": "d" * 64,
+                        "artifact_media_type": "application/json",
+                        **pending,
+                        "receipt_id": "rcpt-r20",
+                    },
+                    role="auditor",
+                )
+            )
+    no_meta_record, event = _r20_formal_projection_inputs(metadata=False, purged=False)
+    package_rows.append(
+        _canonical_export_package_record(
+            no_meta_record,
+            event,
+            {
+                "artifact_bytes": 512,
+                "artifact_sha256": "d" * 64,
+                "artifact_media_type": "application/json",
+                **pending,
+                "receipt_id": "rcpt-r20",
+            },
+            role="auditor",
+        )
+    )
+    _r20_assert_contract_matches_projection(
+        history_rows, bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT, "operator_history"
+    )
+    _r20_assert_contract_matches_projection(
+        canonical_rows, bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT, "canonical_history"
+    )
+    _r20_assert_contract_matches_projection(
+        package_rows, bj.GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT, "package"
+    )

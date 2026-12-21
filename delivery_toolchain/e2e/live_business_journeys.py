@@ -3308,6 +3308,202 @@ def _governance_export_outcome_problems(
     return problems
 
 
+@dataclass(frozen=True)
+class ExportFieldContract:
+    """One formal governance export field: JSON type/format, nullability, binding source."""
+
+    kind: str
+    nullable: bool
+    source: str
+    allowed: tuple[Any, ...] = ()
+
+
+EXPORT_FIELD_KINDS = frozenset(
+    {
+        "text",
+        "nonempty_text",
+        "trimmed_id",
+        "hex64",
+        "positive_int",
+        "bool",
+        "instant",
+        "instant_range",
+        "text_list",
+        "object",
+        "enum",
+    }
+)
+
+
+def _export_field(kind: str, source: str, *, nullable: bool = False, allowed: tuple[Any, ...] = ()) -> ExportFieldContract:
+    return ExportFieldContract(kind=kind, nullable=nullable, source=source, allowed=allowed)
+
+
+# Formal projection modules/opsboard/application/governance.py::_canonical_evidence_history_row
+# served by GET /operator/governance/evidence-packages. Nullable only where the projection
+# emits ``None`` (decision version, program label, digests from audit metadata, purge time).
+OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
+    "id": _export_field("trimmed_id", "record.export_id"),
+    "range": _export_field("instant_range", "record.period_start/period_end"),
+    "mod": _export_field("enum", "constant SiteScore", allowed=("SiteScore",)),
+    "fmt": _export_field("enum", "constant json", allowed=("json",)),
+    "t": _export_field("instant", "record.generated_at"),
+    "by": _export_field("trimmed_id", "record.requested_by"),
+    "module": _export_field("enum", "constant SiteScore", allowed=("SiteScore",)),
+    "entityRef": _export_field("trimmed_id", "record.program_id"),
+    "decisionId": _export_field("trimmed_id", "record.program_id"),
+    "decisionVersion": _export_field("positive_int", "bundle.selection.selector.expected_decision_version", nullable=True),
+    "sections": _export_field("text_list", "bundle.selection.selector.sections | audit metadata"),
+    "reason": _export_field("text", "record.purpose"),
+    "programLabel": _export_field("text", "bundle.selection.program_label | audit metadata", nullable=True),
+    "auditEventId": _export_field("trimmed_id", "record.audit_event_id"),
+    "correlationId": _export_field("trimmed_id", "record.correlation_id"),
+    "sourceDigest": _export_field("hex64", "bundle.source_digest | audit metadata", nullable=True),
+    "artifactSha256": _export_field("hex64", "bundle.artifact_sha256 | audit metadata", nullable=True),
+    "bundleChecksum": _export_field("hex64", "record.bundle_checksum"),
+    "recordHash": _export_field("hex64", "record.record_hash"),
+    "classification": _export_field("nonempty_text", "record.data_classification"),
+    "retentionPolicy": _export_field("nonempty_text", "record.retention_class"),
+    "retainUntil": _export_field("instant", "record.retain_until"),
+    "legalHold": _export_field("bool", "record.legal_hold"),
+    "purgedAt": _export_field("instant", "record.purged_at", nullable=True),
+    "deliveryStatus": _export_field("enum", "delivery intent status", allowed=("pending", "delivered")),
+    "externalAcknowledged": _export_field("bool", "delivery intent receipt"),
+    "downloadReady": _export_field("bool", "delivery intent status and purge"),
+}
+
+# Formal projection modules/opsboard/audit/application/evidence_general_read.py::_summary
+# served by GET /audit/evidence/exports.
+CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
+    "export_id": _export_field("trimmed_id", "record.export_id"),
+    "decision_id": _export_field("trimmed_id", "record.program_id"),
+    "reason": _export_field("text", "record.purpose"),
+    "generated_at": _export_field("instant", "record.generated_at"),
+    "period_start": _export_field("instant", "record.period_start"),
+    "period_end": _export_field("instant", "record.period_end"),
+    "classification": _export_field("nonempty_text", "record.data_classification"),
+    "masked": _export_field("enum", "constant True", allowed=(True,)),
+    "retain_until": _export_field("instant", "record.retain_until"),
+    "legal_hold": _export_field("bool", "record.legal_hold"),
+    "purged_at": _export_field("instant", "record.purged_at", nullable=True),
+    "delivery_status": _export_field("enum", "delivery intent status", allowed=("pending", "delivered")),
+    "external_acknowledged": _export_field("bool", "delivery intent receipt"),
+    "download_ready": _export_field("bool", "delivery intent status and purge"),
+}
+
+# Formal projection modules/opsboard/application/governance.py::_canonical_export_package_record
+# returned as ``package`` by POST /operator/governance/evidence-package.
+GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
+    "id": _export_field("trimmed_id", "record.export_id"),
+    "file": _export_field("nonempty_text", "record.export_id + .json"),
+    "size": _export_field("nonempty_text", "retained.artifact_bytes"),
+    "range": _export_field("instant_range", "record.period_start/period_end"),
+    "scope": _export_field("object", "record period, modules and selected sections"),
+    "format": _export_field("enum", "constant json", allowed=("json",)),
+    "actor": _export_field("trimmed_id", "record.requested_by"),
+    "role": _export_field("nonempty_text", "verified export role"),
+    "correlationId": _export_field("trimmed_id", "record.correlation_id"),
+    "retentionPolicy": _export_field("nonempty_text", "record.retention_class"),
+    "generatedAt": _export_field("instant", "record.generated_at"),
+    "decisionId": _export_field("trimmed_id", "record.program_id"),
+    "decisionVersion": _export_field("positive_int", "bundle.selection.selector.expected_decision_version", nullable=True),
+    "sections": _export_field("text_list", "bundle.selection.selector.sections | audit metadata"),
+    "reason": _export_field("text", "record.purpose"),
+    "programLabel": _export_field("text", "bundle.selection.program_label | audit metadata", nullable=True),
+    "auditEventId": _export_field("trimmed_id", "record.audit_event_id"),
+    "sourceDigest": _export_field("hex64", "bundle.source_digest | audit metadata", nullable=True),
+    "bundleChecksum": _export_field("hex64", "record.bundle_checksum"),
+    "recordHash": _export_field("hex64", "record.record_hash"),
+    "artifactSha256": _export_field("hex64", "retained.artifact_sha256"),
+    "artifactBytes": _export_field("positive_int", "retained.artifact_bytes"),
+    "artifactMediaType": _export_field("nonempty_text", "retained.artifact_media_type"),
+    "retainUntil": _export_field("instant", "record.retain_until"),
+    "classification": _export_field("nonempty_text", "record.data_classification"),
+    "deliveryStatus": _export_field("enum", "retained.delivery_status", allowed=("pending", "delivered")),
+    "externalAcknowledged": _export_field("bool", "retained.external_acknowledged"),
+    "downloadReady": _export_field("bool", "retained.download_ready"),
+    "receiptId": _export_field("nonempty_text", "retained.receipt_id"),
+}
+
+# Retained export result (``export``) from
+# modules/opsboard/audit/application/evidence_general_retention.py; only the fields the
+# runner binds are contracted, the remaining retained facts are not persisted.
+GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT: Mapping[str, ExportFieldContract] = {
+    "export_id": _export_field("trimmed_id", "record.export_id"),
+    "record_hash": _export_field("hex64", "record.record_hash"),
+    "artifact_sha256": _export_field("hex64", "artifact sha256"),
+    "artifact_bytes": _export_field("positive_int", "artifact length"),
+    "artifact_media_type": _export_field("nonempty_text", "artifact media type"),
+    "delivery_status": _export_field("enum", "delivery intent status", allowed=("pending", "delivered")),
+    "external_acknowledged": _export_field("bool", "delivery intent receipt"),
+    "download_ready": _export_field("bool", "delivery intent status"),
+    "receipt_id": _export_field("nonempty_text", "idempotency receipt"),
+    "replayed": _export_field("bool", "idempotency replay flag"),
+}
+
+
+def _export_field_value_ok(rule: ExportFieldContract, value: Any) -> bool:
+    kind = rule.kind
+    if kind == "text":
+        return isinstance(value, str)
+    if kind == "nonempty_text":
+        return _nonempty_str(value)
+    if kind == "trimmed_id":
+        return _nonempty_str(value) and value == value.strip()
+    if kind == "hex64":
+        return isinstance(value, str) and bool(HEX64_PATTERN.fullmatch(value))
+    if kind == "positive_int":
+        return type(value) is int and value >= 1
+    if kind == "bool":
+        return type(value) is bool
+    if kind == "instant":
+        return _parse_iso_datetime(value) is not None
+    if kind == "instant_range":
+        if not isinstance(value, str):
+            return False
+        parts = value.split(" – ")
+        return len(parts) == 2 and all(_parse_iso_datetime(part) is not None for part in parts)
+    if kind == "text_list":
+        return isinstance(value, list) and all(_nonempty_str(item) for item in value)
+    if kind == "object":
+        return isinstance(value, Mapping)
+    if kind == "enum":
+        return any(type(value) is type(item) and value == item for item in rule.allowed)
+    raise ValueError(f"unknown export field kind: {kind}")
+
+
+def export_field_contract_violations(
+    payload: Any,
+    contract: Mapping[str, ExportFieldContract],
+    *,
+    label: str,
+    exact_keys: bool,
+) -> tuple[str, ...]:
+    """Validate one formal export object against its field contract.
+
+    The only validator for export POST ``package``/``export`` and operator/canonical
+    history rows. Codes are fixed ``<label>.<contract field>:<rule>`` strings and never
+    contain served values or unapproved key names.
+    """
+    if not isinstance(payload, Mapping):
+        return (f"{label}:not_object",)
+    codes: list[str] = []
+    if exact_keys and set(payload.keys()) != set(contract):
+        codes.append(f"{label}:keys_not_approved")
+    for name, rule in contract.items():
+        if name not in payload:
+            codes.append(f"{label}.{name}:missing")
+            continue
+        value = payload[name]
+        if value is None:
+            if not rule.nullable:
+                codes.append(f"{label}.{name}:null_not_allowed")
+            continue
+        if not _export_field_value_ok(rule, value):
+            codes.append(f"{label}.{name}:invalid_{rule.kind}")
+    return tuple(codes)
+
+
 def _export_delivery_state_ok(
     delivery_status: Any,
     external_ack: Any,
@@ -3328,74 +3524,58 @@ def _export_delivery_state_ok(
 def _extract_export_delivery_snapshot(
     row: Any, *, operator_format: bool
 ) -> dict[str, Any] | None:
-    """Normalize a canonical or operator export history row for delivery progression checks."""
-    if not isinstance(row, Mapping):
+    """Normalize a contract-valid canonical or operator history row for delivery progression."""
+    contract = (
+        OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT
+        if operator_format
+        else CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT
+    )
+    if export_field_contract_violations(
+        row, contract, label="export_history_row", exact_keys=False
+    ):
         return None
     if operator_format:
-        raw_range = row.get("range")
-        if not isinstance(raw_range, str) or " – " not in raw_range:
-            return None
-        range_parts = raw_range.split(" – ")
-        if len(range_parts) != 2:
-            return None
-        export_id = row.get("id")
-        decision_id = row.get("decisionId")
-        reason = row.get("reason")
-        generated_at = row.get("t")
-        period_start, period_end = range_parts[0], range_parts[1]
-        retain_until = row.get("retainUntil")
-        legal_hold = row.get("legalHold")
-        purged_at = row.get("purgedAt")
-        delivery_status = row.get("deliveryStatus")
-        external_ack = row.get("externalAcknowledged")
-        download_ready = row.get("downloadReady")
+        period_start, period_end = row["range"].split(" – ")
+        snapshot = {
+            "export_id": row["id"],
+            "decision_id": row["decisionId"],
+            "reason": row["reason"],
+            "generated_at": row["t"],
+            "period_start": period_start,
+            "period_end": period_end,
+            "retain_until": row["retainUntil"],
+            "legal_hold": row["legalHold"],
+            "purged_at": row["purgedAt"],
+            "delivery_status": row["deliveryStatus"],
+            "external_acknowledged": row["externalAcknowledged"],
+            "download_ready": row["downloadReady"],
+        }
     else:
-        export_id = row.get("export_id")
-        decision_id = row.get("decision_id")
-        reason = row.get("reason")
-        generated_at = row.get("generated_at")
-        period_start = row.get("period_start")
-        period_end = row.get("period_end")
-        retain_until = row.get("retain_until")
-        legal_hold = row.get("legal_hold")
-        purged_at = row.get("purged_at")
-        delivery_status = row.get("delivery_status")
-        external_ack = row.get("external_acknowledged")
-        download_ready = row.get("download_ready")
-    if not _nonempty_str(export_id) or not _nonempty_str(decision_id) or not isinstance(reason, str):
-        return None
-    if (
-        _parse_iso_datetime(generated_at) is None
-        or _parse_iso_datetime(period_start) is None
-        or _parse_iso_datetime(period_end) is None
-        or _parse_iso_datetime(retain_until) is None
-    ):
-        return None
-    if type(legal_hold) is not bool:
-        return None
-    if purged_at is not None and _parse_iso_datetime(purged_at) is None:
-        return None
+        snapshot = {
+            key: row[key]
+            for key in (
+                "export_id",
+                "decision_id",
+                "reason",
+                "generated_at",
+                "period_start",
+                "period_end",
+                "retain_until",
+                "legal_hold",
+                "purged_at",
+                "delivery_status",
+                "external_acknowledged",
+                "download_ready",
+            )
+        }
     if not _export_delivery_state_ok(
-        delivery_status,
-        external_ack,
-        download_ready,
-        purged=(purged_at is not None),
+        snapshot["delivery_status"],
+        snapshot["external_acknowledged"],
+        snapshot["download_ready"],
+        purged=(snapshot["purged_at"] is not None),
     ):
         return None
-    return {
-        "export_id": export_id,
-        "decision_id": decision_id,
-        "reason": reason,
-        "generated_at": generated_at,
-        "period_start": period_start,
-        "period_end": period_end,
-        "retain_until": retain_until,
-        "legal_hold": legal_hold,
-        "purged_at": purged_at,
-        "delivery_status": delivery_status,
-        "external_acknowledged": external_ack,
-        "download_ready": download_ready,
-    }
+    return snapshot
 
 
 def _export_delivery_transition_ok(
@@ -3518,57 +3698,6 @@ def _export_history_rows_unchanged_or_delivered(
     )
 
 
-CANONICAL_EXPORT_HISTORY_KEYS = frozenset(
-    {
-        "export_id",
-        "decision_id",
-        "reason",
-        "generated_at",
-        "period_start",
-        "period_end",
-        "classification",
-        "masked",
-        "retain_until",
-        "legal_hold",
-        "purged_at",
-        "delivery_status",
-        "external_acknowledged",
-        "download_ready",
-    }
-)
-OPERATOR_EXPORT_HISTORY_KEYS = frozenset(
-    {
-        "id",
-        "range",
-        "mod",
-        "fmt",
-        "t",
-        "by",
-        "module",
-        "entityRef",
-        "decisionId",
-        "decisionVersion",
-        "sections",
-        "reason",
-        "programLabel",
-        "auditEventId",
-        "correlationId",
-        "sourceDigest",
-        "artifactSha256",
-        "bundleChecksum",
-        "recordHash",
-        "classification",
-        "retentionPolicy",
-        "retainUntil",
-        "legalHold",
-        "purgedAt",
-        "deliveryStatus",
-        "externalAcknowledged",
-        "downloadReady",
-    }
-)
-
-
 def _export_history_has_forbidden_decision(
     rows: Any, *, operator_format: bool, forbidden_decision_id: Any
 ) -> bool:
@@ -3586,51 +3715,26 @@ def _export_history_has_forbidden_decision(
 def _export_history_row_approved(
     row: Any, *, operator_format: bool, expected_actor: Any = None
 ) -> bool:
-    """Validate approved keys and formal projection value types for one export history row."""
+    """Validate one export history row against its formal field contract before saving."""
     if not isinstance(row, Mapping) or _forbidden_keys(row):
         return False
-    if operator_format:
-        if set(row.keys()) != OPERATOR_EXPORT_HISTORY_KEYS:
-            return False
-        if _extract_export_delivery_snapshot(row, operator_format=True) is None:
-            return False
-        decision_version = row.get("decisionVersion")
-        sections = row.get("sections")
-        program_label = row.get("programLabel")
-        source_digest = row.get("sourceDigest")
-        artifact_sha = row.get("artifactSha256")
-        actor_ok = _nonempty_str(row.get("by")) and (
-            expected_actor is None
-            or (_nonempty_str(expected_actor) and row.get("by") == expected_actor)
-        )
-        return (
-            row.get("mod") == "SiteScore"
-            and row.get("module") == "SiteScore"
-            and row.get("fmt") == "json"
-            and actor_ok
-            and _nonempty_str(row.get("entityRef"))
-            and row.get("entityRef") == row.get("decisionId")
-            and (
-                decision_version is None
-                or (type(decision_version) is int and decision_version >= 1)
-            )
-            and isinstance(sections, list)
-            and all(_nonempty_str(item) for item in sections)
-            and (program_label is None or isinstance(program_label, str))
-            and _nonempty_str(row.get("auditEventId"))
-            and _nonempty_str(row.get("correlationId"))
-            and (source_digest is None or isinstance(source_digest, str))
-            and (artifact_sha is None or isinstance(artifact_sha, str))
-            and _nonempty_str(row.get("bundleChecksum"))
-            and _nonempty_str(row.get("recordHash"))
-            and _nonempty_str(row.get("classification"))
-            and _nonempty_str(row.get("retentionPolicy"))
-        )
-    if set(row.keys()) != CANONICAL_EXPORT_HISTORY_KEYS:
+    contract = (
+        OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT
+        if operator_format
+        else CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT
+    )
+    if export_field_contract_violations(
+        row, contract, label="export_history_row", exact_keys=True
+    ):
         return False
-    if _extract_export_delivery_snapshot(row, operator_format=False) is None:
+    if _extract_export_delivery_snapshot(row, operator_format=operator_format) is None:
         return False
-    return _nonempty_str(row.get("classification")) and row.get("masked") is True
+    if not operator_format:
+        return True
+    return row["entityRef"] == row["decisionId"] and (
+        expected_actor is None
+        or (_nonempty_str(expected_actor) and row["by"] == expected_actor)
+    )
 
 
 def _export_history_rows_keys_approved(
@@ -3690,16 +3794,13 @@ def _operator_export_history_row_ok(
         return False
     if not _export_history_rows_keys_approved([row], operator_format=True):
         return False
-    raw_range = row.get("range")
-    if not isinstance(raw_range, str) or " – " not in raw_range:
-        return False
-    range_parts = raw_range.split(" – ")
-    if len(range_parts) != 2:
-        return False
+    # Types, formats, literals and delivery-state consistency come from the field contract;
+    # only bindings to this export remain here.
+    range_from, range_to = row["range"].split(" – ")
     label_ok = (
-        row.get("programLabel") is None
+        row["programLabel"] is None
         if "program_label" not in expected_export
-        else row.get("programLabel") == expected_export.get("program_label")
+        else row["programLabel"] == expected_export.get("program_label")
     )
     return (
         _nonempty_str(export_id)
@@ -3712,37 +3813,26 @@ def _operator_export_history_row_ok(
         and bool(HEX64_PATTERN.fullmatch(expected_source_digest))
         and isinstance(expected_bundle_checksum, str)
         and bool(HEX64_PATTERN.fullmatch(expected_bundle_checksum))
-        and row.get("id") == export_id
-        and row.get("mod") == "SiteScore"
-        and row.get("entityRef") == decision_id
-        and row.get("decisionId") == decision_id
-        and row.get("decisionVersion") == expected_export.get("expected_decision_version")
-        and row.get("module") == "SiteScore"
-        and row.get("fmt") == "json"
-        and row.get("sections") == expected_export.get("sections")
-        and row.get("reason") == expected_export.get("reason")
-        and row.get("by") == expected_actor
-        and row.get("correlationId") == expected_correlation_id
-        and row.get("auditEventId") == expected_audit_event_id
-        and row.get("sourceDigest") == expected_source_digest
-        and row.get("bundleChecksum") == expected_bundle_checksum
-        and row.get("artifactSha256") == expected_artifact_sha
-        and row.get("recordHash") == expected_record_hash
-        and row.get("classification") == "confidential"
-        and _iso_instants_equal(range_parts[0], expected_export.get("from_time"))
-        and _iso_instants_equal(range_parts[1], expected_export.get("to_time"))
+        and row["id"] == export_id
+        and row["entityRef"] == decision_id
+        and row["decisionId"] == decision_id
+        and row["decisionVersion"] == expected_export.get("expected_decision_version")
+        and row["sections"] == expected_export.get("sections")
+        and row["reason"] == expected_export.get("reason")
+        and row["by"] == expected_actor
+        and row["correlationId"] == expected_correlation_id
+        and row["auditEventId"] == expected_audit_event_id
+        and row["sourceDigest"] == expected_source_digest
+        and row["bundleChecksum"] == expected_bundle_checksum
+        and row["artifactSha256"] == expected_artifact_sha
+        and row["recordHash"] == expected_record_hash
+        and row["classification"] == "confidential"
+        and _iso_instants_equal(range_from, expected_export.get("from_time"))
+        and _iso_instants_equal(range_to, expected_export.get("to_time"))
         and label_ok
-        and _parse_iso_datetime(row.get("t")) is not None
-        and _parse_iso_datetime(row.get("retainUntil")) is not None
-        and row.get("retentionPolicy") == OPERATOR_EXPORT_RETENTION_CLASS
-        and row.get("legalHold") is False
-        and row.get("purgedAt") is None
-        and _export_delivery_state_ok(
-            row.get("deliveryStatus"),
-            row.get("externalAcknowledged"),
-            row.get("downloadReady"),
-            purged=False,
-        )
+        and row["retentionPolicy"] == OPERATOR_EXPORT_RETENTION_CLASS
+        and row["legalHold"] is False
+        and row["purgedAt"] is None
     )
 
 
@@ -3760,23 +3850,14 @@ def _canonical_export_history_row_ok(
     return (
         _nonempty_str(export_id)
         and _nonempty_str(decision_id)
-        and row.get("export_id") == export_id
-        and row.get("decision_id") == decision_id
-        and row.get("reason") == expected_export.get("reason")
-        and _parse_iso_datetime(row.get("generated_at")) is not None
-        and _iso_instants_equal(row.get("period_start"), expected_export.get("from_time"))
-        and _iso_instants_equal(row.get("period_end"), expected_export.get("to_time"))
-        and row.get("classification") == "confidential"
-        and row.get("masked") is True
-        and _parse_iso_datetime(row.get("retain_until")) is not None
-        and row.get("legal_hold") is False
-        and row.get("purged_at") is None
-        and _export_delivery_state_ok(
-            row.get("delivery_status"),
-            row.get("external_acknowledged"),
-            row.get("download_ready"),
-            purged=False,
-        )
+        and row["export_id"] == export_id
+        and row["decision_id"] == decision_id
+        and row["reason"] == expected_export.get("reason")
+        and _iso_instants_equal(row["period_start"], expected_export.get("from_time"))
+        and _iso_instants_equal(row["period_end"], expected_export.get("to_time"))
+        and row["classification"] == "confidential"
+        and row["legal_hold"] is False
+        and row["purged_at"] is None
     )
 
 
@@ -3788,6 +3869,66 @@ class GovernanceExportMetadataValidation:
     captured: dict[str, str]
     reasons: tuple[str, ...]
     dependency: str
+
+
+def _governance_export_response_binding_problems(
+    payload: Mapping[str, Any],
+    pkg: Mapping[str, Any],
+    exp: Mapping[str, Any],
+    *,
+    expected_actor: Any,
+    expected_source_digest: Any,
+    expected_export: Mapping[str, Any],
+) -> list[str]:
+    """Bind contract-valid POST package/export fields to this authorized export."""
+    reasons: list[str] = []
+    pkg_scope = pkg["scope"]
+    if pkg["id"] != exp["export_id"]:
+        reasons.append("package.id_mismatch")
+    if pkg["sourceDigest"] is None or pkg["sourceDigest"] != expected_source_digest or not (
+        isinstance(expected_source_digest, str) and HEX64_PATTERN.fullmatch(expected_source_digest)
+    ):
+        reasons.append("package.sourceDigest_mismatch")
+    if pkg["recordHash"] != exp["record_hash"]:
+        reasons.append("package.recordHash_mismatch")
+    if pkg["artifactSha256"] != exp["artifact_sha256"]:
+        reasons.append("package.artifactSha256_mismatch")
+    if exp["external_acknowledged"] is not False:
+        reasons.append("export.external_acknowledged_not_false")
+    if exp["download_ready"] is not False:
+        reasons.append("export.download_ready_not_false")
+    if exp["replayed"] is not False:
+        reasons.append("export.replayed_not_false")
+    if "idempotentReplay" in payload and payload["idempotentReplay"] is not False:
+        reasons.append("export.idempotentReplay_not_false")
+    if not _nonempty_str(expected_actor) or pkg["actor"] != expected_actor:
+        reasons.append("package.actor_mismatch")
+    expected_version = expected_export.get("expected_decision_version")
+    if type(expected_version) is not int or pkg["decisionVersion"] != expected_version:
+        reasons.append("package.decisionVersion_mismatch")
+    if pkg["reason"] != expected_export.get("reason"):
+        reasons.append("package.reason_mismatch")
+    if pkg["sections"] != expected_export.get("sections"):
+        reasons.append("package.sections_mismatch")
+    if pkg["retentionPolicy"] != OPERATOR_EXPORT_RETENTION_CLASS:
+        reasons.append("package.retentionPolicy_mismatch")
+    if pkg_scope.get("modules") != ["SiteScore"]:
+        reasons.append("package.scope.modules_mismatch")
+    if not _iso_instants_equal(
+        pkg_scope.get("dateFrom"), expected_export.get("from_time")
+    ) or not _iso_instants_equal(
+        pkg_scope.get("dateTo"), expected_export.get("to_time")
+    ):
+        reasons.append("package.scope.window_mismatch")
+    if (
+        "program_label" in expected_export
+        and pkg["programLabel"] != expected_export.get("program_label")
+    ) or (
+        "program_label" not in expected_export
+        and pkg["programLabel"] is not None
+    ):
+        reasons.append("package.programLabel_mismatch")
+    return reasons
 
 
 def validate_governance_export_response_metadata(
@@ -3818,82 +3959,33 @@ def validate_governance_export_response_metadata(
     if forbidden_keys:
         reasons.append("export_response_forbidden_keys_present")
 
+    # Every served field is first validated against the single formal field contract;
+    # binding comparisons below only run on contract-valid values.
+    contract_codes = export_field_contract_violations(
+        payload.get("package"),
+        GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT,
+        label="package",
+        exact_keys=True,
+    ) + export_field_contract_violations(
+        payload.get("export"),
+        GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT,
+        label="export",
+        exact_keys=False,
+    )
+    reasons.extend(contract_codes)
     pkg = _as_dict(payload.get("package"))
     exp = _as_dict(payload.get("export"))
-    pkg_scope = _as_dict(pkg.get("scope"))
-
-    export_id = exp.get("export_id")
-    if not _nonempty_str(export_id) or export_id != export_id.strip():
-        reasons.append("export.export_id_invalid")
-    elif pkg.get("id") != export_id:
-        reasons.append("package.id_mismatch")
-
-    audit_event_id = pkg.get("auditEventId")
-    if not _nonempty_str(audit_event_id) or audit_event_id != audit_event_id.strip():
-        reasons.append("package.auditEventId_invalid")
-
-    source_digest = pkg.get("sourceDigest")
-    if not isinstance(source_digest, str) or not HEX64_PATTERN.fullmatch(source_digest):
-        reasons.append("package.sourceDigest_invalid_hex64")
-    elif (
-        not isinstance(expected_source_digest, str)
-        or not HEX64_PATTERN.fullmatch(expected_source_digest)
-        or source_digest != expected_source_digest
-    ):
-        reasons.append("package.sourceDigest_mismatch")
-
-    bundle_checksum = pkg.get("bundleChecksum")
-    if not isinstance(bundle_checksum, str) or not HEX64_PATTERN.fullmatch(bundle_checksum):
-        reasons.append("package.bundleChecksum_invalid_hex64")
-
-    record_hash = exp.get("record_hash")
-    if not isinstance(record_hash, str) or not HEX64_PATTERN.fullmatch(record_hash):
-        reasons.append("export.record_hash_invalid_hex64")
-    elif pkg.get("recordHash") != record_hash:
-        reasons.append("package.recordHash_mismatch")
-
-    artifact_sha256 = exp.get("artifact_sha256")
-    if not isinstance(artifact_sha256, str) or not HEX64_PATTERN.fullmatch(artifact_sha256):
-        reasons.append("export.artifact_sha256_invalid_hex64")
-    elif pkg.get("artifactSha256") != artifact_sha256:
-        reasons.append("package.artifactSha256_mismatch")
-
-    if type(exp.get("artifact_bytes")) is not int or exp["artifact_bytes"] <= 0:
-        reasons.append("export.artifact_bytes_invalid")
-    if exp.get("external_acknowledged") is not False:
-        reasons.append("export.external_acknowledged_not_false")
-    if exp.get("download_ready") is not False:
-        reasons.append("export.download_ready_not_false")
-    if exp.get("replayed") is not False:
-        reasons.append("export.replayed_not_false")
-    if "idempotentReplay" in payload and payload["idempotentReplay"] is not False:
-        reasons.append("export.idempotentReplay_not_false")
-    if not _nonempty_str(expected_actor) or pkg.get("actor") != expected_actor:
-        reasons.append("package.actor_mismatch")
-    if pkg.get("decisionVersion") != expected_export.get("expected_decision_version"):
-        reasons.append("package.decisionVersion_mismatch")
-    if pkg.get("reason") != expected_export.get("reason"):
-        reasons.append("package.reason_mismatch")
-    if pkg.get("sections") != expected_export.get("sections"):
-        reasons.append("package.sections_mismatch")
-    if pkg.get("retentionPolicy") != OPERATOR_EXPORT_RETENTION_CLASS:
-        reasons.append("package.retentionPolicy_mismatch")
-    if pkg_scope.get("modules") != ["SiteScore"]:
-        reasons.append("package.scope.modules_mismatch")
-    if not _iso_instants_equal(
-        pkg_scope.get("dateFrom"), expected_export.get("from_time")
-    ) or not _iso_instants_equal(
-        pkg_scope.get("dateTo"), expected_export.get("to_time")
-    ):
-        reasons.append("package.scope.window_mismatch")
-    if (
-        "program_label" in expected_export
-        and pkg.get("programLabel") != expected_export.get("program_label")
-    ) or (
-        "program_label" not in expected_export
-        and pkg.get("programLabel") is not None
-    ):
-        reasons.append("package.programLabel_mismatch")
+    if not contract_codes:
+        reasons.extend(
+            _governance_export_response_binding_problems(
+                payload,
+                pkg,
+                exp,
+                expected_actor=expected_actor,
+                expected_source_digest=expected_source_digest,
+                expected_export=expected_export,
+            )
+        )
 
     dependency = (
         "tenant-isolation"
@@ -3910,12 +4002,12 @@ def validate_governance_export_response_metadata(
     return GovernanceExportMetadataValidation(
         ok=True,
         captured={
-            "evidence_export_id": export_id,
-            "evidence_export_audit_event_id": audit_event_id,
-            "evidence_export_source_digest": source_digest,
-            "evidence_export_bundle_checksum": bundle_checksum,
-            "evidence_export_artifact_sha256": artifact_sha256,
-            "evidence_export_record_hash": record_hash,
+            "evidence_export_id": exp["export_id"],
+            "evidence_export_audit_event_id": pkg["auditEventId"],
+            "evidence_export_source_digest": pkg["sourceDigest"],
+            "evidence_export_bundle_checksum": pkg["bundleChecksum"],
+            "evidence_export_artifact_sha256": exp["artifact_sha256"],
+            "evidence_export_record_hash": exp["record_hash"],
         },
         reasons=(),
         dependency=dependency,
