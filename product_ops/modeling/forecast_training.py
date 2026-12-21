@@ -227,11 +227,14 @@ def expand_forecast_horizon_samples(
                 else:
                     causal_max_maturity = max([origin_label_maturity, *loaded_prior_maturities])
                 correction_explains_origin = (
-                    policy is HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
-                    and label_maturity_time >= horizon_calendar_end
+                    label_maturity_time >= horizon_calendar_end
                     and feature_snapshot_time <= causal_max_maturity
                 )
                 if label_maturity_time <= prediction_origin_time:
+                    if correction_explains_origin and policy is HistoricalCorrectionPolicy.FAIL_BATCH:
+                        raise ForecastHorizonContractError(
+                            "horizon label maturity cannot precede prediction origin"
+                        )
                     if not correction_explains_origin:
                         if label_maturity_time < prediction_origin_time:
                             raise ForecastHorizonContractError(

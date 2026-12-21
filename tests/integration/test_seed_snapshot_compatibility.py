@@ -4122,11 +4122,27 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
         forecast_loaded=loaded,
         forecast_dataset_snapshot=snapshot,
         canonical_batch_proof=proof,
+        canonical_daily_ledger_sha256=state["canonical_daily_ledger"]["daily_ledger_sha256"],
         forecast_as_of_time=as_of_time,
         model_inventories=state["model_inventories"],
     )
     assert ok_rec["forecast"]["snapshot_reused_from_persisted_readback"] is True
     assert ok_rec["forecast"]["dataset_snapshot_id"] == snapshot.dataset_snapshot_id
+    # The PG ledger's content digest matches the manifest, but its observation clocks were
+    # read back by this PG run: another canonical run's receipt cannot vouch for them.
+    assert proof.daily_revenue_proof_sha256 == manifest["reconciliation"]["daily_revenue_proof_sha256"]
+    assert proof.daily_ledger_sha256 != manifest["reconciliation"]["daily_ledger_sha256"]
+    with pytest.raises(readback.SimulatedDataValidationError, match="BATCH_PROOF_CONTENT_MISMATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=manifest,
+            format_spec=format_spec,
+            forecast_loaded=loaded,
+            forecast_dataset_snapshot=snapshot,
+            canonical_batch_proof=proof,
+            forecast_as_of_time=as_of_time,
+            model_inventories=state["model_inventories"],
+        )
 
     # Exact Codex2 Round-3 Finding #3 reproduction: keep snapshot & proof, only bump revenue_lag_1 + 99.
     tampered_lag_rows = [dict(r) for r in loaded.rows]
@@ -4139,6 +4155,7 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
             forecast_loaded=replace(loaded, rows=tuple(tampered_lag_rows)),
             forecast_dataset_snapshot=snapshot,
             canonical_batch_proof=proof,
+            canonical_daily_ledger_sha256=state["canonical_daily_ledger"]["daily_ledger_sha256"],
             forecast_as_of_time=as_of_time,
         )
 
@@ -4159,6 +4176,7 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
                 forecast_loaded=loaded,
                 forecast_dataset_snapshot=tampered_snapshot,
                 canonical_batch_proof=proof,
+                canonical_daily_ledger_sha256=state["canonical_daily_ledger"]["daily_ledger_sha256"],
                 forecast_as_of_time=as_of_time,
             )
 
@@ -4172,6 +4190,7 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
             format_spec=format_spec,
             forecast_loaded=replace(loaded, rows=tuple(tampered_rev_rows)),
             canonical_batch_proof=proof,
+            canonical_daily_ledger_sha256=state["canonical_daily_ledger"]["daily_ledger_sha256"],
             forecast_as_of_time=as_of_time,
         )
     tampered_snap_rows = [dict(r) for r in loaded.rows]
@@ -4183,6 +4202,7 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
             format_spec=format_spec,
             forecast_loaded=replace(loaded, rows=tuple(tampered_snap_rows)),
             canonical_batch_proof=proof,
+            canonical_daily_ledger_sha256=state["canonical_daily_ledger"]["daily_ledger_sha256"],
             forecast_as_of_time=as_of_time,
         )
     with pytest.raises(readback.SimulatedDataValidationError, match="FORECAST_CANONICAL_PROOF_REQUIRED"):
@@ -4203,6 +4223,7 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
             forecast_loaded=loaded,
             forecast_dataset_snapshot=wrong_snapshot,
             canonical_batch_proof=proof,
+            canonical_daily_ledger_sha256=state["canonical_daily_ledger"]["daily_ledger_sha256"],
             forecast_as_of_time=as_of_time,
         )
 
