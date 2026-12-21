@@ -1107,3 +1107,152 @@ def test_missing_event_denominator_is_unknown_without_aborting_other_dimensions(
     restored = coerce_operational_events(dimension, [event.to_dict()], default_tenant_id=TENANT_ID, default_store_id=store)[0]
     assert getattr(restored, denominator) is None
 
+
+def _operational_input_events() -> dict[str, dict]:
+    """One SIMULATED, same-store source record per non-revenue dimension."""
+    return {
+        dimension: {
+            "event_id": f"source-{dimension}",
+            "business_date": "2026-06-26",
+            "source_snapshot_ids": [f"simulated-{dimension}"],
+            "data_quality_score": 1.0,
+            **values,
+        }
+        for dimension, values in {
+            "unit_cost": {"total_cost": 1500, "service_units": 100, "baseline_unit_cost": 10},
+            "cs_topic": {"topic": "refund", "topic_case_count": 25, "total_service_orders": 100},
+            "equipment_downtime": {"machine_id": "M1", "downtime_minutes": 250, "scheduled_minutes": 1000},
+        }.items()
+    }
+
+
+@pytest.mark.parametrize("dimension", ["unit_cost", "cs_topic", "equipment_downtime"])
+@pytest.mark.parametrize("source_key", ["observations", "series"])
+@pytest.mark.parametrize("include_events", [False, True])
+def test_non_revenue_input_rejects_revenue_history_before_any_batch_write(
+    dimension, source_key, include_events, monkeypatch,
+) -> None:
+    from unittest.mock import Mock
+
+    repo = InMemoryForecastOpsRepository()
+    writes = Mock(side_effect=AssertionError("invalid batch reached persistence"))
+    for name in (
+        "save_forecast", "save_prediction_run", "save_canonical_forecast",
+        "save_prediction", "save_alert", "save_handoff",
+    ):
+        monkeypatch.setattr(repo, name, writes)
+    invalid = {
+        "tenant_id": TENANT_ID, "store_id": "store-001", "target_metric": dimension,
+        "prediction_origin_time": PREDICTION_TIME,
+        source_key: [_observation(26, 25, 100).to_dict()],
+    }
+    if include_events:
+        invalid["operational_events"] = [_operational_input_events()[dimension]]
+    # A valid first item must not be partially saved when the second item has
+    # revenue/SiteScore evidence masquerading as an operational dimension.
+    with pytest.raises(ForecastOpsError, match="revenue/SiteScore observations"):
+        run_forecastops_batch_forecast(
+            inputs=[
+                ForecastInput(
+                    tenant_id=TENANT_ID, store_id="store-001",
+                    observations=(_observation(26, 50, 100),),
+                    prediction_origin_time=PREDICTION_TIME,
+                ),
+                invalid,
+            ],
+            job_id="invalid-source-batch", repository=repo,
+            policy_repository=_policy_repository(), runtime_mode="local",
+        )
+    writes.assert_not_called()
+    assert repo.history(TENANT_ID, "store-001") == []
+    assert repo.list_alerts(TENANT_ID) == []
+    assert repo.list_handoffs(TENANT_ID) == []
+    assert repo.get_prediction_run(TENANT_ID, "pred-run-forecast-invalid-source-batch") is None
+    assert repo.get_predictions(TENANT_ID, "pred-run-forecast-invalid-source-batch") == []
+
+
+@pytest.mark.parametrize("dimension", ["unit_cost", "cs_topic", "equipment_downtime"])
+def test_typed_non_revenue_input_rejects_revenue_history_at_construction(dimension) -> None:
+    # Typed worker/service inputs must enforce the same rule as mappings,
+    # before approved revenue feedback could remove their observations.
+    with pytest.raises(ForecastOpsError, match="revenue/SiteScore observations"):
+        ForecastInput(
+            tenant_id=TENANT_ID, store_id="store-001", target_metric=dimension,
+            observations=(_observation(26, 25, 100),),
+        )
+
+
+@pytest.mark.parametrize("dimension", ["unit_cost", "cs_topic", "equipment_downtime"])
+def test_revenue_input_rejects_operational_event_sources(dimension) -> None:
+    from modules.forecastops.domain.forecasting import coerce_operational_events
+
+    event = _operational_input_events()[dimension]
+    for key in ("operational_events", f"{dimension}_events"):
+        with pytest.raises(ForecastOpsError, match="not supported|cannot be used"):
+            ForecastInput.from_mapping(
+                {"tenant_id": TENANT_ID, "store_id": "store-001", key: [event]}
+            )
+    typed_events = coerce_operational_events(
+        dimension, [event], default_tenant_id=TENANT_ID, default_store_id="store-001",
+    )
+    with pytest.raises(ForecastOpsError, match="revenue inputs cannot contain operational events"):
+        ForecastInput(tenant_id=TENANT_ID, store_id="store-001", operational_events=typed_events)
+
+
+@pytest.mark.parametrize("dimension", ["unit_cost", "cs_topic", "equipment_downtime"])
+def test_operational_input_rejects_wrong_dimension_and_ambiguous_event_fields(dimension) -> None:
+    events = _operational_input_events()
+    base = {"tenant_id": TENANT_ID, "store_id": "store-001", "target_metric": dimension}
+    for other_dimension, event in events.items():
+        if other_dimension == dimension:
+            continue
+        with pytest.raises(ForecastOpsError, match="cannot be used"):
+            ForecastInput.from_mapping({**base, f"{other_dimension}_events": [event]})
+        with pytest.raises(ForecastOpsError, match="invalid event fields"):
+            ForecastInput.from_mapping({**base, "operational_events": [event]})
+    with pytest.raises(ForecastOpsError, match="not both"):
+        ForecastInput.from_mapping(
+            {**base, "operational_events": [], f"{dimension}_events": [events[dimension]]}
+        )
+
+
+def test_forecastops_api_accepts_same_dimension_events_and_preserves_missing_data() -> None:
+    client = TestClient(_app(), headers=FORECASTOPS_HEADERS)
+    events = _operational_input_events()
+    inputs = [
+        {"store_id": "store-sources", "target_metric": "revenue",
+         "observations": [{"business_date": "2026-06-26", "actual_revenue": 50,
+                           "site_score_baseline_p50": 100}]},
+        *[
+            {"store_id": "store-sources", "target_metric": dimension,
+             f"{dimension}_events": [event]}
+            for dimension, event in events.items()
+        ],
+        {"store_id": "store-missing", "target_metric": "cs_topic", "operational_events": []},
+    ]
+    response = client.post(
+        "/forecastops/forecast-jobs",
+        json={"inputs": inputs, "prediction_origin_time": PREDICTION_TIME.isoformat()},
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert len(body["forecasts"]) == len(body["alerts"]) == 5
+    observed = [alert for alert in body["alerts"] if alert["store_id"] == "store-sources"]
+    assert {alert["evidence_json"]["target_metric"] for alert in observed} == {"revenue", *events}
+    assert all(alert["alert_level"] == "red" for alert in observed)
+    for alert in observed:
+        evidence = alert["evidence_json"]
+        dimension = evidence["target_metric"]
+        if dimension != "revenue":
+            assert evidence["source_event_ids"] == [f"source-{dimension}"]
+            assert evidence["source_snapshot_ids"] == [f"simulated-{dimension}"]
+            assert evidence["model_trained"] is False
+    missing = next(alert for alert in body["alerts"] if alert["store_id"] == "store-missing")
+    assert missing["alert_level"] == "unknown"
+    assert missing["alert_reason_code"] == "missing_data"
+    assert missing["evidence_json"]["source_event_ids"] == []
+    assert all(handoff["store_id"] != "store-missing" for handoff in body["handoffs"])
+    predictions = client.get(f"/forecastops/prediction-runs/{body['forecasts'][0]['prediction_run_id']}")
+    assert predictions.status_code == 200
+    assert len(predictions.json()["predictions"]) == 5
+

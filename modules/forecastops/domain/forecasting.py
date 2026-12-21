@@ -610,6 +610,29 @@ class ForecastInput:
         UnitCostEvent | CustomerServiceTopicEvent | EquipmentDowntimeEvent, ...
     ] = ()
 
+    def __post_init__(self) -> None:
+        self.validate_sources()
+
+    def validate_sources(self) -> OperationalDimensionSpec:
+        """Keep revenue history and operational event sources dimension-specific.
+
+        Called at construction (before feedback can filter observations) and at
+        scoring, so mapping and typed-input callers share the same boundary.
+        An empty operational input is valid missing data, not revenue history.
+        """
+        spec = resolve_operational_dimension(self.target_metric)
+        if spec is None or spec.dimension.value != str(self.target_metric or "").strip().lower():
+            raise ForecastOpsError(f"Unsupported operational dimension '{self.target_metric}'")
+        if spec.dimension is OperationalDimension.REVENUE:
+            if self.operational_events:
+                raise ForecastOpsError("revenue inputs cannot contain operational events")
+        elif self.observations:
+            raise ForecastOpsError(
+                f"{spec.dimension.value} inputs require same-dimension operational events; "
+                "revenue/SiteScore observations are not supported"
+            )
+        return spec
+
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> ForecastInput:
         store_id = str(data["store_id"])
@@ -622,18 +645,25 @@ class ForecastInput:
             for item in data.get("observations", data.get("series", ()))
         )
         raw_events = data.get("operational_events")
-        if raw_events is None:
-            event_key = {
-                OperationalDimension.UNIT_COST.value: "unit_cost_events",
-                OperationalDimension.CS_TOPIC.value: "cs_topic_events",
-                OperationalDimension.EQUIPMENT_DOWNTIME.value: "equipment_downtime_events",
-            }.get(target_metric.strip().lower())
-            if event_key and event_key in data:
-                raw_events = data.get(event_key)
+        for dimension in OperationalDimension:
+            if dimension is OperationalDimension.REVENUE:
+                continue
+            event_key = f"{dimension.value}_events"
+            if data.get(event_key) is None:
+                continue
+            if dimension.value != target_metric.strip().lower():
+                raise ForecastOpsError(
+                    f"{event_key} cannot be used for target_metric {target_metric!r}"
+                )
+            if raw_events is not None:
+                raise ForecastOpsError(
+                    f"use either operational_events or {event_key}, not both"
+                )
+            raw_events = data[event_key]
         operational_events: tuple[
             UnitCostEvent | CustomerServiceTopicEvent | EquipmentDowntimeEvent, ...
         ] = ()
-        if raw_events is not None and target_metric.strip().lower() != OperationalDimension.REVENUE.value:
+        if raw_events is not None:
             operational_events = coerce_operational_events(
                 target_metric,
                 raw_events,
@@ -1517,14 +1547,10 @@ def _forecast_one(
         raise ForecastOpsError(
             f"ForecastOps horizon_days must be one of the canonical values: {supported}"
         )
-    spec = resolve_operational_dimension(forecast_input.target_metric)
-    if spec is None or spec.dimension.value != str(forecast_input.target_metric or "").strip().lower():
-        raise ForecastOpsError(f"Unsupported operational dimension '{forecast_input.target_metric}'")
+    spec = forecast_input.validate_sources()
 
     origin = _utc_datetime(prediction_origin_time)
-    if spec.dimension is not OperationalDimension.REVENUE and (
-        forecast_input.operational_events or not forecast_input.observations
-    ):
+    if spec.dimension is not OperationalDimension.REVENUE:
         coerced_events = coerce_operational_events(
             spec.dimension.value,
             forecast_input.operational_events,
@@ -1675,10 +1701,7 @@ def _forecast_one(
         model_metadata = dict(engine_result.metadata)
 
     selected_band = bands[f"w{selected_horizon_weeks}"]
-    if spec.dimension in {OperationalDimension.REVENUE, OperationalDimension.UNIT_COST}:
-        gap_ratio = _sitescore_gap_ratio(actual=actual, baseline=baseline)
-    else:
-        gap_ratio = _ratio_metric(numerator=actual, denominator=baseline)
+    gap_ratio = _sitescore_gap_ratio(actual=actual, baseline=baseline)
     metric_value = (
         gap_ratio if baseline is not None and baseline > 0 and observations else None
     )
@@ -2117,11 +2140,18 @@ def coerce_operational_events(
         if isinstance(raw, expected_cls):
             event = raw
         elif isinstance(raw, Mapping):
-            event = expected_cls.from_mapping(
-                raw,
-                default_tenant_id=norm_tenant,
-                default_store_id=norm_store,
-            )
+            try:
+                event = expected_cls.from_mapping(
+                    raw,
+                    default_tenant_id=norm_tenant,
+                    default_store_id=norm_store,
+                )
+            except ForecastOpsError:
+                raise
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ForecastOpsError(
+                    f"invalid event fields for dimension {spec.dimension.value!r}"
+                ) from exc
         else:
             raise ForecastOpsError(
                 f"invalid event type {type(raw).__name__} for dimension {spec.dimension.value!r}"
@@ -2500,12 +2530,6 @@ def _sitescore_gap_ratio(*, actual: float, baseline: float | None) -> float:
     if baseline is None or baseline <= 0:
         return 0.0
     return round((actual - baseline) / baseline, 4)
-
-
-def _ratio_metric(*, numerator: float, denominator: float | None) -> float:
-    if denominator is None or denominator <= 0:
-        return 0.0
-    return round(numerator / denominator, 4)
 
 
 def _ordered_band(band: ForecastBand) -> ForecastBand:
