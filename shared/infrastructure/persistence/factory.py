@@ -656,12 +656,7 @@ def _default_decision_policy_repository() -> InMemoryDecisionPolicyRepository:
     )
 
 
-def _memory_bundle(
-    worm_sink: AuditWormSink | None = None,
-    *,
-    market_data_facade: Any = None,
-    target_format_registry: Any = None,
-) -> PersistenceBundle:
+def _memory_bundle(worm_sink: AuditWormSink | None = None) -> PersistenceBundle:
     from models.shared_ml.artifact_store import InMemoryArtifactStore
     from modules.adlift.infrastructure import InMemoryAdLiftRepository
     from modules.avm.infrastructure import InMemoryAVMRepository
@@ -725,16 +720,8 @@ def _memory_bundle(
     mem_audit_log = InMemoryAuditLog(worm_sink=worm_sink)
     from shared.auth.feature_flags import default_registry
     memory_flags = default_registry()
-    resolved_facade = (
-        market_data_facade
-        if market_data_facade is not None
-        else _build_market_data_facade_from_env(mem_audit_log)
-    )
-    resolved_format_registry = (
-        target_format_registry
-        if target_format_registry is not None
-        else _build_target_format_registry_from_env()
-    )
+    resolved_facade = _build_market_data_facade_from_env(mem_audit_log)
+    resolved_format_registry = _build_target_format_registry_from_env()
 
     return PersistenceBundle(
         mode="memory",
@@ -785,11 +772,7 @@ def _memory_bundle(
 
 
 def _durable_bundle(
-    db_path: str | Path,
-    *,
-    worm_sink: AuditWormSink | None = None,
-    market_data_facade: Any = None,
-    target_format_registry: Any = None,
+    db_path: str | Path, *, worm_sink: AuditWormSink | None = None
 ) -> PersistenceBundle:
     from modules.adlift.infrastructure.campaign_repository import DurableAdLiftCampaignRepository
     from modules.external_data.workers.scheduled_fetch import DurableExternalFetchStateStore
@@ -870,16 +853,8 @@ def _durable_bundle(
     durable_audit_log = DurableAuditLog(engine, worm_sink=resolved_worm_sink)
     durable_manual_corr_repo = DurableManualCorrectionRepository(engine)
     try:
-        resolved_facade = (
-            market_data_facade
-            if market_data_facade is not None
-            else _build_market_data_facade_from_env(durable_audit_log)
-        )
-        resolved_format_registry = (
-            target_format_registry
-            if target_format_registry is not None
-            else _build_target_format_registry_from_env()
-        )
+        resolved_facade = _build_market_data_facade_from_env(durable_audit_log)
+        resolved_format_registry = _build_target_format_registry_from_env()
     except Exception:
         engine.close()
         raise
@@ -942,8 +917,6 @@ def _postgres_bundle(
     database_url: str,
     *,
     worm_sink: AuditWormSink | None = None,
-    market_data_facade: Any = None,
-    target_format_registry: Any = None,
 ) -> PersistenceBundle:
     from modules.adlift.infrastructure.campaign_repository import DurableAdLiftCampaignRepository
     from modules.external_data.workers.scheduled_fetch import DurableExternalFetchStateStore
@@ -1060,16 +1033,8 @@ def _postgres_bundle(
     pg_audit_log = DurableAuditLog(engine, worm_sink=resolved_worm_sink)
     pg_manual_corr_repo = DurableManualCorrectionRepository(engine)
     try:
-        resolved_facade = (
-            market_data_facade
-            if market_data_facade is not None
-            else _build_market_data_facade_from_env(pg_audit_log)
-        )
-        resolved_format_registry = (
-            target_format_registry
-            if target_format_registry is not None
-            else _build_target_format_registry_from_env()
-        )
+        resolved_facade = _build_market_data_facade_from_env(pg_audit_log)
+        resolved_format_registry = _build_target_format_registry_from_env()
     except Exception:
         engine.close()
         raise
@@ -1140,8 +1105,6 @@ def build_persistence(
     *,
     mode: str | None = None,
     db_path: str | Path | None = None,
-    market_data_facade: Any = None,
-    target_format_registry: Any = None,
 ) -> PersistenceBundle:
     """Build the persistence bundle for the configured backend.
 
@@ -1164,11 +1127,6 @@ def build_persistence(
             "persistence bundle; memory and SQLite are local/test surrogates."
         )
     worm_sink = build_audit_worm_sink_from_env()
-    resolved_format_registry = (
-        target_format_registry
-        if target_format_registry is not None
-        else _build_target_format_registry_from_env()
-    )
     if resolved_mode in _POSTGRES_MODES:
         if db_path is not None:
             raise ValueError("db_path is only valid for SQLite persistence")
@@ -1177,12 +1135,7 @@ def build_persistence(
             raise RuntimeError(
                 "ODAY_DATABASE_URL is required for PostgreSQL persistence"
             )
-        bundle = _postgres_bundle(
-            resolved_url,
-            worm_sink=worm_sink,
-            market_data_facade=market_data_facade,
-            target_format_registry=resolved_format_registry,
-        )
+        bundle = _postgres_bundle(resolved_url, worm_sink=worm_sink)
         if require_live_data and not bundle.is_production:
             bundle.engine.close()
             raise RuntimeError(
@@ -1192,17 +1145,8 @@ def build_persistence(
         return bundle
     if resolved_mode in _DURABLE_MODES:
         resolved_path = db_path or os.environ.get("ODP_DB_PATH", DEFAULT_DB_PATH)
-        return _durable_bundle(
-            resolved_path,
-            worm_sink=worm_sink,
-            market_data_facade=market_data_facade,
-            target_format_registry=resolved_format_registry,
-        )
-    return _memory_bundle(
-        worm_sink=worm_sink,
-        market_data_facade=market_data_facade,
-        target_format_registry=resolved_format_registry,
-    )
+        return _durable_bundle(resolved_path, worm_sink=worm_sink)
+    return _memory_bundle(worm_sink=worm_sink)
 
 
 __all__ = ["DEFAULT_DB_PATH", "PersistenceBundle", "build_persistence"]
