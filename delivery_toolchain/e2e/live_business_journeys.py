@@ -1827,11 +1827,12 @@ def replayed_write_markers(
     *,
     headers: Mapping[str, Any] | None = None,
     require_replay_header: bool = False,
+    include_values: bool = True,
 ) -> list[str]:
     """What a write reply says against having written anything new."""
 
     markers = [
-        f"{name}={payload[name]!r}"
+        f"{name}={payload[name]!r}" if include_values else f"{name}:replayed"
         for name, fresh in FRESH_WRITE_MARKERS.items()
         if name in payload and payload[name] is not fresh
     ]
@@ -1839,14 +1840,22 @@ def replayed_write_markers(
     if isinstance(nested_export, Mapping):
         for name, fresh in FRESH_WRITE_MARKERS.items():
             if name in nested_export and nested_export[name] is not fresh:
-                markers.append(f"export.{name}={nested_export[name]!r}")
+                markers.append(
+                    f"export.{name}={nested_export[name]!r}"
+                    if include_values
+                    else f"export.{name}:replayed"
+                )
     found_header = False
     if isinstance(headers, Mapping):
         for key, value in headers.items():
             if str(key).lower() == "idempotency-replayed":
                 found_header = True
                 if not isinstance(value, str) or value.strip().lower() != "false":
-                    markers.append(f"header:Idempotency-Replayed={value!r}")
+                    markers.append(
+                        f"header:Idempotency-Replayed={value!r}"
+                        if include_values
+                        else "header:Idempotency-Replayed:replayed"
+                    )
     if require_replay_header and not found_header:
         markers.append("header:Idempotency-Replayed=<missing>")
     return markers
@@ -3688,7 +3697,7 @@ def _operator_export_history_row_ok(
     if len(range_parts) != 2:
         return False
     label_ok = (
-        True
+        row.get("programLabel") is None
         if "program_label" not in expected_export
         else row.get("programLabel") == expected_export.get("program_label")
     )
@@ -3924,6 +3933,8 @@ class GovernanceExportHistoryEvaluation:
     foreign_decision: bool = False
     shared_export_id: bool = False
     unapproved_fields: bool = False
+    verified_count: int | None = None
+    verified_correlation_id: str | None = None
 
 
 def evaluate_governance_export_history(
@@ -3939,6 +3950,9 @@ def evaluate_governance_export_history(
     failed: bool = False,
     recorded_count: Any = None,
     require_recorded_count: bool = False,
+    expected_correlation_id: Any = None,
+    recorded_correlation_id: Any = None,
+    require_recorded_correlation_id: bool = False,
     baseline_rows: Any = None,
     prev_same_format_rows: Any = None,
     prev_sequence_rows: Any = None,
@@ -3965,6 +3979,9 @@ def evaluate_governance_export_history(
     unapproved_rows = False
     foreign_decision = False
     shared_export_id = False
+    operator_envelope_bad = False
+    verified_count_val: int | None = None
+    verified_corr_val: str | None = None
 
     if failed or status != 200:
         reasons.append(f"{label}:unreadable(status={status})")
@@ -4113,23 +4130,70 @@ def evaluate_governance_export_history(
             ):
                 reasons.append(f"{label}:delivery_sequence_regressed")
 
+    if operator_format and payload is not None and not failed and status == 200:
+        payload_count = payload.get("count")
+        if rows_ok and type(payload_count) is int and payload_count == len(rows):
+            verified_count_val = payload_count
+        else:
+            operator_envelope_bad = True
+            reasons.append(f"{label}:operator_count_mismatch")
+        payload_corr = payload.get("correlation_id")
+        corr_ok = _nonempty_str(payload_corr) and payload_corr == payload_corr.strip()
+        if corr_ok and expected_correlation_id is not None:
+            corr_ok = (
+                _nonempty_str(expected_correlation_id)
+                and expected_correlation_id == expected_correlation_id.strip()
+                and payload_corr == expected_correlation_id
+            )
+        if corr_ok:
+            verified_corr_val = payload_corr
+        else:
+            operator_envelope_bad = True
+            reasons.append(f"{label}:operator_correlation_mismatch")
+    elif payload is None:
+        if rows_ok:
+            if require_recorded_count:
+                if type(recorded_count) is int and recorded_count == len(rows):
+                    verified_count_val = recorded_count
+            else:
+                verified_count_val = len(rows)
+        if operator_format and require_recorded_correlation_id:
+            rec_corr_ok = (
+                _nonempty_str(recorded_correlation_id)
+                and recorded_correlation_id == recorded_correlation_id.strip()
+            )
+            if rec_corr_ok and expected_correlation_id is not None:
+                rec_corr_ok = (
+                    _nonempty_str(expected_correlation_id)
+                    and expected_correlation_id == expected_correlation_id.strip()
+                    and recorded_correlation_id == expected_correlation_id
+                )
+            if rec_corr_ok:
+                verified_corr_val = recorded_correlation_id
+            else:
+                operator_envelope_bad = True
+                reasons.append(f"{label}:recorded_correlation_invalid")
+
     dependency = (
         "tenant-isolation"
         if (tenant_bad or foreign_decision or shared_export_id)
         else (
             "data-binding"
-            if (markers or forbidden_keys or unapproved_rows)
+            if (markers or forbidden_keys or unapproved_rows or operator_envelope_bad)
             else default_dependency
         )
     )
+    ok = not reasons
     return GovernanceExportHistoryEvaluation(
-        ok=not reasons,
+        ok=ok,
         reasons=tuple(reasons),
         dependency=dependency,
         tenant_bad=tenant_bad,
         foreign_decision=foreign_decision,
         shared_export_id=shared_export_id,
         unapproved_fields=bool(forbidden_keys or unapproved_rows),
+        verified_count=verified_count_val if ok else None,
+        verified_correlation_id=verified_corr_val if ok else None,
     )
 
 
@@ -5265,6 +5329,21 @@ def audit_identities(entry: Mapping[str, Any]) -> list[tuple[str, Any]]:
                 "sources_correlation_id",
                 "ledger_correlation_id",
                 "operator_packages_correlation_id",
+            )
+        )
+    if "decision_role_export_denied" in captured:
+        extra_gov_correlations.append(
+            _as_dict(captured["decision_role_export_denied"]).get(
+                "exporter_operator_packages_correlation_id"
+            )
+        )
+    if "cross_tenant_export_denied" in captured:
+        cross_refusal = _as_dict(captured["cross_tenant_export_denied"])
+        extra_gov_correlations.extend(
+            cross_refusal.get(k)
+            for k in (
+                "exporter_operator_packages_correlation_id",
+                "foreign_operator_packages_correlation_id",
             )
         )
     if "exporter_readback" in captured:
@@ -7566,6 +7645,7 @@ class JourneyRunner:
                 payload=op_packages_payload,
                 status=None if op_packages_resp is None else op_packages_resp.status,
                 failed=op_packages_resp is None or op_packages_resp.failed,
+                expected_correlation_id=op_packages_corr,
                 prev_sequence_rows=exports_rows if _object_rows(exports_rows) else None,
                 prev_sequence_operator=False,
                 default_dependency="business-data",
@@ -7599,6 +7679,7 @@ class JourneyRunner:
                 payload=foreign_op_packages_payload,
                 status=None if foreign_op_packages_resp is None else foreign_op_packages_resp.status,
                 failed=foreign_op_packages_resp is None or foreign_op_packages_resp.failed,
+                expected_correlation_id=foreign_op_packages_corr,
                 prev_sequence_rows=(
                     foreign_exports_rows if _object_rows(foreign_exports_rows) else None
                 ),
@@ -7796,7 +7877,11 @@ class JourneyRunner:
                 )
                 else (
                     "data-binding"
-                    if (preflight_forbidden_keys or preflight_unapproved_keys)
+                    if (
+                        preflight_forbidden_keys
+                        or preflight_unapproved_keys
+                        or any(ev.dependency == "data-binding" for ev in history_evals)
+                    )
                     else (
                         "scope-authorization"
                         if (home_coverage_problems or foreign_coverage_problems)
@@ -7826,9 +7911,9 @@ class JourneyRunner:
                 "tenant_retained_count": home_ledger_count,
                 "tenant_retained_digest": home_ledger_digest,
                 "observer_coverage": copy.deepcopy(home_ledger_coverage),
-                "operator_packages_correlation_id": op_packages_corr,
+                "operator_packages_correlation_id": home_op_eval.verified_correlation_id,
                 "operator_packages": copy.deepcopy(op_packages_rows),
-                "operator_packages_count": len(op_packages_rows),
+                "operator_packages_count": home_op_eval.verified_count,
             }
             self.result.captured["foreign_exporter_read"] = {
                 "correlation_id": foreign_exports_corr,
@@ -7845,9 +7930,9 @@ class JourneyRunner:
                 "tenant_retained_count": foreign_ledger_count,
                 "tenant_retained_digest": foreign_ledger_digest,
                 "observer_coverage": copy.deepcopy(foreign_ledger_coverage),
-                "operator_packages_correlation_id": foreign_op_packages_corr,
+                "operator_packages_correlation_id": foreign_op_eval.verified_correlation_id,
                 "operator_packages": copy.deepcopy(foreign_op_packages_rows),
-                "operator_packages_count": len(foreign_op_packages_rows),
+                "operator_packages_count": foreign_op_eval.verified_count,
             }
             self._latest_home_exports = copy.deepcopy(exports_rows)
             self._latest_home_op_packages = copy.deepcopy(op_packages_rows)
@@ -8304,6 +8389,7 @@ class JourneyRunner:
             payload=op_packages_payload,
             status=op_packages_resp.status,
             failed=op_packages_resp.failed,
+            expected_correlation_id=op_packages_corr,
             baseline_rows=before_op_packages,
             prev_same_format_rows=prev_home_op_packages,
             prev_sequence_rows=exports,
@@ -8363,6 +8449,7 @@ class JourneyRunner:
             payload=foreign_op_packages_payload,
             status=foreign_op_packages_resp.status,
             failed=foreign_op_packages_resp.failed,
+            expected_correlation_id=foreign_op_packages_corr,
             baseline_rows=before_foreign.get("operator_packages"),
             prev_same_format_rows=prev_foreign_op_packages,
             prev_sequence_rows=(
@@ -8397,10 +8484,8 @@ class JourneyRunner:
             "foreign_ledger": foreign_ledger,
             "foreign_audit": foreign_audit,
             "operator_packages_status": op_packages_resp.status,
-            "operator_packages_correlation_id": op_packages_corr,
-            "operator_packages_count": (
-                len(op_packages_rows) if op_eval.ok else None
-            ),
+            "operator_packages_correlation_id": op_eval.verified_correlation_id,
+            "operator_packages_count": op_eval.verified_count,
             "operator_packages": (
                 copy.deepcopy(op_packages_rows) if op_eval.ok else None
             ),
@@ -8413,10 +8498,10 @@ class JourneyRunner:
                 copy.deepcopy(foreign_exports_rows) if foreign_exports_eval.ok else None
             ),
             "foreign_operator_packages_status": foreign_op_packages_resp.status,
-            "foreign_operator_packages_correlation_id": foreign_op_packages_corr,
-            "foreign_operator_packages_count": (
-                len(foreign_op_packages_rows) if foreign_op_eval.ok else None
+            "foreign_operator_packages_correlation_id": (
+                foreign_op_eval.verified_correlation_id
             ),
+            "foreign_operator_packages_count": foreign_op_eval.verified_count,
             "foreign_operator_packages": (
                 copy.deepcopy(foreign_op_packages_rows) if foreign_op_eval.ok else None
             ),
@@ -8910,7 +8995,7 @@ class JourneyRunner:
             actor="exporter",
             label="decision-export-denied-exports",
         )
-        op_packages_resp, _ = self.send(
+        op_packages_resp, op_packages_corr = self.send(
             Step(
                 "read_operator_evidence_packages",
                 "GET",
@@ -9001,6 +9086,7 @@ class JourneyRunner:
             payload=op_packages_resp.payload if not op_packages_resp.failed else {},
             status=op_packages_resp.status,
             failed=op_packages_resp.failed,
+            expected_correlation_id=op_packages_corr,
             baseline_rows=before_op_packages,
             prev_same_format_rows=prev_home_op_packages,
             prev_sequence_rows=exports_rows if _object_rows(exports_rows) else None,
@@ -9053,9 +9139,10 @@ class JourneyRunner:
                 copy.deepcopy(exports_rows) if exporter_exports_unchanged else None
             ),
             "exporter_operator_packages_status": op_packages_resp.status,
-            "exporter_operator_packages_count": (
-                len(op_packages_rows) if exporter_op_packages_unchanged else None
+            "exporter_operator_packages_correlation_id": (
+                decision_op_eval.verified_correlation_id
             ),
+            "exporter_operator_packages_count": decision_op_eval.verified_count,
             "exporter_operator_packages": (
                 copy.deepcopy(op_packages_rows) if exporter_op_packages_unchanged else None
             ),
@@ -9208,7 +9295,7 @@ class JourneyRunner:
             actor="foreign_exporter",
             label="cross-tenant-foreign-export-readback",
         )
-        op_packages_resp, _ = self.send(
+        op_packages_resp, op_packages_corr = self.send(
             Step(
                 "read_operator_evidence_packages",
                 "GET",
@@ -9218,7 +9305,7 @@ class JourneyRunner:
             actor="exporter",
             label="cross-tenant-operator-packages-readback",
         )
-        foreign_op_packages_resp, _ = self.send(
+        foreign_op_packages_resp, foreign_op_packages_corr = self.send(
             Step(
                 "read_foreign_operator_evidence_packages",
                 "GET",
@@ -9312,6 +9399,7 @@ class JourneyRunner:
             payload=op_packages_resp.payload if not op_packages_resp.failed else {},
             status=op_packages_resp.status,
             failed=op_packages_resp.failed,
+            expected_correlation_id=op_packages_corr,
             baseline_rows=before_op_packages,
             prev_same_format_rows=prev_home_op_packages,
             prev_sequence_rows=exports_rows if _object_rows(exports_rows) else None,
@@ -9361,6 +9449,7 @@ class JourneyRunner:
             ),
             status=foreign_op_packages_resp.status,
             failed=foreign_op_packages_resp.failed,
+            expected_correlation_id=foreign_op_packages_corr,
             baseline_rows=before_foreign_op_packages,
             prev_same_format_rows=prev_foreign_op_packages,
             prev_sequence_rows=(
@@ -9433,9 +9522,10 @@ class JourneyRunner:
                 copy.deepcopy(exports_rows) if unchanged else None
             ),
             "exporter_operator_packages_status": op_packages_resp.status,
-            "exporter_operator_packages_count": (
-                len(op_packages_rows) if op_unchanged else None
+            "exporter_operator_packages_correlation_id": (
+                cross_home_op_eval.verified_correlation_id
             ),
+            "exporter_operator_packages_count": cross_home_op_eval.verified_count,
             "exporter_operator_packages": (
                 copy.deepcopy(op_packages_rows) if op_unchanged else None
             ),
@@ -9453,9 +9543,10 @@ class JourneyRunner:
                 else None
             ),
             "foreign_operator_packages_status": foreign_op_packages_resp.status,
-            "foreign_operator_packages_count": (
-                len(foreign_op_packages_rows) if foreign_op_unchanged else None
+            "foreign_operator_packages_correlation_id": (
+                cross_foreign_op_eval.verified_correlation_id
             ),
+            "foreign_operator_packages_count": cross_foreign_op_eval.verified_count,
             "foreign_operator_packages": (
                 copy.deepcopy(foreign_op_packages_rows)
                 if foreign_op_unchanged
@@ -9534,7 +9625,11 @@ class JourneyRunner:
                 self.result.write_readbacks[step.name] = self._served_bindings(
                     payload, step.response_bindings
                 )
-            replayed = replayed_write_markers(payload, headers=getattr(response, "headers", None))
+            replayed = replayed_write_markers(
+                payload,
+                headers=getattr(response, "headers", None),
+                include_values=not is_gov_export,
+            )
             mismatched_detail = (
                 list(step.response_bindings.keys())
                 if is_gov_export and mismatched
@@ -12943,6 +13038,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             ],
             recorded_count=exporter_read.get("operator_packages_count"),
             require_recorded_count=True,
+            recorded_correlation_id=exporter_read.get("operator_packages_correlation_id"),
+            require_recorded_correlation_id=True,
             prev_sequence_rows=before_exports,
             prev_sequence_operator=False,
             label="gate_preflight_home_operator",
@@ -12972,6 +13069,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             ],
             recorded_count=foreign_exporter_read.get("operator_packages_count"),
             require_recorded_count=True,
+            recorded_correlation_id=foreign_exporter_read.get(
+                "operator_packages_correlation_id"
+            ),
+            require_recorded_correlation_id=True,
             prev_sequence_rows=before_foreign_exports,
             prev_sequence_operator=False,
             label="gate_preflight_foreign_operator",
@@ -13015,6 +13116,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             status=exporter_readback.get("operator_packages_status"),
             recorded_count=exporter_readback.get("operator_packages_count"),
             require_recorded_count=True,
+            recorded_correlation_id=exporter_readback.get(
+                "operator_packages_correlation_id"
+            ),
+            require_recorded_correlation_id=True,
             baseline_rows=before_op_packages,
             prev_same_format_rows=cross_op_packages,
             prev_sequence_rows=after_exports,
@@ -13069,6 +13174,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             status=exporter_readback.get("foreign_operator_packages_status"),
             recorded_count=exporter_readback.get("foreign_operator_packages_count"),
             require_recorded_count=True,
+            recorded_correlation_id=exporter_readback.get(
+                "foreign_operator_packages_correlation_id"
+            ),
+            require_recorded_correlation_id=True,
             baseline_rows=before_foreign_op_packages,
             prev_same_format_rows=cross_foreign_op_packages,
             prev_sequence_rows=after_foreign_exports,
@@ -13859,6 +13968,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             status=refusal_decision.get("exporter_operator_packages_status"),
             recorded_count=refusal_decision.get("exporter_operator_packages_count"),
             require_recorded_count=True,
+            recorded_correlation_id=refusal_decision.get(
+                "exporter_operator_packages_correlation_id"
+            ),
+            require_recorded_correlation_id=True,
             baseline_rows=before_op_packages,
             prev_same_format_rows=before_op_packages,
             prev_sequence_rows=decision_exports,
@@ -13985,6 +14098,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             status=cross_proof.get("exporter_operator_packages_status"),
             recorded_count=cross_proof.get("exporter_operator_packages_count"),
             require_recorded_count=True,
+            recorded_correlation_id=cross_proof.get(
+                "exporter_operator_packages_correlation_id"
+            ),
+            require_recorded_correlation_id=True,
             baseline_rows=before_op_packages,
             prev_same_format_rows=decision_op_packages,
             prev_sequence_rows=cross_exports,
@@ -14032,6 +14149,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             status=cross_proof.get("foreign_operator_packages_status"),
             recorded_count=cross_proof.get("foreign_operator_packages_count"),
             require_recorded_count=True,
+            recorded_correlation_id=cross_proof.get(
+                "foreign_operator_packages_correlation_id"
+            ),
+            require_recorded_correlation_id=True,
             baseline_rows=before_foreign_op_packages,
             prev_same_format_rows=before_foreign_op_packages,
             prev_sequence_rows=cross_foreign_exports,

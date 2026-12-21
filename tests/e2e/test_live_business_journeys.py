@@ -11396,3 +11396,405 @@ def test_round18_foreign_readback_correlations_must_be_distinct(
             field_name,
             problems,
         )
+
+
+_R19_SENTINEL = "SENTINEL-RAW-R19-LEAK-VALUE"
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "body_idempotent_replay_true",
+        "body_idempotent_replay_sentinel",
+        "body_replayed_sentinel",
+        "body_created_false",
+        "body_created_sentinel",
+        "nested_export_replayed_true",
+        "nested_export_replayed_sentinel",
+        "header_true",
+        "header_sentinel",
+        "header_false_comma_sentinel",
+    ],
+)
+def test_round19_export_post_replay_uses_fixed_diagnostics_and_never_leaks(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+) -> None:
+    """Round-18 Finding 1: formal export POST replay fails with fixed diagnostics and zero raw leaks."""
+
+    class _ReplayedExportWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                payload = deepcopy(resp.payload)
+                headers = dict(resp.headers)
+                if case_id == "body_idempotent_replay_true":
+                    payload["idempotentReplay"] = True
+                elif case_id == "body_idempotent_replay_sentinel":
+                    payload["idempotentReplay"] = _R19_SENTINEL
+                elif case_id == "body_replayed_sentinel":
+                    payload["replayed"] = _R19_SENTINEL
+                elif case_id == "body_created_false":
+                    payload["created"] = False
+                elif case_id == "body_created_sentinel":
+                    payload["created"] = _R19_SENTINEL
+                elif case_id == "nested_export_replayed_true":
+                    payload["export"]["replayed"] = True
+                elif case_id == "nested_export_replayed_sentinel":
+                    payload["export"]["replayed"] = _R19_SENTINEL
+                elif case_id == "header_true":
+                    headers["Idempotency-Replayed"] = "true"
+                elif case_id == "header_sentinel":
+                    headers["Idempotency-Replayed"] = _R19_SENTINEL
+                elif case_id == "header_false_comma_sentinel":
+                    headers["Idempotency-Replayed"] = f"false, {_R19_SENTINEL}"
+                return Resp(resp.status, payload, headers=headers)
+            return resp
+
+    web = _ReplayedExportWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r19-replay-{case_id}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (case_id, entry["first_failure"])
+    assert entry["status"] == "FAILED", case_id
+    assert "write:export_evidence_package" in blockers(receipt, "governance"), case_id
+    for key in _R18_ALL_CAPTURE_KEYS:
+        assert key not in entry["captured"], (case_id, key)
+    assert "export_evidence_package" not in entry["write_readbacks"], case_id
+    assert _R19_SENTINEL not in raw_text, (case_id, "raw replay value leaked into receipt")
+    detail = str(entry["first_failure"]["detail"])
+    assert ":replayed" in detail, (case_id, detail)
+
+
+def _r19_run_governance_with_scope(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    web: BusinessWeb,
+    tag: str,
+    scope_doc: dict[str, Any],
+) -> tuple[int, str, dict[str, Any]]:
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / f"manifest-{tag}.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / f"scope-{tag}.json"
+    scope_path.write_text(json.dumps(scope_doc), encoding="utf-8")
+    output = tmp_path / f"receipt-{tag}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    rc = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    raw_text = output.read_text(encoding="utf-8")
+    return rc, raw_text, json.loads(raw_text)
+
+
+@pytest.mark.parametrize(
+    ("request_label", "get_label", "expect_pass"),
+    [
+        (None, _R19_SENTINEL, False),
+        ("Q4-Board-Pack", None, False),
+        ("Q4-Board-Pack", _R19_SENTINEL, False),
+        ("Q4-Board-Pack", "Q4-Board-Pack", True),
+    ],
+)
+def test_round19_new_operator_history_row_program_label_must_match_request_or_null(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request_label: str | None,
+    get_label: str | None,
+    expect_pass: bool,
+) -> None:
+    """Round-18 Finding 2: new operator history row must match specified programLabel or null."""
+
+    class _ProgramLabelWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._home_op_gets = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            if (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and is_home
+                and resp.status == 200
+            ):
+                self._home_op_gets += 1
+                if self._home_op_gets == 4:
+                    payload = deepcopy(resp.payload)
+                    payload["items"][-1]["programLabel"] = get_label
+                    return Resp(resp.status, payload, headers=resp.headers)
+            return resp
+
+    scope_doc = scope_document()
+    if request_label is not None:
+        scope_doc["journeys"]["governance"]["writes"]["export_evidence_package"]["body"][
+            "programLabel"
+        ] = request_label
+    web = _ProgramLabelWeb()
+    _r16_seed_priors(web)
+    tag = f"r19-label-{'none' if request_label is None else 'set'}-{'pass' if expect_pass else ('null' if get_label is None else 'bad')}"
+    rc, raw_text, receipt = _r19_run_governance_with_scope(
+        clean_env, tmp_path, monkeypatch, web, tag, scope_doc
+    )
+    entry = receipt["journeys"]["governance"]
+    if expect_pass:
+        assert rc == 0, entry["first_failure"]
+        assert entry["status"] == "PASSED"
+        assert entry["captured"]["exporter_readback"]["operator_packages"][-1]["programLabel"] == "Q4-Board-Pack"
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+        return
+
+    assert rc == 1, entry
+    assert entry["status"] == "FAILED"
+    assert "readback:exporter_served_decision" in blockers(receipt, "governance")
+    assert entry["captured"]["exporter_readback"]["operator_packages"] is None
+    assert _R19_SENTINEL not in raw_text
+
+    # Gate also rejects a resealed valid receipt with mismatched/unexpected programLabel.
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _raw, good_receipt = _r19_run_governance_with_scope(
+        clean_env, tmp_path, monkeypatch, good_web, f"{tag}-good", deepcopy(scope_doc)
+    )
+    assert good_rc == 0
+    tampered = deepcopy(good_receipt["journeys"]["governance"])
+    tampered["captured"]["exporter_readback"]["operator_packages"][-1]["programLabel"] = get_label
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+
+
+@pytest.mark.parametrize(
+    ("stage", "target_tenant", "target_idx", "expected_blocker", "cap_key", "corr_key", "count_key", "rows_key"),
+    [
+        ("preflight_home", "home", 1, "read:governance_history", None, None, None, None),
+        ("preflight_foreign", "foreign", 1, "read:governance_history", None, None, None, None),
+        (
+            "decision_refusal_home",
+            "home",
+            2,
+            "negative:decision_role_export_denied",
+            "decision_role_export_denied",
+            "exporter_operator_packages_correlation_id",
+            "exporter_operator_packages_count",
+            "exporter_operator_packages",
+        ),
+        (
+            "cross_refusal_home",
+            "home",
+            3,
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "exporter_operator_packages_correlation_id",
+            "exporter_operator_packages_count",
+            "exporter_operator_packages",
+        ),
+        (
+            "cross_refusal_foreign",
+            "foreign",
+            2,
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "foreign_operator_packages_correlation_id",
+            "foreign_operator_packages_count",
+            "foreign_operator_packages",
+        ),
+        (
+            "readback_home",
+            "home",
+            4,
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "operator_packages_correlation_id",
+            "operator_packages_count",
+            "operator_packages",
+        ),
+        (
+            "readback_foreign",
+            "foreign",
+            3,
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "foreign_operator_packages_correlation_id",
+            "foreign_operator_packages_count",
+            "foreign_operator_packages",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "stale_corr",
+        "sentinel_corr",
+        "missing_corr",
+        "untrimmed_corr",
+        "wrong_count",
+        "bool_count",
+        "missing_count",
+        "sentinel_count",
+    ],
+)
+def test_round19_operator_history_verifies_response_correlation_and_count(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    target_tenant: str,
+    target_idx: int,
+    expected_blocker: str,
+    cap_key: str | None,
+    corr_key: str | None,
+    count_key: str | None,
+    rows_key: str | None,
+    fault: str,
+) -> None:
+    """Round-18 Finding 3: operator history responses must match request correlation_id and len(items)."""
+
+    class _BadOperatorEnvelopeWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._op_calls: dict[str, int] = {"home": 0, "foreign": 0}
+            self._earlier_corr: str | None = None
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            cookie = headers.get("cookie", "")
+            req_corr = headers.get("x-correlation-id")
+            if method == "GET" and bare == "/api/v1/audit/evidence/exports" and req_corr:
+                if self._earlier_corr is None:
+                    self._earlier_corr = req_corr
+            req_tenant = (
+                "home"
+                if "odp_session=sess-governance.auditor" in cookie
+                else ("foreign" if "odp_session=sess-foreign.auditor" in cookie else "")
+            )
+            if (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and resp.status == 200
+                and req_tenant in self._op_calls
+            ):
+                self._op_calls[req_tenant] += 1
+                if req_tenant == target_tenant and self._op_calls[req_tenant] == target_idx:
+                    payload = deepcopy(resp.payload)
+                    if fault == "stale_corr":
+                        payload["correlation_id"] = self._earlier_corr
+                    elif fault == "sentinel_corr":
+                        payload["correlation_id"] = _R19_SENTINEL
+                    elif fault == "missing_corr":
+                        payload.pop("correlation_id", None)
+                    elif fault == "untrimmed_corr":
+                        payload["correlation_id"] = f" {payload['correlation_id']} "
+                    elif fault == "wrong_count":
+                        payload["count"] = len(payload["items"]) + 1
+                    elif fault == "bool_count":
+                        payload["count"] = True
+                    elif fault == "missing_count":
+                        payload.pop("count", None)
+                    elif fault == "sentinel_count":
+                        payload["count"] = _R19_SENTINEL
+                    return Resp(resp.status, payload, headers=resp.headers)
+                if req_corr and self._earlier_corr is None:
+                    self._earlier_corr = req_corr
+            return resp
+
+    web = _BadOperatorEnvelopeWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r19-env-{stage}-{fault}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (stage, fault, entry["first_failure"])
+    assert entry["status"] == "FAILED", (stage, fault, entry["first_failure"])
+    assert expected_blocker in blockers(receipt, "governance"), (stage, fault, blockers(receipt, "governance"))
+    assert _R19_SENTINEL not in raw_text, (stage, fault, "sentinel leaked into receipt")
+    if cap_key is None:
+        assert "exporter_read" not in entry["captured"]
+        assert "foreign_exporter_read" not in entry["captured"]
+    else:
+        assert corr_key is not None and count_key is not None and rows_key is not None
+        assert entry["captured"][cap_key][corr_key] is None, (stage, fault)
+        assert entry["captured"][cap_key][count_key] is None, (stage, fault)
+        assert entry["captured"][cap_key][rows_key] is None, (stage, fault)
+
+
+def test_round19_operator_history_positive_records_verified_distinct_correlations_and_counts(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-18 Finding 3 positive control: all 7 operator reads record distinct verified correlations and counts."""
+    web = BusinessWeb()
+    _r16_seed_priors(web)
+    rc, _raw, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, "r19-env-positive"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 0, entry["first_failure"]
+    cap = entry["captured"]
+    pairs = [
+        (cap["exporter_read"], "operator_packages_correlation_id", "operator_packages_count", "operator_packages"),
+        (cap["foreign_exporter_read"], "operator_packages_correlation_id", "operator_packages_count", "operator_packages"),
+        (cap["decision_role_export_denied"], "exporter_operator_packages_correlation_id", "exporter_operator_packages_count", "exporter_operator_packages"),
+        (cap["cross_tenant_export_denied"], "exporter_operator_packages_correlation_id", "exporter_operator_packages_count", "exporter_operator_packages"),
+        (cap["cross_tenant_export_denied"], "foreign_operator_packages_correlation_id", "foreign_operator_packages_count", "foreign_operator_packages"),
+        (cap["exporter_readback"], "operator_packages_correlation_id", "operator_packages_count", "operator_packages"),
+        (cap["exporter_readback"], "foreign_operator_packages_correlation_id", "foreign_operator_packages_count", "foreign_operator_packages"),
+    ]
+    seen_corrs: set[str] = set()
+    for container, corr_key, count_key, rows_key in pairs:
+        corr = container[corr_key]
+        assert isinstance(corr, str) and corr and corr == corr.strip()
+        assert corr not in seen_corrs
+        seen_corrs.add(corr)
+        assert type(container[count_key]) is int
+        assert container[count_key] == len(container[rows_key])
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []

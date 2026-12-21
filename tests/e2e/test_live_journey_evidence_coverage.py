@@ -10181,3 +10181,70 @@ def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields(
         _op_row("evd-r18-foreign-bad-by", shared_dec, by=home_exporter_acct),
     )
     _resealed_refusal(bad_foreign_actor, "governance")
+
+    # 7. Round-18 Finding 2: new operator readback row programLabel must match authorized outcome or null.
+    bad_unexpected_label = deepcopy(receipt)
+    assert "program_label" not in bad_unexpected_label["journeys"]["governance"]["scope"][
+        "authorized_outcomes"
+    ]["governance_export"]
+    bad_unexpected_label["journeys"]["governance"]["captured"]["exporter_readback"][
+        "operator_packages"
+    ][-1]["programLabel"] = "unexpected-label"
+    _resealed_refusal(bad_unexpected_label, "governance")
+
+    for bad_spec_label in (None, "wrong-label"):
+        bad_specified_label = deepcopy(receipt)
+        bad_specified_label["journeys"]["governance"]["scope"]["authorized_outcomes"][
+            "governance_export"
+        ]["program_label"] = "Q4-Board-Pack"
+        bad_specified_label["journeys"]["governance"]["captured"]["exporter_readback"][
+            "operator_packages"
+        ][-1]["programLabel"] = bad_spec_label
+        _resealed_refusal(bad_specified_label, "governance")
+
+    # 8. Round-18 Finding 3: all 7 operator history recorded correlation_id and count fields enforced.
+    op_slots = [
+        ("exporter_read", "operator_packages_correlation_id", "operator_packages_count"),
+        ("foreign_exporter_read", "operator_packages_correlation_id", "operator_packages_count"),
+        (
+            "decision_role_export_denied",
+            "exporter_operator_packages_correlation_id",
+            "exporter_operator_packages_count",
+        ),
+        (
+            "cross_tenant_export_denied",
+            "exporter_operator_packages_correlation_id",
+            "exporter_operator_packages_count",
+        ),
+        (
+            "cross_tenant_export_denied",
+            "foreign_operator_packages_correlation_id",
+            "foreign_operator_packages_count",
+        ),
+        ("exporter_readback", "operator_packages_correlation_id", "operator_packages_count"),
+        (
+            "exporter_readback",
+            "foreign_operator_packages_correlation_id",
+            "foreign_operator_packages_count",
+        ),
+    ]
+    for cap_key, corr_key, count_key in op_slots:
+        reused_corr = (
+            receipt["journeys"]["governance"]["captured"]["foreign_exporter_read"]["correlation_id"]
+            if cap_key != "foreign_exporter_read"
+            else receipt["journeys"]["governance"]["captured"]["exporter_read"]["correlation_id"]
+        )
+        for bad_corr in (None, "", "   ", " padded-corr ", reused_corr):
+            bad_c = deepcopy(receipt)
+            if bad_corr is None:
+                bad_c["journeys"]["governance"]["captured"][cap_key].pop(corr_key, None)
+            else:
+                bad_c["journeys"]["governance"]["captured"][cap_key][corr_key] = bad_corr
+            _resealed_refusal(bad_c, "governance")
+        for bad_count in (True, -1, 99, "1", None):
+            bad_n = deepcopy(receipt)
+            if bad_count is None:
+                bad_n["journeys"]["governance"]["captured"][cap_key].pop(count_key, None)
+            else:
+                bad_n["journeys"]["governance"]["captured"][cap_key][count_key] = bad_count
+            _resealed_refusal(bad_n, "governance")
