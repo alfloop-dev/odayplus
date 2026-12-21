@@ -9399,3 +9399,127 @@ def test_governance_receipt_accepts_delivered_new_and_prior_rows_and_rejects_ill
             flag_key
         ] = flag_val
         _resealed_refusal(bad_flag, "governance")
+
+
+def test_governance_receipt_enforces_sequential_canonical_and_operator_delivery_order() -> None:
+    exporter_id = fixtures.account_id("governance.auditor")
+    foreign_exporter_id = fixtures.account_id("foreign.auditor")
+    prior = {
+        "_requested_by": exporter_id,
+        "export_id": "evd-export-prior-seq-home",
+        "decision_id": "sitescore-decision-prior-seq-home",
+        "reason": "Prior home export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+    foreign_prior = {
+        **deepcopy(prior),
+        "_requested_by": foreign_exporter_id,
+        "_tenant_id": fixtures.FOREIGN_TENANT,
+        "export_id": "evd-export-prior-seq-foreign",
+        "decision_id": "sitescore-decision-prior-seq-foreign",
+        "reason": "Prior foreign export",
+    }
+    web = fixtures.BusinessWeb()
+    web.evidence_exports = [deepcopy(prior), deepcopy(foreign_prior)]
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+
+    # Positive: preflight canonical pending -> operator delivered -> readback delivered,
+    # and new export canonical readback pending -> operator readback delivered.
+    valid_prog = deepcopy(receipt)
+    cap = valid_prog["journeys"]["governance"]["captured"]
+    cap["exporter_read"]["operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    cap["exporter_readback"]["exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    cap["exporter_readback"]["operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    cap["exporter_readback"]["operator_packages"][-1].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    fixtures.reseal(valid_prog)
+    _assert_full(valid_prog)
+
+    # 1. New export delivered in canonical readback -> pending in operator readback.
+    bad_new = deepcopy(receipt)
+    c1 = bad_new["journeys"]["governance"]["captured"]
+    c1["exporter_readback"]["exports"][-1].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c1["exporter_readback"]["operator_packages"][-1].update(
+        deliveryStatus="pending", externalAcknowledged=False, downloadReady=False
+    )
+    _resealed_refusal(bad_new, "governance")
+
+    # 2. Prior export pending at preflight -> delivered in readback canonical -> pending in operator.
+    bad_prior_rb = deepcopy(receipt)
+    c2 = bad_prior_rb["journeys"]["governance"]["captured"]
+    c2["exporter_readback"]["exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c2["exporter_readback"]["operator_packages"][0].update(
+        deliveryStatus="pending", externalAcknowledged=False, downloadReady=False
+    )
+    _resealed_refusal(bad_prior_rb, "governance")
+
+    # 3. Prior export delivered in preflight canonical -> pending in preflight operator.
+    bad_prior_pre = deepcopy(receipt)
+    c3 = bad_prior_pre["journeys"]["governance"]["captured"]
+    c3["exporter_read"]["exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c3["exporter_read"]["operator_packages"][0].update(
+        deliveryStatus="pending", externalAcknowledged=False, downloadReady=False
+    )
+    c3["exporter_readback"]["exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c3["exporter_readback"]["operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    _resealed_refusal(bad_prior_pre, "governance")
+
+    # 4. Prior export delivered in preflight operator -> pending in readback canonical.
+    bad_cross_stage = deepcopy(receipt)
+    c4 = bad_cross_stage["journeys"]["governance"]["captured"]
+    c4["exporter_read"]["operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    c4["exporter_readback"]["exports"][0].update(
+        delivery_status="pending", external_acknowledged=False, download_ready=False
+    )
+    c4["exporter_readback"]["operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    _resealed_refusal(bad_cross_stage, "governance")
+
+    # 5. Foreign prior export delivered in preflight canonical -> pending in preflight operator.
+    bad_foreign = deepcopy(receipt)
+    c5 = bad_foreign["journeys"]["governance"]["captured"]
+    c5["foreign_exporter_read"]["exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c5["foreign_exporter_read"]["operator_packages"][0].update(
+        deliveryStatus="pending", externalAcknowledged=False, downloadReady=False
+    )
+    _resealed_refusal(bad_foreign, "governance")
+
+    # 6. Operator readback row with wrong auditEventId.
+    bad_audit_id = deepcopy(receipt)
+    bad_audit_id["journeys"]["governance"]["captured"]["exporter_readback"]["operator_packages"][
+        -1
+    ]["auditEventId"] = "evt-wrong-audit-id"
+    _resealed_refusal(bad_audit_id, "governance")

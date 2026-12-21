@@ -9261,3 +9261,379 @@ def test_governance_refusal_probe_rejects_illegal_prior_row_updates(mutation: st
     entry = receipt["journeys"]["governance"]
     assert entry["status"] == "FAILED", (mutation, entry["first_failure"])
     assert "negative:decision_role_export_denied" in blockers(receipt, "governance")
+
+
+def test_canonical_governance_worker_delivers_between_canonical_and_operator_readbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real worker completes pending -> delivered BETWEEN canonical GET and operator GET."""
+    from datetime import UTC, datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from apps.worker.oday_worker.handlers import build_default_registry
+    from modules.opsboard.audit.application.evidence_export import AuditEvidenceExportService
+    from modules.opsboard.audit.domain.evidence import DecisionCard, EvidenceExportRequest
+    from shared.audit.integrity import canonical_json
+    from shared.audit.persistence import GovernedEvidenceOperation, tombstone_retained_evidence
+
+    env_parts = _build_offline_canonical_governance_app(
+        tmp_path, monkeypatch, foreign_distinct_period_and_version=True
+    )
+    try:
+        client = env_parts["client"]
+        gov_service = env_parts["gov_service"]
+        engine = env_parts["engine"]
+        queue = env_parts["queue"]
+        evidence_store = env_parts["evidence_store"]
+        audit = env_parts["audit"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        pending_approval = env_parts["pending_approval"]
+        token_for = env_parts["token_for"]
+
+        # Seed formal legacy exports (active home, purged home, active foreign) whose
+        # program_id matches the canonical SiteScore decision_id string.
+        legacy_svc = AuditEvidenceExportService(audit_log=audit, evidence_store=evidence_store)
+        now = datetime.now(UTC)
+        for idx, (tid, sid, corr_id, should_purge) in enumerate(
+            (
+                (TENANT, account_id("governance.auditor"), "corr-leg-seq-h", False),
+                (TENANT, account_id("governance.auditor"), "corr-leg-seq-hp", True),
+                (FOREIGN_TENANT, account_id("foreign.auditor"), "corr-leg-seq-f", False),
+            )
+        ):
+            req = EvidenceExportRequest(
+                program_id=decision_obj.decision_id,
+                purpose=f"Legacy same-id export {idx}",
+                requested_by=sid,
+                from_time=now - timedelta(days=2),
+                to_time=now,
+                correlation_ids=(corr_id,),
+                export_scope="decision_cards",
+                data_classification="confidential",
+                sensitive=False,
+                masking_profile="masked",
+                identity_boundary="http-principal:"
+                + canonical_json({"subject_id": sid, "tenant_id": tid}),
+            )
+            card = DecisionCard(
+                decision_id=f"card-seq-{idx}",
+                decision_type="program_review",
+                module="opsboard",
+                title="Legacy Decision Card",
+                subject_ref=decision_obj.decision_id,
+                outcome="approved",
+                owner=sid,
+                decided_at=now - timedelta(days=1),
+                rationale="Shared legacy export rationale",
+                input_snapshot_id=f"snap-seq-{idx}",
+                subsidy_requirements=("DECISION",),
+                approval_ref=f"apr-seq-{idx}",
+            )
+            bundle = legacy_svc.export(req, decision_cards=(card,), generated_at=now)
+            if should_purge:
+                rec = evidence_store.get(bundle.export_id)
+                assert rec is not None
+                tomb = tombstone_retained_evidence(
+                    rec,
+                    context=GovernedEvidenceOperation(
+                        actor="retention.bot",
+                        role="retention_manager",
+                        reason="expired",
+                        correlation_id=f"corr-purge-{bundle.export_id}",
+                        requested_at=now,
+                    ),
+                )
+                engine.execute(
+                    "UPDATE durable_evidence_bundles SET bundle_json = ?, purged_at = ?, "
+                    "tombstone_hash = ?, governance_log_json = ?, governance_hash = ? "
+                    "WHERE export_id = ?",
+                    (
+                        json.dumps(tomb.bundle),
+                        tomb.purged_at.isoformat(),
+                        tomb.tombstone_hash,
+                        json.dumps(list(tomb.governance_log)),
+                        tomb.governance_hash,
+                        bundle.export_id,
+                    ),
+                )
+
+        worker_registry = build_default_registry()
+        delivery_handler = worker_registry.get("retained-evidence-delivery")
+        persistence = SimpleNamespace(
+            engine=engine,
+            job_queue=queue,
+            evidence_store=evidence_store,
+            audit_log=audit,
+        )
+
+        created_export_id: list[str] = []
+        delivered_between_reads: list[str] = []
+
+        class BetweenReadsDeliveryWeb(BusinessWeb):
+            def __init__(self) -> None:
+                super().__init__()
+                self.governance = gov_service.snapshot()
+
+            def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+                bare = urllib.parse.urlsplit(path).path
+                if (
+                    bare.startswith("/api/v1/operator/governance/")
+                    or bare.startswith("/api/v1/audit/evidence/")
+                    or bare == "/api/v1/audit/events"
+                ):
+                    headers = {
+                        str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+                    }
+                    cookie = headers.get("cookie", "")
+                    actor = (
+                        cookie.split("odp_session=sess-", 1)[1]
+                        if "odp_session=sess-" in cookie
+                        else ""
+                    )
+                    if actor:
+                        req_headers = {
+                            "authorization": f"Bearer {token_for(actor)}",
+                            "x-correlation-id": headers.get("x-correlation-id", "offline"),
+                        }
+                        if headers.get("x-operator-role"):
+                            req_headers["x-operator-role"] = headers["x-operator-role"]
+                        if headers.get("idempotency-key"):
+                            req_headers["idempotency-key"] = headers["idempotency-key"]
+                        real = client.request(
+                            method,
+                            path,
+                            json=kwargs.get("body") if method == "POST" else None,
+                            headers=req_headers,
+                        )
+                        try:
+                            resp_payload = real.json()
+                        except Exception:
+                            resp_payload = {"detail": real.text}
+                        if (
+                            method == "POST"
+                            and bare == "/api/v1/operator/governance/evidence-package"
+                            and real.status_code == 200
+                            and actor == "governance.auditor"
+                        ):
+                            created_export_id.append(resp_payload["export"]["export_id"])
+                        # Immediately AFTER canonical GET readback returns pending, run the
+                        # real delivery worker so the subsequent operator GET returns delivered.
+                        if (
+                            method == "GET"
+                            and bare == "/api/v1/audit/evidence/exports"
+                            and actor == "governance.auditor"
+                            and created_export_id
+                            and not delivered_between_reads
+                        ):
+                            eid = created_export_id[0]
+                            row = next(r for r in resp_payload["exports"] if r["export_id"] == eid)
+                            assert row["delivery_status"] == "pending"
+                            job = queue.get_by_idempotency_key(f"retained-evidence:{TENANT}:{eid}")
+                            assert job is not None
+                            delivery_handler(job, persistence)
+                            delivered_between_reads.append(eid)
+                        return Resp(real.status_code, resp_payload)
+                return super().request(method, path, **kwargs)
+
+        decided_at = decision_obj.history[-1].at
+        tz_plus8 = timezone(timedelta(hours=8))
+        scope = scope_document()
+        entry = scope["journeys"]["governance"]
+        entry["actors"]["exporter"] = "governance.auditor"
+        entry["account_ids"]["exporter"] = account_id("governance.auditor")
+        entry["records"]["approval_id"] = pending_approval["id"]
+        entry["records"]["evidence_decision_id"] = decision_obj.decision_id
+        entry["foreign_records"]["evidence_decision_id"] = foreign_decision_obj.decision_id
+        entry["writes"]["decision"] = {
+            "action": "approve",
+            "body": {"action": "approve", "reason": "Offline approval for sequential delivery test"},
+        }
+        entry["writes"]["export_evidence_package"] = {
+            "action": "export",
+            "body": {
+                "dateFrom": (decided_at - timedelta(days=2)).astimezone(tz_plus8).isoformat(),
+                "dateTo": (decided_at + timedelta(days=2)).astimezone(tz_plus8).isoformat(),
+                "modules": ["SiteScore"],
+                "contents": ["Decision Log", "Audit Trail"],
+                "format": "json",
+                "decisionId": decision_obj.decision_id,
+                "expectedDecisionVersion": decision_obj.version,
+                "reason": "Offline export delivered between canonical and operator GET",
+            },
+        }
+        env = credential_env()
+        exp_prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+        env[f"{exp_prefix}_USERNAME"] = "governance.auditor"
+        env[f"{exp_prefix}_PASSWORD"] = password_for("governance.auditor")
+        receipt, _, _ = run(
+            web=BetweenReadsDeliveryWeb(), scope=scope, environ=env, selection=["governance"]
+        )
+        result = receipt["journeys"]["governance"]
+        assert result["status"] == "PASSED", result["first_failure"]
+        eid = result["captured"]["evidence_export_id"]
+        assert delivered_between_reads == [eid]
+        canonical_row = next(
+            r for r in result["captured"]["exporter_readback"]["exports"] if r["export_id"] == eid
+        )
+        operator_row = next(
+            r for r in result["captured"]["exporter_readback"]["operator_packages"] if r["id"] == eid
+        )
+        assert canonical_row["delivery_status"] == "pending"
+        assert canonical_row["external_acknowledged"] is False
+        assert canonical_row["download_ready"] is False
+        assert operator_row["deliveryStatus"] == "delivered"
+        assert operator_row["externalAcknowledged"] is True
+        assert operator_row["downloadReady"] is True
+        assert operator_row["auditEventId"] == result["captured"]["evidence_export_audit_event_id"]
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], result) == []
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_blocker"),
+    [
+        ("new_export_delivered_then_pending", "readback:exporter_served_decision"),
+        ("prior_export_delivered_then_pending_readback", "readback:exporter_served_decision"),
+        ("prior_export_delivered_then_pending_preflight", "read:governance_history"),
+        ("prior_export_delivered_then_pending_refusal", "negative:decision_role_export_denied"),
+        ("wrong_audit_event_id_on_operator_readback", "readback:exporter_served_decision"),
+    ],
+)
+def test_governance_runner_rejects_sequential_delivery_regressions_and_wrong_audit_id(
+    scenario: str,
+    expected_blocker: str,
+) -> None:
+    prior = {
+        "_requested_by": account_id("governance.auditor"),
+        "export_id": "evd-prior-seq-check",
+        "decision_id": "sitescore-decision-prior-seq",
+        "reason": "Prior canonical retained export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": (
+            "delivered" if scenario == "prior_export_delivered_then_pending_preflight" else "pending"
+        ),
+        "external_acknowledged": scenario == "prior_export_delivered_then_pending_preflight",
+        "download_ready": scenario == "prior_export_delivered_then_pending_preflight",
+    }
+
+    class SequentialRegressionWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._canonical_gets = 0
+            self._operator_gets = 0
+            self._created_id: str | None = None
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            is_home_exporter = "odp_session=sess-governance.auditor" in headers.get("cookie", "")
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and is_home_exporter
+                and resp.status == 200
+            ):
+                self._created_id = resp.payload["export"]["export_id"]
+                if scenario == "new_export_delivered_then_pending":
+                    target = next(r for r in self.evidence_exports if r["export_id"] == self._created_id)
+                    target["delivery_status"] = "delivered"
+                    target["external_acknowledged"] = True
+                    target["download_ready"] = True
+            elif (
+                method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_home_exporter
+                and resp.status == 200
+            ):
+                self._canonical_gets += 1
+                if (
+                    scenario == "prior_export_delivered_then_pending_refusal"
+                    and self._canonical_gets == 2
+                ):
+                    for row in resp.payload["exports"]:
+                        if row["export_id"] == prior["export_id"]:
+                            row["delivery_status"] = "delivered"
+                            row["external_acknowledged"] = True
+                            row["download_ready"] = True
+                elif (
+                    scenario == "prior_export_delivered_then_pending_readback"
+                    and self._created_id is not None
+                ):
+                    for row in resp.payload["exports"]:
+                        if row["export_id"] == prior["export_id"]:
+                            row["delivery_status"] = "delivered"
+                            row["external_acknowledged"] = True
+                            row["download_ready"] = True
+            elif (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and is_home_exporter
+                and resp.status == 200
+            ):
+                self._operator_gets += 1
+                if (
+                    scenario == "prior_export_delivered_then_pending_preflight"
+                    and self._operator_gets == 1
+                ):
+                    for item in resp.payload["items"]:
+                        if item["id"] == prior["export_id"]:
+                            item["deliveryStatus"] = "pending"
+                            item["externalAcknowledged"] = False
+                            item["downloadReady"] = False
+                elif (
+                    scenario == "prior_export_delivered_then_pending_refusal"
+                    and self._operator_gets == 2
+                ):
+                    for item in resp.payload["items"]:
+                        if item["id"] == prior["export_id"]:
+                            item["deliveryStatus"] = "pending"
+                            item["externalAcknowledged"] = False
+                            item["downloadReady"] = False
+                elif self._created_id is not None:
+                    for item in resp.payload["items"]:
+                        if (
+                            scenario == "new_export_delivered_then_pending"
+                            and item["id"] == self._created_id
+                        ):
+                            item["deliveryStatus"] = "pending"
+                            item["externalAcknowledged"] = False
+                            item["downloadReady"] = False
+                        elif (
+                            scenario == "prior_export_delivered_then_pending_readback"
+                            and item["id"] == prior["export_id"]
+                        ):
+                            item["deliveryStatus"] = "pending"
+                            item["externalAcknowledged"] = False
+                            item["downloadReady"] = False
+                        elif (
+                            scenario == "wrong_audit_event_id_on_operator_readback"
+                            and item["id"] == self._created_id
+                        ):
+                            item["auditEventId"] = "evt-wrong-audit-id"
+            return resp
+
+    web = SequentialRegressionWeb()
+    web.evidence_exports = [deepcopy(prior)]
+    receipt, _, _ = run(web, selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    expected_status = (
+        "BLOCKED" if scenario == "prior_export_delivered_then_pending_preflight" else "FAILED"
+    )
+    assert entry["status"] == expected_status, (scenario, entry["first_failure"])
+    assert expected_blocker in blockers(receipt, "governance"), (
+        scenario,
+        blockers(receipt, "governance"),
+    )

@@ -1421,9 +1421,48 @@ def test_canonical_evidence_ledger_http_coexists_with_formal_legacy_exports_and_
             corr_id="corr-legacy-foreign-purged",
         ),
     )
-    # Mark both records expired so formal purge_expired tombstones them cleanly.
+    # Also seed active & purged legacy exports (home + foreign) whose business
+    # program_id happens to match the canonical SiteScore decision_id string.
+    home_same_id_legacy = _post_legacy(
+        actor.subject_id,
+        _legacy_payload(
+            program_id=body["decision_id"],
+            requested_by=actor.subject_id,
+            corr_id="corr-legacy-home-same-decision-id",
+        ),
+    )
+    purged_home_same_id_legacy = _post_legacy(
+        actor.subject_id,
+        _legacy_payload(
+            program_id=body["decision_id"],
+            requested_by=actor.subject_id,
+            corr_id="corr-legacy-home-same-decision-id-purged",
+        ),
+    )
+    foreign_same_id_legacy = _post_legacy(
+        foreign_subject,
+        _legacy_payload(
+            program_id=body["decision_id"],
+            requested_by=foreign_subject,
+            corr_id="corr-legacy-foreign-same-decision-id",
+        ),
+    )
+    purged_foreign_same_id_legacy = _post_legacy(
+        foreign_subject,
+        _legacy_payload(
+            program_id=body["decision_id"],
+            requested_by=foreign_subject,
+            corr_id="corr-legacy-foreign-same-decision-id-purged",
+        ),
+    )
+    # Mark expired records tombstoned via the canonical helper.
     past_retain = (now - timedelta(days=2)).isoformat()
-    for exp_id in (purged_home_legacy["export_id"], purged_foreign_legacy["export_id"]):
+    for exp_id in (
+        purged_home_legacy["export_id"],
+        purged_foreign_legacy["export_id"],
+        purged_home_same_id_legacy["export_id"],
+        purged_foreign_same_id_legacy["export_id"],
+    ):
         rec = delivery.evidence_store.get(exp_id)
         assert rec is not None
         from shared.audit.persistence import (
@@ -1483,13 +1522,49 @@ def test_canonical_evidence_ledger_http_coexists_with_formal_legacy_exports_and_
     assert unrelated.status_code == 200, unrelated.text
     unrel_json = unrelated.json()
     assert unrel_json["observer_coverage"]["complete"] is True
-    # Home records: canonical + home_legacy + other_home_legacy + restricted_home_legacy + purged_home_legacy = 5.
-    # Foreign legacy (active + purged) are excluded!
-    assert unrel_json["tenant_retained_count"] == 5
+    # Home records: canonical + 4 earlier home legacy + 2 same-decision-id home legacy = 7.
+    # Foreign legacy (active + purged, including same-decision-id) are excluded!
+    assert unrel_json["tenant_retained_count"] == 7
     assert unrel_json["correlation_match_count"] == 0
     assert unrel_json["correlation_export_ids"] == []
     assert foreign_legacy["export_id"] not in unrelated.text
     assert purged_foreign_legacy["export_id"] not in unrelated.text
+    assert foreign_same_id_legacy["export_id"] not in unrelated.text
+    assert purged_foreign_same_id_legacy["export_id"] not in unrelated.text
+
+    # Same-decision-id home legacy exports (active + purged) remain readable; foreign stay excluded.
+    home_same_id_resp = coexist_client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": "corr-legacy-home-same-decision-id"},
+        headers={"Authorization": f"Bearer {_tok(actor.subject_id)}"},
+    )
+    assert home_same_id_resp.status_code == 200
+    assert home_same_id_resp.json()["correlation_match_count"] == 1
+    assert home_same_id_resp.json()["correlation_export_ids"] == [home_same_id_legacy["export_id"]]
+
+    purged_home_same_id_resp = coexist_client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": "corr-legacy-home-same-decision-id-purged"},
+        headers={"Authorization": f"Bearer {_tok(actor.subject_id)}"},
+    )
+    assert purged_home_same_id_resp.status_code == 200
+    assert purged_home_same_id_resp.json()["correlation_match_count"] == 1
+    assert purged_home_same_id_resp.json()["correlation_export_ids"] == [
+        purged_home_same_id_legacy["export_id"]
+    ]
+
+    for foreign_corr in (
+        "corr-legacy-foreign-same-decision-id",
+        "corr-legacy-foreign-same-decision-id-purged",
+    ):
+        foreign_same_id_resp = coexist_client.get(
+            "/audit/evidence/ledger",
+            params={"correlation_id": foreign_corr},
+            headers={"Authorization": f"Bearer {_tok(actor.subject_id)}"},
+        )
+        assert foreign_same_id_resp.status_code == 200
+        assert foreign_same_id_resp.json()["correlation_match_count"] == 0
+        assert foreign_same_id_resp.json()["correlation_export_ids"] == []
 
     # 2. Querying home legacy, other-subject legacy, purged home legacy, foreign legacy, and canonical correlations.
     home_leg_resp = coexist_client.get(
@@ -1550,7 +1625,7 @@ def test_canonical_evidence_ledger_http_coexists_with_formal_legacy_exports_and_
     )
     assert conf_resp.status_code == 200
     assert conf_resp.json()["observer_coverage"]["complete"] is False
-    assert conf_resp.json()["tenant_retained_count"] == 4
+    assert conf_resp.json()["tenant_retained_count"] == 6
     assert conf_resp.json()["correlation_match_count"] == 0
     assert restricted_home_legacy["export_id"] not in conf_resp.text
 
@@ -1628,16 +1703,26 @@ def test_canonical_evidence_ledger_http_coexists_with_formal_legacy_exports_and_
     assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in tamper_resp.text
 
     # Test independent tamper variants on fresh isolated stores.
-    for variant in ("wrong_checksum", "with_delivery_intent", "colliding_sitescore_decision"):
+    for variant in (
+        "wrong_checksum",
+        "with_delivery_intent",
+        "purged_legacy_with_delivery_intent",
+        "legacy_with_canonical_audit_metadata",
+    ):
         sub_client, sub_parts, sub_body, _sub_map = client_parts(
             case, tmp_path / f"tamper-{variant}", monkeypatch
         )
         sub_svc, sub_del, sub_actor, _sub_sel, _sub_sink = sub_parts
         monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        legacy_program_id = (
+            sub_body["decision_id"]
+            if variant in {"purged_legacy_with_delivery_intent", "legacy_with_canonical_audit_metadata"}
+            else f"leg-{variant}"
+        )
         sub_leg = sub_client.post(
             "/audit/evidence/export",
             json=_legacy_payload(
-                program_id=f"leg-{variant}",
+                program_id=legacy_program_id,
                 requested_by=sub_actor.subject_id,
                 corr_id=f"corr-leg-{variant}",
             ),
@@ -1697,18 +1782,82 @@ def test_canonical_evidence_ledger_http_coexists_with_formal_legacy_exports_and_
                     "record_hash": sub_rec.record_hash,
                 },
             )
-        elif variant == "colliding_sitescore_decision":
-            monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
-            # Create a legacy export whose program_id collides with a real SiteScore decision_id.
-            monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
-            sub_client.post(
-                "/audit/evidence/export",
-                json=_legacy_payload(
-                    program_id=sub_body["decision_id"],
-                    requested_by=sub_actor.subject_id,
-                    corr_id="corr-colliding-decision",
+        elif variant == "purged_legacy_with_delivery_intent":
+            import json as _json
+
+            from shared.audit.persistence import tombstone_retained_evidence
+
+            tomb = tombstone_retained_evidence(
+                sub_rec,
+                context=GovernedEvidenceOperation(
+                    actor="retention.bot",
+                    role="retention_manager",
+                    reason="retention policy expiry test",
+                    correlation_id=f"corr-purge-{sub_leg_id}",
+                    requested_at=now,
                 ),
-                headers={"x-correlation-id": "corr-colliding-decision"},
+            )
+            sub_del.engine.execute(
+                "UPDATE durable_evidence_bundles SET bundle_json = ?, purged_at = ?, "
+                "tombstone_hash = ?, governance_log_json = ?, governance_hash = ? "
+                "WHERE export_id = ?",
+                (
+                    _json.dumps(tomb.bundle),
+                    tomb.purged_at.isoformat(),
+                    tomb.tombstone_hash,
+                    _json.dumps(list(tomb.governance_log)),
+                    tomb.governance_hash,
+                    sub_leg_id,
+                ),
+            )
+            sub_del.store.put(
+                "audit.retained_evidence_delivery",
+                sub_leg_id,
+                {
+                    "tenant_id": sub_actor.tenant_id,
+                    "export_id": sub_leg_id,
+                    "bundle_checksum": sub_rec.bundle_checksum,
+                    "record_hash": sub_rec.record_hash,
+                },
+            )
+        elif variant == "legacy_with_canonical_audit_metadata":
+            mixed_ev = sub_del.audit_log.record(
+                AuditEvent(
+                    event_type="audit.evidence_export.v1",
+                    actor=sub_actor.subject_id,
+                    action="export",
+                    resource=f"audit-evidence/{sub_rec.program_id}",
+                    outcome="ready",
+                    correlation_id=f"corr-leg-{variant}-mixed",
+                    metadata={
+                        "tenant_id": sub_actor.tenant_id,
+                        "decision_id": sub_body["decision_id"],
+                        "export_id": sub_leg_id,
+                        "purpose": sub_rec.purpose,
+                        "bundle_checksum": sub_rec.bundle_checksum,
+                        "policy_version": sub_rec.bundle["policy_version"],
+                        "identity_boundary": sub_rec.bundle["export_governance"]["identity_boundary"],
+                    },
+                )
+            )
+            sub_del.engine.execute(
+                "UPDATE durable_evidence_bundles SET audit_event_id = ? WHERE export_id = ?",
+                (mixed_ev.event_id, sub_leg_id),
+            )
+            from shared.audit.persistence import attach_retained_evidence_integrity
+
+            raw_row = sub_del.engine.query_one(
+                "SELECT * FROM durable_evidence_bundles WHERE export_id = ?", (sub_leg_id,)
+            )
+            updated_rec = sub_del.evidence_store._row_to_record(raw_row)
+            restamped = attach_retained_evidence_integrity(
+                updated_rec,
+                sequence=updated_rec.sequence,
+                previous_hash=updated_rec.previous_hash,
+            )
+            sub_del.engine.execute(
+                "UPDATE durable_evidence_bundles SET record_hash = ?, governance_hash = ? WHERE export_id = ?",
+                (restamped.record_hash, restamped.governance_hash, sub_leg_id),
             )
 
         monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")

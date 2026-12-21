@@ -525,15 +525,7 @@ class GeneralSiteScoreRetainedReader:
             ) from exc
         if intent is not None:
             return False
-        try:
-            decision = self.service.admission.source_owner.decisions.get_decision(
-                record.program_id
-            )
-        except Exception as exc:
-            raise SiteScoreEvidenceUnavailable(
-                "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
-            ) from exc
-        return not isinstance(decision, SiteScoreDecision)
+        return True
 
     def _observe_secondary_tenants(self, record, *, tenant_id: str) -> tuple[set[str], bool]:
         """Inspect secondary durable sources for tenant attribution and conflicts."""
@@ -542,6 +534,7 @@ class GeneralSiteScoreRetainedReader:
         observed_tenants: set[str] = set()
         has_invalid = False
         matched_legacy_audit = False
+        matched_foreign_legacy_audit = False
 
         if has_audit_id:
             try:
@@ -573,6 +566,12 @@ class GeneralSiteScoreRetainedReader:
                             legacy_tid, _legacy_sid = parsed_legacy
                             if legacy_tid != tenant_id:
                                 observed_tenants.add(legacy_tid)
+                                if self._legacy_audit_event_matches_record(
+                                    raw_event, record, tenant_id=legacy_tid
+                                ) and self._legacy_bundle_matches_record(
+                                    record, raw_event, tenant_id=legacy_tid
+                                ):
+                                    matched_foreign_legacy_audit = True
                             elif self._legacy_audit_event_matches_record(
                                 raw_event, record, tenant_id=tenant_id
                             ) and self._legacy_bundle_matches_record(
@@ -618,7 +617,10 @@ class GeneralSiteScoreRetainedReader:
                     has_invalid = True
                     observed_tenants.add(tenant_id)
 
-        if has_program_id:
+        is_verified_legacy = (
+            matched_legacy_audit or matched_foreign_legacy_audit
+        ) and intent is None
+        if has_program_id and not is_verified_legacy:
             try:
                 decision = self.service.admission.source_owner.decisions.get_decision(
                     record.program_id
@@ -628,9 +630,6 @@ class GeneralSiteScoreRetainedReader:
                     "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
                 ) from exc
             if isinstance(decision, SiteScoreDecision):
-                if matched_legacy_audit:
-                    has_invalid = True
-                    observed_tenants.add(tenant_id)
                 if isinstance(decision.tenant_id, str) and decision.tenant_id.strip():
                     observed_tenants.add(decision.tenant_id.strip())
 

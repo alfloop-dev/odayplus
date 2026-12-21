@@ -1434,11 +1434,95 @@ def test_ledger_coexists_with_formal_legacy_exports_and_rejects_contradictions(c
     assert r_ledger["tenant_retained_count"] == 0
     assert r_ledger["correlation_match_count"] == 0
 
-    # A legacy-shaped record carrying a canonical SiteScore decision ID fails closed.
+    # Formal legacy exports (active + purged, home + foreign) whose program_id equals
+    # a canonical SiteScore decision_id string still coexist cleanly when backed by
+    # their own verified legacy audit anchor, tenant boundary, and no delivery intent.
     colliding = _export_legacy(
         record.program_id, actor.tenant_id, actor.subject_id, "corr-leg-collide"
     )
+    purged_colliding = _export_legacy(
+        record.program_id, actor.tenant_id, actor.subject_id, "corr-leg-collide-purged"
+    )
+    foreign_colliding = _export_legacy(
+        record.program_id, "other-legacy-tenant", "foreign.auditor", "corr-leg-f-collide"
+    )
+    purged_foreign_colliding = _export_legacy(
+        record.program_id,
+        "other-legacy-tenant",
+        "foreign.auditor",
+        "corr-leg-f-collide-purged",
+    )
+    for target in (purged_colliding, purged_foreign_colliding):
+        target_tomb = tombstone_retained_evidence(
+            target,
+            context=GovernedEvidenceOperation(
+                actor="retention.bot",
+                role="retention_manager",
+                reason="expired",
+                correlation_id=f"corr-purge-{target.export_id}",
+                requested_at=now,
+            ),
+        )
+        delivery.engine.execute(
+            "UPDATE durable_evidence_bundles SET bundle_json = ?, purged_at = ?, "
+            "tombstone_hash = ?, governance_log_json = ?, governance_hash = ? WHERE export_id = ?",
+            (
+                json.dumps(target_tomb.bundle),
+                target_tomb.purged_at.isoformat(),
+                target_tomb.tombstone_hash,
+                json.dumps(list(target_tomb.governance_log)),
+                target_tomb.governance_hash,
+                target.export_id,
+            ),
+        )
+    purged_colliding_reloaded = delivery.evidence_store.get(purged_colliding.export_id)
+    purged_foreign_colliding_reloaded = delivery.evidence_store.get(
+        purged_foreign_colliding.export_id
+    )
     assert reader._classify_record_tenant(colliding, tenant_id=actor.tenant_id) == (
+        "tenant",
+        True,
+    )
+    assert reader._classify_record_tenant(purged_colliding_reloaded, tenant_id=actor.tenant_id) == (
+        "tenant",
+        True,
+    )
+    assert reader._classify_record_tenant(foreign_colliding, tenant_id=actor.tenant_id) == (
+        "foreign",
+        False,
+    )
+    assert reader._classify_record_tenant(
+        purged_foreign_colliding_reloaded, tenant_id=actor.tenant_id
+    ) == ("foreign", False)
+
+    coexist_ledger = reader.tenant_retained_ledger(full_actor, correlation_id="corr-unrelated")
+    # canonical + home_legacy + purged_home + colliding + purged_colliding = 5
+    assert coexist_ledger["tenant_retained_count"] == 5
+    assert coexist_ledger["correlation_match_count"] == 0
+    assert coexist_ledger["observer_coverage"]["complete"] is True
+    for expected_corr, expected_id in (
+        ("corr-leg-collide", colliding.export_id),
+        ("corr-leg-collide-purged", purged_colliding.export_id),
+    ):
+        found = reader.tenant_retained_ledger(full_actor, correlation_id=expected_corr)
+        assert found["correlation_match_count"] == 1
+        assert found["correlation_export_ids"] == [expected_id]
+    r_coexist = reader.tenant_retained_ledger(restricted_actor, correlation_id="corr-leg-collide")
+    assert r_coexist["tenant_retained_count"] == 0
+    assert r_coexist["correlation_match_count"] == 0
+
+    # A legacy-shaped record carrying a canonical delivery intent MUST fail closed.
+    delivery.store.put(
+        "audit.retained_evidence_delivery",
+        purged_colliding.export_id,
+        {
+            "tenant_id": actor.tenant_id,
+            "export_id": purged_colliding.export_id,
+            "bundle_checksum": purged_colliding.bundle_checksum,
+            "record_hash": purged_colliding.record_hash,
+        },
+    )
+    assert reader._classify_record_tenant(purged_colliding_reloaded, tenant_id=actor.tenant_id) == (
         "indeterminate",
         True,
     )
