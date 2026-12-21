@@ -2936,7 +2936,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                         self.assertEqual(board["handoffs"][0]["status"], ai_status.HANDOFF_SUPERSEDED)
 
     def test_human_owner_formal_finalize_handoff_merge_gate_and_done(self) -> None:
-        histories = [False, True, "rerecorded", "pin_corrected", *(
+        histories = [False, True, "rerecorded", "pin_corrected", "old_settled_duplicates", *(
             dict(restored_approval=True, restore_via_start=start, delayed_restore_sync=delayed,
                  settlement_crosses_second=crossed, extra_progress=extra, restore_rounds=rounds)
             for start in (False, True) for delayed in (False, True) for crossed in (False, True)
@@ -2964,6 +2964,11 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 if legacy:
                     board, logs = legacy_finalize_receipt(**legacy) if isinstance(legacy, dict) else legacy_finalize_receipt(
                         rerecord_roles=legacy == "rerecorded", optional_pin_correction=legacy == "pin_corrected")
+                    if legacy == "old_settled_duplicates":
+                        old = {"task_id": "REG-002", "from": "Claude", "to": "Human/Ops", "status": "done",
+                               "message": "Previously resolved operations", "created_at": "2026-12-19T12:00:00Z",
+                               "resolved_at": "2026-12-19T12:00:01Z"}
+                        board["handoffs"][0:0] = [old, copy.deepcopy(old)]
                     board["agents"] = copy.deepcopy(self.state["agents"])
                     task = board["tasks"][0]
                     (Path(directory) / "ai-activity-log.jsonl").write_text("".join(json.dumps(e) + "\n" for e in logs))

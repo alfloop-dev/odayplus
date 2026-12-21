@@ -10773,19 +10773,6 @@ def _matching_review_handoff_events(
         # submit_review itself records both the recipient and full candidate;
         # unlike the other old writers it needs no reconstructed role snapshot.
         return matches
-    if finalize:
-        # Append order cannot legitimize a duplicated receipt: that would turn
-        # a copied historical delivery into a second, apparently usable round.
-        receipt_fields = ("created_at", "message", "status", "resolved_at")
-        receipts = [
-            json.dumps([other.get(field) for field in receipt_fields], sort_keys=True)
-            for other in handoffs or []
-            if isinstance(other, dict) and other.get("task_id") == task_id
-            and (other.get("from"), other.get("to")) == (sender, target)
-            and not other.get("reason")
-        ]
-        if len(receipts) != len(set(receipts)):
-            return []
     owner = reviewer = None
     anchor: dict[str, Any] | None = None
     approval: tuple[dict[str, Any], str] | None = None
@@ -10929,7 +10916,17 @@ def _matching_review_handoff_events(
                 # cannot be counted in or substituted for an earlier cycle.
                 and (next_timestamp is None or return_created <= next_timestamp)
             ]
-            if (restore_delivery_count == 1 and anchor is not None
+            # Append order cannot legitimize a copied receipt within this
+            # transaction. Unrelated settled history outside it grants nothing
+            # and must not revoke a later independently proven approval either.
+            ambiguous_receipts = False
+            for candidates in (prior, returned):
+                receipts = [
+                    json.dumps([other.get(field) for field in ("created_at", "message", "status", "resolved_at")], sort_keys=True)
+                    for _, other in candidates
+                ]
+                ambiguous_receipts |= len(receipts) != len(set(receipts))
+            if (restore_delivery_count == 1 and not ambiguous_receipts and anchor is not None
                     and approval == (anchor, task.get("last_approved_by"))
                     and (owner, reviewer) == (target, sender)
                     and reviewer == task.get("last_approved_by")
