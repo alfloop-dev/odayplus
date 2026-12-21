@@ -8930,6 +8930,8 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
     [
         "evidence_export_id",
         "evidence_export_audit_event_id",
+        "evidence_export_source_digest",
+        "evidence_export_bundle_checksum",
         "evidence_export_artifact_sha256",
         "evidence_export_record_hash",
         "exporter_read",
@@ -9029,6 +9031,17 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "cross_refusal_foreign_exports_count_mismatch",
         "cross_refusal_exporter_exports_foreign_decision",
         "cross_refusal_operator_packages_foreign_decision",
+        "operator_packages_source_digest_missing",
+        "operator_packages_source_digest_mismatch",
+        "operator_packages_bundle_checksum_mismatch",
+        "exporter_readback_foreign_exports_missing",
+        "exporter_readback_foreign_exports_none",
+        "exporter_readback_foreign_exports_status_403",
+        "exporter_readback_foreign_exports_count_mismatch",
+        "exporter_readback_foreign_operator_packages_missing",
+        "exporter_readback_foreign_operator_packages_none",
+        "exporter_readback_foreign_operator_packages_status_403",
+        "exporter_readback_foreign_operator_packages_count_mismatch",
     ],
 )
 def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
@@ -9038,6 +9051,8 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
     if fault in {
         "evidence_export_id",
         "evidence_export_audit_event_id",
+        "evidence_export_source_digest",
+        "evidence_export_bundle_checksum",
         "evidence_export_artifact_sha256",
         "evidence_export_record_hash",
         "exporter_read",
@@ -9317,6 +9332,28 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["decision_role_export_denied"]["exporter_exports_count"] = 99
     elif fault == "cross_refusal_foreign_exports_count_mismatch":
         gov["captured"]["cross_tenant_export_denied"]["foreign_exports_count"] = 99
+    elif fault == "operator_packages_source_digest_missing":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["sourceDigest"] = None
+    elif fault == "operator_packages_source_digest_mismatch":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["sourceDigest"] = "e" * 64
+    elif fault == "operator_packages_bundle_checksum_mismatch":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["bundleChecksum"] = "f" * 64
+    elif fault == "exporter_readback_foreign_exports_missing":
+        gov["captured"]["exporter_readback"].pop("foreign_exports")
+    elif fault == "exporter_readback_foreign_exports_none":
+        gov["captured"]["exporter_readback"]["foreign_exports"] = None
+    elif fault == "exporter_readback_foreign_exports_status_403":
+        gov["captured"]["exporter_readback"]["foreign_exports_status"] = 403
+    elif fault == "exporter_readback_foreign_exports_count_mismatch":
+        gov["captured"]["exporter_readback"]["foreign_exports_count"] = 99
+    elif fault == "exporter_readback_foreign_operator_packages_missing":
+        gov["captured"]["exporter_readback"].pop("foreign_operator_packages")
+    elif fault == "exporter_readback_foreign_operator_packages_none":
+        gov["captured"]["exporter_readback"]["foreign_operator_packages"] = None
+    elif fault == "exporter_readback_foreign_operator_packages_status_403":
+        gov["captured"]["exporter_readback"]["foreign_operator_packages_status"] = 403
+    elif fault == "exporter_readback_foreign_operator_packages_count_mismatch":
+        gov["captured"]["exporter_readback"]["foreign_operator_packages_count"] = 99
     elif fault == "cross_refusal_exporter_exports_foreign_decision":
         foreign_id = gov["scope"]["foreign_records"]["evidence_decision_id"]
         gov["captured"]["cross_tenant_export_denied"]["exporter_exports"].append(
@@ -9550,13 +9587,17 @@ def test_governance_receipt_enforces_sequential_canonical_and_operator_delivery_
             (_set_operator if is_op else _set_canonical)(row, state)
 
     def _apply_foreign_states(cap: dict[str, Any], states: list[str]) -> None:
+        tail = "delivered" if "delivered" in states else "pending"
+        expanded = [*states, tail, tail] if len(states) == 4 else states
         stages = [
             (cap["foreign_exporter_read"]["exports"][0], False),
             (cap["foreign_exporter_read"]["operator_packages"][0], True),
             (cap["cross_tenant_export_denied"]["foreign_exports"][0], False),
             (cap["cross_tenant_export_denied"]["foreign_operator_packages"][0], True),
+            (cap["exporter_readback"]["foreign_exports"][0], False),
+            (cap["exporter_readback"]["foreign_operator_packages"][0], True),
         ]
-        for (row, is_op), state in zip(stages, states, strict=True):
+        for (row, is_op), state in zip(stages, expanded, strict=True):
             (_set_operator if is_op else _set_canonical)(row, state)
 
     valid_prog = deepcopy(receipt)
@@ -9680,6 +9721,14 @@ def test_governance_receipt_enforces_sequential_canonical_and_operator_delivery_
         ),
         (
             ["delivered", "pending", "delivered", "delivered"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
+        (
+            ["pending", "pending", "pending", "delivered", "pending", "delivered"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
+        (
+            ["pending", "pending", "pending", "pending", "delivered", "pending"],
             "exporter's own canonical evidence exports readback missing or different",
         ),
     ):
@@ -9921,6 +9970,13 @@ def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields(
             ),
             (
                 cap["cross_tenant_export_denied"],
+                "foreign_exports",
+                "foreign_operator_packages",
+                "foreign_exports_count",
+                "foreign_operator_packages_count",
+            ),
+            (
+                cap["exporter_readback"],
                 "foreign_exports",
                 "foreign_operator_packages",
                 "foreign_exports_count",

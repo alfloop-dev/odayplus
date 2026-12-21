@@ -2890,3 +2890,85 @@ def test_round15_http_unattributable_or_conflicting_purged_tombstone_still_503_f
         fail_case,
         resp.text,
     )
+
+
+def test_round16_http_ledger_postgresql_audit_timestamp_decode_error(
+    case, tmp_path, monkeypatch
+):
+    """HTTP /audit/evidence/ledger isolates psycopg DataError on foreign purged TIMESTAMPTZ fetch."""
+    import psycopg
+
+    ctx = _setup_two_tenant_canonical_http(case, tmp_path, monkeypatch)
+    client = ctx["client"]
+    tok = ctx["tok"]
+    engine = ctx["engine"]
+    f_req = ctx["foreign_request"]
+    f_corr = "corr-r16-pg-http"
+    f_body = {
+        "decision_id": f_req.selector.decision_id,
+        "expected_decision_version": f_req.selector.expected_decision_version,
+        "sections": list(f_req.selector.sections),
+        "reason": f_req.reason,
+        "from_time": f_req.scope.period_start.isoformat(),
+        "to_time": f_req.scope.period_end.isoformat(),
+        "format": "json",
+    }
+    created = client.post(
+        "/audit/evidence/export",
+        json=f_body,
+        headers={
+            "Authorization": f"Bearer {tok(ctx['foreign_actor'].subject_id)}",
+            "Idempotency-Key": "r16-pg-http-key",
+            "x-correlation-id": f_corr,
+        },
+    )
+    assert created.status_code == 201, created.text
+    export_id = created.json()["export_id"]
+    rec = ctx["foreign_delivery"].evidence_store.get(export_id)
+    assert rec is not None
+    governance(ctx["foreign_delivery"], rec, "purge")
+
+    real_query_one = engine.query_one
+    fault_mode = {"exc": psycopg.DataError("timestamp too large (after year 10K): 'infinity'")}
+
+    def _pg_fetch_fault(sql: str, params=()):
+        if (
+            "SELECT * FROM durable_audit_events WHERE event_id =" in sql
+            and params
+            and params[0] == rec.audit_event_id
+        ):
+            raise fault_mode["exc"]
+        return real_query_one(sql, params)
+
+    monkeypatch.setattr(engine, "query_one", _pg_fetch_fault)
+
+    # Unrelated tenant gets HTTP 200 with zero counts and no export_id leak.
+    home_resp = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": "corr-unrelated"},
+        headers={"Authorization": f"Bearer {tok(ctx['home_actor'].subject_id)}"},
+    )
+    assert home_resp.status_code == 200, home_resp.text
+    assert home_resp.json()["tenant_retained_count"] == 0
+    assert home_resp.json()["correlation_match_count"] == 0
+    assert export_id not in home_resp.text
+
+    # Own tenant full observer gets HTTP 503 INDETERMINATE.
+    own_resp = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": f_corr},
+        headers={"Authorization": f"Bearer {tok(ctx['foreign_actor'].subject_id)}"},
+    )
+    assert own_resp.status_code == 503, own_resp.text
+    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in own_resp.text
+
+    # True OperationalError returns HTTP 503 AUDIT_UNAVAILABLE for both tenants.
+    fault_mode["exc"] = psycopg.OperationalError("server closed the connection unexpectedly")
+    for sub in (ctx["home_actor"].subject_id, ctx["foreign_actor"].subject_id):
+        outage = client.get(
+            "/audit/evidence/ledger",
+            params={"correlation_id": "corr-unrelated"},
+            headers={"Authorization": f"Bearer {tok(sub)}"},
+        )
+        assert outage.status_code == 503, (sub, outage.text)
+        assert "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE" in outage.text

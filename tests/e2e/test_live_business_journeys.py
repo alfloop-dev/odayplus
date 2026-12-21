@@ -9869,6 +9869,20 @@ def test_governance_runner_and_receipt_accept_mid_probe_delivery_completion_home
             "operator_packages",
             "operator_packages_count",
         ),
+        (
+            "readback_foreign_canonical",
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "foreign_exports",
+            "foreign_exports_count",
+        ),
+        (
+            "readback_foreign_operator",
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "foreign_operator_packages",
+            "foreign_operator_packages_count",
+        ),
     ],
 )
 def test_cli_failure_receipt_omits_unverified_raw_history_rows(
@@ -9925,11 +9939,15 @@ def test_cli_failure_receipt_omits_unverified_raw_history_rows(
                     inject_operator = True
             elif bare == "/api/v1/audit/evidence/exports" and is_foreign:
                 self._foreign_canonical_gets += 1
-                if target == "cross_foreign_canonical" and self._foreign_canonical_gets == 2:
+                if (target == "cross_foreign_canonical" and self._foreign_canonical_gets == 2) or (
+                    target == "readback_foreign_canonical" and self._foreign_canonical_gets == 3
+                ):
                     inject_canonical = True
             elif bare == "/api/v1/operator/governance/evidence-packages" and is_foreign:
                 self._foreign_operator_gets += 1
-                if target == "cross_foreign_operator" and self._foreign_operator_gets == 2:
+                if (target == "cross_foreign_operator" and self._foreign_operator_gets == 2) or (
+                    target == "readback_foreign_operator" and self._foreign_operator_gets == 3
+                ):
                     inject_operator = True
 
             if inject_canonical:
@@ -10520,3 +10538,520 @@ def test_round15_cli_cross_tenant_export_id_disjointness(
         assert "foreign_exporter_read" not in entry["captured"]
         assert home_export_id not in raw_text
         assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+# ---------------------------------------------------------------------------
+# Round-16: Systematic governance export invariant matrix (24 cells)
+#   tenant (home, foreign)
+#   x projection (canonical, operator)
+#   x timepoint (pre_write, post_denial_probes, post_formal_write)
+#   x checker (runner, gate)
+# ---------------------------------------------------------------------------
+
+def _r16_prior_export_row(
+    owner: str,
+    tenant_id: str,
+    export_id: str,
+    dec_id: str,
+    *,
+    nullable_fields: bool = False,
+) -> dict[str, Any]:
+    return {
+        "_requested_by": owner,
+        "_tenant_id": tenant_id,
+        "_audit_event_id": f"evt-{export_id}",
+        "_correlation_id": f"corr-{export_id}",
+        "_source_digest": None if nullable_fields else "c" * 64,
+        "_artifact_sha256": None if nullable_fields else "d" * 64,
+        "_bundle_checksum": "a" * 64,
+        "_record_hash": "b" * 64,
+        "_program_label": None if nullable_fields else "prior-program",
+        "_decision_version": None if nullable_fields else 1,
+        "export_id": export_id,
+        "decision_id": dec_id,
+        "reason": "Prior export baseline",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+
+
+def _r16_extra_canonical_row(export_id: str, dec_id: str, reason: str) -> dict[str, Any]:
+    return {
+        "export_id": export_id,
+        "decision_id": dec_id,
+        "reason": reason,
+        "generated_at": "2026-10-08T08:00:00+00:00",
+        "period_start": "2026-10-01T00:00:00+00:00",
+        "period_end": "2026-10-08T00:00:00+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-10-08T08:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+
+
+def _r16_extra_operator_row(export_id: str, dec_id: str, owner: str, reason: str) -> dict[str, Any]:
+    return {
+        "id": export_id,
+        "range": "2026-10-01T00:00:00+00:00 – 2026-10-08T00:00:00+00:00",
+        "mod": "SiteScore",
+        "fmt": "json",
+        "t": "2026-10-08T08:00:00+00:00",
+        "by": owner,
+        "module": "SiteScore",
+        "entityRef": dec_id,
+        "decisionId": dec_id,
+        "decisionVersion": 1,
+        "sections": ["decision_log", "audit"],
+        "reason": reason,
+        "programLabel": None,
+        "auditEventId": f"evt-{export_id}",
+        "correlationId": f"corr-{export_id}",
+        "sourceDigest": "c" * 64,
+        "artifactSha256": "d" * 64,
+        "bundleChecksum": "a" * 64,
+        "recordHash": "b" * 64,
+        "classification": "confidential",
+        "retentionPolicy": bj.OPERATOR_EXPORT_RETENTION_CLASS,
+        "retainUntil": "2031-10-08T08:00:00+00:00",
+        "legalHold": False,
+        "purgedAt": None,
+        "deliveryStatus": "pending",
+        "externalAcknowledged": False,
+        "downloadReady": False,
+    }
+
+
+def _r16_seed_priors(web: BusinessWeb) -> None:
+    web.evidence_exports = [
+        _r16_prior_export_row(
+            account_id("governance.auditor"),
+            TENANT,
+            "evd-r16-home-prior",
+            "sitescore-decision-home-prior",
+            nullable_fields=True,
+        ),
+        _r16_prior_export_row(
+            account_id("foreign.auditor"),
+            FOREIGN_TENANT,
+            "evd-r16-foreign-prior",
+            "sitescore-decision-foreign-prior",
+            nullable_fields=True,
+        ),
+    ]
+
+
+def _r16_run_governance(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    web: BusinessWeb,
+    tag: str,
+) -> tuple[int, str, dict[str, Any]]:
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / f"manifest-{tag}.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / f"scope-{tag}.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"receipt-{tag}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    rc = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    raw = output.read_text(encoding="utf-8")
+    return rc, raw, json.loads(raw)
+
+
+_R16_SENTINEL = "R16-SECRET-LEAK-TOKEN"
+_R16_HOME_DEC = "sitescore-decision-7001"
+_R16_FOREIGN_DEC = "sitescore-decision-foreign-9001"
+
+# Each entry: (case_id, tenant, projection, timepoint, checker, expected_pass, mutation)
+GOVERNANCE_EXPORT_INVARIANT_CASES: list[tuple[str, str, str, str, str, bool, str]] = []
+for _tenant in ("home", "foreign"):
+    for _proj in ("canonical", "operator"):
+        for _tp in ("pre_write", "post_denial_probes", "post_formal_write"):
+            for _checker in ("runner", "gate"):
+                GOVERNANCE_EXPORT_INVARIANT_CASES.append(
+                    (
+                        f"pass__{_tenant}__{_proj}__{_tp}__{_checker}",
+                        _tenant,
+                        _proj,
+                        _tp,
+                        _checker,
+                        True,
+                        "none",
+                    )
+                )
+
+_R16_COUNTEREXAMPLES = (
+    # pre_write
+    ("home", "canonical", "pre_write", "foreign_decision_leaked"),
+    ("home", "operator", "pre_write", "program_label_object"),
+    ("foreign", "canonical", "pre_write", "home_decision_leaked"),
+    ("foreign", "operator", "pre_write", "program_label_object"),
+    # post_denial_probes
+    ("home", "canonical", "post_denial_probes", "unexpected_new_export"),
+    ("home", "operator", "post_denial_probes", "unexpected_new_export"),
+    ("foreign", "canonical", "post_denial_probes", "unexpected_new_export"),
+    ("foreign", "operator", "post_denial_probes", "unexpected_new_export"),
+    # post_formal_write
+    ("home", "canonical", "post_formal_write", "extra_unapproved_field"),
+    ("home", "operator", "post_formal_write", "bundle_checksum_mismatch"),
+    ("home", "operator", "post_formal_write", "source_digest_missing"),
+    ("home", "operator", "post_formal_write", "source_digest_mismatch"),
+    ("foreign", "canonical", "post_formal_write", "unexpected_new_export_canonical_only"),
+    ("foreign", "operator", "post_formal_write", "unexpected_new_export_operator_only"),
+)
+for _tenant, _proj, _tp, _mut in _R16_COUNTEREXAMPLES:
+    for _checker in ("runner", "gate"):
+        GOVERNANCE_EXPORT_INVARIANT_CASES.append(
+            (
+                f"fail__{_tenant}__{_proj}__{_tp}__{_checker}__{_mut}",
+                _tenant,
+                _proj,
+                _tp,
+                _checker,
+                False,
+                _mut,
+            )
+        )
+
+
+def _r16_mutate_rows(
+    rows: list[dict[str, Any]],
+    *,
+    tenant: str,
+    projection: str,
+    mutation: str,
+    new_export_id: str | None = None,
+) -> list[dict[str, Any]]:
+    mutated = deepcopy(rows)
+    owner = account_id("governance.auditor" if tenant == "home" else "foreign.auditor")
+    wrong_dec = _R16_FOREIGN_DEC if tenant == "home" else _R16_HOME_DEC
+    prior_dec = "sitescore-decision-home-prior" if tenant == "home" else "sitescore-decision-foreign-prior"
+    if mutation in {"foreign_decision_leaked", "home_decision_leaked"}:
+        mutated[0]["decision_id"] = wrong_dec
+        mutated[0]["reason"] = _R16_SENTINEL
+    elif mutation == "program_label_object":
+        mutated[0]["programLabel"] = {"bad": _R16_SENTINEL}
+    elif mutation in {
+        "unexpected_new_export",
+        "unexpected_new_export_canonical_only",
+        "unexpected_new_export_operator_only",
+    }:
+        extra_id = f"evd-r16-extra-{_R16_SENTINEL}"
+        if projection == "canonical":
+            mutated.append(_r16_extra_canonical_row(extra_id, prior_dec, _R16_SENTINEL))
+        else:
+            mutated.append(_r16_extra_operator_row(extra_id, prior_dec, owner, _R16_SENTINEL))
+    elif mutation == "extra_unapproved_field":
+        target = next(r for r in mutated if r.get("export_id") == new_export_id) if new_export_id else mutated[-1]
+        target["internal_unapproved"] = _R16_SENTINEL
+    elif mutation == "bundle_checksum_mismatch":
+        target = next(r for r in mutated if r.get("id") == new_export_id)
+        target["bundleChecksum"] = "f" * 64
+    elif mutation == "source_digest_missing":
+        target = next(r for r in mutated if r.get("id") == new_export_id)
+        target["sourceDigest"] = None
+    elif mutation == "source_digest_mismatch":
+        target = next(r for r in mutated if r.get("id") == new_export_id)
+        target["sourceDigest"] = "e" * 64
+    else:
+        raise AssertionError(f"unknown mutation: {mutation}")
+    return mutated
+
+
+def _r16_gate_container(
+    cap: dict[str, Any], tenant: str, projection: str, timepoint: str
+) -> tuple[dict[str, Any], str, str]:
+    if timepoint == "pre_write":
+        key = "exporter_read" if tenant == "home" else "foreign_exporter_read"
+        return (
+            (cap[key], "exports", "count")
+            if projection == "canonical"
+            else (cap[key], "operator_packages", "operator_packages_count")
+        )
+    if timepoint == "post_denial_probes":
+        c = cap["cross_tenant_export_denied"]
+        if tenant == "home":
+            return (
+                (c, "exporter_exports", "exporter_exports_count")
+                if projection == "canonical"
+                else (c, "exporter_operator_packages", "exporter_operator_packages_count")
+            )
+        return (
+            (c, "foreign_exports", "foreign_exports_count")
+            if projection == "canonical"
+            else (c, "foreign_operator_packages", "foreign_operator_packages_count")
+        )
+    c = cap["exporter_readback"]
+    if tenant == "home":
+        return (
+            (c, "exports", "count")
+            if projection == "canonical"
+            else (c, "operator_packages", "operator_packages_count")
+        )
+    return (
+        (c, "foreign_exports", "foreign_exports_count")
+        if projection == "canonical"
+        else (c, "foreign_operator_packages", "foreign_operator_packages_count")
+    )
+
+
+@pytest.fixture(scope="module")
+def r16_baseline_governance_entry(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Build one clean passing governance receipt entry (with nullable prior rows) for gate matrix tests."""
+    mp = pytest.MonkeyPatch()
+    try:
+        root = tmp_path_factory.mktemp("r16-gate-base")
+        for k, v in credential_env().items():
+            mp.setenv(k, v)
+        web = BusinessWeb()
+        _r16_seed_priors(web)
+        api = RuntimeApi()
+
+        class _FakeGate:
+            @staticmethod
+            def _normalize_origin(url: str, allow_http: bool = False) -> str:
+                return url
+
+            @staticmethod
+            def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+                return web if base == WEB_ORIGIN else api
+
+        mp.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+        mp.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+        manifest_path = root / "manifest.json"
+        manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+        scope_path = root / "scope.json"
+        scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+        output = root / "receipt.json"
+        rc = bj.main(
+            [
+                "--journey",
+                "governance",
+                "--release-manifest",
+                str(manifest_path),
+                "--expected-sha",
+                SHA,
+                "--expected-manifest-digest",
+                DIGEST,
+                "--scope",
+                str(scope_path),
+                "--web-url",
+                WEB_ORIGIN,
+                "--api-url",
+                "https://api.invalid",
+                "--output",
+                str(output),
+            ]
+        )
+        receipt = json.loads(output.read_text(encoding="utf-8"))
+        entry = receipt["journeys"]["governance"]
+        assert rc == 0, entry["first_failure"]
+        assert entry["status"] == "PASSED"
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+        return entry
+    finally:
+        mp.undo()
+
+
+def test_governance_export_invariant_table_covers_all_24_cells() -> None:
+    expected_cells = {
+        (t, p, tp, c)
+        for t in ("home", "foreign")
+        for p in ("canonical", "operator")
+        for tp in ("pre_write", "post_denial_probes", "post_formal_write")
+        for c in ("runner", "gate")
+    }
+    assert len(expected_cells) == 24
+    pass_cells = {
+        (t, p, tp, c)
+        for _cid, t, p, tp, c, ok, _mut in GOVERNANCE_EXPORT_INVARIANT_CASES
+        if ok
+    }
+    fail_cells = {
+        (t, p, tp, c)
+        for _cid, t, p, tp, c, ok, _mut in GOVERNANCE_EXPORT_INVARIANT_CASES
+        if not ok
+    }
+    assert pass_cells == expected_cells
+    assert fail_cells == expected_cells
+
+
+@pytest.mark.parametrize(
+    ("case_id", "tenant", "projection", "timepoint", "checker", "expected_pass", "mutation"),
+    GOVERNANCE_EXPORT_INVARIANT_CASES,
+    ids=[row[0] for row in GOVERNANCE_EXPORT_INVARIANT_CASES],
+)
+def test_governance_export_invariant_matrix(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    r16_baseline_governance_entry: dict[str, Any],
+    case_id: str,
+    tenant: str,
+    projection: str,
+    timepoint: str,
+    checker: str,
+    expected_pass: bool,
+    mutation: str,
+) -> None:
+    if checker == "gate":
+        entry = deepcopy(r16_baseline_governance_entry)
+        if not expected_pass:
+            cap = entry["captured"]
+            container, field, count_field = _r16_gate_container(cap, tenant, projection, timepoint)
+            container[field] = _r16_mutate_rows(
+                container[field],
+                tenant=tenant,
+                projection=projection,
+                mutation=mutation,
+                new_export_id=cap.get("evidence_export_id"),
+            )
+            container[count_field] = len(container[field])
+        problems = bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+        if expected_pass:
+            assert problems == [], (case_id, problems)
+        else:
+            assert problems, f"gate accepted invalid case {case_id}"
+        return
+
+    # runner path
+    class _MutatingWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            _r16_seed_priors(self)
+            self._counts: dict[tuple[str, str], int] = {}
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            if expected_pass or method != "GET" or resp.status != 200:
+                return resp
+            bare = urllib.parse.urlsplit(path).path
+            headers = {str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()}
+            cookie = headers.get("cookie", "")
+            req_tenant = (
+                "home"
+                if "odp_session=sess-governance.auditor" in cookie
+                else ("foreign" if "odp_session=sess-foreign.auditor" in cookie else "")
+            )
+            if req_tenant != tenant:
+                return resp
+            req_proj = (
+                "canonical"
+                if bare == "/api/v1/audit/evidence/exports"
+                else ("operator" if bare == "/api/v1/operator/governance/evidence-packages" else "")
+            )
+            if req_proj != projection:
+                return resp
+            key = (req_tenant, req_proj)
+            self._counts[key] = self._counts.get(key, 0) + 1
+            idx = self._counts[key]
+            target_idx = (
+                1
+                if timepoint == "pre_write"
+                else ((3 if tenant == "home" else 2) if timepoint == "post_denial_probes" else (4 if tenant == "home" else 3))
+            )
+            if idx != target_idx:
+                return resp
+            payload = deepcopy(resp.payload)
+            list_key = "exports" if projection == "canonical" else "items"
+            new_eid = self.evidence_exports[-1]["export_id"] if self.evidence_exports else None
+            payload[list_key] = _r16_mutate_rows(
+                payload[list_key],
+                tenant=tenant,
+                projection=projection,
+                mutation=mutation,
+                new_export_id=new_eid,
+            )
+            return Resp(resp.status, payload, resp.headers)
+
+    web = _MutatingWeb()
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, case_id)
+    entry = receipt["journeys"]["governance"]
+    if expected_pass:
+        assert rc == 0, (case_id, entry["first_failure"])
+        assert entry["status"] == "PASSED", case_id
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+    else:
+        assert rc == 1, (case_id, entry["first_failure"])
+        assert entry["status"] == "FAILED", (case_id, entry["status"])
+        assert _R16_SENTINEL not in raw_text, (case_id, "sentinel leaked into failure receipt")
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+def test_governance_runner_and_gate_call_shared_history_evaluator(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both runner and journey_receipt_problems gate must invoke evaluate_governance_export_history."""
+    calls: list[dict[str, Any]] = []
+    real_eval = bj.evaluate_governance_export_history
+
+    def _spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append({"args": args, "kwargs": kwargs})
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(bj, "evaluate_governance_export_history", _spy)
+    web = BusinessWeb()
+    _r16_seed_priors(web)
+    rc, _raw, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, "shared-spy")
+    entry = receipt["journeys"]["governance"]
+    assert rc == 0, entry["first_failure"]
+    runner_calls = len(calls)
+    # 4 preflight + 2 decision_role_denied + 4 cross_tenant_denied + 4 post_formal_write = 14
+    assert runner_calls == 14, runner_calls
+
+    calls.clear()
+    problems = bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+    assert problems == []
+    gate_calls = len(calls)
+    assert gate_calls == 14, gate_calls

@@ -1492,6 +1492,8 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                     "package.format",
                     "package.correlationId",
                     "package.auditEventId",
+                    "package.sourceDigest",
+                    "package.bundleChecksum",
                     "package.artifactSha256",
                     "package.recordHash",
                     "export.export_id",
@@ -1506,6 +1508,8 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 capture={
                     "evidence_export_id": "export.export_id",
                     "evidence_export_audit_event_id": "package.auditEventId",
+                    "evidence_export_source_digest": "package.sourceDigest",
+                    "evidence_export_bundle_checksum": "package.bundleChecksum",
                     "evidence_export_artifact_sha256": "export.artifact_sha256",
                     "evidence_export_record_hash": "export.record_hash",
                 },
@@ -3678,6 +3682,8 @@ def _operator_export_history_row_ok(
     expected_actor: Any,
     expected_correlation_id: Any,
     expected_audit_event_id: Any,
+    expected_source_digest: Any,
+    expected_bundle_checksum: Any,
     expected_artifact_sha: Any,
     expected_record_hash: Any,
 ) -> bool:
@@ -3703,6 +3709,10 @@ def _operator_export_history_row_ok(
         and _nonempty_str(expected_correlation_id)
         and _nonempty_str(expected_audit_event_id)
         and expected_audit_event_id == expected_audit_event_id.strip()
+        and isinstance(expected_source_digest, str)
+        and bool(HEX64_PATTERN.fullmatch(expected_source_digest))
+        and isinstance(expected_bundle_checksum, str)
+        and bool(HEX64_PATTERN.fullmatch(expected_bundle_checksum))
         and row.get("id") == export_id
         and row.get("mod") == "SiteScore"
         and row.get("entityRef") == decision_id
@@ -3715,6 +3725,8 @@ def _operator_export_history_row_ok(
         and row.get("by") == expected_actor
         and row.get("correlationId") == expected_correlation_id
         and row.get("auditEventId") == expected_audit_event_id
+        and row.get("sourceDigest") == expected_source_digest
+        and row.get("bundleChecksum") == expected_bundle_checksum
         and row.get("artifactSha256") == expected_artifact_sha
         and row.get("recordHash") == expected_record_hash
         and row.get("classification") == "confidential"
@@ -3766,6 +3778,213 @@ def _canonical_export_history_row_ok(
             row.get("download_ready"),
             purged=False,
         )
+    )
+
+
+@dataclass(frozen=True)
+class GovernanceExportHistoryEvaluation:
+    """Single shared evaluation result used by both runner and receipt gate."""
+
+    ok: bool
+    reasons: tuple[str, ...]
+    dependency: str
+    tenant_bad: bool = False
+    foreign_decision: bool = False
+    shared_export_id: bool = False
+    unapproved_fields: bool = False
+    surrogate_paths: tuple[str, ...] = ()
+
+
+def evaluate_governance_export_history(
+    rows: Any,
+    *,
+    operator_format: bool,
+    tenant_id: Any,
+    forbidden_decision_id: Any,
+    opposite_tenant_histories: Sequence[tuple[Any, bool]] = (),
+    payload: Mapping[str, Any] | None = None,
+    status: int | None = 200,
+    failed: bool = False,
+    recorded_count: Any = None,
+    require_recorded_count: bool = False,
+    baseline_rows: Any = None,
+    prev_same_format_rows: Any = None,
+    prev_sequence_rows: Any = None,
+    prev_sequence_operator: bool | None = None,
+    expected_new_export: Mapping[str, Any] | None = None,
+    default_dependency: str = "durable-readback",
+    label: str = "export_history",
+) -> GovernanceExportHistoryEvaluation:
+    """Evaluate one governance export history snapshot with one shared rule set.
+
+    All diagnostic strings are fixed labels; raw payload/row values are never
+    included so failure receipts cannot leak unapproved history fragments.
+    """
+    reasons: list[str] = []
+    effective_payload: Mapping[str, Any] = (
+        payload
+        if payload is not None
+        else ({"items": rows} if operator_format else {"exports": rows})
+    )
+    normalized_tenant = _canonical_uuid(tenant_id)
+    markers: tuple[str, ...] = ()
+    forbidden_keys = False
+    tenant_bad = False
+    unapproved_rows = False
+    foreign_decision = False
+    shared_export_id = False
+
+    if failed or status != 200:
+        reasons.append(f"{label}:unreadable(status={status})")
+    if normalized_tenant is None:
+        reasons.append(f"{label}:tenant_invalid")
+    if not failed:
+        markers = tuple(find_surrogate_values(effective_payload))
+        if markers:
+            reasons.append(f"{label}:surrogate_values_present")
+        forbidden_keys = bool(_forbidden_keys(effective_payload))
+        if forbidden_keys:
+            reasons.append(f"{label}:forbidden_keys_present")
+        if normalized_tenant is not None and _payload_tenant_mismatch(
+            effective_payload, normalized_tenant
+        ):
+            tenant_bad = True
+            reasons.append(f"{label}:tenant_mismatch")
+
+    rows_ok = _object_rows(rows)
+    if not rows_ok:
+        reasons.append(f"{label}:rows_not_object_array")
+    else:
+        if require_recorded_count and (
+            type(recorded_count) is not int or recorded_count != len(rows)
+        ):
+            reasons.append(f"{label}:recorded_count_mismatch")
+        if not _export_history_rows_keys_approved(rows, operator_format=operator_format):
+            unapproved_rows = True
+            reasons.append(f"{label}:unapproved_fields")
+        if _export_history_has_forbidden_decision(
+            rows,
+            operator_format=operator_format,
+            forbidden_decision_id=forbidden_decision_id,
+        ):
+            foreign_decision = True
+            reasons.append(f"{label}:foreign_decision_visible")
+        if opposite_tenant_histories and not _export_histories_disjoint(
+            [(rows, operator_format)], list(opposite_tenant_histories)
+        ):
+            shared_export_id = True
+            reasons.append(f"{label}:shared_export_id")
+
+        if expected_new_export is not None:
+            id_key = "id" if operator_format else "export_id"
+            export_id = expected_new_export.get("export_id")
+            if not _object_rows(baseline_rows):
+                reasons.append(f"{label}:baseline_invalid")
+            elif len(rows) != len(baseline_rows) + 1 or any(
+                item.get(id_key) == export_id for item in baseline_rows
+            ):
+                reasons.append(f"{label}:expected_exactly_one_new_export")
+            matched = [item for item in rows if item.get(id_key) == export_id]
+            prior_rows = [item for item in rows if item.get(id_key) != export_id]
+            if len(matched) != 1:
+                reasons.append(f"{label}:new_export_missing_or_duplicate")
+            if not unapproved_rows:
+                if prev_same_format_rows is not None and not _export_history_rows_unchanged_or_delivered(
+                    prev_same_format_rows,
+                    prior_rows,
+                    operator_format=operator_format,
+                ):
+                    reasons.append(f"{label}:prior_rows_changed_or_regressed")
+                if prev_sequence_rows is not None:
+                    seq_later = rows if operator_format else prior_rows
+                    if not _export_history_sequence_delivery_ok(
+                        prev_sequence_rows,
+                        seq_later,
+                        earlier_operator=bool(prev_sequence_operator),
+                        later_operator=operator_format,
+                    ):
+                        reasons.append(f"{label}:delivery_sequence_regressed")
+                if len(matched) == 1:
+                    expected_export = _as_dict(expected_new_export.get("expected_export"))
+                    if operator_format:
+                        row_valid = _operator_export_history_row_ok(
+                            matched[0],
+                            export_id=export_id,
+                            decision_id=expected_new_export.get("decision_id"),
+                            expected_export=expected_export,
+                            expected_actor=expected_new_export.get("expected_actor"),
+                            expected_correlation_id=expected_new_export.get(
+                                "expected_correlation_id"
+                            ),
+                            expected_audit_event_id=expected_new_export.get(
+                                "expected_audit_event_id"
+                            ),
+                            expected_source_digest=expected_new_export.get(
+                                "expected_source_digest"
+                            ),
+                            expected_bundle_checksum=expected_new_export.get(
+                                "expected_bundle_checksum"
+                            ),
+                            expected_artifact_sha=expected_new_export.get(
+                                "expected_artifact_sha"
+                            ),
+                            expected_record_hash=expected_new_export.get(
+                                "expected_record_hash"
+                            ),
+                        )
+                    else:
+                        row_valid = _canonical_export_history_row_ok(
+                            matched[0],
+                            export_id=export_id,
+                            decision_id=expected_new_export.get("decision_id"),
+                            expected_export=expected_export,
+                        )
+                    if not row_valid:
+                        reasons.append(f"{label}:new_export_binding_invalid")
+        elif baseline_rows is not None:
+            if not _object_rows(baseline_rows) or len(rows) != len(baseline_rows):
+                reasons.append(f"{label}:row_count_changed")
+            if not unapproved_rows:
+                if prev_same_format_rows is not None and not _export_history_rows_unchanged_or_delivered(
+                    prev_same_format_rows,
+                    rows,
+                    operator_format=operator_format,
+                ):
+                    reasons.append(f"{label}:rows_changed_or_regressed")
+                if prev_sequence_rows is not None and not _export_history_sequence_delivery_ok(
+                    prev_sequence_rows,
+                    rows,
+                    earlier_operator=bool(prev_sequence_operator),
+                    later_operator=operator_format,
+                ):
+                    reasons.append(f"{label}:delivery_sequence_regressed")
+        elif prev_sequence_rows is not None and not unapproved_rows:
+            if not _export_history_sequence_delivery_ok(
+                prev_sequence_rows,
+                rows,
+                earlier_operator=bool(prev_sequence_operator),
+                later_operator=operator_format,
+            ):
+                reasons.append(f"{label}:delivery_sequence_regressed")
+
+    dependency = (
+        "tenant-isolation"
+        if (tenant_bad or foreign_decision or shared_export_id)
+        else (
+            "data-binding"
+            if (markers or forbidden_keys or unapproved_rows)
+            else default_dependency
+        )
+    )
+    return GovernanceExportHistoryEvaluation(
+        ok=not reasons,
+        reasons=tuple(reasons),
+        dependency=dependency,
+        tenant_bad=tenant_bad,
+        foreign_decision=foreign_decision,
+        shared_export_id=shared_export_id,
+        unapproved_fields=bool(forbidden_keys or unapproved_rows),
+        surrogate_paths=markers,
     )
 
 
@@ -7128,54 +7347,102 @@ class JourneyRunner:
             target_decision_id = self.scope.records.get("evidence_decision_id")
             foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
             tenant_bad = (
-                _payload_tenant_mismatch(exports_payload, self.scope.tenant_id)
-                or _payload_tenant_mismatch(sources_payload, self.scope.tenant_id)
+                _payload_tenant_mismatch(sources_payload, self.scope.tenant_id)
                 or _payload_tenant_mismatch(ledger_payload, self.scope.tenant_id)
-                or _payload_tenant_mismatch(op_packages_payload, self.scope.tenant_id)
-                or _payload_tenant_mismatch(foreign_exports_payload, self.scope.foreign_tenant_id)
                 or _payload_tenant_mismatch(foreign_sources_payload, self.scope.foreign_tenant_id)
                 or _payload_tenant_mismatch(foreign_ledger_payload, self.scope.foreign_tenant_id)
-                or _payload_tenant_mismatch(
-                    foreign_op_packages_payload, self.scope.foreign_tenant_id
-                )
             )
             history_errors: list[str] = []
-            home_has_foreign_decision = _export_history_has_forbidden_decision(
+            home_exports_eval = evaluate_governance_export_history(
                 exports_rows,
                 operator_format=False,
+                tenant_id=self.scope.tenant_id,
                 forbidden_decision_id=foreign_decision_id,
-            ) or _export_history_has_forbidden_decision(
+                opposite_tenant_histories=[
+                    (foreign_exports_rows, False),
+                    (foreign_op_packages_rows, True),
+                ],
+                payload=exports_payload,
+                status=None if exports_resp is None else exports_resp.status,
+                failed=exports_resp is None or exports_resp.failed,
+                default_dependency="business-data",
+                label="preflight_home_canonical",
+            )
+            home_op_eval = evaluate_governance_export_history(
                 op_packages_rows,
                 operator_format=True,
+                tenant_id=self.scope.tenant_id,
                 forbidden_decision_id=foreign_decision_id,
+                opposite_tenant_histories=[
+                    (foreign_exports_rows, False),
+                    (foreign_op_packages_rows, True),
+                ],
+                payload=op_packages_payload,
+                status=None if op_packages_resp is None else op_packages_resp.status,
+                failed=op_packages_resp is None or op_packages_resp.failed,
+                prev_sequence_rows=exports_rows if _object_rows(exports_rows) else None,
+                prev_sequence_operator=False,
+                default_dependency="business-data",
+                label="preflight_home_operator",
             )
-            foreign_has_home_decision = _export_history_has_forbidden_decision(
+            foreign_exports_eval = evaluate_governance_export_history(
                 foreign_exports_rows,
                 operator_format=False,
+                tenant_id=self.scope.foreign_tenant_id,
                 forbidden_decision_id=target_decision_id,
-            ) or _export_history_has_forbidden_decision(
+                opposite_tenant_histories=[
+                    (exports_rows, False),
+                    (op_packages_rows, True),
+                ],
+                payload=foreign_exports_payload,
+                status=None if foreign_exports_resp is None else foreign_exports_resp.status,
+                failed=foreign_exports_resp is None or foreign_exports_resp.failed,
+                default_dependency="business-data",
+                label="preflight_foreign_canonical",
+            )
+            foreign_op_eval = evaluate_governance_export_history(
                 foreign_op_packages_rows,
                 operator_format=True,
+                tenant_id=self.scope.foreign_tenant_id,
                 forbidden_decision_id=target_decision_id,
+                opposite_tenant_histories=[
+                    (exports_rows, False),
+                    (op_packages_rows, True),
+                ],
+                payload=foreign_op_packages_payload,
+                status=None if foreign_op_packages_resp is None else foreign_op_packages_resp.status,
+                failed=foreign_op_packages_resp is None or foreign_op_packages_resp.failed,
+                prev_sequence_rows=(
+                    foreign_exports_rows if _object_rows(foreign_exports_rows) else None
+                ),
+                prev_sequence_operator=False,
+                default_dependency="business-data",
+                label="preflight_foreign_operator",
             )
-            cross_tenant_export_id_overlap = not _export_histories_disjoint(
-                [(exports_rows, False), (op_packages_rows, True)],
-                [(foreign_exports_rows, False), (foreign_op_packages_rows, True)],
+            history_evals = (
+                home_exports_eval,
+                home_op_eval,
+                foreign_exports_eval,
+                foreign_op_eval,
             )
+            tenant_bad = tenant_bad or any(ev.tenant_bad for ev in history_evals)
+            home_has_foreign_decision = (
+                home_exports_eval.foreign_decision or home_op_eval.foreign_decision
+            )
+            foreign_has_home_decision = (
+                foreign_exports_eval.foreign_decision or foreign_op_eval.foreign_decision
+            )
+            cross_tenant_export_id_overlap = any(ev.shared_export_id for ev in history_evals)
             preflight_forbidden_keys = any(
                 bool(_forbidden_keys(p))
                 for p in (
-                    exports_payload,
-                    op_packages_payload,
-                    foreign_exports_payload,
-                    foreign_op_packages_payload,
                     sources_payload,
                     foreign_sources_payload,
                     ledger_payload,
                     foreign_ledger_payload,
                 )
             )
-            preflight_unapproved_keys = False
+            preflight_unapproved_keys = any(ev.unapproved_fields for ev in history_evals)
             if unreadable:
                 history_errors.append(
                     f"history the new decision must be told apart from is unreadable: {unreadable}"
@@ -7192,64 +7459,8 @@ class JourneyRunner:
                 history_errors.append(
                     "governance preflight response carries forbidden receipt keys"
                 )
-            if not _object_rows(exports_rows):
-                history_errors.append("evidence exports must be an array of objects")
-            elif not _export_history_rows_keys_approved(exports_rows, operator_format=False):
-                preflight_unapproved_keys = True
-                history_errors.append("evidence exports contain unapproved fields")
-            if op_packages_resp is None or op_packages_resp.failed or op_packages_resp.status != 200:
-                history_errors.append(
-                    f"operator evidence packages unreadable(status={None if op_packages_resp is None else op_packages_resp.status})"
-                )
-            elif not _object_rows(op_packages_rows):
-                history_errors.append("operator evidence packages items must be an array of objects")
-            elif not _export_history_rows_keys_approved(op_packages_rows, operator_format=True):
-                preflight_unapproved_keys = True
-                history_errors.append("operator evidence packages contain unapproved fields")
-            elif _object_rows(exports_rows) and not _export_history_sequence_delivery_ok(
-                exports_rows,
-                op_packages_rows,
-                earlier_operator=False,
-                later_operator=True,
-            ):
-                history_errors.append(
-                    "operator evidence packages delivery state regressed relative to canonical exports"
-                )
-            if not _object_rows(foreign_exports_rows):
-                history_errors.append("foreign evidence exports must be an array of objects")
-            elif not _export_history_rows_keys_approved(
-                foreign_exports_rows, operator_format=False
-            ):
-                preflight_unapproved_keys = True
-                history_errors.append("foreign evidence exports contain unapproved fields")
-            if (
-                foreign_op_packages_resp is None
-                or foreign_op_packages_resp.failed
-                or foreign_op_packages_resp.status != 200
-            ):
-                history_errors.append(
-                    f"foreign operator evidence packages unreadable(status={None if foreign_op_packages_resp is None else foreign_op_packages_resp.status})"
-                )
-            elif not _object_rows(foreign_op_packages_rows):
-                history_errors.append(
-                    "foreign operator evidence packages items must be an array of objects"
-                )
-            elif not _export_history_rows_keys_approved(
-                foreign_op_packages_rows, operator_format=True
-            ):
-                preflight_unapproved_keys = True
-                history_errors.append(
-                    "foreign operator evidence packages contain unapproved fields"
-                )
-            elif _object_rows(foreign_exports_rows) and not _export_history_sequence_delivery_ok(
-                foreign_exports_rows,
-                foreign_op_packages_rows,
-                earlier_operator=False,
-                later_operator=True,
-            ):
-                history_errors.append(
-                    "foreign operator evidence packages delivery state regressed relative to canonical exports"
-                )
+            for ev in history_evals:
+                history_errors.extend(ev.reasons)
             if sources_payload.get("supported_modules") != ["SiteScore"]:
                 history_errors.append("evidence sources supported_modules must be ['SiteScore']")
             if sources_payload.get("supported_sections") != ["decision_log", "audit"]:
@@ -7767,10 +7978,11 @@ class JourneyRunner:
             read_step, actor="exporter", label="exporter-readback"
         )
         payload = response.payload if not response.failed else {}
-        markers = find_surrogate_values(payload)
-        tenant_bad = not response.failed and _payload_tenant_mismatch(payload, self.scope.tenant_id)
         exports = payload.get("exports")
-        before_exports = _as_dict(self.result.captured.get("exporter_read")).get("exports")
+        before_home = _as_dict(self.result.captured.get("exporter_read"))
+        before_exports = before_home.get("exports")
+        before_op_packages = before_home.get("operator_packages")
+        before_foreign = _as_dict(self.result.captured.get("foreign_exporter_read"))
         export_id = self.captured.get("evidence_export_id")
         decision_id = self.scope.records.get("evidence_decision_id")
         foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
@@ -7778,14 +7990,6 @@ class JourneyRunner:
             _as_dict(_as_dict(self.scope.writes.get("export_evidence_package")).get("body")),
             decision_id=decision_id,
         )
-        matched = (
-            [row for row in exports if row.get("export_id") == export_id]
-            if _object_rows(exports)
-            else []
-        )
-        before_home = _as_dict(self.result.captured.get("exporter_read"))
-        before_foreign = _as_dict(self.result.captured.get("foreign_exporter_read"))
-        before_op_packages = before_home.get("operator_packages")
         prev_home_exports = getattr(self, "_latest_home_exports", before_exports)
         prev_home_op_packages = getattr(self, "_latest_home_op_packages", before_op_packages)
         prev_foreign_exports = getattr(
@@ -7794,77 +7998,54 @@ class JourneyRunner:
         prev_foreign_op_packages = getattr(
             self, "_latest_foreign_op_packages", before_foreign.get("operator_packages")
         )
-        canonical_foreign_decision = _export_history_has_forbidden_decision(
+        canonical_eval = evaluate_governance_export_history(
             exports,
             operator_format=False,
+            tenant_id=self.scope.tenant_id,
             forbidden_decision_id=foreign_decision_id,
-        )
-        canonical_cross_tenant_export_id = not _export_histories_disjoint(
-            [(exports, False)],
-            [(prev_foreign_exports, False), (prev_foreign_op_packages, True)],
-        )
-        canonical_unapproved_fields = bool(_forbidden_keys(payload)) or (
-            _object_rows(exports)
-            and not _export_history_rows_keys_approved(exports, operator_format=False)
-        )
-        history_ok = (
-            not response.failed
-            and response.status == 200
-            and not markers
-            and not tenant_bad
-            and not canonical_foreign_decision
-            and not canonical_cross_tenant_export_id
-            and not canonical_unapproved_fields
-            and _object_rows(exports)
-            and _object_rows(before_exports)
-            and len(exports) == len(before_exports) + 1
-            and all(item.get("export_id") != export_id for item in before_exports)
-            and len(matched) == 1
-            and _export_history_rows_unchanged_or_delivered(
-                prev_home_exports,
-                [item for item in exports if item.get("export_id") != export_id],
-                operator_format=False,
-            )
-            and _export_history_sequence_delivery_ok(
-                prev_home_op_packages,
-                [item for item in exports if item.get("export_id") != export_id],
-                earlier_operator=True,
-                later_operator=False,
-            )
-            and _canonical_export_history_row_ok(
-                matched[0],
-                export_id=export_id,
-                decision_id=decision_id,
-                expected_export=expected_export,
-            )
+            opposite_tenant_histories=[
+                (prev_foreign_exports, False),
+                (prev_foreign_op_packages, True),
+            ],
+            payload=payload,
+            status=response.status,
+            failed=response.failed,
+            baseline_rows=before_exports,
+            prev_same_format_rows=prev_home_exports,
+            prev_sequence_rows=prev_home_op_packages,
+            prev_sequence_operator=True,
+            expected_new_export={
+                "export_id": export_id,
+                "decision_id": decision_id,
+                "expected_export": expected_export,
+            },
+            default_dependency="durable-readback",
+            label="readback_home_canonical",
         )
         if not self.result.check(
-            history_ok,
+            canonical_eval.ok,
             "readback:exporter_evidence_exports",
             (
                 f"export={export_id} count={len(exports)}"
-                if history_ok
+                if canonical_eval.ok
                 else _failure_detail(response, expected="200 matching new canonical export")
-                + (f" surrogatePaths={markers[:5]}" if markers else "")
-                + (" foreignDecision=True" if canonical_foreign_decision else "")
-                + (" sharedExportId=True" if canonical_cross_tenant_export_id else "")
-                + (" unapprovedFields=True" if canonical_unapproved_fields else "")
+                + (
+                    f" surrogatePaths={list(canonical_eval.surrogate_paths[:5])}"
+                    if canonical_eval.surrogate_paths
+                    else ""
+                )
+                + (" foreignDecision=True" if canonical_eval.foreign_decision else "")
+                + (" sharedExportId=True" if canonical_eval.shared_export_id else "")
+                + (" unapprovedFields=True" if canonical_eval.unapproved_fields else "")
+                + f" reasons={'; '.join(canonical_eval.reasons)}"
             ),
-            "tenant-isolation"
-            if (tenant_bad or canonical_foreign_decision or canonical_cross_tenant_export_id)
-            else (
-                "data-binding"
-                if (markers or canonical_unapproved_fields)
-                else "durable-readback"
-            ),
+            canonical_eval.dependency,
         ):
             return False
         evidence = self.authorization_event(
             "exporter", correlation_id, expected_authorization(read_step)
         )
         export_corr = self.result.correlation_ids.get("export_evidence_package", "")
-        before_home = _as_dict(self.result.captured.get("exporter_read"))
-        before_foreign = _as_dict(self.result.captured.get("foreign_exporter_read"))
         home_ledger, home_ledger_reasons = self._verify_retained_ledger_state(
             export_corr,
             observer_slot="exporter",
@@ -7901,71 +8082,127 @@ class JourneyRunner:
         )
         op_packages_payload = op_packages_resp.payload if not op_packages_resp.failed else {}
         op_packages_rows = op_packages_payload.get("items")
-        before_op_packages = before_home.get("operator_packages")
-        op_tenant_bad = not op_packages_resp.failed and _payload_tenant_mismatch(
-            op_packages_payload, self.scope.tenant_id
+        foreign_exports_resp, foreign_exports_corr = self.send(
+            grant_step(self.spec, "foreign_exporter"),
+            actor="foreign_exporter",
+            label="exporter-readback-foreign-exports",
         )
-        matched_op_packages = (
-            [row for row in op_packages_rows if row.get("id") == export_id]
-            if _object_rows(op_packages_rows)
-            else []
+        foreign_exports_payload = (
+            foreign_exports_resp.payload if not foreign_exports_resp.failed else {}
         )
-        op_foreign_decision = _export_history_has_forbidden_decision(
+        foreign_exports_rows = foreign_exports_payload.get("exports")
+        foreign_op_packages_resp, foreign_op_packages_corr = self.send(
+            Step(
+                "read_foreign_operator_evidence_packages",
+                "GET",
+                f"{V1}/operator/governance/evidence-packages",
+                actor="foreign_exporter",
+            ),
+            actor="foreign_exporter",
+            label="exporter-readback-foreign-operator-packages",
+        )
+        foreign_op_packages_payload = (
+            foreign_op_packages_resp.payload if not foreign_op_packages_resp.failed else {}
+        )
+        foreign_op_packages_rows = foreign_op_packages_payload.get("items")
+        op_eval = evaluate_governance_export_history(
             op_packages_rows,
             operator_format=True,
+            tenant_id=self.scope.tenant_id,
             forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (before_foreign.get("exports"), False),
+                (before_foreign.get("operator_packages"), True),
+                (prev_foreign_exports, False),
+                (prev_foreign_op_packages, True),
+                (foreign_exports_rows, False),
+                (foreign_op_packages_rows, True),
+            ],
+            payload=op_packages_payload,
+            status=op_packages_resp.status,
+            failed=op_packages_resp.failed,
+            baseline_rows=before_op_packages,
+            prev_same_format_rows=prev_home_op_packages,
+            prev_sequence_rows=exports,
+            prev_sequence_operator=False,
+            expected_new_export={
+                "export_id": export_id,
+                "decision_id": decision_id,
+                "expected_export": expected_export,
+                "expected_actor": self.scope.account_ids.get("exporter"),
+                "expected_correlation_id": export_corr,
+                "expected_audit_event_id": self.captured.get("evidence_export_audit_event_id"),
+                "expected_source_digest": self.captured.get("evidence_export_source_digest"),
+                "expected_bundle_checksum": self.captured.get("evidence_export_bundle_checksum"),
+                "expected_artifact_sha": self.captured.get("evidence_export_artifact_sha256"),
+                "expected_record_hash": self.captured.get("evidence_export_record_hash"),
+            },
+            default_dependency="durable-readback",
+            label="readback_home_operator",
         )
-        op_cross_tenant_export_id = not _export_histories_disjoint(
-            [(op_packages_rows, True)],
-            [(prev_foreign_exports, False), (prev_foreign_op_packages, True)],
+        foreign_exports_eval = evaluate_governance_export_history(
+            foreign_exports_rows,
+            operator_format=False,
+            tenant_id=self.scope.foreign_tenant_id,
+            forbidden_decision_id=decision_id,
+            opposite_tenant_histories=[
+                (before_exports, False),
+                (before_op_packages, True),
+                (prev_home_exports, False),
+                (prev_home_op_packages, True),
+                (exports, False),
+                (op_packages_rows, True),
+            ],
+            payload=foreign_exports_payload,
+            status=foreign_exports_resp.status,
+            failed=foreign_exports_resp.failed,
+            baseline_rows=before_foreign.get("exports"),
+            prev_same_format_rows=prev_foreign_exports,
+            prev_sequence_rows=prev_foreign_op_packages,
+            prev_sequence_operator=True,
+            default_dependency="tenant-isolation",
+            label="readback_foreign_canonical",
         )
-        op_unapproved_fields = bool(_forbidden_keys(op_packages_payload)) or (
-            _object_rows(op_packages_rows)
-            and not _export_history_rows_keys_approved(
-                op_packages_rows, operator_format=True
-            )
+        foreign_op_eval = evaluate_governance_export_history(
+            foreign_op_packages_rows,
+            operator_format=True,
+            tenant_id=self.scope.foreign_tenant_id,
+            forbidden_decision_id=decision_id,
+            opposite_tenant_histories=[
+                (before_exports, False),
+                (before_op_packages, True),
+                (prev_home_exports, False),
+                (prev_home_op_packages, True),
+                (exports, False),
+                (op_packages_rows, True),
+            ],
+            payload=foreign_op_packages_payload,
+            status=foreign_op_packages_resp.status,
+            failed=foreign_op_packages_resp.failed,
+            baseline_rows=before_foreign.get("operator_packages"),
+            prev_same_format_rows=prev_foreign_op_packages,
+            prev_sequence_rows=(
+                foreign_exports_rows if _object_rows(foreign_exports_rows) else None
+            ),
+            prev_sequence_operator=False,
+            default_dependency="tenant-isolation",
+            label="readback_foreign_operator",
         )
-        op_history_ok = (
-            not op_packages_resp.failed
-            and op_packages_resp.status == 200
-            and not find_surrogate_values(op_packages_payload)
-            and not op_tenant_bad
-            and not op_foreign_decision
-            and not op_cross_tenant_export_id
-            and not op_unapproved_fields
-            and _object_rows(op_packages_rows)
-            and _object_rows(before_op_packages)
-            and len(op_packages_rows) == len(before_op_packages) + 1
-            and all(item.get("id") != export_id for item in before_op_packages)
-            and len(matched_op_packages) == 1
-            and _export_history_rows_unchanged_or_delivered(
-                prev_home_op_packages,
-                [item for item in op_packages_rows if item.get("id") != export_id],
-                operator_format=True,
-            )
-            and _export_history_sequence_delivery_ok(
-                exports,
-                op_packages_rows,
-                earlier_operator=False,
-                later_operator=True,
-            )
-            and _operator_export_history_row_ok(
-                matched_op_packages[0],
-                export_id=export_id,
-                decision_id=decision_id,
-                expected_export=expected_export,
-                expected_actor=self.scope.account_ids.get("exporter"),
-                expected_correlation_id=export_corr,
-                expected_audit_event_id=self.captured.get("evidence_export_audit_event_id"),
-                expected_artifact_sha=self.captured.get("evidence_export_artifact_sha256"),
-                expected_record_hash=self.captured.get("evidence_export_record_hash"),
-            )
-        )
+        if foreign_exports_eval.ok:
+            self._latest_foreign_exports = copy.deepcopy(foreign_exports_rows)
+        if foreign_op_eval.ok:
+            self._latest_foreign_op_packages = copy.deepcopy(foreign_op_packages_rows)
         op_reasons: list[str] = []
-        if not op_history_ok:
+        if not op_eval.ok:
             op_reasons.append(
                 f"operator_evidence_packages_readback_invalid(status={op_packages_resp.status})"
             )
+            op_reasons.extend(op_eval.reasons)
+        foreign_history_reasons: list[str] = []
+        if not foreign_exports_eval.ok:
+            foreign_history_reasons.extend(foreign_exports_eval.reasons)
+        if not foreign_op_eval.ok:
+            foreign_history_reasons.extend(foreign_op_eval.reasons)
         self.result.captured["exporter_readback"] = {
             "correlation_id": correlation_id,
             "count": len(exports),
@@ -7978,10 +8215,26 @@ class JourneyRunner:
             "operator_packages_status": op_packages_resp.status,
             "operator_packages_correlation_id": op_packages_corr,
             "operator_packages_count": (
-                len(op_packages_rows) if op_history_ok else None
+                len(op_packages_rows) if op_eval.ok else None
             ),
             "operator_packages": (
-                copy.deepcopy(op_packages_rows) if op_history_ok else None
+                copy.deepcopy(op_packages_rows) if op_eval.ok else None
+            ),
+            "foreign_exports_status": foreign_exports_resp.status,
+            "foreign_exports_correlation_id": foreign_exports_corr,
+            "foreign_exports_count": (
+                len(foreign_exports_rows) if foreign_exports_eval.ok else None
+            ),
+            "foreign_exports": (
+                copy.deepcopy(foreign_exports_rows) if foreign_exports_eval.ok else None
+            ),
+            "foreign_operator_packages_status": foreign_op_packages_resp.status,
+            "foreign_operator_packages_correlation_id": foreign_op_packages_corr,
+            "foreign_operator_packages_count": (
+                len(foreign_op_packages_rows) if foreign_op_eval.ok else None
+            ),
+            "foreign_operator_packages": (
+                copy.deepcopy(foreign_op_packages_rows) if foreign_op_eval.ok else None
             ),
         }
         wrong_tenant = evidence is not None and evidence["tenant_id"] != self.scope.tenant_id
@@ -7990,7 +8243,23 @@ class JourneyRunner:
             *foreign_ledger_reasons,
             *foreign_audit_reasons,
             *op_reasons,
+            *foreign_history_reasons,
         ]
+        failed_eval_deps = [
+            ev.dependency
+            for ev in (op_eval, foreign_exports_eval, foreign_op_eval)
+            if not ev.ok
+        ]
+        readback_dep = (
+            "tenant-isolation"
+            if (
+                wrong_tenant
+                or "tenant-isolation" in failed_eval_deps
+                or foreign_ledger_reasons
+                or foreign_audit_reasons
+            )
+            else ("data-binding" if "data-binding" in failed_eval_deps else "durable-readback")
+        )
         return self.result.check(
             evidence is not None
             and not wrong_tenant
@@ -8002,16 +8271,7 @@ class JourneyRunner:
             f"this read ({' '.join(expected_authorization(read_step))}), "
             "and be neither an earlier read's decision nor a write's"
             + (f" reasons={'; '.join(ledger_reasons)}" if ledger_reasons else ""),
-            "tenant-isolation"
-            if (
-                wrong_tenant
-                or op_tenant_bad
-                or op_foreign_decision
-                or op_cross_tenant_export_id
-                or foreign_ledger_reasons
-                or foreign_audit_reasons
-            )
-            else "durable-readback",
+            readback_dep,
         )
 
     def ui_ready(self) -> bool:
@@ -8505,64 +8765,54 @@ class JourneyRunner:
             self, "_latest_foreign_op_packages", before_foreign_home.get("operator_packages")
         )
         foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
-        decision_exports_disjoint = _export_histories_disjoint(
-            [(exports_rows, False)],
-            [(prev_foreign_exports, False), (prev_foreign_op_packages, True)],
+        decision_exports_eval = evaluate_governance_export_history(
+            exports_rows,
+            operator_format=False,
+            tenant_id=self.scope.tenant_id,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (prev_foreign_exports, False),
+                (prev_foreign_op_packages, True),
+            ],
+            payload=exports_resp.payload if not exports_resp.failed else {},
+            status=exports_resp.status,
+            failed=exports_resp.failed,
+            baseline_rows=before_exports,
+            prev_same_format_rows=prev_home_exports,
+            prev_sequence_rows=prev_home_op_packages,
+            prev_sequence_operator=True,
+            default_dependency="authorization",
+            label="decision_refusal_home_canonical",
         )
-        decision_op_disjoint = _export_histories_disjoint(
-            [(op_packages_rows, True)],
-            [(prev_foreign_exports, False), (prev_foreign_op_packages, True)],
-        )
-        exporter_exports_unchanged = (
-            not exports_resp.failed
-            and exports_resp.status == 200
-            and not find_surrogate_values(exports_resp.payload)
-            and not _forbidden_keys(exports_resp.payload)
-            and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
-            and _export_history_rows_approved(
-                exports_rows,
-                operator_format=False,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and decision_exports_disjoint
-            and _export_history_rows_unchanged_or_delivered(
-                prev_home_exports, exports_rows, operator_format=False
-            )
-            and _export_history_sequence_delivery_ok(
-                prev_home_op_packages,
-                exports_rows,
-                earlier_operator=True,
-                later_operator=False,
-            )
-        )
+        exporter_exports_unchanged = decision_exports_eval.ok
         if not exporter_exports_unchanged:
             reasons.append(f"exporter_exports_changed(status={exports_resp.status})")
+            reasons.extend(decision_exports_eval.reasons)
         else:
             self._latest_home_exports = copy.deepcopy(exports_rows)
-        exporter_op_packages_unchanged = (
-            not op_packages_resp.failed
-            and op_packages_resp.status == 200
-            and not find_surrogate_values(op_packages_resp.payload)
-            and not _forbidden_keys(op_packages_resp.payload)
-            and not _payload_tenant_mismatch(op_packages_resp.payload, self.scope.tenant_id)
-            and _export_history_rows_approved(
-                op_packages_rows,
-                operator_format=True,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and decision_op_disjoint
-            and _export_history_rows_unchanged_or_delivered(
-                prev_home_op_packages, op_packages_rows, operator_format=True
-            )
-            and _export_history_sequence_delivery_ok(
-                exports_rows,
-                op_packages_rows,
-                earlier_operator=False,
-                later_operator=True,
-            )
+        decision_op_eval = evaluate_governance_export_history(
+            op_packages_rows,
+            operator_format=True,
+            tenant_id=self.scope.tenant_id,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (prev_foreign_exports, False),
+                (prev_foreign_op_packages, True),
+            ],
+            payload=op_packages_resp.payload if not op_packages_resp.failed else {},
+            status=op_packages_resp.status,
+            failed=op_packages_resp.failed,
+            baseline_rows=before_op_packages,
+            prev_same_format_rows=prev_home_op_packages,
+            prev_sequence_rows=exports_rows if _object_rows(exports_rows) else None,
+            prev_sequence_operator=False,
+            default_dependency="authorization",
+            label="decision_refusal_home_operator",
         )
+        exporter_op_packages_unchanged = decision_op_eval.ok
         if not exporter_op_packages_unchanged:
             reasons.append(f"exporter_operator_packages_changed(status={op_packages_resp.status})")
+            reasons.extend(decision_op_eval.reasons)
         else:
             self._latest_home_op_packages = copy.deepcopy(op_packages_rows)
         self.result.captured["decision_role_export_denied"] = {
@@ -8819,34 +9069,6 @@ class JourneyRunner:
             if not foreign_op_packages_resp.failed and foreign_op_packages_resp.status == 200
             else None
         )
-        foreign_row_present = _export_history_has_forbidden_decision(
-            exports_rows,
-            operator_format=False,
-            forbidden_decision_id=foreign_decision_id,
-        )
-        if foreign_row_present:
-            reasons.append("foreign_decision_export_present_in_history")
-        foreign_op_row_present = _export_history_has_forbidden_decision(
-            op_packages_rows,
-            operator_format=True,
-            forbidden_decision_id=foreign_decision_id,
-        )
-        if foreign_op_row_present:
-            reasons.append("foreign_decision_export_present_in_operator_history")
-        home_row_in_foreign = _export_history_has_forbidden_decision(
-            foreign_exports_rows,
-            operator_format=False,
-            forbidden_decision_id=home_decision_id,
-        )
-        if home_row_in_foreign:
-            reasons.append("home_decision_export_present_in_foreign_history")
-        home_op_row_in_foreign = _export_history_has_forbidden_decision(
-            foreign_op_packages_rows,
-            operator_format=True,
-            forbidden_decision_id=home_decision_id,
-        )
-        if home_op_row_in_foreign:
-            reasons.append("home_decision_export_present_in_foreign_operator_history")
         prev_home_exports = getattr(self, "_latest_home_exports", before_exports)
         prev_home_op_packages = getattr(self, "_latest_home_op_packages", before_op_packages)
         prev_foreign_exports = getattr(
@@ -8855,161 +9077,140 @@ class JourneyRunner:
         prev_foreign_op_packages = getattr(
             self, "_latest_foreign_op_packages", before_foreign_op_packages
         )
-        cross_home_exports_disjoint = _export_histories_disjoint(
-            [(exports_rows, False)],
-            [
+        cross_home_exports_eval = evaluate_governance_export_history(
+            exports_rows,
+            operator_format=False,
+            tenant_id=self.scope.tenant_id,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
                 (prev_foreign_exports, False),
                 (prev_foreign_op_packages, True),
                 (foreign_exports_rows, False),
                 (foreign_op_packages_rows, True),
             ],
+            payload=exports_resp.payload if not exports_resp.failed else {},
+            status=exports_resp.status,
+            failed=exports_resp.failed,
+            baseline_rows=before_exports,
+            prev_same_format_rows=prev_home_exports,
+            prev_sequence_rows=prev_home_op_packages,
+            prev_sequence_operator=True,
+            default_dependency="tenant-isolation",
+            label="cross_refusal_home_canonical",
         )
-        cross_home_op_disjoint = _export_histories_disjoint(
-            [(op_packages_rows, True)],
-            [
+        cross_home_op_eval = evaluate_governance_export_history(
+            op_packages_rows,
+            operator_format=True,
+            tenant_id=self.scope.tenant_id,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
                 (prev_foreign_exports, False),
                 (prev_foreign_op_packages, True),
                 (foreign_exports_rows, False),
                 (foreign_op_packages_rows, True),
             ],
+            payload=op_packages_resp.payload if not op_packages_resp.failed else {},
+            status=op_packages_resp.status,
+            failed=op_packages_resp.failed,
+            baseline_rows=before_op_packages,
+            prev_same_format_rows=prev_home_op_packages,
+            prev_sequence_rows=exports_rows if _object_rows(exports_rows) else None,
+            prev_sequence_operator=False,
+            default_dependency="tenant-isolation",
+            label="cross_refusal_home_operator",
         )
-        cross_foreign_exports_disjoint = _export_histories_disjoint(
-            [
+        cross_foreign_exports_eval = evaluate_governance_export_history(
+            foreign_exports_rows,
+            operator_format=False,
+            tenant_id=self.scope.foreign_tenant_id,
+            forbidden_decision_id=home_decision_id,
+            opposite_tenant_histories=[
                 (prev_home_exports, False),
                 (prev_home_op_packages, True),
                 (exports_rows, False),
                 (op_packages_rows, True),
             ],
-            [(foreign_exports_rows, False)],
+            payload=(
+                foreign_exports_resp.payload if not foreign_exports_resp.failed else {}
+            ),
+            status=foreign_exports_resp.status,
+            failed=foreign_exports_resp.failed,
+            baseline_rows=before_foreign_exports,
+            prev_same_format_rows=prev_foreign_exports,
+            prev_sequence_rows=prev_foreign_op_packages,
+            prev_sequence_operator=True,
+            default_dependency="tenant-isolation",
+            label="cross_refusal_foreign_canonical",
         )
-        cross_foreign_op_disjoint = _export_histories_disjoint(
-            [
+        cross_foreign_op_eval = evaluate_governance_export_history(
+            foreign_op_packages_rows,
+            operator_format=True,
+            tenant_id=self.scope.foreign_tenant_id,
+            forbidden_decision_id=home_decision_id,
+            opposite_tenant_histories=[
                 (prev_home_exports, False),
                 (prev_home_op_packages, True),
                 (exports_rows, False),
                 (op_packages_rows, True),
             ],
-            [(foreign_op_packages_rows, True)],
+            payload=(
+                foreign_op_packages_resp.payload
+                if not foreign_op_packages_resp.failed
+                else {}
+            ),
+            status=foreign_op_packages_resp.status,
+            failed=foreign_op_packages_resp.failed,
+            baseline_rows=before_foreign_op_packages,
+            prev_same_format_rows=prev_foreign_op_packages,
+            prev_sequence_rows=(
+                foreign_exports_rows if _object_rows(foreign_exports_rows) else None
+            ),
+            prev_sequence_operator=False,
+            default_dependency="tenant-isolation",
+            label="cross_refusal_foreign_operator",
         )
-        if not (
-            cross_home_exports_disjoint
-            and cross_home_op_disjoint
-            and cross_foreign_exports_disjoint
-            and cross_foreign_op_disjoint
+        if cross_home_exports_eval.foreign_decision:
+            reasons.append("foreign_decision_export_present_in_history")
+        if cross_home_op_eval.foreign_decision:
+            reasons.append("foreign_decision_export_present_in_operator_history")
+        if cross_foreign_exports_eval.foreign_decision:
+            reasons.append("home_decision_export_present_in_foreign_history")
+        if cross_foreign_op_eval.foreign_decision:
+            reasons.append("home_decision_export_present_in_foreign_operator_history")
+        if any(
+            ev.shared_export_id
+            for ev in (
+                cross_home_exports_eval,
+                cross_home_op_eval,
+                cross_foreign_exports_eval,
+                cross_foreign_op_eval,
+            )
         ):
             reasons.append("home_and_foreign_histories_share_export_id")
-        unchanged = (
-            not exports_resp.failed
-            and exports_resp.status == 200
-            and not find_surrogate_values(exports_resp.payload)
-            and not _forbidden_keys(exports_resp.payload)
-            and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
-            and _export_history_rows_approved(
-                exports_rows,
-                operator_format=False,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and cross_home_exports_disjoint
-            and _export_history_rows_unchanged_or_delivered(
-                prev_home_exports, exports_rows, operator_format=False
-            )
-            and _export_history_sequence_delivery_ok(
-                prev_home_op_packages,
-                exports_rows,
-                earlier_operator=True,
-                later_operator=False,
-            )
-            and not foreign_row_present
-        )
+        unchanged = cross_home_exports_eval.ok
         if not unchanged:
             reasons.append(f"exporter_exports_changed(status={exports_resp.status})")
+            reasons.extend(cross_home_exports_eval.reasons)
         else:
             self._latest_home_exports = copy.deepcopy(exports_rows)
-        foreign_unchanged = (
-            not foreign_exports_resp.failed
-            and foreign_exports_resp.status == 200
-            and not find_surrogate_values(foreign_exports_resp.payload)
-            and not _forbidden_keys(foreign_exports_resp.payload)
-            and not _payload_tenant_mismatch(
-                foreign_exports_resp.payload, self.scope.foreign_tenant_id
-            )
-            and _export_history_rows_approved(
-                foreign_exports_rows,
-                operator_format=False,
-                forbidden_decision_id=home_decision_id,
-            )
-            and cross_foreign_exports_disjoint
-            and _export_history_rows_unchanged_or_delivered(
-                prev_foreign_exports, foreign_exports_rows, operator_format=False
-            )
-            and _export_history_sequence_delivery_ok(
-                prev_foreign_op_packages,
-                foreign_exports_rows,
-                earlier_operator=True,
-                later_operator=False,
-            )
-            and not home_row_in_foreign
-        )
+        foreign_unchanged = cross_foreign_exports_eval.ok
         if not foreign_unchanged:
             reasons.append(f"foreign_exports_changed(status={foreign_exports_resp.status})")
+            reasons.extend(cross_foreign_exports_eval.reasons)
         else:
             self._latest_foreign_exports = copy.deepcopy(foreign_exports_rows)
-        op_unchanged = (
-            not op_packages_resp.failed
-            and op_packages_resp.status == 200
-            and not find_surrogate_values(op_packages_resp.payload)
-            and not _forbidden_keys(op_packages_resp.payload)
-            and not _payload_tenant_mismatch(op_packages_resp.payload, self.scope.tenant_id)
-            and _export_history_rows_approved(
-                op_packages_rows,
-                operator_format=True,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and cross_home_op_disjoint
-            and _export_history_rows_unchanged_or_delivered(
-                prev_home_op_packages, op_packages_rows, operator_format=True
-            )
-            and _export_history_sequence_delivery_ok(
-                exports_rows,
-                op_packages_rows,
-                earlier_operator=False,
-                later_operator=True,
-            )
-            and not foreign_op_row_present
-        )
+        op_unchanged = cross_home_op_eval.ok
         if not op_unchanged:
             reasons.append(f"exporter_operator_packages_changed(status={op_packages_resp.status})")
+            reasons.extend(cross_home_op_eval.reasons)
         else:
             self._latest_home_op_packages = copy.deepcopy(op_packages_rows)
-        foreign_op_unchanged = (
-            not foreign_op_packages_resp.failed
-            and foreign_op_packages_resp.status == 200
-            and not find_surrogate_values(foreign_op_packages_resp.payload)
-            and not _forbidden_keys(foreign_op_packages_resp.payload)
-            and not _payload_tenant_mismatch(
-                foreign_op_packages_resp.payload, self.scope.foreign_tenant_id
-            )
-            and _export_history_rows_approved(
-                foreign_op_packages_rows,
-                operator_format=True,
-                forbidden_decision_id=home_decision_id,
-            )
-            and cross_foreign_op_disjoint
-            and _export_history_rows_unchanged_or_delivered(
-                prev_foreign_op_packages, foreign_op_packages_rows, operator_format=True
-            )
-            and _export_history_sequence_delivery_ok(
-                foreign_exports_rows,
-                foreign_op_packages_rows,
-                earlier_operator=False,
-                later_operator=True,
-            )
-            and not home_op_row_in_foreign
-        )
+        foreign_op_unchanged = cross_foreign_op_eval.ok
         if not foreign_op_unchanged:
             reasons.append(
                 f"foreign_operator_packages_changed(status={foreign_op_packages_resp.status})"
             )
+            reasons.extend(cross_foreign_op_eval.reasons)
         else:
             self._latest_foreign_op_packages = copy.deepcopy(foreign_op_packages_rows)
         base_proof = (
@@ -9178,6 +9379,18 @@ class JourneyRunner:
                     meta_errors.append(f"surrogatePaths={export_markers[:5]}")
                 if not _nonempty_str(pkg.get("auditEventId")) or pkg["auditEventId"] != pkg["auditEventId"].strip():
                     meta_errors.append("package.auditEventId must be a non-empty trimmed string")
+                if not isinstance(pkg.get("sourceDigest"), str) or not HEX64_PATTERN.fullmatch(
+                    pkg["sourceDigest"]
+                ):
+                    meta_errors.append("package.sourceDigest must be 64 lowercase hex")
+                elif pkg.get("sourceDigest") != _as_dict(
+                    self.result.captured.get("exporter_read")
+                ).get("source_digest"):
+                    meta_errors.append("package.sourceDigest must match preflight source_digest")
+                if not isinstance(pkg.get("bundleChecksum"), str) or not HEX64_PATTERN.fullmatch(
+                    pkg["bundleChecksum"]
+                ):
+                    meta_errors.append("package.bundleChecksum must be 64 lowercase hex")
                 if not isinstance(exp.get("record_hash"), str) or not HEX64_PATTERN.fullmatch(
                     exp["record_hash"]
                 ):
@@ -12447,6 +12660,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         exporter_account = _as_dict(scope.get("account_ids")).get("exporter")
         export_id = captures.get("evidence_export_id")
         export_audit_event_id = captures.get("evidence_export_audit_event_id")
+        export_source_digest = captures.get("evidence_export_source_digest")
+        export_bundle_checksum = captures.get("evidence_export_bundle_checksum")
         artifact_sha = captures.get("evidence_export_artifact_sha256")
         record_hash = captures.get("evidence_export_record_hash")
         exporter_read = _as_dict(captures.get("exporter_read"))
@@ -12458,16 +12673,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         before_foreign_op_packages = _as_dict(
             captures.get("foreign_exporter_read")
         ).get("operator_packages")
-        matched_exports = (
-            [item for item in after_exports if item.get("export_id") == export_id]
-            if _object_rows(after_exports)
-            else []
-        )
-        matched_op_packages = (
-            [item for item in after_op_packages if item.get("id") == export_id]
-            if _object_rows(after_op_packages)
-            else []
-        )
+        after_foreign_exports = exporter_readback.get("foreign_exports")
+        after_foreign_op_packages = exporter_readback.get("foreign_operator_packages")
         export_bound = (
             not export_problems
             and gov_export_dict == expected_export
@@ -12476,6 +12683,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and _nonempty_str(export_id)
             and _nonempty_str(export_audit_event_id)
             and export_audit_event_id == export_audit_event_id.strip()
+            and isinstance(export_source_digest, str)
+            and bool(HEX64_PATTERN.fullmatch(export_source_digest))
+            and export_source_digest == exporter_read.get("source_digest")
+            and isinstance(export_bundle_checksum, str)
+            and bool(HEX64_PATTERN.fullmatch(export_bundle_checksum))
             and isinstance(artifact_sha, str)
             and bool(HEX64_PATTERN.fullmatch(artifact_sha))
             and isinstance(record_hash, str)
@@ -12519,71 +12731,171 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         cross_refusal_cap = _as_dict(captures.get("cross_tenant_export_denied"))
         cross_exports = cross_refusal_cap.get("exporter_exports")
         cross_op_packages = cross_refusal_cap.get("exporter_operator_packages")
-        after_exports_prior = (
-            [item for item in after_exports if item.get("export_id") != export_id]
-            if _object_rows(after_exports)
-            else None
+        cross_foreign_exports = cross_refusal_cap.get("foreign_exports")
+        cross_foreign_op_packages = cross_refusal_cap.get("foreign_operator_packages")
+        gate_pre_home_canon = evaluate_governance_export_history(
+            before_exports,
+            operator_format=False,
+            tenant_id=scope_tenant,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (before_foreign_exports, False),
+                (before_foreign_op_packages, True),
+            ],
+            recorded_count=exporter_read.get("count"),
+            require_recorded_count=True,
+            label="gate_preflight_home_canonical",
         )
-        after_op_packages_prior = (
-            [item for item in after_op_packages if item.get("id") != export_id]
-            if _object_rows(after_op_packages)
-            else None
+        gate_pre_home_op = evaluate_governance_export_history(
+            before_op_packages,
+            operator_format=True,
+            tenant_id=scope_tenant,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (before_foreign_exports, False),
+                (before_foreign_op_packages, True),
+            ],
+            recorded_count=exporter_read.get("operator_packages_count"),
+            require_recorded_count=True,
+            prev_sequence_rows=before_exports,
+            prev_sequence_operator=False,
+            label="gate_preflight_home_operator",
+        )
+        gate_pre_foreign_canon = evaluate_governance_export_history(
+            before_foreign_exports,
+            operator_format=False,
+            tenant_id=scope_foreign_tenant,
+            forbidden_decision_id=decision_id,
+            opposite_tenant_histories=[
+                (before_exports, False),
+                (before_op_packages, True),
+            ],
+            recorded_count=foreign_exporter_read.get("count"),
+            require_recorded_count=True,
+            label="gate_preflight_foreign_canonical",
+        )
+        gate_pre_foreign_op = evaluate_governance_export_history(
+            before_foreign_op_packages,
+            operator_format=True,
+            tenant_id=scope_foreign_tenant,
+            forbidden_decision_id=decision_id,
+            opposite_tenant_histories=[
+                (before_exports, False),
+                (before_op_packages, True),
+            ],
+            recorded_count=foreign_exporter_read.get("operator_packages_count"),
+            require_recorded_count=True,
+            prev_sequence_rows=before_foreign_exports,
+            prev_sequence_operator=False,
+            label="gate_preflight_foreign_operator",
+        )
+        gate_after_home_canon = evaluate_governance_export_history(
+            after_exports,
+            operator_format=False,
+            tenant_id=scope_tenant,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (before_foreign_exports, False),
+                (before_foreign_op_packages, True),
+                (after_foreign_exports, False),
+                (after_foreign_op_packages, True),
+            ],
+            recorded_count=exporter_readback.get("count"),
+            require_recorded_count=True,
+            baseline_rows=before_exports,
+            prev_same_format_rows=cross_exports,
+            prev_sequence_rows=cross_op_packages,
+            prev_sequence_operator=True,
+            expected_new_export={
+                "export_id": export_id,
+                "decision_id": decision_id,
+                "expected_export": expected_export,
+            },
+            label="gate_readback_home_canonical",
+        )
+        gate_after_home_op = evaluate_governance_export_history(
+            after_op_packages,
+            operator_format=True,
+            tenant_id=scope_tenant,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (before_foreign_exports, False),
+                (before_foreign_op_packages, True),
+                (after_foreign_exports, False),
+                (after_foreign_op_packages, True),
+            ],
+            status=exporter_readback.get("operator_packages_status"),
+            recorded_count=exporter_readback.get("operator_packages_count"),
+            require_recorded_count=True,
+            baseline_rows=before_op_packages,
+            prev_same_format_rows=cross_op_packages,
+            prev_sequence_rows=after_exports,
+            prev_sequence_operator=False,
+            expected_new_export={
+                "export_id": export_id,
+                "decision_id": decision_id,
+                "expected_export": expected_export,
+                "expected_actor": exporter_account,
+                "expected_correlation_id": export_corr,
+                "expected_audit_event_id": export_audit_event_id,
+                "expected_source_digest": export_source_digest,
+                "expected_bundle_checksum": export_bundle_checksum,
+                "expected_artifact_sha": artifact_sha,
+                "expected_record_hash": record_hash,
+            },
+            label="gate_readback_home_operator",
+        )
+        gate_after_foreign_canon = evaluate_governance_export_history(
+            after_foreign_exports,
+            operator_format=False,
+            tenant_id=scope_foreign_tenant,
+            forbidden_decision_id=decision_id,
+            opposite_tenant_histories=[
+                (before_exports, False),
+                (before_op_packages, True),
+                (after_exports, False),
+                (after_op_packages, True),
+            ],
+            status=exporter_readback.get("foreign_exports_status"),
+            recorded_count=exporter_readback.get("foreign_exports_count"),
+            require_recorded_count=True,
+            baseline_rows=before_foreign_exports,
+            prev_same_format_rows=cross_foreign_exports,
+            prev_sequence_rows=cross_foreign_op_packages,
+            prev_sequence_operator=True,
+            default_dependency="tenant-isolation",
+            label="gate_readback_foreign_canonical",
+        )
+        gate_after_foreign_op = evaluate_governance_export_history(
+            after_foreign_op_packages,
+            operator_format=True,
+            tenant_id=scope_foreign_tenant,
+            forbidden_decision_id=decision_id,
+            opposite_tenant_histories=[
+                (before_exports, False),
+                (before_op_packages, True),
+                (after_exports, False),
+                (after_op_packages, True),
+            ],
+            status=exporter_readback.get("foreign_operator_packages_status"),
+            recorded_count=exporter_readback.get("foreign_operator_packages_count"),
+            require_recorded_count=True,
+            baseline_rows=before_foreign_op_packages,
+            prev_same_format_rows=cross_foreign_op_packages,
+            prev_sequence_rows=after_foreign_exports,
+            prev_sequence_operator=False,
+            default_dependency="tenant-isolation",
+            label="gate_readback_foreign_operator",
         )
         exporter_views_ok = (
-            _object_rows(before_exports)
-            and _object_rows(after_exports)
-            and scope_tenant is not None
-            and scope_foreign_tenant is not None
-            and not _payload_tenant_mismatch({"exports": before_exports}, scope_tenant)
-            and not _payload_tenant_mismatch({"exports": after_exports}, scope_tenant)
-            and not _payload_tenant_mismatch({"exports": before_foreign_exports}, scope_foreign_tenant)
-            and not _payload_tenant_mismatch({"items": before_op_packages}, scope_tenant)
-            and not _payload_tenant_mismatch({"items": after_op_packages}, scope_tenant)
-            and not _payload_tenant_mismatch({"items": before_foreign_op_packages}, scope_foreign_tenant)
-            and _export_history_rows_approved(
-                before_exports,
-                operator_format=False,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and _export_history_rows_approved(
-                before_op_packages,
-                operator_format=True,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and _export_history_rows_approved(
-                after_exports,
-                operator_format=False,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and _export_history_rows_approved(
-                after_op_packages,
-                operator_format=True,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and _export_history_rows_approved(
-                before_foreign_exports,
-                operator_format=False,
-                forbidden_decision_id=decision_id,
-            )
-            and _export_history_rows_approved(
-                before_foreign_op_packages,
-                operator_format=True,
-                forbidden_decision_id=decision_id,
-            )
-            and _export_histories_disjoint(
-                [
-                    (before_exports, False),
-                    (before_op_packages, True),
-                    (after_exports, False),
-                    (after_op_packages, True),
-                ],
-                [
-                    (before_foreign_exports, False),
-                    (before_foreign_op_packages, True),
-                ],
-            )
-            and type(exporter_read.get("count")) is int
-            and exporter_read.get("count") == len(before_exports)
+            gate_pre_home_canon.ok
+            and gate_pre_home_op.ok
+            and gate_pre_foreign_canon.ok
+            and gate_pre_foreign_op.ok
+            and gate_after_home_canon.ok
+            and gate_after_home_op.ok
+            and gate_after_foreign_canon.ok
+            and gate_after_foreign_op.ok
             and _nonempty_str(exporter_read.get("correlation_id"))
             and exporter_read.get("correlation_id") == exporter_grant.get("correlation_id")
             and _nonempty_str(exporter_read.get("sources_correlation_id"))
@@ -12597,9 +12909,6 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and isinstance(before_home_digest, str)
             and bool(HEX64_PATTERN.fullmatch(before_home_digest))
             and _ledger_observer_coverage_complete(exporter_read.get("observer_coverage"))
-            and _object_rows(before_foreign_exports)
-            and type(foreign_exporter_read.get("count")) is int
-            and foreign_exporter_read.get("count") == len(before_foreign_exports)
             and _nonempty_str(foreign_exporter_read.get("correlation_id"))
             and foreign_exporter_read.get("correlation_id")
             == foreign_exporter_grant.get("correlation_id")
@@ -12618,17 +12927,6 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and isinstance(before_foreign_digest, str)
             and bool(HEX64_PATTERN.fullmatch(before_foreign_digest))
             and _ledger_observer_coverage_complete(foreign_exporter_read.get("observer_coverage"))
-            and type(exporter_readback.get("count")) is int
-            and exporter_readback.get("count") == len(after_exports)
-            and len(after_exports) == len(before_exports) + 1
-            and all(item.get("export_id") != export_id for item in before_exports)
-            and len(matched_exports) == 1
-            and _canonical_export_history_row_ok(
-                matched_exports[0],
-                export_id=export_id,
-                decision_id=decision_id,
-                expected_export=expected_export,
-            )
             and exporter_readback.get("export_id") == export_id
             and _nonempty_str(exporter_readback.get("correlation_id"))
             and exporter_rb_decision.get("correlation_id") == exporter_readback.get("correlation_id")
@@ -12675,68 +12973,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and rb_foreign_audit.get("export_audit_event_count") == 0
             and type(rb_foreign_audit.get("foreign_allow_event_count")) is int
             and rb_foreign_audit.get("foreign_allow_event_count") == 0
-            and _object_rows(before_op_packages)
-            and _object_rows(before_foreign_op_packages)
             and _nonempty_str(exporter_read.get("operator_packages_correlation_id"))
             and _nonempty_str(foreign_exporter_read.get("operator_packages_correlation_id"))
-            and type(exporter_read.get("operator_packages_count")) is int
-            and exporter_read.get("operator_packages_count") == len(before_op_packages)
-            and type(foreign_exporter_read.get("operator_packages_count")) is int
-            and foreign_exporter_read.get("operator_packages_count")
-            == len(before_foreign_op_packages)
-            and exporter_readback.get("operator_packages_status") == 200
             and _nonempty_str(exporter_readback.get("operator_packages_correlation_id"))
-            and _object_rows(after_op_packages)
-            and type(exporter_readback.get("operator_packages_count")) is int
-            and exporter_readback.get("operator_packages_count") == len(after_op_packages)
-            and len(after_op_packages) == len(before_op_packages) + 1
-            and all(item.get("id") != export_id for item in before_op_packages)
-            and len(matched_op_packages) == 1
-            and _export_history_rows_unchanged_or_delivered(
-                cross_exports,
-                after_exports_prior,
-                operator_format=False,
-            )
-            and _export_history_rows_unchanged_or_delivered(
-                cross_op_packages,
-                after_op_packages_prior,
-                operator_format=True,
-            )
-            and _export_history_sequence_delivery_ok(
-                before_exports,
-                before_op_packages,
-                earlier_operator=False,
-                later_operator=True,
-            )
-            and _export_history_sequence_delivery_ok(
-                before_foreign_exports,
-                before_foreign_op_packages,
-                earlier_operator=False,
-                later_operator=True,
-            )
-            and _export_history_sequence_delivery_ok(
-                cross_op_packages,
-                after_exports_prior,
-                earlier_operator=True,
-                later_operator=False,
-            )
-            and _export_history_sequence_delivery_ok(
-                after_exports,
-                after_op_packages,
-                earlier_operator=False,
-                later_operator=True,
-            )
-            and _operator_export_history_row_ok(
-                matched_op_packages[0],
-                export_id=export_id,
-                decision_id=decision_id,
-                expected_export=expected_export,
-                expected_actor=exporter_account,
-                expected_correlation_id=export_corr,
-                expected_audit_event_id=export_audit_event_id,
-                expected_artifact_sha=artifact_sha,
-                expected_record_hash=record_hash,
-            )
+            and _nonempty_str(exporter_readback.get("foreign_exports_correlation_id"))
+            and _nonempty_str(exporter_readback.get("foreign_operator_packages_correlation_id"))
         )
         if not exporter_views_ok:
             problems.append("exporter's own canonical evidence exports readback missing or different")
@@ -13397,61 +13638,49 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         refusal_decision = _as_dict(captures.get("decision_role_export_denied"))
         decision_exports = refusal_decision.get("exporter_exports")
         decision_op_packages = refusal_decision.get("exporter_operator_packages")
+        gate_decision_canon = evaluate_governance_export_history(
+            decision_exports,
+            operator_format=False,
+            tenant_id=scope_tenant,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (before_foreign_exports, False),
+                (before_foreign_op_packages, True),
+            ],
+            status=refusal_decision.get("exporter_exports_status"),
+            recorded_count=refusal_decision.get("exporter_exports_count"),
+            require_recorded_count=True,
+            baseline_rows=before_exports,
+            prev_same_format_rows=before_exports,
+            prev_sequence_rows=before_op_packages,
+            prev_sequence_operator=True,
+            default_dependency="authorization",
+            label="gate_decision_refusal_home_canonical",
+        )
+        gate_decision_op = evaluate_governance_export_history(
+            decision_op_packages,
+            operator_format=True,
+            tenant_id=scope_tenant,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (before_foreign_exports, False),
+                (before_foreign_op_packages, True),
+            ],
+            status=refusal_decision.get("exporter_operator_packages_status"),
+            recorded_count=refusal_decision.get("exporter_operator_packages_count"),
+            require_recorded_count=True,
+            baseline_rows=before_op_packages,
+            prev_same_format_rows=before_op_packages,
+            prev_sequence_rows=decision_exports,
+            prev_sequence_operator=False,
+            default_dependency="authorization",
+            label="gate_decision_refusal_home_operator",
+        )
         decision_refusal_ok = (
             isinstance(refusal_decision.get("canonical"), dict)
             and isinstance(refusal_decision.get("legacy"), dict)
-            and scope_tenant is not None
-            and refusal_decision.get("exporter_exports_status") == 200
-            and _object_rows(before_exports)
-            and _object_rows(decision_exports)
-            and not _payload_tenant_mismatch({"exports": decision_exports}, scope_tenant)
-            and _export_history_rows_approved(
-                decision_exports,
-                operator_format=False,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and type(refusal_decision.get("exporter_exports_count")) is int
-            and refusal_decision.get("exporter_exports_count")
-            == len(decision_exports)
-            == len(before_exports)
-            and refusal_decision.get("exporter_operator_packages_status") == 200
-            and _object_rows(before_op_packages)
-            and _object_rows(decision_op_packages)
-            and not _payload_tenant_mismatch({"items": decision_op_packages}, scope_tenant)
-            and _export_history_rows_approved(
-                decision_op_packages,
-                operator_format=True,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and _export_histories_disjoint(
-                [(decision_exports, False), (decision_op_packages, True)],
-                [
-                    (before_foreign_exports, False),
-                    (before_foreign_op_packages, True),
-                ],
-            )
-            and type(refusal_decision.get("exporter_operator_packages_count")) is int
-            and refusal_decision.get("exporter_operator_packages_count")
-            == len(decision_op_packages)
-            == len(before_op_packages)
-            and _export_history_rows_unchanged_or_delivered(
-                before_exports, decision_exports, operator_format=False
-            )
-            and _export_history_sequence_delivery_ok(
-                before_op_packages,
-                decision_exports,
-                earlier_operator=True,
-                later_operator=False,
-            )
-            and _export_history_rows_unchanged_or_delivered(
-                before_op_packages, decision_op_packages, operator_format=True
-            )
-            and _export_history_sequence_delivery_ok(
-                decision_exports,
-                decision_op_packages,
-                earlier_operator=False,
-                later_operator=True,
-            )
+            and gate_decision_canon.ok
+            and gate_decision_op.ok
             and _nonempty_str(expected_source_digest)
             and refusal_decision.get("source_digest") == expected_source_digest
             and type(before_home_retained_count) is int
@@ -13530,6 +13759,94 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             else None
         )
         home_decision_id = records.get("evidence_decision_id")
+        gate_cross_home_canon = evaluate_governance_export_history(
+            cross_exports,
+            operator_format=False,
+            tenant_id=scope_tenant,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (before_foreign_exports, False),
+                (before_foreign_op_packages, True),
+                (cross_foreign_exports, False),
+                (cross_foreign_op_packages, True),
+            ],
+            status=cross_proof.get("exporter_exports_status"),
+            recorded_count=cross_proof.get("exporter_exports_count"),
+            require_recorded_count=True,
+            baseline_rows=before_exports,
+            prev_same_format_rows=decision_exports,
+            prev_sequence_rows=decision_op_packages,
+            prev_sequence_operator=True,
+            default_dependency="tenant-isolation",
+            label="gate_cross_refusal_home_canonical",
+        )
+        gate_cross_home_op = evaluate_governance_export_history(
+            cross_op_packages,
+            operator_format=True,
+            tenant_id=scope_tenant,
+            forbidden_decision_id=foreign_decision_id,
+            opposite_tenant_histories=[
+                (before_foreign_exports, False),
+                (before_foreign_op_packages, True),
+                (cross_foreign_exports, False),
+                (cross_foreign_op_packages, True),
+            ],
+            status=cross_proof.get("exporter_operator_packages_status"),
+            recorded_count=cross_proof.get("exporter_operator_packages_count"),
+            require_recorded_count=True,
+            baseline_rows=before_op_packages,
+            prev_same_format_rows=decision_op_packages,
+            prev_sequence_rows=cross_exports,
+            prev_sequence_operator=False,
+            default_dependency="tenant-isolation",
+            label="gate_cross_refusal_home_operator",
+        )
+        gate_cross_foreign_canon = evaluate_governance_export_history(
+            cross_foreign_exports,
+            operator_format=False,
+            tenant_id=scope_foreign_tenant,
+            forbidden_decision_id=home_decision_id,
+            opposite_tenant_histories=[
+                (before_exports, False),
+                (before_op_packages, True),
+                (decision_exports, False),
+                (decision_op_packages, True),
+                (cross_exports, False),
+                (cross_op_packages, True),
+            ],
+            status=cross_proof.get("foreign_exports_status"),
+            recorded_count=cross_proof.get("foreign_exports_count"),
+            require_recorded_count=True,
+            baseline_rows=before_foreign_exports,
+            prev_same_format_rows=before_foreign_exports,
+            prev_sequence_rows=before_foreign_op_packages,
+            prev_sequence_operator=True,
+            default_dependency="tenant-isolation",
+            label="gate_cross_refusal_foreign_canonical",
+        )
+        gate_cross_foreign_op = evaluate_governance_export_history(
+            cross_foreign_op_packages,
+            operator_format=True,
+            tenant_id=scope_foreign_tenant,
+            forbidden_decision_id=home_decision_id,
+            opposite_tenant_histories=[
+                (before_exports, False),
+                (before_op_packages, True),
+                (decision_exports, False),
+                (decision_op_packages, True),
+                (cross_exports, False),
+                (cross_op_packages, True),
+            ],
+            status=cross_proof.get("foreign_operator_packages_status"),
+            recorded_count=cross_proof.get("foreign_operator_packages_count"),
+            require_recorded_count=True,
+            baseline_rows=before_foreign_op_packages,
+            prev_same_format_rows=before_foreign_op_packages,
+            prev_sequence_rows=cross_foreign_exports,
+            prev_sequence_operator=False,
+            default_dependency="tenant-isolation",
+            label="gate_cross_refusal_foreign_operator",
+        )
         cross_refusal_ok = (
             _nonempty_str(cross_corr_val)
             and cross_corr_val not in write_corr_set
@@ -13561,52 +13878,10 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and cross_proof.get("tenant_id") == scope_tenant
             and type(cross_proof.get("export_audit_event_count")) is int
             and cross_proof.get("export_audit_event_count") == 0
-            and cross_proof.get("exporter_exports_status") == 200
-            and _object_rows(before_exports)
-            and _object_rows(decision_exports)
-            and _object_rows(cross_exports)
-            and not _payload_tenant_mismatch({"exports": cross_exports}, scope_tenant)
-            and _export_history_rows_approved(
-                cross_exports,
-                operator_format=False,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and type(cross_proof.get("exporter_exports_count")) is int
-            and cross_proof.get("exporter_exports_count")
-            == len(cross_exports)
-            == len(before_exports)
-            and cross_proof.get("exporter_operator_packages_status") == 200
-            and _object_rows(before_op_packages)
-            and _object_rows(decision_op_packages)
-            and _object_rows(cross_op_packages)
-            and not _payload_tenant_mismatch({"items": cross_op_packages}, scope_tenant)
-            and _export_history_rows_approved(
-                cross_op_packages,
-                operator_format=True,
-                forbidden_decision_id=foreign_decision_id,
-            )
-            and type(cross_proof.get("exporter_operator_packages_count")) is int
-            and cross_proof.get("exporter_operator_packages_count")
-            == len(cross_op_packages)
-            == len(before_op_packages)
-            and _export_history_rows_unchanged_or_delivered(
-                decision_exports, cross_exports, operator_format=False
-            )
-            and _export_history_sequence_delivery_ok(
-                decision_op_packages,
-                cross_exports,
-                earlier_operator=True,
-                later_operator=False,
-            )
-            and _export_history_rows_unchanged_or_delivered(
-                decision_op_packages, cross_op_packages, operator_format=True
-            )
-            and _export_history_sequence_delivery_ok(
-                cross_exports,
-                cross_op_packages,
-                earlier_operator=False,
-                later_operator=True,
-            )
+            and gate_cross_home_canon.ok
+            and gate_cross_home_op.ok
+            and gate_cross_foreign_canon.ok
+            and gate_cross_foreign_op.ok
             and _nonempty_str(expected_source_digest)
             and cross_proof.get("source_digest") == expected_source_digest
             and cross_home_ledger.get("status") == 200
@@ -13639,72 +13914,6 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and cross_foreign_ledger.get("tenant_retained_count") == before_foreign_retained_count
             and cross_foreign_ledger.get("tenant_retained_digest") == before_foreign_retained_digest
             and _ledger_observer_coverage_complete(cross_foreign_ledger.get("observer_coverage"))
-            and cross_proof.get("foreign_exports_status") == 200
-            and _object_rows(before_foreign_exports)
-            and _object_rows(cross_foreign_exports)
-            and not _payload_tenant_mismatch(
-                {"exports": cross_foreign_exports}, scope_foreign_tenant
-            )
-            and _export_history_rows_approved(
-                cross_foreign_exports,
-                operator_format=False,
-                forbidden_decision_id=home_decision_id,
-            )
-            and type(cross_proof.get("foreign_exports_count")) is int
-            and cross_proof.get("foreign_exports_count")
-            == len(cross_foreign_exports)
-            == len(before_foreign_exports)
-            and cross_proof.get("foreign_operator_packages_status") == 200
-            and _object_rows(before_foreign_op_packages)
-            and _object_rows(cross_foreign_op_packages)
-            and not _payload_tenant_mismatch(
-                {"items": cross_foreign_op_packages}, scope_foreign_tenant
-            )
-            and _export_history_rows_approved(
-                cross_foreign_op_packages,
-                operator_format=True,
-                forbidden_decision_id=home_decision_id,
-            )
-            and _export_histories_disjoint(
-                [
-                    (before_exports, False),
-                    (before_op_packages, True),
-                    (decision_exports, False),
-                    (decision_op_packages, True),
-                    (cross_exports, False),
-                    (cross_op_packages, True),
-                    (after_exports, False),
-                    (after_op_packages, True),
-                ],
-                [
-                    (before_foreign_exports, False),
-                    (before_foreign_op_packages, True),
-                    (cross_foreign_exports, False),
-                    (cross_foreign_op_packages, True),
-                ],
-            )
-            and type(cross_proof.get("foreign_operator_packages_count")) is int
-            and cross_proof.get("foreign_operator_packages_count")
-            == len(cross_foreign_op_packages)
-            == len(before_foreign_op_packages)
-            and _export_history_rows_unchanged_or_delivered(
-                before_foreign_exports, cross_foreign_exports, operator_format=False
-            )
-            and _export_history_sequence_delivery_ok(
-                before_foreign_op_packages,
-                cross_foreign_exports,
-                earlier_operator=True,
-                later_operator=False,
-            )
-            and _export_history_rows_unchanged_or_delivered(
-                before_foreign_op_packages, cross_foreign_op_packages, operator_format=True
-            )
-            and _export_history_sequence_delivery_ok(
-                cross_foreign_exports,
-                cross_foreign_op_packages,
-                earlier_operator=False,
-                later_operator=True,
-            )
             and _nonempty_str(expected_foreign_source_digest)
             and cross_proof.get("foreign_source_digest") == expected_foreign_source_digest
         )

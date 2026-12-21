@@ -40,6 +40,11 @@ from shared.infrastructure.persistence.operator_domains import TenantScopedDocum
 from shared.infrastructure.persistence.repositories import DurableDecisionStore
 from shared.workflow.sitescore import SiteScoreDecision
 
+try:
+    from psycopg import DataError as _PsycopgDataError
+except ModuleNotFoundError:  # pragma: no cover - optional driver
+    _PsycopgDataError = None
+
 
 def _missing(name: str) -> SiteScoreEvidenceUnavailable:
     return SiteScoreEvidenceUnavailable("CANONICAL_EVIDENCE_INPUT_REQUIRED:" + name)
@@ -415,6 +420,15 @@ class GeneralSiteScoreRetainedReader:
         )
 
     @staticmethod
+    def _is_audit_row_decode_error(exc: Exception) -> bool:
+        """Identify single-row conversion/decoding errors without masking dependency outages."""
+        if isinstance(exc, (ValueError, TypeError, OverflowError)):
+            return True
+        if _PsycopgDataError is not None and isinstance(exc, _PsycopgDataError):
+            return getattr(exc, "sqlstate", None) in {None, "22P02", "22032", "22007", "22008"}
+        return False
+
+    @staticmethod
     def _canonical_identity_boundary_matches_record(
         bundle: Any, record, *, tenant_id: str
     ) -> bool:
@@ -439,6 +453,10 @@ class GeneralSiteScoreRetainedReader:
                 (event_id,),
             )
         except Exception as exc:
+            if self._is_audit_row_decode_error(exc):
+                raise AuditIntegrityError(
+                    "audit event decoding failed for exact identity query"
+                ) from exc
             raise SiteScoreEvidenceUnavailable(
                 "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
             ) from exc
@@ -446,7 +464,7 @@ class GeneralSiteScoreRetainedReader:
             return None
         try:
             event = DurableAuditLog._row_to_event(row)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             raise AuditIntegrityError(
                 "audit event decoding failed for exact identity query"
             ) from exc
@@ -475,11 +493,15 @@ class GeneralSiteScoreRetainedReader:
             )
         except AuditIntegrityError:
             raise
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             raise AuditIntegrityError(
                 "audit event decoding failed for exact identity query"
             ) from exc
         except Exception as exc:
+            if self._is_audit_row_decode_error(exc):
+                raise AuditIntegrityError(
+                    "audit event decoding failed for exact identity query"
+                ) from exc
             if self._is_audit_row_decode_sql_error(exc):
                 self._load_verified_audit_event_by_id(event_id)
             raise SiteScoreEvidenceUnavailable(
@@ -599,6 +621,8 @@ class GeneralSiteScoreRetainedReader:
                 (event_id,),
             )
         except Exception as exc:
+            if self._is_audit_row_decode_error(exc) or self._is_audit_row_decode_sql_error(exc):
+                return set(), True
             raise SiteScoreEvidenceUnavailable(
                 "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
             ) from exc
@@ -690,6 +714,8 @@ class GeneralSiteScoreRetainedReader:
                 ("audit.evidence.retained_snapshot.v1", f"audit-evidence/{record.export_id}"),
             )
         except Exception as exc:
+            if self._is_audit_row_decode_error(exc):
+                return False
             raise SiteScoreEvidenceUnavailable(
                 "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
             ) from exc

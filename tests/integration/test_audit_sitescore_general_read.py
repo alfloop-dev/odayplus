@@ -2240,3 +2240,323 @@ def test_round15_reader_rejects_tampered_foreign_intent_binding_and_marks_home_l
         "indeterminate",
         True,
     )
+
+
+def test_round16_postgresql_primary_audit_timestamp_decode_error_isolated_per_tenant(
+    case, tmp_path, monkeypatch
+):
+    """psycopg DataError during TIMESTAMPTZ fetch must isolate to that row/tenant, never 503 unrelated tenants."""
+    import psycopg
+
+    from modules.listing.domain.models import CandidateSiteDraft, ListingDedupKey
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from modules.opsboard.application.network_reviews import NetworkReviewService
+    from modules.opsboard.audit.application.evidence_general_admission import (
+        GeneralDecisionEvidenceSelection,
+        GeneralSiteScoreEvidenceAdmission,
+    )
+    from modules.opsboard.audit.application.evidence_general_retention import (
+        GeneralSiteScoreRetainedExport,
+    )
+    from modules.opsboard.audit.application.evidence_projection import EvidencePolicyScope
+    from modules.opsboard.audit.application.sitescore_evidence import (
+        SiteScoreCanonicalEvidenceResolver,
+        SiteScoreEvidenceSelector,
+    )
+    from shared.audit.durable_delivery import DurableAuditDelivery
+    from shared.audit.retained_delivery import RetainedEvidenceDelivery
+    from shared.auth import Principal, Role, Scope
+    from shared.domain.models import AddressLocation, CandidateSite, Listing
+    from shared.infrastructure.persistence.command_receipts import TenantScopedCommandReceiptStore
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+    from shared.infrastructure.persistence.operator_network_listings import (
+        DurableAssistedIntakeRepository,
+    )
+    from shared.infrastructure.persistence.repositories import (
+        DurableApprovalRepository,
+        DurableDecisionStore,
+        DurableListingRepository,
+        DurableSiteScoreRepository,
+    )
+    from shared.workflow.sitescore import DecisionAction, SiteScoreDecisionWorkflow
+    from tests.integration._operation_flag_fixtures import (
+        SITE_GO_FLAG,
+        enable_operation_flag,
+        new_operation_flags,
+    )
+    from tests.unit.test_network_canonical_review_projection import report
+
+    home_service, home_delivery, home_actor, _home_req, sink = setup_general(case, tmp_path)
+    engine = home_delivery.engine
+    audit = home_delivery.audit_log
+    queue = home_delivery.queue
+    evidence_store = home_delivery.evidence_store
+    foreign_tenant = "foreign-reader-r16-pg-tenant"
+
+    f_store = TenantScopedDocumentStore(SqliteDocumentStore(engine), foreign_tenant)
+    f_scores = DurableSiteScoreRepository(f_store)
+    f_decisions = DurableDecisionStore(f_store)
+    f_workflow = SiteScoreDecisionWorkflow(store=f_decisions, audit_log=audit)
+    f_flags, f_queue = new_operation_flags(engine)
+    enable_operation_flag(f_flags, key=SITE_GO_FLAG, tenant_id=foreign_tenant, queue=f_queue, audit_log=audit)
+    f_review = NetworkReviewService(
+        seed_fixtures=False,
+        require_canonical=True,
+        decision_repository=f_decisions,
+        sitescore_repository=f_scores,
+        decision_workflow=f_workflow,
+        feature_flags=f_flags,
+        job_queue=f_queue,
+    )
+    f_approvals = DurableApprovalRepository(f_store)
+    f_workflow._approval_store = f_approvals
+    f_listings = DurableListingRepository(f_store)
+    f_intake = DurableAssistedIntakeRepository(f_store)
+    f_listing = Listing(
+        listing_id="foreign-reader-listing-r16",
+        address_id="foreign-reader-address-r16",
+        tenant_id=foreign_tenant,
+    )
+    f_address = AddressLocation(
+        address_id="foreign-reader-address-r16",
+        raw_address="foreign recorded address",
+        tenant_id=foreign_tenant,
+    )
+    f_listings.save_listing(
+        f_listing,
+        f_address,
+        ListingDedupKey("foreign-source", "foreign-property", "foreign address", 0, 0),
+    )
+    f_candidate = CandidateSite(
+        candidate_site_id="foreign-reader-cand-r16",
+        listing_id=f_listing.listing_id,
+        address_id=f_address.address_id,
+        site_status="scored",
+    )
+    f_listings.save_candidate(
+        CandidateSiteDraft(listing=f_listing, address=f_address, candidate_site=f_candidate)
+    )
+    f_cand_service = NetworkListingService(
+        listing_repository=f_listings,
+        intake_repository=f_intake,
+        seed_fixtures=False,
+        tenant_id=foreign_tenant,
+    )
+    f_cand_service._review_decision_repository = f_decisions
+    f_review._candidate_workflow_service = f_cand_service
+    f_review._audit_delivery_factory = lambda tenant: DurableAuditDelivery(engine, tenant, queue, sink)
+    f_saved = f_scores.save_report(report(candidate_id="foreign-reader-cand-r16"))
+    f_dec = f_workflow.open_decision(
+        f_saved,
+        created_by="f-maker",
+        tenant_id=foreign_tenant,
+        correlation_id="f-open-r16",
+        verified_creator=True,
+    )
+    f_workflow.submit_for_review(
+        f_dec.decision_id,
+        submitted_by="f-maker",
+        correlation_id="f-sub-r16",
+        submission_summary="sub",
+        verified_submitter=True,
+    )
+    f_outcome = f_workflow.decide(
+        f_dec.decision_id,
+        action=DecisionAction.REJECT,
+        actor="f-reviewer",
+        reason="foreign decision",
+        correlation_id="f-dec-r16",
+        network_action="REJECT",
+        actor_role_id="siteReviewer",
+    )
+    f_delivery = RetainedEvidenceDelivery(
+        engine=engine,
+        tenant_id=foreign_tenant,
+        queue=queue,
+        evidence_store=evidence_store,
+        audit_log=audit,
+    )
+    f_admission = GeneralSiteScoreEvidenceAdmission(
+        SiteScoreCanonicalEvidenceResolver(
+            decisions=f_decisions,
+            reports=f_scores,
+            approvals=f_approvals,
+            audit_log=audit,
+            review_owner=f_review,
+        )
+    )
+    f_actor = Principal(
+        subject_id="foreign.reader.r16",
+        roles=frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+        scope=Scope(tenant_id=foreign_tenant, clearance=DataClassification.HIGHLY_RESTRICTED),
+    )
+    f_sel = SiteScoreEvidenceSelector(f_outcome.decision.decision_id, f_outcome.decision.version)
+    f_src = f_admission.source_owner.resolve_source(f_actor, f_sel)
+    f_req = GeneralDecisionEvidenceSelection(
+        f_sel,
+        "foreign export r16",
+        EvidencePolicyScope(
+            "json",
+            "authenticated-response",
+            f_src.events[0].occurred_at,
+            f_src.events[-1].occurred_at,
+        ),
+    )
+    f_service = GeneralSiteScoreRetainedExport(
+        f_admission,
+        f_delivery,
+        TenantScopedCommandReceiptStore(
+            queue, "sitescore-general-export", transaction_factory=engine.transaction
+        ),
+    )
+    f_res = f_service.export(f_actor, f_req, idempotency_key="f-r16-key", correlation_id="f-r16-corr")
+    f_rec = evidence_store.get(f_res["export_id"])
+    assert f_rec is not None
+    purged = governance(f_delivery, f_rec, "purge")
+
+    real_query_one = engine.query_one
+    fault_mode = {"exc": psycopg.DataError("timestamp too large (after year 10K): 'infinity'")}
+
+    def _pg_fetch_fault(sql: str, params=()):
+        if (
+            "SELECT * FROM durable_audit_events WHERE event_id =" in sql
+            and params
+            and params[0] == purged.audit_event_id
+        ):
+            raise fault_mode["exc"]
+        return real_query_one(sql, params)
+
+    monkeypatch.setattr(engine, "query_one", _pg_fetch_fault)
+
+    home_full = replace(
+        home_actor, scope=replace(home_actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    home_reader = GeneralSiteScoreRetainedReader(home_service)
+    assert home_reader._classify_record_tenant(purged, tenant_id=home_actor.tenant_id) == (
+        "foreign",
+        False,
+    )
+    ledger = home_reader.tenant_retained_ledger(home_full, correlation_id="corr-unrelated")
+    assert ledger["tenant_retained_count"] == 0
+    assert ledger["correlation_match_count"] == 0
+
+    # Own tenant full observer still sees indeterminate -> fails closed.
+    foreign_reader = GeneralSiteScoreRetainedReader(f_service)
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        foreign_reader.tenant_retained_ledger(f_actor, correlation_id="f-r16-corr")
+
+    # Own tenant restricted observer stays readable with zero counts (no existence oracle).
+    f_restricted = replace(
+        f_actor,
+        scope=replace(f_actor.scope, brand_ids=("other-brand",)),
+    )
+    r_ledger = foreign_reader.tenant_retained_ledger(f_restricted, correlation_id="f-r16-corr")
+    assert r_ledger["tenant_retained_count"] == 0
+    assert r_ledger["correlation_match_count"] == 0
+
+    # True connection/query failure MUST still raise AUDIT_UNAVAILABLE for BOTH tenants.
+    fault_mode["exc"] = psycopg.OperationalError("server closed the connection unexpectedly")
+    for reader, principal, corr in (
+        (home_reader, home_full, "corr-unrelated"),
+        (foreign_reader, f_actor, "f-r16-corr"),
+    ):
+        with pytest.raises(
+            SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+        ):
+            reader.tenant_retained_ledger(principal, correlation_id=corr)
+
+    # Restore DataError and tamper snapshot anchor -> fails closed as indeterminate for unrelated home tenant.
+    fault_mode["exc"] = psycopg.DataError("timestamp too large (after year 10K): 'infinity'")
+    engine.execute(
+        "UPDATE durable_audit_events SET event_hash = ? WHERE event_type = ? AND resource = ?",
+        ("e" * 64, "audit.evidence.retained_snapshot.v1", f"audit-evidence/{purged.export_id}"),
+    )
+    assert home_reader._classify_record_tenant(purged, tenant_id=home_actor.tenant_id) == (
+        "indeterminate",
+        False,
+    )
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        home_reader.tenant_retained_ledger(home_full, correlation_id="corr-unrelated")
+
+
+def test_round16_postgres_engine_query_one_data_error_and_operational_error():
+    """Exercise real PostgresEngine.query_one fetch seam with psycopg DataError vs OperationalError."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import psycopg
+
+    from shared.audit.integrity import AuditIntegrityError
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.postgresql import PostgresEngine
+
+    fetch_exc = {"exc": psycopg.DataError("timestamp too large (after year 10K): 'infinity'")}
+
+    class _FakeCursor:
+        rowcount = 1
+
+        def fetchone(self):
+            raise fetch_exc["exc"]
+
+        def fetchall(self):
+            raise fetch_exc["exc"]
+
+    class _FakeTx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class _FakeConn:
+        def transaction(self):
+            return _FakeTx()
+
+        def execute(self, sql, params=()):
+            if "SET LOCAL search_path" in sql or "to_regclass" in sql or "pg_attribute" in sql:
+                return SimpleNamespace(rowcount=0, fetchone=lambda: None, fetchall=lambda: [])
+            return _FakeCursor()
+
+    class _FakePool:
+        @contextmanager
+        def connection(self):
+            yield _FakeConn()
+
+        def close(self):
+            return None
+
+    pg_engine = PostgresEngine(
+        "postgresql://user:pass@localhost/db",
+        pool=_FakePool(),
+        bootstrap=False,
+        validate_schema=False,
+    )
+    pg_audit = DurableAuditLog(pg_engine)
+    fake_service = SimpleNamespace(
+        engine=pg_engine,
+        delivery=SimpleNamespace(audit_log=pg_audit),
+    )
+    reader = object.__new__(GeneralSiteScoreRetainedReader)
+    reader.service = fake_service
+
+    # psycopg DataError on fetchone -> single-row AuditIntegrityError (never 503 AUDIT_UNAVAILABLE).
+    with pytest.raises(AuditIntegrityError):
+        reader._load_verified_audit_event_by_id("evt-pg-overflow")
+    with pytest.raises(AuditIntegrityError):
+        reader._get_verified_audit_event_for_tenant("evt-pg-overflow", tenant_id="tenant-a")
+
+    # psycopg OperationalError on fetchone -> dependency outage (503 AUDIT_UNAVAILABLE).
+    fetch_exc["exc"] = psycopg.OperationalError("connection lost")
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+    ):
+        reader._load_verified_audit_event_by_id("evt-pg-down")
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+    ):
+        reader._get_verified_audit_event_for_tenant("evt-pg-down", tenant_id="tenant-a")
