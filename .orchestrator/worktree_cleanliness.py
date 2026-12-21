@@ -588,7 +588,7 @@ def drifted_checkout_loss_refusal(
         digests = hashed.stdout.decode("ascii", "replace").split()
         if len(digests) != len(to_hash):
             return "rebuild_refused: unreadable_metadata: working files outside the domain", None
-        for (path, object_id), digest in zip(to_hash, digests):
+        for (path, object_id), digest in zip(to_hash, digests, strict=True):
             if digest != object_id:
                 return f"rebuild_refused: uncommitted change to {path}", None
 
