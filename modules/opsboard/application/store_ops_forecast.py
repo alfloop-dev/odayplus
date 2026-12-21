@@ -13,6 +13,7 @@ from typing import Any
 
 from modules.forecastops.domain.forecasting import (
     FORECAST_RECOMMENDED_ACTIONS,
+    OBSERVED_WINDOW_VALUE_KIND,
     Alert,
     ForecastBand,
     ForecastOutput,
@@ -486,13 +487,28 @@ def current_issue_forecast(
     spec = resolve_operational_dimension(output.target_metric)
     if spec is None:
         return result
+    # An event-rule output is one observed window, not a forecast. Its value
+    # is kept in the NOT NULL band columns for storage integrity only; the read
+    # model never presents it as P10/P50/P90 per 4/8/12/24-week horizon.
+    observed = producer_binding is not None
+    details = output.calculation_details if isinstance(output.calculation_details, dict) else {}
+    window_start = details.get("window_start") if observed else None
+    window_end = details.get("window_end") if observed else None
     result.update(status="recorded", reason=None, data={
         "alertId": alert.alert_id, "forecastOutputId": output.forecast_output_id,
         "predictionRunId": output.prediction_run_id, "forecastVersion": output.forecast_version,
         "targetMetric": output.target_metric,
         "dimension": spec.to_public_dict(),
-        "bands": [{"horizonWeeks": weeks, **getattr(output, f"w{weeks}").to_dict()}
-                  for weeks in _WEEKS],
+        "valueKind": OBSERVED_WINDOW_VALUE_KIND if observed else "forecast",
+        "observationWindow": {
+            "window": spec.window,
+            "start": window_start if _text(window_start) else None,
+            "end": window_end if _text(window_end) else None,
+        } if observed else None,
+        "bands": [] if observed else [
+            {"horizonWeeks": weeks, **getattr(output, f"w{weeks}").to_dict()}
+            for weeks in _WEEKS
+        ],
         "actualRevenue": output.actual_revenue,
         "siteScoreBaselineP50": output.sitescore_baseline_p50,
         "siteScoreGapRatio": output.sitescore_gap_ratio,

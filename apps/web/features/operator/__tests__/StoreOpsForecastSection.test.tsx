@@ -543,7 +543,7 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     ["unit_cost", "margin", "費用單位量", "TWD/unit", "unit_cost_deviation", "review_unit_cost_drivers", 15, 10, 0.5, /實際單位費用：15 TWD\/unit；基準單位費用：10 TWD\/unit/, /相對基準偏離：50%/],
     ["cs_topic", "staffing", "客服主題", "ratio", "cs_topic_spike", "triage_cs_topic_cluster", 25, 100, 0.25, /客服主題客訴比率：25%（主題客訴案件數：25 件 ／ 總服務訂單數：100 筆）/, /計算方式：主題客訴案件數 \/ 總服務訂單數；來源型態：SIMULATED（未訓練模型）/],
     ["equipment_downtime", "operations", "設備停機", "ratio", "equipment_downtime_excess", "dispatch_equipment_maintenance", 250, 1000, 0.25, /設備停機比率：25%（設備停機總分鐘數：250 分鐘 ／ 應稼動總分鐘數：1,000 分鐘）/, /計算方式：設備停機總分鐘數 \/ 應稼動總分鐘數；來源型態：SIMULATED（未訓練模型）/],
-  ] as const)("renders %s with producerBinding, exact ratio/numerator/denominator, and non-revenue CSV", async (metric, light, label, unit, reasonCode, actionId, num, den, val, primaryCopy, secondaryCopy) => {
+  ] as const)("renders %s as one observed window (not a forecast) with exact ratio/numerator/denominator and CSV", async (metric, light, label, unit, reasonCode, actionId, num, den, val, primaryCopy, secondaryCopy) => {
     const data = forecast();
     data.targetMetric = metric;
     data.actualRevenue = num;
@@ -552,8 +552,12 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     data.metricNumerator = num;
     data.metricDenominator = den;
     data.metricValue = val;
-    const p50 = metric === "unit_cost" ? num : val;
-    data.bands = HORIZONS.map(horizonWeeks => ({ horizonWeeks, p10: p50 * 0.8, p50, p90: p50 * 1.2 }));
+    const window = metric === "equipment_downtime" ? "rolling_24h" : "rolling_7d";
+    const windowStart = metric === "equipment_downtime" ? "2026-10-13T05:00:00+00:00" : "2026-10-08T00:00:00+00:00";
+    const windowEnd = metric === "equipment_downtime" ? "2026-10-14T05:00:00+00:00" : "2026-10-15T00:00:00+00:00";
+    data.valueKind = "observed_window";
+    data.observationWindow = { window, start: windowStart, end: windowEnd };
+    data.bands = [];
     data.sourceEventIds = [`sim-${metric}-1`];
     data.dataProvenance = "SIMULATED";
     data.modelTrained = false;
@@ -604,14 +608,20 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     expect(csv).toContain(`"${val}","${num}","${den}"`);
     expect(csv).toContain(`"sim-${metric}-1","SIMULATED","false"`);
     const cells = csv.replace(/^\uFEFF/, "").trimEnd().split("\r\n").map(line => line.slice(1, -1).split('\",\"'));
+    expect(cells).toHaveLength(2);
+    expect(cells[0]).not.toContain("horizon_weeks");
+    expect(cells[0]).not.toContain("p50");
+    expect(cells[0]).not.toContain("forecast_unit");
     const row = Object.fromEntries(cells[0].map((key, index) => [key, cells[1][index]]));
+    expect(row.value_kind).toBe("observed_window");
     expect(row.metric_value).toBe(String(val));
     expect(row.metric_value_unit).toBe("ratio");
-    expect(row.forecast_unit).toBe(unit);
-    expect(row.p50).toBe(String(p50));
+    expect(row.observed_unit).toBe(unit);
     expect(row.numerator_unit).toBe(operationalDimensionSpec(metric)?.numeratorUnit);
     expect(row.denominator_unit).toBe(operationalDimensionSpec(metric)?.denominatorUnit);
-    expect(row.observation_window).toBe(data.dimension.window);
+    expect(row.observation_window).toBe(window);
+    expect(row.window_start).toBe(windowStart);
+    expect(row.window_end).toBe(windowEnd);
 
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
     const owner = ownerLease();
@@ -621,18 +631,22 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     expect(screen.getByText(primaryCopy)).toBeVisible();
     expect(screen.getByText(secondaryCopy)).toBeVisible();
     expect(screen.getByText(/CSV 保留原始比率（0.25 = 25%）/)).toBeVisible();
+    expect(screen.getByRole("heading", { name: `門市${label}指標觀測（非預測）` })).toBeVisible();
+    expect(screen.getByTestId("forecast-observation-window")).toHaveTextContent(
+      `觀測窗 ${window}：${windowStart} 至 ${windowEnd}`);
     const table = screen.getByRole("table");
-    const bandRows = within(table).getAllByRole("row").slice(1);
-    for (const bandRow of bandRows) {
-      expect(within(bandRow).getAllByRole("cell").map(cell => cell.textContent)).toEqual(
-        metric === "unit_cost"
-          ? [expect.stringMatching(/週/), "12", "15", "18"]
-          : [expect.stringMatching(/週/), "20%", "25%", "30%"],
-      );
-    }
-    const chart = screen.getByRole("img", { name: /四個預測週期/ });
-    expect(chart.querySelector("title")?.textContent).toBe(metric === "unit_cost"
-      ? "4 週：P10 12、P50 15、P90 18" : "4 週：P10 20%、P50 25%、P90 30%");
+    const observationRows = within(table).getAllByRole("row").slice(1);
+    expect(observationRows).toHaveLength(1);
+    const spec = operationalDimensionSpec(metric)!;
+    expect(within(observationRows[0]).getAllByRole("cell").map(cell => cell.textContent)).toEqual([
+      windowStart, windowEnd,
+      `${num.toLocaleString("zh-TW")} ${spec.numeratorUnit}`,
+      `${den.toLocaleString("zh-TW")} ${spec.denominatorUnit}`,
+      `${val * 100}%`,
+    ]);
+    expect(screen.queryByRole("img", { name: /預測週期/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/P10/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "匯出目前顯示的觀測 CSV" })).toBeVisible();
     if (metric !== "unit_cost") {
       expect(screen.queryByText(/相對基準差距/)).not.toBeInTheDocument();
     }
@@ -663,6 +677,39 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
       dataProvenance: "SIMULATED",
       sourceEventIds: ["sim-rev-1"],
     };
+    const value = { ...envelope(), forecast: { ...envelope().forecast, data } };
+    expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
+  });
+
+  it.each([
+    ["an event-rule value presented as forecast horizons", (data: ReturnType<typeof forecast>) => {
+      data.valueKind = "forecast"; data.observationWindow = null;
+    }],
+    ["an observed window that still carries P10/P50/P90 bands", (data: ReturnType<typeof forecast>) => {
+      data.bands = HORIZONS.map(horizonWeeks => ({ horizonWeeks, p10: 0.25, p50: 0.25, p90: 0.25 }));
+    }],
+    ["an observed window whose end precedes its start", (data: ReturnType<typeof forecast>) => {
+      data.observationWindow = { window: "rolling_24h", start: "2026-10-14T05:00:00+00:00", end: "2026-10-13T05:00:00+00:00" };
+    }],
+    ["an observed window labelled with another dimension's window", (data: ReturnType<typeof forecast>) => {
+      data.observationWindow = { window: "rolling_7d", start: null, end: null };
+    }],
+  ] as const)("rejects %s", (_name, patch) => {
+    const data = forecast();
+    data.targetMetric = "equipment_downtime";
+    data.modelBinding = null;
+    data.producerBinding = {
+      producerKind: "operational_event_rule", engine: "operational_event_producer",
+      producerName: "operational_dimension_equipment_downtime",
+      producerVersion: "operational-event-producer-equipment_downtime-v1",
+      modelTrained: false, dataProvenance: "SIMULATED", sourceEventIds: ["sim-eq-1"],
+    };
+    data.valueKind = "observed_window";
+    data.observationWindow = { window: "rolling_24h", start: "2026-10-13T05:00:00+00:00", end: "2026-10-14T05:00:00+00:00" };
+    data.bands = [];
+    const valid = { ...envelope(), forecast: { ...envelope().forecast, data: { ...data } } };
+    expect(parseCurrentForecast(valid, ISSUE, STORE).state).toBe("ready");
+    patch(data);
     const value = { ...envelope(), forecast: { ...envelope().forecast, data } };
     expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
   });

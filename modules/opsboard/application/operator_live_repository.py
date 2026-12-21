@@ -15,10 +15,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Protocol
 
-from modules.forecastops.domain.forecasting import (
-    alert_is_unknown_observation,
-    is_actionable_alert_level,
-)
+from modules.forecastops.domain.forecasting import is_non_actionable_alert_outcome
 from modules.opsboard.application.today_metrics import build_today_metrics
 
 # Exception-derived public messages share stable wording. Static dependency
@@ -166,10 +163,7 @@ def _is_surfaced_forecast_alert(alert: Any) -> bool:
 
     if _status(_value(alert, "status")).lower() == "closed":
         return False
-    return (
-        is_actionable_alert_level(_status(_value(alert, "alert_level")))
-        and not alert_is_unknown_observation(alert)[0]
-    )
+    return not is_non_actionable_alert_outcome(alert)
 
 
 def _forecast_alert_issue_id(

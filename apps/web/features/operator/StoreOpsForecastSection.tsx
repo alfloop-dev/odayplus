@@ -5,8 +5,8 @@ import { DataStatusBadge, Table, type TableColumnSpec } from "@oday-plus/ui";
 import { Button, StatusBadge } from "./components";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import {
-  operationalDimensionSpec, readCurrentForecast, recordedQualityAtRun, visibleForecastCsv, type ForecastBand,
-  type ForecastReadGuardFactory, type ForecastReadResult, type RecordedForecast,
+  isObservedWindow, operationalDimensionSpec, readCurrentForecast, recordedQualityAtRun, visibleForecastCsv,
+  type ForecastBand, type ForecastReadGuardFactory, type ForecastReadResult, type RecordedForecast,
 } from "./storeOpsForecastClient";
 import styles from "./designAligned.module.css";
 
@@ -156,8 +156,10 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
     exportError, setExportError, exporting, setExporting } = read;
   const forecast = result?.state === "ready" ? result.forecast : null;
   const spec = forecast ? operationalDimensionSpec(forecast.targetMetric) : null;
+  const observed = forecast !== null && isObservedWindow(forecast);
+  const observationWindow = observed ? forecast?.observationWindow ?? null : null;
   const heading = spec && spec.key !== "revenue"
-    ? (forecast?.modelBinding ? `門市${spec.label}預測 · 4／8／12／24 週` : `門市${spec.label}指標觀測`)
+    ? (observed ? `門市${spec.label}指標觀測（非預測）` : `門市${spec.label}預測 · 4／8／12／24 週`)
     : "門市營收預測 · 4／8／12／24 週";
   const unit = spec?.unit ?? "TWD";
   const tableSummary = spec && spec.key !== "revenue"
@@ -168,6 +170,17 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
   const metricVal = forecast ? (forecast.metricValue ?? forecast.siteScoreGapRatio) : 0;
   const dataProvenance = forecast?.dataProvenance ?? forecast?.producerBinding?.dataProvenance ?? "未提供";
   const sourceEventIds = forecast?.sourceEventIds ?? forecast?.producerBinding?.sourceEventIds ?? [];
+  const observationColumns: TableColumnSpec<{ id: string }>[] = [
+    { id: "windowStart", header: "觀測窗起", render: () => observationWindow?.start ?? "未提供" },
+    { id: "windowEnd", header: "觀測窗迄", render: () => observationWindow?.end ?? "未提供" },
+    { id: "numerator", header: spec?.numeratorLabel ?? "分子",
+      render: () => `${amount(forecast?.metricNumerator ?? null)} ${spec?.numeratorUnit ?? ""}`.trim(), align: "end" },
+    { id: "denominator", header: spec?.denominatorLabel ?? "分母",
+      render: () => `${amount(forecast?.metricDenominator ?? null)} ${spec?.denominatorUnit ?? ""}`.trim(), align: "end" },
+    { id: "metricValue", header: spec?.metricValueLabel ?? "比較值",
+      render: () => forecast?.metricValue === null || forecast?.metricValue === undefined
+        ? "未提供" : percent(forecast.metricValue), align: "end" },
+  ];
   const columns: TableColumnSpec<ForecastBand>[] = [
     { id: "horizon", header: "預測週期", render: row => `${row.horizonWeeks} 週` },
     { id: "p10", header: "P10", render: row => quantity(row.p10, unit), align: "end" },
@@ -217,13 +230,20 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
         </>}
         {spec ? <>
           <p role="status">營運維度：{spec.label}（{spec.key}）；觀測量單位：{spec.unit}；比較值單位：{spec.metricValueUnit}；觀測窗：{spec.window}；分母：{spec.denominatorLabel}。</p>
+          {observed ? <p data-testid="forecast-observation-window">此為已發生事件的觀測值，不是預測；觀測窗 {spec.window}：{observationWindow?.start ?? "未提供"} 至 {observationWindow?.end ?? "未提供"}。</p> : null}
           <p>比率於畫面以百分比呈現，CSV 保留原始比率（0.25 = 25%）；金額與單位費用不轉為百分比。</p>
         </> : null}
         <p role="status">資料品質：{forecast.dataQualityScore ?? "未提供"}；來源距預測日：{forecast.dataStalenessDays === null ? "未提供" : `${forecast.dataStalenessDays} 天`}。</p>
-        <ForecastBandChart forecast={forecast} />
-        <Table columns={columns} data={forecast.bands} density="compact" getRowKey={row => String(row.horizonWeeks)}
-          summary={tableSummary} />
-        <Button size="sm" disabled={exporting} onClick={() => void exportVisible()}>匯出目前顯示的預測 CSV</Button>
+        {observed ? <Table columns={observationColumns} data={[{ id: "observation" }]} density="compact"
+          getRowKey={row => row.id} summary={`單一觀測窗的${spec?.metricValueLabel ?? "指標"}，非預測週期`} />
+          : <>
+            <ForecastBandChart forecast={forecast} />
+            <Table columns={columns} data={forecast.bands} density="compact" getRowKey={row => String(row.horizonWeeks)}
+              summary={tableSummary} />
+          </>}
+        <Button size="sm" disabled={exporting} onClick={() => void exportVisible()}>
+          {observed ? "匯出目前顯示的觀測 CSV" : "匯出目前顯示的預測 CSV"}
+        </Button>
         {exportError ? <p role="alert">匯出未完成，請重試。</p> : null}
         <details>
           <summary>版本與來源</summary>

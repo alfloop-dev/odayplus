@@ -20,7 +20,9 @@ from modules.forecastops.domain.feedback import (
     validate_feedback_payload,
 )
 from modules.forecastops.domain.forecasting import (
+    FORECAST_ALERT_POLICY_KIND,
     Alert,
+    ForecastAlertPolicyError,
     ForecastEngine,
     ForecastInput,
     ForecastOpsError,
@@ -33,6 +35,7 @@ from modules.forecastops.domain.forecasting import (
     build_store_timeseries,
     forecast_stores,
     prediction_identity,
+    require_forecast_alert_policy_coverage,
     resolve_alert_dimension,
     resolve_operational_dimension,
 )
@@ -45,7 +48,7 @@ from modules.forecastops.runtime import (
     ForecastOpsRuntimeConfigurationError,
     forecastops_production_required,
 )
-from shared.governance import DecisionPolicyRepository
+from shared.governance import DecisionPolicyRepository, resolve_policy
 
 
 @dataclass(frozen=True)
@@ -151,6 +154,28 @@ class ForecastOpsService:
                 "ForecastOps forecast batch requires one prediction origin"
             )
         origin = next(iter(origins))
+        scored_time = _utc_datetime(scored_at or datetime.now(UTC))
+        active_policy_repository = (
+            policy_repository
+            if policy_repository is not None
+            else self.policy_repository
+        )
+        # Resolve the governing policy once and prove it covers every
+        # requested dimension before any scoring or write. A policy without a
+        # dimension's thresholds rejects the whole batch; nothing is defaulted.
+        if active_policy_repository is None:
+            raise ForecastAlertPolicyError(
+                "forecast alert policy_repository is required; refusing to produce alerts"
+            )
+        require_forecast_alert_policy_coverage(
+            resolve_policy(
+                active_policy_repository,
+                policy_kind=FORECAST_ALERT_POLICY_KIND,
+                tenant_id=tenant_id,
+                at=scored_time,
+            ),
+            (item.target_metric for item in normalized_inputs),
+        )
 
         # Feedback annotations are applied at the application boundary so all
         # normal forecast callers, including the worker path, train on the same
@@ -174,15 +199,10 @@ class ForecastOpsService:
             production_required=self.production_required,
         )
         run_id = prediction_run_id or f"pred-run-forecast-{uuid4()}"
-        active_policy_repository = (
-            policy_repository
-            if policy_repository is not None
-            else self.policy_repository
-        )
         forecasts, alerts, handoffs = forecast_stores(
             normalized_inputs,
             prediction_origin_time=origin,
-            scored_at=scored_at,
+            scored_at=scored_time,
             prediction_run_id=run_id,
             engine=selected_engine,
             policy_repository=active_policy_repository,

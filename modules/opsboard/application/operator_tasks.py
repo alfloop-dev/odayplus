@@ -13,10 +13,7 @@ from enum import Enum
 from hashlib import sha256
 from typing import Any
 
-from modules.forecastops.domain.forecasting import (
-    alert_is_unknown_observation,
-    is_actionable_alert_level,
-)
+from modules.forecastops.domain.forecasting import is_non_actionable_alert_outcome
 from modules.intervention.domain.lifecycle import TERMINAL_STATUSES
 from modules.opsboard.application.network_read_scope import (
     candidate_scope_evidence,
@@ -181,9 +178,7 @@ def build_task_center_records(sources: dict[str, Any]) -> dict[str, Any]:
         if identity is None or status is None:
             continue
         # GREEN and UNKNOWN are scoring outcomes, not retained work items.
-        if not is_actionable_alert_level(_value(row, "alert_level")):
-            continue
-        if alert_is_unknown_observation(row)[0]:
+        if is_non_actionable_alert_outcome(row):
             continue
         task = _base("forecastops.alert", identity, title=_text(_value(row, "alert_reason_code")) or "Forecast alert",
                      status=status, workspace="store", roles=["ops-lead", "field-lead", "pm-audit"],

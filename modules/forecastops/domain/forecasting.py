@@ -4,7 +4,7 @@ import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from enum import Enum, StrEnum
 from typing import Any, Protocol
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -266,6 +266,9 @@ FORECAST_RECOMMENDED_ACTIONS: tuple[str, ...] = (
     "dispatch_equipment_maintenance",
 )
 
+#: Non-revenue event producers record an observed window value, not a forecast.
+OBSERVED_WINDOW_VALUE_KIND = "observed_window"
+
 _UNKNOWN_REASON_CODES = frozenset({"missing_data", "zero_denominator", "missing_baseline", "missing_denominator"})
 
 
@@ -356,6 +359,20 @@ def is_actionable_alert_level(level: object) -> bool:
         AlertLevel.ORANGE.value,
         AlertLevel.RED.value,
     }
+
+
+def is_non_actionable_alert_outcome(alert: Any) -> bool:
+    """The single rule for "this alert row is a scoring outcome, not work".
+
+    GREEN records an in-band result and UNKNOWN records missing/unmeasurable
+    data; neither may become an issue, task, notification or risk item. A row
+    whose level is absent is not reclassified here: callers keep their own
+    lifecycle checks (e.g. retained closed records) for such rows.
+    """
+
+    if is_green_alert_level(_alert_attr_or_key(alert, "alert_level", "")):
+        return True
+    return alert_is_unknown_observation(alert)[0]
 
 
 def forecast_output_identity(
@@ -879,15 +896,7 @@ def evaluate_forecast_alert_policy(
             f"unsupported operational dimension {output.target_metric!r}"
         )
 
-    max_staleness_override: int | None = None
-    if spec.dimension is OperationalDimension.REVENUE:
-        if not policy.reads("sitescore_gap_ratio"):
-            raise ForecastAlertPolicyError(
-                f"policy {policy.policy_version_id!r} does not declare sitescore_gap_ratio"
-            )
-        thresholds = _policy_thresholds(policy)
-    else:
-        thresholds, max_staleness_override = _policy_dimension_thresholds(policy, spec.dimension.value)
+    thresholds, max_staleness_override = _policy_dimension_rules(policy, spec)
 
     guard = _policy_quality_guard(policy)
 
@@ -950,6 +959,47 @@ def evaluate_forecast_alert_policy(
         max_staleness_override=max_staleness_override,
         policy_version_id=policy.policy_version_id,
     )
+
+
+def _policy_dimension_rules(
+    policy: DecisionPolicy,
+    spec: OperationalDimensionSpec,
+) -> tuple[dict[AlertLevel, float], int | None]:
+    """Read one dimension's thresholds from a policy, refusing any gap."""
+
+    if spec.dimension is OperationalDimension.REVENUE:
+        if not policy.reads("sitescore_gap_ratio"):
+            raise ForecastAlertPolicyError(
+                f"policy {policy.policy_version_id!r} does not declare sitescore_gap_ratio"
+            )
+        return _policy_thresholds(policy), None
+    return _policy_dimension_thresholds(policy, spec.dimension.value)
+
+
+def require_forecast_alert_policy_coverage(
+    policy: DecisionPolicy,
+    target_metrics: Iterable[str],
+) -> None:
+    """Refuse a batch whose policy cannot evaluate every requested dimension.
+
+    Uses the same threshold and quality-guard readers as
+    ``evaluate_forecast_alert_policy`` so a batch is rejected before any
+    scoring or write instead of failing at its first uncovered dimension.
+    No threshold is defaulted.
+    """
+
+    if policy.policy_kind != FORECAST_ALERT_POLICY_KIND:
+        raise ForecastAlertPolicyError(
+            f"cannot evaluate policy kind {policy.policy_kind!r} as a forecast alert policy"
+        )
+    for target_metric in sorted({str(item or "").strip().lower() for item in target_metrics}):
+        spec = resolve_operational_dimension(target_metric)
+        if spec is None or spec.dimension.value != target_metric:
+            raise ForecastAlertPolicyError(
+                f"unsupported operational dimension {target_metric!r}"
+            )
+        _policy_dimension_rules(policy, spec)
+    _policy_quality_guard(policy)
 
 
 def _policy_dimension_thresholds(
@@ -1581,11 +1631,18 @@ def _forecast_one(
                 if agg.unknown_reason is None and agg.metric_value is not None
                 else 0.0
             )
+        # Storage columns are NOT NULL, so the observed window value is
+        # retained in the band columns, but it is explicitly an observation:
+        # readers must not present it as a P10/P50/P90 forecast per horizon.
         constant_band = ForecastBand(p10=band_val, p50=band_val, p90=band_val)
         bands = {f"w{weeks}": constant_band for weeks in FORECAST_HORIZON_WEEKS}
         details: dict[str, Any] = {
             **agg.extra,
+            "value_kind": OBSERVED_WINDOW_VALUE_KIND,
+            "window": spec.window,
             "window_anchor_date": agg.window_anchor_date,
+            "window_start": agg.window_start.isoformat() if agg.window_start else None,
+            "window_end": agg.window_end.isoformat() if agg.window_end else None,
             "model_trained": False,
         }
         if agg.unknown_reason is not None:
@@ -1624,6 +1681,7 @@ def _forecast_one(
             engine_name="operational_event_producer",
             model_name=f"operational_dimension_{spec.dimension.value}",
             model_metadata={
+                "value_kind": OBSERVED_WINDOW_VALUE_KIND,
                 "producer_kind": "operational_event_rule",
                 "dimension": spec.dimension.value,
                 "model_trained": False,
@@ -2059,6 +2117,30 @@ class EquipmentDowntimeEvent:
     data_provenance: str = "SIMULATED"
     data_quality_score: float | None = None
 
+    def __post_init__(self) -> None:
+        """A timed outage needs both bounds and cannot exceed its own span."""
+
+        if (self.started_at is None) != (self.ended_at is None):
+            raise ForecastOpsError(
+                f"event {self.event_id!r} must provide both started_at and ended_at, or neither"
+            )
+        if not math.isfinite(float(self.downtime_minutes)) or self.downtime_minutes < 0:
+            raise ForecastOpsError(
+                f"event {self.event_id!r} has an invalid downtime_minutes"
+            )
+        if self.started_at is not None and self.ended_at is not None:
+            span_minutes = (
+                _utc_datetime(self.ended_at) - _utc_datetime(self.started_at)
+            ).total_seconds() / 60.0
+            if span_minutes < 0:
+                raise ForecastOpsError(
+                    f"event {self.event_id!r} ends before it starts"
+                )
+            if self.downtime_minutes > span_minutes + 1e-6:
+                raise ForecastOpsError(
+                    f"event {self.event_id!r} downtime_minutes exceeds its started_at/ended_at span"
+                )
+
     @classmethod
     def from_mapping(
         cls,
@@ -2187,11 +2269,96 @@ class _OperationalEventAggregation:
     staleness_days: int | None
     window_anchor_date: str | None
     extra: dict[str, Any]
+    window_start: datetime | None = None
+    window_end: datetime | None = None
+
+
+_MINUTES_PER_DAY = 24 * 60
+
+
+def _business_day_interval(business_date: date) -> tuple[datetime, datetime]:
+    start = datetime.combine(business_date, time.min, tzinfo=UTC)
+    return start, start + timedelta(days=1)
+
+
+def _event_interval(event: Any) -> tuple[datetime, datetime]:
+    """The observed span of one event: its own bounds, else its business day."""
+
+    started = getattr(event, "started_at", None)
+    ended = getattr(event, "ended_at", None)
+    if started is not None and ended is not None:
+        return _utc_datetime(started), _utc_datetime(ended)
+    return _business_day_interval(event.business_date)
+
+
+def _overlap_minutes(
+    interval: tuple[datetime, datetime],
+    window_start: datetime,
+    window_end: datetime,
+) -> float:
+    start = max(interval[0], window_start)
+    end = min(interval[1], window_end)
+    return max((end - start).total_seconds() / 60.0, 0.0)
+
+
+def _in_window(
+    interval: tuple[datetime, datetime],
+    window_start: datetime,
+    window_end: datetime,
+) -> bool:
+    if interval[0] == interval[1]:
+        return window_start <= interval[0] <= window_end
+    return interval[0] < window_end and interval[1] > window_start
+
+
+def _windowed_downtime(
+    window_events: Sequence[Any],
+    *,
+    window_start: datetime,
+    window_end: datetime,
+) -> tuple[float, float | None]:
+    """Prorate outage and scheduled minutes onto ``[window_start, window_end)``.
+
+    Outage minutes are attributed by each event's overlap with the window.
+    Scheduled minutes are a machine-day schedule: one value per machine and
+    business date (repeated events do not add it twice), prorated by the
+    overlap of that business day with the window.
+    """
+
+    downtime = 0.0
+    schedules: dict[tuple[str, date], float] = {}
+    schedule_missing = False
+    for event in window_events:
+        interval = _event_interval(event)
+        span = (interval[1] - interval[0]).total_seconds() / 60.0
+        if span > 0:
+            downtime += float(event.downtime_minutes) * (
+                _overlap_minutes(interval, window_start, window_end) / span
+            )
+        else:
+            downtime += float(event.downtime_minutes)
+        if event.scheduled_minutes is None:
+            schedule_missing = True
+            continue
+        key = (str(event.machine_id), event.business_date)
+        schedules[key] = max(schedules.get(key, 0.0), float(event.scheduled_minutes))
+    if schedule_missing:
+        return downtime, None
+    scheduled = sum(
+        minutes
+        * _overlap_minutes(_business_day_interval(business_date), window_start, window_end)
+        / _MINUTES_PER_DAY
+        for (_machine, business_date), minutes in schedules.items()
+    )
+    return downtime, scheduled
 
 
 def _compute_dimension_events(
     dimension: OperationalDimension,
     window_events: Sequence[Any],
+    *,
+    window_start: datetime,
+    window_end: datetime,
 ) -> dict[str, Any]:
     if dimension is OperationalDimension.UNIT_COST:
         total_cost = sum(float(event.total_cost) for event in window_events)
@@ -2274,15 +2441,17 @@ def _compute_dimension_events(
             "extra": {"topic_counts": dict(sorted(topic_counts.items()))},
         }
     if dimension is OperationalDimension.EQUIPMENT_DOWNTIME:
-        total_downtime = sum(float(event.downtime_minutes) for event in window_events)
-        if any(event.scheduled_minutes is None for event in window_events):
+        total_downtime, windowed_scheduled = _windowed_downtime(
+            window_events, window_start=window_start, window_end=window_end,
+        )
+        if windowed_scheduled is None:
             return {
                 "numerator": round(total_downtime, 2),
                 "denominator": None,
                 "metric_value": None,
                 "unknown_reason": "missing_denominator",
             }
-        total_scheduled = sum(float(event.scheduled_minutes) for event in window_events)
+        total_scheduled = windowed_scheduled
         machine_ids = sorted({str(event.machine_id) for event in window_events})
         fault_codes = sorted({str(event.fault_code) for event in window_events if event.fault_code})
         if total_scheduled <= 0:
@@ -2345,9 +2514,17 @@ def _aggregate_event_dimension(
         )
     latest_date = max(event.business_date for event in eligible)
     staleness_days = max((as_of_date - latest_date).days, 0)
-    window_start = date.fromordinal(latest_date.toordinal() - (spec.window_days - 1))
+    # The window is a real time span ending at the latest observed event end:
+    # rolling_7d covers seven business days, rolling_24h the 24 hours before
+    # the last outage ended (crossing midnight when the events do).
+    window_end = max(_event_interval(event)[1] for event in eligible)
+    window_start = window_end - timedelta(days=spec.window_days)
     window_events = sorted(
-        (event for event in eligible if window_start <= event.business_date <= latest_date),
+        (
+            event
+            for event in eligible
+            if _in_window(_event_interval(event), window_start, window_end)
+        ),
         key=lambda item: (item.business_date, item.event_id),
     )
     source_event_ids = tuple(event.event_id for event in window_events)
@@ -2364,7 +2541,12 @@ def _aggregate_event_dimension(
         data_quality_score = None
     else:
         data_quality_score = min(float(event.data_quality_score) for event in window_events)
-    computed = _compute_dimension_events(spec.dimension, window_events)
+    computed = _compute_dimension_events(
+        spec.dimension,
+        window_events,
+        window_start=window_start,
+        window_end=window_end,
+    )
     return _OperationalEventAggregation(
         observation_count=len(window_events),
         numerator=computed["numerator"],
@@ -2378,6 +2560,8 @@ def _aggregate_event_dimension(
         staleness_days=staleness_days,
         window_anchor_date=latest_date.isoformat(),
         extra=dict(computed.get("extra") or {}),
+        window_start=window_start,
+        window_end=window_end,
     )
 
 

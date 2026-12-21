@@ -1256,3 +1256,204 @@ def test_forecastops_api_accepts_same_dimension_events_and_preserves_missing_dat
     assert predictions.status_code == 200
     assert len(predictions.json()["predictions"]) == 5
 
+
+
+# ---------------------------------------------------------------------------
+# W28 round-2 minimal repros: policy coverage, real 24h window, observed values
+# ---------------------------------------------------------------------------
+
+
+def _policy_without_dimension(dimension: str):
+    """A governed policy that simply lacks one dimension's thresholds."""
+    from dataclasses import replace as dataclass_replace
+
+    base = default_forecast_alert_policy(TENANT_ID)
+    parameters = dict(base.parameters)
+    parameters["operational_dimensions"] = {
+        key: value
+        for key, value in dict(base.parameters["operational_dimensions"]).items()
+        if key != dimension
+    }
+    return dataclass_replace(base, parameters=parameters)
+
+
+def test_policy_missing_cost_thresholds_rejects_whole_batch_before_scoring_or_writes(monkeypatch) -> None:
+    """Repro 1: a policy without unit_cost thresholds is refused up front.
+
+    The uncovered dimension is not the first input, so a mid-batch failure
+    would already have scored revenue and cs_topic. The service must refuse
+    before scoring, with nothing persisted and no threshold defaulted.
+    """
+    from unittest.mock import Mock
+
+    import modules.forecastops.application.forecasting as service_module
+    from modules.forecastops.domain.forecasting import ForecastAlertPolicyError
+
+    repo = InMemoryForecastOpsRepository()
+    writes = Mock(side_effect=AssertionError("uncovered batch reached persistence"))
+    for name in (
+        "save_forecast", "save_prediction_run", "save_canonical_forecast",
+        "save_prediction", "save_alert", "save_handoff",
+    ):
+        monkeypatch.setattr(repo, name, writes)
+    scoring = Mock(side_effect=AssertionError("uncovered batch reached scoring"))
+    monkeypatch.setattr(service_module, "forecast_stores", scoring)
+    events = _operational_input_events()
+    service = ForecastOpsService(
+        repository=repo,
+        runtime_mode="local",
+        policy_repository=InMemoryDecisionPolicyRepository([_policy_without_dimension("unit_cost")]),
+    )
+    with pytest.raises(ForecastAlertPolicyError, match="missing operational dimension 'unit_cost'"):
+        service.forecast(
+            [
+                ForecastInput(
+                    tenant_id=TENANT_ID, store_id="store-001",
+                    observations=(_observation(26, 50, 100),),
+                    prediction_origin_time=PREDICTION_TIME,
+                ),
+                {"tenant_id": TENANT_ID, "store_id": "store-001", "target_metric": "cs_topic",
+                 "prediction_origin_time": PREDICTION_TIME, "cs_topic_events": [events["cs_topic"]]},
+                {"tenant_id": TENANT_ID, "store_id": "store-001", "target_metric": "unit_cost",
+                 "prediction_origin_time": PREDICTION_TIME, "unit_cost_events": [events["unit_cost"]]},
+            ],
+            scored_at=PREDICTION_TIME,
+        )
+    scoring.assert_not_called()
+    writes.assert_not_called()
+    assert repo.history(TENANT_ID, "store-001") == []
+    assert repo.list_alerts(TENANT_ID) == []
+    assert repo.list_handoffs(TENANT_ID) == []
+
+
+def test_policy_missing_cost_thresholds_returns_422_and_writes_nothing_over_http() -> None:
+    policy_repo = InMemoryDecisionPolicyRepository([_policy_without_dimension("unit_cost")])
+    client = TestClient(create_app(forecastops_policy_repository=policy_repo), headers=FORECASTOPS_HEADERS)
+    events = _operational_input_events()
+    inputs = [
+        {"store_id": "store-cost-gap", "target_metric": "revenue",
+         "observations": [{"business_date": "2026-06-26", "actual_revenue": 50,
+                           "site_score_baseline_p50": 100}]},
+        {"store_id": "store-cost-gap", "target_metric": "equipment_downtime",
+         "equipment_downtime_events": [events["equipment_downtime"]]},
+        {"store_id": "store-cost-gap", "target_metric": "unit_cost",
+         "unit_cost_events": [events["unit_cost"]]},
+    ]
+    response = client.post(
+        "/forecastops/forecast-jobs",
+        json={"inputs": inputs, "prediction_origin_time": PREDICTION_TIME.isoformat()},
+    )
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "FORECAST_ALERT_POLICY_ERROR"
+    assert "unit_cost" in detail["message"]
+    assert client.get("/forecastops/forecasts").json()["count"] == 0
+    assert client.get("/forecastops/alerts").json()["count"] == 0
+
+    # The same policy still serves the dimensions it does cover.
+    covered = client.post(
+        "/forecastops/forecast-jobs",
+        json={"inputs": inputs[:2], "prediction_origin_time": PREDICTION_TIME.isoformat()},
+    )
+    assert covered.status_code == 202, covered.text
+    assert {
+        alert["evidence_json"]["target_metric"] for alert in covered.json()["alerts"]
+    } == {"revenue", "equipment_downtime"}
+
+
+def test_rolling_24h_downtime_uses_real_window_bounds_across_midnight() -> None:
+    """Repro 2: the 24h window spans two business days, not the latest one.
+
+    M-1 is down 06:00-08:00 on 10-14 and 03:00-05:00 on 10-15 (120 min each),
+    both machine-days schedule 1,000 minutes. The window ends at the last
+    outage end (10-15 05:00) and starts 24h earlier, so it holds both outages
+    and 19h + 5h of the two schedules. Taking only the latest business day
+    would report 120 / 1,000 = 12% (ORANGE) instead of 240 / 1,000 = 24%.
+    """
+    from modules.forecastops.domain.forecasting import (
+        EquipmentDowntimeEvent,
+        evaluate_equipment_downtime_events,
+    )
+
+    store_id = "store-eq-24h"
+    as_of = datetime(2026, 10, 15, 6, 0, tzinfo=UTC)
+    events = [
+        EquipmentDowntimeEvent(
+            "eq-d1", TENANT_ID, store_id, date(2026, 10, 14), "M-1", 120.0, 1000.0,
+            started_at=datetime(2026, 10, 14, 6, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 10, 14, 8, 0, tzinfo=UTC),
+            source_snapshot_ids=("sim-eq-d1",),
+        ),
+        EquipmentDowntimeEvent(
+            "eq-d2", TENANT_ID, store_id, date(2026, 10, 15), "M-1", 120.0, 1000.0,
+            started_at=datetime(2026, 10, 15, 3, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 10, 15, 5, 0, tzinfo=UTC),
+            source_snapshot_ids=("sim-eq-d2",),
+        ),
+        # Outside the window: ended before 10-14 05:00.
+        EquipmentDowntimeEvent(
+            "eq-old", TENANT_ID, store_id, date(2026, 10, 14), "M-1", 60.0, 1000.0,
+            started_at=datetime(2026, 10, 14, 1, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 10, 14, 2, 0, tzinfo=UTC),
+            source_snapshot_ids=("sim-eq-old",),
+        ),
+    ]
+    alert, handoff = evaluate_equipment_downtime_events(
+        tenant_id=TENANT_ID, store_id=store_id, events=events, as_of=as_of,
+        policy_repository=_policy_repository(),
+    )
+    evidence = alert.evidence_json
+    assert evidence["window"] == "rolling_24h"
+    assert evidence["window_start"] == "2026-10-14T05:00:00+00:00"
+    assert evidence["window_end"] == "2026-10-15T05:00:00+00:00"
+    assert evidence["source_event_ids"] == ["eq-d1", "eq-d2"]
+    assert evidence["numerator"] == 240.0
+    assert evidence["denominator"] == 1000.0
+    assert evidence["metric_value"] == 0.24
+    assert evidence["value_kind"] == "observed_window"
+    assert alert.alert_level is AlertLevel.RED
+    assert handoff is not None
+
+    # An outage crossing midnight is attributed by its overlap with the window.
+    straddle = [
+        EquipmentDowntimeEvent(
+            "eq-x", TENANT_ID, store_id, date(2026, 10, 14), "M-1", 120.0, 1000.0,
+            started_at=datetime(2026, 10, 14, 23, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 10, 15, 1, 0, tzinfo=UTC),
+            source_snapshot_ids=("sim-eq-x",),
+        ),
+    ]
+    crossing, _ = evaluate_equipment_downtime_events(
+        tenant_id=TENANT_ID, store_id=store_id, events=straddle, as_of=as_of,
+        policy_repository=_policy_repository(),
+    )
+    assert crossing.evidence_json["window_start"] == "2026-10-14T01:00:00+00:00"
+    assert crossing.evidence_json["window_end"] == "2026-10-15T01:00:00+00:00"
+    assert crossing.evidence_json["numerator"] == 120.0
+    # 10-14 machine-day overlaps the window for 23h of its 24h schedule.
+    assert crossing.evidence_json["denominator"] == round(1000.0 * 23 / 24, 2)
+
+
+@pytest.mark.parametrize(
+    "fields,match",
+    [
+        ({"started_at": datetime(2026, 10, 14, 6, 0, tzinfo=UTC)}, "both started_at and ended_at"),
+        (
+            {"started_at": datetime(2026, 10, 14, 8, 0, tzinfo=UTC),
+             "ended_at": datetime(2026, 10, 14, 6, 0, tzinfo=UTC)},
+            "ends before it starts",
+        ),
+        (
+            {"started_at": datetime(2026, 10, 14, 6, 0, tzinfo=UTC),
+             "ended_at": datetime(2026, 10, 14, 7, 0, tzinfo=UTC)},
+            "exceeds its started_at/ended_at span",
+        ),
+    ],
+)
+def test_downtime_event_bounds_are_validated_at_construction(fields, match) -> None:
+    from modules.forecastops.domain.forecasting import EquipmentDowntimeEvent
+
+    with pytest.raises(ForecastOpsError, match=match):
+        EquipmentDowntimeEvent(
+            "eq-bad", TENANT_ID, "store-1", date(2026, 10, 14), "M-1", 120.0, 1000.0, **fields,
+        )

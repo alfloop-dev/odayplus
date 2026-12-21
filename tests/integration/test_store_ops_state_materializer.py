@@ -1636,3 +1636,79 @@ def test_four_dimensions_route_independently_and_unknown_never_shows_green(
     after_issues = {issue["id"]: issue for issue in after["issues"]}
     assert after_issues[cost_issue_id]["status"] == "closed"
     assert set(after_issues) == {cost_issue_id, f"ISS-FC-{cs_alert.alert_id}"}
+
+
+def test_same_store_cost_and_downtime_issues_stay_in_their_own_light_and_count_once(
+    document_store: LivePostgresDocumentStore,
+) -> None:
+    """Repro 3: one store triggers unit cost and equipment downtime together.
+
+    The margin light lists only the cost issue and the operations light only
+    the downtime issue; a store-wide issue with no dimension is neither mixed
+    into a light filter nor counted once per light.
+    """
+    from modules.forecastops.domain.forecasting import (
+        EquipmentDowntimeEvent,
+        UnitCostEvent,
+        default_forecast_alert_policy,
+        evaluate_equipment_downtime_events,
+        evaluate_unit_cost_events,
+    )
+    from shared.governance import InMemoryDecisionPolicyRepository
+
+    policy_repo = InMemoryDecisionPolicyRepository([default_forecast_alert_policy(TENANT_ID)])
+    as_of = datetime(2026, 10, 15, 8, 0, tzinfo=UTC)
+    store_id = "store-cost-eq"
+    cost_alert, _ = evaluate_unit_cost_events(
+        tenant_id=TENANT_ID, store_id=store_id,
+        events=[UnitCostEvent("uc-ce", TENANT_ID, store_id, as_of.date(), 1500.0, 100.0, 10.0, ("sim-uc-ce",))],
+        as_of=as_of, policy_repository=policy_repo,
+    )
+    downtime_alert, _ = evaluate_equipment_downtime_events(
+        tenant_id=TENANT_ID, store_id=store_id,
+        events=[EquipmentDowntimeEvent(
+            "eq-ce", TENANT_ID, store_id, as_of.date(), "M-1", 250.0, 1000.0,
+            fault_code="E-502", source_snapshot_ids=("sim-eq-ce",),
+        )],
+        as_of=as_of, policy_repository=policy_repo,
+    )
+    assert cost_alert.alert_level.value == downtime_alert.alert_level.value == "red"
+    result = _materialize(
+        document_store,
+        stores=[_store(store_id, "成本停機同店")],
+        alerts={store_id: [cost_alert.to_dict(), downtime_alert.to_dict()]},
+    )
+    assert result.status == "written"
+    cost_issue_id = f"ISS-FC-{cost_alert.alert_id}"
+    downtime_issue_id = f"ISS-FC-{downtime_alert.alert_id}"
+
+    # A store-wide case (no dimension) recorded on the same store.
+    store_wide_id = "ISS-STORE-WIDE-CE"
+
+    def add_store_wide(state: dict[str, Any]) -> None:
+        template = next(issue for issue in state["issues"] if issue["id"] == cost_issue_id)
+        issue = copy.deepcopy(template)
+        issue.update(id=store_wide_id, title="整店多訊號案件", source="multiSignal", evidenceIds=[])
+        issue.pop("sourceRef", None)
+        state["issues"].append(issue)
+
+    DurableStoreOpsRepository(document_store).for_tenant(TENANT_ID).update_state(add_store_wide)
+
+    svc = _service(document_store)
+    snapshot = svc.snapshot()
+    assert {issue["id"] for issue in snapshot["issues"]} == {
+        cost_issue_id, downtime_issue_id, store_wide_id,
+    }
+    store = next(row for row in snapshot["stores"] if row["id"] == store_id)
+    assert store["lights"]["margin"] == "red"
+    assert store["lights"]["operations"] == "red"
+
+    margin = svc.snapshot(light="margin", light_status="red")
+    assert [issue["id"] for issue in margin["issues"]] == [cost_issue_id]
+    operations = svc.snapshot(light="operations", light_status="red")
+    assert [issue["id"] for issue in operations["issues"]] == [downtime_issue_id]
+
+    summary = {row["dimension"]: row for row in snapshot["fourLightSummary"]}
+    assert summary["margin"]["issueCounts"]["red"] == 1
+    assert summary["operations"]["issueCounts"]["red"] == 1
+    assert sum(sum(row["issueCounts"].values()) for row in summary.values()) == 2

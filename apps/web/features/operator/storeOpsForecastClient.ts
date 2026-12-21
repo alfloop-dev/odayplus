@@ -139,9 +139,13 @@ export type RecordedProducerBinding = {
   sourceEventIds: string[];
   calculationDetails?: Record<string, unknown>;
 };
+/** The real span an event-rule value was observed over; never a forecast horizon. */
+export type ObservationWindow = { window: string; start: string | null; end: string | null };
 export type RecordedForecast = {
   alertId: string; forecastOutputId: string; predictionRunId: string; forecastVersion: number;
   targetMetric: OperationalDimensionKey; dimension?: OperationalDimensionDefinition;
+  /** "observed_window" values carry no P10/P50/P90 horizons: `bands` is empty. */
+  valueKind?: "forecast" | "observed_window"; observationWindow?: ObservationWindow | null;
   bands: ForecastBand[]; actualRevenue: number; siteScoreBaselineP50: number | null;
   siteScoreGapRatio: number; trajectoryClass: string; turningPointProbability: number;
   metricValue?: number | null; metricNumerator?: number | null; metricDenominator?: number | null;
@@ -207,10 +211,24 @@ function isEventProducerBinding(value: unknown): value is RecordedProducerBindin
     && (value.calculationDetails === undefined || object(value.calculationDetails));
 }
 
+function isObservationWindow(value: unknown, window: string): value is ObservationWindow {
+  return object(value) && value.window === window
+    && (value.start === null || awareTime(value.start))
+    && (value.end === null || awareTime(value.end))
+    && (value.start === null || value.end === null
+      || Date.parse(value.start as string) < Date.parse(value.end as string));
+}
+
+export const isObservedWindow = (forecast: RecordedForecast) => forecast.valueKind === "observed_window";
+
 function isRecordedForecast(value: unknown): value is RecordedForecast {
   if (!object(value)) return false;
   const spec = operationalDimensionSpec(value.targetMetric);
   if (spec === null) return false;
+  if (value.valueKind !== undefined && value.valueKind !== "forecast" && value.valueKind !== "observed_window") {
+    return false;
+  }
+  const observed = value.valueKind === "observed_window";
   if (value.dimension !== undefined) {
     if (!object(value.dimension)
       || value.dimension.key !== value.targetMetric
@@ -220,11 +238,19 @@ function isRecordedForecast(value: unknown): value is RecordedForecast {
       return false;
     }
   }
-  const hasValidBinding = spec.key === "revenue"
-    ? isModelBinding(value.modelBinding)
-    : isModelBinding(value.modelBinding)
-      || (value.modelBinding === null && isEventProducerBinding(value.producerBinding));
+  // A rule over operational events is an observation; only a registered model
+  // produces forecast horizons. Neither may be presented as the other.
+  const hasValidBinding = observed
+    ? spec.key !== "revenue" && value.modelBinding === null && isEventProducerBinding(value.producerBinding)
+    : isModelBinding(value.modelBinding);
   if (!hasValidBinding) return false;
+  const validValues = observed
+    ? Array.isArray(value.bands) && value.bands.length === 0
+      && isObservationWindow(value.observationWindow, spec.window)
+    : Array.isArray(value.bands) && value.bands.length === 4
+      && value.bands.every((band, index) => isBand(band) && band.horizonWeeks === [4, 8, 12, 24][index])
+      && (value.observationWindow === undefined || value.observationWindow === null);
+  if (!validValues) return false;
   if (value.metricValue !== undefined && !nullableFinite(value.metricValue)) return false;
   if (value.metricNumerator !== undefined && !nullableFinite(value.metricNumerator)) return false;
   if (value.metricDenominator !== undefined && !nullableFinite(value.metricDenominator)) return false;
@@ -235,8 +261,6 @@ function isRecordedForecast(value: unknown): value is RecordedForecast {
   const policy = value.policy;
   return ["alertId", "forecastOutputId", "predictionRunId", "trajectoryClass", "featureVersion"].every(key => text(value[key]))
     && finite(value.forecastVersion) && Number.isInteger(value.forecastVersion) && value.forecastVersion > 0
-    && Array.isArray(value.bands) && value.bands.length === 4
-    && value.bands.every((band, index) => isBand(band) && band.horizonWeeks === [4, 8, 12, 24][index])
     && ["actualRevenue", "siteScoreGapRatio", "turningPointProbability"].every(key => finite(value[key]))
     && nullableFinite(value.siteScoreBaselineP50) && nullableFinite(value.dataQualityScore)
     && (value.dataStalenessDays === null || finite(value.dataStalenessDays)
@@ -396,6 +420,42 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
   const producer = forecast.producerBinding ?? null;
   const featureSnapshotTime = forecast.featureSnapshotTime && awareTime(forecast.featureSnapshotTime)
     ? forecast.featureSnapshotTime : null;
+  if (isObservedWindow(forecast)) {
+    // One observed window, exported as one row: no horizon or P10/P50/P90.
+    const window = forecast.observationWindow ?? null;
+    const rows: (string | number | null)[][] = [[
+      "store_id", "value_kind", "target_metric", "dimension_label", "light_dimension",
+      "observation_window", "window_start", "window_end",
+      "metric_value", "metric_numerator", "metric_denominator", "metric_value_unit",
+      "numerator_label", "numerator_unit", "denominator_label", "denominator_unit", "observed_unit",
+      "forecast_output_id", "prediction_run_id", "feature_version", "policy_version_id",
+      "prediction_origin_time", "scored_at", "source_snapshot_ids", "source_event_ids",
+      "data_provenance", "model_trained", "data_quality_score", "data_staleness_days",
+      "producer_kind", "producer_name", "producer_version", "producer_engine",
+      "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
+      "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run",
+      "threshold_alert_level_at_run", "alert_reason_code",
+    ], [
+      storeId, "observed_window", forecast.targetMetric, spec?.label ?? null, spec?.lightDimension ?? null,
+      window?.window ?? spec?.window ?? null, window?.start ?? null, window?.end ?? null,
+      forecast.metricValue ?? null, forecast.metricNumerator ?? null, forecast.metricDenominator ?? null,
+      spec?.metricValueUnit ?? null,
+      spec?.numeratorLabel ?? null, spec?.numeratorUnit ?? null,
+      spec?.denominatorLabel ?? null, spec?.denominatorUnit ?? null, spec?.unit ?? null,
+      forecast.forecastOutputId, forecast.predictionRunId, forecast.featureVersion, forecast.policy.versionId,
+      forecast.predictionOriginTime, forecast.scoredAt,
+      forecast.sourceSnapshotIds.join(";"), (forecast.sourceEventIds ?? producer?.sourceEventIds ?? []).join(";"),
+      forecast.dataProvenance ?? producer?.dataProvenance ?? null, "false",
+      forecast.dataQualityScore, forecast.dataStalenessDays,
+      producer?.producerKind ?? null, producer?.producerName ?? null, producer?.producerVersion ?? null,
+      producer?.engine ?? null,
+      featureSnapshotTime,
+      quality.state, saved?.evaluatedAt ?? null, saved?.maxStalenessDays ?? null,
+      saved ? String(saved.violated) : null, saved?.onViolation ?? null, saved?.actualAlertLevel ?? null,
+      saved?.thresholdAlertLevel ?? null, saved?.alertReasonCode ?? null,
+    ]];
+    return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+  }
   if (forecast.targetMetric !== "revenue") {
     const metricValue = forecast.metricValue ?? forecast.siteScoreGapRatio;
     const metricNumerator = forecast.metricNumerator ?? forecast.actualRevenue;

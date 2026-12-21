@@ -1674,8 +1674,10 @@ class StoreOpsService:
             if normalized_light and normalized_light_status:
                 if store.get("lights", {}).get(normalized_light) != normalized_light_status:
                     continue
-                issue_dim = _issue_light_dimension(issue)
-                if issue_dim is not None and issue_dim != normalized_light:
+                # A light filter lists only that dimension's own issues;
+                # store-wide or other-dimension issues of the same store are
+                # not part of this light.
+                if _issue_light_dimension(issue) != normalized_light:
                     continue
             if normalized_query:
                 haystack = " ".join(
@@ -1944,10 +1946,12 @@ def _four_light_summary(
                 continue
             counts[light_status] += 1
             store_issues = issues_by_store.get(str(store.get("id")), [])
+            # Count each issue under its own dimension only. Store-wide
+            # issues with no dimension are not attributed to every light.
             issue_counts[light_status] += sum(
                 1
                 for issue in store_issues
-                if _issue_light_dimension(issue) in {dimension, None}
+                if _issue_light_dimension(issue) == dimension
             )
         spec = LIGHT_DIMENSION_SPECS[dimension]
         summary.append(
