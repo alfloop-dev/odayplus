@@ -207,10 +207,15 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
             self._authorize(principal, intake, candidate)
             with self._reports(principal.tenant_id).report_guard(candidate_id):
                 base, report = self._base(original, principal.tenant_id, candidate_id)
+                active, superseded = self._head_receipts(principal, candidate)
                 return {"candidateSiteId": candidate_id, "reportId": report.report_id,
                         "reportVersion": report.report_version, "jobVersion": base["version"],
                         "originalJobId": str(original["job_id"]), "predecessorJobId": str(base["job_id"]),
-                        "activeExecutionRequest": self._active_receipt(principal, candidate)}
+                        "activeExecutionRequest": active,
+                        # A failed request whose sources were confirmed re-released can
+                        # never be retried; a client holding it must drop its retry and
+                        # may submit a new request after the user confirms.
+                        "supersededExecutionRequest": superseded}
 
     def _context_superseded(self, request: dict, candidate: Any, principal: Any) -> bool:
         """Whether a failed request can never replay because its sources were re-released.
@@ -231,18 +236,19 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
         return (classify_decision_context(request["decision_context_pin"], current_pin)
                 == DECISION_CONTEXT_SUPERSEDED)
 
-    def _active_receipt(self, principal: Any, candidate: Any) -> dict | None:
+    def _head_receipts(self, principal: Any, candidate: Any) -> tuple[dict | None, dict | None]:
+        """Return (active, superseded) receipts for the candidate's head request."""
         candidate_id = candidate.candidate_site.candidate_site_id
         documents = self._documents(principal.tenant_id)
         head = documents.locked(documents.HEADS, candidate_id)
         if not head or head.get("active_request_id") is None:
-            return None
+            return None, None
         request = documents.locked(documents.REQUESTS, head["active_request_id"])
         if not request or request.get("candidate_site_id") != candidate_id:
             raise ScoreDeliveryUnavailable("SITESCORE_EXECUTION_RECEIPT_UNAVAILABLE")
         if self._context_superseded(request, candidate, principal):
-            return None
-        return self._request_receipt(request)
+            return None, self._request_receipt(request)
+        return self._request_receipt(request), None
 
     def create_execution(self, command: Any, *, principal: Any) -> dict:
         command.validate()

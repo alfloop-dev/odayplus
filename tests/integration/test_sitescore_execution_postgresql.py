@@ -1940,9 +1940,23 @@ def test_decision_stack_other_failure_then_context_release_recovers_and_rejects_
         cancelled = delivery.get_execution(stale["executionRequestId"], principal=principal)
         assert cancelled["status"] == "CANCELLED"
 
+        # The existing operator HTTP entry the page reads and submits through.
+        from tests.integration.test_operator_intake_workflow_postgresql import _headers
+        http = operator_client(bundle, runtime, delivery)
+        path = f"/api/v1/operator/network-scoring/candidates/{candidate_id}"
+
+        def headers():
+            return {**_headers(), "X-Correlation-Id": str(uuid4()), "Idempotency-Key": str(uuid4())}
+
+        def http_context():
+            response = http.get(path + "/execution-context", headers=headers())
+            assert response.status_code == 200, response.text
+            return response.json()
+
         # Unchanged sources keep the failed request authoritative: retry it, do not fork it.
-        context = delivery.execution_context(candidate_id, principal=principal)
+        context = http_context()
         assert context["activeExecutionRequest"]["executionRequestId"] == stale["executionRequestId"]
+        assert context["supersededExecutionRequest"] is None
         with pytest.raises(ScoreDeliveryConflict, match="ACTIVE_OR_FAILED"):
             delivery.create_execution(command(delivery, promotion, principal), principal=principal)
 
@@ -1963,8 +1977,23 @@ def test_decision_stack_other_failure_then_context_release_recovers_and_rejects_
 
         with pytest.raises(ScoreDeliveryDenied, match="SITESCORE_REPLAY_PINNED_INPUT_CHANGED"):
             retry_stale()
-        assert delivery.execution_context(candidate_id, principal=principal)["activeExecutionRequest"] is None
-        fresh = delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+        # The page reads which held retry is dead, clears it, and after the user
+        # confirms submits a new request through the same score endpoint.
+        context = http_context()
+        assert context["activeExecutionRequest"] is None
+        superseded = context["supersededExecutionRequest"]
+        assert superseded["executionRequestId"] == stale["executionRequestId"]
+        assert {key: superseded[key] for key in ("status", "actualVersion", "jobVersion", "jobId")} == {
+            key: cancelled[key] for key in ("status", "actualVersion", "jobVersion", "jobId")}
+        submitted = http.post(path + "/score", headers=headers(), json={"actorRoleId": "platformAdmin",
+            "expectedReportId": context["reportId"], "expectedReportVersion": context["reportVersion"],
+            "expectedJobVersion": context["jobVersion"], "reason": "Sources re-released; new re-score confirmed"})
+        assert submitted.status_code == 202, submitted.text
+        fresh = submitted.json()["executionRequest"]
+        assert fresh["created"] is True and fresh["executionRequestId"] != stale["executionRequestId"]
+        after_submit = http_context()
+        assert after_submit["activeExecutionRequest"]["executionRequestId"] == fresh["executionRequestId"]
+        assert after_submit["supersededExecutionRequest"] is None
         with pytest.raises(JobFenceRejectedError, match="SITESCORE_EXECUTION_OWNER_REJECTED"):
             retry_stale()
         handle_score_execution(_claim(bundle, fresh["jobId"]), bundle, model_runtime=runtime, model_admission=authority)
@@ -2246,6 +2275,7 @@ def test_decision_stack_source_read_failure_retries_same_work_and_never_releases
         unreadable.write_text("{", encoding="utf-8")
         context = delivery.execution_context(candidate_id, principal=principal)
         assert context["activeExecutionRequest"]["executionRequestId"] == stale["executionRequestId"]
+        assert context["supersededExecutionRequest"] is None
         with pytest.raises(ScoreDeliveryConflict, match="ACTIVE_OR_FAILED"):
             delivery.create_execution(command(delivery, promotion, principal), principal=principal)
         retried = delivery.retry_execution(
