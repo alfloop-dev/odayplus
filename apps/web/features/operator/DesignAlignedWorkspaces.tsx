@@ -57,8 +57,6 @@ type DesignStoreOpsWorkspaceProps = {
   issues?: Issue[];
 };
 
-type StoreOpsLightDimension = keyof Store["lights"];
-
 type StoreOpsLightFilter = {
   dimension: StoreOpsLightDimension;
   status: StoreLightStatus;

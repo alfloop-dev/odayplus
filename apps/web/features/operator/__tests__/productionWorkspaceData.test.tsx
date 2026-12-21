@@ -1045,6 +1045,53 @@ describe("production workspace data contracts", () => {
       const issue: Issue = { ...ISSUE_FIXTURES[0], id: "SYNTHETIC-CONFIDENCE-CONTROL" };
       expect(getTrendPoints(issue, [missing, measured]).map((point) => point.value)).toEqual([null, 80]);
     });
+
+    it("preserves four-dimension metadata, keeps unknown slots unavailable, and classifies non-revenue forecastOps issues separately", async () => {
+      const store = {
+        ...canonicalStoreOpsPayload.stores[0],
+        lights: { demand: "green", operations: "yellow", staffing: null, margin: "red" },
+        riskScore: null,
+        healthAvailability: {
+          state: "degraded",
+          complete: false,
+          lights: {
+            demand: { ...slot(), dimension: "revenue", label: "營收", unit: "TWD", window: "7d_trailing" },
+            operations: { ...slot(), dimension: "equipment_downtime", label: "設備停機", unit: "ratio", window: "rolling_24h" },
+            staffing: { state: "unavailable", source: "forecastops.alerts.cs_topic", reasonCode: "MISSING_DATA", dimension: "cs_topic", label: "客服主題", unit: "ratio", window: "rolling_7d" },
+            margin: { ...slot(), dimension: "unit_cost", label: "費用單位量", unit: "TWD/unit", window: "rolling_7d" },
+          },
+          riskScore: missingSlot(),
+        },
+      };
+      const normalized = normalizeStoreOpsApiHealth({
+        ...canonicalStoreOpsPayload,
+        stores: [store],
+        issues: [{
+          ...canonicalStoreOpsPayload.issues[0],
+          source: "forecastOps",
+          sourceRef: { kind: "forecastops.alert", id: "cost-1", alertLevel: "red", dimension: "unit_cost", lightDimension: "margin" },
+        }],
+      }) as Record<string, any>;
+      expect(normalized.stores[0].lights).toEqual({ demand: "green", operations: "yellow", staffing: null, margin: "red" });
+      expect(normalized.stores[0].healthAvailability.lights.staffing).toMatchObject({
+        state: "unavailable",
+        reasonCode: "MISSING_DATA",
+        dimension: "cs_topic",
+        label: "客服主題",
+      });
+
+      mockCanonical(normalized);
+      render(<DesignStoreOpsWorkspace onOpenWorkflow={vi.fn()} />);
+      const detail = await screen.findByLabelText("LIVE-ISSUE-1 detail");
+      const strip = detail.querySelector('[class*="storeStrip"]')!;
+      expect(strip).toHaveTextContent("營收 綠燈");
+      expect(strip).toHaveTextContent("設備停機 黃燈");
+      expect(strip).toHaveTextContent("客服主題 資料不可用");
+      expect(strip).toHaveTextContent("費用單位量 紅燈");
+      const overview = screen.getByRole("region", { name: "全店四燈摘要" });
+      expect(within(overview).getByLabelText("成本異常 100%")).toBeInTheDocument();
+      expect(within(overview).getByLabelText("營收偏離 0%")).toBeInTheDocument();
+    });
   });
 
 });

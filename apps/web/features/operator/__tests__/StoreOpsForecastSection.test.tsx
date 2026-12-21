@@ -511,3 +511,57 @@ it("masks the saved advice immediately across current workspace owner A-B-A epoc
   expect(screen.getByText(/handoff-owner-a-fresh/)).toBeVisible();
   expect(evidenceReads).toBe(3);
 });
+
+describe("W28 four operational dimensions in Forecast client, view, and CSV", () => {
+  it.each([
+    ["revenue", "demand", "營收", "TWD", "sitescore_gap", "launch_local_promotion"],
+    ["unit_cost", "margin", "費用單位量", "TWD/unit", "unit_cost_deviation", "review_unit_cost_drivers"],
+    ["cs_topic", "staffing", "客服主題", "ratio", "cs_topic_spike", "triage_cs_topic_cluster"],
+    ["equipment_downtime", "operations", "設備停機", "ratio", "equipment_downtime_excess", "dispatch_equipment_maintenance"],
+  ] as const)("accepts %s across parser, quality guard, recommendation, UI, and CSV export", async (metric, light, label, unit, reasonCode, actionId) => {
+    const data = forecast();
+    data.targetMetric = metric;
+    data.dimension = {
+      key: metric, lightDimension: light, label, unit,
+      denominatorLabel: "test-denom", window: "rolling_7d",
+      operator: metric === "revenue" ? "<=" : ">=", source: metric === "revenue" ? "forecastops.alerts" : `forecastops.alerts.${metric}`,
+    };
+    data.dataStalenessDays = 1;
+    data.featureSnapshotTime = "2026-10-14T00:00:00+00:00";
+    data.qualityAtRun = { state: "recorded", reason: null, data: {
+      alertId: data.alertId, forecastOutputId: data.forecastOutputId, predictionRunId: data.predictionRunId,
+      policy: data.policy, evaluatedAt: data.scoredAt, featureSnapshotTime: data.featureSnapshotTime,
+      maxStalenessDays: 2, stalenessDays: 1, violated: false,
+      onViolation: "SUPPRESS_HIGH_CONFIDENCE", actualAlertLevel: "red",
+      thresholdAlertLevel: "red", alertReasonCode: reasonCode,
+    } };
+    data.alertAtRun = { state: "recorded", reason: null, data: {
+      alertId: data.alertId, level: "red", reasonCode, openedAt: data.scoredAt,
+    } };
+    data.recommendationAtAlert = { state: "recorded", reason: null, data: {
+      handoffId: "handoff-4d", alertId: data.alertId, forecastOutputId: data.forecastOutputId,
+      predictionRunId: data.predictionRunId, policy: data.policy, createdAt: data.scoredAt,
+      handoffStatus: "proposed", actionIds: [actionId],
+    } };
+    const value = { ...envelope(), forecast: { ...envelope().forecast, data } };
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    expect(parsed.state).toBe("ready");
+    if (parsed.state !== "ready") throw new Error("Expected dimension payload to parse");
+
+    const csv = visibleForecastCsv(parsed.forecast, STORE);
+    expect(csv).toContain('"target_metric","dimension_label","light_dimension","metric_unit","denominator_label","observation_window"');
+    expect(csv).toContain(`"${metric}","${label}","${light}","${unit}"`);
+
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    expect(await screen.findByTestId("forecast-quality-at-run")).toBeVisible();
+    expect(screen.getByText(new RegExp(`營運維度：${label}（${metric}）`))).toBeVisible();
+  });
+
+  it("still rejects an unsupported targetMetric", () => {
+    const value = envelope();
+    (value.forecast.data as Record<string, unknown>).targetMetric = "unsupported_metric";
+    expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
+  });
+});

@@ -459,8 +459,12 @@ def test_projects_stores_four_lights_and_issues_without_fixture_ids(document_sto
         "staffing": None,
         "margin": None,
     }
-    assert stores_by_id["store-a"]["lightSources"]["staffing"] is None
-    assert stores_by_id["store-a"]["lightSources"]["margin"] is None
+    assert stores_by_id["store-a"]["lightSources"] == {
+        "demand": "forecastops.alerts",
+        "operations": "forecastops.alerts.equipment_downtime",
+        "staffing": "forecastops.alerts.cs_topic",
+        "margin": "forecastops.alerts.unit_cost",
+    }
     assert stores_by_id["store-a"]["riskScore"] is None
     assert stores_by_id["store-b"]["lights"]["demand"] == "yellow"
     assert stores_by_id["store-b"]["lights"]["operations"] is None
@@ -1474,3 +1478,162 @@ def test_materialized_forecast_alert_uses_chinese_copy_without_raw_ids_or_policy
         for item in state["evidence"]:
             assert raw_token not in item["title"]
             assert raw_token not in item["summary"]
+
+
+def test_four_dimensions_route_independently_and_unknown_never_shows_green(
+    document_store: LivePostgresDocumentStore,
+) -> None:
+    from modules.forecastops.domain.forecasting import (
+        CustomerServiceTopicEvent,
+        EquipmentDowntimeEvent,
+        UnitCostEvent,
+        default_forecast_alert_policy,
+        evaluate_cs_topic_events,
+        evaluate_equipment_downtime_events,
+        evaluate_unit_cost_events,
+    )
+    from shared.governance import InMemoryDecisionPolicyRepository
+
+    policy_repo = InMemoryDecisionPolicyRepository([default_forecast_alert_policy(TENANT_ID)])
+    t1 = datetime(2026, 10, 15, 8, 0, tzinfo=UTC)
+    t2 = datetime(2026, 10, 16, 8, 0, tzinfo=UTC)
+    stores = [_store("store-4d", "四維整合測試店")]
+
+    cost_alert, cost_handoff = evaluate_unit_cost_events(
+        tenant_id=TENANT_ID,
+        store_id="store-4d",
+        events=[UnitCostEvent("uc-1", TENANT_ID, "store-4d", t1.date(), 1500.0, 100.0, 10.0, ("sim-uc-1",))],
+        as_of=t1,
+        policy_repository=policy_repo,
+    )
+    assert cost_handoff is not None
+    dispatched_cost_handoff = cost_handoff.execute(
+        actor="ops-lead",
+        intervention_id="INT-W28-COST-1",
+        now=t1,
+    )
+    assert dispatched_cost_handoff.status == "dispatched"
+    assert dispatched_cost_handoff.alert_id == cost_alert.alert_id
+    assert dispatched_cost_handoff.intervention_id == "INT-W28-COST-1"
+    cs_alert, _cs_handoff = evaluate_cs_topic_events(
+        tenant_id=TENANT_ID,
+        store_id="store-4d",
+        events=[CustomerServiceTopicEvent("cs-1", TENANT_ID, "store-4d", t1.date(), "refund", 7, 100, ("sim-cs-1",))],
+        as_of=t1,
+        policy_repository=policy_repo,
+    )
+    eq_unknown_alert, _eq_handoff = evaluate_equipment_downtime_events(
+        tenant_id=TENANT_ID,
+        store_id="store-4d",
+        events=[],
+        as_of=t1,
+        policy_repository=policy_repo,
+    )
+    rev_green = _alert(
+        "rev-green-t1",
+        "store-4d",
+        "green",
+        alert_reason_code="within_expected_band",
+        opened_at=t1,
+        evidence_json={"target_metric": "revenue", "operational_dimension": "revenue", "light_dimension": "demand"},
+    )
+    alerts = {
+        "store-4d": [
+            rev_green,
+            cost_alert.to_dict(),
+            cs_alert.to_dict(),
+            eq_unknown_alert.to_dict(),
+        ]
+    }
+
+    result = _materialize(document_store, stores=stores, alerts=alerts)
+    assert result.status == "written"
+    state = document_store.state()
+    store = state["stores"][0]
+    assert store["lights"] == {
+        "demand": "green",
+        "margin": "red",
+        "staffing": "yellow",
+        "operations": None,
+    }
+    assert store["healthAvailability"]["lights"]["operations"]["state"] == "unavailable"
+    assert store["healthAvailability"]["lights"]["operations"]["reasonCode"] == "MISSING_DATA"
+    assert store["healthAvailability"]["lights"]["margin"]["label"] == "費用單位量"
+    assert store["healthAvailability"]["lights"]["staffing"]["label"] == "客服主題"
+    assert store["healthAvailability"]["lights"]["demand"]["label"] == "營收"
+
+    # Only non-green, non-unknown actionable alerts create issues.
+    issues_by_id = {issue["id"]: issue for issue in state["issues"]}
+    assert set(issues_by_id) == {f"ISS-FC-{cost_alert.alert_id}", f"ISS-FC-{cs_alert.alert_id}"}
+    assert issues_by_id[f"ISS-FC-{cost_alert.alert_id}"]["sourceRef"]["lightDimension"] == "margin"
+    assert issues_by_id[f"ISS-FC-{cs_alert.alert_id}"]["sourceRef"]["lightDimension"] == "staffing"
+
+    # T2: Close the cost issue through the full lifecycle, recover cost to GREEN,
+    # and mark revenue as UNKNOWN (missing data). Re-materializing must NOT reopen
+    # or overwrite the closed cost issue, and must NOT keep revenue green.
+    svc = _service(document_store)
+    cost_issue_id = f"ISS-FC-{cost_alert.alert_id}"
+    for action, payload in (
+        ("triage", {"severity": "high"}),
+        ("assign", {"ownerRoleId": "opsLead", "ownerName": "營運主管"}),
+        ("actions", {"title": "檢視單位費用", "requiresApproval": False}),
+        ("field-report", {"summary": "已調整耗材與排程", "checklistStatus": "complete"}),
+        (
+            "outcome",
+            {
+                "outcome": "effective",
+                "impactSummary": "單位費用回到基準區間",
+                "evidenceSummary": "t2 模擬事件驗證恢復綠燈",
+                "closeIssue": True,
+            },
+        ),
+    ):
+        svc.transition_issue(
+            issue_id=cost_issue_id,
+            action_type=action,
+            payload=payload,
+            correlation_id=f"corr-w28-{action}",
+        )
+    assert svc.get_issue(cost_issue_id)["status"] == "closed"
+
+    cost_recovered, _ = evaluate_unit_cost_events(
+        tenant_id=TENANT_ID,
+        store_id="store-4d",
+        events=[UnitCostEvent("uc-2", TENANT_ID, "store-4d", t2.date(), 1000.0, 100.0, 10.0, ("sim-uc-2",))],
+        as_of=t2,
+        policy_repository=policy_repo,
+    )
+    rev_unknown = _alert(
+        "rev-unknown-t2",
+        "store-4d",
+        "unknown",
+        alert_reason_code="missing_data",
+        opened_at=t2,
+        evidence_json={
+            "target_metric": "revenue",
+            "operational_dimension": "revenue",
+            "light_dimension": "demand",
+            "observation_status": "unknown",
+            "unknown_reason": "missing_data",
+        },
+    )
+    closed_cost_alert = cost_alert.close_with_disposition(
+        disposition="TRUE_POSITIVE",
+        actor="ops-lead",
+        now=t2,
+    )
+    assert closed_cost_alert.status == "closed"
+    assert closed_cost_alert.disposition == "TRUE_POSITIVE"
+    alerts["store-4d"][1] = closed_cost_alert.to_dict()
+    alerts["store-4d"].extend([cost_recovered.to_dict(), rev_unknown])
+    remat = _materialize(document_store, stores=stores, alerts=alerts)
+    assert remat.status == "written"
+
+    after = document_store.state()
+    after_store = after["stores"][0]
+    assert after_store["lights"]["margin"] == "green"
+    assert after_store["lights"]["demand"] is None
+    assert after_store["healthAvailability"]["lights"]["demand"]["reasonCode"] == "MISSING_DATA"
+    after_issues = {issue["id"]: issue for issue in after["issues"]}
+    assert after_issues[cost_issue_id]["status"] == "closed"
+    assert set(after_issues) == {cost_issue_id, f"ISS-FC-{cs_alert.alert_id}"}

@@ -542,3 +542,270 @@ def test_forecast_job_fails_closed_with_named_422_when_policy_is_invalid() -> No
     assert body["detail"]["code"] == "FORECAST_ALERT_POLICY_ERROR"
     assert "cannot define GREEN" in body["detail"]["message"]
 
+
+# ---------------------------------------------------------------------------
+# W28: Four operational dimensions (revenue, unit_cost, cs_topic, equipment_downtime)
+# ---------------------------------------------------------------------------
+
+
+def _eval_dimension_case(dimension: str, scenario: str):
+    from datetime import timedelta
+
+    from modules.forecastops.domain.forecasting import (
+        CustomerServiceTopicEvent,
+        EquipmentDowntimeEvent,
+        UnitCostEvent,
+        evaluate_cs_topic_events,
+        evaluate_equipment_downtime_events,
+        evaluate_unit_cost_events,
+        forecast_stores,
+    )
+
+    policy_repo = _policy_repository()
+    as_of = datetime(2026, 10, 15, 10, 0, tzinfo=UTC)
+    store_id = f"store-w28-{dimension}-{scenario}"
+
+    if dimension == "revenue":
+        if scenario == "normal":
+            obs = (
+                StoreDayObservation(
+                    store_id=store_id,
+                    business_date=as_of.date(),
+                    actual_revenue=100_000.0,
+                    site_score_baseline_p50=100_000.0,
+                    source_snapshot_ids=("sim-rev-normal",),
+                ),
+            )
+        elif scenario == "abnormal":
+            obs = (
+                StoreDayObservation(
+                    store_id=store_id,
+                    business_date=as_of.date(),
+                    actual_revenue=60_000.0,
+                    site_score_baseline_p50=100_000.0,
+                    source_snapshot_ids=("sim-rev-abnormal",),
+                ),
+            )
+        elif scenario == "missing":
+            obs = ()
+        elif scenario == "zero_denominator":
+            obs = (
+                StoreDayObservation(
+                    store_id=store_id,
+                    business_date=as_of.date(),
+                    actual_revenue=50_000.0,
+                    site_score_baseline_p50=0.0,
+                    source_snapshot_ids=("sim-rev-zero",),
+                ),
+            )
+        elif scenario == "late":
+            obs = (
+                StoreDayObservation(
+                    store_id=store_id,
+                    business_date=as_of.date() - timedelta(days=5),
+                    actual_revenue=50_000.0,
+                    site_score_baseline_p50=100_000.0,
+                    source_snapshot_ids=("sim-rev-late",),
+                ),
+            )
+        elif scenario == "recovery":
+            obs = (
+                StoreDayObservation(
+                    store_id=store_id,
+                    business_date=as_of.date(),
+                    actual_revenue=98_000.0,
+                    site_score_baseline_p50=100_000.0,
+                    source_snapshot_ids=("sim-rev-recovery",),
+                ),
+            )
+        else:
+            raise ValueError(scenario)
+        outputs, alerts, handoffs = forecast_stores(
+            [
+                ForecastInput(
+                    tenant_id=TENANT_ID,
+                    store_id=store_id,
+                    observations=obs,
+                    prediction_origin_time=as_of,
+                    target_metric="revenue",
+                )
+            ],
+            scored_at=as_of,
+            policy_repository=policy_repo,
+        )
+        return outputs[0], alerts[0], (handoffs[0] if handoffs else None)
+
+    if dimension == "unit_cost":
+        events = {
+            "normal": [
+                UnitCostEvent("ev-uc-n1", TENANT_ID, store_id, as_of.date(), 1020.0, 100.0, 10.0, ("sim-uc-n1",))
+            ],
+            "abnormal": [
+                UnitCostEvent("ev-uc-a1", TENANT_ID, store_id, as_of.date(), 1450.0, 100.0, 10.0, ("sim-uc-a1",))
+            ],
+            "missing": [],
+            "zero_denominator": [
+                UnitCostEvent("ev-uc-z1", TENANT_ID, store_id, as_of.date(), 500.0, 0.0, 10.0, ("sim-uc-z1",))
+            ],
+            "late": [
+                UnitCostEvent("ev-uc-l1", TENANT_ID, store_id, as_of.date() - timedelta(days=4), 1450.0, 100.0, 10.0, ("sim-uc-l1",))
+            ],
+            "recovery": [
+                UnitCostEvent("ev-uc-r1", TENANT_ID, store_id, as_of.date(), 1010.0, 100.0, 10.0, ("sim-uc-r1",))
+            ],
+        }[scenario]
+        alert, handoff = evaluate_unit_cost_events(
+            tenant_id=TENANT_ID, store_id=store_id, events=events, as_of=as_of, policy_repository=policy_repo
+        )
+        return None, alert, handoff
+
+    if dimension == "cs_topic":
+        events = {
+            "normal": [
+                CustomerServiceTopicEvent("ev-cs-n1", TENANT_ID, store_id, as_of.date(), "refund", 1, 100, ("sim-cs-n1",))
+            ],
+            "abnormal": [
+                CustomerServiceTopicEvent("ev-cs-a1", TENANT_ID, store_id, as_of.date(), "machine_stuck", 12, 100, ("sim-cs-a1",))
+            ],
+            "missing": [],
+            "zero_denominator": [
+                CustomerServiceTopicEvent("ev-cs-z1", TENANT_ID, store_id, as_of.date(), "refund", 2, 0, ("sim-cs-z1",))
+            ],
+            "late": [
+                CustomerServiceTopicEvent("ev-cs-l1", TENANT_ID, store_id, as_of.date() - timedelta(days=4), "machine_stuck", 15, 100, ("sim-cs-l1",))
+            ],
+            "recovery": [
+                CustomerServiceTopicEvent("ev-cs-r1", TENANT_ID, store_id, as_of.date(), "refund", 1, 100, ("sim-cs-r1",))
+            ],
+        }[scenario]
+        alert, handoff = evaluate_cs_topic_events(
+            tenant_id=TENANT_ID, store_id=store_id, events=events, as_of=as_of, policy_repository=policy_repo
+        )
+        return None, alert, handoff
+
+    if dimension == "equipment_downtime":
+        events = {
+            "normal": [
+                EquipmentDowntimeEvent("ev-eq-n1", TENANT_ID, store_id, as_of.date(), "M-1", 10.0, 1000.0, fault_code=None, source_snapshot_ids=("sim-eq-n1",))
+            ],
+            "abnormal": [
+                EquipmentDowntimeEvent("ev-eq-a1", TENANT_ID, store_id, as_of.date(), "M-1", 250.0, 1000.0, fault_code="E-502", source_snapshot_ids=("sim-eq-a1",))
+            ],
+            "missing": [],
+            "zero_denominator": [
+                EquipmentDowntimeEvent("ev-eq-z1", TENANT_ID, store_id, as_of.date(), "M-1", 30.0, 0.0, fault_code="E-502", source_snapshot_ids=("sim-eq-z1",))
+            ],
+            "late": [
+                EquipmentDowntimeEvent("ev-eq-l1", TENANT_ID, store_id, as_of.date() - timedelta(days=3), "M-1", 250.0, 1000.0, fault_code="E-502", source_snapshot_ids=("sim-eq-l1",))
+            ],
+            "recovery": [
+                EquipmentDowntimeEvent("ev-eq-r1", TENANT_ID, store_id, as_of.date(), "M-1", 5.0, 1000.0, fault_code=None, source_snapshot_ids=("sim-eq-r1",))
+            ],
+        }[scenario]
+        alert, handoff = evaluate_equipment_downtime_events(
+            tenant_id=TENANT_ID, store_id=store_id, events=events, as_of=as_of, policy_repository=policy_repo
+        )
+        return None, alert, handoff
+
+    raise ValueError(dimension)
+
+
+@pytest.mark.parametrize(
+    "dimension,light,reason_code",
+    [
+        ("revenue", "demand", "sitescore_gap"),
+        ("unit_cost", "margin", "unit_cost_deviation"),
+        ("cs_topic", "staffing", "cs_topic_spike"),
+        ("equipment_downtime", "operations", "equipment_downtime_excess"),
+    ],
+)
+def test_four_operational_dimensions_cover_all_six_scenarios_independently(
+    dimension: str, light: str, reason_code: str
+) -> None:
+    _o_n, normal, h_normal = _eval_dimension_case(dimension, "normal")
+    assert normal.alert_level is AlertLevel.GREEN
+    assert normal.alert_reason_code == "within_expected_band"
+    assert normal.evidence_json["operational_dimension"] == dimension
+    assert normal.evidence_json["light_dimension"] == light
+    assert normal.evidence_json["observation_status"] == "observed"
+    assert h_normal is None
+
+    _o_a, abnormal, h_abnormal = _eval_dimension_case(dimension, "abnormal")
+    assert abnormal.alert_level is AlertLevel.RED
+    assert abnormal.alert_reason_code == reason_code
+    assert abnormal.evidence_json["operational_dimension"] == dimension
+    assert abnormal.evidence_json["light_dimension"] == light
+    assert abnormal.evidence_json["metric_definition"]["unit"]
+    assert abnormal.evidence_json["metric_definition"]["window"]
+    assert abnormal.evidence_json["source_snapshot_ids"]
+    assert h_abnormal is not None
+    assert h_abnormal.alert_id == abnormal.alert_id
+    if dimension != "revenue":
+        assert abnormal.evidence_json["data_provenance"] == "SIMULATED"
+        assert abnormal.evidence_json["model_trained"] is False
+        assert abnormal.evidence_json["source_event_ids"]
+        assert "91%" not in str(abnormal.evidence_json)
+
+    _o_m, missing, h_missing = _eval_dimension_case(dimension, "missing")
+    assert missing.alert_level is AlertLevel.UNKNOWN
+    assert missing.alert_reason_code == "missing_data"
+    assert missing.evidence_json["observation_status"] == "unknown"
+    assert h_missing is None
+
+    _o_z, zero_den, h_zero = _eval_dimension_case(dimension, "zero_denominator")
+    assert zero_den.alert_level is AlertLevel.UNKNOWN
+    assert zero_den.alert_reason_code == "zero_denominator"
+    assert zero_den.evidence_json["observation_status"] == "unknown"
+    assert h_zero is None
+
+    _o_l, late, h_late = _eval_dimension_case(dimension, "late")
+    assert late.alert_level is AlertLevel.ORANGE
+    assert late.alert_reason_code == "data_quality_stale"
+    assert late.evidence_json["data_quality_guard"]["violated"] is True
+    assert late.evidence_json["threshold_alert_level"] == "red"
+    assert h_late is not None
+
+    _o_r, recovery, h_recovery = _eval_dimension_case(dimension, "recovery")
+    assert recovery.alert_level is AlertLevel.GREEN
+    assert recovery.alert_reason_code == "within_expected_band"
+    assert h_recovery is None
+
+
+def test_dimension_event_producers_reject_cross_tenant_and_cross_store_events() -> None:
+    from modules.forecastops.domain.forecasting import (
+        CustomerServiceTopicEvent,
+        EquipmentDowntimeEvent,
+        UnitCostEvent,
+        evaluate_cs_topic_events,
+        evaluate_equipment_downtime_events,
+        evaluate_unit_cost_events,
+    )
+
+    policy_repo = _policy_repository()
+    as_of = datetime(2026, 10, 15, tzinfo=UTC)
+
+    with pytest.raises(ForecastOpsError, match="tenant"):
+        evaluate_unit_cost_events(
+            tenant_id=TENANT_ID,
+            store_id="store-1",
+            events=[UnitCostEvent("e1", "other-tenant", "store-1", as_of.date(), 100.0, 10.0, 10.0)],
+            as_of=as_of,
+            policy_repository=policy_repo,
+        )
+    with pytest.raises(ForecastOpsError, match="store"):
+        evaluate_cs_topic_events(
+            tenant_id=TENANT_ID,
+            store_id="store-1",
+            events=[CustomerServiceTopicEvent("e2", TENANT_ID, "other-store", as_of.date(), "refund", 1, 10)],
+            as_of=as_of,
+            policy_repository=policy_repo,
+        )
+    with pytest.raises(ForecastOpsError, match="store"):
+        evaluate_equipment_downtime_events(
+            tenant_id=TENANT_ID,
+            store_id="store-1",
+            events=[EquipmentDowntimeEvent("e3", TENANT_ID, "other-store", as_of.date(), "M-1", 10.0, 100.0)],
+            as_of=as_of,
+            policy_repository=policy_repo,
+        )
+

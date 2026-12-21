@@ -734,3 +734,69 @@ def test_later_policy_handoff_does_not_replace_old_selected_alert_recommendation
     assert "executedBy" not in saved and "approved" not in saved
     assert data["rootCause"]["state"] == "unavailable"
     _assert_read_only(case, before, calls)
+
+
+@pytest.mark.parametrize(
+    "metric,expected_light,expected_unit,expected_reason,expected_action",
+    [
+        ("unit_cost", "margin", "TWD/unit", "unit_cost_deviation", "review_unit_cost_drivers"),
+        ("cs_topic", "staffing", "ratio", "cs_topic_spike", "triage_cs_topic_cluster"),
+        ("equipment_downtime", "operations", "ratio", "equipment_downtime_excess", "dispatch_equipment_maintenance"),
+    ],
+)
+def test_non_revenue_operational_dimension_forecast_reads_with_shared_definition(
+    case, metric, expected_light, expected_unit, expected_reason, expected_action
+):
+    producer = ForecastOpsService(
+        repository=case.forecasts,
+        runtime_mode="poc",
+        engine=RegisteredEstimatorForecastEngine(SyntheticRecordedInference()),
+        policy_repository=InMemoryDecisionPolicyRepository([default_forecast_alert_policy(TENANT)]),
+    )
+    actual_val = 150.0 if metric == "unit_cost" else 25.0
+    baseline_val = 100.0
+    dim_input = ForecastInput(
+        store_id=STORE,
+        tenant_id=TENANT,
+        prediction_origin_time=ORIGIN,
+        target_metric=metric,
+        observations=tuple(
+            StoreDayObservation(
+                store_id=STORE,
+                business_date=(ORIGIN - timedelta(days=60 - index)).date(),
+                actual_revenue=actual_val,
+                site_score_baseline_p50=baseline_val,
+                data_quality_score=1.0,
+                source_snapshot_ids=(f"sim-{metric}-{index}",),
+            )
+            for index in range(60)
+        ),
+    )
+    produced = producer.forecast(
+        [dim_input],
+        prediction_run_id=f"engineering-{metric}-run",
+        scored_at=ORIGIN,
+    )
+    output, alert = produced.forecasts[0], produced.alerts[0]
+    assert alert.alert_reason_code == expected_reason
+    assert alert.evidence_json["light_dimension"] == expected_light
+    materialize_store_ops_state(
+        repository=DurableStoreOpsRepository(case.documents),
+        store_repository=case.stores,
+        forecastops_repository=case.forecasts,
+        tenant_id=TENANT,
+    )
+    response = _read(case, issue_id="ISS-FC-" + alert.alert_id)
+    assert response.status_code == 200, response.text
+    forecast = response.json()["forecast"]
+    assert forecast["status"] == "recorded"
+    data = forecast["data"]
+    assert data["targetMetric"] == metric
+    assert data["forecastOutputId"] == output.forecast_output_id
+    assert data["dimension"]["key"] == metric
+    assert data["dimension"]["lightDimension"] == expected_light
+    assert data["dimension"]["unit"] == expected_unit
+    assert data["qualityAtRun"]["state"] == "recorded"
+    assert data["qualityAtRun"]["data"]["alertReasonCode"] == expected_reason
+    assert data["recommendationAtAlert"]["state"] == "recorded"
+    assert expected_action in data["recommendationAtAlert"]["data"]["actionIds"]
