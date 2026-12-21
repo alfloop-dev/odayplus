@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-import math
-import numbers
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field, fields, is_dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from decimal import Decimal
 from enum import StrEnum
-from fractions import Fraction
 from threading import RLock
 from typing import Any, Protocol, runtime_checkable
 
@@ -23,6 +19,7 @@ from models.shared_ml import (
     ModelRegistryError,
     ModelVersion,
 )
+from models.shared_ml.backtest import _same_backtest_value
 from models.shared_ml.validation import ValidationRun
 from modules.learninghub.domain import (
     BacktestReceipt,
@@ -161,84 +158,14 @@ def assert_validation_run_binding(
         )
 
 
-def _is_bool_value(value: Any) -> bool:
-    if isinstance(value, bool):
-        return True
-    return type(value).__module__ == "numpy" and type(value).__name__ in {"bool", "bool_"}
-
-
-def _exact_real(value: Any) -> Any:
-    if isinstance(value, numbers.Integral):
-        return int(value)
-    if isinstance(value, float):
-        return float(value)
-    if isinstance(value, (Decimal, Fraction)):
-        return value
-    try:
-        return Fraction(*value.as_integer_ratio())
-    except OverflowError:
-        return math.inf if value > 0 else -math.inf
-    except ValueError:
-        return math.nan
-
-
-def _same_number(left: Any, right: Any) -> bool:
-    if not all(isinstance(value, (numbers.Real, Decimal)) for value in (left, right)):
-        return _same_number(left.real, right.real) and _same_number(left.imag, right.imag)
-    left, right = _exact_real(left), _exact_real(right)
-    left_nan, right_nan = (
-        value.is_nan() if isinstance(value, Decimal) else value != value
-        for value in (left, right)
-    )
-    if left_nan or right_nan:
-        return left_nan and right_nan
-    return left == right
-
-
-def _same_validation_value(left: Any, right: Any) -> bool:
-    if _is_bool_value(left) or _is_bool_value(right):
-        return _is_bool_value(left) and _is_bool_value(right) and bool(left) == bool(right)
-    if isinstance(left, numbers.Number) and isinstance(right, numbers.Number):
-        return _same_number(left, right)
-    if is_dataclass(left) and not isinstance(left, type):
-        return type(left) is type(right) and all(
-            _same_validation_value(getattr(left, f.name), getattr(right, f.name))
-            for f in fields(left)
-        )
-    if isinstance(left, Mapping):
-        return (
-            isinstance(right, Mapping)
-            and left.keys() == right.keys()
-            and all(_same_validation_value(left[key], right[key]) for key in left)
-        )
-    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
-        return len(left) == len(right) and all(
-            _same_validation_value(a, b) for a, b in zip(left, right, strict=True)
-        )
-    return bool(left == right)
-
-
 def validation_runs_match(left: ValidationRun, right: ValidationRun) -> bool:
-    """Compare all ValidationRun fields exactly (handling NaN and list/tuple normalization)."""
+    """Compare every ValidationRun field with the shared evidence value rules.
 
-    return all(
-        _same_validation_value(getattr(left, name), getattr(right, name))
-        for name in (
-            "validation_run_id",
-            "model_name",
-            "model_version",
-            "dataset_snapshot_id",
-            "status",
-            "metrics",
-            "baseline_metrics",
-            "thresholds",
-            "segment_metrics",
-            "calibration_summary",
-            "failed_rules",
-            "created_at",
-            "decision_policy_version_id",
-        )
-    )
+    Backtest receipts and validation runs keep separate identity rules, but one
+    definition decides when two recorded values are the same evidence.
+    """
+
+    return _same_backtest_value(left, right)
 
 
 @runtime_checkable
