@@ -39,7 +39,7 @@ export {
   validateQuery,
   validateSelection,
 } from "./geocoderPolicy";
-export { buildRejectionAuditEvent, buildSelectionAuditEvent } from "./geocoderAudit";
+export { buildRejectionAuditEvent, buildSelectionAuditEvent, geocodeAdoptionIdentity } from "./geocoderAudit";
 export type {
   CandidateAssessment,
   GeocodeAddressChangeKind,

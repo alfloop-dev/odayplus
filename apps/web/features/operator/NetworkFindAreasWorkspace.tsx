@@ -66,6 +66,7 @@ import { FindAreasPanel, type PersistedGeocodeCandidateView } from "./network/Fi
 import {
   CANONICAL_GEOCODE_SEARCH_PATH,
   adoptGeocodeCandidate,
+  geocodeAdoptionIdentity,
   newGeocodeAdoptIdempotencyKey,
   searchAddress,
   type CandidateAssessment,
@@ -1178,6 +1179,10 @@ export function NetworkFindAreasWorkspace({
   const [geocodeRejectionReceipt, setGeocodeRejectionReceipt] = useState<GeocodeProvenanceRecord | null>(null);
   const [selectedFindAreasCandidateId, setSelectedFindAreasCandidateId] = useState<string | null>(null);
   const geocodeAttemptRef = useRef<{ contextKey: string; fingerprint: string; key: string } | null>(null);
+  // The adoption saved in this context. Its key is cleared on success, so a
+  // repeat confirm would mint a new key and a second candidate; refuse it.
+  const geocodeAdoptedRef = useRef<{ contextKey: string; identity: string } | null>(null);
+  const [geocodeAdoptedIdentity, setGeocodeAdoptedIdentity] = useState<string | null>(null);
   useEffect(() => {
     if (geocodeStateContextKey !== navigationContextKey) {
       setGeocodeStateContextKey(navigationContextKey);
@@ -1186,6 +1191,8 @@ export function NetworkFindAreasWorkspace({
       setGeocodeRejectionReceipt(null);
       setSelectedFindAreasCandidateId(null);
       geocodeAttemptRef.current = null;
+      geocodeAdoptedRef.current = null;
+      setGeocodeAdoptedIdentity(null);
     }
   }, [geocodeStateContextKey, navigationContextKey]);
   const geocodeContextChanged = geocodeStateContextKey !== navigationContextKey;
@@ -2278,6 +2285,14 @@ export function NetworkFindAreasWorkspace({
   const persistGeocodeAudit = useCallback(async (audit: GeocodeAuditEvent) => {
     const capturedContextKey = navigationContext.current.key;
     const heatZoneId = selectedZone?.id ?? (effectiveSelectedId || null);
+    const adoptionIdentity = audit.selected
+      ? geocodeAdoptionIdentity({ ...audit.selected, addressRaw: audit.addressRaw })
+      : null;
+    if (
+      adoptionIdentity
+      && geocodeAdoptedRef.current?.contextKey === capturedContextKey
+      && geocodeAdoptedRef.current.identity === adoptionIdentity
+    ) return;
     const fingerprint = JSON.stringify([
       audit.action,
       audit.addressRaw,
@@ -2319,6 +2334,10 @@ export function NetworkFindAreasWorkspace({
     }
 
     geocodeAttemptRef.current = null;
+    if (adoptionIdentity && result.value.status === "adopted") {
+      geocodeAdoptedRef.current = { contextKey: capturedContextKey, identity: adoptionIdentity };
+      setGeocodeAdoptedIdentity(adoptionIdentity);
+    }
     if (result.value.status === "rejected") {
       setGeocodeRejectionReceipt(result.value.geocodeReceipt);
       setGeocodeSubmitting(false);
@@ -3081,6 +3100,7 @@ export function NetworkFindAreasWorkspace({
             geocoderSearchImpl={handleGeocoderSearch}
             geocodePersistError={geocodeContextChanged ? null : geocodePersistError}
             geocodeSubmitting={geocodeContextChanged ? false : geocodeSubmitting}
+            geocodeAdoptedIdentity={geocodeContextChanged ? null : geocodeAdoptedIdentity}
             persistedGeocodeCandidates={persistedGeocodeCandidates}
             persistedRejectionReceipt={geocodeContextChanged ? null : geocodeRejectionReceipt}
             selectedCandidateId={

@@ -318,6 +318,112 @@ describe("Find Areas geocoder wiring (W11 / UX-SCR-EXP-001)", () => {
     expect(adoptKeys[1]).toBe(adoptKeys[0]);
   });
 
+  it("re-sends a byte-identical adoption body after a lost response, without per-attempt timestamps", async () => {
+    const adoptBodies: string[] = [];
+    const adoptKeys: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes(CANONICAL_GEOCODE_SEARCH_PATH)) {
+        return Response.json({
+          results: [{
+            latitude: 25.036, longitude: 121.45, confidence: 0.96, precision: "rooftop",
+            provider_id: "geocode.primary_api", provider_request_id: "req-lost-1",
+            formatted_address: "新北市新莊區興德路100號",
+          }],
+          request_id: "req-lost-1",
+          observed_at: "2026-12-21T00:00:00Z",
+        });
+      }
+      if (url.includes(CANONICAL_GEOCODE_ADOPT_PATH)) {
+        adoptBodies.push(String(init?.body));
+        adoptKeys.push(new Headers(init?.headers).get("Idempotency-Key") ?? "");
+        // The server saved it, but the response never reached the browser.
+        throw new TypeError("Failed to fetch");
+      }
+      if (url.includes("/api/v1/operator/network-listings")) return Response.json(makeSnapshot([]));
+      return Response.json({}, { status: 404 });
+    });
+
+    renderFindAreas("expansion-manager", fetchMock as unknown as typeof fetch);
+    fireEvent.change(screen.getByTestId("geocoder-query-input"), { target: { value: "新北市新莊區興德路100號" } });
+    fireEvent.click(screen.getByTestId("geocoder-search-button"));
+    await waitFor(() => expect(screen.getByTestId("geocoder-select-0")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("geocoder-select-0"));
+    fireEvent.click(screen.getByTestId("geocoder-confirm"));
+    await waitFor(() => expect(screen.getByTestId("geocoder-persist-error")).toBeInTheDocument());
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    fireEvent.click(screen.getByTestId("geocoder-confirm"));
+    await waitFor(() => expect(adoptBodies).toHaveLength(2));
+
+    expect(adoptKeys[1]).toBe(adoptKeys[0]);
+    expect(adoptBodies[1]).toBe(adoptBodies[0]);
+    expect(JSON.parse(adoptBodies[0]).selected).not.toHaveProperty("observedAt");
+  });
+
+  it("disables a repeated confirmation once the adoption is saved", async () => {
+    let persistedCandidates: Record<string, unknown>[] = [];
+    let adoptCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes(CANONICAL_GEOCODE_SEARCH_PATH)) {
+        return Response.json({
+          results: [{
+            latitude: 25.036, longitude: 121.45, confidence: 0.96, precision: "rooftop",
+            provider_id: "geocode.primary_api", provider_request_id: "req-once-1",
+            formatted_address: "新北市新莊區興德路100號",
+          }],
+          request_id: "req-once-1",
+          observed_at: "2026-12-21T00:00:00Z",
+        });
+      }
+      if (url.includes(CANONICAL_GEOCODE_ADOPT_PATH)) {
+        adoptCalls += 1;
+        const body = JSON.parse(String(init?.body));
+        const provenance = {
+          action: body.action, addressRaw: body.addressRaw,
+          formattedAddress: body.selected.formattedAddress, provider: body.selected.provider,
+          providerRequestId: body.selected.providerRequestId, precision: body.selected.precision,
+          confidence: body.selected.confidence, observedAt: "2026-12-21T00:00:00Z",
+          adoptedAt: "2026-12-21T00:01:00Z", adoptedBy: "user-1", actorRoleId: "expansion-manager",
+          flags: [], requirement: "auto_selectable", reviewReason: null, reviewAcknowledged: false,
+          riskSummary: body.riskSummary, correlationId: "corr-once", version: 1, manualOverride: false,
+        };
+        persistedCandidates = [{
+          id: `CS-GEO-00${adoptCalls}`, listingId: `L-GEO-00${adoptCalls}`, heatZoneId: "HZ-01",
+          title: "新北市新莊區興德路100號", address: "新北市新莊區興德路100號", status: "missingdata",
+          score: null, recommendation: null, modelVersion: null, datasetSnapshotId: null,
+          missingData: ["HARD_RULE_UNMEASURED"], latitude: 25.036, longitude: 121.45,
+          geocodeConfidence: 0.96, geocodePrecision: "rooftop", geocodeVersion: 1,
+          geocodeProvenance: provenance,
+        }];
+        return Response.json({
+          status: "adopted", created: true, candidate: persistedCandidates[0],
+          listing: { id: `L-GEO-00${adoptCalls}` }, geocodeReceipt: provenance, version: 1,
+          auditEvent: { id: "AUD-1" }, correlationId: "corr-once", replayed: false,
+        });
+      }
+      if (url.includes("/api/v1/operator/network-listings")) return Response.json(makeSnapshot(persistedCandidates));
+      return Response.json({}, { status: 404 });
+    });
+
+    renderFindAreas("expansion-manager", fetchMock as unknown as typeof fetch);
+    fireEvent.change(screen.getByTestId("geocoder-query-input"), { target: { value: "新北市新莊區興德路100號" } });
+    fireEvent.click(screen.getByTestId("geocoder-search-button"));
+    await waitFor(() => expect(screen.getByTestId("geocoder-select-0")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("geocoder-select-0"));
+    fireEvent.click(screen.getByTestId("geocoder-confirm"));
+    await waitFor(() => expect(screen.getByTestId("find-areas-geocode-receipt")).toHaveTextContent("CS-GEO-001"));
+
+    const again = screen.queryByTestId("geocoder-confirm");
+    if (again) {
+      expect(again).toBeDisabled();
+      fireEvent.click(again);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(adoptCalls).toBe(1);
+    expect(screen.getByTestId("find-areas-geocode-receipt")).toHaveTextContent("CS-GEO-001");
+  });
+
   it("blocks duplicate billable lookup for unchanged normalized address (#1418) and allows modified address", async () => {
     const searchCalls: string[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

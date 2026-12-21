@@ -34,7 +34,7 @@ import {
   validateQuery,
   validateSelection,
 } from "./geocoderPolicy";
-import { buildRejectionAuditEvent, buildSelectionAuditEvent } from "./geocoderAudit";
+import { buildRejectionAuditEvent, buildSelectionAuditEvent, geocodeAdoptionIdentity } from "./geocoderAudit";
 import type {
   CandidateAssessment,
   GeocodeAuditEvent,
@@ -68,6 +68,8 @@ export type GeocoderSearchPanelProps = {
   persistError?: GeocoderApiError | null;
   /** Optional callback invoked when the operator cancels their selection. */
   onCancelSelection?: () => void;
+  /** geocodeAdoptionIdentity() of the adoption already saved in this context. */
+  adoptedIdentity?: string | null;
 };
 
 const NO_PERMISSION_NOTE = "你的角色不可使用地址定位搜尋，請改由展店角色操作。";
@@ -85,6 +87,7 @@ export function GeocoderSearchPanel({
   submitting = false,
   persistError = null,
   onCancelSelection,
+  adoptedIdentity = null,
 }: GeocoderSearchPanelProps) {
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
@@ -123,6 +126,10 @@ export function GeocoderSearchPanel({
     [assessments, selectedId],
   );
   const needsReview = selectedAssessment ? requiresExplicitReview(selectedAssessment) : false;
+  // A saved adoption cannot be confirmed again; a repeat would be a new write.
+  const alreadyAdopted = Boolean(
+    selected && adoptedIdentity && geocodeAdoptionIdentity(selected) === adoptedIdentity,
+  );
   const riskSummary = selectedAssessment ? riskSummaryFor(selectedAssessment) : "";
 
   const resetSelection = useCallback(() => {
@@ -181,7 +188,7 @@ export function GeocoderSearchPanel({
   }, [busy, canSearch, configured, error, persistedAddress, query, resetSelection, result, searchImpl, submitting]);
 
   const handleConfirm = useCallback(() => {
-    if (!selected || !selectedAssessment || !canSelect) return;
+    if (!selected || !selectedAssessment || !canSelect || alreadyAdopted) return;
     const gate = validateSelection(selectedAssessment, { reviewAcknowledged, reviewReason });
     if (!gate.ok) {
       setLocalError(gate.message);
@@ -201,6 +208,7 @@ export function GeocoderSearchPanel({
     onSelect({ candidate: selected, assessment: selectedAssessment, audit });
   }, [
     actorRoleId,
+    alreadyAdopted,
     canSelect,
     onAudit,
     onSelect,
@@ -445,11 +453,11 @@ export function GeocoderSearchPanel({
             <button
               className={styles.primaryButton}
               data-testid="geocoder-confirm"
-              disabled={!canSelect || submitting}
+              disabled={!canSelect || submitting || alreadyAdopted}
               onClick={handleConfirm}
               type="button"
             >
-              {submitting ? "保存中…" : needsReview ? "確認覆核並採用座標" : "採用此座標"}
+              {submitting ? "保存中…" : alreadyAdopted ? "已採用此座標" : needsReview ? "確認覆核並採用座標" : "採用此座標"}
             </button>
             <button
               className={styles.secondaryButton}

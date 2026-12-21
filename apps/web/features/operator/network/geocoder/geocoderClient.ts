@@ -209,11 +209,9 @@ export async function searchAddress(
 
   const isCanonicalPath = url === CANONICAL_GEOCODE_SEARCH_PATH || url.endsWith(CANONICAL_GEOCODE_SEARCH_PATH);
   const bodyPayload: Record<string, unknown> = { address: query };
-  if (isCanonicalPath) {
-    if (deps.addressChangeKind) bodyPayload.addressChangeKind = deps.addressChangeKind;
-    if (deps.previousAddress) bodyPayload.previousAddress = deps.previousAddress;
-    if (deps.heatZoneId) bodyPayload.heatZoneId = deps.heatZoneId;
-  }
+  // The change kind and previous address only drive the local pre-check above.
+  // The server decides #1418 from the tenant's canonical saved addresses.
+  if (isCanonicalPath && deps.heatZoneId) bodyPayload.heatZoneId = deps.heatZoneId;
 
   try {
     const response = await fetchImpl(url, {
@@ -348,7 +346,6 @@ export async function adoptGeocodeCandidate(
           provider: audit.selected.provider,
           providerRequestId: audit.selected.providerRequestId,
           formattedAddress: audit.selected.formattedAddress,
-          observedAt: audit.occurredAt,
         }
       : null,
     flags: audit.flags,

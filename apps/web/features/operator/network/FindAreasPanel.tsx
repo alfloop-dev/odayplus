@@ -96,6 +96,8 @@ export type FindAreasPanelProps = {
   geocoderConfigured?: boolean;
   geocodeSubmitting?: boolean;
   geocodePersistError?: GeocoderApiError | null;
+  /** Identity of the adoption already saved in this context; disables a repeat confirm. */
+  geocodeAdoptedIdentity?: string | null;
   persistedGeocodeCandidates?: ReadonlyArray<PersistedGeocodeCandidateView>;
   persistedRejectionReceipt?: GeocodeProvenanceRecord | null;
   selectedCandidateId?: string | null;
@@ -136,6 +138,7 @@ export function FindAreasPanel({
   geocoderConfigured,
   geocodeSubmitting = false,
   geocodePersistError = null,
+  geocodeAdoptedIdentity = null,
   persistedGeocodeCandidates = [],
   persistedRejectionReceipt = null,
   selectedCandidateId = null,
@@ -366,6 +369,7 @@ export function FindAreasPanel({
               onAdoptGeocode?.(selection);
             }}
             persistError={geocodePersistError}
+            adoptedIdentity={geocodeAdoptedIdentity}
             persistedAddress={activePersistedGeocode?.address ?? null}
             searchImpl={geocoderSearchImpl}
             submitting={geocodeSubmitting}
