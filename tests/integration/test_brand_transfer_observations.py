@@ -1182,8 +1182,9 @@ def test_production_model_path_consumes_brand_transfer_counterfactually(
         ]
 
         # 1. Existing v2 model runtime stub (does not natively include brand_transfer_ratio):
-        #    production model rows still carry validated brand_transfer_* fields, and
-        #    production report revenue/payback reflect eligible transfer monotonically.
+        #    production model rows still carry validated brand_transfer_* fields,
+        #    production report revenue reflects eligible transfer monotonically, and
+        #    production economics fail closed without emgi.site-market-context.v1 / ODAY_G2 config.
         v2_stub = _OfflineSiteScoreRuntimeStub(now=now, native_brand_transfer=False)
         prod_result = SiteScoreScoringWorker(
             repository=bundle.sitescore_repository,
@@ -1215,11 +1216,16 @@ def test_production_model_path_consumes_brand_transfer_counterfactually(
             == by_id["PROD-STALE"].m12.p50
             == by_id["PROD-ABSENT"].m12.p50
         )
-        assert (
-            by_id["PROD-HIGH"].payback_p50_months
-            < by_id["PROD-MOD"].payback_p50_months
-            < by_id["PROD-ZERO"].payback_p50_months
-        )
+        assert by_id["PROD-ZERO"].confidence > by_id["PROD-ABSENT"].confidence
+        assert by_id["PROD-ZERO"].confidence > by_id["PROD-STALE"].confidence
+        for site_id in ("PROD-HIGH", "PROD-MOD", "PROD-ZERO", "PROD-STALE", "PROD-ABSENT"):
+            report = by_id[site_id]
+            assert report.payback_period is None
+            assert report.payback_p50_months is None
+            assert report.has_financial_result is False
+            assert report.economics_assessment is not None
+            assert report.economics_assessment["status"] == "unavailable"
+            assert "financial_inputs_unavailable" in report.warnings
 
         # 2. Model stub declaring native brand_transfer_ratio consumption does not double-count.
         native_stub = _OfflineSiteScoreRuntimeStub(now=now, native_brand_transfer=True)
