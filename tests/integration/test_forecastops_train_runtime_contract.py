@@ -41,11 +41,8 @@ from pipelines.features import FeaturePipelineRunner
 from pipelines.training import TrainingPipelineRunner
 from product_ops.modeling.contracts import MODEL_SPECS, DataBounds
 from product_ops.modeling.forecast_training import (
-    HISTORICAL_CORRECTION_EXCLUSION_REASON,
     ForecastHorizonContractError,
-    HistoricalCorrectionPolicy,
     expand_forecast_horizon_rows,
-    expand_forecast_horizon_samples,
 )
 from product_ops.modeling.release import prepare_model_rows
 from product_ops.modeling.storage import LoadedModelReadyRows, ModelReadyDataError
@@ -388,108 +385,6 @@ def test_forecast_horizon_rejects_future_features_and_immature_horizon_labels() 
         match="horizon label maturity cannot precede prediction origin",
     ):
         expand_forecast_horizon_rows(premature_labels)
-
-
-def test_forecast_horizon_mid_series_historical_correction_excludes_affected_origins_and_keeps_healthy() -> None:
-    corrected_store = _forecast_daily_rows(
-        days=210,
-        tenant_id="tenant-live-001",
-        store_id="store-corrected",
-        source_prefix="corr",
-    )
-    healthy_store = _forecast_daily_rows(
-        days=210,
-        tenant_id="tenant-live-001",
-        store_id="store-healthy",
-        source_prefix="healthy",
-    )
-    # Simulate a mid-series historical order correction on day 60 at T_corr.
-    # Only day 60's label_maturity_time and the 29 origins (days 60..88) whose
-    # 28-day prior feature window contains day 60 advance to T_corr.
-    t_corr = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
-    corrected_store[60]["label_maturity_time"] = t_corr
-    for idx in range(60, 89):
-        corrected_store[idx]["feature_snapshot_time"] = t_corr
-        corrected_store[idx]["prediction_origin_time"] = t_corr + timedelta(microseconds=1)
-    combined = [*corrected_store, *healthy_store]
-
-    result = expand_forecast_horizon_samples(combined)
-    assert result.policy is HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
-    assert len(result.excluded_samples) > 0
-    affected_dates = {
-        corrected_store[idx]["date"] for idx in range(60, 89)
-    }
-    assert all(s.store_id == "store-corrected" for s in result.excluded_samples)
-    assert all(s.origin_date in affected_dates for s in result.excluded_samples)
-    assert all(
-        s.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON
-        for s in result.excluded_samples
-    )
-    # Every admitted sample strictly obeys PIT maturity and preserves healthy origins.
-    assert all(
-        row["feature_snapshot_time"] < row["prediction_origin_time"] <= row["label_maturity_time"]
-        for row in result.rows
-    )
-    admitted_corrected_dates = {
-        row["date"] for row in result.rows if row["store_id"] == "store-corrected"
-    }
-    assert corrected_store[59]["date"] in admitted_corrected_dates
-    assert corrected_store[89]["date"] in admitted_corrected_dates
-    assert all(row["date"] not in affected_dates for row in result.rows if row["store_id"] == "store-corrected")
-    admitted_healthy = [row for row in result.rows if row["store_id"] == "store-healthy"]
-    expected_healthy = expand_forecast_horizon_rows(healthy_store)
-    assert len(admitted_healthy) == len(expected_healthy)
-
-    # Summary exposes affected entities and explicit exclusion counts.
-    summary = result.summary()
-    assert summary["policy"] == HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS.value
-    assert summary["excluded_count"] == len(result.excluded_samples)
-    assert summary["affected_stores"] == ["store-corrected"]
-    assert summary["exclusion_reason_counts"] == {
-        HISTORICAL_CORRECTION_EXCLUSION_REASON: len(result.excluded_samples)
-    }
-
-    # FAIL_BATCH policy refuses the batch explicitly.
-    with pytest.raises(
-        ForecastHorizonContractError,
-        match="horizon label maturity cannot precede prediction origin",
-    ):
-        expand_forecast_horizon_samples(
-            combined,
-            historical_correction_policy=HistoricalCorrectionPolicy.FAIL_BATCH,
-        )
-
-    # A genuinely premature label (before calendar horizon end) still fails closed.
-    premature = _forecast_daily_rows(days=210, store_id="store-premature")
-    premature_time = datetime.combine(premature[5]["date"], datetime.min.time(), tzinfo=UTC)
-    premature[0]["feature_snapshot_time"] = premature_time
-    premature[0]["prediction_origin_time"] = premature_time + timedelta(microseconds=1)
-    for idx in range(28):
-        premature[idx]["label_maturity_time"] = premature_time - timedelta(seconds=1)
-    with pytest.raises(
-        ForecastHorizonContractError,
-        match="horizon label maturity cannot precede prediction origin",
-    ):
-        expand_forecast_horizon_samples([*premature, *healthy_store])
-
-    # prepare_model_rows inherits the single policy and still enforces as_of_time maturity.
-    spec = MODEL_SPECS["forecastops"]
-    max_maturity = max(row["label_maturity_time"] for row in result.rows)
-    loaded = LoadedModelReadyRows(
-        rows=tuple(combined),
-        relation=spec.relation,
-        bounds=DataBounds(
-            datetime(2026, 1, 1, tzinfo=UTC),
-            datetime(2026, 10, 1, tzinfo=UTC),
-            10_000,
-        ),
-        query_sha256="c" * 64,
-        as_of_time=max_maturity,
-    )
-    prepared = prepare_model_rows(spec, loaded)
-    assert len(prepared) == len(result.rows)
-    with pytest.raises(ModelReadyDataError, match="label is not mature at training as_of_time"):
-        prepare_model_rows(spec, replace(loaded, as_of_time=max_maturity - timedelta(seconds=1)))
 
 
 def test_forecast_horizon_enforces_tenant_and_store_isolation() -> None:

@@ -203,17 +203,23 @@ def test_same_version_financial_readback_across_economics_repository_avm_netplan
     assert candidate.admission is CandidateAdmission.ADMITTED
     assert build_scenario_options(candidate_sites=netplan_doc.candidate_site_inputs())
 
-    expected_basis = persisted_economics.metadata["financial_basis"]
-    evidence_dict = candidate.evidence.to_dict()
-    assert evidence_dict["financial_basis"]["as_of"] == expected_basis["as_of"] == as_of
-    assert evidence_dict["financial_basis"]["currency"] == expected_basis["currency"] == "TWD"
-    assert evidence_dict["financial_basis"]["period_grain"] == "month"
-    assert evidence_dict["financial_basis"]["period_key"] == "2026-12"
-    assert evidence_dict["financial_basis"]["horizon_months"] == expected_basis["horizon_months"]
-    assert evidence_dict["financial_basis"]["assumption_version"] == expected_basis["assumption_version"]
-    assert evidence_dict["financial_basis"]["assumptions_sha256"] == expected_basis["assumptions_sha256"]
-    assert evidence_dict["financial_basis"]["source_version"] == expected_basis["source_version"] == "sim-unified-v1"
-    assert evidence_dict["market_context_sha256"] == persisted_economics.source_market_context_sha256
+    from modules.netplan.integrations.emgi import compute_economics_assumptions_sha256
+
+    expected_basis = candidate.evidence.to_dict()["financial_basis"]
+    assert expected_basis["as_of"] == as_of
+    assert expected_basis["currency"] == "TWD"
+    assert expected_basis["period_unit"] == "month"
+    assert expected_basis["period_grain"] == "month"
+    assert expected_basis["period_key"] == "2026-12"
+    assert expected_basis["horizon_months"] == persisted_economics.horizon_months
+    assert expected_basis["lease_term_months"] == persisted_economics.assumptions.lease_term_months
+    assert expected_basis["source_version"] == "sim-unified-v1"
+    assert expected_basis["valuation_perspective"] == "greenfield_cashflow_dcf_tax_shield"
+    assert expected_basis["depreciation_semantics"] == "straight_line_tax_shield_over_useful_life"
+    assert expected_basis["assumptions_sha256"] == compute_economics_assumptions_sha256(
+        persisted_economics, currency="TWD"
+    )
+    assert candidate.evidence.market_context_sha256 == persisted_economics.source_market_context_sha256
 
     opsboard = OpsBoardEmgiApprovalService()
     packet = opsboard.open_review(
@@ -222,31 +228,60 @@ def test_same_version_financial_readback_across_economics_repository_avm_netplan
     )
     bundle = opsboard.evidence_bundle(packet.packet_id)
     assert bundle["document_digest"] == netplan_doc.digest
-    assert bundle["candidate_evidence"][SITE_ID]["financial_basis"] == evidence_dict["financial_basis"]
+    assert bundle["candidate_evidence"][SITE_ID]["financial_basis"] == expected_basis
 
-    # Changing an assumption changes assumptions_sha256 and document_digest so old approval cannot apply.
+    # Changing assumptions changes assumptions_sha256 and document_digest so old approval cannot apply.
+    # Also exercise boundary cases: revenue decline, cost increase, lease expiry (60m), early exit (36m),
+    # and negative cash flow / unsolvable IRR.
     monkeypatch.undo()
-    mutated_economics = econ_service.evaluate_site_market_context(
+    rev_down = econ_service.evaluate_site_market_context(
         market_context=context,
         tenant_id=TENANT_ID,
-        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=45_000.0),
+        overrides=SimulationOverrides(demand_multiplier=0.75, monthly_rent=40_000.0),
     )
+    cost_up = econ_service.evaluate_site_market_context(
+        market_context=context,
+        tenant_id=TENANT_ID,
+        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=45_000.0, insurance_annual_cost=45_000.0),
+    )
+    early_exit = econ_service.evaluate_site_market_context(
+        market_context=context,
+        tenant_id=TENANT_ID,
+        horizon_months=36,
+        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0, lease_term_months=36),
+    )
+    negative_cf = econ_service.evaluate_site_market_context(
+        market_context=context,
+        tenant_id=TENANT_ID,
+        horizon_months=36,
+        overrides=SimulationOverrides(demand_multiplier=0.0, monthly_rent=500_000.0, lease_term_months=36),
+    )
+    assert negative_cf.metrics.levered_irr is None
+    assert negative_cf.metrics.simple_payback.is_censored is True
+    assert negative_cf.metrics.simple_payback.payback_months is None
+
+    hashes = [
+        compute_economics_assumptions_sha256(doc, currency="TWD")
+        for doc in (persisted_economics, rev_down, cost_up, early_exit, negative_cf)
+    ]
+    assert len(set(hashes)) == 5
+
     mutated_doc = NetPlanEmgiIntegrationService().build_plan_document(
         tenant_id=TENANT_ID,
         scenario_key="w17-same-version",
         manifest_id=MANIFEST_ID,
         market_context=context,
-        requests=[CandidateDecisionRequest(SITE_ID, sitescore, feasibility, mutated_economics)],
+        requests=[CandidateDecisionRequest(SITE_ID, sitescore, feasibility, cost_up)],
     )
-    assert mutated_economics.metadata["financial_basis"]["assumptions_sha256"] != expected_basis["assumptions_sha256"]
     assert mutated_doc.digest != packet.document_digest
 
 
 @pytest.mark.parametrize(
     "tamper",
-    ["as_of", "currency", "period_key", "source_version", "assumptions_sha256", "missing_financial_basis"],
+    ["as_of", "currency", "period_key", "source_version", "assumptions_sha256", "missing_assumptions"],
 )
 def test_versioned_financial_basis_mismatch_is_withheld_by_netplan_adapter(tamper: str):
+    from modules.netplan.integrations.emgi import compute_economics_assumptions_sha256
     from modules.site_economics import SimulationOverrides, SiteEconomicsService
     from modules.site_feasibility import SiteFeasibilityService
     from modules.sitescore.v3 import SiteScoreV3Service
@@ -262,6 +297,36 @@ def test_versioned_financial_basis_mismatch_is_withheld_by_netplan_adapter(tampe
         "period_key": "2026-12",
         "dataset_version": "sim-unified-v1",
     }
+    if tamper == "missing_assumptions":
+        wire = _economics_wire()
+        wire["source_market_context_sha256"] = content_sha256(context)
+        feasibility = SiteFeasibilityService().evaluate_feasibility(
+            site_id=SITE_ID,
+            market_context=context,
+            surveys=[_survey(SITE_ID)],
+            tenant_id=TENANT_ID,
+        )
+        sitescore = SiteScoreV3Service().evaluate(
+            site_id=SITE_ID,
+            manifest_id=MANIFEST_ID,
+            market_context=context,
+            feasibility_doc=feasibility,
+            economics_doc=wire,
+            tenant_id=TENANT_ID,
+        )
+        decision = _build(
+            market_context=context,
+            sitescore_doc=sitescore,
+            feasibility_doc=feasibility,
+            economics_doc=wire,
+        )
+        assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
+        assert decision.candidate_input is None
+        return
+
+    if tamper == "currency":
+        context = {**context, "currency": "USD"}
+
     feasibility = SiteFeasibilityService().evaluate_feasibility(
         site_id=SITE_ID,
         market_context=context,
@@ -281,25 +346,36 @@ def test_versioned_financial_basis_mismatch_is_withheld_by_netplan_adapter(tampe
         economics_doc=economics,
         tenant_id=TENANT_ID,
     )
-    tampered_meta = deepcopy(economics.metadata)
-    if tamper == "missing_financial_basis":
-        tampered_meta.pop("financial_basis")
-    elif tamper == "as_of":
-        tampered_meta["financial_basis"]["as_of"] = "2026-12-03T00:00:00+00:00"
-    elif tamper == "currency":
-        tampered_meta["financial_basis"]["currency"] = "USD"
-    elif tamper == "period_key":
-        tampered_meta["financial_basis"]["period_key"] = "2026-11"
-    elif tamper == "source_version":
-        tampered_meta["financial_basis"]["source_version"] = "sim-other-v2"
-    elif tamper == "assumptions_sha256":
-        tampered_meta["financial_basis"]["assumptions_sha256"] = "0" * 64
-    tampered_economics = replace(economics, metadata=tampered_meta)
+    tampered_econ = economics
+    if tamper != "currency":
+        sha = compute_economics_assumptions_sha256(economics, currency="TWD")
+        basis = {
+            "as_of": "2026-12-02T00:00:00+00:00",
+            "currency": "TWD",
+            "period_unit": "month",
+            "period_grain": "month",
+            "period_key": "2026-12",
+            "horizon_months": economics.horizon_months,
+            "lease_term_months": economics.assumptions.lease_term_months,
+            "assumption_version": f"{economics.format_code}:{economics.format_version}:{sha[:12]}",
+            "assumptions_sha256": sha,
+            "source_version": "sim-unified-v1",
+        }
+        if tamper == "as_of":
+            basis["as_of"] = "2026-12-03T00:00:00+00:00"
+        elif tamper == "period_key":
+            basis["period_key"] = "2026-11"
+        elif tamper == "source_version":
+            basis["source_version"] = "sim-other-v2"
+        elif tamper == "assumptions_sha256":
+            basis["assumptions_sha256"] = "0" * 64
+        tampered_econ = replace(economics, metadata={**economics.metadata, "financial_basis": basis})
+
     decision = _build(
         market_context=context,
         sitescore_doc=sitescore,
         feasibility_doc=feasibility,
-        economics_doc=tampered_economics,
+        economics_doc=tampered_econ,
     )
     assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
     assert decision.candidate_input is None

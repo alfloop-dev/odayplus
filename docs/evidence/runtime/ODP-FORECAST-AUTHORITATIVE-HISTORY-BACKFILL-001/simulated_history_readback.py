@@ -4248,9 +4248,6 @@ def build_cross_module_simulated_reconciliation(
             monthly_rent=monthly_rent,
             area_ping=area_ping,
         ),
-        as_of=spec.as_of,
-        currency="TWD",
-        source_version=spec.dataset_version,
     )
     economics_repo.save(economics_doc)
     readback_economics = economics_repo.get_by_document_id(economics_doc.document_id)
@@ -4258,7 +4255,6 @@ def build_cross_module_simulated_reconciliation(
         raise SimulatedDataValidationError(
             "ECONOMICS_READBACK_MISSING", "Saved SiteEconomicsDocument could not be read back"
         )
-    financial_basis = readback_economics.metadata["financial_basis"]
 
     feasibility_doc = SiteFeasibilityService().evaluate_feasibility(
         site_id=store_id,
@@ -4337,6 +4333,7 @@ def build_cross_module_simulated_reconciliation(
         ],
     )
     netplan_candidate = netplan_doc.candidates[0]
+    financial_basis = dict(netplan_candidate.evidence.financial_basis)
     solver_options = build_scenario_options(
         candidate_sites=netplan_doc.candidate_site_inputs()
     )

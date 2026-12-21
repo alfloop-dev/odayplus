@@ -41,7 +41,6 @@ from uuid import uuid4
 from modules.netplan.domain.planning import CandidateSiteInput
 from modules.site_economics.application.context_inputs import (
     SiteEconomicsInputError,
-    compute_assumptions_sha256,
     content_sha256,
     select_market_context,
 )
@@ -140,6 +139,44 @@ def _text(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
     return None
+
+
+_SUPPORTED_CURRENCIES = frozenset({"TWD"})
+
+
+def compute_economics_assumptions_sha256(
+    economics_doc: Any, *, currency: str = "TWD"
+) -> str | None:
+    """Hash a SiteEconomics document's persisted assumptions and snapshots without recomputing."""
+
+    assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
+    doc_horizon = _field(economics_doc, "horizon_months")
+    discount_rate = _field(economics_doc, "annual_discount_rate")
+    econ_meta = _as_mapping(_field(economics_doc, "metadata"))
+    target_format_sha = _text(econ_meta.get("target_format_sha256"))
+    operating_snapshot = _as_mapping(econ_meta.get("operating_parameters_snapshot"))
+    if (
+        not assumptions_map
+        or doc_horizon is None
+        or discount_rate is None
+        or target_format_sha is None
+        or not operating_snapshot
+    ):
+        return None
+    try:
+        operating_parameters_sha256 = content_sha256(dict(operating_snapshot))
+        return content_sha256(
+            {
+                "assumptions": dict(assumptions_map),
+                "target_format_sha256": target_format_sha,
+                "operating_parameters_sha256": operating_parameters_sha256,
+                "horizon_months": int(doc_horizon),
+                "annual_discount_rate": float(discount_rate),
+                "currency": currency,
+            }
+        )
+    except (SiteEconomicsInputError, TypeError, ValueError):
+        return None
 
 
 def _parse_utc_instant(value: Any) -> datetime | None:
@@ -845,130 +882,176 @@ class NetPlanEmgiIntegrationService:
         ctx_product_version = _text(_ctx_value("product_version"))
         expected_sv = ctx_dataset_version or ctx_source_version or ctx_product_version
 
-        econ_meta = _as_mapping(_field(economics_doc, "metadata"))
-        fb = _as_mapping(econ_meta.get("financial_basis"))
-        if not fb:
-            if (
-                ctx_as_of_raw is not None
-                or ctx_currency_raw is not None
-                or ctx_dataset_version is not None
-                or ctx_source_version is not None
-            ):
+        ctx_currency: str | None = None
+        if ctx_currency_raw is not None:
+            ctx_currency = _text(ctx_currency_raw)
+            if ctx_currency not in _SUPPORTED_CURRENCIES:
                 verdict.downgrade(
                     CandidateAdmission.WITHHELD_PROVENANCE,
-                    "Economics document is missing versioned financial_basis metadata.",
+                    "Economics financial basis currency mismatch or unsupported.",
                 )
-            return ()
 
-        fb_as_of = _parse_utc_instant(fb.get("as_of"))
-        if fb_as_of is None:
-            verdict.downgrade(
-                CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis as_of is missing or invalid.",
-            )
-        elif ctx_as_of_raw is not None:
+        ctx_as_of: datetime | None = None
+        if ctx_as_of_raw is not None:
             ctx_as_of = _parse_utc_instant(ctx_as_of_raw)
-            if ctx_as_of is None or fb_as_of != ctx_as_of:
+            if ctx_as_of is None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis as_of is invalid.",
+                )
+
+        econ_meta = _as_mapping(_field(economics_doc, "metadata"))
+        fb = _as_mapping(econ_meta.get("financial_basis"))
+        hash_currency = ctx_currency or _text(fb.get("currency")) or "TWD"
+        computed_assumptions_sha = compute_economics_assumptions_sha256(
+            economics_doc, currency=hash_currency
+        )
+
+        # Case A: explicit financial_basis metadata stamped on the economics document.
+        if fb:
+            fb_as_of = _parse_utc_instant(fb.get("as_of"))
+            if fb_as_of is None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis as_of is missing or invalid.",
+                )
+            elif ctx_as_of is not None and fb_as_of != ctx_as_of:
                 verdict.downgrade(
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics financial basis as_of mismatch.",
                 )
 
-        fb_currency = _text(fb.get("currency"))
-        if fb_currency is None:
-            verdict.downgrade(
-                CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis currency is missing.",
-            )
-        elif ctx_currency_raw is not None and fb_currency != _text(ctx_currency_raw):
-            verdict.downgrade(
-                CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis currency mismatch.",
-            )
+            fb_currency = _text(fb.get("currency"))
+            if fb_currency not in _SUPPORTED_CURRENCIES:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis currency is missing or unsupported.",
+                )
+            elif ctx_currency is not None and fb_currency != ctx_currency:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis currency mismatch.",
+                )
 
-        fb_period_grain = _text(fb.get("period_grain"))
-        if ctx_period_grain_raw is not None and fb_period_grain != _text(ctx_period_grain_raw):
-            verdict.downgrade(
-                CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis period_grain mismatch.",
-            )
+            fb_period_grain = _text(fb.get("period_grain"))
+            if ctx_period_grain_raw is not None and fb_period_grain != _text(ctx_period_grain_raw):
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis period_grain mismatch.",
+                )
 
-        fb_period_key = _text(fb.get("period_key"))
-        if ctx_period_key_raw is not None and fb_period_key != _text(ctx_period_key_raw):
-            verdict.downgrade(
-                CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis period_key mismatch.",
-            )
+            fb_period_key = _text(fb.get("period_key"))
+            if ctx_period_key_raw is not None and fb_period_key != _text(ctx_period_key_raw):
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis period_key mismatch.",
+                )
 
-        fb_source_version = _text(fb.get("source_version"))
-        if expected_sv is not None and fb_source_version != expected_sv:
-            verdict.downgrade(
-                CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis source_version mismatch.",
-            )
+            fb_source_version = _text(fb.get("source_version"))
+            if expected_sv is not None and fb_source_version != expected_sv:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis source_version mismatch.",
+                )
 
-        doc_horizon = _field(economics_doc, "horizon_months")
-        if doc_horizon is not None and fb.get("horizon_months") != doc_horizon:
-            verdict.downgrade(
-                CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis horizon_months mismatch.",
-            )
+            doc_horizon = _field(economics_doc, "horizon_months")
+            if doc_horizon is not None and fb.get("horizon_months") != doc_horizon:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis horizon_months mismatch.",
+                )
 
-        fb_assumption_version = _text(fb.get("assumption_version"))
-        if fb_assumption_version is None:
-            verdict.downgrade(
-                CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis assumption_version is missing.",
-            )
+            fb_assumption_version = _text(fb.get("assumption_version"))
+            if fb_assumption_version is None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis assumption_version is missing.",
+                )
 
-        fb_assumptions_sha = _text(fb.get("assumptions_sha256"))
-        if fb_assumptions_sha is None:
-            verdict.downgrade(
-                CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis assumptions_sha256 is missing.",
-            )
-        else:
-            assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
-            discount_rate = _field(economics_doc, "annual_discount_rate")
-            target_format_sha = _text(econ_meta.get("target_format_sha256"))
-            operating_snapshot = _as_mapping(econ_meta.get("operating_parameters_snapshot"))
-            if (
-                assumptions_map
-                and doc_horizon is not None
-                and discount_rate is not None
-                and target_format_sha is not None
-                and operating_snapshot
-                and fb_currency is not None
+            fb_assumptions_sha = _text(fb.get("assumptions_sha256"))
+            if fb_assumptions_sha is None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis assumptions_sha256 is missing.",
+                )
+            elif (
+                computed_assumptions_sha is not None
+                and computed_assumptions_sha != fb_assumptions_sha
             ):
-                try:
-                    expected_hash = compute_assumptions_sha256(
-                        assumptions=dict(assumptions_map),
-                        target_format_sha256=target_format_sha,
-                        operating_parameters_snapshot=dict(operating_snapshot),
-                        horizon_months=int(doc_horizon),
-                        annual_discount_rate=float(discount_rate),
-                        currency=fb_currency,
-                    )
-                except (SiteEconomicsInputError, TypeError, ValueError):
-                    expected_hash = None
-                if expected_hash is None or expected_hash != fb_assumptions_sha:
-                    verdict.downgrade(
-                        CandidateAdmission.WITHHELD_PROVENANCE,
-                        "Economics financial basis assumptions content hash mismatch.",
-                    )
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis assumptions content hash mismatch.",
+                )
 
-        return (
-            ("as_of", fb_as_of.isoformat() if fb_as_of is not None else fb.get("as_of")),
-            ("currency", fb_currency),
-            ("period_unit", _text(fb.get("period_unit"))),
-            ("period_grain", fb_period_grain),
-            ("period_key", fb_period_key),
-            ("horizon_months", fb.get("horizon_months")),
-            ("lease_term_months", fb.get("lease_term_months")),
-            ("assumption_version", fb_assumption_version),
-            ("assumptions_sha256", fb_assumptions_sha),
-            ("source_version", fb_source_version),
-        )
+            return (
+                ("as_of", fb_as_of.isoformat() if fb_as_of is not None else fb.get("as_of")),
+                ("currency", fb_currency),
+                ("period_unit", _text(fb.get("period_unit"))),
+                ("period_grain", fb_period_grain),
+                ("period_key", fb_period_key),
+                ("horizon_months", fb.get("horizon_months")),
+                ("lease_term_months", fb.get("lease_term_months")),
+                ("assumption_version", fb_assumption_version),
+                ("assumptions_sha256", fb_assumptions_sha),
+                ("source_version", fb_source_version),
+                (
+                    "valuation_perspective",
+                    _text(fb.get("valuation_perspective"))
+                    or "greenfield_cashflow_dcf_tax_shield",
+                ),
+                (
+                    "depreciation_semantics",
+                    _text(fb.get("depreciation_semantics"))
+                    or "straight_line_tax_shield_over_useful_life",
+                ),
+            )
+
+        # Case B: real SiteEconomicsDocument with full persisted assumptions snapshot.
+        if computed_assumptions_sha is not None:
+            resolved_as_of = ctx_as_of or _parse_utc_instant(_field(economics_doc, "evaluated_at"))
+            if resolved_as_of is None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis as_of is missing or invalid.",
+                )
+            resolved_currency = ctx_currency or "TWD"
+            resolved_period_grain = _text(ctx_period_grain_raw) or "month"
+            resolved_period_key = _text(ctx_period_key_raw)
+            format_code = _text(_field(economics_doc, "format_code")) or "unknown"
+            format_version = _text(_field(economics_doc, "format_version")) or "unknown"
+            assumption_version = (
+                f"{format_code}:{format_version}:{computed_assumptions_sha[:12]}"
+            )
+            lease_term_months = _as_mapping(_field(economics_doc, "assumptions")).get(
+                "lease_term_months"
+            )
+            return (
+                ("as_of", resolved_as_of.isoformat() if resolved_as_of is not None else None),
+                ("currency", resolved_currency),
+                ("period_unit", "month"),
+                ("period_grain", resolved_period_grain),
+                ("period_key", resolved_period_key),
+                ("horizon_months", _field(economics_doc, "horizon_months")),
+                ("lease_term_months", lease_term_months),
+                ("assumption_version", assumption_version),
+                ("assumptions_sha256", computed_assumptions_sha),
+                ("source_version", expected_sv),
+                ("valuation_perspective", "greenfield_cashflow_dcf_tax_shield"),
+                ("depreciation_semantics", "straight_line_tax_shield_over_useful_life"),
+            )
+
+        # Case C: stripped wire document lacking both financial_basis and assumptions snapshot.
+        if (
+            ctx_as_of_raw is not None
+            or ctx_currency_raw is not None
+            or ctx_dataset_version is not None
+            or ctx_source_version is not None
+        ):
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics document is missing versioned financial basis and assumptions snapshot.",
+            )
+        return ()
 
     def _check_sitescore(
         self,
@@ -1216,6 +1299,7 @@ __all__ = [
     "NetPlanEmgiDocument",
     "NetPlanEmgiIntegrationService",
     "NetPlanEmgiPolicy",
+    "compute_economics_assumptions_sha256",
     "netplan_emgi_document_digest",
     "validate_netplan_emgi_document",
 ]

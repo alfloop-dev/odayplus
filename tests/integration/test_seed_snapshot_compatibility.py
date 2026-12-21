@@ -2241,3 +2241,266 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
             manifest=wrong_tenant_manifest,
             format_spec=format_spec,
         )
+
+
+def test_forecast_horizon_mid_series_historical_correction_excludes_affected_origins_and_keeps_healthy() -> None:
+    from models.model_ready.contracts import DataBounds
+    from models.model_ready.storage import LoadedModelReadyRows, ModelReadyDataError
+    from modules.forecastops.domain import FORECASTOPS_FEATURE_SCHEMA_ID
+    from product_ops.modeling.forecast_training import (
+        HISTORICAL_CORRECTION_EXCLUSION_REASON,
+        ForecastHorizonContractError,
+        HistoricalCorrectionPolicy,
+        expand_forecast_horizon_rows,
+        expand_forecast_horizon_samples,
+    )
+    from product_ops.modeling.release import prepare_model_rows
+
+    def _daily_rows(
+        *,
+        days: int,
+        tenant_id: str = "tenant-live-001",
+        store_id: str = "store-live-001",
+        source_prefix: str = "orders-live-run",
+    ) -> list[dict[str, object]]:
+        start = date(2026, 1, 1)
+        out: list[dict[str, object]] = []
+        for index in range(days):
+            business_date = start + timedelta(days=index)
+            fst = datetime.combine(business_date, datetime.min.time(), tzinfo=UTC)
+            rev_lag_1 = 69_000.0 + index * 1_000.0
+            out.append(
+                {
+                    "view_name": "forecast_training_view",
+                    "view_version": FORECASTOPS_FEATURE_SCHEMA_ID,
+                    "entity_id": f"{tenant_id}:{store_id}:{business_date}",
+                    "date": business_date,
+                    "feature_snapshot_time": fst,
+                    "prediction_origin_time": fst + timedelta(microseconds=1),
+                    "source_snapshot_ids": [f"{source_prefix}-{index:03d}"],
+                    "tenant_id": tenant_id,
+                    "store_id": store_id,
+                    "is_training_eligible": True,
+                    "daily_net_revenue": rev_lag_1 + 1_000.0,
+                    "label_maturity_time": fst + timedelta(days=1),
+                    "revenue_lag_1": rev_lag_1,
+                    "revenue_lag_7": rev_lag_1 - 6_000.0,
+                    "rolling_mean_7": rev_lag_1 - 3_000.0,
+                    "rolling_mean_28": rev_lag_1 - 13_500.0,
+                }
+            )
+        return out
+
+    corrected_store = _daily_rows(days=210, store_id="store-corrected", source_prefix="corr")
+    healthy_store = _daily_rows(days=210, store_id="store-healthy", source_prefix="healthy")
+    # Mid-series historical order correction on day 60 at T_corr advances only day 60
+    # and the 29 origins (days 60..88) whose 28-day prior feature window contains day 60.
+    t_corr = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    corrected_store[60]["label_maturity_time"] = t_corr
+    for idx in range(60, 89):
+        corrected_store[idx]["feature_snapshot_time"] = t_corr
+        corrected_store[idx]["prediction_origin_time"] = t_corr + timedelta(microseconds=1)
+    combined = [*corrected_store, *healthy_store]
+
+    result = expand_forecast_horizon_samples(combined)
+    assert result.policy is HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
+    assert len(result.excluded_samples) > 0
+    affected_dates = {corrected_store[idx]["date"] for idx in range(60, 89)}
+    assert all(s.store_id == "store-corrected" for s in result.excluded_samples)
+    assert all(s.origin_date in affected_dates for s in result.excluded_samples)
+    assert all(
+        s.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON for s in result.excluded_samples
+    )
+    assert all(
+        row["feature_snapshot_time"] < row["prediction_origin_time"] <= row["label_maturity_time"]
+        for row in result.rows
+    )
+    admitted_corrected_dates = {
+        row["date"] for row in result.rows if row["store_id"] == "store-corrected"
+    }
+    assert corrected_store[59]["date"] in admitted_corrected_dates
+    assert corrected_store[89]["date"] in admitted_corrected_dates
+    assert all(
+        row["date"] not in affected_dates
+        for row in result.rows
+        if row["store_id"] == "store-corrected"
+    )
+    admitted_healthy = [row for row in result.rows if row["store_id"] == "store-healthy"]
+    assert len(admitted_healthy) == len(expand_forecast_horizon_rows(healthy_store))
+
+    summary = result.summary()
+    assert summary["policy"] == HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS.value
+    assert summary["excluded_count"] == len(result.excluded_samples)
+    assert summary["affected_stores"] == ["store-corrected"]
+    assert summary["exclusion_reason_counts"] == {
+        HISTORICAL_CORRECTION_EXCLUSION_REASON: len(result.excluded_samples)
+    }
+
+    with pytest.raises(
+        ForecastHorizonContractError,
+        match="horizon label maturity cannot precede prediction origin",
+    ):
+        expand_forecast_horizon_samples(
+            combined,
+            historical_correction_policy=HistoricalCorrectionPolicy.FAIL_BATCH,
+        )
+
+    premature = _daily_rows(days=210, store_id="store-premature")
+    premature_time = datetime.combine(premature[5]["date"], datetime.min.time(), tzinfo=UTC)
+    premature[0]["feature_snapshot_time"] = premature_time
+    premature[0]["prediction_origin_time"] = premature_time + timedelta(microseconds=1)
+    for idx in range(28):
+        premature[idx]["label_maturity_time"] = premature_time - timedelta(seconds=1)
+    with pytest.raises(
+        ForecastHorizonContractError,
+        match="horizon label maturity cannot precede prediction origin",
+    ):
+        expand_forecast_horizon_samples([*premature, *healthy_store])
+
+    spec = MODEL_SPECS["forecastops"]
+    max_maturity = max(row["label_maturity_time"] for row in result.rows)
+    loaded = LoadedModelReadyRows(
+        rows=tuple(combined),
+        relation=spec.relation,
+        bounds=DataBounds(
+            datetime(2026, 1, 1, tzinfo=UTC),
+            datetime(2026, 10, 1, tzinfo=UTC),
+            10_000,
+        ),
+        query_sha256="c" * 64,
+        as_of_time=max_maturity,
+    )
+    prepared = prepare_model_rows(spec, loaded)
+    assert len(prepared) == len(result.rows)
+    with pytest.raises(ModelReadyDataError, match="label is not mature at training as_of_time"):
+        prepare_model_rows(spec, replace(loaded, as_of_time=max_maturity - timedelta(seconds=1)))
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and_origin_rows(
+    intake_blank_db,
+) -> None:
+    """Verify real PG16 model-ready load under mid-series order correction preserves healthy rows."""
+    from models.model_ready.contracts import DataBounds
+    from models.model_ready.storage import PostgresModelReadySource
+    from product_ops.modeling.forecast_training import (
+        HISTORICAL_CORRECTION_EXCLUSION_REASON,
+        ForecastHorizonContractError,
+        HistoricalCorrectionPolicy,
+        expand_forecast_horizon_samples,
+    )
+    from product_ops.modeling.install_views import ModelReadyViewInstaller
+    from product_ops.modeling.release import prepare_model_rows
+    from tests.integration.test_model_ready_materialization import (
+        _insert_settled_utc_order_run,
+        _insert_store_txn,
+        _install_forecast_canonical_schema,
+        _PsycopgClient,
+        _utc_at,
+        _uuid,
+    )
+
+    tenant_id = _uuid("tenant:hist-corr")
+    store_corrected = _uuid("store:hist-corr-a")
+    store_healthy = _uuid("store:hist-corr-b")
+    start_day = date(2026, 1, 1)
+    total_days = 150
+    end_day = start_day + timedelta(days=total_days - 1)
+    spec = MODEL_SPECS["forecastops"]
+    bounds = DataBounds(_utc_at(start_day, 0), _utc_at(end_day + timedelta(days=1), 0), 100_000)
+
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        for sid, code in ((store_corrected, "HC-STORE-A"), (store_healthy, "HC-STORE-B")):
+            connection.execute(
+                """
+                INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on, source_store_id)
+                VALUES (%s, %s, 'laundry', %s, %s)
+                """,
+                (sid, tenant_id, date(2025, 1, 1), code),
+            )
+        runs: dict[date, uuid.UUID] = {}
+        txn_ids_a: dict[date, uuid.UUID] = {}
+        for offset in range(total_days):
+            day = start_day + timedelta(days=offset)
+            runs[day] = _insert_settled_utc_order_run(
+                connection, day, name_prefix="hc", processed_count=2, valid_loaded=2
+            )
+            txn_ids_a[day] = _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_corrected,
+                run_id=runs[day],
+                day=day,
+                label=f"hc-a-{offset}",
+                net_amount=500.0 + offset,
+            )
+            _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_healthy,
+                run_id=runs[day],
+                day=day,
+                label=f"hc-b-{offset}",
+                net_amount=400.0 + offset,
+            )
+
+        client = _PsycopgClient(connection)
+        ModelReadyViewInstaller(client).install()
+        source = PostgresModelReadySource(client)
+
+        baseline_loaded = source.load(spec, bounds)
+        baseline_exp = expand_forecast_horizon_samples(baseline_loaded.rows)
+        assert len(baseline_exp.excluded_samples) == 0
+        baseline_healthy_count = sum(
+            1 for r in baseline_exp.rows if str(r["store_id"]) == str(store_healthy)
+        )
+
+        untouched_day = start_day + timedelta(days=40)
+        untouched_clock_before = connection.execute(
+            "SELECT observation_time, ingested_at FROM core.transactions WHERE transaction_id = %s",
+            (txn_ids_a[untouched_day],),
+        ).fetchone()
+
+        corr_day = start_day + timedelta(days=60)
+        corr_time = _utc_at(end_day + timedelta(days=2), 12)
+        connection.execute(
+            "UPDATE core.transactions SET net_amount = net_amount + 1, "
+            "observation_time = %s, ingested_at = %s WHERE transaction_id = %s",
+            (corr_time, corr_time, txn_ids_a[corr_day]),
+        )
+
+        untouched_clock_after = connection.execute(
+            "SELECT observation_time, ingested_at FROM core.transactions WHERE transaction_id = %s",
+            (txn_ids_a[untouched_day],),
+        ).fetchone()
+        assert untouched_clock_after == untouched_clock_before
+
+        after_loaded = source.load(spec, bounds)
+        after_exp = expand_forecast_horizon_samples(after_loaded.rows)
+        assert after_exp.policy is HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
+        assert len(after_exp.excluded_samples) > 0
+        assert all(s.store_id == str(store_corrected) for s in after_exp.excluded_samples)
+        assert all(
+            s.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON for s in after_exp.excluded_samples
+        )
+        after_healthy_count = sum(
+            1 for r in after_exp.rows if str(r["store_id"]) == str(store_healthy)
+        )
+        assert after_healthy_count == baseline_healthy_count
+        assert all(
+            row["feature_snapshot_time"] < row["prediction_origin_time"] <= row["label_maturity_time"]
+            for row in after_exp.rows
+        )
+        snapshot_as_of = max(r["label_maturity_time"] for r in after_exp.rows)
+        prepared = prepare_model_rows(spec, replace(after_loaded, as_of_time=snapshot_as_of))
+        assert len(prepared) == len(after_exp.rows)
+
+        with pytest.raises(
+            ForecastHorizonContractError,
+            match="horizon label maturity cannot precede prediction origin",
+        ):
+            expand_forecast_horizon_samples(
+                after_loaded.rows,
+                historical_correction_policy=HistoricalCorrectionPolicy.FAIL_BATCH,
+            )
