@@ -379,3 +379,210 @@ def test_versioned_financial_basis_mismatch_is_withheld_by_netplan_adapter(tampe
     )
     assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
     assert decision.candidate_input is None
+
+
+@pytest.mark.parametrize(
+    "snapshot_tamper",
+    ["drop_operating_snapshot", "drop_target_format_snapshot", "tamper_target_format_snapshot"],
+)
+def test_explicit_financial_basis_rejects_unverifiable_assumptions_snapshot(
+    snapshot_tamper: str,
+):
+    from modules.netplan.integrations.emgi import compute_economics_assumptions_sha256
+    from modules.site_economics import SimulationOverrides, SiteEconomicsService
+    from modules.site_feasibility import SiteFeasibilityService
+    from modules.sitescore.v3 import SiteScoreV3Service
+    from tests.integration.test_netplan_emgi import _survey
+    from tests.site_economics_fixtures import synthetic_g2_registry
+
+    context = {
+        **_market_context(),
+        "tenant_id": TENANT_ID,
+        "as_of": "2026-12-02T00:00:00+00:00",
+        "currency": "TWD",
+        "period_grain": "month",
+        "period_key": "2026-12",
+        "dataset_version": "sim-unified-v1",
+    }
+    feasibility = SiteFeasibilityService().evaluate_feasibility(
+        site_id=SITE_ID,
+        market_context=context,
+        surveys=[_survey(SITE_ID)],
+        tenant_id=TENANT_ID,
+    )
+    economics = SiteEconomicsService(registry=synthetic_g2_registry()).evaluate_site_market_context(
+        market_context=context,
+        tenant_id=TENANT_ID,
+        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0),
+    )
+    sitescore = SiteScoreV3Service().evaluate(
+        site_id=SITE_ID,
+        manifest_id=MANIFEST_ID,
+        market_context=context,
+        feasibility_doc=feasibility,
+        economics_doc=economics,
+        tenant_id=TENANT_ID,
+    )
+    sha = compute_economics_assumptions_sha256(economics, currency="TWD")
+    assert sha is not None
+    explicit_basis = {
+        "as_of": "2026-12-02T00:00:00+00:00",
+        "currency": "TWD",
+        "period_unit": "month",
+        "period_grain": "month",
+        "period_key": "2026-12",
+        "horizon_months": economics.horizon_months,
+        "lease_term_months": economics.assumptions.lease_term_months,
+        "assumption_version": f"{economics.format_code}:{economics.format_version}:{sha[:12]}",
+        "assumptions_sha256": sha,
+        "source_version": "sim-unified-v1",
+    }
+    mutated_meta = {**deepcopy(economics.metadata), "financial_basis": explicit_basis}
+    if snapshot_tamper == "drop_operating_snapshot":
+        mutated_meta.pop("operating_parameters_snapshot")
+    elif snapshot_tamper == "drop_target_format_snapshot":
+        mutated_meta.pop("target_format_snapshot")
+    else:
+        mutated_meta["target_format_snapshot"]["description"] = "tampered"
+
+    tampered_econ = replace(economics, metadata=mutated_meta)
+    assert compute_economics_assumptions_sha256(tampered_econ, currency="TWD") is None
+
+    decision = _build(
+        market_context=context,
+        sitescore_doc=sitescore,
+        feasibility_doc=feasibility,
+        economics_doc=tampered_econ,
+    )
+    assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
+    assert decision.candidate_input is None
+
+
+def test_tampered_target_format_snapshot_without_explicit_basis_is_withheld():
+    from modules.netplan.integrations.emgi import compute_economics_assumptions_sha256
+    from modules.site_economics import SimulationOverrides, SiteEconomicsService
+    from modules.site_feasibility import SiteFeasibilityService
+    from modules.sitescore.v3 import SiteScoreV3Service
+    from tests.integration.test_netplan_emgi import _survey
+    from tests.site_economics_fixtures import synthetic_g2_registry
+
+    context = {
+        **_market_context(),
+        "tenant_id": TENANT_ID,
+        "as_of": "2026-12-02T00:00:00+00:00",
+        "currency": "TWD",
+        "period_grain": "month",
+        "period_key": "2026-12",
+        "dataset_version": "sim-unified-v1",
+    }
+    feasibility = SiteFeasibilityService().evaluate_feasibility(
+        site_id=SITE_ID,
+        market_context=context,
+        surveys=[_survey(SITE_ID)],
+        tenant_id=TENANT_ID,
+    )
+    economics = SiteEconomicsService(registry=synthetic_g2_registry()).evaluate_site_market_context(
+        market_context=context,
+        tenant_id=TENANT_ID,
+        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0),
+    )
+    sitescore = SiteScoreV3Service().evaluate(
+        site_id=SITE_ID,
+        manifest_id=MANIFEST_ID,
+        market_context=context,
+        feasibility_doc=feasibility,
+        economics_doc=economics,
+        tenant_id=TENANT_ID,
+    )
+    mutated_meta = deepcopy(economics.metadata)
+    mutated_meta["target_format_snapshot"]["description"] = "tampered-without-fb"
+    tampered_econ = replace(economics, metadata=mutated_meta)
+    assert compute_economics_assumptions_sha256(tampered_econ, currency="TWD") is None
+
+    decision = _build(
+        market_context=context,
+        sitescore_doc=sitescore,
+        feasibility_doc=feasibility,
+        economics_doc=tampered_econ,
+    )
+    assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
+    assert decision.candidate_input is None
+
+
+@pytest.mark.parametrize(
+    "wrapper_tamper",
+    ["none", "dataset_version", "as_of", "standalone_wrapped", "strip_document_sha"],
+)
+def test_outer_wrapper_version_change_cannot_relabel_old_economics_document(
+    wrapper_tamper: str,
+):
+    from modules.site_economics import SimulationOverrides, SiteEconomicsService
+    from modules.site_feasibility import SiteFeasibilityService
+    from modules.sitescore.v3 import SiteScoreV3Service
+    from tests.integration.test_netplan_emgi import _survey
+    from tests.site_economics_fixtures import synthetic_g2_registry
+
+    child_context = {
+        **_market_context(),
+        "period_grain": "month",
+        "period_key": "2026-12",
+    }
+    wrapper = {
+        "document_id": "smc-doc-001",
+        "contract_id": "emgi.site-market-context.v1",
+        "tenant_id": TENANT_ID,
+        "dataset_version": "sim-unified-v1",
+        "as_of": "2026-12-02T00:00:00+00:00",
+        "currency": "TWD",
+        "period_grain": "month",
+        "period_key": "2026-12",
+        "contexts": [child_context],
+    }
+    econ_service = SiteEconomicsService(registry=synthetic_g2_registry())
+    feasibility = SiteFeasibilityService().evaluate_feasibility(
+        site_id=SITE_ID,
+        market_context=wrapper,
+        surveys=[_survey(SITE_ID)],
+        tenant_id=TENANT_ID,
+    )
+    source_for_econ = child_context if wrapper_tamper == "standalone_wrapped" else wrapper
+    economics = econ_service.evaluate_site_market_context(
+        market_context=source_for_econ,
+        tenant_id=TENANT_ID,
+        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0),
+    )
+    sitescore = SiteScoreV3Service().evaluate(
+        site_id=SITE_ID,
+        manifest_id=MANIFEST_ID,
+        market_context=wrapper,
+        feasibility_doc=feasibility,
+        economics_doc=economics,
+        tenant_id=TENANT_ID,
+    )
+
+    candidate_wrapper = deepcopy(wrapper)
+    candidate_economics = economics
+    if wrapper_tamper == "dataset_version":
+        candidate_wrapper["dataset_version"] = "sim-unified-v2"
+    elif wrapper_tamper == "as_of":
+        candidate_wrapper["as_of"] = "2026-12-09T00:00:00+00:00"
+    elif wrapper_tamper == "strip_document_sha":
+        stripped_meta = deepcopy(economics.metadata)
+        stripped_meta.pop("source_market_context_document_sha256", None)
+        stripped_meta.pop("source_market_context_document_id", None)
+        candidate_economics = replace(economics, metadata=stripped_meta)
+
+    decision = _build(
+        market_context=candidate_wrapper,
+        sitescore_doc=sitescore,
+        feasibility_doc=feasibility,
+        economics_doc=candidate_economics,
+    )
+    if wrapper_tamper == "none":
+        assert decision.admission is CandidateAdmission.ADMITTED
+        basis = dict(decision.evidence.financial_basis)
+        assert basis["source_version"] == "sim-unified-v1"
+        assert basis["as_of"] == "2026-12-02T00:00:00+00:00"
+    else:
+        assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
+        assert decision.candidate_input is None

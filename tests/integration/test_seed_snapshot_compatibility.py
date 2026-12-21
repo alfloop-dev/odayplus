@@ -2127,6 +2127,7 @@ def test_geographic_lineage_types_are_refused_by_real_callers_without_traces(
 def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denominators(
     tmp_path: Path,
 ) -> None:
+    from modules.forecastops.domain import FORECASTOPS_FEATURE_SCHEMA_ID
     from tests.site_economics_fixtures import synthetic_g2_format
 
     readback = _load_readback_module()
@@ -2157,18 +2158,160 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     )
     assert manifest_1["manifest_version_sha256"] == manifest_2["manifest_version_sha256"]
 
+    # CLI --mode manifest emits cross_module_reconciliation and cohort_denominators directly,
+    # keeping unmeasured inventories explicitly unknown (None), never fabricated 0.
+    cli_out = tmp_path / "cli-manifest.json"
+    cli_rc = readback.main(
+        [
+            "--mode",
+            "manifest",
+            "--as-of",
+            "2026-12-02",
+            "--stores",
+            "10",
+            "--order-days",
+            "30",
+            "--seed",
+            "20261111",
+            "--include-default-scenarios",
+            "--scratch",
+            str(tmp_path / "cli-scratch"),
+            "--out",
+            str(cli_out),
+        ]
+    )
+    assert cli_rc == 0
+    cli_payload = json.loads(cli_out.read_text(encoding="utf-8"))
+    assert "cross_module_reconciliation" in cli_payload
+    assert "cohort_denominators" in cli_payload
+    cli_cm = cli_payload["cross_module_reconciliation"]
+    assert cli_cm["netplan"]["admission"] == "ADMITTED"
+    assert cli_cm["financial_reconciliation"]["reconciled"] is True
+    assert cli_cm["heatzone"]["manifest_version_sha256"] == cli_payload["manifest_version_sha256"]
+    assert cli_cm["heatzone"]["prior_revenue_measured"] is False
+    assert cli_cm["heatzone"]["prior_28d_cell_net_revenue"] is None
+    cli_cohorts = cli_payload["cohort_denominators"]
+    assert cli_cohorts["forecast_transaction_cohort"]["eligible_daily_rows"] is None
+    assert cli_cohorts["forecast_transaction_cohort"]["eligible_daily_rows_status"] == "unknown_unmeasured"
+    assert cli_cohorts["forecast_transaction_cohort"]["horizon_rows_by_weeks"] == {
+        "4": None,
+        "8": None,
+        "12": None,
+        "24": None,
+    }
+    assert cli_cohorts["sitescore_opening_only_cohort"]["store_count"] == 360
+    assert cli_cohorts["sitescore_opening_only_cohort"]["trainable_sample_count"] is None
+    assert cli_cohorts["sitescore_opening_only_cohort"]["trainable_sample_status"] == "unknown_unmeasured"
+    assert cli_cohorts["sitescore_opening_only_cohort"]["opening_v1_count"] is None
+    assert cli_cohorts["sitescore_opening_only_cohort"]["opening_v2_count"] is None
+    for model_key in ("forecastops", "sitescore", "heatzone", "avm"):
+        entry = cli_cohorts["model_ready_qualified_rows"][model_key]
+        assert entry["measurement_status"] == "unknown_unmeasured"
+        assert entry["qualified_rows"] is None
+
+    # Build same-batch 180-day Forecast rows covering all 4 canonical horizons (4/8/12/24w).
+    target_store_id = str(manifest_1["store_inventory"][0]["store_id"])
+    target_tenant_id = str(spec.tenant_id)
+
+    def _batch_forecast_rows(
+        *,
+        tenant_id: str = target_tenant_id,
+        store_id: str = target_store_id,
+        days: int = 180,
+        view_version: str = FORECASTOPS_FEATURE_SCHEMA_ID,
+        dataset_version: str | None = None,
+        start_day: date = date(2026, 1, 1),
+    ) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        for idx in range(days):
+            bdate = start_day + timedelta(days=idx)
+            fst = datetime.combine(bdate, datetime.min.time(), tzinfo=UTC)
+            rev_lag_1 = 69_000.0 + idx * 100.0
+            row: dict[str, object] = {
+                "view_name": "forecast_training_view",
+                "view_version": view_version,
+                "entity_id": f"{tenant_id}:{store_id}:{bdate}",
+                "date": bdate,
+                "feature_snapshot_time": fst,
+                "prediction_origin_time": fst + timedelta(microseconds=1),
+                "label_maturity_time": fst + timedelta(days=1),
+                "source_snapshot_ids": [f"batch-order-{idx:03d}"],
+                "tenant_id": tenant_id,
+                "store_id": store_id,
+                "is_training_eligible": True,
+                "daily_net_revenue": rev_lag_1 + 100.0,
+                "revenue_lag_1": rev_lag_1,
+                "revenue_lag_7": rev_lag_1 - 600.0,
+                "rolling_mean_7": rev_lag_1 - 300.0,
+                "rolling_mean_28": rev_lag_1 - 1_350.0,
+            }
+            if dataset_version is not None:
+                row["dataset_version"] = dataset_version
+            rows.append(row)
+        return rows
+
+    forecast_rows = _batch_forecast_rows()
+    measured_inventories = {
+        "forecastops": {
+            "contract_trainable": True,
+            "ready": True,
+            "blocked_reason": None,
+            "total_row_count": 208,
+            "eligible_row_count": 180,
+            "ineligible_row_count": 28,
+            "unknown_eligibility_row_count": 0,
+            "eligible_unlabeled_row_count": 0,
+            "labeled_row_count": 180,
+        },
+        "sitescore": {
+            "contract_trainable": True,
+            "ready": False,
+            "blocked_reason": None,
+            "total_row_count": 0,
+            "eligible_row_count": 0,
+            "ineligible_row_count": 0,
+            "unknown_eligibility_row_count": 0,
+            "eligible_unlabeled_row_count": 0,
+            "labeled_row_count": 0,
+        },
+        "heatzone": {
+            "contract_trainable": True,
+            "ready": False,
+            "blocked_reason": None,
+            "total_row_count": 0,
+            "eligible_row_count": 0,
+            "ineligible_row_count": 0,
+            "unknown_eligibility_row_count": 0,
+            "eligible_unlabeled_row_count": 0,
+            "labeled_row_count": 0,
+        },
+        "avm": {
+            "contract_trainable": False,
+            "ready": False,
+            "blocked_reason": "MATURE_REALIZED_TRANSACTION_OUTCOME_RELATION_MISSING",
+            "total_row_count": None,
+            "eligible_row_count": 0,
+            "ineligible_row_count": None,
+            "unknown_eligibility_row_count": None,
+            "eligible_unlabeled_row_count": None,
+            "labeled_row_count": 0,
+        },
+    }
+
     format_spec = synthetic_g2_format()
     rec_1 = readback.build_cross_module_simulated_reconciliation(
         spec=spec,
         manifest=manifest_1,
         format_spec=format_spec,
-        sitescore_opening_count=360,
+        forecast_daily_rows=forecast_rows,
+        model_inventories=measured_inventories,
     )
     rec_2 = readback.build_cross_module_simulated_reconciliation(
         spec=spec,
         manifest=manifest_2,
         format_spec=format_spec,
-        sitescore_opening_count=360,
+        forecast_daily_rows=forecast_rows,
+        model_inventories=measured_inventories,
     )
 
     assert rec_1["reconciliation_sha256"] == rec_2["reconciliation_sha256"]
@@ -2179,15 +2322,30 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     assert rec_1["site_economics"]["metrics"] == rec_2["site_economics"]["metrics"]
     assert rec_1["avm"]["fair_price"] == rec_2["avm"]["fair_price"]
     assert rec_1["sitescore_v3"]["decision"] == rec_2["sitescore_v3"]["decision"]
+    assert rec_1["heatzone"] == rec_2["heatzone"]
+    assert rec_1["heatzone"]["prior_revenue_measured"] is True
+    assert rec_1["heatzone"]["prior_90d_transaction_days"] == 90
+    assert rec_1["heatzone"]["manifest_version_sha256"] == manifest_1["manifest_version_sha256"]
     assert rec_1["netplan"]["admission"] == "ADMITTED"
     assert rec_1["netplan"]["candidate_input"] == rec_2["netplan"]["candidate_input"]
+    assert rec_1["financial_reconciliation"]["reconciled"] is True
+    assert all(rec_1["financial_reconciliation"]["checks"].values())
     assert rec_1["run_artifacts"]["netplan_document_digest"] == (
         rec_1["run_artifacts"]["opsboard_document_digest"]
     )
+    assert rec_1["forecast"]["status"] == "expanded"
+    assert rec_1["forecast"]["dataset_snapshot_id"]
+    assert rec_1["forecast"]["target_store_present"] is True
+    assert rec_1["forecast"]["horizon_rows_by_weeks"] == {
+        "4": 153,
+        "8": 125,
+        "12": 97,
+        "24": 13,
+    }
 
     # Every module output traces to the exact same dataset_version, manifest, tenant and store.
     assert rec_1["dataset_version"] == "sim-unified-v1"
-    assert rec_1["tenant_id"] == str(spec.tenant_id)
+    assert rec_1["tenant_id"] == target_tenant_id
     assert rec_1["sitescore_v3"]["manifest_id"] == manifest_1["manifest_version_sha256"]
     assert rec_1["netplan"]["financial_basis"]["source_version"] == "sim-unified-v1"
     assert rec_1["netplan"]["financial_basis"]["assumptions_sha256"] == (
@@ -2196,21 +2354,27 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     assert rec_1["netplan"]["market_context_sha256"] == rec_1["market_context_sha256"]
     assert rec_1["avm"]["perspective_reconciliation"]["avm_imports_site_economics"] is False
 
-    # Three denominators remain strictly separated (360 opening-only != 360 trainable).
+    # Three denominators remain strictly separated (360 opening-only != 360 trainable;
+    # measured 0 for active SiteScore/HeatZone vs None/blocked_contract for AVM).
     cohorts = rec_1["cohort_denominators"]
     assert cohorts["denominators_kept_distinct"] is True
     assert cohorts["forecast_transaction_cohort"]["store_count"] == 10
+    assert cohorts["forecast_transaction_cohort"]["eligible_daily_rows"] == 180
     assert cohorts["forecast_transaction_cohort"]["eligible_for_sitescore_training"] is False
     assert cohorts["sitescore_opening_only_cohort"]["store_count"] == 360
     assert cohorts["sitescore_opening_only_cohort"]["trainable_sample_count"] == 0
+    assert cohorts["sitescore_opening_only_cohort"]["trainable_sample_status"] == "measured"
     assert cohorts["sitescore_opening_only_cohort"]["is_trainable_cohort"] is False
-    assert "OPENING_ONLY_COHORT_LACKS_PIT_TRANSACTIONS_AND_GEO_LABELS" in (
-        cohorts["sitescore_opening_only_cohort"]["exclusion_reasons"]
-    )
     assert cohorts["model_ready_qualified_rows"]["sitescore"]["qualified_rows"] == 0
+    assert cohorts["model_ready_qualified_rows"]["sitescore"]["measurement_status"] == "measured"
     assert cohorts["model_ready_qualified_rows"]["sitescore"]["meets_minimum_rows"] is False
+    assert cohorts["model_ready_qualified_rows"]["heatzone"]["qualified_rows"] == 0
+    assert cohorts["model_ready_qualified_rows"]["avm"]["qualified_rows"] is None
+    assert cohorts["model_ready_qualified_rows"]["avm"]["measurement_status"] == "blocked_contract"
+    assert cohorts["model_ready_qualified_rows"]["forecastops"]["qualified_rows"] == 388
 
-    # Negative guards: future scenario event, wrong tenant, and non-SIMULATED manifest fail closed.
+    # Negative guards (Finding #3): future event/row, wrong tenant, foreign store, tampered manifest,
+    # manifest/spec mismatch, wrong view/dataset version, and non-SIMULATED manifest fail closed.
     future_event = replace(
         events[0],
         injected_at=spec.as_of + timedelta(days=1),
@@ -2233,7 +2397,10 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
         )
     wrong_tenant_manifest = {
         **manifest_1,
-        "store_inventory": [{**manifest_1["store_inventory"][0], "tenant_id": str(uuid.uuid4())}],
+        "store_inventory": [
+            {**manifest_1["store_inventory"][0], "tenant_id": str(uuid.uuid4())},
+            *manifest_1["store_inventory"][1:],
+        ],
     }
     with pytest.raises(readback.SimulatedDataValidationError, match="TENANT_OWNERSHIP_MISMATCH"):
         readback.build_cross_module_simulated_reconciliation(
@@ -2241,14 +2408,72 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
             manifest=wrong_tenant_manifest,
             format_spec=format_spec,
         )
+    tampered_per_kind = {
+        **manifest_1,
+        "per_kind_sha256": {**manifest_1["per_kind_sha256"], "orders": "0" * 64},
+    }
+    with pytest.raises(readback.SimulatedDataValidationError, match="MANIFEST_CONTENT_HASH_MISMATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=tampered_per_kind,
+            format_spec=format_spec,
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="MANIFEST_SPEC_MISMATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=replace(spec, dataset_version="sim-other-v2"),
+            manifest=manifest_1,
+            format_spec=format_spec,
+        )
+    # A-batch manifest + B-tenant 28-day eligible Forecast rows must be rejected.
+    with pytest.raises(readback.SimulatedDataValidationError, match="FORECAST_TENANT_MISMATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=manifest_1,
+            format_spec=format_spec,
+            forecast_daily_rows=_batch_forecast_rows(tenant_id=str(uuid.uuid4()), days=28),
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="FORECAST_STORE_NOT_IN_BATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=manifest_1,
+            format_spec=format_spec,
+            forecast_daily_rows=_batch_forecast_rows(store_id=str(uuid.uuid4()), days=28),
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="FORECAST_VIEW_VERSION_MISMATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=manifest_1,
+            format_spec=format_spec,
+            forecast_daily_rows=_batch_forecast_rows(view_version="forecast-training-view-v1", days=28),
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="FORECAST_DATASET_VERSION_MISMATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=manifest_1,
+            format_spec=format_spec,
+            forecast_daily_rows=_batch_forecast_rows(dataset_version="sim-other-v2", days=28),
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="FUTURE_FORECAST_ROW"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=manifest_1,
+            format_spec=format_spec,
+            forecast_daily_rows=_batch_forecast_rows(start_day=spec.as_of.date() - timedelta(days=5), days=28),
+        )
 
 
 def test_forecast_horizon_mid_series_historical_correction_excludes_affected_origins_and_keeps_healthy() -> None:
     from models.model_ready.contracts import DataBounds
     from models.model_ready.storage import LoadedModelReadyRows, ModelReadyDataError
     from modules.forecastops.domain import FORECASTOPS_FEATURE_SCHEMA_ID
+    from modules.learninghub import LearningHubService
+    from modules.learninghub.domain.dataset_snapshot import (
+        PointInTimeViolation,
+        build_dataset_snapshot,
+    )
     from product_ops.modeling.forecast_training import (
         HISTORICAL_CORRECTION_EXCLUSION_REASON,
+        HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON,
         ForecastHorizonContractError,
         HistoricalCorrectionPolicy,
         expand_forecast_horizon_rows,
@@ -2304,26 +2529,50 @@ def test_forecast_horizon_mid_series_historical_correction_excludes_affected_ori
 
     result = expand_forecast_horizon_samples(combined)
     assert result.policy is HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
-    assert len(result.excluded_samples) > 0
-    affected_dates = {corrected_store[idx]["date"] for idx in range(60, 89)}
+    prior_window_affected_dates = {corrected_store[idx]["date"] for idx in range(60, 89)}
+    excluded_prior = [
+        s for s in result.excluded_samples if s.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON
+    ]
+    excluded_outside = [
+        s
+        for s in result.excluded_samples
+        if s.reason == HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON
+    ]
+    assert len(excluded_prior) > 0
+    assert len(excluded_outside) > 0
     assert all(s.store_id == "store-corrected" for s in result.excluded_samples)
-    assert all(s.origin_date in affected_dates for s in result.excluded_samples)
-    assert all(
-        s.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON for s in result.excluded_samples
+    assert all(s.origin_date in prior_window_affected_dates for s in excluded_prior)
+    # Day 59's 4-week horizon window contains day 60 (corrected at 9/1 > 3/29 window end).
+    assert any(
+        s.origin_date == corrected_store[59]["date"] and s.horizon_weeks == 4
+        for s in excluded_outside
     )
-    assert all(
-        row["feature_snapshot_time"] < row["prediction_origin_time"] <= row["label_maturity_time"]
-        for row in result.rows
-    )
-    admitted_corrected_dates = {
-        row["date"] for row in result.rows if row["store_id"] == "store-corrected"
-    }
-    assert corrected_store[59]["date"] in admitted_corrected_dates
-    assert corrected_store[89]["date"] in admitted_corrected_dates
-    assert all(
-        row["date"] not in affected_dates
+    # Day 32's 4-week window ends on day 59 (healthy), while its 8-week window covers day 60 (excluded).
+    admitted_corrected_pairs = {
+        (row["date"], int(row["horizon_weeks"]))
         for row in result.rows
         if row["store_id"] == "store-corrected"
+    }
+    assert (corrected_store[59]["date"], 4) not in admitted_corrected_pairs
+    assert (corrected_store[32]["date"], 4) in admitted_corrected_pairs
+    assert (corrected_store[32]["date"], 8) not in admitted_corrected_pairs
+    assert any(
+        s.origin_date == corrected_store[32]["date"] and s.horizon_weeks == 8
+        for s in excluded_outside
+    )
+    assert (corrected_store[89]["date"], 4) in admitted_corrected_pairs
+    assert all(
+        row["date"] not in prior_window_affected_dates
+        for row in result.rows
+        if row["store_id"] == "store-corrected"
+    )
+    # Every admitted sample stays strictly within the declared PIT horizon window.
+    assert all(
+        row["feature_snapshot_time"]
+        < row["prediction_origin_time"]
+        <= row["label_maturity_time"]
+        <= row["prediction_origin_time"] + timedelta(weeks=int(row["horizon_weeks"]))
+        for row in result.rows
     )
     admitted_healthy = [row for row in result.rows if row["store_id"] == "store-healthy"]
     assert len(admitted_healthy) == len(expand_forecast_horizon_rows(healthy_store))
@@ -2333,15 +2582,28 @@ def test_forecast_horizon_mid_series_historical_correction_excludes_affected_ori
     assert summary["excluded_count"] == len(result.excluded_samples)
     assert summary["affected_stores"] == ["store-corrected"]
     assert summary["exclusion_reason_counts"] == {
-        HISTORICAL_CORRECTION_EXCLUSION_REASON: len(result.excluded_samples)
+        HISTORICAL_CORRECTION_EXCLUSION_REASON: len(excluded_prior),
+        HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON: len(excluded_outside),
     }
 
     with pytest.raises(
         ForecastHorizonContractError,
-        match="horizon label maturity cannot precede prediction origin",
+        match="horizon label maturity cannot exceed declared horizon observation window",
     ):
         expand_forecast_horizon_samples(
             combined,
+            historical_correction_policy=HistoricalCorrectionPolicy.FAIL_BATCH,
+        )
+
+    # Label-window-only correction (no prior-window shift) must still fail under FAIL_BATCH.
+    outside_only = _daily_rows(days=60, store_id="store-outside-only", source_prefix="oo")
+    outside_only[40]["label_maturity_time"] = t_corr
+    with pytest.raises(
+        ForecastHorizonContractError,
+        match="horizon label maturity cannot exceed declared horizon observation window",
+    ):
+        expand_forecast_horizon_samples(
+            outside_only,
             historical_correction_policy=HistoricalCorrectionPolicy.FAIL_BATCH,
         )
 
@@ -2375,6 +2637,40 @@ def test_forecast_horizon_mid_series_historical_correction_excludes_affected_ori
     with pytest.raises(ModelReadyDataError, match="label is not mature at training as_of_time"):
         prepare_model_rows(spec, replace(loaded, as_of_time=max_maturity - timedelta(seconds=1)))
 
+    # End-to-end snapshot registration must succeed and preserve healthy rows while excluding index 59 w4.
+    snapshot = LearningHubService().register_dataset_snapshot(
+        [row.mapping for row in prepared],
+        require_training_eligible=True,
+    )
+    assert snapshot.training_record_count == len(prepared)
+    snapshot_entity_ids = {record.entity_id for record in snapshot.records}
+    assert not any(
+        f":store-corrected:{corrected_store[59]['date'].isoformat()}:w4" in eid
+        for eid in snapshot_entity_ids
+    )
+    assert any(
+        f":store-corrected:{corrected_store[32]['date'].isoformat()}:w4" in eid
+        for eid in snapshot_entity_ids
+    )
+    assert any(
+        f":store-corrected:{corrected_store[89]['date'].isoformat()}:w4" in eid
+        for eid in snapshot_entity_ids
+    )
+    assert sum(1 for eid in snapshot_entity_ids if ":store-healthy:" in eid) == len(
+        admitted_healthy
+    )
+
+    # Confirm DatasetSnapshot PIT maturity gate was NOT relaxed.
+    sample_59 = {**prepared[0].mapping}
+    sample_59["entity_id"] = f"tenant-live-001:store-corrected:{corrected_store[59]['date']}:w4"
+    sample_59["feature_snapshot_time"] = corrected_store[59]["feature_snapshot_time"]
+    sample_59["prediction_origin_time"] = corrected_store[59]["prediction_origin_time"]
+    sample_59["label_maturity_time"] = t_corr
+    sample_59["training_as_of_time"] = t_corr
+    sample_59["features"] = {**sample_59["features"], "horizon_weeks": 4}
+    with pytest.raises(PointInTimeViolation, match="declared horizon observation window"):
+        build_dataset_snapshot([sample_59], require_training_eligible=True)
+
 
 @pytest.mark.requires_live_env
 def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and_origin_rows(
@@ -2383,8 +2679,10 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
     """Verify real PG16 model-ready load under mid-series order correction preserves healthy rows."""
     from models.model_ready.contracts import DataBounds
     from models.model_ready.storage import PostgresModelReadySource
+    from modules.learninghub import LearningHubService
     from product_ops.modeling.forecast_training import (
         HISTORICAL_CORRECTION_EXCLUSION_REASON,
+        HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON,
         ForecastHorizonContractError,
         HistoricalCorrectionPolicy,
         expand_forecast_horizon_samples,
@@ -2479,26 +2777,80 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
         after_loaded = source.load(spec, bounds)
         after_exp = expand_forecast_horizon_samples(after_loaded.rows)
         assert after_exp.policy is HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
-        assert len(after_exp.excluded_samples) > 0
+        excluded_reasons = {s.reason for s in after_exp.excluded_samples}
+        assert HISTORICAL_CORRECTION_EXCLUSION_REASON in excluded_reasons
+        assert HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON in excluded_reasons
         assert all(s.store_id == str(store_corrected) for s in after_exp.excluded_samples)
-        assert all(
-            s.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON for s in after_exp.excluded_samples
+        assert any(
+            s.origin_date == start_day + timedelta(days=59)
+            and s.horizon_weeks == 4
+            and s.reason == HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON
+            for s in after_exp.excluded_samples
         )
         after_healthy_count = sum(
             1 for r in after_exp.rows if str(r["store_id"]) == str(store_healthy)
         )
         assert after_healthy_count == baseline_healthy_count
         assert all(
-            row["feature_snapshot_time"] < row["prediction_origin_time"] <= row["label_maturity_time"]
+            row["feature_snapshot_time"]
+            < row["prediction_origin_time"]
+            <= row["label_maturity_time"]
+            <= row["prediction_origin_time"] + timedelta(weeks=int(row["horizon_weeks"]))
             for row in after_exp.rows
         )
         snapshot_as_of = max(r["label_maturity_time"] for r in after_exp.rows)
         prepared = prepare_model_rows(spec, replace(after_loaded, as_of_time=snapshot_as_of))
         assert len(prepared) == len(after_exp.rows)
+        snapshot = LearningHubService().register_dataset_snapshot(
+            [row.mapping for row in prepared],
+            require_training_eligible=True,
+        )
+        assert snapshot.training_record_count == len(prepared)
+        snap_ids = {record.entity_id for record in snapshot.records}
+        assert sum(1 for eid in snap_ids if f":{store_healthy}:" in eid) == baseline_healthy_count
+        assert any(
+            f":{store_corrected}:{(start_day + timedelta(days=32)).isoformat()}:w4" in eid
+            for eid in snap_ids
+        )
+        assert any(
+            f":{store_corrected}:{(start_day + timedelta(days=89)).isoformat()}:w4" in eid
+            for eid in snap_ids
+        )
+        assert not any(
+            f":{store_corrected}:{(start_day + timedelta(days=59)).isoformat()}:w4" in eid
+            for eid in snap_ids
+        )
+
+        # Verify PG16 inventory works for all four models and distinguishes 0 vs blocked_contract.
+        readback = _load_readback_module()
+        pg_inventories = {
+            model_key: source.inventory(MODEL_SPECS[model_key]).to_dict()
+            for model_key in ("forecastops", "sitescore", "heatzone", "avm")
+        }
+        assert pg_inventories["forecastops"]["contract_trainable"] is True
+        assert pg_inventories["forecastops"]["labeled_row_count"] > 0
+        assert pg_inventories["sitescore"]["contract_trainable"] is True
+        assert pg_inventories["sitescore"]["total_row_count"] is not None
+        assert pg_inventories["heatzone"]["contract_trainable"] is True
+        assert pg_inventories["heatzone"]["total_row_count"] is not None
+        assert pg_inventories["avm"]["contract_trainable"] is False
+        sim_spec = readback.forecast_simulated_spec(store_count=10, order_history_days=30)
+        pg_ledger = readback.build_cohort_denominator_ledger(
+            forecast_spec=sim_spec,
+            manifest={"manifest_version_sha256": "a" * 64, "store_inventory": [], "per_kind_counts": {}},
+            model_inventories=pg_inventories,
+        )
+        assert pg_ledger["model_ready_qualified_rows"]["forecastops"]["measurement_status"] == "measured"
+        assert pg_ledger["model_ready_qualified_rows"]["sitescore"]["measurement_status"] == "measured"
+        assert pg_ledger["model_ready_qualified_rows"]["sitescore"]["qualified_rows"] == 0
+        assert pg_ledger["model_ready_qualified_rows"]["heatzone"]["measurement_status"] == "measured"
+        assert pg_ledger["model_ready_qualified_rows"]["heatzone"]["qualified_rows"] == 0
+        assert pg_ledger["model_ready_qualified_rows"]["avm"]["measurement_status"] == "blocked_contract"
+        assert pg_ledger["model_ready_qualified_rows"]["avm"]["qualified_rows"] is None
 
         with pytest.raises(
             ForecastHorizonContractError,
-            match="horizon label maturity cannot precede prediction origin",
+            match="horizon label maturity cannot exceed declared horizon observation window",
         ):
             expand_forecast_horizon_samples(
                 after_loaded.rows,

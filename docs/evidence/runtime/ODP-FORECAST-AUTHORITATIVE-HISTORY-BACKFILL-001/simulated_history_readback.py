@@ -2842,6 +2842,12 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
         filter_future=True,
         replay=True,
     )
+    cross_module = build_cross_module_simulated_reconciliation(
+        spec=spec,
+        manifest=manifest,
+    )
+    manifest["cross_module_reconciliation"] = cross_module
+    manifest["cohort_denominators"] = cross_module["cohort_denominators"]
     manifest["head_sha"] = _git("rev-parse", "HEAD").strip()
     manifest["elapsed_seconds"] = round(time.monotonic() - started, 3)
     return manifest
@@ -3305,6 +3311,7 @@ def _collect_readback_state(
     scenario_events: Sequence[SimulatedScenarioEvent],
     snapshot_db_path: Path,
     snapshot_run_id: str,
+    out_loaded_rows: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     import psycopg
 
@@ -3366,12 +3373,19 @@ def _collect_readback_state(
             "FROM model_ready.forecast_training_view"
         )
         source = PostgresModelReadySource(client)
+        model_inventories = {
+            model_key: source.inventory(MODEL_SPECS[model_key]).to_dict()
+            for model_key in ("forecastops", "sitescore", "heatzone", "avm")
+        }
         inventory = source.inventory(model_spec)
         try:
             loaded = source.load(model_spec, bounds)
             load_error = None
         except ModelReadyDataError as exc:
             loaded, load_error = None, str(exc)
+        if out_loaded_rows is not None and loaded is not None:
+            out_loaded_rows["rows"] = loaded.rows
+            out_loaded_rows["as_of_time"] = loaded.as_of_time
 
     expected_tenant = str(spec.tenant_id)
     by_store: dict[str, list[date]] = defaultdict(list)
@@ -3562,6 +3576,7 @@ def _collect_readback_state(
         "segment_quality_report": segment_report,
         "training_contract": horizon,
         "dataset_snapshot": dataset_snapshot_summary,
+        "model_inventories": model_inventories,
     }
 
 
@@ -3711,6 +3726,14 @@ def evaluate_rerun_idempotency(
             and second_snapshot.get("lineage_record_count") == 1
         ),
     }
+    if "cross_module_reconciliation_sha256" in first_state or (
+        "cross_module_reconciliation_sha256" in second_state
+    ):
+        checks["cross_module_reconciliation_sha256"] = (
+            first_state.get("cross_module_reconciliation_sha256") is not None
+            and first_state.get("cross_module_reconciliation_sha256")
+            == second_state.get("cross_module_reconciliation_sha256")
+        )
     return {
         "verified": True,
         "idempotent": all(checks.values()),
@@ -3756,6 +3779,13 @@ def readback_receipt_failures(receipt: Mapping[str, Any], *, verify_rerun: bool)
     snapshot = receipt.get("dataset_snapshot", {})
     if snapshot.get("status") != "materialized" or snapshot.get("reloaded_matches_original") is not True:
         failures.append("DATASET_SNAPSHOT_NOT_REPRODUCED")
+    if "cross_module_reconciliation" in receipt:
+        cross_module = receipt.get("cross_module_reconciliation") or {}
+        if (
+            cross_module.get("netplan", {}).get("admission") != "ADMITTED"
+            or cross_module.get("financial_reconciliation", {}).get("reconciled") is not True
+        ):
+            failures.append("CROSS_MODULE_RECONCILIATION_FAILED")
     if verify_rerun:
         rerun = receipt.get("rerun_idempotency")
         if not rerun or rerun.get("verified") is not True:
@@ -3912,6 +3942,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             datetime.combine(last_utc_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
             100_000,
         )
+        manifest = build_simulated_manifest_receipt(
+            spec,
+            documents,
+            generator_digests=digests,
+            scenario_events=effective_events,
+            filter_future=True,
+            replay=True,
+        )
+        loaded_capture: dict[str, Any] = {}
         state = _collect_readback_state(
             params=params,
             spec=spec,
@@ -3923,7 +3962,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             scenario_events=effective_events,
             snapshot_db_path=snapshot_db_path,
             snapshot_run_id=f"sim-readback-{dbname}-1",
+            out_loaded_rows=loaded_capture,
         )
+        cross_module = build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=manifest,
+            forecast_daily_rows=loaded_capture.get("rows"),
+            forecast_as_of_time=loaded_capture.get("as_of_time"),
+            model_inventories=state["model_inventories"],
+        )
+        state["cross_module_reconciliation_sha256"] = cross_module["reconciliation_sha256"]
 
         rerun_idempotency: dict[str, Any] | None = None
         second_pass: dict[str, Any] | None = None
@@ -3931,6 +3979,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             second_pass = summarize_backfill_cli_pass(
                 _run_backfill_cli_pass(resume=False), resume=False
             )
+            rerun_loaded_capture: dict[str, Any] = {}
             rerun_state = _collect_readback_state(
                 params=params,
                 spec=spec,
@@ -3942,7 +3991,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 scenario_events=effective_events,
                 snapshot_db_path=snapshot_db_path,
                 snapshot_run_id=f"sim-readback-{dbname}-2",
+                out_loaded_rows=rerun_loaded_capture,
             )
+            rerun_cross_module = build_cross_module_simulated_reconciliation(
+                spec=spec,
+                manifest=manifest,
+                forecast_daily_rows=rerun_loaded_capture.get("rows"),
+                forecast_as_of_time=rerun_loaded_capture.get("as_of_time"),
+                model_inventories=rerun_state["model_inventories"],
+            )
+            rerun_state["cross_module_reconciliation_sha256"] = rerun_cross_module[
+                "reconciliation_sha256"
+            ]
             rerun_idempotency = evaluate_rerun_idempotency(
                 first_pass=first_pass,
                 second_pass=second_pass,
@@ -3955,6 +4015,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "statement": "Validated on SIMULATED data only. Not real-data, live, cloud or production validation.",
             "head_sha": _git("rev-parse", "HEAD").strip(),
             "worktree_clean": _git("status", "--porcelain", "--untracked-files=no").strip() == "",
+            "manifest_version_sha256": manifest["manifest_version_sha256"],
             "generator": {
                 "seed_commit": SEED_COMMIT,
                 "sha256": digests,
@@ -3997,6 +4058,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "segment_quality_report": state["segment_quality_report"],
             "training_contract": state["training_contract"],
             "dataset_snapshot": state["dataset_snapshot"],
+            "model_inventories": state["model_inventories"],
+            "cross_module_reconciliation": cross_module,
+            "cohort_denominators": cross_module["cohort_denominators"],
             "scenario_isolation": scenario_isolation,
             "proves_training_or_model_quality": False,
         }
@@ -4026,48 +4090,580 @@ def _assert_isolated_output(out_path: Path) -> None:
         )
 
 
+def _default_simulated_g2_format() -> Any:
+    """Explicit synthetic 6-combo engineering format without importing from tests/."""
+    from modules.site_economics.domain.formats import (
+        WASHER_LARGE_20KG_V1,
+        WASHER_MEDIUM_14KG_V1,
+        build_default_g2_standard_v1,
+    )
+    from modules.site_economics.domain.models import (
+        MachineClass,
+        MachineMixItem,
+        MachineMixSpec,
+    )
+
+    large = replace(
+        WASHER_LARGE_20KG_V1,
+        model_id="SYNTHETIC-COMBO-LARGE",
+        model_name="Synthetic large all-in-one",
+        machine_class=MachineClass.COMBO,
+    )
+    medium = replace(
+        WASHER_MEDIUM_14KG_V1,
+        model_id="SYNTHETIC-COMBO-MEDIUM",
+        model_name="Synthetic medium all-in-one",
+        machine_class=MachineClass.COMBO,
+    )
+    return replace(
+        build_default_g2_standard_v1(),
+        format_version="2.0.0-engineering",
+        format_name="Explicit synthetic six-combo engineering format",
+        description="Synthetic assumptions only; no production source or financial admission",
+        machine_mix=MachineMixSpec(
+            spec_id="SYNTHETIC-G2-SIX-COMBOS",
+            version="2.0.0-engineering",
+            items=(MachineMixItem(large, 3), MachineMixItem(medium, 3)),
+            installation_and_delivery_fee=80_000.0,
+        ),
+    )
+
+
+def _validate_manifest_for_spec(
+    spec: SimulatedDatasetSpec,
+    manifest: Mapping[str, Any],
+) -> None:
+    """Verify manifest integrity, spec binding, tenant/store ownership, and PIT bounds."""
+    if manifest.get("label") != SIMULATED_LABEL:
+        raise SimulatedDataValidationError(
+            "NON_SIMULATED_LABEL",
+            "cross-module reconciliation requires a SIMULATED manifest",
+        )
+    if manifest.get("schema_version") != SIMULATION_SCHEMA_VERSION:
+        raise SimulatedDataValidationError(
+            "INVALID_MANIFEST_SCHEMA",
+            f"Expected manifest schema_version={SIMULATION_SCHEMA_VERSION!r}, "
+            f"got {manifest.get('schema_version')!r}",
+        )
+    manifest_version_sha256 = str(manifest.get("manifest_version_sha256") or "").strip()
+    if not manifest_version_sha256:
+        raise SimulatedDataValidationError(
+            "INVALID_MANIFEST",
+            "manifest_version_sha256 is required for cross-module reconciliation",
+        )
+    if manifest.get("config_sha256") != spec.config_sha256() or manifest.get("config") != spec.to_dict():
+        raise SimulatedDataValidationError(
+            "MANIFEST_SPEC_MISMATCH",
+            "Manifest config does not match the supplied SimulatedDatasetSpec",
+        )
+
+    store_inventory = manifest.get("store_inventory")
+    if not isinstance(store_inventory, list) or not store_inventory:
+        raise SimulatedDataValidationError(
+            "EMPTY_STORE_INVENTORY", "manifest store_inventory must be non-empty"
+        )
+    if len(store_inventory) != int(spec.store_count):
+        raise SimulatedDataValidationError(
+            "STORE_INVENTORY_MISMATCH",
+            f"Expected {spec.store_count} stores in manifest store_inventory, got {len(store_inventory)}",
+        )
+    expected_tenant = str(spec.tenant_id)
+    valid_store_ids: set[str] = set()
+    for entry in store_inventory:
+        if not isinstance(entry, Mapping):
+            raise SimulatedDataValidationError(
+                "STORE_INVENTORY_MISMATCH", "store_inventory entries must be mappings"
+            )
+        if str(entry.get("tenant_id")) != expected_tenant:
+            raise SimulatedDataValidationError(
+                "TENANT_OWNERSHIP_MISMATCH",
+                f"Store tenant {entry.get('tenant_id')!r} != {expected_tenant!r}",
+            )
+        source_store_id = str(entry.get("source_store_id") or "").strip()
+        store_id = str(entry.get("store_id") or "").strip()
+        if (
+            not source_store_id
+            or entry.get("merchant_source_id") != spec.merchant_source_id
+            or store_id != str(store_id_for_place(source_store_id))
+            or store_id in valid_store_ids
+        ):
+            raise SimulatedDataValidationError(
+                "STORE_INVENTORY_MISMATCH",
+                f"Invalid or duplicate store inventory entry for {source_store_id!r}",
+            )
+        valid_store_ids.add(store_id)
+
+    per_kind_sha256 = manifest.get("per_kind_sha256")
+    if not isinstance(per_kind_sha256, Mapping):
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH", "manifest per_kind_sha256 is required"
+        )
+    expected_operational_sha = sha256_json(dict(per_kind_sha256))
+    if manifest.get("operational_content_sha256") != expected_operational_sha:
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH",
+            "manifest operational_content_sha256 does not match per_kind_sha256",
+        )
+
+    scenario_isolation = manifest.get("scenario_isolation")
+    if not isinstance(scenario_isolation, Mapping):
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH", "manifest scenario_isolation is required"
+        )
+    scenario_events = scenario_isolation.get("events")
+    if not isinstance(scenario_events, list):
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH", "manifest scenario_isolation.events must be a list"
+        )
+    expected_scenario_sha = sha256_json(scenario_events)
+    if (
+        scenario_isolation.get("scenario_content_sha256") != expected_scenario_sha
+        or manifest.get("scenario_content_sha256") != expected_scenario_sha
+    ):
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH",
+            "manifest scenario_content_sha256 does not match scenario_isolation.events",
+        )
+    for evt in scenario_events:
+        if not isinstance(evt, Mapping):
+            raise SimulatedDataValidationError(
+                "INVALID_SCENARIO_EVENT", "Serialized scenario event must be a mapping"
+            )
+        if str(evt.get("tenant_id")) != expected_tenant or str(evt.get("store_id")) not in valid_store_ids:
+            raise SimulatedDataValidationError(
+                "TENANT_OWNERSHIP_MISMATCH",
+                f"Scenario event {evt.get('event_id')!r} does not belong to batch tenant/stores",
+            )
+        injected_at = _parse_as_of(evt["injected_at"])
+        effective_from = _parse_as_of(evt["effective_from"])
+        if injected_at > spec.as_of or effective_from > spec.as_of:
+            raise SimulatedDataValidationError(
+                "FUTURE_INFORMATION_LEAKAGE",
+                f"Scenario event {evt.get('event_id')!r} crosses as_of={spec.as_of.isoformat()}",
+            )
+
+    population_comparison = manifest.get("store_population_comparison")
+    population_comparison_sha256 = manifest.get("store_population_comparison_sha256")
+    if population_comparison is not None:
+        if not isinstance(population_comparison, Mapping):
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest store_population_comparison must be a mapping or null",
+            )
+        expected_comp_sha = sha256_json(
+            {k: v for k, v in population_comparison.items() if k != "comparison_sha256"}
+        )
+        if (
+            population_comparison.get("comparison_sha256") != expected_comp_sha
+            or population_comparison_sha256 != expected_comp_sha
+        ):
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest store_population_comparison_sha256 does not match comparison content",
+            )
+    elif population_comparison_sha256 is not None:
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH",
+            "manifest store_population_comparison_sha256 must be null when comparison is absent",
+        )
+
+    generator = manifest.get("generator")
+    if not isinstance(generator, Mapping):
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH", "manifest generator metadata is required"
+        )
+    excluded_future_documents = manifest.get("excluded_future_documents")
+    excluded_future_events = manifest.get("excluded_future_events")
+    if not isinstance(excluded_future_documents, list) or not isinstance(excluded_future_events, list):
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH",
+            "manifest excluded_future_documents and excluded_future_events must be lists",
+        )
+    manifest_core = {
+        "schema_version": SIMULATION_SCHEMA_VERSION,
+        "config_sha256": spec.config_sha256(),
+        "generator": {
+            "seed_commit": generator.get("seed_commit"),
+            "sha256": generator.get("sha256"),
+        },
+        "operational_content_sha256": expected_operational_sha,
+        "scenario_content_sha256": expected_scenario_sha,
+        "store_inventory_sha256": sha256_json(store_inventory),
+        "store_population_comparison_sha256": population_comparison_sha256,
+        "per_kind_sha256": dict(per_kind_sha256),
+        "excluded_future_documents": excluded_future_documents,
+        "excluded_future_events": excluded_future_events,
+    }
+    if sha256_json(manifest_core) != manifest_version_sha256:
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH",
+            "manifest_version_sha256 does not match recomputed manifest content hash",
+        )
+
+    if "reconciliation" in manifest:
+        rec = manifest.get("reconciliation")
+        if (
+            not isinstance(rec, Mapping)
+            or rec.get("every_order_landed_once") is not True
+            or rec.get("reconciled") is not True
+            or rec.get("snapshot_set_verified") is not True
+        ):
+            raise SimulatedDataValidationError(
+                "MANIFEST_RECONCILIATION_INVALID",
+                "manifest reconciliation must verify every_order_landed_once, reconciled, and snapshot_set_verified",
+            )
+
+
+def _coerce_utc_datetime(value: Any, *, field_name: str) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    elif value in (None, ""):
+        raise SimulatedDataValidationError(
+            "INVALID_FORECAST_ROW", f"Forecast row missing {field_name}"
+        )
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _coerce_date(value: Any) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value in (None, ""):
+        raise SimulatedDataValidationError("INVALID_FORECAST_ROW", "Forecast row missing date")
+    return date.fromisoformat(str(value))
+
+
+def _validate_forecast_daily_rows_for_batch(
+    spec: SimulatedDatasetSpec,
+    manifest: Mapping[str, Any],
+    forecast_daily_rows: Sequence[Mapping[str, Any]],
+    *,
+    as_of_time: datetime,
+    historical_correction_policy: HistoricalCorrectionPolicy,
+) -> tuple[Any, str]:
+    """Validate Forecast daily rows against batch tenant/stores, version, and PIT cutoff via native owners."""
+    from models.model_ready.storage import LoadedModelReadyRows
+    from modules.learninghub.domain.dataset_snapshot import build_dataset_snapshot
+    from product_ops.modeling.release import prepare_model_rows
+
+    if not forecast_daily_rows:
+        raise SimulatedDataValidationError(
+            "EMPTY_FORECAST_ROWS", "forecast_daily_rows must be non-empty when supplied"
+        )
+    expected_tenant = str(spec.tenant_id)
+    valid_store_ids = {str(entry["store_id"]) for entry in manifest["store_inventory"]}
+    forecast_spec = MODEL_SPECS["forecastops"]
+    row_dates: list[date] = []
+    for row in forecast_daily_rows:
+        row_tenant = str(row.get("tenant_id") or "").strip()
+        if row_tenant != expected_tenant:
+            raise SimulatedDataValidationError(
+                "FORECAST_TENANT_MISMATCH",
+                f"Forecast row tenant {row_tenant!r} does not match batch tenant {expected_tenant!r}",
+            )
+        row_store = str(row.get("store_id") or "").strip()
+        if row_store not in valid_store_ids:
+            raise SimulatedDataValidationError(
+                "FORECAST_STORE_NOT_IN_BATCH",
+                f"Forecast row store {row_store!r} is not in manifest store_inventory",
+            )
+        view_name = str(row.get("view_name") or "").strip().removeprefix("model_ready.")
+        view_version = str(row.get("view_version") or "").strip()
+        if view_name != "forecast_training_view" or view_version != forecast_spec.expected_view_version:
+            raise SimulatedDataValidationError(
+                "FORECAST_VIEW_VERSION_MISMATCH",
+                f"Forecast row view {view_name!r}@{view_version!r} does not match "
+                f"forecast_training_view@{forecast_spec.expected_view_version!r}",
+            )
+        row_dataset_version = row.get("dataset_version")
+        if row_dataset_version not in (None, "") and str(row_dataset_version) != spec.dataset_version:
+            raise SimulatedDataValidationError(
+                "FORECAST_DATASET_VERSION_MISMATCH",
+                f"Forecast row dataset_version {row_dataset_version!r} != {spec.dataset_version!r}",
+            )
+        row_date = _coerce_date(row.get("date"))
+        if row_date > spec.as_of.date():
+            raise SimulatedDataValidationError(
+                "FUTURE_FORECAST_ROW",
+                f"Forecast row date {row_date.isoformat()} exceeds batch as_of date {spec.as_of.date().isoformat()}",
+            )
+        row_dates.append(row_date)
+        for ts_field in ("feature_snapshot_time", "prediction_origin_time", "label_maturity_time"):
+            ts_value = _coerce_utc_datetime(row.get(ts_field), field_name=ts_field)
+            if ts_value > as_of_time:
+                raise SimulatedDataValidationError(
+                    "FUTURE_FORECAST_ROW",
+                    f"Forecast row {ts_field}={ts_value.isoformat()} exceeds cutoff {as_of_time.isoformat()}",
+                )
+
+    expansion = expand_forecast_horizon_samples(
+        forecast_daily_rows,
+        historical_correction_policy=historical_correction_policy,
+    )
+    min_dt = datetime.combine(min(row_dates), datetime.min.time(), tzinfo=UTC)
+    max_dt = datetime.combine(max(row_dates) + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+    loaded = LoadedModelReadyRows(
+        rows=tuple(forecast_daily_rows),
+        relation=forecast_spec.relation,
+        bounds=DataBounds(min_dt, max_dt, max(10_000, len(forecast_daily_rows) + 10)),
+        query_sha256=sha256_json(
+            {
+                "manifest_version_sha256": manifest["manifest_version_sha256"],
+                "dataset_version": spec.dataset_version,
+                "row_count": len(forecast_daily_rows),
+            }
+        ),
+        as_of_time=as_of_time,
+    )
+    prepared = prepare_model_rows(forecast_spec, loaded)
+    snapshot = build_dataset_snapshot(
+        [row.mapping for row in prepared],
+        require_training_eligible=True,
+    )
+    return expansion, snapshot.dataset_snapshot_id
+
+
 def build_cohort_denominator_ledger(
     *,
     forecast_spec: SimulatedDatasetSpec,
     manifest: Mapping[str, Any],
-    sitescore_opening_count: int = 360,
-    opening_v1_count: int = 280,
-    opening_v2_count: int = 360,
-    forecast_eligible_daily_rows: int = 0,
+    model_inventories: Mapping[str, Mapping[str, Any]] | None = None,
+    forecast_eligible_daily_rows: int | None = None,
     forecast_horizon_rows_by_weeks: Mapping[str, int] | None = None,
-    qualified_model_rows: Mapping[str, int] | None = None,
+    forecast_exclusion_reason_counts: Mapping[str, int] | None = None,
+    opening_cohort_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Explicitly separate 10-store transaction, 360-store opening-only, and model-ready denominators."""
-    per_kind_counts = manifest.get("per_kind_counts", {})
-    qualified = dict(qualified_model_rows or {})
-    horizon_counts = dict(forecast_horizon_rows_by_weeks or {})
-    forecast_horizon_total = sum(int(v) for v in horizon_counts.values())
-    if "forecastops" not in qualified:
-        qualified["forecastops"] = forecast_horizon_total
-
-    sitescore_spec = sitescore_1899_simulated_spec(
-        store_count=sitescore_opening_count,
-        dataset_version=forecast_spec.dataset_version,
+    """Explicitly separate transaction, opening-only, and model-ready denominators; never default unknown to 0."""
+    per_kind_counts = manifest.get("per_kind_counts") or {}
+    inventories = dict(model_inventories or {})
+    comparison = manifest.get("store_population_comparison")
+    comparison_right = (
+        comparison.get("right")
+        if isinstance(comparison, Mapping) and isinstance(comparison.get("right"), Mapping)
+        else None
     )
+    comparison_reasons = (
+        list(comparison.get("non_mappable_reasons") or [])
+        if isinstance(comparison, Mapping)
+        else []
+    )
+
+    resolved_horizon_counts: dict[str, int | None]
+    if forecast_horizon_rows_by_weeks is not None:
+        resolved_horizon_counts = {
+            str(hw): int(forecast_horizon_rows_by_weeks.get(str(hw), 0))
+            for hw in FORECASTOPS_HORIZON_WEEKS
+        }
+        forecast_horizon_total: int | None = sum(
+            v for v in resolved_horizon_counts.values() if v is not None
+        )
+        horizon_status = "measured"
+    else:
+        resolved_horizon_counts = {str(hw): None for hw in FORECASTOPS_HORIZON_WEEKS}
+        forecast_horizon_total = None
+        horizon_status = "unknown_unmeasured"
+
+    forecast_inv = inventories.get("forecastops")
+    resolved_daily_rows: int | None
+    if forecast_eligible_daily_rows is not None:
+        resolved_daily_rows = int(forecast_eligible_daily_rows)
+        daily_status = "measured"
+    elif (
+        forecast_inv is not None
+        and forecast_inv.get("contract_trainable") is True
+        and forecast_inv.get("total_row_count") is not None
+    ):
+        resolved_daily_rows = int(forecast_inv["eligible_row_count"])
+        daily_status = "measured"
+    else:
+        resolved_daily_rows = None
+        daily_status = "unknown_unmeasured"
+
     model_ready_rows: dict[str, dict[str, Any]] = {}
     for model_key in ("forecastops", "sitescore", "heatzone", "avm"):
         spec = MODEL_SPECS[model_key]
-        row_count = int(qualified.get(model_key, 0))
-        meets_min = row_count >= int(spec.minimum_rows)
-        reasons: list[str] = []
-        if not meets_min:
-            reasons.append("BELOW_MODEL_MINIMUM_ROWS")
-        if model_key in ("sitescore", "heatzone") and row_count == 0:
-            reasons.append("NO_QUALIFIED_PIT_GEO_LABELS")
-        if model_key == "avm" and row_count == 0:
-            reasons.append("NO_QUALIFIED_DEAL_OUTCOMES")
-        model_ready_rows[model_key] = {
-            "relation": spec.relation,
-            "minimum_rows": int(spec.minimum_rows),
-            "qualified_rows": row_count,
-            "meets_minimum_rows": meets_min,
-            "prototype_3_row_fixture_not_equivalent_to_production_training": True,
-            "exclusion_reasons": reasons,
+        inv = inventories.get(model_key)
+        if inv is not None and inv.get("contract_trainable") is False:
+            blocked_reason = str(inv.get("blocked_reason") or "MODEL_READY_CONTRACT_BLOCKED")
+            model_ready_rows[model_key] = {
+                "relation": spec.relation,
+                "minimum_rows": int(spec.minimum_rows),
+                "measurement_status": "blocked_contract",
+                "contract_trainable": False,
+                "contract_blocked_reason": blocked_reason,
+                "total_rows": inv.get("total_row_count"),
+                "eligible_rows": None,
+                "ineligible_rows": None,
+                "unknown_eligibility_rows": None,
+                "eligible_unlabeled_rows": None,
+                "qualified_rows": None,
+                "meets_minimum_rows": False,
+                "ready": bool(inv.get("ready", False)),
+                "prototype_3_row_fixture_not_equivalent_to_production_training": True,
+                "exclusion_reasons": [blocked_reason, "CONTRACT_BLOCKED_UNMEASURED"],
+            }
+        elif inv is not None and inv.get("total_row_count") is not None:
+            labeled_rows = int(inv["labeled_row_count"])
+            eligible_rows = int(inv["eligible_row_count"])
+            ineligible_rows = int(inv["ineligible_row_count"])
+            unknown_elig_rows = int(inv["unknown_eligibility_row_count"])
+            eligible_unlabeled_rows = int(inv["eligible_unlabeled_row_count"])
+            qualified_rows = (
+                forecast_horizon_total
+                if model_key == "forecastops" and forecast_horizon_total is not None
+                else labeled_rows
+            )
+            meets_min = qualified_rows >= int(spec.minimum_rows)
+            reasons: list[str] = []
+            if not meets_min:
+                reasons.append("BELOW_MODEL_MINIMUM_ROWS")
+            if qualified_rows == 0:
+                reasons.append("NO_ELIGIBLE_LABELED_ROWS_IN_VIEW")
+            if ineligible_rows > 0:
+                reasons.append("INELIGIBLE_ROWS_PRESENT")
+            if unknown_elig_rows > 0:
+                reasons.append("UNKNOWN_ELIGIBILITY_ROWS_PRESENT")
+            if eligible_unlabeled_rows > 0:
+                reasons.append("ELIGIBLE_UNLABELED_ROWS_PRESENT")
+            entry: dict[str, Any] = {
+                "relation": spec.relation,
+                "minimum_rows": int(spec.minimum_rows),
+                "measurement_status": "measured",
+                "contract_trainable": True,
+                "contract_blocked_reason": inv.get("blocked_reason"),
+                "total_rows": int(inv["total_row_count"]),
+                "eligible_rows": eligible_rows,
+                "ineligible_rows": ineligible_rows,
+                "unknown_eligibility_rows": unknown_elig_rows,
+                "eligible_unlabeled_rows": eligible_unlabeled_rows,
+                "qualified_rows": qualified_rows,
+                "meets_minimum_rows": meets_min,
+                "ready": bool(inv.get("ready", False)),
+                "prototype_3_row_fixture_not_equivalent_to_production_training": True,
+                "exclusion_reasons": reasons,
+            }
+            if model_key == "forecastops":
+                entry["labeled_daily_rows"] = labeled_rows
+                entry["horizon_rows_by_weeks"] = dict(resolved_horizon_counts)
+            model_ready_rows[model_key] = entry
+        elif model_key == "forecastops" and forecast_horizon_total is not None:
+            meets_min = forecast_horizon_total >= int(spec.minimum_rows)
+            model_ready_rows[model_key] = {
+                "relation": spec.relation,
+                "minimum_rows": int(spec.minimum_rows),
+                "measurement_status": "measured_from_supplied_rows",
+                "contract_trainable": None,
+                "contract_blocked_reason": None,
+                "total_rows": None,
+                "eligible_rows": resolved_daily_rows,
+                "ineligible_rows": None,
+                "unknown_eligibility_rows": None,
+                "eligible_unlabeled_rows": None,
+                "qualified_rows": forecast_horizon_total,
+                "horizon_rows_by_weeks": dict(resolved_horizon_counts),
+                "meets_minimum_rows": meets_min,
+                "ready": None,
+                "prototype_3_row_fixture_not_equivalent_to_production_training": True,
+                "exclusion_reasons": (
+                    ["BELOW_MODEL_MINIMUM_ROWS"] if not meets_min else []
+                ),
+            }
+        else:
+            model_ready_rows[model_key] = {
+                "relation": spec.relation,
+                "minimum_rows": int(spec.minimum_rows),
+                "measurement_status": "unknown_unmeasured",
+                "contract_trainable": None,
+                "contract_blocked_reason": None,
+                "total_rows": None,
+                "eligible_rows": None,
+                "ineligible_rows": None,
+                "unknown_eligibility_rows": None,
+                "eligible_unlabeled_rows": None,
+                "qualified_rows": None,
+                "meets_minimum_rows": None,
+                "ready": None,
+                "prototype_3_row_fixture_not_equivalent_to_production_training": True,
+                "exclusion_reasons": ["MODEL_READY_INVENTORY_NOT_MEASURED"],
+            }
+
+    opening_cohort: dict[str, Any]
+    if comparison_right is not None:
+        v1_count = (
+            int(opening_cohort_evidence["opening_v1_count"])
+            if opening_cohort_evidence is not None
+            and opening_cohort_evidence.get("opening_v1_count") is not None
+            else None
+        )
+        v2_count = (
+            int(opening_cohort_evidence["opening_v2_count"])
+            if opening_cohort_evidence is not None
+            and opening_cohort_evidence.get("opening_v2_count") is not None
+            else None
+        )
+        opening_total = v1_count + v2_count if v1_count is not None and v2_count is not None else None
+        sitescore_inv = inventories.get("sitescore")
+        sitescore_reasons = list(comparison_reasons)
+        if (
+            sitescore_inv is not None
+            and sitescore_inv.get("contract_trainable") is True
+            and sitescore_inv.get("total_row_count") is not None
+        ):
+            trainable_sample_count: int | None = int(sitescore_inv["labeled_row_count"])
+            trainable_status = "measured"
+            is_trainable = trainable_sample_count >= int(MODEL_SPECS["sitescore"].minimum_rows)
+            sitescore_reasons.extend(model_ready_rows["sitescore"]["exclusion_reasons"])
+        elif sitescore_inv is not None and sitescore_inv.get("contract_trainable") is False:
+            trainable_sample_count = None
+            trainable_status = "blocked_contract"
+            is_trainable = False
+            sitescore_reasons.extend(model_ready_rows["sitescore"]["exclusion_reasons"])
+        else:
+            trainable_sample_count = None
+            trainable_status = "unknown_unmeasured"
+            is_trainable = False
+            sitescore_reasons.append("SITESCORE_INVENTORY_NOT_MEASURED")
+        opening_cohort = {
+            "present_in_manifest": True,
+            "source": "manifest.store_population_comparison.right",
+            "merchant_source_id": comparison_right.get("merchant_source_id"),
+            "tenant_id": comparison_right.get("tenant_id"),
+            "store_count": int(comparison_right["store_count"]),
+            "comparison_only": bool(comparison_right.get("comparison_only", True)),
+            "requires_extended_generator_ref": comparison_right.get(
+                "requires_extended_generator_ref"
+            ),
+            "opening_v1_count": v1_count,
+            "opening_v2_count": v2_count,
+            "opening_lineage_total": opening_total,
+            "opening_lineage_measurement_status": (
+                "measured" if opening_total is not None else "unknown_unmeasured"
+            ),
+            "trainable_sample_count": trainable_sample_count,
+            "trainable_sample_status": trainable_status,
+            "is_trainable_cohort": is_trainable,
+            "exclusion_reasons": list(dict.fromkeys(sitescore_reasons)),
+        }
+    else:
+        opening_cohort = {
+            "present_in_manifest": False,
+            "source": None,
+            "merchant_source_id": None,
+            "tenant_id": None,
+            "store_count": None,
+            "comparison_only": None,
+            "requires_extended_generator_ref": None,
+            "opening_v1_count": None,
+            "opening_v2_count": None,
+            "opening_lineage_total": None,
+            "opening_lineage_measurement_status": "unknown_unmeasured",
+            "trainable_sample_count": None,
+            "trainable_sample_status": "unknown_unmeasured",
+            "is_trainable_cohort": False,
+            "exclusion_reasons": ["NO_COMPARISON_POPULATION_IN_MANIFEST"],
         }
 
     ledger: dict[str, Any] = {
@@ -4078,30 +4674,30 @@ def build_cohort_denominator_ledger(
         "forecast_transaction_cohort": {
             "merchant_source_id": forecast_spec.merchant_source_id,
             "tenant_id": str(forecast_spec.tenant_id),
-            "store_count": int(forecast_spec.store_count),
-            "order_count": int(per_kind_counts.get(SourceKind.ORDERS.value, 0)),
-            "eligible_daily_rows": int(forecast_eligible_daily_rows),
-            "horizon_rows_by_weeks": {str(k): int(v) for k, v in sorted(horizon_counts.items())},
+            "store_count": len(manifest.get("store_inventory") or ()),
+            "order_count": (
+                int(per_kind_counts[SourceKind.ORDERS.value])
+                if SourceKind.ORDERS.value in per_kind_counts
+                else None
+            ),
+            "eligible_daily_rows": resolved_daily_rows,
+            "eligible_daily_rows_status": daily_status,
+            "horizon_rows_by_weeks": resolved_horizon_counts,
+            "horizon_measurement_status": horizon_status,
+            "forecast_exclusion_reason_counts": dict(
+                sorted((forecast_exclusion_reason_counts or {}).items())
+            ),
             "eligible_for_sitescore_training": False,
-            "exclusion_reasons": [
-                "NO_SHARED_OPENING_SNAPSHOT_WITH_SITESCORE_COHORT",
-                "DIFFERENT_TENANT_IDENTITY",
-            ],
+            "exclusion_reasons": (
+                comparison_reasons
+                if comparison_reasons
+                else [
+                    "NO_SHARED_OPENING_SNAPSHOT_WITH_SITESCORE_COHORT",
+                    "DIFFERENT_TENANT_IDENTITY",
+                ]
+            ),
         },
-        "sitescore_opening_only_cohort": {
-            "merchant_source_id": sitescore_spec.merchant_source_id,
-            "tenant_id": str(sitescore_spec.tenant_id),
-            "store_count": int(sitescore_opening_count),
-            "opening_v1_count": int(opening_v1_count),
-            "opening_v2_count": int(opening_v2_count),
-            "opening_lineage_total": int(opening_v1_count + opening_v2_count),
-            "trainable_sample_count": int(qualified.get("sitescore", 0)),
-            "is_trainable_cohort": False,
-            "exclusion_reasons": [
-                "OPENING_ONLY_COHORT_LACKS_PIT_TRANSACTIONS_AND_GEO_LABELS",
-                "COMPARISON_ONLY_EXTENDED_GENERATOR_SPEC",
-            ],
-        },
+        "sitescore_opening_only_cohort": opening_cohort,
         "model_ready_qualified_rows": model_ready_rows,
     }
     ledger["cohort_ledger_sha256"] = sha256_json(ledger)
@@ -4112,24 +4708,34 @@ def build_cross_module_simulated_reconciliation(
     *,
     spec: SimulatedDatasetSpec,
     manifest: Mapping[str, Any],
-    format_spec: Any,
+    format_spec: Any = None,
     forecast_daily_rows: Sequence[Mapping[str, Any]] | None = None,
+    forecast_as_of_time: datetime | None = None,
     historical_correction_policy: HistoricalCorrectionPolicy = (
         HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
     ),
-    sitescore_opening_count: int = 360,
+    model_inventories: Mapping[str, Mapping[str, Any]] | None = None,
+    opening_cohort_evidence: Mapping[str, Any] | None = None,
     monthly_rent: float = 40_000.0,
     area_ping: float = 28.0,
     demand_multiplier: float = 1.8,
 ) -> dict[str, Any]:
-    """Drive SiteEconomics, Feasibility, SiteScore v3, AVM, NetPlan/OpsBoard, and optional Forecast from one SIMULATED batch."""
+    """Drive SiteEconomics, Feasibility, SiteScore v3, HeatZone, AVM, NetPlan/OpsBoard, and Forecast from one SIMULATED batch."""
+    import h3
+
     from modules.avm.application.valuation import AVMService
     from modules.avm.domain.valuation import AVM_DEPRECIATION_VERSION
     from modules.avm.infrastructure import InMemoryAVMRepository
+    from modules.heatzone.domain.scoring import (
+        HEATZONE_FEATURE_VERSION,
+        HeatZoneFeatureInput,
+        score_heatzones,
+    )
     from modules.netplan.domain.planning import build_scenario_options
     from modules.netplan.integrations.emgi import (
         CandidateDecisionRequest,
         NetPlanEmgiIntegrationService,
+        compute_economics_assumptions_sha256,
     )
     from modules.opsboard.integrations.emgi import (
         ApprovalActor,
@@ -4140,6 +4746,7 @@ def build_cross_module_simulated_reconciliation(
         SimulationOverrides,
         SiteEconomicsService,
     )
+    from modules.site_economics.domain.contracts import SiteEconomicsDocument
     from modules.site_economics.domain.formats import TargetFormatRegistry
     from modules.site_economics.infrastructure.repositories import (
         InMemorySiteEconomicsRepository,
@@ -4151,32 +4758,75 @@ def build_cross_module_simulated_reconciliation(
     )
     from shared.auth import Role
 
-    manifest_version_sha256 = str(manifest.get("manifest_version_sha256") or "").strip()
-    if not manifest_version_sha256:
-        raise SimulatedDataValidationError(
-            "INVALID_MANIFEST", "manifest_version_sha256 is required for cross-module reconciliation"
-        )
-    if manifest.get("label") != SIMULATED_LABEL:
-        raise SimulatedDataValidationError(
-            "NON_SIMULATED_LABEL", "cross-module reconciliation requires a SIMULATED manifest"
-        )
-    store_inventory = manifest.get("store_inventory") or []
-    if not store_inventory:
-        raise SimulatedDataValidationError(
-            "EMPTY_STORE_INVENTORY", "manifest store_inventory must be non-empty"
-        )
+    _validate_manifest_for_spec(spec, manifest)
+    manifest_version_sha256 = str(manifest["manifest_version_sha256"])
+    store_inventory = manifest["store_inventory"]
     target_store = store_inventory[0]
     tenant_id = str(spec.tenant_id)
-    if str(target_store.get("tenant_id")) != tenant_id:
-        raise SimulatedDataValidationError(
-            "TENANT_OWNERSHIP_MISMATCH",
-            f"Store tenant {target_store.get('tenant_id')!r} != {tenant_id!r}",
-        )
     store_id = str(target_store["store_id"])
     source_store_id = str(target_store["source_store_id"])
     as_of_iso = spec.as_of.isoformat()
     period_key = spec.as_of.strftime("%Y-%m")
     context_id = f"ctx-{manifest_version_sha256[:16]}-{store_id}"
+
+    forecast_summary: dict[str, Any] = {
+        "status": "not_supplied",
+        "dataset_version": spec.dataset_version,
+        "manifest_version_sha256": manifest_version_sha256,
+        "tenant_id": tenant_id,
+        "target_store_id": store_id,
+        "store_ids": [],
+        "store_count": None,
+        "target_store_present": None,
+        "horizon_rows_by_weeks": {str(hw): None for hw in FORECASTOPS_HORIZON_WEEKS},
+    }
+    forecast_horizon_counts: dict[str, int] | None = None
+    forecast_eligible_daily: int | None = None
+    forecast_exclusion_counts: dict[str, int] = {}
+    validated_target_store_rows: list[Mapping[str, Any]] = []
+    if forecast_daily_rows is not None:
+        effective_forecast_as_of = forecast_as_of_time or spec.as_of
+        expansion, forecast_snapshot_id = _validate_forecast_daily_rows_for_batch(
+            spec,
+            manifest,
+            forecast_daily_rows,
+            as_of_time=effective_forecast_as_of,
+            historical_correction_policy=historical_correction_policy,
+        )
+        per_hw = Counter(int(row["horizon_weeks"]) for row in expansion.rows)
+        forecast_horizon_counts = {
+            str(hw): int(per_hw.get(hw, 0)) for hw in FORECASTOPS_HORIZON_WEEKS
+        }
+        forecast_eligible_daily = len(forecast_daily_rows)
+        exp_summary = expansion.summary()
+        forecast_exclusion_counts = dict(exp_summary["exclusion_reason_counts"])
+        expanded_store_ids = sorted({str(row["store_id"]) for row in expansion.rows})
+        validated_target_store_rows = sorted(
+            [
+                row
+                for row in forecast_daily_rows
+                if str(row.get("store_id")) == store_id
+            ],
+            key=lambda row: _coerce_date(row.get("date")),
+        )
+        forecast_summary = {
+            "status": "expanded",
+            "dataset_version": spec.dataset_version,
+            "manifest_version_sha256": manifest_version_sha256,
+            "dataset_snapshot_id": forecast_snapshot_id,
+            "tenant_id": tenant_id,
+            "target_store_id": store_id,
+            "store_ids": expanded_store_ids,
+            "store_count": len(expanded_store_ids),
+            "target_store_present": store_id in expanded_store_ids,
+            "daily_rows": forecast_eligible_daily,
+            "horizon_rows_by_weeks": forecast_horizon_counts,
+            **{
+                k: v
+                for k, v in exp_summary.items()
+                if k != "excluded_samples"
+            },
+        }
 
     market_context: dict[str, Any] = {
         "context_id": context_id,
@@ -4237,8 +4887,9 @@ def build_cross_module_simulated_reconciliation(
         },
     }
 
+    resolved_format = format_spec if format_spec is not None else _default_simulated_g2_format()
     registry = TargetFormatRegistry()
-    registry.register(format_spec)
+    registry.register(resolved_format)
     economics_repo = InMemorySiteEconomicsRepository()
     economics_doc = SiteEconomicsService(registry=registry).evaluate_site_market_context(
         market_context=market_context,
@@ -4250,11 +4901,49 @@ def build_cross_module_simulated_reconciliation(
         ),
     )
     economics_repo.save(economics_doc)
-    readback_economics = economics_repo.get_by_document_id(economics_doc.document_id)
-    if readback_economics is None:
+    reloaded_economics = economics_repo.get_by_document_id(economics_doc.document_id)
+    if reloaded_economics is None:
         raise SimulatedDataValidationError(
             "ECONOMICS_READBACK_MISSING", "Saved SiteEconomicsDocument could not be read back"
         )
+    # Round-trip through serialized JSON so persisted economics readback is verified independently.
+    persisted_economics = SiteEconomicsDocument.from_json(reloaded_economics.to_json())
+    if persisted_economics.source_market_context_sha256 != market_context_sha256:
+        raise SimulatedDataValidationError(
+            "ECONOMICS_CONTEXT_HASH_MISMATCH",
+            "Persisted SiteEconomicsDocument market context hash mismatch",
+        )
+    if persisted_economics.metadata.get("source_market_context_document_sha256") != market_context_sha256:
+        raise SimulatedDataValidationError(
+            "ECONOMICS_DOCUMENT_HASH_MISMATCH",
+            "Persisted SiteEconomicsDocument outer document hash mismatch",
+        )
+    econ_assumptions_sha = compute_economics_assumptions_sha256(
+        persisted_economics, currency=market_context["currency"]
+    )
+    if econ_assumptions_sha is None:
+        raise SimulatedDataValidationError(
+            "ECONOMICS_ASSUMPTIONS_UNVERIFIABLE",
+            "Persisted SiteEconomicsDocument assumptions snapshot is unverifiable",
+        )
+    # Built strictly from persisted SiteEconomicsDocument + input market context (never from NetPlan).
+    economics_persisted_basis: dict[str, Any] = {
+        "as_of": _parse_as_of(market_context["as_of"]).isoformat(),
+        "currency": market_context["currency"],
+        "period_unit": "month",
+        "period_grain": market_context["period_grain"],
+        "period_key": market_context["period_key"],
+        "horizon_months": persisted_economics.horizon_months,
+        "lease_term_months": persisted_economics.assumptions.lease_term_months,
+        "assumption_version": (
+            f"{persisted_economics.format_code}:{persisted_economics.format_version}:"
+            f"{econ_assumptions_sha[:12]}"
+        ),
+        "assumptions_sha256": econ_assumptions_sha,
+        "source_version": market_context["dataset_version"],
+        "valuation_perspective": "greenfield_cashflow_dcf_tax_shield",
+        "depreciation_semantics": "straight_line_tax_shield_over_useful_life",
+    }
 
     feasibility_doc = SiteFeasibilityService().evaluate_feasibility(
         site_id=store_id,
@@ -4267,12 +4956,51 @@ def build_cross_module_simulated_reconciliation(
         manifest_id=manifest_version_sha256,
         market_context=market_context,
         feasibility_doc=feasibility_doc,
-        economics_doc=readback_economics,
+        economics_doc=persisted_economics,
         tenant_id=tenant_id,
     )
 
-    items = format_spec.machine_mix.items
-    fee = float(format_spec.machine_mix.installation_and_delivery_fee)
+    # Wire HeatZone scoring onto the same SIMULATED batch/tenant/manifest.
+    h3_index = h3.latlng_to_cell(25.0330, 121.5654, 9)
+    prior_revenue_measured = bool(validated_target_store_rows)
+    if prior_revenue_measured:
+        last_28 = validated_target_store_rows[-28:]
+        last_90 = validated_target_store_rows[-90:]
+        hz_prior_28d_rev = round(sum(float(r["daily_net_revenue"]) for r in last_28), 6)
+        hz_prior_90d_rev = round(sum(float(r["daily_net_revenue"]) for r in last_90), 6)
+        hz_prior_90d_days = len(last_90)
+    else:
+        hz_prior_28d_rev = 0.0
+        hz_prior_90d_rev = 0.0
+        hz_prior_90d_days = 0
+    hz_input = HeatZoneFeatureInput(
+        h3_index=h3_index,
+        tenant_id=tenant_id,
+        h3_resolution=9,
+        feature_snapshot_time=spec.as_of,
+        view_version=HEATZONE_FEATURE_VERSION,
+        poi_count=12,
+        competitor_count=int(market_context["competitor"]["active_competitors"]),
+        active_listing_count=3,
+        median_listing_rent=float(market_context["rent"]["median_rent_per_ping"]),
+        competitor_capacity=float(market_context["competitor"]["active_competitors"]) * 10.0,
+        average_confidence=0.9,
+        source_snapshot_ids=(manifest_version_sha256,),
+        existing_store_count=len(store_inventory),
+        data_quality_score=0.95,
+        prior_opened_store_count=len(store_inventory),
+        prior_28d_cell_net_revenue=hz_prior_28d_rev,
+        prior_90d_cell_net_revenue=hz_prior_90d_rev,
+        prior_90d_transaction_days=hz_prior_90d_days,
+    )
+    hz_result = score_heatzones(
+        [hz_input],
+        prediction_origin_time=spec.as_of,
+        scored_at=spec.as_of,
+    )[0]
+
+    items = resolved_format.machine_mix.items
+    fee = float(resolved_format.machine_mix.installation_and_delivery_fee)
     equipment_cost = sum(float(i.total_capex) for i in items) + fee
     equipment_salvage = sum(float(i.total_residual_value) for i in items)
     useful_life_months = max(int(i.machine_model.useful_life_months) for i in items)
@@ -4281,11 +5009,11 @@ def build_cross_module_simulated_reconciliation(
     avm_case = avm_service.create_case(
         {
             "store_id": store_id,
-            "source_snapshot_ids": [manifest_version_sha256, readback_economics.document_id],
+            "source_snapshot_ids": [manifest_version_sha256, persisted_economics.document_id],
             "prediction_origin_time": as_of_iso,
-            "gm_ttm": max(0.0, float(readback_economics.metrics.average_monthly_ebitda) * 12.0),
+            "gm_ttm": max(0.0, float(persisted_economics.metrics.average_monthly_ebitda) * 12.0),
             "forecast_gm_next_12m": max(
-                0.0, float(readback_economics.metrics.average_monthly_ebitda) * 12.0
+                0.0, float(persisted_economics.metrics.average_monthly_ebitda) * 12.0
             ),
             "quality_score": 0.95,
             "asset_book_value": 0.0,
@@ -4328,12 +5056,12 @@ def build_cross_module_simulated_reconciliation(
                 site_id=store_id,
                 sitescore_doc=sitescore_doc,
                 feasibility_doc=feasibility_doc,
-                economics_doc=readback_economics,
+                economics_doc=persisted_economics,
             )
         ],
     )
     netplan_candidate = netplan_doc.candidates[0]
-    financial_basis = dict(netplan_candidate.evidence.financial_basis)
+    netplan_basis = dict(netplan_candidate.evidence.financial_basis)
     solver_options = build_scenario_options(
         candidate_sites=netplan_doc.candidate_site_inputs()
     )
@@ -4349,48 +5077,47 @@ def build_cross_module_simulated_reconciliation(
         ),
     )
     evidence_bundle = opsboard_service.evidence_bundle(review_packet.packet_id)
+    opsboard_basis = dict(evidence_bundle["candidate_evidence"][store_id]["financial_basis"])
 
-    forecast_summary: dict[str, Any] = {
-        "status": "not_supplied",
-        "dataset_version": spec.dataset_version,
-        "manifest_version_sha256": manifest_version_sha256,
-        "tenant_id": tenant_id,
-        "store_id": store_id,
+    candidate_input_dict = netplan_candidate.to_dict()["candidate_input"]
+    financial_checks = {
+        "economics_vs_netplan_basis_equal": economics_persisted_basis == netplan_basis,
+        "netplan_vs_opsboard_basis_equal": netplan_basis == opsboard_basis,
+        "market_context_sha256_equal": (
+            persisted_economics.source_market_context_sha256
+            == netplan_candidate.evidence.market_context_sha256
+            == market_context_sha256
+        ),
+        "document_digest_equal": netplan_doc.digest == evidence_bundle["document_digest"],
+        "open_cost_equal": (
+            candidate_input_dict is not None
+            and float(candidate_input_dict["open_cost"])
+            == float(persisted_economics.metrics.total_initial_cash_outlay)
+        ),
+        "expected_gross_margin_equal": (
+            candidate_input_dict is not None
+            and float(candidate_input_dict["expected_gross_margin"])
+            == float(persisted_economics.metrics.average_monthly_ebitda) * 12.0
+        ),
     }
-    forecast_horizon_counts: dict[str, int] = {}
-    forecast_eligible_daily = 0
-    if forecast_daily_rows is not None:
-        expansion = expand_forecast_horizon_samples(
-            forecast_daily_rows,
-            historical_correction_policy=historical_correction_policy,
-        )
-        per_hw = Counter(int(row["horizon_weeks"]) for row in expansion.rows)
-        forecast_horizon_counts = {str(k): int(v) for k, v in sorted(per_hw.items())}
-        forecast_eligible_daily = len(forecast_daily_rows)
-        forecast_summary = {
-            "status": "expanded",
-            "dataset_version": spec.dataset_version,
-            "manifest_version_sha256": manifest_version_sha256,
-            "tenant_id": tenant_id,
-            "store_id": store_id,
-            "daily_rows": forecast_eligible_daily,
-            "horizon_rows_by_weeks": forecast_horizon_counts,
-            **{
-                k: v
-                for k, v in expansion.summary().items()
-                if k != "excluded_samples"
-            },
-        }
+    financial_reconciliation = {
+        "reconciled": all(financial_checks.values()),
+        "checks": financial_checks,
+        "economics_persisted_basis": dict(economics_persisted_basis),
+        "netplan_basis": dict(netplan_basis),
+        "opsboard_basis": dict(opsboard_basis),
+    }
 
     cohort_denominators = build_cohort_denominator_ledger(
         forecast_spec=spec,
         manifest=manifest,
-        sitescore_opening_count=sitescore_opening_count,
+        model_inventories=model_inventories,
         forecast_eligible_daily_rows=forecast_eligible_daily,
         forecast_horizon_rows_by_weeks=forecast_horizon_counts,
+        forecast_exclusion_reason_counts=forecast_exclusion_counts,
+        opening_cohort_evidence=opening_cohort_evidence,
     )
 
-    candidate_input_dict = netplan_candidate.to_dict()["candidate_input"]
     deterministic_candidate_input = (
         {
             k: v
@@ -4409,21 +5136,24 @@ def build_cross_module_simulated_reconciliation(
         "store_id": store_id,
         "source_store_id": source_store_id,
         "as_of": as_of_iso,
-        "currency": financial_basis["currency"],
-        "period_grain": financial_basis["period_grain"],
-        "period_key": financial_basis["period_key"],
+        "currency": economics_persisted_basis["currency"],
+        "period_grain": economics_persisted_basis["period_grain"],
+        "period_key": economics_persisted_basis["period_key"],
         "market_context_id": context_id,
         "market_context_sha256": market_context_sha256,
         "forecast": forecast_summary,
         "site_economics": {
-            "contract_id": readback_economics.contract_id,
-            "contract_version": readback_economics.contract_version,
-            "engine_version": readback_economics.engine_version,
-            "source_market_context_id": readback_economics.source_market_context_id,
-            "source_market_context_sha256": readback_economics.source_market_context_sha256,
-            "financial_basis": dict(financial_basis),
-            "metrics": readback_economics.metrics.to_dict(),
-            "recommendation": readback_economics.decision.recommendation.value,
+            "contract_id": persisted_economics.contract_id,
+            "contract_version": persisted_economics.contract_version,
+            "engine_version": persisted_economics.engine_version,
+            "source_market_context_id": persisted_economics.source_market_context_id,
+            "source_market_context_sha256": persisted_economics.source_market_context_sha256,
+            "source_market_context_document_sha256": persisted_economics.metadata.get(
+                "source_market_context_document_sha256"
+            ),
+            "financial_basis": dict(economics_persisted_basis),
+            "metrics": persisted_economics.metrics.to_dict(),
+            "recommendation": persisted_economics.decision.recommendation.value,
         },
         "sitescore_v3": {
             "contract_id": sitescore_doc.contract_id,
@@ -4432,6 +5162,27 @@ def build_cross_module_simulated_reconciliation(
             "readiness": sitescore_doc.assessment.readiness.value,
             "availability": sitescore_doc.assessment.availability.value,
             "decision": sitescore_doc.assessment.decision.value,
+        },
+        "heatzone": {
+            "heat_zone_id": hz_result.heat_zone_id,
+            "h3_index": hz_result.h3_index,
+            "tenant_id": tenant_id,
+            "dataset_version": spec.dataset_version,
+            "manifest_version_sha256": manifest_version_sha256,
+            "model_version": hz_result.model_version,
+            "feature_version": hz_result.feature_version,
+            "state": hz_result.state.value,
+            "score": hz_result.score,
+            "confidence": hz_result.confidence,
+            "feature_snapshot_time": hz_result.feature_snapshot_time.isoformat(),
+            "prediction_origin_time": hz_result.prediction_origin_time.isoformat(),
+            "source_snapshot_ids": list(hz_result.source_snapshot_ids),
+            "prior_revenue_measured": prior_revenue_measured,
+            "prior_28d_cell_net_revenue": hz_prior_28d_rev if prior_revenue_measured else None,
+            "prior_90d_cell_net_revenue": hz_prior_90d_rev if prior_revenue_measured else None,
+            "prior_90d_transaction_days": hz_prior_90d_days if prior_revenue_measured else None,
+            "reasons": list(hz_result.reasons),
+            "warnings": list(hz_result.warnings),
         },
         "avm": {
             "model_version": avm_report.model_version,
@@ -4443,8 +5194,8 @@ def build_cross_module_simulated_reconciliation(
             "asset_lens_p50": avm_asset_lens.p50,
             "asset_depreciation_evidence": dict(avm_asset_lens.evidence["depreciation"]),
             "perspective_reconciliation": {
-                "site_economics_perspective": financial_basis["valuation_perspective"],
-                "site_economics_depreciation": financial_basis["depreciation_semantics"],
+                "site_economics_perspective": economics_persisted_basis["valuation_perspective"],
+                "site_economics_depreciation": economics_persisted_basis["depreciation_semantics"],
                 "avm_perspective": "existing_asset_carrying_value_straight_line",
                 "avm_depreciation_version": avm_report.depreciation_version,
                 "shared_equipment_original_cost": equipment_cost,
@@ -4456,20 +5207,22 @@ def build_cross_module_simulated_reconciliation(
             "admission": netplan_candidate.admission.value,
             "reasons": list(netplan_candidate.reasons),
             "market_context_sha256": netplan_candidate.evidence.market_context_sha256,
-            "financial_basis": dict(netplan_candidate.evidence.financial_basis),
+            "financial_basis": dict(netplan_basis),
             "policy_versions": dict(netplan_candidate.evidence.policy_versions),
             "candidate_input": deterministic_candidate_input,
             "solver_option_count": len(solver_options),
         },
+        "financial_reconciliation": financial_reconciliation,
         "cohort_denominators": cohort_denominators,
     }
     return {
         **deterministic_core,
         "reconciliation_sha256": sha256_json(deterministic_core),
         "run_artifacts": {
-            "economics_document_id": readback_economics.document_id,
+            "economics_document_id": persisted_economics.document_id,
             "feasibility_document_id": feasibility_doc.document_id,
             "sitescore_document_id": sitescore_doc.document_id,
+            "heat_zone_id": hz_result.heat_zone_id,
             "avm_case_id": avm_case.case_id,
             "avm_report_id": avm_report.report_id,
             "netplan_document_id": netplan_doc.document_id,
@@ -4515,10 +5268,13 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
         rec = manifest["reconciliation"]
+        cm = manifest.get("cross_module_reconciliation") or {}
         ok = bool(
             rec.get("every_order_landed_once")
             and rec.get("reconciled")
             and rec.get("replay_verified")
+            and cm.get("netplan", {}).get("admission") == "ADMITTED"
+            and cm.get("financial_reconciliation", {}).get("reconciled") is True
         )
         return 0 if ok else 1
 

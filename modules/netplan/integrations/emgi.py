@@ -40,6 +40,7 @@ from uuid import uuid4
 
 from modules.netplan.domain.planning import CandidateSiteInput
 from modules.site_economics.application.context_inputs import (
+    ContextSnapshot,
     SiteEconomicsInputError,
     content_sha256,
     select_market_context,
@@ -142,6 +143,15 @@ def _text(value: Any) -> str | None:
 
 
 _SUPPORTED_CURRENCIES = frozenset({"TWD"})
+_VERSIONED_BASIS_FIELDS = (
+    "as_of",
+    "currency",
+    "period_grain",
+    "period_key",
+    "dataset_version",
+    "source_version",
+    "product_version",
+)
 
 
 def compute_economics_assumptions_sha256(
@@ -154,16 +164,20 @@ def compute_economics_assumptions_sha256(
     discount_rate = _field(economics_doc, "annual_discount_rate")
     econ_meta = _as_mapping(_field(economics_doc, "metadata"))
     target_format_sha = _text(econ_meta.get("target_format_sha256"))
+    target_format_snapshot = _as_mapping(econ_meta.get("target_format_snapshot"))
     operating_snapshot = _as_mapping(econ_meta.get("operating_parameters_snapshot"))
     if (
         not assumptions_map
         or doc_horizon is None
         or discount_rate is None
         or target_format_sha is None
+        or not target_format_snapshot
         or not operating_snapshot
     ):
         return None
     try:
+        if content_sha256(dict(target_format_snapshot)) != target_format_sha:
+            return None
         operating_parameters_sha256 = content_sha256(dict(operating_snapshot))
         return content_sha256(
             {
@@ -624,12 +638,15 @@ class NetPlanEmgiIntegrationService:
                 CandidateAdmission.WITHHELD_PROVENANCE, "Evaluation manifest is missing."
             )
 
+        selected_snapshot: ContextSnapshot | None
         try:
-            context = select_market_context(
+            selected_snapshot = select_market_context(
                 market_context, site_id=site_id,
                 tenant_id=tenant_id or _text(_field(economics_doc, "tenant_id")),
-            ).context
+            )
+            context = selected_snapshot.context
         except SiteEconomicsInputError:
+            selected_snapshot = None
             context = {}
         if not context:
             verdict.downgrade(
@@ -659,7 +676,11 @@ class NetPlanEmgiIntegrationService:
         self._check_feasibility(feasibility_doc, market_context_id, verdict)
         self._check_economics(economics_doc, market_context_id, verdict)
         financial_basis = self._check_financial_basis(
-            context, market_context, economics_doc, verdict
+            context,
+            market_context,
+            economics_doc,
+            verdict,
+            selected_snapshot=selected_snapshot,
         )
         actual_context_hash = _market_context_digest(context, market_context)
         if actual_context_hash is None or _field(economics_doc, "source_market_context_sha256") != actual_context_hash:
@@ -862,16 +883,62 @@ class NetPlanEmgiIntegrationService:
         market_context: Any,
         economics_doc: Any,
         verdict: _Verdict,
+        *,
+        selected_snapshot: ContextSnapshot | None = None,
     ) -> tuple[tuple[str, Any], ...]:
         """Verify versioned as_of/currency/period/assumption/source bindings without recomputing SiteEconomics."""
+
+        root = _as_mapping(market_context)
+        is_wrapper = selected_snapshot is not None and selected_snapshot.document_id is not None
 
         def _ctx_value(name: str) -> Any:
             if name in context and context[name] is not None:
                 return context[name]
-            root = _as_mapping(market_context)
             if name in root and root[name] is not None:
                 return root[name]
             return None
+
+        if is_wrapper:
+            for field_name in _VERSIONED_BASIS_FIELDS:
+                child_val = context.get(field_name)
+                root_val = root.get(field_name)
+                if child_val is not None and root_val is not None and child_val != root_val:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Market context wrapper and site context disagree on financial basis version.",
+                    )
+                    break
+
+        econ_meta = _as_mapping(_field(economics_doc, "metadata"))
+        recorded_doc_sha = _text(econ_meta.get("source_market_context_document_sha256"))
+        recorded_doc_id = _text(econ_meta.get("source_market_context_document_id"))
+        has_doc_meta = (
+            "source_market_context_document_sha256" in econ_meta
+            or "source_market_context_document_id" in econ_meta
+        )
+        has_versioned_context = any(
+            _ctx_value(field_name) is not None for field_name in _VERSIONED_BASIS_FIELDS
+        )
+        has_outer_versioning = is_wrapper and any(
+            root.get(field_name) is not None for field_name in _VERSIONED_BASIS_FIELDS
+        )
+        if selected_snapshot is not None:
+            if has_doc_meta:
+                if recorded_doc_sha != selected_snapshot.document_sha256:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Economics source market context document content hash mismatch.",
+                    )
+                if recorded_doc_id != selected_snapshot.document_id:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Economics source market context document identity mismatch.",
+                    )
+            elif has_versioned_context or has_outer_versioning:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics document is missing producer market context document hash.",
+                )
 
         ctx_as_of_raw = _ctx_value("as_of")
         ctx_currency_raw = _ctx_value("currency")
@@ -900,7 +967,6 @@ class NetPlanEmgiIntegrationService:
                     "Economics financial basis as_of is invalid.",
                 )
 
-        econ_meta = _as_mapping(_field(economics_doc, "metadata"))
         fb = _as_mapping(econ_meta.get("financial_basis"))
         hash_currency = ctx_currency or _text(fb.get("currency")) or "TWD"
         computed_assumptions_sha = compute_economics_assumptions_sha256(
@@ -961,6 +1027,17 @@ class NetPlanEmgiIntegrationService:
                     "Economics financial basis horizon_months mismatch.",
                 )
 
+            assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
+            if (
+                "lease_term_months" in assumptions_map
+                and fb.get("lease_term_months") is not None
+                and fb.get("lease_term_months") != assumptions_map["lease_term_months"]
+            ):
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis lease_term_months mismatch.",
+                )
+
             fb_assumption_version = _text(fb.get("assumption_version"))
             if fb_assumption_version is None:
                 verdict.downgrade(
@@ -974,10 +1051,12 @@ class NetPlanEmgiIntegrationService:
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics financial basis assumptions_sha256 is missing.",
                 )
-            elif (
-                computed_assumptions_sha is not None
-                and computed_assumptions_sha != fb_assumptions_sha
-            ):
+            elif computed_assumptions_sha is None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis assumptions snapshot is missing or unverifiable.",
+                )
+            elif computed_assumptions_sha != fb_assumptions_sha:
                 verdict.downgrade(
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics financial basis assumptions content hash mismatch.",
@@ -1041,15 +1120,21 @@ class NetPlanEmgiIntegrationService:
             )
 
         # Case C: stripped wire document lacking both financial_basis and assumptions snapshot.
-        if (
-            ctx_as_of_raw is not None
-            or ctx_currency_raw is not None
-            or ctx_dataset_version is not None
-            or ctx_source_version is not None
-        ):
+        has_partial_assumptions_snapshot = bool(
+            _as_mapping(_field(economics_doc, "assumptions"))
+            or any(
+                key in econ_meta
+                for key in (
+                    "target_format_snapshot",
+                    "target_format_sha256",
+                    "operating_parameters_snapshot",
+                )
+            )
+        )
+        if has_versioned_context or has_partial_assumptions_snapshot:
             verdict.downgrade(
                 CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics document is missing versioned financial basis and assumptions snapshot.",
+                "Economics document is missing verifiable financial basis or assumptions snapshot.",
             )
         return ()
 

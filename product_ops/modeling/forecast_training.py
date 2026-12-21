@@ -16,6 +16,9 @@ from modules.forecastops.model_contract import FORECASTOPS_HORIZON_WEEKS
 HISTORICAL_CORRECTION_EXCLUSION_REASON = (
     "HISTORICAL_CORRECTION_LABEL_MATURITY_PRECEDES_PREDICTION_ORIGIN"
 )
+HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON = (
+    "HISTORICAL_CORRECTION_LABEL_MATURITY_OUTSIDE_HORIZON"
+)
 
 
 class ForecastHorizonContractError(ValueError):
@@ -90,14 +93,20 @@ def expand_forecast_horizon_samples(
 ) -> ForecastHorizonExpansionResult:
     """Expand daily model-ready rows into leakage-safe horizon targets.
 
-    Under ``EXCLUDE_AFFECTED_ORIGINS``, a sample whose label window already
-    completed on or after its calendar horizon end yet precedes an updated
-    ``prediction_origin_time`` (because a historical mid-series order inside
-    its 28-day prior feature window was corrected later) is excluded with an
-    explicit audit record rather than aborting unrelated healthy origins.
+    Under ``EXCLUDE_AFFECTED_ORIGINS``, two classes of samples affected by a
+    later mid-series historical order correction are excluded with explicit
+    audit records rather than aborting unrelated healthy origins:
+
+    - samples whose label window already completed on or after its calendar
+      horizon end yet precedes an updated ``prediction_origin_time`` (because a
+      prior-window row was corrected later); and
+    - samples whose ``label_maturity_time`` exceeds the declared horizon
+      observation window ``prediction_origin_time + timedelta(weeks=horizon_weeks)``
+      (because a row inside the future label window was corrected later).
+
     Genuinely premature labels (before the calendar horizon end) and feature
     timestamps violating ``feature_snapshot_time < prediction_origin_time``
-    always fail closed.
+    always fail closed. The DatasetSnapshot PIT maturity gate is unchanged.
     """
     try:
         policy = (
@@ -163,6 +172,7 @@ def expand_forecast_horizon_samples(
                     time.min,
                     tzinfo=UTC,
                 )
+                horizon_window_end = prediction_origin_time + timedelta(weeks=horizon_weeks)
                 if label_maturity_time < prediction_origin_time:
                     if (
                         label_maturity_time < horizon_calendar_end
@@ -182,6 +192,25 @@ def expand_forecast_horizon_samples(
                             prediction_origin_time=prediction_origin_time,
                             label_maturity_time=label_maturity_time,
                             reason=HISTORICAL_CORRECTION_EXCLUSION_REASON,
+                        )
+                    )
+                    continue
+                if label_maturity_time > horizon_window_end:
+                    if policy is HistoricalCorrectionPolicy.FAIL_BATCH:
+                        raise ForecastHorizonContractError(
+                            "horizon label maturity cannot exceed declared horizon observation window"
+                        )
+                    excluded_samples.append(
+                        ExcludedForecastHorizonSample(
+                            entity_id=entity_id,
+                            tenant_id=tenant_id,
+                            store_id=store_id,
+                            origin_date=origin_date,
+                            horizon_weeks=horizon_weeks,
+                            feature_snapshot_time=feature_snapshot_time,
+                            prediction_origin_time=prediction_origin_time,
+                            label_maturity_time=label_maturity_time,
+                            reason=HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON,
                         )
                     )
                     continue
@@ -208,8 +237,15 @@ def expand_forecast_horizon_samples(
                 )
     if not expanded:
         if excluded_samples:
+            if any(
+                sample.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON
+                for sample in excluded_samples
+            ):
+                raise ForecastHorizonContractError(
+                    "horizon label maturity cannot precede prediction origin"
+                )
             raise ForecastHorizonContractError(
-                "horizon label maturity cannot precede prediction origin"
+                "horizon label maturity cannot exceed declared horizon observation window"
             )
         raise ForecastHorizonContractError(
             "daily forecast rows do not contain a complete canonical horizon window"
@@ -313,6 +349,7 @@ def _source_ids(value: Any) -> tuple[str, ...]:
 
 __all__ = [
     "HISTORICAL_CORRECTION_EXCLUSION_REASON",
+    "HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON",
     "ExcludedForecastHorizonSample",
     "ForecastHorizonContractError",
     "ForecastHorizonExpansionResult",
