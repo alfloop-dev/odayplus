@@ -2369,3 +2369,524 @@ def test_canonical_evidence_ledger_http_active_identity_boundary_subject_binding
             assert purged_resp.json()["tenant_retained_count"] == 1
             assert purged_resp.json()["correlation_match_count"] == 1
             assert purged_resp.json()["correlation_export_ids"] == expected_ids
+
+
+def _setup_two_tenant_canonical_http(case, tmp_path, monkeypatch):
+    """Build two canonical tenants sharing one SQLite engine, audit log, evidence store, queue, and WORM sink."""
+    from modules.listing.domain.models import CandidateSiteDraft, ListingDedupKey
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from modules.opsboard.application.network_reviews import NetworkReviewService
+    from modules.opsboard.audit.application.evidence_general_admission import (
+        GeneralDecisionEvidenceSelection,
+        GeneralSiteScoreEvidenceAdmission,
+    )
+    from modules.opsboard.audit.application.evidence_general_retention import (
+        GeneralSiteScoreRetainedExport,
+    )
+    from modules.opsboard.audit.application.evidence_projection import EvidencePolicyScope
+    from modules.opsboard.audit.application.sitescore_evidence import (
+        SiteScoreCanonicalEvidenceResolver,
+        SiteScoreEvidenceSelector,
+    )
+    from shared.audit.durable_delivery import DurableAuditDelivery
+    from shared.audit.retained_delivery import RetainedEvidenceDelivery
+    from shared.auth import Principal, Role, Scope
+    from shared.domain.models import AddressLocation, CandidateSite, Listing
+    from shared.infrastructure.persistence.command_receipts import TenantScopedCommandReceiptStore
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+    from shared.infrastructure.persistence.operator_network_listings import (
+        DurableAssistedIntakeRepository,
+    )
+    from shared.infrastructure.persistence.repositories import (
+        DurableApprovalRepository,
+        DurableDecisionStore,
+        DurableListingRepository,
+        DurableSiteScoreRepository,
+    )
+    from shared.workflow.sitescore import DecisionAction, SiteScoreDecisionWorkflow
+    from tests.integration._operation_flag_fixtures import (
+        SITE_GO_FLAG,
+        enable_operation_flag,
+        new_operation_flags,
+    )
+    from tests.unit.test_network_canonical_review_projection import report
+
+    home_service, home_delivery, home_actor, _home_sel, sink = setup_general(case, tmp_path)
+    engine = home_delivery.engine
+    audit = home_delivery.audit_log
+    queue = home_delivery.queue
+    evidence_store = home_delivery.evidence_store
+
+    foreign_tenant = "foreign-canonical-r15-tenant"
+    foreign_subject = "foreign.r15.auditor"
+    foreign_restricted_subject = "foreign.r15.restricted"
+    home_restricted_subject = "home.r15.restricted"
+
+    f_store = TenantScopedDocumentStore(SqliteDocumentStore(engine), foreign_tenant)
+    f_scores = DurableSiteScoreRepository(f_store)
+    f_decisions = DurableDecisionStore(f_store)
+    f_workflow = SiteScoreDecisionWorkflow(store=f_decisions, audit_log=audit)
+    f_flags, f_queue = new_operation_flags(engine)
+    enable_operation_flag(f_flags, key=SITE_GO_FLAG, tenant_id=foreign_tenant, queue=f_queue, audit_log=audit)
+    f_review = NetworkReviewService(
+        seed_fixtures=False,
+        require_canonical=True,
+        decision_repository=f_decisions,
+        sitescore_repository=f_scores,
+        decision_workflow=f_workflow,
+        feature_flags=f_flags,
+        job_queue=f_queue,
+    )
+    f_approvals = DurableApprovalRepository(f_store)
+    f_workflow._approval_store = f_approvals
+    f_listings = DurableListingRepository(f_store)
+    f_intake = DurableAssistedIntakeRepository(f_store)
+    f_listing = Listing(listing_id="foreign-listing-r15", address_id="foreign-address-r15", tenant_id=foreign_tenant)
+    f_address = AddressLocation(address_id="foreign-address-r15", raw_address="foreign recorded address", tenant_id=foreign_tenant)
+    f_listings.save_listing(
+        f_listing,
+        f_address,
+        ListingDedupKey("foreign-source", "foreign-property", "foreign address", 0, 0),
+    )
+    f_candidate = CandidateSite(
+        candidate_site_id="foreign-review-candidate-r15",
+        listing_id=f_listing.listing_id,
+        address_id=f_address.address_id,
+        site_status="scored",
+    )
+    f_listings.save_candidate(
+        CandidateSiteDraft(listing=f_listing, address=f_address, candidate_site=f_candidate)
+    )
+    f_cand_service = NetworkListingService(
+        listing_repository=f_listings,
+        intake_repository=f_intake,
+        seed_fixtures=False,
+        tenant_id=foreign_tenant,
+    )
+    f_cand_service._review_decision_repository = f_decisions
+    f_review._candidate_workflow_service = f_cand_service
+    f_review._audit_delivery_factory = lambda tenant: DurableAuditDelivery(engine, tenant, queue, sink)
+    f_saved = f_scores.save_report(report(candidate_id="foreign-review-candidate-r15"))
+    f_dec = f_workflow.open_decision(
+        f_saved,
+        created_by="foreign-maker",
+        tenant_id=foreign_tenant,
+        correlation_id="foreign-create-cid-r15",
+        verified_creator=True,
+    )
+    f_workflow.submit_for_review(
+        f_dec.decision_id,
+        submitted_by="foreign-maker",
+        correlation_id="foreign-submit-cid-r15",
+        submission_summary="Foreign decision submission",
+        verified_submitter=True,
+    )
+    f_outcome = f_workflow.decide(
+        f_dec.decision_id,
+        action=DecisionAction.REJECT,
+        actor="foreign-reviewer",
+        reason="Foreign canonical decision for R15",
+        correlation_id="foreign-decide-cid-r15",
+        network_action="REJECT",
+        actor_role_id="siteReviewer",
+    )
+    f_delivery = RetainedEvidenceDelivery(
+        engine=engine,
+        tenant_id=foreign_tenant,
+        queue=queue,
+        evidence_store=evidence_store,
+        audit_log=audit,
+    )
+    f_resolver = SiteScoreCanonicalEvidenceResolver(
+        decisions=f_decisions,
+        reports=f_scores,
+        approvals=f_approvals,
+        audit_log=audit,
+        review_owner=f_review,
+    )
+    f_admission = GeneralSiteScoreEvidenceAdmission(f_resolver)
+    f_actor = Principal(
+        subject_id=foreign_subject,
+        roles=frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+        scope=Scope(tenant_id=foreign_tenant),
+    )
+    f_selector = SiteScoreEvidenceSelector(f_outcome.decision.decision_id, f_outcome.decision.version)
+    f_source = f_admission.source_owner.resolve_source(f_actor, f_selector)
+    f_scope = EvidencePolicyScope(
+        "json",
+        "authenticated-response",
+        f_source.events[0].occurred_at,
+        f_source.events[-1].occurred_at,
+    )
+    f_request = GeneralDecisionEvidenceSelection(f_selector, "Foreign canonical export R15", f_scope)
+    f_receipts = TenantScopedCommandReceiptStore(
+        queue, "sitescore-general-export", transaction_factory=engine.transaction
+    )
+    f_service = GeneralSiteScoreRetainedExport(f_admission, f_delivery, f_receipts)
+
+    key = SigningKey(
+        kid="owned-round15-two-tenant",
+        algorithm="HS256",
+        secret=b"engineering-round15-two-tenant-key",
+    )
+    principal_map = {
+        home_actor.subject_id: {
+            "roles": [Role.AUDITOR.value, Role.SITE_REVIEWER.value],
+            "scope": {"tenant_id": home_actor.tenant_id, "clearance": "HIGHLY_RESTRICTED"},
+        },
+        home_restricted_subject: {
+            "roles": [Role.AUDITOR.value, Role.SITE_REVIEWER.value],
+            "scope": {
+                "tenant_id": home_actor.tenant_id,
+                "clearance": "HIGHLY_RESTRICTED",
+                "store_ids": ["invisible-home-candidate"],
+            },
+        },
+        foreign_subject: {
+            "roles": [Role.AUDITOR.value, Role.SITE_REVIEWER.value],
+            "scope": {"tenant_id": foreign_tenant, "clearance": "HIGHLY_RESTRICTED"},
+        },
+        foreign_restricted_subject: {
+            "roles": [Role.AUDITOR.value, Role.SITE_REVIEWER.value],
+            "scope": {
+                "tenant_id": foreign_tenant,
+                "clearance": "HIGHLY_RESTRICTED",
+                "store_ids": ["invisible-foreign-candidate"],
+            },
+        },
+    }
+    boundary = AuthenticationBoundary(
+        AuthBoundaryConfig(
+            issuer="https://round15-two-tenant.invalid",
+            audiences=frozenset({"owned-audit-api"}),
+            signing_keys={key.kid: key},
+            principal_mappings=principal_map,
+        )
+    )
+    now = datetime.now(UTC)
+
+    def _tok(sub: str) -> str:
+        return encode_compact_jwt(
+            {
+                "sub": sub,
+                "iss": "https://round15-two-tenant.invalid",
+                "aud": "owned-audit-api",
+                "iat": now.timestamp(),
+                "exp": (now + timedelta(minutes=5)).timestamp(),
+            },
+            key,
+        )
+
+    services = {home_actor.tenant_id: home_service, foreign_tenant: f_service}
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def correlation(request, call_next):
+        request.state.correlation_id = request.headers.get("x-correlation-id", "round15-cid")
+        return await call_next(request)
+
+    app.include_router(
+        create_audit_router(
+            audit_log=audit,
+            evidence_store=evidence_store,
+            boundary=boundary,
+            canonical_service_for_tenant=lambda tenant: services[tenant],
+        )
+    )
+    client = TestClient(app)
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    return {
+        "client": client,
+        "tok": _tok,
+        "home_service": home_service,
+        "home_delivery": home_delivery,
+        "home_actor": home_actor,
+        "home_restricted": home_restricted_subject,
+        "foreign_service": f_service,
+        "foreign_delivery": f_delivery,
+        "foreign_actor": f_actor,
+        "foreign_restricted": foreign_restricted_subject,
+        "foreign_request": f_request,
+        "foreign_tenant": foreign_tenant,
+        "engine": engine,
+        "audit": audit,
+    }
+
+
+@pytest.mark.parametrize("corruption", ["bad_occurred_at", "event_hash", "bad_metadata_json"])
+def test_round15_http_purged_foreign_export_with_corrupt_audit_does_not_503_unrelated_tenant(
+    case, tmp_path, monkeypatch, corruption
+):
+    """Round-15 Finding 3: verified purged foreign canonical export with single corrupt audit row stays 200 for unrelated tenant."""
+    ctx = _setup_two_tenant_canonical_http(case, tmp_path, monkeypatch)
+    client = ctx["client"]
+    tok = ctx["tok"]
+    f_req = ctx["foreign_request"]
+    f_corr = f"corr-r15-foreign-export-{corruption}"
+    f_body = {
+        "decision_id": f_req.selector.decision_id,
+        "expected_decision_version": f_req.selector.expected_decision_version,
+        "sections": list(f_req.selector.sections),
+        "reason": f_req.reason,
+        "from_time": f_req.scope.period_start.isoformat(),
+        "to_time": f_req.scope.period_end.isoformat(),
+        "format": "json",
+    }
+    created = client.post(
+        "/audit/evidence/export",
+        json=f_body,
+        headers={
+            "Authorization": f"Bearer {tok(ctx['foreign_actor'].subject_id)}",
+            "Idempotency-Key": f"r15-foreign-key-{corruption}",
+            "x-correlation-id": f_corr,
+        },
+    )
+    assert created.status_code == 201, created.text
+    export_id = created.json()["export_id"]
+    rec = ctx["foreign_delivery"].evidence_store.get(export_id)
+    assert rec is not None
+    governance(ctx["foreign_delivery"], rec, "purge")
+
+    if corruption == "bad_occurred_at":
+        ctx["engine"].execute(
+            "UPDATE durable_audit_events SET occurred_at = ? WHERE event_id = ?",
+            ("not-an-iso-timestamp", rec.audit_event_id),
+        )
+    elif corruption == "event_hash":
+        ctx["engine"].execute(
+            "UPDATE durable_audit_events SET event_hash = ? WHERE event_id = ?",
+            ("0" * 64, rec.audit_event_id),
+        )
+    else:
+        ctx["engine"].execute(
+            "UPDATE durable_audit_events SET metadata_json = ? WHERE event_id = ?",
+            ("{corrupt-json", rec.audit_event_id),
+        )
+
+    for query_corr in ("corr-unrelated", f_corr):
+        # Unrelated home full observer gets 200 OK with zero counts and no export_id leak.
+        home_full = client.get(
+            "/audit/evidence/ledger",
+            params={"correlation_id": query_corr},
+            headers={"Authorization": f"Bearer {tok(ctx['home_actor'].subject_id)}"},
+        )
+        assert home_full.status_code == 200, (corruption, query_corr, home_full.text)
+        body = home_full.json()
+        assert body["tenant_retained_count"] == 0
+        assert body["correlation_match_count"] == 0
+        assert body["correlation_export_ids"] == []
+        assert export_id not in home_full.text
+
+        # Unrelated home restricted observer gets 200 OK.
+        home_restr = client.get(
+            "/audit/evidence/ledger",
+            params={"correlation_id": query_corr},
+            headers={"Authorization": f"Bearer {tok(ctx['home_restricted'])}"},
+        )
+        assert home_restr.status_code == 200, home_restr.text
+        assert home_restr.json()["tenant_retained_count"] == 0
+
+    # Record's own tenant full observer MUST STILL fail closed with 503.
+    own_full = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": f_corr},
+        headers={"Authorization": f"Bearer {tok(ctx['foreign_actor'].subject_id)}"},
+    )
+    assert own_full.status_code == 503, (corruption, own_full.text)
+    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in own_full.text
+    assert export_id not in own_full.text
+
+    # Record's own tenant restricted observer stays 200 OK (no existence oracle).
+    own_restr = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": f_corr},
+        headers={"Authorization": f"Bearer {tok(ctx['foreign_restricted'])}"},
+    )
+    assert own_restr.status_code == 200, own_restr.text
+    assert own_restr.json()["tenant_retained_count"] == 0
+
+    # True dependency outage MUST return 503 for BOTH full and restricted observers.
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("audit storage unavailable")
+
+    monkeypatch.setattr(ctx["audit"], "get_event", _boom)
+    for sub in (ctx["home_actor"].subject_id, ctx["home_restricted"]):
+        outage = client.get(
+            "/audit/evidence/ledger",
+            params={"correlation_id": "corr-unrelated"},
+            headers={"Authorization": f"Bearer {tok(sub)}"},
+        )
+        assert outage.status_code == 503, (sub, outage.text)
+        assert "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE" in outage.text
+
+
+@pytest.mark.parametrize(
+    "fail_case",
+    ["orphan_tombstone", "tampered_snapshot_anchor", "split_brain_home_claim", "purged_foreign_legacy"],
+)
+def test_round15_http_unattributable_or_conflicting_purged_tombstone_still_503_for_home(
+    case, tmp_path, monkeypatch, fail_case
+):
+    """Negative fail-closed controls: never relax merely because touches_tenant=False."""
+    from shared.audit.integrity import sha256_hex
+    from shared.audit.persistence import (
+        GovernedEvidenceOperation,
+        RetainedEvidence,
+        tombstone_retained_evidence,
+    )
+
+    ctx = _setup_two_tenant_canonical_http(case, tmp_path, monkeypatch)
+    client = ctx["client"]
+    tok = ctx["tok"]
+    engine = ctx["engine"]
+    now = datetime.now(UTC)
+
+    if fail_case == "orphan_tombstone":
+        checksum = sha256_hex({"kind": "orphan"})
+        rec = RetainedEvidence(
+            export_id="evd-r15-orphan",
+            program_id="missing-program-r15",
+            purpose="orphan tombstone",
+            requested_by="unknown.actor",
+            audit_event_id="",
+            bundle_checksum=checksum,
+            data_classification="confidential",
+            sensitive=False,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id="corr-r15-orphan",
+            bundle={"bundle_checksum": checksum},
+        )
+        saved = ctx["foreign_delivery"].evidence_store.save(rec)
+        governance(ctx["foreign_delivery"], saved, "purge")
+    elif fail_case in {"tampered_snapshot_anchor", "split_brain_home_claim"}:
+        f_req = ctx["foreign_request"]
+        f_body = {
+            "decision_id": f_req.selector.decision_id,
+            "expected_decision_version": f_req.selector.expected_decision_version,
+            "sections": list(f_req.selector.sections),
+            "reason": f_req.reason,
+            "from_time": f_req.scope.period_start.isoformat(),
+            "to_time": f_req.scope.period_end.isoformat(),
+            "format": "json",
+        }
+        created = client.post(
+            "/audit/evidence/export",
+            json=f_body,
+            headers={
+                "Authorization": f"Bearer {tok(ctx['foreign_actor'].subject_id)}",
+                "Idempotency-Key": f"r15-neg-{fail_case}",
+                "x-correlation-id": f"corr-r15-neg-{fail_case}",
+            },
+        )
+        assert created.status_code == 201, created.text
+        export_id = created.json()["export_id"]
+        rec = ctx["foreign_delivery"].evidence_store.get(export_id)
+        assert rec is not None
+        governance(ctx["foreign_delivery"], rec, "purge")
+        engine.execute(
+            "UPDATE durable_audit_events SET occurred_at = ? WHERE event_id = ?",
+            ("not-an-iso-timestamp", rec.audit_event_id),
+        )
+        if fail_case == "tampered_snapshot_anchor":
+            engine.execute(
+                "UPDATE durable_audit_events SET event_hash = ? "
+                "WHERE event_type = ? AND resource = ?",
+                ("f" * 64, "audit.evidence.retained_snapshot.v1", f"audit-evidence/{export_id}"),
+            )
+        else:
+            raw = engine.query_one(
+                "SELECT metadata_json FROM durable_audit_events WHERE event_id = ?",
+                (rec.audit_event_id,),
+            )
+            meta = json.loads(raw["metadata_json"])
+            meta["tenant_id"] = ctx["home_actor"].tenant_id
+            engine.execute(
+                "UPDATE durable_audit_events SET metadata_json = ? WHERE event_id = ?",
+                (json.dumps(meta), rec.audit_event_id),
+            )
+    else:
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "false")
+        leg_payload = {
+            "program_id": "legacy-foreign-r15",
+            "purpose": "Legacy foreign purged export",
+            "requested_by": ctx["foreign_actor"].subject_id,
+            "from_time": (now - timedelta(days=1)).isoformat(),
+            "to_time": now.isoformat(),
+            "correlation_ids": ["corr-r15-legacy-foreign"],
+            "export_scope": "decision_cards",
+            "data_classification": "confidential",
+            "sensitive": False,
+            "decision_cards": [
+                {
+                    "decision_id": "legacy-card-r15",
+                    "decision_type": "program_review",
+                    "module": "opsboard",
+                    "title": "Legacy Foreign Card",
+                    "subject_ref": "legacy-foreign-r15",
+                    "outcome": "approved",
+                    "owner": ctx["foreign_actor"].subject_id,
+                    "decided_at": (now - timedelta(days=1)).isoformat(),
+                    "rationale": "Legacy foreign rationale",
+                    "input_snapshot_id": "snap-r15",
+                    "evidence_refs": ["ev-r15"],
+                    "subsidy_requirements": ["DECISION"],
+                    "approval_ref": "apr-r15",
+                }
+            ],
+        }
+        created = client.post(
+            "/audit/evidence/export",
+            json=leg_payload,
+            headers={
+                "Authorization": f"Bearer {tok(ctx['foreign_actor'].subject_id)}",
+                "x-correlation-id": "corr-r15-legacy-foreign",
+            },
+        )
+        assert created.status_code == 201, created.text
+        export_id = created.json()["export_id"]
+        rec = ctx["foreign_delivery"].evidence_store.get(export_id)
+        assert rec is not None
+        tomb = tombstone_retained_evidence(
+            rec,
+            context=GovernedEvidenceOperation(
+                actor="retention.bot",
+                role="retention_manager",
+                reason="retention expiry",
+                correlation_id=f"corr-purge-{export_id}",
+                requested_at=now,
+            ),
+        )
+        engine.execute(
+            "UPDATE durable_evidence_bundles SET bundle_json = ?, purged_at = ?, "
+            "tombstone_hash = ?, governance_log_json = ?, governance_hash = ? WHERE export_id = ?",
+            (
+                json.dumps(tomb.bundle),
+                tomb.purged_at.isoformat(),
+                tomb.tombstone_hash,
+                json.dumps(list(tomb.governance_log)),
+                tomb.governance_hash,
+                export_id,
+            ),
+        )
+        engine.execute(
+            "UPDATE durable_audit_events SET occurred_at = ? WHERE event_id = ?",
+            ("not-an-iso-timestamp", rec.audit_event_id),
+        )
+        monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+
+    resp = client.get(
+        "/audit/evidence/ledger",
+        params={"correlation_id": "corr-unrelated"},
+        headers={"Authorization": f"Bearer {tok(ctx['home_actor'].subject_id)}"},
+    )
+    assert resp.status_code == 503, (fail_case, resp.text)
+    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in resp.text, (
+        fail_case,
+        resp.text,
+    )

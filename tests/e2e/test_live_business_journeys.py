@@ -1270,8 +1270,25 @@ class BusinessWeb:
             return bool(roles & {"site_reviewer", "expansion_user", "executive"})
 
         def _project_operator_package_row(row: dict[str, Any]) -> dict[str, Any]:
+            export_id = row["export_id"]
+            audit_event_id = (
+                row["_audit_event_id"] if "_audit_event_id" in row else f"evt-{export_id}"
+            )
+            correlation_id = (
+                row["_correlation_id"] if "_correlation_id" in row else f"corr-{export_id}"
+            )
+            bundle_checksum = (
+                row["_bundle_checksum"]
+                if "_bundle_checksum" in row
+                else hashlib.sha256(f"bundle:{export_id}".encode()).hexdigest()
+            )
+            record_hash = (
+                row["_record_hash"]
+                if "_record_hash" in row
+                else hashlib.sha256(f"record:{export_id}".encode()).hexdigest()
+            )
             return {
-                "id": row["export_id"],
+                "id": export_id,
                 "range": f"{row['period_start']} – {row['period_end']}",
                 "mod": "SiteScore",
                 "fmt": "json",
@@ -1284,12 +1301,12 @@ class BusinessWeb:
                 "sections": list(row.get("_sections", ["decision_log", "audit"])),
                 "reason": row["reason"],
                 "programLabel": row.get("_program_label"),
-                "auditEventId": row.get("_audit_event_id"),
-                "correlationId": row.get("_correlation_id"),
+                "auditEventId": audit_event_id,
+                "correlationId": correlation_id,
                 "sourceDigest": row.get("_source_digest"),
                 "artifactSha256": row.get("_artifact_sha256"),
-                "bundleChecksum": row.get("_bundle_checksum"),
-                "recordHash": row.get("_record_hash"),
+                "bundleChecksum": bundle_checksum,
+                "recordHash": record_hash,
                 "classification": row["classification"],
                 "retentionPolicy": bj.OPERATOR_EXPORT_RETENTION_CLASS,
                 "retainUntil": row["retain_until"],
@@ -10218,3 +10235,288 @@ def test_cli_failure_receipt_preflight_and_readback_isolation_and_unapproved_fie
         assert entry["captured"]["exporter_readback"]["operator_packages"] is None
         assert entry["captured"]["exporter_readback"]["operator_packages_count"] is None
     assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+@pytest.mark.parametrize(
+    "case_name,expected_blocker,expect_pass",
+    [
+        ("prior_program_label_object", "read:governance_history", False),
+        ("prior_entity_ref_missing", "read:governance_history", False),
+        ("prior_entity_ref_mismatch", "read:governance_history", False),
+        ("readback_entity_ref_missing", "readback:exporter_served_decision", False),
+        ("readback_entity_ref_mismatch", "readback:exporter_served_decision", False),
+        ("source_decision_version_object", "read:governance_history", False),
+        ("source_decision_version_string", "read:governance_history", False),
+        ("prior_legal_nullables", None, True),
+    ],
+)
+def test_round15_cli_projection_types_entity_ref_and_source_diagnostics(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    expected_blocker: str | None,
+    expect_pass: bool,
+) -> None:
+    """Round-15 Finding 1: validate projection value types, entityRef==decisionId, and fixed diagnostics."""
+    secret_obj_val = "SECRET-R15-OBJ-VALUE"
+    secret_ver_val = "SECRET-R15-RAW-VER"
+    prior_id = "evd-r15-prior-0001"
+    prior_dec = "sitescore-decision-r15-prior"
+
+    class R15ProjWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            if case_name.startswith("prior_"):
+                row: dict[str, Any] = {
+                    "_requested_by": account_id("governance.auditor"),
+                    "_tenant_id": TENANT,
+                    "_audit_event_id": "evt-r15-prior-0001",
+                    "_correlation_id": "corr-r15-prior-0001",
+                    "_bundle_checksum": "a" * 64,
+                    "_record_hash": "b" * 64,
+                    "_source_digest": None if case_name == "prior_legal_nullables" else "c" * 64,
+                    "_artifact_sha256": None if case_name == "prior_legal_nullables" else "d" * 64,
+                    "_program_label": (
+                        {"nested": secret_obj_val}
+                        if case_name == "prior_program_label_object"
+                        else None
+                    ),
+                    "_decision_version": None if case_name == "prior_legal_nullables" else 1,
+                    "export_id": prior_id,
+                    "decision_id": prior_dec,
+                    "reason": "Prior export for R15 type check",
+                    "generated_at": "2026-06-01T09:00:00+00:00",
+                    "period_start": "2026-05-01T00:00:00+00:00",
+                    "period_end": "2026-05-31T23:59:59+00:00",
+                    "classification": "confidential",
+                    "masked": True,
+                    "retain_until": "2031-06-01T09:00:00+00:00",
+                    "legal_hold": False,
+                    "purged_at": None,
+                    "delivery_status": "pending",
+                    "external_acknowledged": False,
+                    "download_ready": False,
+                }
+                self.evidence_exports = [row]
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            resp = super().request(method, path, **kwargs)
+            if method != "GET" or resp.status != 200:
+                return resp
+            if bare == "/api/v1/operator/governance/evidence-packages":
+                payload = deepcopy(resp.payload)
+                items = payload.get("items")
+                if isinstance(items, list) and items:
+                    if case_name == "prior_entity_ref_missing":
+                        for item in items:
+                            if item.get("id") == prior_id:
+                                item.pop("entityRef", None)
+                        return Resp(resp.status, payload, resp.headers)
+                    if case_name == "prior_entity_ref_mismatch":
+                        for item in items:
+                            if item.get("id") == prior_id:
+                                item["entityRef"] = "sitescore-decision-other-mismatch"
+                        return Resp(resp.status, payload, resp.headers)
+                    if case_name == "readback_entity_ref_missing":
+                        for item in items:
+                            if item.get("id") != prior_id:
+                                item.pop("entityRef", None)
+                        return Resp(resp.status, payload, resp.headers)
+                    if case_name == "readback_entity_ref_mismatch":
+                        for item in items:
+                            if item.get("id") != prior_id:
+                                item["entityRef"] = "sitescore-decision-other-mismatch"
+                        return Resp(resp.status, payload, resp.headers)
+            elif bare == "/api/v1/audit/evidence/sources":
+                if case_name in {"source_decision_version_object", "source_decision_version_string"}:
+                    payload = deepcopy(resp.payload)
+                    for src in payload.get("sources", []):
+                        if src.get("decision_id") == "sitescore-decision-7001":
+                            src["decision_version"] = (
+                                {"secret": secret_ver_val}
+                                if case_name == "source_decision_version_object"
+                                else secret_ver_val
+                            )
+                    return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = R15ProjWeb()
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"r15-proj-{case_name}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    exit_code = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    raw_text = output.read_text(encoding="utf-8")
+    receipt = json.loads(raw_text)
+    entry = receipt["journeys"]["governance"]
+    if expect_pass:
+        assert exit_code == 0, entry["first_failure"]
+        assert entry["status"] == "PASSED"
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+    else:
+        assert exit_code == 1, case_name
+        assert entry["status"] in {"FAILED", "BLOCKED"}, (case_name, entry["status"])
+        assert expected_blocker in blockers(receipt, "governance"), (
+            case_name,
+            blockers(receipt, "governance"),
+        )
+        assert secret_obj_val not in raw_text, case_name
+        assert secret_ver_val not in raw_text, case_name
+        if case_name.startswith("source_"):
+            assert "source decision_version invalid" in raw_text, case_name
+        if case_name.startswith("prior_"):
+            assert "exporter_read" not in entry["captured"], case_name
+        elif case_name.startswith("readback_"):
+            assert entry["captured"]["exporter_readback"]["operator_packages"] is None
+            assert entry["captured"]["exporter_readback"]["operator_packages_count"] is None
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+@pytest.mark.parametrize(
+    "shared_ids,expect_pass",
+    [
+        (True, False),
+        (False, True),
+    ],
+)
+def test_round15_cli_cross_tenant_export_id_disjointness(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shared_ids: bool,
+    expect_pass: bool,
+) -> None:
+    """Round-15 Finding 2: two tenants sharing an export_id for unrelated decisions must fail."""
+    home_export_id = "evd-shared-cross-tenant-id"
+    foreign_export_id = home_export_id if shared_ids else "evd-distinct-foreign-id"
+    unrelated_dec = "sitescore-decision-unrelated-shared"
+
+    def _prior(owner: str, tenant_id: str, export_id: str, dec_id: str) -> dict[str, Any]:
+        return {
+            "_requested_by": owner,
+            "_tenant_id": tenant_id,
+            "_audit_event_id": f"evt-{export_id}-{tenant_id[:6]}",
+            "_correlation_id": f"corr-{export_id}-{tenant_id[:6]}",
+            "_source_digest": "c" * 64,
+            "_artifact_sha256": "d" * 64,
+            "_bundle_checksum": "a" * 64,
+            "_record_hash": "b" * 64,
+            "_program_label": None,
+            "_decision_version": 1,
+            "export_id": export_id,
+            "decision_id": dec_id,
+            "reason": "Prior export for disjointness check",
+            "generated_at": "2026-06-01T09:00:00+00:00",
+            "period_start": "2026-05-01T00:00:00+00:00",
+            "period_end": "2026-05-31T23:59:59+00:00",
+            "classification": "confidential",
+            "masked": True,
+            "retain_until": "2031-06-01T09:00:00+00:00",
+            "legal_hold": False,
+            "purged_at": None,
+            "delivery_status": "pending",
+            "external_acknowledged": False,
+            "download_ready": False,
+        }
+
+    web = BusinessWeb()
+    web.evidence_exports = [
+        _prior(account_id("governance.auditor"), TENANT, home_export_id, unrelated_dec),
+        _prior(account_id("foreign.auditor"), FOREIGN_TENANT, foreign_export_id, unrelated_dec),
+    ]
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"r15-disjoint-{shared_ids}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    exit_code = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    raw_text = output.read_text(encoding="utf-8")
+    receipt = json.loads(raw_text)
+    entry = receipt["journeys"]["governance"]
+    if expect_pass:
+        assert exit_code == 0, entry["first_failure"]
+        assert entry["status"] == "PASSED"
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+    else:
+        assert exit_code == 1
+        assert entry["status"] in {"FAILED", "BLOCKED"}, entry["status"]
+        assert blockers(receipt, "governance") == {"read:governance_history": "tenant-isolation"}
+        assert "exporter_read" not in entry["captured"]
+        assert "foreign_exporter_read" not in entry["captured"]
+        assert home_export_id not in raw_text
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)

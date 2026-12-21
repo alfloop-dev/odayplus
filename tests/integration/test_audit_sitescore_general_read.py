@@ -1793,3 +1793,450 @@ def test_reader_active_identity_boundary_requires_exact_subject_match(
         assert purged_own["correlation_export_ids"] == [record.export_id]
         assert purged_other["tenant_retained_count"] == 1
         assert purged_other["correlation_export_ids"] == []
+
+
+def test_round15_reader_classifies_verified_foreign_purged_canonical_with_bad_audit_ts(case, tmp_path):
+    """Round-15 Finding 3 reader test: verified purged foreign tombstone -> ('foreign', False); tampered -> ('indeterminate', False)."""
+    from modules.listing.domain.models import CandidateSiteDraft, ListingDedupKey
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from modules.opsboard.application.network_reviews import NetworkReviewService
+    from modules.opsboard.audit.application.evidence_general_admission import (
+        GeneralDecisionEvidenceSelection,
+        GeneralSiteScoreEvidenceAdmission,
+    )
+    from modules.opsboard.audit.application.evidence_general_retention import (
+        GeneralSiteScoreRetainedExport,
+    )
+    from modules.opsboard.audit.application.evidence_projection import EvidencePolicyScope
+    from modules.opsboard.audit.application.sitescore_evidence import (
+        SiteScoreCanonicalEvidenceResolver,
+        SiteScoreEvidenceSelector,
+    )
+    from shared.audit.durable_delivery import DurableAuditDelivery
+    from shared.audit.retained_delivery import RetainedEvidenceDelivery
+    from shared.auth import Principal, Role, Scope
+    from shared.domain.models import AddressLocation, CandidateSite, Listing
+    from shared.infrastructure.persistence.command_receipts import TenantScopedCommandReceiptStore
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+    from shared.infrastructure.persistence.operator_network_listings import (
+        DurableAssistedIntakeRepository,
+    )
+    from shared.infrastructure.persistence.repositories import (
+        DurableApprovalRepository,
+        DurableDecisionStore,
+        DurableListingRepository,
+        DurableSiteScoreRepository,
+    )
+    from shared.workflow.sitescore import DecisionAction, SiteScoreDecisionWorkflow
+    from tests.integration._operation_flag_fixtures import (
+        SITE_GO_FLAG,
+        enable_operation_flag,
+        new_operation_flags,
+    )
+    from tests.unit.test_network_canonical_review_projection import report
+
+    home_service, home_delivery, home_actor, _home_req, sink = setup_general(case, tmp_path)
+    engine = home_delivery.engine
+    audit = home_delivery.audit_log
+    queue = home_delivery.queue
+    evidence_store = home_delivery.evidence_store
+    foreign_tenant = "foreign-reader-r15-tenant"
+
+    f_store = TenantScopedDocumentStore(SqliteDocumentStore(engine), foreign_tenant)
+    f_scores = DurableSiteScoreRepository(f_store)
+    f_decisions = DurableDecisionStore(f_store)
+    f_workflow = SiteScoreDecisionWorkflow(store=f_decisions, audit_log=audit)
+    f_flags, f_queue = new_operation_flags(engine)
+    enable_operation_flag(f_flags, key=SITE_GO_FLAG, tenant_id=foreign_tenant, queue=f_queue, audit_log=audit)
+    f_review = NetworkReviewService(
+        seed_fixtures=False,
+        require_canonical=True,
+        decision_repository=f_decisions,
+        sitescore_repository=f_scores,
+        decision_workflow=f_workflow,
+        feature_flags=f_flags,
+        job_queue=f_queue,
+    )
+    f_approvals = DurableApprovalRepository(f_store)
+    f_workflow._approval_store = f_approvals
+    f_listings = DurableListingRepository(f_store)
+    f_intake = DurableAssistedIntakeRepository(f_store)
+    f_listing = Listing(listing_id="foreign-reader-listing-r15", address_id="foreign-reader-address-r15", tenant_id=foreign_tenant)
+    f_address = AddressLocation(address_id="foreign-reader-address-r15", raw_address="foreign recorded address", tenant_id=foreign_tenant)
+    f_listings.save_listing(
+        f_listing,
+        f_address,
+        ListingDedupKey("foreign-source", "foreign-property", "foreign address", 0, 0),
+    )
+    f_candidate = CandidateSite(
+        candidate_site_id="foreign-reader-cand-r15",
+        listing_id=f_listing.listing_id,
+        address_id=f_address.address_id,
+        site_status="scored",
+    )
+    f_listings.save_candidate(
+        CandidateSiteDraft(listing=f_listing, address=f_address, candidate_site=f_candidate)
+    )
+    f_cand_service = NetworkListingService(
+        listing_repository=f_listings,
+        intake_repository=f_intake,
+        seed_fixtures=False,
+        tenant_id=foreign_tenant,
+    )
+    f_cand_service._review_decision_repository = f_decisions
+    f_review._candidate_workflow_service = f_cand_service
+    f_review._audit_delivery_factory = lambda tenant: DurableAuditDelivery(engine, tenant, queue, sink)
+    f_saved = f_scores.save_report(report(candidate_id="foreign-reader-cand-r15"))
+    f_dec = f_workflow.open_decision(
+        f_saved, created_by="f-maker", tenant_id=foreign_tenant, correlation_id="f-open-r15", verified_creator=True
+    )
+    f_workflow.submit_for_review(
+        f_dec.decision_id, submitted_by="f-maker", correlation_id="f-sub-r15", submission_summary="sub", verified_submitter=True
+    )
+    f_outcome = f_workflow.decide(
+        f_dec.decision_id,
+        action=DecisionAction.REJECT,
+        actor="f-reviewer",
+        reason="foreign decision",
+        correlation_id="f-dec-r15",
+        network_action="REJECT",
+        actor_role_id="siteReviewer",
+    )
+    f_delivery = RetainedEvidenceDelivery(
+        engine=engine, tenant_id=foreign_tenant, queue=queue, evidence_store=evidence_store, audit_log=audit
+    )
+    f_admission = GeneralSiteScoreEvidenceAdmission(
+        SiteScoreCanonicalEvidenceResolver(
+            decisions=f_decisions, reports=f_scores, approvals=f_approvals, audit_log=audit, review_owner=f_review
+        )
+    )
+    f_actor = Principal(
+        subject_id="foreign.reader.r15",
+        roles=frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+        scope=Scope(tenant_id=foreign_tenant, clearance=DataClassification.HIGHLY_RESTRICTED),
+    )
+    f_sel = SiteScoreEvidenceSelector(f_outcome.decision.decision_id, f_outcome.decision.version)
+    f_src = f_admission.source_owner.resolve_source(f_actor, f_sel)
+    f_req = GeneralDecisionEvidenceSelection(
+        f_sel,
+        "foreign export",
+        EvidencePolicyScope("json", "authenticated-response", f_src.events[0].occurred_at, f_src.events[-1].occurred_at),
+    )
+    f_service = GeneralSiteScoreRetainedExport(
+        f_admission,
+        f_delivery,
+        TenantScopedCommandReceiptStore(queue, "sitescore-general-export", transaction_factory=engine.transaction),
+    )
+    f_res = f_service.export(f_actor, f_req, idempotency_key="f-r15-key", correlation_id="f-r15-corr")
+    f_rec = evidence_store.get(f_res["export_id"])
+    assert f_rec is not None
+    purged = governance(f_delivery, f_rec, "purge")
+
+    engine.execute(
+        "UPDATE durable_audit_events SET occurred_at = ? WHERE event_id = ?",
+        ("not-an-iso-timestamp", purged.audit_event_id),
+    )
+    home_full = replace(
+        home_actor, scope=replace(home_actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    home_reader = GeneralSiteScoreRetainedReader(home_service)
+    assert home_reader._classify_record_tenant(purged, tenant_id=home_actor.tenant_id) == (
+        "foreign",
+        False,
+    )
+    ledger = home_reader.tenant_retained_ledger(home_full, correlation_id="corr-unrelated")
+    assert ledger["tenant_retained_count"] == 0
+    assert ledger["correlation_match_count"] == 0
+
+    # Own tenant reader still sees indeterminate -> raises 503-equivalent.
+    foreign_reader = GeneralSiteScoreRetainedReader(f_service)
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        foreign_reader.tenant_retained_ledger(f_actor, correlation_id="f-r15-corr")
+
+    # Tampering the snapshot anchor immediately flips unrelated tenant back to indeterminate -> fails closed.
+    engine.execute(
+        "UPDATE durable_audit_events SET event_hash = ? WHERE event_type = ? AND resource = ?",
+        ("e" * 64, "audit.evidence.retained_snapshot.v1", f"audit-evidence/{purged.export_id}"),
+    )
+    assert home_reader._classify_record_tenant(purged, tenant_id=home_actor.tenant_id) == (
+        "indeterminate",
+        False,
+    )
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        home_reader.tenant_retained_ledger(home_full, correlation_id="corr-unrelated")
+
+
+@pytest.mark.parametrize("tampered_field", ["sink_id", "original_snapshot_sha256"])
+def test_round15_reader_rejects_tampered_foreign_intent_binding_and_marks_home_legacy_touch(
+    case, tmp_path, tampered_field
+):
+    """Tightened round-15 checks: intent binding mismatches fail closed; home legacy corrupt ts sets touches_tenant=True."""
+    from datetime import UTC, datetime, timedelta
+
+    from modules.listing.domain.models import CandidateSiteDraft, ListingDedupKey
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from modules.opsboard.application.network_reviews import NetworkReviewService
+    from modules.opsboard.audit.application.evidence_general_admission import (
+        GeneralDecisionEvidenceSelection,
+        GeneralSiteScoreEvidenceAdmission,
+    )
+    from modules.opsboard.audit.application.evidence_general_retention import (
+        GeneralSiteScoreRetainedExport,
+    )
+    from modules.opsboard.audit.application.evidence_projection import EvidencePolicyScope
+    from modules.opsboard.audit.application.sitescore_evidence import (
+        SiteScoreCanonicalEvidenceResolver,
+        SiteScoreEvidenceSelector,
+    )
+    from shared.audit.durable_delivery import DurableAuditDelivery
+    from shared.audit.events import AuditEvent
+    from shared.audit.integrity import sha256_hex
+    from shared.audit.persistence import (
+        GovernedEvidenceOperation,
+        RetainedEvidence,
+        tombstone_retained_evidence,
+    )
+    from shared.audit.retained_delivery import RetainedEvidenceDelivery
+    from shared.auth import Principal, Role, Scope
+    from shared.domain.models import AddressLocation, CandidateSite, Listing
+    from shared.infrastructure.persistence.command_receipts import TenantScopedCommandReceiptStore
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+    from shared.infrastructure.persistence.operator_network_listings import (
+        DurableAssistedIntakeRepository,
+    )
+    from shared.infrastructure.persistence.repositories import (
+        DurableApprovalRepository,
+        DurableDecisionStore,
+        DurableListingRepository,
+        DurableSiteScoreRepository,
+    )
+    from shared.workflow.sitescore import DecisionAction, SiteScoreDecisionWorkflow
+    from tests.integration._operation_flag_fixtures import (
+        SITE_GO_FLAG,
+        enable_operation_flag,
+        new_operation_flags,
+    )
+    from tests.unit.test_network_canonical_review_projection import report
+
+    home_service, home_delivery, home_actor, _home_req, sink = setup_general(case, tmp_path)
+    engine = home_delivery.engine
+    audit = home_delivery.audit_log
+    queue = home_delivery.queue
+    evidence_store = home_delivery.evidence_store
+    foreign_tenant = "foreign-reader-r15-bind-tenant"
+
+    f_store = TenantScopedDocumentStore(SqliteDocumentStore(engine), foreign_tenant)
+    f_scores = DurableSiteScoreRepository(f_store)
+    f_decisions = DurableDecisionStore(f_store)
+    f_workflow = SiteScoreDecisionWorkflow(store=f_decisions, audit_log=audit)
+    f_flags, f_queue = new_operation_flags(engine)
+    enable_operation_flag(f_flags, key=SITE_GO_FLAG, tenant_id=foreign_tenant, queue=f_queue, audit_log=audit)
+    f_review = NetworkReviewService(
+        seed_fixtures=False,
+        require_canonical=True,
+        decision_repository=f_decisions,
+        sitescore_repository=f_scores,
+        decision_workflow=f_workflow,
+        feature_flags=f_flags,
+        job_queue=f_queue,
+    )
+    f_approvals = DurableApprovalRepository(f_store)
+    f_workflow._approval_store = f_approvals
+    f_listings = DurableListingRepository(f_store)
+    f_intake = DurableAssistedIntakeRepository(f_store)
+    f_listing = Listing(
+        listing_id="foreign-bind-listing-r15",
+        address_id="foreign-bind-address-r15",
+        tenant_id=foreign_tenant,
+    )
+    f_address = AddressLocation(
+        address_id="foreign-bind-address-r15",
+        raw_address="foreign recorded address",
+        tenant_id=foreign_tenant,
+    )
+    f_listings.save_listing(
+        f_listing,
+        f_address,
+        ListingDedupKey("foreign-source", "foreign-property", "foreign address", 0, 0),
+    )
+    f_candidate = CandidateSite(
+        candidate_site_id="foreign-bind-cand-r15",
+        listing_id=f_listing.listing_id,
+        address_id=f_address.address_id,
+        site_status="scored",
+    )
+    f_listings.save_candidate(
+        CandidateSiteDraft(listing=f_listing, address=f_address, candidate_site=f_candidate)
+    )
+    f_cand_service = NetworkListingService(
+        listing_repository=f_listings,
+        intake_repository=f_intake,
+        seed_fixtures=False,
+        tenant_id=foreign_tenant,
+    )
+    f_cand_service._review_decision_repository = f_decisions
+    f_review._candidate_workflow_service = f_cand_service
+    f_review._audit_delivery_factory = lambda tenant: DurableAuditDelivery(engine, tenant, queue, sink)
+    f_saved = f_scores.save_report(report(candidate_id="foreign-bind-cand-r15"))
+    f_dec = f_workflow.open_decision(
+        f_saved,
+        created_by="f-maker",
+        tenant_id=foreign_tenant,
+        correlation_id="f-bind-open-r15",
+        verified_creator=True,
+    )
+    f_workflow.submit_for_review(
+        f_dec.decision_id,
+        submitted_by="f-maker",
+        correlation_id="f-bind-sub-r15",
+        submission_summary="sub",
+        verified_submitter=True,
+    )
+    f_outcome = f_workflow.decide(
+        f_dec.decision_id,
+        action=DecisionAction.REJECT,
+        actor="f-reviewer",
+        reason="foreign decision",
+        correlation_id="f-bind-dec-r15",
+        network_action="REJECT",
+        actor_role_id="siteReviewer",
+    )
+    f_delivery = RetainedEvidenceDelivery(
+        engine=engine,
+        tenant_id=foreign_tenant,
+        queue=queue,
+        evidence_store=evidence_store,
+        audit_log=audit,
+    )
+    f_admission = GeneralSiteScoreEvidenceAdmission(
+        SiteScoreCanonicalEvidenceResolver(
+            decisions=f_decisions,
+            reports=f_scores,
+            approvals=f_approvals,
+            audit_log=audit,
+            review_owner=f_review,
+        )
+    )
+    f_actor = Principal(
+        subject_id="foreign.reader.bind.r15",
+        roles=frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+        scope=Scope(tenant_id=foreign_tenant, clearance=DataClassification.HIGHLY_RESTRICTED),
+    )
+    f_sel = SiteScoreEvidenceSelector(f_outcome.decision.decision_id, f_outcome.decision.version)
+    f_src = f_admission.source_owner.resolve_source(f_actor, f_sel)
+    f_req = GeneralDecisionEvidenceSelection(
+        f_sel,
+        "foreign export bind",
+        EvidencePolicyScope(
+            "json",
+            "authenticated-response",
+            f_src.events[0].occurred_at,
+            f_src.events[-1].occurred_at,
+        ),
+    )
+    f_service = GeneralSiteScoreRetainedExport(
+        f_admission,
+        f_delivery,
+        TenantScopedCommandReceiptStore(
+            queue, "sitescore-general-export", transaction_factory=engine.transaction
+        ),
+    )
+    f_res = f_service.export(
+        f_actor, f_req, idempotency_key=f"f-r15-bind-{tampered_field}", correlation_id=f"f-r15-bind-{tampered_field}"
+    )
+    f_rec = evidence_store.get(f_res["export_id"])
+    assert f_rec is not None
+    purged = governance(f_delivery, f_rec, "purge")
+
+    # Tamper foreign delivery intent on the newly tightened binding field.
+    intent = f_store.get("audit.retained_evidence_delivery", purged.export_id)
+    assert isinstance(intent, dict)
+    intent[tampered_field] = "tampered-sink" if tampered_field == "sink_id" else "0" * 64
+    f_store.put("audit.retained_evidence_delivery", purged.export_id, intent)
+
+    engine.execute(
+        "UPDATE durable_audit_events SET occurred_at = ? WHERE event_id = ?",
+        ("not-an-iso-timestamp", purged.audit_event_id),
+    )
+    home_full = replace(
+        home_actor, scope=replace(home_actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    home_reader = GeneralSiteScoreRetainedReader(home_service)
+    assert home_reader._classify_record_tenant(purged, tenant_id=home_actor.tenant_id) == (
+        "indeterminate",
+        False,
+    )
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        home_reader.tenant_retained_ledger(home_full, correlation_id="corr-unrelated")
+
+    # Home legacy purged record with identity_boundary (no tenant_id) and corrupt occurred_at
+    # must record touches_tenant=True via the second AuditIntegrityError branch.
+    now = datetime.now(UTC)
+    leg_export_id = f"evd-r15-home-leg-{tampered_field}"
+    leg_checksum = sha256_hex({"legacy": leg_export_id})
+    leg_event = audit.record(
+        AuditEvent(
+            event_id=f"evt-r15-home-leg-{tampered_field}",
+            event_type="audit.evidence_export.v1",
+            actor=home_actor.subject_id,
+            action="export",
+            resource=f"audit-evidence/{leg_export_id}",
+            outcome="ready",
+            correlation_id=f"corr-r15-home-leg-{tampered_field}",
+            metadata={
+                "identity_boundary": "http-principal:"
+                + json.dumps(
+                    {"subject_id": home_actor.subject_id, "tenant_id": home_actor.tenant_id},
+                    sort_keys=True,
+                ),
+                "export_id": leg_export_id,
+                "purpose": "legacy home test",
+                "bundle_checksum": leg_checksum,
+                "policy_version": "1",
+            },
+        )
+    )
+    leg_rec = RetainedEvidence(
+        export_id=leg_export_id,
+        program_id="legacy-home-prog-r15",
+        purpose="legacy home test",
+        requested_by=home_actor.subject_id,
+        audit_event_id=leg_event.event_id,
+        bundle_checksum=leg_checksum,
+        data_classification="confidential",
+        sensitive=False,
+        export_scope="decision_cards",
+        retention_class="confidential_5y",
+        retain_until=now + timedelta(days=365),
+        generated_at=now,
+        period_start=now - timedelta(days=1),
+        period_end=now,
+        correlation_id=f"corr-r15-home-leg-{tampered_field}",
+        bundle={"bundle_checksum": leg_checksum},
+    )
+    leg_tomb = tombstone_retained_evidence(
+        leg_rec,
+        context=GovernedEvidenceOperation(
+            actor="retention.bot",
+            role="retention_manager",
+            reason="retention expiry",
+            correlation_id=f"corr-purge-{leg_export_id}",
+            requested_at=now,
+        ),
+    )
+    engine.execute(
+        "UPDATE durable_audit_events SET occurred_at = ? WHERE event_id = ?",
+        ("not-an-iso-timestamp", leg_event.event_id),
+    )
+    assert home_reader._classify_record_tenant(leg_tomb, tenant_id=home_actor.tenant_id) == (
+        "indeterminate",
+        True,
+    )

@@ -3578,16 +3578,58 @@ def _export_history_has_forbidden_decision(
     return any(row.get("decision_id") == forbidden_decision_id for row in rows)
 
 
+def _export_history_row_approved(row: Any, *, operator_format: bool) -> bool:
+    """Validate approved keys and formal projection value types for one export history row."""
+    if not isinstance(row, Mapping) or _forbidden_keys(row):
+        return False
+    if operator_format:
+        if set(row.keys()) != OPERATOR_EXPORT_HISTORY_KEYS:
+            return False
+        if _extract_export_delivery_snapshot(row, operator_format=True) is None:
+            return False
+        decision_version = row.get("decisionVersion")
+        sections = row.get("sections")
+        program_label = row.get("programLabel")
+        source_digest = row.get("sourceDigest")
+        artifact_sha = row.get("artifactSha256")
+        return (
+            row.get("mod") == "SiteScore"
+            and row.get("module") == "SiteScore"
+            and row.get("fmt") == "json"
+            and _nonempty_str(row.get("by"))
+            and _nonempty_str(row.get("entityRef"))
+            and row.get("entityRef") == row.get("decisionId")
+            and (
+                decision_version is None
+                or (type(decision_version) is int and decision_version >= 1)
+            )
+            and isinstance(sections, list)
+            and all(_nonempty_str(item) for item in sections)
+            and (program_label is None or isinstance(program_label, str))
+            and _nonempty_str(row.get("auditEventId"))
+            and _nonempty_str(row.get("correlationId"))
+            and (source_digest is None or isinstance(source_digest, str))
+            and (artifact_sha is None or isinstance(artifact_sha, str))
+            and _nonempty_str(row.get("bundleChecksum"))
+            and _nonempty_str(row.get("recordHash"))
+            and _nonempty_str(row.get("classification"))
+            and _nonempty_str(row.get("retentionPolicy"))
+        )
+    if set(row.keys()) != CANONICAL_EXPORT_HISTORY_KEYS:
+        return False
+    if _extract_export_delivery_snapshot(row, operator_format=False) is None:
+        return False
+    return _nonempty_str(row.get("classification")) and row.get("masked") is True
+
+
 def _export_history_rows_keys_approved(rows: Any, *, operator_format: bool) -> bool:
-    allowed = (
-        OPERATOR_EXPORT_HISTORY_KEYS
-        if operator_format
-        else CANONICAL_EXPORT_HISTORY_KEYS
-    )
     return (
         _object_rows(rows)
         and not _forbidden_keys(rows)
-        and all(set(row.keys()) <= allowed for row in rows)
+        and all(
+            _export_history_row_approved(row, operator_format=operator_format)
+            for row in rows
+        )
     )
 
 
@@ -3601,6 +3643,30 @@ def _export_history_rows_approved(
         operator_format=operator_format,
         forbidden_decision_id=forbidden_decision_id,
     )
+
+
+def _export_history_ids(rows: Any, *, operator_format: bool) -> set[str]:
+    if not _object_rows(rows):
+        return set()
+    id_key = "id" if operator_format else "export_id"
+    return {
+        row[id_key].strip()
+        for row in rows
+        if isinstance(row.get(id_key), str) and row[id_key].strip()
+    }
+
+
+def _export_histories_disjoint(
+    home_histories: list[tuple[Any, bool]] | tuple[tuple[Any, bool], ...],
+    foreign_histories: list[tuple[Any, bool]] | tuple[tuple[Any, bool], ...],
+) -> bool:
+    home_ids: set[str] = set()
+    for rows, is_op in home_histories:
+        home_ids.update(_export_history_ids(rows, operator_format=is_op))
+    foreign_ids: set[str] = set()
+    for rows, is_op in foreign_histories:
+        foreign_ids.update(_export_history_ids(rows, operator_format=is_op))
+    return home_ids.isdisjoint(foreign_ids)
 
 
 def _operator_export_history_row_ok(
@@ -3638,6 +3704,8 @@ def _operator_export_history_row_ok(
         and _nonempty_str(expected_audit_event_id)
         and expected_audit_event_id == expected_audit_event_id.strip()
         and row.get("id") == export_id
+        and row.get("mod") == "SiteScore"
+        and row.get("entityRef") == decision_id
         and row.get("decisionId") == decision_id
         and row.get("decisionVersion") == expected_export.get("expected_decision_version")
         and row.get("module") == "SiteScore"
@@ -3649,6 +3717,7 @@ def _operator_export_history_row_ok(
         and row.get("auditEventId") == expected_audit_event_id
         and row.get("artifactSha256") == expected_artifact_sha
         and row.get("recordHash") == expected_record_hash
+        and row.get("classification") == "confidential"
         and _iso_instants_equal(range_parts[0], expected_export.get("from_time"))
         and _iso_instants_equal(range_parts[1], expected_export.get("to_time"))
         and label_ok
@@ -6885,7 +6954,7 @@ class JourneyRunner:
                 self.result.check(
                     False,
                     "read:governance_entity_ref",
-                    f"approvals[id={self.scope.records.get('approval_id')}].entityRef={raw_entity_ref!r}",
+                    "approvals entityRef must be a non-empty string or null",
                     "business-data",
                 )
                 return None
@@ -7089,6 +7158,10 @@ class JourneyRunner:
                 operator_format=True,
                 forbidden_decision_id=target_decision_id,
             )
+            cross_tenant_export_id_overlap = not _export_histories_disjoint(
+                [(exports_rows, False), (op_packages_rows, True)],
+                [(foreign_exports_rows, False), (foreign_op_packages_rows, True)],
+            )
             preflight_forbidden_keys = any(
                 bool(_forbidden_keys(p))
                 for p in (
@@ -7113,6 +7186,8 @@ class JourneyRunner:
                 history_errors.append("foreign decision export visible in home evidence history")
             if foreign_has_home_decision:
                 history_errors.append("home decision export visible in foreign evidence history")
+            if cross_tenant_export_id_overlap:
+                history_errors.append("home and foreign evidence histories share an export_id")
             if preflight_forbidden_keys:
                 history_errors.append(
                     "governance preflight response carries forbidden receipt keys"
@@ -7206,9 +7281,12 @@ class JourneyRunner:
                     )
                 else:
                     src = matched_sources[0]
-                    if src.get("decision_version") != expected_export.get("expected_decision_version"):
+                    src_version = src.get("decision_version")
+                    if type(src_version) is not int or src_version < 1:
+                        history_errors.append("source decision_version invalid")
+                    elif src_version != expected_export.get("expected_decision_version"):
                         history_errors.append(
-                            f"source decision_version={src.get('decision_version')!r} != {expected_export.get('expected_decision_version')!r}"
+                            "source decision_version does not match expected_decision_version"
                         )
                     if not _nonempty_str(src.get("candidate_id")):
                         history_errors.append("source candidate_id missing")
@@ -7315,6 +7393,7 @@ class JourneyRunner:
                     tenant_bad
                     or home_has_foreign_decision
                     or foreign_has_home_decision
+                    or cross_tenant_export_id_overlap
                     or source_cross_tenant
                 )
                 else (
@@ -7705,13 +7784,24 @@ class JourneyRunner:
             else []
         )
         before_home = _as_dict(self.result.captured.get("exporter_read"))
+        before_foreign = _as_dict(self.result.captured.get("foreign_exporter_read"))
         before_op_packages = before_home.get("operator_packages")
         prev_home_exports = getattr(self, "_latest_home_exports", before_exports)
         prev_home_op_packages = getattr(self, "_latest_home_op_packages", before_op_packages)
+        prev_foreign_exports = getattr(
+            self, "_latest_foreign_exports", before_foreign.get("exports")
+        )
+        prev_foreign_op_packages = getattr(
+            self, "_latest_foreign_op_packages", before_foreign.get("operator_packages")
+        )
         canonical_foreign_decision = _export_history_has_forbidden_decision(
             exports,
             operator_format=False,
             forbidden_decision_id=foreign_decision_id,
+        )
+        canonical_cross_tenant_export_id = not _export_histories_disjoint(
+            [(exports, False)],
+            [(prev_foreign_exports, False), (prev_foreign_op_packages, True)],
         )
         canonical_unapproved_fields = bool(_forbidden_keys(payload)) or (
             _object_rows(exports)
@@ -7723,6 +7813,7 @@ class JourneyRunner:
             and not markers
             and not tenant_bad
             and not canonical_foreign_decision
+            and not canonical_cross_tenant_export_id
             and not canonical_unapproved_fields
             and _object_rows(exports)
             and _object_rows(before_exports)
@@ -7756,10 +7847,11 @@ class JourneyRunner:
                 else _failure_detail(response, expected="200 matching new canonical export")
                 + (f" surrogatePaths={markers[:5]}" if markers else "")
                 + (" foreignDecision=True" if canonical_foreign_decision else "")
+                + (" sharedExportId=True" if canonical_cross_tenant_export_id else "")
                 + (" unapprovedFields=True" if canonical_unapproved_fields else "")
             ),
             "tenant-isolation"
-            if (tenant_bad or canonical_foreign_decision)
+            if (tenant_bad or canonical_foreign_decision or canonical_cross_tenant_export_id)
             else (
                 "data-binding"
                 if (markers or canonical_unapproved_fields)
@@ -7823,6 +7915,10 @@ class JourneyRunner:
             operator_format=True,
             forbidden_decision_id=foreign_decision_id,
         )
+        op_cross_tenant_export_id = not _export_histories_disjoint(
+            [(op_packages_rows, True)],
+            [(prev_foreign_exports, False), (prev_foreign_op_packages, True)],
+        )
         op_unapproved_fields = bool(_forbidden_keys(op_packages_payload)) or (
             _object_rows(op_packages_rows)
             and not _export_history_rows_keys_approved(
@@ -7835,6 +7931,7 @@ class JourneyRunner:
             and not find_surrogate_values(op_packages_payload)
             and not op_tenant_bad
             and not op_foreign_decision
+            and not op_cross_tenant_export_id
             and not op_unapproved_fields
             and _object_rows(op_packages_rows)
             and _object_rows(before_op_packages)
@@ -7910,6 +8007,7 @@ class JourneyRunner:
                 wrong_tenant
                 or op_tenant_bad
                 or op_foreign_decision
+                or op_cross_tenant_export_id
                 or foreign_ledger_reasons
                 or foreign_audit_reasons
             )
@@ -8399,7 +8497,22 @@ class JourneyRunner:
             reasons.append("governance_snapshot_changed")
         prev_home_exports = getattr(self, "_latest_home_exports", before_exports)
         prev_home_op_packages = getattr(self, "_latest_home_op_packages", before_op_packages)
+        before_foreign_home = _as_dict(self.result.captured.get("foreign_exporter_read"))
+        prev_foreign_exports = getattr(
+            self, "_latest_foreign_exports", before_foreign_home.get("exports")
+        )
+        prev_foreign_op_packages = getattr(
+            self, "_latest_foreign_op_packages", before_foreign_home.get("operator_packages")
+        )
         foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
+        decision_exports_disjoint = _export_histories_disjoint(
+            [(exports_rows, False)],
+            [(prev_foreign_exports, False), (prev_foreign_op_packages, True)],
+        )
+        decision_op_disjoint = _export_histories_disjoint(
+            [(op_packages_rows, True)],
+            [(prev_foreign_exports, False), (prev_foreign_op_packages, True)],
+        )
         exporter_exports_unchanged = (
             not exports_resp.failed
             and exports_resp.status == 200
@@ -8411,6 +8524,7 @@ class JourneyRunner:
                 operator_format=False,
                 forbidden_decision_id=foreign_decision_id,
             )
+            and decision_exports_disjoint
             and _export_history_rows_unchanged_or_delivered(
                 prev_home_exports, exports_rows, operator_format=False
             )
@@ -8436,6 +8550,7 @@ class JourneyRunner:
                 operator_format=True,
                 forbidden_decision_id=foreign_decision_id,
             )
+            and decision_op_disjoint
             and _export_history_rows_unchanged_or_delivered(
                 prev_home_op_packages, op_packages_rows, operator_format=True
             )
@@ -8740,6 +8855,49 @@ class JourneyRunner:
         prev_foreign_op_packages = getattr(
             self, "_latest_foreign_op_packages", before_foreign_op_packages
         )
+        cross_home_exports_disjoint = _export_histories_disjoint(
+            [(exports_rows, False)],
+            [
+                (prev_foreign_exports, False),
+                (prev_foreign_op_packages, True),
+                (foreign_exports_rows, False),
+                (foreign_op_packages_rows, True),
+            ],
+        )
+        cross_home_op_disjoint = _export_histories_disjoint(
+            [(op_packages_rows, True)],
+            [
+                (prev_foreign_exports, False),
+                (prev_foreign_op_packages, True),
+                (foreign_exports_rows, False),
+                (foreign_op_packages_rows, True),
+            ],
+        )
+        cross_foreign_exports_disjoint = _export_histories_disjoint(
+            [
+                (prev_home_exports, False),
+                (prev_home_op_packages, True),
+                (exports_rows, False),
+                (op_packages_rows, True),
+            ],
+            [(foreign_exports_rows, False)],
+        )
+        cross_foreign_op_disjoint = _export_histories_disjoint(
+            [
+                (prev_home_exports, False),
+                (prev_home_op_packages, True),
+                (exports_rows, False),
+                (op_packages_rows, True),
+            ],
+            [(foreign_op_packages_rows, True)],
+        )
+        if not (
+            cross_home_exports_disjoint
+            and cross_home_op_disjoint
+            and cross_foreign_exports_disjoint
+            and cross_foreign_op_disjoint
+        ):
+            reasons.append("home_and_foreign_histories_share_export_id")
         unchanged = (
             not exports_resp.failed
             and exports_resp.status == 200
@@ -8751,6 +8909,7 @@ class JourneyRunner:
                 operator_format=False,
                 forbidden_decision_id=foreign_decision_id,
             )
+            and cross_home_exports_disjoint
             and _export_history_rows_unchanged_or_delivered(
                 prev_home_exports, exports_rows, operator_format=False
             )
@@ -8779,6 +8938,7 @@ class JourneyRunner:
                 operator_format=False,
                 forbidden_decision_id=home_decision_id,
             )
+            and cross_foreign_exports_disjoint
             and _export_history_rows_unchanged_or_delivered(
                 prev_foreign_exports, foreign_exports_rows, operator_format=False
             )
@@ -8805,6 +8965,7 @@ class JourneyRunner:
                 operator_format=True,
                 forbidden_decision_id=foreign_decision_id,
             )
+            and cross_home_op_disjoint
             and _export_history_rows_unchanged_or_delivered(
                 prev_home_op_packages, op_packages_rows, operator_format=True
             )
@@ -8833,6 +8994,7 @@ class JourneyRunner:
                 operator_format=True,
                 forbidden_decision_id=home_decision_id,
             )
+            and cross_foreign_op_disjoint
             and _export_history_rows_unchanged_or_delivered(
                 prev_foreign_op_packages, foreign_op_packages_rows, operator_format=True
             )
@@ -12408,6 +12570,18 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 operator_format=True,
                 forbidden_decision_id=decision_id,
             )
+            and _export_histories_disjoint(
+                [
+                    (before_exports, False),
+                    (before_op_packages, True),
+                    (after_exports, False),
+                    (after_op_packages, True),
+                ],
+                [
+                    (before_foreign_exports, False),
+                    (before_foreign_op_packages, True),
+                ],
+            )
             and type(exporter_read.get("count")) is int
             and exporter_read.get("count") == len(before_exports)
             and _nonempty_str(exporter_read.get("correlation_id"))
@@ -13249,6 +13423,13 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 operator_format=True,
                 forbidden_decision_id=foreign_decision_id,
             )
+            and _export_histories_disjoint(
+                [(decision_exports, False), (decision_op_packages, True)],
+                [
+                    (before_foreign_exports, False),
+                    (before_foreign_op_packages, True),
+                ],
+            )
             and type(refusal_decision.get("exporter_operator_packages_count")) is int
             and refusal_decision.get("exporter_operator_packages_count")
             == len(decision_op_packages)
@@ -13483,6 +13664,24 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 cross_foreign_op_packages,
                 operator_format=True,
                 forbidden_decision_id=home_decision_id,
+            )
+            and _export_histories_disjoint(
+                [
+                    (before_exports, False),
+                    (before_op_packages, True),
+                    (decision_exports, False),
+                    (decision_op_packages, True),
+                    (cross_exports, False),
+                    (cross_op_packages, True),
+                    (after_exports, False),
+                    (after_op_packages, True),
+                ],
+                [
+                    (before_foreign_exports, False),
+                    (before_foreign_op_packages, True),
+                    (cross_foreign_exports, False),
+                    (cross_foreign_op_packages, True),
+                ],
             )
             and type(cross_proof.get("foreign_operator_packages_count")) is int
             and cross_proof.get("foreign_operator_packages_count")

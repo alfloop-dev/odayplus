@@ -31,9 +31,13 @@ from shared.audit.integrity import (
     sha256_hex,
     verify_audit_event_integrity,
 )
+from shared.audit.persistence import EvidenceIntegrityError, verify_retained_evidence
 from shared.audit.retained_delivery import JOB_TYPE, verified_retained_receipt
 from shared.auth import Action, DataClassification, Principal, rbac_allows
 from shared.infrastructure.persistence.audit_log import DurableAuditLog
+from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+from shared.infrastructure.persistence.repositories import DurableDecisionStore
 from shared.workflow.sitescore import SiteScoreDecision
 
 
@@ -587,6 +591,235 @@ class GeneralSiteScoreRetainedReader:
             return False
         return True
 
+    def _raw_audit_event_claimed_tenants(self, event_id: str) -> tuple[set[str], bool]:
+        """Extract any parseable tenant claims from a primary audit row without trusting integrity."""
+        try:
+            row = self.service.engine.query_one(
+                "SELECT metadata_json FROM durable_audit_events WHERE event_id = ?",
+                (event_id,),
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+            ) from exc
+        if row is None:
+            return set(), False
+        try:
+            meta = json.loads(row["metadata_json"])
+        except (TypeError, ValueError, KeyError):
+            return set(), True
+        if not isinstance(meta, dict):
+            return set(), True
+        claimed: set[str] = set()
+        raw_tid = meta.get("tenant_id")
+        if isinstance(raw_tid, str) and raw_tid.strip():
+            claimed.add(raw_tid.strip())
+        parsed_legacy = self._parse_legacy_http_boundary(meta.get("identity_boundary"))
+        if parsed_legacy is not None:
+            claimed.add(parsed_legacy[0])
+        return claimed, False
+
+    def _is_verified_foreign_purged_canonical_record(
+        self, record, *, tenant_id: str, observed_tenants: set[str]
+    ) -> bool:
+        """Prove a purged canonical tombstone belongs strictly to one foreign tenant.
+
+        Never relies on ``touches_tenant=False`` alone: requires an intact purge
+        tombstone, zero home-tenant claims, an intact immutable retained-snapshot
+        audit anchor agreeing on one foreign tenant, matching foreign delivery
+        intent and durable job, and a matching foreign canonical decision.
+        """
+        bundle = record.bundle
+        has_audit_id = isinstance(record.audit_event_id, str) and bool(record.audit_event_id.strip())
+        has_program_id = isinstance(record.program_id, str) and bool(record.program_id.strip())
+        has_requested_by = isinstance(record.requested_by, str) and bool(record.requested_by.strip())
+        has_correlation_id = (
+            isinstance(record.correlation_id, str) and bool(record.correlation_id.strip())
+        )
+        has_worm_sink_id = isinstance(record.worm_sink_id, str) and bool(record.worm_sink_id.strip())
+        if (
+            record.purged_at is None
+            or record.tombstone_hash is None
+            or not isinstance(bundle, dict)
+            or bundle.get("purged") is not True
+            or "identity_boundary" in bundle
+            or "export_governance" in bundle
+            or not has_audit_id
+            or not has_program_id
+            or not has_requested_by
+            or not has_correlation_id
+            or not has_worm_sink_id
+        ):
+            return False
+        try:
+            verify_retained_evidence(record)
+        except EvidenceIntegrityError:
+            return False
+
+        try:
+            home_intent = self.service.delivery.store.get(
+                "audit.retained_evidence_delivery", record.export_id
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_DELIVERY_UNAVAILABLE"
+            ) from exc
+        if home_intent is not None:
+            return False
+
+        try:
+            home_decision = self.service.admission.source_owner.decisions.get_decision(
+                record.program_id
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
+            ) from exc
+        if home_decision is not None:
+            return False
+
+        claimed_tenants, _raw_meta_corrupt = self._raw_audit_event_claimed_tenants(
+            record.audit_event_id
+        )
+        if tenant_id in claimed_tenants:
+            return False
+
+        try:
+            anchor_rows = self.service.engine.query(
+                "SELECT * FROM durable_audit_events WHERE event_type = ? AND resource = ? ORDER BY seq",
+                ("audit.evidence.retained_snapshot.v1", f"audit-evidence/{record.export_id}"),
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+            ) from exc
+        if not anchor_rows:
+            return False
+
+        anchor_tenants: set[str] = set()
+        verified_anchors: list[AuditEvent] = []
+        for raw_anchor in anchor_rows:
+            try:
+                anchor = DurableAuditLog._row_to_event(raw_anchor)
+                integrity_ok = verify_audit_event_integrity(anchor)
+            except (ValueError, TypeError, AttributeError, AuditIntegrityError):
+                return False
+            if not integrity_ok or not isinstance(anchor.metadata, dict):
+                return False
+            raw_anchor_tid = anchor.metadata.get("tenant_id")
+            if (
+                not isinstance(raw_anchor_tid, str)
+                or not raw_anchor_tid.strip()
+                or raw_anchor_tid != raw_anchor_tid.strip()
+                or raw_anchor_tid == tenant_id
+            ):
+                return False
+            if (
+                anchor.event_type != "audit.evidence.retained_snapshot.v1"
+                or anchor.action != "retain"
+                or anchor.outcome != "snapshot_recorded"
+                or anchor.actor != record.requested_by
+                or anchor.correlation_id != record.correlation_id
+                or anchor.resource != f"audit-evidence/{record.export_id}"
+                or anchor.worm_sink_id != record.worm_sink_id
+                or anchor.metadata.get("subject_id") != record.requested_by
+                or anchor.metadata.get("export_id") != record.export_id
+                or anchor.metadata.get("record_hash") != record.record_hash
+                or anchor.metadata.get("bundle_checksum") != record.bundle_checksum
+                or anchor.metadata.get("audit_event_id") != record.audit_event_id
+                or anchor.metadata.get("retained_delivery_job_type") != JOB_TYPE
+            ):
+                return False
+            for hash_key in (
+                "original_snapshot_sha256",
+                "original_governance_hash",
+                "audit_event_hash",
+            ):
+                hval = anchor.metadata.get(hash_key)
+                if (
+                    not isinstance(hval, str)
+                    or len(hval) != 64
+                    or any(c not in "0123456789abcdef" for c in hval)
+                ):
+                    return False
+            anchor_tenants.add(raw_anchor_tid)
+            verified_anchors.append(anchor)
+
+        if len(verified_anchors) != 1 or len(anchor_tenants) != 1:
+            return False
+        anchor_tid = next(iter(anchor_tenants))
+        if not (claimed_tenants <= {anchor_tid}) or not (observed_tenants <= {anchor_tid}):
+            return False
+
+        anchor = verified_anchors[0]
+        expected_binding = {
+            "tenant_id": anchor_tid,
+            "subject_id": record.requested_by,
+            "export_id": record.export_id,
+            "record_hash": record.record_hash,
+            "bundle_checksum": record.bundle_checksum,
+            "audit_event_id": record.audit_event_id,
+            "audit_event_hash": anchor.metadata["audit_event_hash"],
+            "sink_id": record.worm_sink_id,
+            "original_snapshot_sha256": anchor.metadata["original_snapshot_sha256"],
+            "original_governance_hash": anchor.metadata["original_governance_hash"],
+            "snapshot_audit_event_id": anchor.event_id,
+            "snapshot_audit_event_hash": anchor.event_hash,
+        }
+
+        foreign_doc_store = TenantScopedDocumentStore(
+            SqliteDocumentStore(self.service.engine), anchor_tid
+        )
+        try:
+            foreign_intent = foreign_doc_store.get(
+                "audit.retained_evidence_delivery", record.export_id
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_DELIVERY_UNAVAILABLE"
+            ) from exc
+        if not isinstance(foreign_intent, dict) or any(
+            foreign_intent.get(key) != value for key, value in expected_binding.items()
+        ):
+            return False
+
+        try:
+            foreign_job = self.service.delivery.queue.get_by_idempotency_key(
+                f"retained-evidence:{anchor_tid}:{record.export_id}"
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_DELIVERY_UNAVAILABLE"
+            ) from exc
+        if (
+            foreign_job is None
+            or foreign_job.job_type != JOB_TYPE
+            or foreign_job.correlation_id != record.correlation_id
+            or not isinstance(foreign_job.payload, dict)
+            or any(
+                foreign_job.payload.get(key) != value
+                for key, value in expected_binding.items()
+            )
+        ):
+            return False
+
+        try:
+            foreign_decision = DurableDecisionStore(foreign_doc_store).get_decision(
+                record.program_id
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
+            ) from exc
+        if (
+            not isinstance(foreign_decision, SiteScoreDecision)
+            or foreign_decision.tenant_id != anchor_tid
+            or foreign_decision.decision_id != record.program_id
+        ):
+            return False
+
+        return True
+
     def _observe_secondary_tenants(self, record, *, tenant_id: str) -> tuple[set[str], bool]:
         """Inspect secondary durable sources for tenant attribution and conflicts."""
         has_audit_id = isinstance(record.audit_event_id, str) and bool(record.audit_event_id.strip())
@@ -605,7 +838,10 @@ class GeneralSiteScoreRetainedReader:
             except AuditIntegrityError:
                 audit_integrity_failed = True
                 has_invalid = True
-                observed_tenants.add(tenant_id)
+                raw_claimed, _raw_meta_corrupt = self._raw_audit_event_claimed_tenants(
+                    record.audit_event_id
+                )
+                observed_tenants.update(raw_claimed)
                 event = None
             except SiteScoreEvidenceUnavailable:
                 raise
@@ -624,6 +860,10 @@ class GeneralSiteScoreRetainedReader:
                     raw_event = self._load_verified_audit_event_by_id(record.audit_event_id)
                 except AuditIntegrityError:
                     has_invalid = True
+                    raw_claimed, _raw_meta_corrupt = self._raw_audit_event_claimed_tenants(
+                        record.audit_event_id
+                    )
+                    observed_tenants.update(raw_claimed)
                     raw_event = None
                 if raw_event is not None and isinstance(raw_event.metadata, dict):
                     raw_tid = raw_event.metadata.get("tenant_id")
@@ -823,6 +1063,10 @@ class GeneralSiteScoreRetainedReader:
             record, tenant_id=tenant_id
         )
         if has_invalid_secondary:
+            if tenant_id not in observed_tenants and self._is_verified_foreign_purged_canonical_record(
+                record, tenant_id=tenant_id, observed_tenants=observed_tenants
+            ):
+                return "foreign", False
             return "indeterminate", tenant_id in observed_tenants
         if observed_tenants == {tenant_id}:
             if record.purged_at is None:
