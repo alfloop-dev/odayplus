@@ -3390,7 +3390,7 @@ def _export_history_rows_unchanged_or_delivered(
             _export_history_row_unchanged_or_delivered(
                 before_row, after_row, operator_format=operator_format
             )
-            for before_row, after_row in zip(before_rows, after_rows)
+            for before_row, after_row in zip(before_rows, after_rows, strict=True)
         )
     )
 

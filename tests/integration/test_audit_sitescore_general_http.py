@@ -1237,15 +1237,16 @@ def test_canonical_evidence_ledger_http_coexists_with_formal_legacy_exports_and_
     service, delivery, actor, _selection, _sink = parts
 
     # Rebuild boundary with extra principals: another home subject + foreign tenant auditor.
+    from fastapi import FastAPI, Request
+    from fastapi.testclient import TestClient
+
+    from apps.api.app.routes.audit import create_audit_router
     from modules.opsboard.auth import (
         AuthBoundaryConfig,
         AuthenticationBoundary,
         SigningKey,
         encode_compact_jwt,
     )
-    from apps.api.app.routes.audit import create_audit_router
-    from fastapi import FastAPI, Request
-    from fastapi.testclient import TestClient
 
     key = SigningKey(
         kid="owned-legacy-coexist",
@@ -1577,6 +1578,7 @@ def test_canonical_evidence_ledger_http_coexists_with_formal_legacy_exports_and_
 
     # 5. Tampered legacy-shaped records must STILL fail closed (HTTP 503) for full observer.
     from copy import deepcopy
+
     from shared.audit.persistence import RetainedEvidence
 
     template_rec = delivery.evidence_store.get(home_legacy["export_id"])
