@@ -1439,4 +1439,236 @@ describe("GrowthWorkspace API loading", () => {
       }),
     );
   });
+
+  it("renders persisted AdLift report/job traceability, maturity vs credibility, and simulation disclosure", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const linkedAction = {
+      ...GROWTH_ITEMS[0],
+      id: "growth-adlift-linked-1",
+      kind: "adlift" as const,
+      sourceRecommendationId: undefined,
+      campaignId: "camp-spring-1",
+      adliftJobId: "job-adlift-1",
+      interventionId: "int-adlift-1",
+      observedLift: null,
+      evidenceLevel: null,
+      adlift: {
+        status: "AVAILABLE" as const,
+        campaignId: "camp-spring-1",
+        jobId: "job-adlift-1",
+        jobStatus: "succeeded",
+        reportId: "adlift-report-123",
+        reportVersion: 2,
+        interventionId: "int-adlift-1",
+        dataSource: "SIMULATED" as const,
+        banditEnabled: false,
+        maturityStatus: "IMMATURE" as const,
+        observationMature: false,
+        outcomeQualified: false,
+        disqualificationReasons: ["observation_window_not_mature"],
+        effectiveControlCount: 1,
+        controlStoreIds: ["c-clean"],
+        preTrendStatus: "PASS",
+        placeboStatus: "PASS",
+        incrementalRevenue: 4000,
+        incrementalGrossMargin: 2000,
+        iromi: 2.0,
+        evidenceLevel: "L3",
+        causalClaimAllowed: true,
+        recommendation: "SCALE",
+        uncertaintyReasons: [],
+        matchingBalance: {
+          candidate_control_count: 2,
+          eligible_control_count: 1,
+          excluded_control_count: 1,
+          degraded_control_count: 0,
+          effective_control_count: 1,
+          pre_revenue_gap_before: 120,
+          pre_revenue_gap_after: 10,
+          standardized_mean_diff_before: 0.8,
+          standardized_mean_diff_after: 0.1,
+        },
+        controlCandidates: [
+          { store_id: "c-promo", status: "excluded" as const, reasons: ["confounding_event:promotion"] },
+          { store_id: "c-clean", status: "matched" as const, reasons: ["store_type_match"] },
+        ],
+      },
+    };
+
+    render(
+      <GrowthWorkspace
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [linkedAction],
+        }}
+        searchParams={{ item: linkedAction.id }}
+      />,
+    );
+
+    const card = screen.getByTestId(`growth-item-${linkedAction.id}`);
+    expect(within(card).getByTestId("growth-card-adlift-ref")).toHaveTextContent("camp-spring-1");
+    expect(within(card).getByTestId("growth-card-adlift-ref")).toHaveTextContent("adlift-report-123 v2");
+    expect(within(card).getByTestId("growth-card-adlift-ref")).toHaveTextContent("job-adlift-1");
+    expect(card).toHaveTextContent("NT$4,000");
+
+    const panel = screen.getByTestId("growth-adlift-report-panel");
+    expect(panel).toHaveTextContent("adlift-report-123 (v2)");
+    expect(panel).toHaveTextContent("job-adlift-1 (succeeded)");
+    expect(within(panel).getByTestId("growth-adlift-maturity")).toHaveTextContent("觀察中（未成熟）");
+    expect(within(panel).getByTestId("growth-adlift-credibility")).toHaveTextContent("L3 · 可宣稱因果效果");
+    expect(within(panel).getByTestId("growth-adlift-candidates")).toHaveTextContent("confounding_event:promotion");
+    expect(within(panel).getByTestId("growth-adlift-simulation-notice")).toHaveTextContent("SIMULATED");
+    expect(within(panel).getByTestId("growth-adlift-simulation-notice")).toHaveTextContent("未啟用自動 Bandit／RL");
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+  });
+
+  it("blocks closeout and discloses non-causality when effective controls are missing or uncertain", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    const noControlAction = {
+      ...GROWTH_ITEMS[0],
+      id: "growth-adlift-no-ctrl",
+      kind: "adlift" as const,
+      campaignId: "camp-no-ctrl",
+      adlift: {
+        status: "AVAILABLE" as const,
+        campaignId: "camp-no-ctrl",
+        reportId: "adlift-report-nc",
+        reportVersion: 1,
+        dataSource: "SIMULATED" as const,
+        banditEnabled: false,
+        maturityStatus: "MATURE" as const,
+        observationMature: true,
+        outcomeQualified: false,
+        effectiveControlCount: 0,
+        controlStoreIds: [],
+        preTrendStatus: "NOT_TESTED",
+        placeboStatus: "NOT_TESTED",
+        incrementalRevenue: 1500,
+        incrementalGrossMargin: 750,
+        iromi: 1.5,
+        evidenceLevel: "L1",
+        causalClaimAllowed: false,
+        recommendation: "INCONCLUSIVE",
+        uncertaintyReasons: ["unknown_event_context"],
+      },
+    };
+
+    render(
+      <GrowthWorkspace
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [noControlAction],
+        }}
+        searchParams={{ item: noControlAction.id }}
+      />,
+    );
+
+    const panel = screen.getByTestId("growth-adlift-report-panel");
+    expect(within(panel).getByTestId("growth-adlift-maturity")).toHaveTextContent("已成熟");
+    expect(within(panel).getByTestId("growth-adlift-credibility")).toHaveTextContent("L1 · 不可宣稱因果效果");
+    expect(panel).toHaveTextContent("缺有效對照，不得宣稱有效因果效果");
+    expect(panel).toHaveTextContent("unknown_event_context");
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+  });
+
+  it("fetches persisted AdLift report/job from existing APIs when not embedded and fails closed on 404", async () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    window.sessionStorage.clear();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("/adlift/reports/camp-remote-1")) {
+        return new Response(JSON.stringify({
+          report_id: "rep-remote-1",
+          report_version: 3,
+          campaign_id: "camp-remote-1",
+          effective_control_count: 2,
+          control_store_ids: ["c1", "c2"],
+          pre_trend_status: "PASS",
+          placebo_test: { status: "PASS" },
+          incremental_revenue: 3200,
+          incremental_gross_margin: 1600,
+          iromi: 1.6,
+          evidence_level: "L3",
+          causal_claim_allowed: true,
+          recommendation: "SCALE",
+          uncertainty_reasons: [],
+          control_candidates: [],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/adlift/incrementality-jobs/job-remote-1")) {
+        return new Response(JSON.stringify({ job_id: "job-remote-1", status: "succeeded", reports: [] }), {
+          status: 200, headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const remoteItem = {
+      ...GROWTH_ITEMS[0],
+      id: "growth-remote-1",
+      kind: "adlift" as const,
+      campaignId: "camp-remote-1",
+      adliftJobId: "job-remote-1",
+      observedLift: null,
+      evidenceLevel: null,
+    };
+
+    const { rerender } = render(
+      <GrowthWorkspace
+        activeRoleId="marketing-manager"
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [remoteItem],
+        }}
+        searchParams={{ item: remoteItem.id }}
+      />,
+    );
+
+    const panel = await screen.findByTestId("growth-adlift-report-panel");
+    await waitFor(() => expect(panel).toHaveTextContent("rep-remote-1 (v3)"));
+    expect(panel).toHaveTextContent("job-remote-1 (succeeded)");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/adlift/reports/camp-remote-1",
+      expect.objectContaining({ headers: expect.objectContaining({ "X-Operator-Role": "marketing-manager" }) }),
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/adlift/incrementality-jobs/job-remote-1",
+      expect.objectContaining({ headers: expect.objectContaining({ "X-Operator-Role": "marketing-manager" }) }),
+    );
+
+    // Unavailable AdLift API renders unavailable state instead of demo metrics.
+    const missingItem = {
+      ...remoteItem,
+      id: "growth-remote-missing",
+      campaignId: "camp-missing",
+      adliftJobId: "job-missing",
+    };
+    rerender(
+      <GrowthWorkspace
+        activeRoleId="marketing-manager"
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [missingItem],
+        }}
+        searchParams={{ item: missingItem.id }}
+      />,
+    );
+    expect(await screen.findByTestId("growth-adlift-unavailable")).toHaveTextContent("不使用示範效果代替實際結果");
+  });
 });

@@ -99,8 +99,9 @@ _LIFECYCLE_TRANSITIONS: dict[str, set[str]] = {
     "CANCELLED": set(),
 }
 
-# The three canonical create-entry draft types (package 6 entry cards).
-_DRAFT_TYPES = {"offpeak", "winback", "priceops"}
+# The three canonical create-entry draft types (package 6 entry cards) plus
+# AdLift-backed growth actions linked to persisted incrementality reports/jobs.
+_DRAFT_TYPES = {"offpeak", "winback", "priceops", "adlift"}
 
 # Statuses that count as "an active campaign" for conflict detection.
 _CONFLICT_ACTIVE_STATUSES = {
@@ -185,7 +186,286 @@ def _observation_window(action: dict[str, Any]) -> dict[str, Any]:
             "days": days, "observedAt": observed.isoformat()}
 
 
+def _normalize_optional_id(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
+def enrich_action_with_adlift(
+    action: dict[str, Any],
+    *,
+    adlift_repository: Any | None = None,
+    job_queue: Any | None = None,
+    intervention_workflow: Any | None = None,
+    principal: Any | None = None,
+    tenant_id: str | None = None,
+    correlation_id: str = "",
+) -> dict[str, Any]:
+    """Attach persisted AdLift report/job and maturity readback to a linked action.
+
+    Read-only composition over existing canonical owners; never creates a second
+    report store, never fabricates demo metrics, and refuses cross-tenant data.
+    """
+    campaign_id = _normalize_optional_id(action.get("campaignId"))
+    requested_job_id = _normalize_optional_id(action.get("adliftJobId"))
+    intervention_id = _normalize_optional_id(action.get("interventionId"))
+    if not (campaign_id or requested_job_id or intervention_id):
+        return action
+
+    effective_tenant = (
+        tenant_id
+        or getattr(getattr(principal, "scope", None), "tenant_id", None)
+        or getattr(principal, "tenant_id", None)
+    )
+
+    intervention = None
+    intervention_blocked = False
+    if intervention_workflow is not None and intervention_id:
+        candidate = intervention_workflow.get(intervention_id)
+        if candidate is not None:
+            case_tenant = None
+            resolver = getattr(intervention_workflow, "_resolve_case_tenant_for_readback", None)
+            if callable(resolver):
+                case_tenant = resolver(candidate)
+            if effective_tenant is not None and case_tenant != effective_tenant:
+                intervention_blocked = True
+            else:
+                intervention = candidate
+                if not campaign_id:
+                    budget_binding = candidate.action_spec.get("campaign_budget_binding")
+                    action_binding = candidate.action_spec.get("action_outcome_binding")
+                    if isinstance(budget_binding, dict) and budget_binding.get("campaign_id"):
+                        campaign_id = _normalize_optional_id(str(budget_binding["campaign_id"]))
+                    elif isinstance(action_binding, dict) and action_binding.get("source_module") == "adlift":
+                        campaign_id = _normalize_optional_id(str(action_binding.get("action_ref") or ""))
+
+    authority = getattr(intervention_workflow, "campaign_budget_authority", None)
+    resolved_job_id = requested_job_id
+    if not resolved_job_id and intervention is not None and authority is not None:
+        binding = intervention.action_spec.get("campaign_budget_binding")
+        if isinstance(binding, dict) and binding.get("campaign_id") and binding.get("configuration_revision"):
+            try:
+                repo = authority._repo(effective_tenant or binding.get("tenant_id"))
+                row = repo.native_round(binding["campaign_id"], binding["configuration_revision"])
+                if row is not None and isinstance(row[0].outcome, dict):
+                    resolved_job_id = _normalize_optional_id(row[0].outcome.get("job_id"))
+            except Exception:
+                pass
+
+    receipt: dict[str, Any] | None = None
+    receipt_report: dict[str, Any] | None = None
+    job_status: str | None = None
+    job_blocked = False
+    if not intervention_blocked and job_queue is not None and resolved_job_id:
+        from shared.infrastructure.persistence.job_receipts import (
+            JobReceiptIncompleteError,
+            TenantScopedJobReceiptStore,
+        )
+
+        receipt_tenant = effective_tenant or "__local__"
+        store = TenantScopedJobReceiptStore(queue=job_queue, service="adlift.incrementality")
+        try:
+            candidate_receipt = store.get(receipt_tenant, resolved_job_id)
+        except JobReceiptIncompleteError:
+            candidate_receipt = None
+            job_status = "incomplete"
+        if candidate_receipt is None:
+            if requested_job_id:
+                job_blocked = True
+        else:
+            if "_canonical_adlift_bound_job" in candidate_receipt:
+                if authority is None or principal is None:
+                    job_blocked = True
+                else:
+                    try:
+                        from shared.auth import Action as AuthAction
+
+                        authority.authorize_bound_job(
+                            principal,
+                            candidate_receipt,
+                            action=AuthAction.VIEW,
+                            correlation_id=correlation_id,
+                        )
+                        receipt = candidate_receipt
+                    except Exception:
+                        job_blocked = True
+            else:
+                receipt = candidate_receipt
+        if receipt is not None:
+            job_status = str(receipt.get("status") or "succeeded")
+            raw_reports = receipt.get("reports")
+            if isinstance(raw_reports, list):
+                if campaign_id:
+                    receipt_report = next(
+                        (r for r in raw_reports if isinstance(r, dict) and r.get("campaign_id") == campaign_id),
+                        None,
+                    )
+                elif len(raw_reports) == 1 and isinstance(raw_reports[0], dict):
+                    receipt_report = raw_reports[0]
+                    campaign_id = _normalize_optional_id(str(receipt_report.get("campaign_id") or ""))
+
+    report_dict: dict[str, Any] | None = None
+    if not intervention_blocked and not job_blocked:
+        report_obj = None
+        if authority is not None and principal is not None and campaign_id:
+            try:
+                report_obj = authority.current_reports(
+                    principal,
+                    correlation_id=correlation_id,
+                    campaign_id=campaign_id,
+                )
+            except Exception:
+                report_obj = None
+        elif adlift_repository is not None and campaign_id:
+            pinned_id = getattr(getattr(intervention, "outcome", None), "report_id", None)
+            pinned_ver = getattr(getattr(intervention, "outcome", None), "report_version", None)
+            if pinned_id and pinned_ver:
+                history = adlift_repository.history(campaign_id)
+                report_obj = next(
+                    (
+                        item for item in history
+                        if item.report_id == pinned_id and item.report_version == pinned_ver
+                    ),
+                    None,
+                )
+            else:
+                report_obj = adlift_repository.latest_for_campaign(campaign_id)
+        if report_obj is not None:
+            report_dict = report_obj.to_dict() if hasattr(report_obj, "to_dict") else dict(report_obj)
+        if receipt_report is not None and (
+            report_dict is None
+            or (requested_job_id and receipt_report.get("report_id") != report_dict.get("report_id"))
+        ):
+            report_dict = receipt_report
+
+    observation_mature: bool | None = None
+    outcome_qualified: bool | None = None
+    disqualification_reasons: list[str] = []
+    audit_event_id: str | None = None
+    if intervention is not None:
+        if intervention.effect is not None:
+            observation_mature = bool(intervention.effect.observation_mature)
+            outcome_qualified = bool(intervention.effect.outcome_qualified)
+            disqualification_reasons = list(intervention.effect.disqualification_reasons)
+            audit_event_id = intervention.effect.audit_event_id or None
+        elif intervention.observation_window is not None:
+            observation_mature = bool(intervention.observation_window.is_mature(now=datetime.now(UTC)))
+        maturity_status = (
+            "MATURE" if observation_mature is True else "IMMATURE" if observation_mature is False else "UNAVAILABLE"
+        )
+    else:
+        obs_status = _observation_window(action)["status"]
+        if obs_status == "MATURE":
+            maturity_status = "MATURE"
+            observation_mature = True
+        elif obs_status == "OBSERVING":
+            maturity_status = "IMMATURE"
+            observation_mature = False
+        else:
+            maturity_status = "UNAVAILABLE"
+            observation_mature = None
+
+    adlift_payload: dict[str, Any] = {
+        "status": "AVAILABLE" if (report_dict is not None or receipt is not None) else "UNAVAILABLE",
+        "campaignId": campaign_id,
+        "jobId": resolved_job_id if (receipt is not None or not job_blocked) else requested_job_id,
+        "jobStatus": job_status,
+        "reportId": report_dict.get("report_id") if report_dict else None,
+        "reportVersion": report_dict.get("report_version") if report_dict else None,
+        "interventionId": intervention.intervention_id if intervention is not None else intervention_id,
+        "interventionStatus": intervention.status.value if intervention is not None else None,
+        "reportEndpoint": f"/api/v1/adlift/reports/{campaign_id}" if campaign_id else None,
+        "jobEndpoint": (
+            f"/api/v1/adlift/incrementality-jobs/{resolved_job_id}"
+            if resolved_job_id and not job_blocked
+            else None
+        ),
+        "dataSource": "SIMULATED",
+        "banditEnabled": False,
+        "maturityStatus": maturity_status,
+        "observationMature": observation_mature,
+        "outcomeQualified": outcome_qualified,
+        "disqualificationReasons": disqualification_reasons,
+        "auditEventId": audit_event_id,
+    }
+    if report_dict is not None:
+        control_ids = list(report_dict.get("control_store_ids") or ())
+        eff_controls = report_dict.get("effective_control_count")
+        if eff_controls is None:
+            eff_controls = len(control_ids)
+        placebo = report_dict.get("placebo_test")
+        adlift_payload.update(
+            {
+                "measurementMethod": report_dict.get("measurement_method"),
+                "matchingMode": report_dict.get("matching_mode"),
+                "treatmentStoreIds": list(report_dict.get("treatment_store_ids") or ()),
+                "controlStoreIds": control_ids,
+                "effectiveControlCount": int(eff_controls),
+                "preTrendStatus": report_dict.get("pre_trend_status"),
+                "placeboStatus": placebo.get("status") if isinstance(placebo, dict) else None,
+                "incrementalRevenue": report_dict.get("incremental_revenue"),
+                "incrementalGrossMargin": report_dict.get("incremental_gross_margin"),
+                "surfaceRevenue": report_dict.get("surface_revenue"),
+                "iromi": report_dict.get("iromi"),
+                "evidenceLevel": report_dict.get("evidence_level"),
+                "evidenceAssessable": report_dict.get("evidence_assessable"),
+                "causalClaimAllowed": report_dict.get("causal_claim_allowed"),
+                "recommendation": report_dict.get("recommendation"),
+                "uncertaintyReasons": list(report_dict.get("uncertainty_reasons") or ()),
+                "matchingBalance": report_dict.get("matching_balance"),
+                "controlCandidates": list(report_dict.get("control_candidates") or ()),
+                "matchedControls": list(report_dict.get("matched_controls") or ()),
+                "sourceSnapshotIds": list(report_dict.get("source_snapshot_ids") or ()),
+                "modelVersion": report_dict.get("model_version"),
+                "featureVersion": report_dict.get("feature_version"),
+                "policyVersion": report_dict.get("policy_version"),
+                "generatedAt": report_dict.get("generated_at"),
+            }
+        )
+    action["adlift"] = adlift_payload
+    return action
+
+
 def _closeout_gate(action: dict[str, Any]) -> dict[str, Any]:
+    adlift = action.get("adlift")
+    if isinstance(adlift, dict):
+        if adlift.get("maturityStatus") != "MATURE" or adlift.get("observationMature") is False:
+            return {
+                "outcome": "PENDING",
+                "canClose": False,
+                "requiredAction": "CONTINUE_OBSERVATION",
+                "reason": "觀察窗尚未成熟，無法判定成效，不可結案。",
+            }
+        if adlift.get("status") != "AVAILABLE":
+            return {
+                "outcome": "INCONCLUSIVE",
+                "canClose": False,
+                "requiredAction": "STRENGTHEN_EVIDENCE",
+                "reason": "尚未取得已保存的 AdLift 報表／工作收據，不可宣稱有效或結案。",
+            }
+        if int(adlift.get("effectiveControlCount") or 0) <= 0:
+            return {
+                "outcome": "INCONCLUSIVE",
+                "canClose": False,
+                "requiredAction": "STRENGTHEN_EVIDENCE",
+                "reason": "缺乏有效對照店，不得宣稱有效因果效果或直接結案。",
+            }
+        if adlift.get("uncertaintyReasons"):
+            return {
+                "outcome": "INCONCLUSIVE",
+                "canClose": False,
+                "requiredAction": "STRENGTHEN_EVIDENCE",
+                "reason": "對照情境存在未知事件不確定性，需補強證據，不可直接結案。",
+            }
+        if adlift.get("causalClaimAllowed") is False or adlift.get("outcomeQualified") is False:
+            return {
+                "outcome": "INCONCLUSIVE",
+                "canClose": False,
+                "requiredAction": "STRENGTHEN_EVIDENCE",
+                "reason": "因果可信度或結果資格不足（未達 L3 或有混雜事件），不可直接結案。",
+            }
     outcome = _judge_effectiveness(
         status=action.get("status", "DRAFT") if _observation_window(action)["status"] == "MATURE" else "OBSERVING",
         observed_lift=action.get("observedLift"),
@@ -526,11 +806,17 @@ class GrowthService:
         priceops_repository: Any | None = None,
         tenant_id: str | None = None,
         require_canonical: bool = False,
+        adlift_repository: Any | None = None,
+        adlift_job_queue: Any | None = None,
+        intervention_workflow: Any | None = None,
     ) -> None:
         self._seed_fixtures = seed_fixtures
         self._priceops_repository = priceops_repository
         self._tenant_id = tenant_id
         self._require_canonical = require_canonical
+        self._adlift_repository = adlift_repository
+        self._adlift_job_queue = adlift_job_queue
+        self._intervention_workflow = intervention_workflow
         self._state = _clone(
             initial_state
             if initial_state is not None
@@ -608,11 +894,31 @@ class GrowthService:
             recs = [r for r in recs if r["segmentId"] == segment_id]
         return _clone(recs)
 
+    def _enrich_action(
+        self,
+        action: dict[str, Any],
+        adlift_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ctx = adlift_context or {}
+        enrich_action_with_adlift(
+            action,
+            adlift_repository=ctx.get("adlift_repository") or self._adlift_repository,
+            job_queue=ctx.get("job_queue") or self._adlift_job_queue,
+            intervention_workflow=ctx.get("intervention_workflow") or self._intervention_workflow,
+            principal=ctx.get("principal"),
+            tenant_id=ctx.get("tenant_id") or self._tenant_id,
+            correlation_id=str(ctx.get("correlation_id") or ""),
+        )
+        action["observation"] = _observation_window(action)
+        action["closeoutGate"] = _closeout_gate(action)
+        return action
+
     def list_actions(
         self,
         *,
         segment_id: str | None = None,
         status: str | None = None,
+        adlift_context: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         if self._require_canonical:
             self._refresh_canonical()
@@ -621,20 +927,16 @@ class GrowthService:
             actions = [a for a in actions if a["segmentId"] == segment_id]
         if status:
             actions = [a for a in actions if a["status"] == status]
-        result = []
-        for action in actions:
-            enriched = _clone(action)
-            enriched["observation"] = _observation_window(action)
-            enriched["closeoutGate"] = _closeout_gate(action)
-            result.append(enriched)
-        return result
+        return [self._enrich_action(_clone(action), adlift_context) for action in actions]
 
-    def get_action(self, action_id: str) -> dict[str, Any]:
+    def get_action(
+        self,
+        action_id: str,
+        *,
+        adlift_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         action = self._find_action(action_id)
-        enriched = _clone(action)
-        enriched["observation"] = _observation_window(action)
-        enriched["closeoutGate"] = _closeout_gate(action)
-        return enriched
+        return self._enrich_action(_clone(action), adlift_context)
 
     def get_summary(self) -> dict[str, Any]:
         if self._require_canonical:
@@ -676,6 +978,9 @@ class GrowthService:
         rationale: str = "",
         rollback_plan: str = "",
         source_recommendation_id: str | None = None,
+        campaign_id: str | None = None,
+        adlift_job_id: str | None = None,
+        intervention_id: str | None = None,
         actor_role_id: str = "opsLead",
         actor_name: str = "Operator",
         tenant_id: str | None = None,
@@ -709,15 +1014,25 @@ class GrowthService:
 
         # Validate segment exists
         self._find_segment(segment_id)
+        norm_campaign_id = _normalize_optional_id(campaign_id)
+        norm_adlift_job_id = _normalize_optional_id(adlift_job_id)
+        norm_intervention_id = _normalize_optional_id(intervention_id)
+        replay_payload: dict[str, Any] = {
+            "name": name, "segmentId": segment_id, "objective": objective,
+            "targetLift": target_lift, "kind": draft_kind,
+            "observationWindowDays": observation_window_days,
+            "observationWindow": observation_window, "store": store, "channel": channel,
+            "budget": budget, "rationale": rationale, "rollbackPlan": rollback_plan,
+            "sourceRecommendationId": source_recommendation_id,
+        }
+        if norm_campaign_id is not None or norm_adlift_job_id is not None or norm_intervention_id is not None:
+            replay_payload["campaignId"] = norm_campaign_id
+            replay_payload["adliftJobId"] = norm_adlift_job_id
+            replay_payload["interventionId"] = norm_intervention_id
         replay_key, request_sha, cached = self._command_replay(
             operation="create_action", actor_name=actor_name, actor_role_id=actor_role_id,
             tenant_id=tenant_id, idempotency_key=idempotency_key,
-            payload={"name": name, "segmentId": segment_id, "objective": objective,
-                     "targetLift": target_lift, "kind": draft_kind,
-                     "observationWindowDays": observation_window_days,
-                     "observationWindow": observation_window, "store": store, "channel": channel,
-                     "budget": budget, "rationale": rationale, "rollbackPlan": rollback_plan,
-                     "sourceRecommendationId": source_recommendation_id},
+            payload=replay_payload,
         )
         if cached is not None:
             self._find_action(cached["id"])
@@ -731,6 +1046,9 @@ class GrowthService:
             "kind": draft_kind,
             "segmentId": segment_id,
             "sourceRecommendationId": source_recommendation_id,
+            "campaignId": norm_campaign_id,
+            "adliftJobId": norm_adlift_job_id,
+            "interventionId": norm_intervention_id,
             "objective": objective,
             "status": "DRAFT",
             "observationWindow": observation_window or "尚未排程",
@@ -769,6 +1087,9 @@ class GrowthService:
                 "kind": draft_kind,
                 "segmentId": segment_id,
                 "sourceRecommendationId": source_recommendation_id,
+                "campaignId": norm_campaign_id,
+                "adliftJobId": norm_adlift_job_id,
+                "interventionId": norm_intervention_id,
                 "idempotencyKey": idempotency_key,
             },
         )
@@ -787,6 +1108,9 @@ class GrowthService:
             "status": "DRAFT",
             "kind": draft_kind,
             "name": name,
+            "campaignId": norm_campaign_id,
+            "adliftJobId": norm_adlift_job_id,
+            "interventionId": norm_intervention_id,
             "correlation_id": correlation_id,
             "audit": _clone(new_action["audit"]),
             "idempotentReplay": False,
@@ -1261,6 +1585,7 @@ class GrowthService:
         tenant_id: str | None = None,
         idempotency_key: str | None = None,
         correlation_id: str = "",
+        adlift_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Write effectiveness verdict back to a Growth Action.
 
@@ -1316,7 +1641,7 @@ class GrowthService:
             action["rationale"] = rationale
         action["growthOutcome"] = outcome
 
-        derived = _closeout_gate(action)
+        derived = _closeout_gate(self._enrich_action(_clone(action), adlift_context))
         if outcome == "EFFECTIVE" and required_action == "CLOSE" and derived["canClose"]:
             action["status"] = "CLOSED"
         elif outcome == "INEFFECTIVE":
@@ -1658,4 +1983,5 @@ __all__ = [
     "GrowthConflict",
     "GrowthPolicyError",
     "GrowthCloseoutGateError",
+    "enrich_action_with_adlift",
 ]

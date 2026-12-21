@@ -2666,3 +2666,421 @@ def test_closed_panel_cannot_settle_the_native_window_through_a_future_clock(tmp
         done = _evaluate_native(c, native, datetime(2026, 6, 1, tzinfo=UTC))
         assert done.status_code == 200 and done.json()["status"] == "COMPLETED", done.text
         assert c.bundle.intervention_label_registry.get(native).is_mature
+
+
+def test_match_controls_equidistant_and_multi_treatment_order_invariant_and_no_future_leakage() -> None:
+    """Equidistant ties, multi-treatment order, and future outcome mutations cannot alter matches."""
+    from modules.adlift.domain.incrementality import match_controls_with_diagnostics
+
+    def _obs(levels: dict[str, float], *, future_boost: dict[str, float] | None = None) -> list[StoreDayMetric]:
+        rows: list[StoreDayMetric] = []
+        for sid, rev in levels.items():
+            for day in PRE_DAYS:
+                rows.append(_metric(sid, day, rev))
+            boost = (future_boost or {}).get(sid, 0.0)
+            for day in CAMPAIGN_DAYS:
+                rows.append(_metric(sid, day, rev + boost))
+        return rows
+
+    base_obs = _obs({"t1": 100.0, "c-low": 90.0, "c-high": 110.0})
+    mutated_obs = _obs({"t1": 100.0, "c-low": 90.0, "c-high": 110.0}, future_boost={"c-high": 99_999.0, "c-low": -50.0})
+    seen: list[tuple[tuple[str, str], ...]] = []
+    for obs in (base_obs, mutated_obs):
+        for cand_order in (("c-low", "c-high"), ("c-high", "c-low")):
+            camp = _campaign(obs, treatment_stores=("t1",), control_stores=cand_order, campaign_id="camp-tie")
+            res = match_controls_with_diagnostics(camp)
+            seen.append(tuple((m.treatment_store_id, m.control_store_id) for m in res.matches))
+            assert res.balance.effective_control_count == len(res.matches) == 1
+    assert len(set(seen)) == 1
+
+    multi_obs = _obs({"t1": 100.0, "t2": 105.0, "c1": 102.0, "c2": 200.0})
+    multi_mutated = _obs({"t1": 100.0, "t2": 105.0, "c1": 102.0, "c2": 200.0}, future_boost={"c1": 50_000.0})
+    multi_seen: list[tuple[tuple[str, str], ...]] = []
+    for obs in (multi_obs, multi_mutated):
+        for tr_order in (("t1", "t2"), ("t2", "t1")):
+            for cand_order in (("c1", "c2"), ("c2", "c1")):
+                camp = _campaign(obs, treatment_stores=tr_order, control_stores=cand_order, campaign_id="camp-multi")
+                res = match_controls_with_diagnostics(camp)
+                multi_seen.append(tuple((m.treatment_store_id, m.control_store_id) for m in res.matches))
+    assert len(set(multi_seen)) == 1
+    assert multi_seen[0] == (("t1", "c1"), ("t2", "c2"))
+
+
+def test_match_controls_uses_pre_treatment_context_and_preserves_revenue_baseline() -> None:
+    """Contextual mode aligns store type/age/price; explicit baseline_revenue mode uses revenue only."""
+    from modules.adlift.domain.incrementality import StoreContext
+
+    observations: list[StoreDayMetric] = []
+    for sid, pre, post in (
+        ("t1", 1_000.0, 1_300.0),
+        ("c-wrong-context", 1_005.0, 1_100.0),
+        ("c-right-context", 1_050.0, 1_100.0),
+        ("c-far", 2_000.0, 2_100.0),
+    ):
+        for day in PRE_DAYS:
+            observations.append(_metric(sid, day, pre))
+        for day in CAMPAIGN_DAYS:
+            observations.append(_metric(sid, day, post))
+
+    contexts = (
+        StoreContext(store_id="t1", store_type="metro", store_age_days=400, avg_price=150.0, price_tier="mid", region="north"),
+        StoreContext(store_id="c-wrong-context", store_type="suburb", store_age_days=40, avg_price=90.0, price_tier="budget", region="south"),
+        StoreContext(store_id="c-right-context", store_type="metro", store_age_days=390, avg_price=148.0, price_tier="mid", region="north"),
+        StoreContext(store_id="c-far", store_type="metro", store_age_days=410, avg_price=150.0, price_tier="mid", region="north"),
+    )
+
+    contextual = AdCampaign(
+        campaign_id="camp-ctx",
+        name="Context Match",
+        treatment_store_ids=("t1",),
+        candidate_control_store_ids=("c-wrong-context", "c-right-context", "c-far"),
+        pre_period_start=date(2026, 5, 1),
+        pre_period_end=date(2026, 5, 10),
+        campaign_period_start=date(2026, 5, 11),
+        campaign_period_end=date(2026, 5, 20),
+        ad_spend=1_000.0,
+        observations=tuple(observations),
+        store_contexts=contexts,
+        matching_mode="contextual",
+    )
+    report_ctx = run_incrementality(contextual, generated_at=GENERATED_AT)
+    assert report_ctx.control_store_ids == ("c-right-context",)
+    assert report_ctx.effective_control_count == len(report_ctx.control_store_ids) == len(report_ctx.matched_controls)
+    assert report_ctx.estimator_metadata["effective_control_count"] == report_ctx.effective_control_count
+    assert report_ctx.estimator_metadata["pair_count"] == report_ctx.effective_control_count
+    assert "store_type_match" in report_ctx.matched_controls[0].match_reasons
+    assert report_ctx.matching_balance is not None
+    assert report_ctx.matching_balance.pre_revenue_gap_after <= report_ctx.matching_balance.pre_revenue_gap_before
+    assert report_ctx.matching_balance.context_match_rate == 1.0
+
+    baseline = AdCampaign(**{**contextual.__dict__, "matching_mode": "baseline_revenue"})
+    report_base = run_incrementality(baseline, generated_at=GENERATED_AT)
+    assert report_base.matching_mode == "baseline_revenue"
+    assert report_base.control_store_ids == ("c-wrong-context",)
+
+
+def test_match_controls_excludes_promo_construction_downtime_and_downgrades_unknown_events() -> None:
+    """Confounded candidates are excluded with reasons; unknown events degrade and block causal claims."""
+    from modules.adlift.domain.incrementality import StoreContext, StoreContextEvent
+
+    observations: list[StoreDayMetric] = []
+    for sid, pre, post in (
+        ("t1", 1_000.0, 1_300.0),
+        ("c-promo", 1_000.0, 1_100.0),
+        ("c-build", 1_001.0, 1_100.0),
+        ("c-down", 1_002.0, 1_100.0),
+        ("c-unknown", 1_010.0, 1_100.0),
+        ("c-clean", 1_020.0, 1_100.0),
+        ("c-future-surprise", 1_003.0, 1_100.0),
+    ):
+        for day in PRE_DAYS:
+            observations.append(_metric(sid, day, pre))
+        for day in CAMPAIGN_DAYS:
+            observations.append(_metric(sid, day, post))
+
+    base_contexts = (
+        StoreContext(store_id="c-promo", events=(StoreContextEvent(event_type="promo", start_date=date(2026, 5, 11), known_at=date(2026, 5, 9)),)),
+        StoreContext(store_id="c-build", events=(StoreContextEvent(event_type="construction", start_date=date(2026, 5, 2), known_at=date(2026, 5, 2)),)),
+        StoreContext(store_id="c-down", events=(StoreContextEvent(event_type="outage", start_date=date(2026, 5, 5), known_at=date(2026, 5, 5)),)),
+        StoreContext(store_id="c-unknown", event_status="unknown"),
+        StoreContext(store_id="c-clean", event_status="clean"),
+        # Surprise event only learned AFTER pre_period_end: must NOT leak into matching.
+        StoreContext(store_id="c-future-surprise", events=(StoreContextEvent(event_type="promotion", start_date=date(2026, 5, 12), known_at=date(2026, 5, 12)),)),
+    )
+
+    camp_with_clean = AdCampaign(
+        campaign_id="camp-events",
+        name="Event Filtering",
+        treatment_store_ids=("t1",),
+        candidate_control_store_ids=("c-promo", "c-build", "c-down", "c-unknown", "c-clean", "c-future-surprise"),
+        pre_period_start=date(2026, 5, 1),
+        pre_period_end=date(2026, 5, 10),
+        campaign_period_start=date(2026, 5, 11),
+        campaign_period_end=date(2026, 5, 20),
+        ad_spend=1_000.0,
+        observations=tuple(observations),
+        store_contexts=base_contexts,
+    )
+    report = run_incrementality(camp_with_clean, generated_at=GENERATED_AT)
+    decisions = {d.store_id: d for d in report.control_candidates}
+    assert decisions["c-promo"].status == "excluded" and "confounding_event:promotion" in decisions["c-promo"].reasons
+    assert decisions["c-build"].status == "excluded" and "confounding_event:construction" in decisions["c-build"].reasons
+    assert decisions["c-down"].status == "excluded" and "confounding_event:downtime" in decisions["c-down"].reasons
+    # Future-only event was NOT excluded pre-treatment, and IS caught as campaign-window contamination.
+    assert decisions["c-future-surprise"].status == "matched"
+    assert report.control_store_ids == ("c-future-surprise",)
+    assert any(f.store_id == "c-future-surprise" and "event:promotion" in f.intervention_ids for f in report.contamination)
+    assert report.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert report.causal_claim_allowed is False
+
+    # Unknown-only candidate: degraded match, explicit uncertainty, L2 cap, INCONCLUSIVE.
+    camp_unknown_only = AdCampaign(
+        campaign_id="camp-unknown",
+        name="Unknown Only",
+        treatment_store_ids=("t1",),
+        candidate_control_store_ids=("c-promo", "c-unknown"),
+        pre_period_start=date(2026, 5, 1),
+        pre_period_end=date(2026, 5, 10),
+        campaign_period_start=date(2026, 5, 11),
+        campaign_period_end=date(2026, 5, 20),
+        ad_spend=1_000.0,
+        observations=tuple(observations),
+        store_contexts=base_contexts,
+    )
+    unk_report = run_incrementality(camp_unknown_only, generated_at=GENERATED_AT)
+    unk_decisions = {d.store_id: d for d in unk_report.control_candidates}
+    assert unk_decisions["c-unknown"].status == "degraded_matched"
+    assert "unknown_event_context" in unk_report.uncertainty_reasons
+    assert unk_report.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert unk_report.causal_claim_allowed is False
+    assert unk_report.recommendation is Recommendation.INCONCLUSIVE
+
+    # All candidates excluded -> effective_control_count == 0, L1 before/after, non-causal.
+    camp_none = AdCampaign(
+        campaign_id="camp-none",
+        name="All Excluded",
+        treatment_store_ids=("t1",),
+        candidate_control_store_ids=("c-promo", "c-build", "c-down"),
+        pre_period_start=date(2026, 5, 1),
+        pre_period_end=date(2026, 5, 10),
+        campaign_period_start=date(2026, 5, 11),
+        campaign_period_end=date(2026, 5, 20),
+        ad_spend=1_000.0,
+        observations=tuple(observations),
+        store_contexts=base_contexts,
+    )
+    none_report = run_incrementality(camp_none, generated_at=GENERATED_AT)
+    assert none_report.control_store_ids == ()
+    assert none_report.effective_control_count == 0
+    assert none_report.estimator_metadata["effective_control_count"] == 0
+    assert none_report.evidence_level is EvidenceLevel.L1_BEFORE_AFTER
+    assert none_report.causal_claim_allowed is False
+    assert none_report.recommendation is Recommendation.INCONCLUSIVE
+
+
+def test_placebo_test_passes_parallel_pre_period_and_blocks_pre_period_shock() -> None:
+    """In-time placebo check passes steady pre-period and blocks causal claims on a pre-period shock."""
+    clean = run_incrementality(
+        _campaign(_flat_observations(treatment_pre=1_000, treatment_post=1_300, control_pre=1_000, control_post=1_100)),
+        generated_at=GENERATED_AT,
+    )
+    assert clean.placebo_test is not None
+    assert clean.placebo_test.status is PreTrendStatus.PASS
+    assert clean.causal_claim_allowed is True
+
+    # Step jump in second half of pre-period (same linear slope divergence might still fail or pass,
+    # placebo catches the split shift explicitly).
+    shock_obs: list[StoreDayMetric] = []
+    for sid in ("t1", "t2"):
+        for day in PRE_DAYS:
+            shock_obs.append(_metric(sid, day, 1_000.0 if day <= 5 else 1_250.0))
+        for day in CAMPAIGN_DAYS:
+            shock_obs.append(_metric(sid, day, 1_400.0))
+    for sid in ("c1", "c2"):
+        for day in PRE_DAYS:
+            shock_obs.append(_metric(sid, day, 1_000.0))
+        for day in CAMPAIGN_DAYS:
+            shock_obs.append(_metric(sid, day, 1_050.0))
+    shock_report = run_incrementality(_campaign(shock_obs, campaign_id="camp-placebo-fail"), generated_at=GENERATED_AT)
+    assert shock_report.placebo_test is not None
+    assert shock_report.placebo_test.status is PreTrendStatus.FAIL
+    assert shock_report.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
+    assert shock_report.causal_claim_allowed is False
+    assert shock_report.recommendation is Recommendation.INCONCLUSIVE
+
+
+def test_growth_action_maps_to_persisted_adlift_report_job_sweep_idempotency_and_tenant_scope(
+    monkeypatch,
+) -> None:
+    """Growth Action reads back persisted AdLift report/job, sweep maturity, idempotency, and tenant scope."""
+    from datetime import timedelta
+
+    from modules.intervention.workers.observation_worker import run_observation_sweep
+    from modules.opsboard.application import growth as growth_module
+
+    app = create_app(external_provider_validation=lambda: None)
+    tenant = "tenant-a"
+    other_tenant = "tenant-other"
+    adlift_hdr = {**ADLIFT_HEADERS, "x-tenant-id": tenant}
+    growth_hdr = {
+        "X-Subject-Id": "growth-operator",
+        "X-Roles": "operations_manager",
+        "X-Tenant-Id": tenant,
+    }
+    other_hdr = {**growth_hdr, "X-Tenant-Id": other_tenant}
+    client = TestClient(app)
+
+    # 1. Run a real persisted AdLift job via the existing /adlift/incrementality-jobs API.
+    campaign_payload = _api_campaign_payload(campaign_id="camp-growth-link-1", treatment_reports_during_campaign=True)
+    job_resp = client.post(
+        "/adlift/incrementality-jobs",
+        json={"generated_at": GENERATED_AT.isoformat(), "campaigns": [campaign_payload]},
+        headers={**adlift_hdr, "Idempotency-Key": "adlift-growth-job-1"},
+    )
+    assert job_resp.status_code == 202, job_resp.text
+    job_id = job_resp.json()["job_id"]
+    report_id = job_resp.json()["reports"][0]["report_id"]
+
+    # 2. Open and execute a native AD_CAMPAIGN intervention (initially immature).
+    exec_time = datetime(2026, 5, 11, 9, 0, tzinfo=UTC)
+    workflow = app.state.intervention_workflow
+    case = _open_and_execute_ad_case(
+        workflow,
+        store_id="t1",
+        campaign_id="camp-growth-link-1",
+        tenant_id=tenant,
+        executed_at=exec_time,
+    )
+
+    # 3. Create a linked Growth action; retrying with the same Idempotency-Key must NOT duplicate.
+    create_body = {
+        "name": "春季搜尋廣告活動（模擬）",
+        "segmentId": "seg-metro-dinner",
+        "objective": "驗證 AdLift 報表與行動讀回",
+        "targetLift": 2.0,
+        "kind": "adlift",
+        "campaignId": "camp-growth-link-1",
+        "adliftJobId": job_id,
+        "interventionId": case.intervention_id,
+    }
+    created = client.post(
+        "/api/v1/operator/growth/actions",
+        json=create_body,
+        headers={**growth_hdr, "Idempotency-Key": "growth-link-idem-1"},
+    )
+    assert created.status_code == 200, created.text
+    action_id = created.json()["id"]
+    replayed = client.post(
+        "/api/v1/operator/growth/actions",
+        json=create_body,
+        headers={**growth_hdr, "Idempotency-Key": "growth-link-idem-1"},
+    )
+    assert replayed.status_code == 200, replayed.text
+    assert replayed.json()["id"] == action_id
+    assert replayed.json()["idempotentReplay"] is True
+
+    # 4. Before observation sweep matures: maturityStatus is IMMATURE and closeout is blocked.
+    class _ImmatureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return exec_time + timedelta(days=5)
+
+    monkeypatch.setattr(growth_module, "datetime", _ImmatureClock)
+    detail_immature = client.get(f"/api/v1/operator/growth/actions/{action_id}", headers=growth_hdr)
+    assert detail_immature.status_code == 200, detail_immature.text
+    adlift_data = detail_immature.json()["adlift"]
+    assert adlift_data["status"] == "AVAILABLE"
+    assert adlift_data["campaignId"] == "camp-growth-link-1"
+    assert adlift_data["jobId"] == job_id
+    assert adlift_data["reportId"] == report_id
+    assert adlift_data["reportVersion"] == 1
+    assert adlift_data["effectiveControlCount"] == 2
+    assert adlift_data["preTrendStatus"] == "PASS"
+    assert adlift_data["placeboStatus"] == "PASS"
+    assert adlift_data["dataSource"] == "SIMULATED"
+    assert adlift_data["banditEnabled"] is False
+    assert adlift_data["maturityStatus"] == "IMMATURE"
+    assert adlift_data["observationMature"] is False
+    assert detail_immature.json()["closeoutGate"]["canClose"] is False
+    monkeypatch.setattr(growth_module, "datetime", datetime)
+
+    # 5. Immature observation sweep keeps case pending; mature sweep processes it cleanly.
+    immature_sweep = run_observation_sweep(
+        workflow,
+        job_id="sweep-growth-immature",
+        now=exec_time + timedelta(days=5),
+        tenant_id=tenant,
+    )
+    assert case.intervention_id in immature_sweep.pending_ids
+
+    # Simulate persisted single-store AdLift report writeback and mature sweep.
+    single_obs = [m for m in _flat_observations(treatment_pre=1_000, treatment_post=1_300, control_pre=1_000, control_post=1_100) if m.store_id in {"t1", "c1"}]
+    single_report = AdLiftService(repository=app.state.adlift_repository, intervention_workflow=workflow).evaluate(
+        [_campaign(single_obs, treatment_stores=("t1",), control_stores=("c1",), campaign_id="camp-growth-link-1")],
+        generated_at=GENERATED_AT,
+    ).reports[0]
+    workflow.collect_adlift_outcome(
+        case.intervention_id,
+        report=single_report,
+        actor="adlift-worker",
+        dataset_version="sim-v2026.12",
+        tenant_id=tenant,
+    )
+    mature_sweep = run_observation_sweep(
+        workflow,
+        job_id="sweep-growth-mature",
+        now=exec_time + timedelta(days=22),
+        tenant_id=tenant,
+        auto_evaluate=True,
+    )
+    assert case.intervention_id in mature_sweep.matured_ids
+    assert case.intervention_id in mature_sweep.evaluated_ids
+    assert case.intervention_id in mature_sweep.qualified_ids
+
+    detail_mature = client.get(f"/api/v1/operator/growth/actions/{action_id}", headers=growth_hdr)
+    assert detail_mature.status_code == 200, detail_mature.text
+    adlift_mature = detail_mature.json()["adlift"]
+    assert adlift_mature["maturityStatus"] == "MATURE"
+    assert adlift_mature["observationMature"] is True
+    assert adlift_mature["outcomeQualified"] is True
+    assert adlift_mature["auditEventId"]
+
+    # 6. Cross-tenant isolation: HTTP layer rejects foreign tenant; service readback refuses foreign job/case.
+    other_http = client.get(f"/api/v1/operator/growth/actions/{action_id}", headers=other_hdr)
+    assert other_http.status_code == 403, other_http.text
+
+    from modules.opsboard.application.growth import GrowthService
+
+    other_service = GrowthService(
+        adlift_repository=app.state.adlift_repository,
+        adlift_job_queue=app.state.job_queue,
+        intervention_workflow=workflow,
+        tenant_id=other_tenant,
+    )
+    other_created = other_service.create_action(
+        name="跨租戶不可見測試",
+        segment_id="seg-metro-dinner",
+        objective="驗證跨租戶不得讀取他租戶報表與案件",
+        target_lift=2.0,
+        kind="adlift",
+        campaign_id="camp-growth-link-1",
+        adlift_job_id=job_id,
+        intervention_id=case.intervention_id,
+        actor_name="other-operator",
+        tenant_id=other_tenant,
+        idempotency_key="growth-link-other-tenant",
+    )
+    other_detail = other_service.get_action(other_created["id"])
+    assert other_detail["adlift"]["status"] == "UNAVAILABLE"
+    assert other_detail["adlift"]["reportId"] is None
+    assert other_detail["closeoutGate"]["canClose"] is False
+
+    # 7. Action linked to a no-control AdLift report cannot claim effectiveness or close.
+    no_ctrl_payload = {
+        **_api_campaign_payload(campaign_id="camp-growth-no-ctrl", treatment_reports_during_campaign=True),
+        "candidate_control_store_ids": [],
+    }
+    nc_job = client.post(
+        "/adlift/incrementality-jobs",
+        json={"generated_at": GENERATED_AT.isoformat(), "campaigns": [no_ctrl_payload]},
+        headers={**adlift_hdr, "Idempotency-Key": "adlift-growth-nc-job"},
+    )
+    assert nc_job.status_code == 202, nc_job.text
+    nc_action = client.post(
+        "/api/v1/operator/growth/actions",
+        json={
+            "name": "缺對照活動",
+            "segmentId": "seg-metro-dinner",
+            "objective": "驗證缺對照不得宣稱有效",
+            "targetLift": 1.0,
+            "kind": "adlift",
+            "campaignId": "camp-growth-no-ctrl",
+            "adliftJobId": nc_job.json()["job_id"],
+        },
+        headers={**growth_hdr, "Idempotency-Key": "growth-nc-idem"},
+    )
+    nc_detail = client.get(f"/api/v1/operator/growth/actions/{nc_action.json()['id']}", headers=growth_hdr)
+    assert nc_detail.status_code == 200
+    assert nc_detail.json()["adlift"]["effectiveControlCount"] == 0
+    assert nc_detail.json()["adlift"]["causalClaimAllowed"] is False
+    assert nc_detail.json()["closeoutGate"]["canClose"] is False

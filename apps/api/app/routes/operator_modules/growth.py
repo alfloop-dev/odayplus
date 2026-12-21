@@ -63,6 +63,9 @@ class CreateActionPayload(BaseModel):
     rationale: str = ""
     rollbackPlan: str = ""
     sourceRecommendationId: str | None = None
+    campaignId: str | None = None
+    adliftJobId: str | None = None
+    interventionId: str | None = None
     actorRoleId: str | None = None
     actorName: str | None = None
 
@@ -182,6 +185,22 @@ def create_growth_sub_router(
             raise HTTPException(status_code=401, detail="VERIFIED_ROLE_REQUIRED")
         return principal, role
 
+    def adlift_readback_context(request: Request) -> dict[str, Any]:
+        app = request.scope.get("app")
+        state = getattr(app, "state", None)
+        principal = getattr(request.state, "operator_principal", None)
+        tenant_id = getattr(principal, "tenant_id", None) or getattr(
+            getattr(principal, "scope", None), "tenant_id", None
+        )
+        return {
+            "adlift_repository": getattr(state, "adlift_repository", None),
+            "job_queue": getattr(state, "job_queue", None),
+            "intervention_workflow": getattr(state, "intervention_workflow", None),
+            "principal": principal,
+            "tenant_id": str(tenant_id) if tenant_id else None,
+            "correlation_id": getattr(request.state, "correlation_id", ""),
+        }
+
     # Separate business permissions; a CREATE grant is not approval or execution authority.
     read_deps: list[Any] = []
     if require_view_permission_fn is not None:
@@ -236,7 +255,11 @@ def create_growth_sub_router(
         segment_id: str | None = Query(default=None, alias="segment_id"),
         action_status: str | None = Query(default=None, alias="status"),
     ) -> dict[str, Any]:
-        items = read_service(request).list_actions(segment_id=segment_id, status=action_status)
+        items = read_service(request).list_actions(
+            segment_id=segment_id,
+            status=action_status,
+            adlift_context=adlift_readback_context(request),
+        )
         return {
             "items": items,
             "count": len(items),
@@ -246,7 +269,10 @@ def create_growth_sub_router(
     @router.get("/actions/{action_id}", dependencies=read_deps)
     def get_action(action_id: str, request: Request) -> dict[str, Any]:
         try:
-            data = read_service(request).get_action(action_id)
+            data = read_service(request).get_action(
+                action_id,
+                adlift_context=adlift_readback_context(request),
+            )
             data["correlation_id"] = request.state.correlation_id
             return data
         except GrowthNotFound as exc:
@@ -290,6 +316,9 @@ def create_growth_sub_router(
                 rationale=body.rationale,
                 rollback_plan=body.rollbackPlan,
                 source_recommendation_id=body.sourceRecommendationId,
+                campaign_id=body.campaignId,
+                adlift_job_id=body.adliftJobId,
+                intervention_id=body.interventionId,
                 actor_role_id=actor_role,
                 actor_name=principal.subject_id,
                 tenant_id=principal.tenant_id,
@@ -362,6 +391,7 @@ def create_growth_sub_router(
                 tenant_id=principal.tenant_id,
                 idempotency_key=idempotency_key,
                 correlation_id=request.state.correlation_id,
+                adlift_context=adlift_readback_context(request),
             )
         except GrowthNotFound as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

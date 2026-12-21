@@ -139,6 +139,74 @@ export type GrowthOutcome =
   | "INEFFECTIVE" // non-positive lift — cannot be closed directly
   | "INCONCLUSIVE"; // positive but under target, or evidence too weak
 
+/** Candidate control decision read back from a persisted AdLift report. */
+export type AdLiftControlCandidate = {
+  store_id: string;
+  status: "matched" | "degraded_matched" | "excluded" | "unmatched";
+  reasons?: string[];
+  pre_avg_revenue?: number | null;
+  confounding_events?: string[];
+  event_status?: string;
+};
+
+/** Pre-/post-matching balance summary read back from a persisted AdLift report. */
+export type AdLiftMatchingBalance = {
+  candidate_control_count: number;
+  eligible_control_count: number;
+  excluded_control_count: number;
+  degraded_control_count: number;
+  effective_control_count: number;
+  pre_revenue_gap_before: number | null;
+  pre_revenue_gap_after: number | null;
+  standardized_mean_diff_before: number | null;
+  standardized_mean_diff_after: number | null;
+  context_match_rate?: number | null;
+};
+
+/** Persisted AdLift report/job and maturity readback linked to a Growth Action. */
+export type GrowthAdLiftReadback = {
+  status: "AVAILABLE" | "UNAVAILABLE";
+  campaignId?: string | null;
+  jobId?: string | null;
+  jobStatus?: string | null;
+  reportId?: string | null;
+  reportVersion?: number | null;
+  interventionId?: string | null;
+  interventionStatus?: string | null;
+  reportEndpoint?: string | null;
+  jobEndpoint?: string | null;
+  dataSource?: "SIMULATED" | "LIVE" | string;
+  banditEnabled?: boolean;
+  maturityStatus?: "MATURE" | "IMMATURE" | "UNAVAILABLE";
+  observationMature?: boolean | null;
+  outcomeQualified?: boolean | null;
+  disqualificationReasons?: string[];
+  auditEventId?: string | null;
+  measurementMethod?: string | null;
+  matchingMode?: string | null;
+  treatmentStoreIds?: string[];
+  controlStoreIds?: string[];
+  effectiveControlCount?: number | null;
+  preTrendStatus?: string | null;
+  placeboStatus?: string | null;
+  incrementalRevenue?: number | null;
+  incrementalGrossMargin?: number | null;
+  surfaceRevenue?: number | null;
+  iromi?: number | null;
+  evidenceLevel?: string | null;
+  evidenceAssessable?: boolean | null;
+  causalClaimAllowed?: boolean | null;
+  recommendation?: string | null;
+  uncertaintyReasons?: string[];
+  matchingBalance?: AdLiftMatchingBalance | null;
+  controlCandidates?: AdLiftControlCandidate[];
+  sourceSnapshotIds?: string[];
+  modelVersion?: string | null;
+  featureVersion?: string | null;
+  policyVersion?: string | null;
+  generatedAt?: string | null;
+};
+
 /** Growth Action — a campaign/action with an intervention-style lifecycle. */
 export type GrowthItem = {
   id: string;
@@ -148,6 +216,11 @@ export type GrowthItem = {
   segmentId: string;
   /** PriceOps recommendation that seeded this draft, if any. */
   sourceRecommendationId?: string;
+  /** Persisted AdLift campaign / job / native intervention links, when bound. */
+  campaignId?: string | null;
+  adliftJobId?: string | null;
+  interventionId?: string | null;
+  adlift?: GrowthAdLiftReadback | null;
   objective: string;
   status: GrowthStatus;
   observationWindow: string;
@@ -971,12 +1044,48 @@ function isObservationWindow(value: unknown): boolean {
     });
 }
 
+const AD_LIFT_STATUSES = new Set(["AVAILABLE", "UNAVAILABLE"]);
+const AD_LIFT_MATURITY_STATUSES = new Set(["MATURE", "IMMATURE", "UNAVAILABLE"]);
+const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
+
+function isAdLiftReadback(value: unknown): boolean {
+  return isRecord(value) && isText(value.status) && AD_LIFT_STATUSES.has(value.status) &&
+    fieldsMatch(value, {
+      campaignId: optional(isText),
+      jobId: optional(isText),
+      jobStatus: optional(isText),
+      reportId: optional(isText),
+      reportVersion: optional(isFiniteNumber),
+      interventionId: optional(isText),
+      maturityStatus: optional((v) => isText(v) && AD_LIFT_MATURITY_STATUSES.has(v)),
+      observationMature: optional(isBoolean),
+      outcomeQualified: optional(isBoolean),
+      disqualificationReasons: optional(isTextList),
+      effectiveControlCount: optional(isFiniteNumber),
+      preTrendStatus: optional(isText),
+      placeboStatus: optional(isText),
+      incrementalRevenue: optional(isFiniteNumber),
+      incrementalGrossMargin: optional(isFiniteNumber),
+      iromi: optional(isFiniteNumber),
+      evidenceLevel: optional(isText),
+      evidenceAssessable: optional(isBoolean),
+      causalClaimAllowed: optional(isBoolean),
+      uncertaintyReasons: optional(isTextList),
+      controlStoreIds: optional(isTextList),
+      treatmentStoreIds: optional(isTextList),
+      sourceSnapshotIds: optional(isTextList),
+      banditEnabled: optional(isBoolean),
+    });
+}
+
 /** Fields the existing action list, detail, closeout and kind classification read from each row. */
 function isActionRow(row: unknown): row is GrowthItem {
   return hasId(row, "id") && hasId(row, "segmentId") && hasId(row, "status") &&
     isRecord(row) && isText(row.name) && hasId(row.audit, "decisionId") &&
     fieldsMatch(row, {
       kind: optional(isText), sourceRecommendationId: optional(isText),
+      campaignId: optional(isText), adliftJobId: optional(isText), interventionId: optional(isText),
+      adlift: optional(isAdLiftReadback),
       objective: optional(isText), observationWindow: optional(isText),
       rationale: optional(isText), rollbackPlan: optional(isText),
       store: optional(isText), channel: optional(isText), evidenceLevel: optional(isText),
@@ -1254,7 +1363,168 @@ export function hasMatureGrowthObservation(item: GrowthItem): boolean {
     && end - start === window.days * 86_400_000 && observed >= end;
 }
 
+/**
+ * Read persisted AdLift report and/or job receipt from the EXISTING AdLift API
+ * endpoints (`/api/v1/adlift/reports/{campaignId}` and
+ * `/api/v1/adlift/incrementality-jobs/{jobId}`). Never returns demo fixtures.
+ */
+export async function fetchAdLiftReadbackForAction(params: {
+  campaignId?: string | null;
+  jobId?: string | null;
+  interventionId?: string | null;
+  roleId?: string | null;
+  correlationId?: string;
+}): Promise<GrowthAdLiftReadback> {
+  const campaignId = params.campaignId?.trim() || null;
+  const jobId = params.jobId?.trim() || null;
+  const correlationId = params.correlationId ?? newCorrelationId();
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Correlation-Id": correlationId,
+    ...operatorSecurityHeaders(params.roleId),
+  };
+
+  let reportJson: Record<string, unknown> | null = null;
+  let jobJson: Record<string, unknown> | null = null;
+  let jobStatus: string | null = null;
+
+  const requests: Promise<void>[] = [];
+  if (campaignId) {
+    requests.push(
+      fetch(`/api/v1/adlift/reports/${encodeURIComponent(campaignId)}`, { method: "GET", headers })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const body = await res.json();
+          if (isRecord(body) && typeof body.report_id === "string") {
+            reportJson = body;
+          }
+        })
+        .catch(() => {}),
+    );
+  }
+  if (jobId) {
+    requests.push(
+      fetch(`/api/v1/adlift/incrementality-jobs/${encodeURIComponent(jobId)}`, { method: "GET", headers })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const body = await res.json();
+          if (isRecord(body)) {
+            jobJson = body;
+            jobStatus = typeof body.status === "string" ? body.status : "succeeded";
+          }
+        })
+        .catch(() => {}),
+    );
+  }
+  await Promise.all(requests);
+
+  const jobReports = jobJson && Array.isArray((jobJson as Record<string, unknown>).reports)
+    ? ((jobJson as Record<string, unknown>).reports as unknown[]).filter(isRecord)
+    : [];
+  const matchedJobReport = campaignId
+    ? jobReports.find((r) => r.campaign_id === campaignId) ?? null
+    : jobReports.length === 1
+      ? jobReports[0]
+      : null;
+
+  const effectiveReport = (reportJson ?? matchedJobReport) as Record<string, unknown> | null;
+  const resolvedCampaignId = campaignId ?? (effectiveReport && typeof effectiveReport.campaign_id === "string" ? effectiveReport.campaign_id : null);
+
+  if (!effectiveReport && !jobJson) {
+    return {
+      status: "UNAVAILABLE",
+      campaignId: resolvedCampaignId,
+      jobId,
+      jobStatus: null,
+      reportId: null,
+      reportVersion: null,
+      interventionId: params.interventionId ?? null,
+      reportEndpoint: resolvedCampaignId ? `/api/v1/adlift/reports/${resolvedCampaignId}` : null,
+      jobEndpoint: jobId ? `/api/v1/adlift/incrementality-jobs/${jobId}` : null,
+      dataSource: "SIMULATED",
+      banditEnabled: false,
+      maturityStatus: "UNAVAILABLE",
+      observationMature: null,
+      outcomeQualified: null,
+      disqualificationReasons: [],
+    };
+  }
+
+  const controlIds = effectiveReport && Array.isArray(effectiveReport.control_store_ids)
+    ? effectiveReport.control_store_ids.filter(isText)
+    : [];
+  const placebo = effectiveReport && isRecord(effectiveReport.placebo_test) ? effectiveReport.placebo_test : null;
+  const effCount = effectiveReport && isFiniteNumber(effectiveReport.effective_control_count)
+    ? effectiveReport.effective_control_count
+    : controlIds.length;
+
+  return {
+    status: "AVAILABLE",
+    campaignId: resolvedCampaignId,
+    jobId,
+    jobStatus,
+    reportId: effectiveReport && isText(effectiveReport.report_id) ? effectiveReport.report_id : null,
+    reportVersion: effectiveReport && isFiniteNumber(effectiveReport.report_version) ? effectiveReport.report_version : null,
+    interventionId: params.interventionId ?? null,
+    reportEndpoint: resolvedCampaignId ? `/api/v1/adlift/reports/${resolvedCampaignId}` : null,
+    jobEndpoint: jobId ? `/api/v1/adlift/incrementality-jobs/${jobId}` : null,
+    dataSource: "SIMULATED",
+    banditEnabled: false,
+    maturityStatus: "UNAVAILABLE",
+    observationMature: null,
+    outcomeQualified: null,
+    disqualificationReasons: [],
+    measurementMethod: effectiveReport && isText(effectiveReport.measurement_method) ? effectiveReport.measurement_method : null,
+    matchingMode: effectiveReport && isText(effectiveReport.matching_mode) ? effectiveReport.matching_mode : null,
+    treatmentStoreIds: effectiveReport && Array.isArray(effectiveReport.treatment_store_ids)
+      ? effectiveReport.treatment_store_ids.filter(isText)
+      : [],
+    controlStoreIds: controlIds,
+    effectiveControlCount: effCount,
+    preTrendStatus: effectiveReport && isText(effectiveReport.pre_trend_status) ? effectiveReport.pre_trend_status : null,
+    placeboStatus: placebo && isText(placebo.status) ? placebo.status : null,
+    incrementalRevenue: effectiveReport && isFiniteNumber(effectiveReport.incremental_revenue) ? effectiveReport.incremental_revenue : null,
+    incrementalGrossMargin: effectiveReport && isFiniteNumber(effectiveReport.incremental_gross_margin) ? effectiveReport.incremental_gross_margin : null,
+    surfaceRevenue: effectiveReport && isFiniteNumber(effectiveReport.surface_revenue) ? effectiveReport.surface_revenue : null,
+    iromi: effectiveReport && isFiniteNumber(effectiveReport.iromi) ? effectiveReport.iromi : null,
+    evidenceLevel: effectiveReport && isText(effectiveReport.evidence_level) ? effectiveReport.evidence_level : null,
+    evidenceAssessable: effectiveReport && isBoolean(effectiveReport.evidence_assessable) ? effectiveReport.evidence_assessable : null,
+    causalClaimAllowed: effectiveReport && isBoolean(effectiveReport.causal_claim_allowed) ? effectiveReport.causal_claim_allowed : null,
+    recommendation: effectiveReport && isText(effectiveReport.recommendation) ? effectiveReport.recommendation : null,
+    uncertaintyReasons: effectiveReport && Array.isArray(effectiveReport.uncertainty_reasons)
+      ? effectiveReport.uncertainty_reasons.filter(isText)
+      : [],
+    matchingBalance: effectiveReport && isRecord(effectiveReport.matching_balance)
+      ? (effectiveReport.matching_balance as unknown as AdLiftMatchingBalance)
+      : null,
+    controlCandidates: effectiveReport && Array.isArray(effectiveReport.control_candidates)
+      ? (effectiveReport.control_candidates as unknown as AdLiftControlCandidate[])
+      : [],
+    sourceSnapshotIds: effectiveReport && Array.isArray(effectiveReport.source_snapshot_ids)
+      ? effectiveReport.source_snapshot_ids.filter(isText)
+      : [],
+    modelVersion: effectiveReport && isText(effectiveReport.model_version) ? effectiveReport.model_version : null,
+    featureVersion: effectiveReport && isText(effectiveReport.feature_version) ? effectiveReport.feature_version : null,
+    policyVersion: effectiveReport && isText(effectiveReport.policy_version) ? effectiveReport.policy_version : null,
+    generatedAt: effectiveReport && isText(effectiveReport.generated_at) ? effectiveReport.generated_at : null,
+  };
+}
+
 export function judgeEffectiveness(item: GrowthItem): GrowthOutcome {
+  if (item.adlift) {
+    if (item.adlift.maturityStatus !== "MATURE" || item.adlift.observationMature === false) {
+      return "PENDING";
+    }
+    if (
+      item.adlift.status !== "AVAILABLE" ||
+      (item.adlift.effectiveControlCount ?? 0) <= 0 ||
+      item.adlift.causalClaimAllowed === false ||
+      (item.adlift.uncertaintyReasons?.length ?? 0) > 0 ||
+      item.adlift.outcomeQualified === false
+    ) {
+      return "INCONCLUSIVE";
+    }
+  }
   if (!hasMatureGrowthObservation(item) || !OUTCOME_STAGES.includes(item.status) || item.observedLift === null) {
     return "PENDING";
   }
@@ -1288,6 +1558,48 @@ export type CloseoutGate = {
  * observing or strengthen evidence before any closeout is allowed.
  */
 export function closeoutGate(item: GrowthItem): CloseoutGate {
+  if (item.adlift) {
+    if (item.adlift.maturityStatus !== "MATURE" || item.adlift.observationMature === false) {
+      return {
+        outcome: "PENDING",
+        canClose: false,
+        requiredAction: "CONTINUE_OBSERVATION",
+        reason: "觀察窗尚未成熟，無法判定成效，不可結案。",
+      };
+    }
+    if (item.adlift.status !== "AVAILABLE") {
+      return {
+        outcome: "INCONCLUSIVE",
+        canClose: false,
+        requiredAction: "STRENGTHEN_EVIDENCE",
+        reason: "尚未取得已保存的 AdLift 報表／工作收據，不可宣稱有效或結案。",
+      };
+    }
+    if ((item.adlift.effectiveControlCount ?? 0) <= 0) {
+      return {
+        outcome: "INCONCLUSIVE",
+        canClose: false,
+        requiredAction: "STRENGTHEN_EVIDENCE",
+        reason: "缺乏有效對照店，不得宣稱有效因果效果或直接結案。",
+      };
+    }
+    if ((item.adlift.uncertaintyReasons?.length ?? 0) > 0) {
+      return {
+        outcome: "INCONCLUSIVE",
+        canClose: false,
+        requiredAction: "STRENGTHEN_EVIDENCE",
+        reason: "對照情境存在未知事件不確定性，需補強證據，不可直接結案。",
+      };
+    }
+    if (item.adlift.causalClaimAllowed === false || item.adlift.outcomeQualified === false) {
+      return {
+        outcome: "INCONCLUSIVE",
+        canClose: false,
+        requiredAction: "STRENGTHEN_EVIDENCE",
+        reason: "因果可信度或結果資格不足（未達 L3 或有混雜事件），不可直接結案。",
+      };
+    }
+  }
   const outcome = judgeEffectiveness(item);
   switch (outcome) {
     case "EFFECTIVE":
