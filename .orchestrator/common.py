@@ -1343,6 +1343,11 @@ ACTIVITY_LOG_ROTATE_BYTES_DEFAULT = 50 * 1024 * 1024  # 50 MiB
 ACTIVITY_LOG_ARCHIVE_SUBDIR = Path(".orchestrator") / "logs" / "activity-log-archive"
 
 
+def activity_log_archive_dir(log_path: Path) -> Path:
+    """Canonical Supervisor archive directory alongside ``log_path``."""
+    return log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR
+
+
 def _activity_log_rotate_threshold(config: dict[str, Any]) -> int:
     raw = (config.get("paths") or {}).get("activity_log_rotate_bytes")
     try:
@@ -1359,7 +1364,7 @@ def _rotate_activity_log_if_needed(config: dict[str, Any], log_path: Path) -> No
         return
     if size <= _activity_log_rotate_threshold(config):
         return
-    archive_dir = ROOT / ACTIVITY_LOG_ARCHIVE_SUBDIR
+    archive_dir = activity_log_archive_dir(log_path)
     archive_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     archive_path = archive_dir / f"{log_path.stem}-{stamp}.jsonl.gz"

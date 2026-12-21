@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import gzip
 import json
 import os
 import subprocess
@@ -1065,3 +1066,73 @@ class ProtectedNativeLaunchTests(unittest.TestCase):
         schema = {"task_id_field": "id", "status_field": "status", "assignee_field": "owner", "reviewer_field": "reviewer"}
         snapshot = common.snapshot_task({"id": "GUARD-1", "protected_paths": self.GUARD}, schema)
         self.assertEqual(snapshot["protected_paths"], self.GUARD)
+
+
+class ActivityLogRotationTests(unittest.TestCase):
+    def test_activity_log_archive_dir_follows_log_path_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            status_root = Path(tmpdir) / "status"
+            log_path = status_root / "ai-activity-log.jsonl"
+            self.assertEqual(
+                common.activity_log_archive_dir(log_path),
+                status_root / common.ACTIVITY_LOG_ARCHIVE_SUBDIR,
+            )
+
+    def test_split_root_rotation_uses_canonical_archive_and_preserves_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            status_root = base / "status"
+            runtime_root = base / "runtime"
+            (status_root / ".orchestrator").mkdir(parents=True)
+            runtime_root.mkdir(parents=True)
+            (status_root / ".orchestrator" / "config.json").write_text(
+                json.dumps({"paths": {"activity_log": "ai-activity-log.jsonl"}}),
+                encoding="utf-8",
+            )
+            canonical_archive_dir = common.activity_log_archive_dir(status_root / "ai-activity-log.jsonl")
+            canonical_archive_dir.mkdir(parents=True, exist_ok=True)
+            existing_canonical = canonical_archive_dir / "ai-activity-log-20261220T120000Z.jsonl.gz"
+            existing_canonical_payload = {"type": "assign", "task_id": "REG-001", "message": "pre-existing"}
+            with gzip.open(existing_canonical, "wt", encoding="utf-8") as handle:
+                handle.write(json.dumps(existing_canonical_payload) + "\n")
+            existing_canonical_bytes = existing_canonical.read_bytes()
+
+            runtime_archive_dir = runtime_root / common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+            runtime_archive_dir.mkdir(parents=True, exist_ok=True)
+            existing_runtime = runtime_archive_dir / "ai-activity-log-20261220T120000Z.jsonl.gz"
+            existing_runtime_bytes = gzip.compress(b'{"type":"unrelated"}\n')
+            existing_runtime.write_bytes(existing_runtime_bytes)
+
+            log_path = status_root / "ai-activity-log.jsonl"
+            log_path.write_text(json.dumps({"type": "submit", "task_id": "REG-001"}) + "\n", encoding="utf-8")
+
+            fixed_now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+            env_patch = {k: v for k, v in os.environ.items() if k not in {
+                common.CONFIG_PATH_ENV_VAR,
+                common.LEGACY_CONFIG_PATH_ENV_VAR,
+            }}
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=True),
+                mock.patch.object(common, "ROOT", runtime_root),
+                mock.patch.object(common, "ACTIVITY_LOG_ROTATE_BYTES_DEFAULT", 1),
+                mock.patch.object(common, "datetime", wraps=datetime) as mock_dt,
+            ):
+                mock_dt.now.return_value = fixed_now
+                config = common.load_config_for_status_root(status_root)
+                self.assertEqual(Path(config["paths"]["activity_log"]), log_path)
+                common.write_activity_log(config, {"type": "approve", "task_id": "REG-001"})
+
+            self.assertEqual(existing_canonical.read_bytes(), existing_canonical_bytes)
+            collision_archive = canonical_archive_dir / "ai-activity-log-20261220T120000Z-1.jsonl.gz"
+            self.assertTrue(collision_archive.exists())
+            with gzip.open(collision_archive, "rt", encoding="utf-8") as handle:
+                rotated_entries = [json.loads(line) for line in handle if line.strip()]
+            self.assertEqual(rotated_entries, [{"type": "submit", "task_id": "REG-001"}])
+
+            self.assertEqual(list(runtime_archive_dir.iterdir()), [existing_runtime])
+            self.assertEqual(existing_runtime.read_bytes(), existing_runtime_bytes)
+
+            active_entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(active_entries), 1)
+            self.assertEqual(active_entries[0]["type"], "approve")
+            self.assertEqual(active_entries[0]["task_id"], "REG-001")

@@ -4004,7 +4004,7 @@ def load_logs(*, strict: bool = False, include_archives: bool = False) -> list[d
         history: list[dict[str, Any]] = []
         writer_archives = set((LOG_FILE.parent / "archive" / "logs").glob(f"{LOG_FILE.name}-*.gz"))
         supervisor_archives = set(
-            (LOG_FILE.parent / orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob(f"{LOG_FILE.stem}-*.jsonl.gz")
+            orchestrator_common.activity_log_archive_dir(LOG_FILE).glob(f"{LOG_FILE.stem}-*.jsonl.gz")
         )
         # The native rotators use different stamp formats/precisions. File
         # completion order, not filename lexicography or event timestamps,

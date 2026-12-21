@@ -2962,6 +2962,11 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 # Keep Codex's bound source range and real account independence.
                 board["handoffs"] = []
                 sha = task["review_submission"]["remote_sha"]
+                status_root = Path(directory) / "status"
+                runtime_root = Path(directory) / "runtime"
+                status_root.mkdir()
+                runtime_root.mkdir()
+                log_file = status_root / "ai-activity-log.jsonl"
                 if legacy:
                     board, logs = legacy_finalize_receipt(**legacy) if isinstance(legacy, dict) else legacy_finalize_receipt(
                         rerecord_roles=legacy == "rerecorded", optional_pin_correction=legacy == "pin_corrected",
@@ -2973,16 +2978,17 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         board["handoffs"][0:0] = [old, copy.deepcopy(old)]
                     board["agents"] = copy.deepcopy(self.state["agents"])
                     task = board["tasks"][0]
-                    log_file = Path(directory) / "ai-activity-log.jsonl"
                     log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
                     if legacy in ("supervisor_rotated", "writer_rotated", "interleaved_rotated"):
                         log_file.write_text("")
                         rotate_config = {"paths": {"activity_log": str(log_file), "activity_log_rotate_bytes": 1}}
                         with (
+                            mock.patch.object(ai_status, "STATUS_ROOT", status_root),
+                            mock.patch.object(ai_status, "ROOT", runtime_root),
                             mock.patch.object(ai_status, "LOG_FILE", log_file),
                             mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
                             mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 2),
-                            mock.patch.object(ai_status.orchestrator_common, "ROOT", Path(directory)),
+                            mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
                         ):
                             for idx, entry in enumerate(logs):
                                 with log_file.open("a") as handle:
@@ -2992,8 +2998,11 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                                 else:
                                     ai_status.orchestrator_common._rotate_activity_log_if_needed(rotate_config, log_file)
                                     log_file.touch()
+                        self.assertFalse(
+                            (runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).exists()
+                        )
                 with (
-                    mock.patch.object(ai_status, "LOG_FILE", Path(directory) / "ai-activity-log.jsonl"),
+                    mock.patch.object(ai_status, "LOG_FILE", log_file),
                     mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
                     mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
                     mock.patch.dict(os.environ, {"AI_NAME": "Claude"}),
@@ -3491,46 +3500,254 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                     self.assertEqual(board, before)
 
     def test_legacy_finalize_provenance_survives_native_log_rotation(self) -> None:
-        for keep_lines in (0, 1, 2):
-            for rotations in (("writer",), ("supervisor",), ("writer", "supervisor"), ("supervisor", "writer")):
-                with self.subTest(keep_lines=keep_lines, rotations=rotations), tempfile.TemporaryDirectory() as directory:
-                    board, logs = legacy_finalize_receipt(restored_approval=True)
-                    root = Path(directory)
-                    log_file = root / "ai-activity-log.jsonl"
-                    log_file.write_text("")
-                    config = {"paths": {"activity_log": str(log_file), "activity_log_rotate_bytes": 1}}
+        for split_root in (False, True):
+            for keep_lines in (0, 1, 2):
+                for rotations in (("writer",), ("supervisor",), ("writer", "supervisor"), ("supervisor", "writer")):
                     with (
-                        mock.patch.object(ai_status, "LOG_FILE", log_file),
-                        mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
-                        mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep_lines),
-                        mock.patch.object(ai_status.orchestrator_common, "ROOT", root),
+                        self.subTest(split_root=split_root, keep_lines=keep_lines, rotations=rotations),
+                        tempfile.TemporaryDirectory() as directory,
                     ):
-                        # Each rotator acts on the real active file; writer
-                        # snapshots retain a tail, Supervisor snapshots do not.
-                        for idx, entry in enumerate(logs):
-                            with log_file.open("a") as handle:
-                                handle.write(json.dumps(entry) + "\n")
-                            if rotations[idx % len(rotations)] == "writer":
-                                self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
-                            else:
-                                ai_status.orchestrator_common._rotate_activity_log_if_needed(config, log_file)
-                                log_file.touch()
-                        self.assertEqual(ai_status.load_logs(include_archives=True), logs)
-                        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board))
+                        board, logs = legacy_finalize_receipt(restored_approval=True)
+                        base = Path(directory)
+                        if split_root:
+                            status_root = base / "status"
+                            runtime_root = base / "runtime"
+                            status_root.mkdir()
+                            runtime_root.mkdir()
+                        else:
+                            status_root = runtime_root = base / "root"
+                            status_root.mkdir()
+                        (status_root / ".orchestrator").mkdir(parents=True)
+                        (status_root / ".orchestrator" / "config.json").write_text(
+                            json.dumps({"paths": {"activity_log": "ai-activity-log.jsonl"}}),
+                            encoding="utf-8",
+                        )
+                        log_file = status_root / "ai-activity-log.jsonl"
+                        log_file.write_text("")
+                        env_patch = {
+                            k: v for k, v in os.environ.items()
+                            if k not in {
+                                ai_status.orchestrator_common.CONFIG_PATH_ENV_VAR,
+                                ai_status.orchestrator_common.LEGACY_CONFIG_PATH_ENV_VAR,
+                            }
+                        }
                         with (
-                            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                            mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value={
-                                "verified_head": board["tasks"][0]["approved_head"],
-                                "pull_request": {"head_sha": board["tasks"][0]["approved_head"], "merge_commit": "d" * 40},
-                            }),
-                            mock.patch.object(ai_status, "archive_terminal_task_from_state"),
-                            mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                            mock.patch.object(ai_status, "append_log"),
+                            mock.patch.object(ai_status, "STATUS_ROOT", status_root),
+                            mock.patch.object(ai_status, "ROOT", runtime_root),
+                            mock.patch.object(ai_status, "LOG_FILE", log_file),
+                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+                            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep_lines),
+                            mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
+                            mock.patch.object(ai_status.orchestrator_common, "ACTIVITY_LOG_ROTATE_BYTES_DEFAULT", 1),
+                            mock.patch.object(ai_status, "resolve_task_sha", return_value=board["tasks"][0]["approved_head"]),
                         ):
-                            ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
-                        independent = copy.deepcopy(board)
-                        independent["handoffs"].append({"task_id": "REG-002", "from": "Codex", "to": "Human/Ops", "status": "pending", "message": "Independent obligation"})
-                        self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(independent["tasks"][0], state=independent))
+                            with mock.patch.dict(os.environ, env_patch, clear=True):
+                                config = ai_status.orchestrator_common.load_config_for_status_root(status_root)
+                            self.assertEqual(Path(config["paths"]["activity_log"]), log_file)
+                            # Each rotator acts on the real active file; writer
+                            # snapshots retain a tail, Supervisor snapshots do not.
+                            for idx, entry in enumerate(logs):
+                                with log_file.open("a") as handle:
+                                    handle.write(json.dumps(entry) + "\n")
+                                if rotations[idx % len(rotations)] == "writer":
+                                    self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
+                                else:
+                                    ai_status.orchestrator_common._rotate_activity_log_if_needed(config, log_file)
+                                    log_file.touch()
+                            if split_root:
+                                self.assertFalse(
+                                    (runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).exists()
+                                )
+                            if "supervisor" in rotations:
+                                canonical_archives = list(
+                                    (status_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob(
+                                        "ai-activity-log-*.jsonl.gz"
+                                    )
+                                )
+                                self.assertTrue(canonical_archives)
+                            self.assertEqual(ai_status.load_logs(include_archives=True), logs)
+                            self.assertIsNone(
+                                ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board)
+                            )
+                            with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
+                                self.assertEqual(
+                                    ai_status.task_review_status_payload(
+                                        board["tasks"][0], "review_approved", state=board
+                                    )["state"],
+                                    "success",
+                                )
+                            with (
+                                mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                                mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value={
+                                    "verified_head": board["tasks"][0]["approved_head"],
+                                    "pull_request": {"head_sha": board["tasks"][0]["approved_head"], "merge_commit": "d" * 40},
+                                }),
+                                mock.patch.object(ai_status, "archive_terminal_task_from_state"),
+                                mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                                mock.patch.object(ai_status, "append_log"),
+                            ):
+                                ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
+                            independent = copy.deepcopy(board)
+                            independent["handoffs"].append({
+                                "task_id": "REG-002", "from": "Codex", "to": "Human/Ops",
+                                "status": "pending", "message": "Independent obligation",
+                            })
+                            self.assertIsNotNone(
+                                ai_status.task_review_gate_obligation_hold_reason(
+                                    independent["tasks"][0], state=independent
+                                )
+                            )
+                            with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
+                                self.assertEqual(
+                                    ai_status.task_review_status_payload(
+                                        independent["tasks"][0], "review_approved", state=independent
+                                    )["state"],
+                                    "pending",
+                                )
+                            with (
+                                mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                                mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
+                                mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                                self.assertRaises(SystemExit),
+                            ):
+                                ai_status.command_done(independent, ["REG-002", "Reject independent obligation"])
+                            collect.assert_not_called()
+
+    def test_split_root_rotation_preserves_existing_archives_and_isolates_runtime_root(self) -> None:
+        import gzip as _gz
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            status_root = base / "status"
+            runtime_root = base / "runtime"
+            (status_root / ".orchestrator").mkdir(parents=True)
+            runtime_root.mkdir(parents=True)
+            (status_root / ".orchestrator" / "config.json").write_text(
+                json.dumps({"paths": {"activity_log": "ai-activity-log.jsonl"}}),
+                encoding="utf-8",
+            )
+            board, logs = legacy_finalize_receipt(restored_approval=True)
+            canonical_archive_dir = status_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+            canonical_archive_dir.mkdir(parents=True, exist_ok=True)
+            existing_archive = canonical_archive_dir / "ai-activity-log-20261219T000000Z.jsonl.gz"
+            with _gz.open(existing_archive, "wt", encoding="utf-8") as handle:
+                handle.write(json.dumps(logs[0]) + "\n")
+            os.utime(existing_archive, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            existing_archive_bytes = existing_archive.read_bytes()
+
+            # Seed an unrelated/forged archive inside the code checkout ROOT to
+            # verify split-root reading never trusts archives from runtime_root.
+            runtime_archive_dir = runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
+            runtime_archive_dir.mkdir(parents=True, exist_ok=True)
+            runtime_archive = runtime_archive_dir / "ai-activity-log-20261219T010000Z.jsonl.gz"
+            with _gz.open(runtime_archive, "wt", encoding="utf-8") as handle:
+                for entry in logs:
+                    handle.write(json.dumps(entry) + "\n")
+            runtime_archive_bytes = runtime_archive.read_bytes()
+
+            log_file = status_root / "ai-activity-log.jsonl"
+            log_file.write_text(json.dumps(logs[1]) + "\n", encoding="utf-8")
+            env_patch = {
+                k: v for k, v in os.environ.items()
+                if k not in {
+                    ai_status.orchestrator_common.CONFIG_PATH_ENV_VAR,
+                    ai_status.orchestrator_common.LEGACY_CONFIG_PATH_ENV_VAR,
+                }
+            }
+            with (
+                mock.patch.object(ai_status, "STATUS_ROOT", status_root),
+                mock.patch.object(ai_status, "ROOT", runtime_root),
+                mock.patch.object(ai_status, "LOG_FILE", log_file),
+                mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
+                mock.patch.object(ai_status.orchestrator_common, "ACTIVITY_LOG_ROTATE_BYTES_DEFAULT", 1),
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=board["tasks"][0]["approved_head"]),
+            ):
+                with mock.patch.dict(os.environ, env_patch, clear=True):
+                    config = ai_status.orchestrator_common.load_config_for_status_root(status_root)
+                for entry in logs[2:]:
+                    ai_status.orchestrator_common.write_activity_log(config, entry)
+
+                self.assertEqual(existing_archive.read_bytes(), existing_archive_bytes)
+                self.assertEqual(list(runtime_archive_dir.iterdir()), [runtime_archive])
+                self.assertEqual(runtime_archive.read_bytes(), runtime_archive_bytes)
+                self.assertGreaterEqual(len(list(canonical_archive_dir.glob("ai-activity-log-*.jsonl.gz"))), 2)
+
+                self.assertEqual(ai_status.load_logs(include_archives=True), logs)
+                self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board))
+                with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
+                    self.assertEqual(
+                        ai_status.task_review_status_payload(board["tasks"][0], "review_approved", state=board)["state"],
+                        "success",
+                    )
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                    mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value={
+                        "verified_head": board["tasks"][0]["approved_head"],
+                        "pull_request": {"head_sha": board["tasks"][0]["approved_head"], "merge_commit": "d" * 40},
+                    }),
+                    mock.patch.object(ai_status, "archive_terminal_task_from_state"),
+                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                    mock.patch.object(ai_status, "append_log"),
+                ):
+                    ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
+
+                independent = copy.deepcopy(board)
+                independent["handoffs"].append({
+                    "task_id": "REG-002", "from": "Codex", "to": "Human/Ops",
+                    "status": "pending", "message": "Independent obligation",
+                })
+                self.assertIsNotNone(
+                    ai_status.task_review_gate_obligation_hold_reason(independent["tasks"][0], state=independent)
+                )
+                with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
+                    self.assertEqual(
+                        ai_status.task_review_status_payload(
+                            independent["tasks"][0], "review_approved", state=independent
+                        )["state"],
+                        "pending",
+                    )
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
+                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                ):
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_re_review(copy.deepcopy(independent), ["REG-002", "Keep obligation"])
+                    with self.assertRaises(SystemExit):
+                        ai_status.command_done(copy.deepcopy(independent), ["REG-002", "Keep obligation"])
+                    collect.assert_not_called()
+
+            # A status_root without canonical provenance must not gain authority
+            # from an archive sitting in the shared code checkout ROOT.
+            isolated_status = base / "isolated_status"
+            isolated_status.mkdir()
+            isolated_log = isolated_status / "ai-activity-log.jsonl"
+            isolated_log.write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(ai_status, "STATUS_ROOT", isolated_status),
+                mock.patch.object(ai_status, "ROOT", runtime_root),
+                mock.patch.object(ai_status, "LOG_FILE", isolated_log),
+                mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
+                mock.patch.object(ai_status, "resolve_task_sha", return_value=board["tasks"][0]["approved_head"]),
+            ):
+                self.assertEqual(ai_status.load_logs(include_archives=True), [])
+                self.assertIsNotNone(
+                    ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board)
+                )
+                with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
+                    self.assertEqual(
+                        ai_status.task_review_status_payload(board["tasks"][0], "review_approved", state=board)["state"],
+                        "pending",
+                    )
+                with (
+                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
+                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
+                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
+                    self.assertRaises(SystemExit),
+                ):
+                    ai_status.command_done(copy.deepcopy(board), ["REG-002", "Must reject runtime archive"])
+                collect.assert_not_called()
+            self.assertEqual(runtime_archive.read_bytes(), runtime_archive_bytes)
 
     def test_designated_human_ops_reviewer_submission_handoff_scope(self) -> None:
         sha = "a" * 40
@@ -12997,17 +13214,26 @@ class ActivityLogRotationTests(unittest.TestCase):
 
     def test_supervisor_rotation_does_not_deduplicate_distinct_identical_writes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            log = root / "ai-activity-log.jsonl"
+            status_root = Path(directory) / "status"
+            runtime_root = Path(directory) / "runtime"
+            status_root.mkdir()
+            runtime_root.mkdir()
+            log = status_root / "ai-activity-log.jsonl"
             event = {"task_id": "REG-002", "agent": "Claude", "type": "approve", "message": "Same payload"}
             config = {"paths": {"activity_log": str(log), "activity_log_rotate_bytes": 1}}
-            with mock.patch.object(ai_status, "LOG_FILE", log), mock.patch.object(ai_status.orchestrator_common, "ROOT", root):
+            with (
+                mock.patch.object(ai_status, "LOG_FILE", log),
+                mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
+            ):
                 for _ in range(12):
                     log.write_text(json.dumps(event) + "\n")
                     ai_status.orchestrator_common._rotate_activity_log_if_needed(config, log)
                 log.touch()
                 self.assertEqual(ai_status.load_logs(include_archives=True), [event] * 12)
-                archives = list((root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob("*.gz"))
+                self.assertFalse(
+                    (runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).exists()
+                )
+                archives = list((status_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob("*.gz"))
                 # Native numeric collision suffixes still prove the order
                 # within one rotator when filesystem mtimes have coarse resolution.
                 for archive in archives:
