@@ -792,7 +792,8 @@ SELECT
     rolling_mean_28,
     lineage_window_snapshot_ids AS source_snapshot_ids,
     data_quality_score,
-    1.0::double precision AS confidence,
+    -- Source-run completeness is measured above; predictive confidence is not.
+    NULL::double precision AS confidence,
     (
         lineage_complete
         AND source_run_complete
@@ -1826,8 +1827,9 @@ SELECT
     elevator_value AS has_elevator,
     elevator_known,
     ARRAY[source_snapshot_id]::text[] AS source_snapshot_ids,
-    1.0::double precision AS data_quality_score,
-    1.0::double precision AS confidence,
+    -- Licensed/qualified sale outcomes do not themselves measure these scores.
+    NULL::double precision AS data_quality_score,
+    NULL::double precision AS confidence,
     (
         ingestion_status = 'SUCCEEDED'
         AND license_id = 'government-open-data-license-v1'

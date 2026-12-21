@@ -4714,7 +4714,11 @@ def test_missing_quality_or_confidence_stays_unknown_and_is_rejected_at_admissio
     with pytest.raises(DatasetQualityAdmissionError, match=quality_field):
         application.train(spec=spec, version="3.1.0", bounds=loaded.bounds)
     assert service.repository.get_model_version(spec.model_name, "3.1.0") is None
-    assert service.repository.get_backtest_receipt(spec.model_name, "3.1.0") is None
+    receipt = service.repository.get_backtest_receipt(spec.model_name, "3.1.0")
+    assert receipt.status is ValidationStatus.FAILED
+    assert receipt.metrics == {}
+    assert receipt.failed_rules[0].rule_name == "backtest:dataset_preparation"
+    assert quality_field in receipt.failed_rules[0].message
     assert service.repository._datasets == {}
 
 

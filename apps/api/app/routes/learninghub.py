@@ -21,6 +21,7 @@ from modules.learninghub.application import (
     LearningHubService,
     ReleaseType,
 )
+from modules.learninghub.application.release import LearningHubSelfReviewError
 from modules.learninghub.runtime import (
     LearningHubRuntimeConfigurationError,
     learninghub_production_required,
@@ -492,17 +493,6 @@ else:
                         ),
                     },
                 )
-            if body.approved_by.strip() == requested_by:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "code": "MODEL_RELEASE_SELF_REVIEW",
-                        "message": (
-                            "the authenticated requester cannot also be the release "
-                            "approver"
-                        ),
-                    },
-                )
             missing_preconditions = sorted(
                 name
                 for name, present in (
@@ -541,6 +531,11 @@ else:
                     idempotency_key=str(body.idempotency_key),
                     release_scope=body.release_scope,
                 )
+            except LearningHubSelfReviewError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "MODEL_RELEASE_SELF_REVIEW", "message": str(exc)},
+                ) from exc
             except FeatureFlagOperationDisabled as exc:
                 raise HTTPException(403, detail="FEATURE_FLAG_DISABLED") from exc
             except FeatureFlagStoreUnavailable as exc:

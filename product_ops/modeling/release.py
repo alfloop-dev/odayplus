@@ -43,6 +43,7 @@ from modules.avm.infrastructure import LifelinesLiquiditySurvivalAdapter
 from modules.forecastops.model_contract import FORECASTOPS_HORIZON_WEEKS
 from modules.learninghub import (
     BacktestReceipt,
+    DatasetQualityAdmissionError,
     LearningHubService,
     MlflowRegistryAdapter,
     ModelReleaseDecision,
@@ -292,28 +293,36 @@ class BoundedModelTrainingRelease:
             raise ModelTrainingConfigurationError("model version is required")
         decision_policy = self._resolve_performance_policy()
         self._assert_version_unreleased(spec.model_name, version)
-        loaded = self.source.load(spec, bounds)
-        prepared = prepare_model_rows(spec, loaded)
-        # The snapshot is bound before validation so a rejected candidate still
-        # leaves a receipt that names the exact dataset it was rejected on.
-        snapshot_rows = [row.mapping for row in prepared]
-        snapshot_payload = _snapshot_payload(snapshot_rows)
-        snapshot = self.service.register_dataset_snapshot(
-            snapshot_rows,
-            dataset_snapshot_id=_content_snapshot_id(snapshot_payload),
-            require_training_eligible=True,
-        )
         previous = self.service.repository.get_backtest_receipt(spec.model_name, version)
         attempt = _TrainingAttempt(
             spec=spec,
             version=version,
-            snapshot_id=snapshot.dataset_snapshot_id,
+            # No dataset exists yet. Never attribute a failed load to the old
+            # candidate's approved snapshot or fabricate a registered snapshot.
+            snapshot_id=f"unmaterialized-{uuid4()}",
             decision_policy=decision_policy,
             code_version=self.git_sha or "unversioned-dev",
             previous_receipt_id=previous.receipt_id if previous else None,
-            sample_quality=_sample_quality_evidence(loaded.rows),
+            sample_quality=_sample_quality_evidence(()),
+            rule_name="backtest:dataset_preparation",
+            failure="dataset preparation failed",
         )
         try:
+            loaded = self.source.load(spec, bounds)
+            attempt.sample_quality = _sample_quality_evidence(loaded.rows)
+            attempt.snapshot_id = _content_snapshot_id(_snapshot_payload(loaded.rows))
+            prepared = prepare_model_rows(spec, loaded)
+            snapshot_rows = [row.mapping for row in prepared]
+            snapshot_payload = _snapshot_payload(snapshot_rows)
+            # Bind even a rejected admission to its exact attempted content.
+            attempt.snapshot_id = _content_snapshot_id(snapshot_payload)
+            self.service.register_dataset_snapshot(
+                snapshot_rows,
+                dataset_snapshot_id=attempt.snapshot_id,
+                require_training_eligible=True,
+            )
+            attempt.rule_name = "backtest:temporal_validation"
+            attempt.failure = "temporal validation could not be evaluated"
             return self._train_candidate(
                 attempt,
                 loaded=loaded,
@@ -328,7 +337,9 @@ class BoundedModelTrainingRelease:
                 raise
             # Before scoring, a ModelReadyDataError already states the data
             # problem. Afterwards the artifact store raises it as well.
-            explained = attempt.temporal is None and isinstance(exc, ModelReadyDataError)
+            explained = attempt.temporal is None and isinstance(
+                exc, (ModelReadyDataError, DatasetQualityAdmissionError)
+            )
             rejection = self._record_rejection(
                 attempt,
                 str(exc)

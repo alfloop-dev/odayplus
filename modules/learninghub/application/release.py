@@ -86,6 +86,10 @@ class LearningHubError(ValueError):
     pass
 
 
+class LearningHubSelfReviewError(LearningHubError):
+    """The shared approval policy rejected self-review (HTTP 403)."""
+
+
 class LearningHubConflictError(LearningHubError):
     """A governed command lost a concurrency boundary (HTTP 409).
 
@@ -1105,15 +1109,14 @@ class LearningHubService:
                     alias_mutations = [(released_alias, version)]
             saga = self._save_saga(saga, state=ReleaseSagaState.MODEL_STATE_APPLIED)
             with self._release_effects(saga):
-                if release_type in {ReleaseType.FULL, ReleaseType.CANARY}:
-                    # Same gate again: another process may have registered a
-                    # failed or newer receipt since the model-state step.
-                    self._release_governance_metadata(
-                        model_name=model_name,
-                        version=released_version,
-                        saga=saga,
-                        command=command,
-                    )
+                # Re-read governance for every release type: the global run ID
+                # or the version's receipt may have changed since model state.
+                self._release_governance_metadata(
+                    model_name=model_name,
+                    version=released_version,
+                    saga=saga,
+                    command=command,
+                )
                 self._synchronize_aliases(model_name, alias_mutations)
                 self.registry.assert_release_governance(
                     model_name=model_name,
@@ -1209,8 +1212,14 @@ class LearningHubService:
         unknown to the runtime.
         """
 
+        model_version = self._require_model_version(model_name, version)
         model_card = self._require_model_card(model_name, version)
         validation_run = self._require_validation_run(model_card.validation_run_id)
+        self._assert_validation_binding(
+            model_version=model_version,
+            model_card=model_card,
+            validation_run=validation_run,
+        )
         if not validation_run.passed:
             raise LearningHubError(
                 f"release target {model_name}:{version} requires a passed validation run"
@@ -1235,7 +1244,6 @@ class LearningHubService:
             "validation_status": validation_run.status.value,
         }
         if ReleaseType(command["release_type"]) in {ReleaseType.FULL, ReleaseType.CANARY}:
-            model_version = self._require_model_version(model_name, version)
             backtest_receipt = self._assert_backtest_gate(
                 model_version=model_version,
                 model_card=model_card,
@@ -2494,7 +2502,7 @@ class LearningHubService:
         if release_type is ReleaseType.SHADOW:
             if not matching:
                 if requester == approver:
-                    raise LearningHubError("model release self-review is prohibited")
+                    raise LearningHubSelfReviewError("model release self-review is prohibited")
                 raise LearningHubError(
                     f"approved_by {approver!r} does not match a recorded model card approval"
                 )
@@ -2512,10 +2520,10 @@ class LearningHubService:
                     )
                 )
             if not has_automated_gate and requester == approver:
-                raise LearningHubError("model release self-review is prohibited")
+                raise LearningHubSelfReviewError("model release self-review is prohibited")
             return
         if requester == approver:
-            raise LearningHubError("model release self-review is prohibited")
+            raise LearningHubSelfReviewError("model release self-review is prohibited")
         if not matching:
             raise LearningHubError(
                 f"approved_by {approver!r} does not match a recorded model card approval"
