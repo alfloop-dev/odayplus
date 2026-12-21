@@ -10015,3 +10015,206 @@ def test_cli_failure_receipt_omits_unverified_raw_history_rows(
     assert entry["captured"][cap_key][field] is None, target
     assert entry["captured"][cap_key][count_field] is None, target
     assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+@pytest.mark.parametrize(
+    "case_name,expected_blocker,captured_absent",
+    [
+        ("preflight_home_canonical_foreign_decision", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_home_operator_foreign_decision_id", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_home_operator_foreign_entity_ref", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_foreign_canonical_home_decision", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_foreign_operator_home_decision_id", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_foreign_operator_home_entity_ref", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("readback_canonical_foreign_decision", "readback:exporter_evidence_exports", ("exporter_readback",)),
+        ("readback_canonical_wrong_tenant", "readback:exporter_evidence_exports", ("exporter_readback",)),
+        ("readback_canonical_new_row_forbidden_token", "readback:exporter_evidence_exports", ("exporter_readback",)),
+        ("readback_canonical_new_row_extra_field", "readback:exporter_evidence_exports", ("exporter_readback",)),
+        ("readback_operator_new_row_forbidden_token", "readback:exporter_served_decision", ()),
+        ("readback_operator_new_row_extra_field", "readback:exporter_served_decision", ()),
+    ],
+)
+def test_cli_failure_receipt_preflight_and_readback_isolation_and_unapproved_fields(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    expected_blocker: str,
+    captured_absent: tuple[str, ...],
+) -> None:
+    """Round-14 Findings 1 & 4: CLI failure receipts must never leak unapproved rows or body fragments."""
+    leaked_id = "evd-r14-leaked-row"
+    leaked_reason = "TOP-SECRET-R14-LEAK-REASON"
+    leaked_token = "SECRET-R14-BEARER-TOK"
+    leaked_extra = "UNAPPROVED-R14-EXTRA-VAL"
+    home_dec = "sitescore-decision-7001"
+    foreign_dec = "sitescore-decision-foreign-9001"
+
+    class R14LeakWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._home_canonical_gets = 0
+            self._home_operator_gets = 0
+            self._foreign_canonical_gets = 0
+            self._foreign_operator_gets = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            cookie = headers.get("cookie", "")
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            is_foreign = "odp_session=sess-foreign.auditor" in cookie
+            resp = super().request(method, path, **kwargs)
+            if method != "GET" or resp.status != 200:
+                return resp
+
+            def _canon_row(dec_id: str, *, extra_tenant: str | None = None) -> dict[str, Any]:
+                row: dict[str, Any] = {
+                    "export_id": leaked_id,
+                    "decision_id": dec_id,
+                    "reason": leaked_reason,
+                    "generated_at": "2026-06-01T09:00:00+00:00",
+                    "period_start": "2026-05-01T00:00:00+00:00",
+                    "period_end": "2026-05-31T23:59:59+00:00",
+                    "classification": "confidential",
+                    "masked": True,
+                    "retain_until": "2031-06-01T09:00:00+00:00",
+                    "legal_hold": False,
+                    "purged_at": None,
+                    "delivery_status": "pending",
+                    "external_acknowledged": False,
+                    "download_ready": False,
+                }
+                if extra_tenant is not None:
+                    row["tenant_id"] = extra_tenant
+                return row
+
+            def _op_row(dec_id: str, entity_ref: str) -> dict[str, Any]:
+                return {
+                    "id": leaked_id,
+                    "decisionId": dec_id,
+                    "entityRef": entity_ref,
+                    "reason": leaked_reason,
+                    "range": "2026-05-01T00:00:00+00:00 – 2026-05-31T23:59:59+00:00",
+                    "t": "2026-06-01T09:00:00+00:00",
+                    "retainUntil": "2031-06-01T09:00:00+00:00",
+                    "legalHold": False,
+                    "purgedAt": None,
+                    "deliveryStatus": "pending",
+                    "externalAcknowledged": False,
+                    "downloadReady": False,
+                }
+
+            if bare == "/api/v1/audit/evidence/exports" and is_home:
+                self._home_canonical_gets += 1
+                payload = deepcopy(resp.payload)
+                if case_name == "preflight_home_canonical_foreign_decision" and self._home_canonical_gets == 1:
+                    payload["exports"].append(_canon_row(foreign_dec))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_canonical_foreign_decision" and self._home_canonical_gets == 4:
+                    payload["exports"].append(_canon_row(foreign_dec))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_canonical_wrong_tenant" and self._home_canonical_gets == 4:
+                    payload["exports"].append(_canon_row(home_dec, extra_tenant=FOREIGN_TENANT))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_canonical_new_row_forbidden_token" and self._home_canonical_gets == 4:
+                    payload["exports"][-1]["token"] = leaked_token
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_canonical_new_row_extra_field" and self._home_canonical_gets == 4:
+                    payload["exports"][-1]["internal_dump"] = leaked_extra
+                    return Resp(resp.status, payload, resp.headers)
+            elif bare == "/api/v1/operator/governance/evidence-packages" and is_home:
+                self._home_operator_gets += 1
+                payload = deepcopy(resp.payload)
+                if case_name == "preflight_home_operator_foreign_decision_id" and self._home_operator_gets == 1:
+                    payload["items"].append(_op_row(foreign_dec, "unrelated-ref"))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "preflight_home_operator_foreign_entity_ref" and self._home_operator_gets == 1:
+                    payload["items"].append(_op_row("unrelated-dec", foreign_dec))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_operator_new_row_forbidden_token" and self._home_operator_gets == 4:
+                    payload["items"][-1]["token"] = leaked_token
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_operator_new_row_extra_field" and self._home_operator_gets == 4:
+                    payload["items"][-1]["internal_dump"] = leaked_extra
+                    return Resp(resp.status, payload, resp.headers)
+            elif bare == "/api/v1/audit/evidence/exports" and is_foreign:
+                self._foreign_canonical_gets += 1
+                if case_name == "preflight_foreign_canonical_home_decision" and self._foreign_canonical_gets == 1:
+                    payload = deepcopy(resp.payload)
+                    payload["exports"].append(_canon_row(home_dec))
+                    return Resp(resp.status, payload, resp.headers)
+            elif bare == "/api/v1/operator/governance/evidence-packages" and is_foreign:
+                self._foreign_operator_gets += 1
+                payload = deepcopy(resp.payload)
+                if case_name == "preflight_foreign_operator_home_decision_id" and self._foreign_operator_gets == 1:
+                    payload["items"].append(_op_row(home_dec, "unrelated-ref"))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "preflight_foreign_operator_home_entity_ref" and self._foreign_operator_gets == 1:
+                    payload["items"].append(_op_row("unrelated-dec", home_dec))
+                    return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = R14LeakWeb()
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"r14-failure-{case_name}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    exit_code = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    assert exit_code == 1
+    raw_text = output.read_text(encoding="utf-8")
+    receipt = json.loads(raw_text)
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (case_name, entry["first_failure"])
+    assert expected_blocker in blockers(receipt, "governance"), (
+        case_name,
+        blockers(receipt, "governance"),
+    )
+    for secret in (leaked_id, leaked_reason, leaked_token, leaked_extra):
+        assert secret not in raw_text, (case_name, secret)
+    assert bj._forbidden_keys(receipt) == [], case_name
+    for absent_key in captured_absent:
+        assert absent_key not in entry["captured"], (case_name, absent_key)
+    if case_name.startswith("readback_operator_"):
+        assert entry["captured"]["exporter_readback"]["operator_packages"] is None
+        assert entry["captured"]["exporter_readback"]["operator_packages_count"] is None
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)

@@ -401,24 +401,86 @@ class GeneralSiteScoreRetainedReader:
 
         return boundary_tenant, legacy_tenant, has_invalid
 
+    @staticmethod
+    def _is_audit_row_decode_sql_error(exc: Exception) -> bool:
+        message = str(exc).lower()
+        return (
+            "malformed json" in message
+            or "invalid input syntax for type json" in message
+            or getattr(exc, "sqlstate", None) in {"22P02", "22032"}
+        )
+
+    @staticmethod
+    def _canonical_identity_boundary_matches_record(
+        bundle: Any, record, *, tenant_id: str
+    ) -> bool:
+        if not isinstance(bundle, dict):
+            return False
+        boundary = bundle.get("identity_boundary")
+        if (
+            not isinstance(boundary, dict)
+            or set(boundary.keys()) != {"tenant_id", "subject_id"}
+            or not all(isinstance(v, str) and v.strip() for v in boundary.values())
+        ):
+            return False
+        return (
+            boundary["tenant_id"] == tenant_id
+            and boundary["subject_id"] == record.requested_by
+        )
+
     def _load_verified_audit_event_by_id(self, event_id: str) -> AuditEvent | None:
         try:
             row = self.service.engine.query_one(
                 "SELECT * FROM durable_audit_events WHERE event_id = ?",
                 (event_id,),
             )
-            if row is None:
-                return None
-            event = DurableAuditLog._row_to_event(row)
         except Exception as exc:
             raise SiteScoreEvidenceUnavailable(
                 "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
             ) from exc
-        if not verify_audit_event_integrity(event):
+        if row is None:
+            return None
+        try:
+            event = DurableAuditLog._row_to_event(row)
+        except (ValueError, TypeError) as exc:
+            raise AuditIntegrityError(
+                "audit event decoding failed for exact identity query"
+            ) from exc
+        try:
+            integrity_ok = verify_audit_event_integrity(event)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise AuditIntegrityError(
+                "audit event integrity verification failed for exact identity query"
+            ) from exc
+        if not integrity_ok:
             raise AuditIntegrityError(
                 "audit event integrity verification failed for exact identity query"
             )
         return event
+
+    def _get_verified_audit_event_for_tenant(
+        self, event_id: str, *, tenant_id: str
+    ) -> AuditEvent | None:
+        if any(not isinstance(value, str) or not value.strip() for value in (event_id, tenant_id)):
+            raise AuditIntegrityError(
+                "audit event identity verification failed for invalid lookup arguments"
+            )
+        try:
+            return self.service.delivery.audit_log.get_event(
+                event_id, tenant_id=tenant_id
+            )
+        except AuditIntegrityError:
+            raise
+        except (ValueError, TypeError) as exc:
+            raise AuditIntegrityError(
+                "audit event decoding failed for exact identity query"
+            ) from exc
+        except Exception as exc:
+            if self._is_audit_row_decode_sql_error(exc):
+                self._load_verified_audit_event_by_id(event_id)
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+            ) from exc
 
     @classmethod
     def _legacy_audit_event_matches_record(
@@ -537,7 +599,7 @@ class GeneralSiteScoreRetainedReader:
         if has_audit_id:
             audit_integrity_failed = False
             try:
-                event = self.service.delivery.audit_log.get_event(
+                event = self._get_verified_audit_event_for_tenant(
                     record.audit_event_id, tenant_id=tenant_id
                 )
             except AuditIntegrityError:
@@ -545,6 +607,8 @@ class GeneralSiteScoreRetainedReader:
                 has_invalid = True
                 observed_tenants.add(tenant_id)
                 event = None
+            except SiteScoreEvidenceUnavailable:
+                raise
             except Exception as exc:
                 raise SiteScoreEvidenceUnavailable(
                     "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
@@ -675,11 +739,13 @@ class GeneralSiteScoreRetainedReader:
             if boundary_tenant is None and legacy_tenant == tenant_id:
                 if has_audit_id:
                     try:
-                        canonical_event = self.service.delivery.audit_log.get_event(
+                        canonical_event = self._get_verified_audit_event_for_tenant(
                             record.audit_event_id, tenant_id=tenant_id
                         )
                     except AuditIntegrityError:
                         return "indeterminate", True
+                    except SiteScoreEvidenceUnavailable:
+                        raise
                     except Exception as exc:
                         raise SiteScoreEvidenceUnavailable(
                             "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
@@ -690,13 +756,20 @@ class GeneralSiteScoreRetainedReader:
                     return "tenant", True
                 return "indeterminate", True
 
+            if not self._canonical_identity_boundary_matches_record(
+                record.bundle, record, tenant_id=tenant_id
+            ):
+                return "indeterminate", True
+
             if has_audit_id:
                 try:
-                    event = self.service.delivery.audit_log.get_event(
+                    event = self._get_verified_audit_event_for_tenant(
                         record.audit_event_id, tenant_id=tenant_id
                     )
                 except AuditIntegrityError:
                     return "indeterminate", True
+                except SiteScoreEvidenceUnavailable:
+                    raise
                 except Exception as exc:
                     raise SiteScoreEvidenceUnavailable(
                         "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
@@ -752,6 +825,8 @@ class GeneralSiteScoreRetainedReader:
         if has_invalid_secondary:
             return "indeterminate", tenant_id in observed_tenants
         if observed_tenants == {tenant_id}:
+            if record.purged_at is None:
+                return "indeterminate", True
             return "tenant", True
         if observed_tenants and tenant_id not in observed_tenants:
             return "foreign", False
@@ -797,11 +872,13 @@ class GeneralSiteScoreRetainedReader:
 
         if isinstance(record.audit_event_id, str) and record.audit_event_id.strip():
             try:
-                event = self.service.delivery.audit_log.get_event(
+                event = self._get_verified_audit_event_for_tenant(
                     record.audit_event_id, tenant_id=tenant_id
                 )
             except AuditIntegrityError:
                 return None, "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
+            except SiteScoreEvidenceUnavailable:
+                raise
             except Exception as exc:
                 raise SiteScoreEvidenceUnavailable(
                     "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"

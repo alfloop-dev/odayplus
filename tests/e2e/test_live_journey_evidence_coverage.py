@@ -9817,3 +9817,158 @@ def test_governance_receipt_enforces_sequential_canonical_and_operator_delivery_
         -1
     ]["auditEventId"] = "evt-wrong-audit-id"
     _resealed_refusal(bad_audit_id, "governance")
+
+
+def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields() -> None:
+    """Round-14 Findings 2 & 4: formal gate enforces bidirectional decision isolation and approved keys."""
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    gov_scope = receipt["journeys"]["governance"]["scope"]
+    home_dec = gov_scope["records"]["evidence_decision_id"]
+    foreign_dec = gov_scope["foreign_records"]["evidence_decision_id"]
+
+    def _canon_row(export_id: str, dec_id: str) -> dict[str, Any]:
+        return {
+            "export_id": export_id,
+            "decision_id": dec_id,
+            "reason": "Cross-tenant decision test",
+            "generated_at": "2026-06-01T09:00:00+00:00",
+            "period_start": "2026-05-01T00:00:00+00:00",
+            "period_end": "2026-05-31T23:59:59+00:00",
+            "classification": "confidential",
+            "masked": True,
+            "retain_until": "2031-06-01T09:00:00+00:00",
+            "legal_hold": False,
+            "purged_at": None,
+            "delivery_status": "pending",
+            "external_acknowledged": False,
+            "download_ready": False,
+        }
+
+    def _op_row(export_id: str, dec_id: str, entity_ref: str) -> dict[str, Any]:
+        return {
+            "id": export_id,
+            "decisionId": dec_id,
+            "entityRef": entity_ref,
+            "reason": "Cross-tenant decision test",
+            "range": "2026-05-01T00:00:00+00:00 – 2026-05-31T23:59:59+00:00",
+            "t": "2026-06-01T09:00:00+00:00",
+            "retainUntil": "2031-06-01T09:00:00+00:00",
+            "legalHold": False,
+            "purgedAt": None,
+            "deliveryStatus": "pending",
+            "externalAcknowledged": False,
+            "downloadReady": False,
+        }
+
+    # 1. Foreign canonical/operator history containing home decision (stable across preflight + cross probe, no tenant_id).
+    for mode, row_factory in (
+        ("canon", lambda: _canon_row("evd-fh-canon", home_dec)),
+        ("op_dec", lambda: _op_row("evd-fh-op-d", home_dec, "unrelated-ref")),
+        ("op_ent", lambda: _op_row("evd-fh-op-e", "unrelated-dec", home_dec)),
+    ):
+        bad = deepcopy(receipt)
+        cap = bad["journeys"]["governance"]["captured"]
+        if mode == "canon":
+            cap["foreign_exporter_read"]["exports"].append(row_factory())
+            cap["foreign_exporter_read"]["count"] = len(cap["foreign_exporter_read"]["exports"])
+            cap["cross_tenant_export_denied"]["foreign_exports"].append(row_factory())
+            cap["cross_tenant_export_denied"]["foreign_exports_count"] = len(
+                cap["cross_tenant_export_denied"]["foreign_exports"]
+            )
+        else:
+            cap["foreign_exporter_read"]["operator_packages"].append(row_factory())
+            cap["foreign_exporter_read"]["operator_packages_count"] = len(
+                cap["foreign_exporter_read"]["operator_packages"]
+            )
+            cap["cross_tenant_export_denied"]["foreign_operator_packages"].append(row_factory())
+            cap["cross_tenant_export_denied"]["foreign_operator_packages_count"] = len(
+                cap["cross_tenant_export_denied"]["foreign_operator_packages"]
+            )
+        _resealed_refusal(bad, "governance")
+
+    # 2. Cross-tenant probe alone carrying home decision in foreign history.
+    for mode, row_factory in (
+        ("canon", lambda: _canon_row("evd-cross-fh-c", home_dec)),
+        ("op_ent", lambda: _op_row("evd-cross-fh-o", "unrelated-dec", home_dec)),
+    ):
+        bad = deepcopy(receipt)
+        cap = bad["journeys"]["governance"]["captured"]
+        if mode == "canon":
+            cap["cross_tenant_export_denied"]["foreign_exports"].append(row_factory())
+            cap["cross_tenant_export_denied"]["foreign_exports_count"] = len(
+                cap["cross_tenant_export_denied"]["foreign_exports"]
+            )
+        else:
+            cap["cross_tenant_export_denied"]["foreign_operator_packages"].append(row_factory())
+            cap["cross_tenant_export_denied"]["foreign_operator_packages_count"] = len(
+                cap["cross_tenant_export_denied"]["foreign_operator_packages"]
+            )
+        _resealed_refusal(bad, "governance")
+
+    # 3. Home history carrying foreign decision (no tenant_id) across preflight/decision/cross/readback.
+    for stage in ("preflight", "decision", "cross", "readback"):
+        for is_op, row_factory in (
+            (False, lambda s=stage: _canon_row(f"evd-hf-c-{s}", foreign_dec)),
+            (True, lambda s=stage: _op_row(f"evd-hf-o-{s}", "unrelated-dec", foreign_dec)),
+        ):
+            bad = deepcopy(receipt)
+            cap = bad["journeys"]["governance"]["captured"]
+            if stage == "preflight":
+                if not is_op:
+                    cap["exporter_read"]["exports"].append(row_factory())
+                    cap["exporter_read"]["count"] = len(cap["exporter_read"]["exports"])
+                else:
+                    cap["exporter_read"]["operator_packages"].append(row_factory())
+                    cap["exporter_read"]["operator_packages_count"] = len(
+                        cap["exporter_read"]["operator_packages"]
+                    )
+            elif stage == "decision":
+                if not is_op:
+                    cap["decision_role_export_denied"]["exporter_exports"].append(row_factory())
+                    cap["decision_role_export_denied"]["exporter_exports_count"] = len(
+                        cap["decision_role_export_denied"]["exporter_exports"]
+                    )
+                else:
+                    cap["decision_role_export_denied"]["exporter_operator_packages"].append(
+                        row_factory()
+                    )
+                    cap["decision_role_export_denied"]["exporter_operator_packages_count"] = len(
+                        cap["decision_role_export_denied"]["exporter_operator_packages"]
+                    )
+            elif stage == "cross":
+                if not is_op:
+                    cap["cross_tenant_export_denied"]["exporter_exports"].append(row_factory())
+                    cap["cross_tenant_export_denied"]["exporter_exports_count"] = len(
+                        cap["cross_tenant_export_denied"]["exporter_exports"]
+                    )
+                else:
+                    cap["cross_tenant_export_denied"]["exporter_operator_packages"].append(
+                        row_factory()
+                    )
+                    cap["cross_tenant_export_denied"]["exporter_operator_packages_count"] = len(
+                        cap["cross_tenant_export_denied"]["exporter_operator_packages"]
+                    )
+            else:
+                if not is_op:
+                    cap["exporter_readback"]["exports"].append(row_factory())
+                    cap["exporter_readback"]["count"] = len(cap["exporter_readback"]["exports"])
+                else:
+                    cap["exporter_readback"]["operator_packages"].append(row_factory())
+                    cap["exporter_readback"]["operator_packages_count"] = len(
+                        cap["exporter_readback"]["operator_packages"]
+                    )
+            _resealed_refusal(bad, "governance")
+
+    # 4. Positive canonical and operator readback rows carrying extra unapproved keys.
+    bad_extra_canon = deepcopy(receipt)
+    bad_extra_canon["journeys"]["governance"]["captured"]["exporter_readback"]["exports"][-1][
+        "internal_extra_field"
+    ] = "unapproved"
+    _resealed_refusal(bad_extra_canon, "governance")
+
+    bad_extra_op = deepcopy(receipt)
+    bad_extra_op["journeys"]["governance"]["captured"]["exporter_readback"]["operator_packages"][
+        -1
+    ]["internal_extra_field"] = "unapproved"
+    _resealed_refusal(bad_extra_op, "governance")

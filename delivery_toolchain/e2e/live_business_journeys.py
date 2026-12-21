@@ -3513,6 +3513,96 @@ def _export_history_rows_unchanged_or_delivered(
     )
 
 
+CANONICAL_EXPORT_HISTORY_KEYS = frozenset(
+    {
+        "export_id",
+        "decision_id",
+        "reason",
+        "generated_at",
+        "period_start",
+        "period_end",
+        "classification",
+        "masked",
+        "retain_until",
+        "legal_hold",
+        "purged_at",
+        "delivery_status",
+        "external_acknowledged",
+        "download_ready",
+    }
+)
+OPERATOR_EXPORT_HISTORY_KEYS = frozenset(
+    {
+        "id",
+        "range",
+        "mod",
+        "fmt",
+        "t",
+        "by",
+        "module",
+        "entityRef",
+        "decisionId",
+        "decisionVersion",
+        "sections",
+        "reason",
+        "programLabel",
+        "auditEventId",
+        "correlationId",
+        "sourceDigest",
+        "artifactSha256",
+        "bundleChecksum",
+        "recordHash",
+        "classification",
+        "retentionPolicy",
+        "retainUntil",
+        "legalHold",
+        "purgedAt",
+        "deliveryStatus",
+        "externalAcknowledged",
+        "downloadReady",
+    }
+)
+
+
+def _export_history_has_forbidden_decision(
+    rows: Any, *, operator_format: bool, forbidden_decision_id: Any
+) -> bool:
+    if not _object_rows(rows) or not _nonempty_str(forbidden_decision_id):
+        return False
+    if operator_format:
+        return any(
+            row.get("decisionId") == forbidden_decision_id
+            or row.get("entityRef") == forbidden_decision_id
+            for row in rows
+        )
+    return any(row.get("decision_id") == forbidden_decision_id for row in rows)
+
+
+def _export_history_rows_keys_approved(rows: Any, *, operator_format: bool) -> bool:
+    allowed = (
+        OPERATOR_EXPORT_HISTORY_KEYS
+        if operator_format
+        else CANONICAL_EXPORT_HISTORY_KEYS
+    )
+    return (
+        _object_rows(rows)
+        and not _forbidden_keys(rows)
+        and all(set(row.keys()) <= allowed for row in rows)
+    )
+
+
+def _export_history_rows_approved(
+    rows: Any, *, operator_format: bool, forbidden_decision_id: Any = None
+) -> bool:
+    return _export_history_rows_keys_approved(
+        rows, operator_format=operator_format
+    ) and not _export_history_has_forbidden_decision(
+        rows,
+        operator_format=operator_format,
+        forbidden_decision_id=forbidden_decision_id,
+    )
+
+
 def _operator_export_history_row_ok(
     row: Any,
     *,
@@ -3526,6 +3616,8 @@ def _operator_export_history_row_ok(
     expected_record_hash: Any,
 ) -> bool:
     if not isinstance(row, Mapping):
+        return False
+    if not _export_history_rows_keys_approved([row], operator_format=True):
         return False
     raw_range = row.get("range")
     if not isinstance(raw_range, str) or " – " not in raw_range:
@@ -3582,6 +3674,8 @@ def _canonical_export_history_row_ok(
     expected_export: Mapping[str, Any],
 ) -> bool:
     if not isinstance(row, Mapping):
+        return False
+    if not _export_history_rows_keys_approved([row], operator_format=False):
         return False
     return (
         _nonempty_str(export_id)
@@ -4783,8 +4877,6 @@ def _failure_detail(response: Response, *, expected: str = "") -> str:
     parts = [f"status={response.status}"]
     if expected:
         parts.append(f"(expected {expected})")
-    if response.payload:
-        parts.append(f"body={json.dumps(response.payload, sort_keys=True)[:300]}")
     return " ".join(parts)
 
 
@@ -6979,20 +7071,66 @@ class JourneyRunner:
                 )
             )
             history_errors: list[str] = []
+            home_has_foreign_decision = _export_history_has_forbidden_decision(
+                exports_rows,
+                operator_format=False,
+                forbidden_decision_id=foreign_decision_id,
+            ) or _export_history_has_forbidden_decision(
+                op_packages_rows,
+                operator_format=True,
+                forbidden_decision_id=foreign_decision_id,
+            )
+            foreign_has_home_decision = _export_history_has_forbidden_decision(
+                foreign_exports_rows,
+                operator_format=False,
+                forbidden_decision_id=target_decision_id,
+            ) or _export_history_has_forbidden_decision(
+                foreign_op_packages_rows,
+                operator_format=True,
+                forbidden_decision_id=target_decision_id,
+            )
+            preflight_forbidden_keys = any(
+                bool(_forbidden_keys(p))
+                for p in (
+                    exports_payload,
+                    op_packages_payload,
+                    foreign_exports_payload,
+                    foreign_op_packages_payload,
+                    sources_payload,
+                    foreign_sources_payload,
+                    ledger_payload,
+                    foreign_ledger_payload,
+                )
+            )
+            preflight_unapproved_keys = False
             if unreadable:
                 history_errors.append(
                     f"history the new decision must be told apart from is unreadable: {unreadable}"
                 )
             if tenant_bad:
                 history_errors.append("canonical evidence response carries a foreign tenant")
+            if home_has_foreign_decision:
+                history_errors.append("foreign decision export visible in home evidence history")
+            if foreign_has_home_decision:
+                history_errors.append("home decision export visible in foreign evidence history")
+            if preflight_forbidden_keys:
+                history_errors.append(
+                    "governance preflight response carries forbidden receipt keys"
+                )
             if not _object_rows(exports_rows):
                 history_errors.append("evidence exports must be an array of objects")
+            elif not _export_history_rows_keys_approved(exports_rows, operator_format=False):
+                preflight_unapproved_keys = True
+                history_errors.append("evidence exports contain unapproved fields")
             if op_packages_resp is None or op_packages_resp.failed or op_packages_resp.status != 200:
                 history_errors.append(
                     f"operator evidence packages unreadable(status={None if op_packages_resp is None else op_packages_resp.status})"
                 )
             elif not _object_rows(op_packages_rows):
                 history_errors.append("operator evidence packages items must be an array of objects")
+            elif not _export_history_rows_keys_approved(op_packages_rows, operator_format=True):
+                preflight_unapproved_keys = True
+                history_errors.append("operator evidence packages contain unapproved fields")
             elif _object_rows(exports_rows) and not _export_history_sequence_delivery_ok(
                 exports_rows,
                 op_packages_rows,
@@ -7004,6 +7142,11 @@ class JourneyRunner:
                 )
             if not _object_rows(foreign_exports_rows):
                 history_errors.append("foreign evidence exports must be an array of objects")
+            elif not _export_history_rows_keys_approved(
+                foreign_exports_rows, operator_format=False
+            ):
+                preflight_unapproved_keys = True
+                history_errors.append("foreign evidence exports contain unapproved fields")
             if (
                 foreign_op_packages_resp is None
                 or foreign_op_packages_resp.failed
@@ -7015,6 +7158,13 @@ class JourneyRunner:
             elif not _object_rows(foreign_op_packages_rows):
                 history_errors.append(
                     "foreign operator evidence packages items must be an array of objects"
+                )
+            elif not _export_history_rows_keys_approved(
+                foreign_op_packages_rows, operator_format=True
+            ):
+                preflight_unapproved_keys = True
+                history_errors.append(
+                    "foreign operator evidence packages contain unapproved fields"
                 )
             elif _object_rows(foreign_exports_rows) and not _export_history_sequence_delivery_ok(
                 foreign_exports_rows,
@@ -7144,13 +7294,37 @@ class JourneyRunner:
                 history_errors.append("foreign retained evidence ledger invalid")
             if foreign_coverage_problems:
                 history_errors.extend(foreign_coverage_problems)
+            source_cross_tenant = (
+                bool(
+                    _object_rows(sources_rows)
+                    and foreign_decision_id
+                    and any(row.get("decision_id") == foreign_decision_id for row in sources_rows)
+                )
+                or bool(
+                    _object_rows(foreign_sources_rows)
+                    and target_decision_id
+                    and any(
+                        row.get("decision_id") == target_decision_id
+                        for row in foreign_sources_rows
+                    )
+                )
+            )
             history_dep = (
                 "tenant-isolation"
-                if tenant_bad
+                if (
+                    tenant_bad
+                    or home_has_foreign_decision
+                    or foreign_has_home_decision
+                    or source_cross_tenant
+                )
                 else (
-                    "scope-authorization"
-                    if (home_coverage_problems or foreign_coverage_problems)
-                    else "business-data"
+                    "data-binding"
+                    if (preflight_forbidden_keys or preflight_unapproved_keys)
+                    else (
+                        "scope-authorization"
+                        if (home_coverage_problems or foreign_coverage_problems)
+                        else "business-data"
+                    )
                 )
             )
             if not self.result.check(
@@ -7520,6 +7694,7 @@ class JourneyRunner:
         before_exports = _as_dict(self.result.captured.get("exporter_read")).get("exports")
         export_id = self.captured.get("evidence_export_id")
         decision_id = self.scope.records.get("evidence_decision_id")
+        foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
         expected_export = governance_export_outcome(
             _as_dict(_as_dict(self.scope.writes.get("export_evidence_package")).get("body")),
             decision_id=decision_id,
@@ -7533,11 +7708,22 @@ class JourneyRunner:
         before_op_packages = before_home.get("operator_packages")
         prev_home_exports = getattr(self, "_latest_home_exports", before_exports)
         prev_home_op_packages = getattr(self, "_latest_home_op_packages", before_op_packages)
+        canonical_foreign_decision = _export_history_has_forbidden_decision(
+            exports,
+            operator_format=False,
+            forbidden_decision_id=foreign_decision_id,
+        )
+        canonical_unapproved_fields = bool(_forbidden_keys(payload)) or (
+            _object_rows(exports)
+            and not _export_history_rows_keys_approved(exports, operator_format=False)
+        )
         history_ok = (
             not response.failed
             and response.status == 200
             and not markers
             and not tenant_bad
+            and not canonical_foreign_decision
+            and not canonical_unapproved_fields
             and _object_rows(exports)
             and _object_rows(before_exports)
             and len(exports) == len(before_exports) + 1
@@ -7569,8 +7755,16 @@ class JourneyRunner:
                 if history_ok
                 else _failure_detail(response, expected="200 matching new canonical export")
                 + (f" surrogatePaths={markers[:5]}" if markers else "")
+                + (" foreignDecision=True" if canonical_foreign_decision else "")
+                + (" unapprovedFields=True" if canonical_unapproved_fields else "")
             ),
-            "tenant-isolation" if tenant_bad else ("data-binding" if markers else "durable-readback"),
+            "tenant-isolation"
+            if (tenant_bad or canonical_foreign_decision)
+            else (
+                "data-binding"
+                if (markers or canonical_unapproved_fields)
+                else "durable-readback"
+            ),
         ):
             return False
         evidence = self.authorization_event(
@@ -7624,11 +7818,24 @@ class JourneyRunner:
             if _object_rows(op_packages_rows)
             else []
         )
+        op_foreign_decision = _export_history_has_forbidden_decision(
+            op_packages_rows,
+            operator_format=True,
+            forbidden_decision_id=foreign_decision_id,
+        )
+        op_unapproved_fields = bool(_forbidden_keys(op_packages_payload)) or (
+            _object_rows(op_packages_rows)
+            and not _export_history_rows_keys_approved(
+                op_packages_rows, operator_format=True
+            )
+        )
         op_history_ok = (
             not op_packages_resp.failed
             and op_packages_resp.status == 200
             and not find_surrogate_values(op_packages_payload)
             and not op_tenant_bad
+            and not op_foreign_decision
+            and not op_unapproved_fields
             and _object_rows(op_packages_rows)
             and _object_rows(before_op_packages)
             and len(op_packages_rows) == len(before_op_packages) + 1
@@ -7699,7 +7906,13 @@ class JourneyRunner:
             "and be neither an earlier read's decision nor a write's"
             + (f" reasons={'; '.join(ledger_reasons)}" if ledger_reasons else ""),
             "tenant-isolation"
-            if (wrong_tenant or op_tenant_bad or foreign_ledger_reasons or foreign_audit_reasons)
+            if (
+                wrong_tenant
+                or op_tenant_bad
+                or op_foreign_decision
+                or foreign_ledger_reasons
+                or foreign_audit_reasons
+            )
             else "durable-readback",
         )
 
@@ -8186,12 +8399,18 @@ class JourneyRunner:
             reasons.append("governance_snapshot_changed")
         prev_home_exports = getattr(self, "_latest_home_exports", before_exports)
         prev_home_op_packages = getattr(self, "_latest_home_op_packages", before_op_packages)
+        foreign_decision_id = self.scope.foreign.get("evidence_decision_id")
         exporter_exports_unchanged = (
             not exports_resp.failed
             and exports_resp.status == 200
             and not find_surrogate_values(exports_resp.payload)
+            and not _forbidden_keys(exports_resp.payload)
             and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
-            and _object_rows(exports_rows)
+            and _export_history_rows_approved(
+                exports_rows,
+                operator_format=False,
+                forbidden_decision_id=foreign_decision_id,
+            )
             and _export_history_rows_unchanged_or_delivered(
                 prev_home_exports, exports_rows, operator_format=False
             )
@@ -8210,8 +8429,13 @@ class JourneyRunner:
             not op_packages_resp.failed
             and op_packages_resp.status == 200
             and not find_surrogate_values(op_packages_resp.payload)
+            and not _forbidden_keys(op_packages_resp.payload)
             and not _payload_tenant_mismatch(op_packages_resp.payload, self.scope.tenant_id)
-            and _object_rows(op_packages_rows)
+            and _export_history_rows_approved(
+                op_packages_rows,
+                operator_format=True,
+                forbidden_decision_id=foreign_decision_id,
+            )
             and _export_history_rows_unchanged_or_delivered(
                 prev_home_op_packages, op_packages_rows, operator_format=True
             )
@@ -8480,23 +8704,31 @@ class JourneyRunner:
             if not foreign_op_packages_resp.failed and foreign_op_packages_resp.status == 200
             else None
         )
-        foreign_row_present = _object_rows(exports_rows) and any(
-            row.get("decision_id") == foreign_decision_id for row in exports_rows
+        foreign_row_present = _export_history_has_forbidden_decision(
+            exports_rows,
+            operator_format=False,
+            forbidden_decision_id=foreign_decision_id,
         )
         if foreign_row_present:
             reasons.append("foreign_decision_export_present_in_history")
-        foreign_op_row_present = _object_rows(op_packages_rows) and any(
-            row.get("decisionId") == foreign_decision_id for row in op_packages_rows
+        foreign_op_row_present = _export_history_has_forbidden_decision(
+            op_packages_rows,
+            operator_format=True,
+            forbidden_decision_id=foreign_decision_id,
         )
         if foreign_op_row_present:
             reasons.append("foreign_decision_export_present_in_operator_history")
-        home_row_in_foreign = _object_rows(foreign_exports_rows) and any(
-            row.get("decision_id") == home_decision_id for row in foreign_exports_rows
+        home_row_in_foreign = _export_history_has_forbidden_decision(
+            foreign_exports_rows,
+            operator_format=False,
+            forbidden_decision_id=home_decision_id,
         )
         if home_row_in_foreign:
             reasons.append("home_decision_export_present_in_foreign_history")
-        home_op_row_in_foreign = _object_rows(foreign_op_packages_rows) and any(
-            row.get("decisionId") == home_decision_id for row in foreign_op_packages_rows
+        home_op_row_in_foreign = _export_history_has_forbidden_decision(
+            foreign_op_packages_rows,
+            operator_format=True,
+            forbidden_decision_id=home_decision_id,
         )
         if home_op_row_in_foreign:
             reasons.append("home_decision_export_present_in_foreign_operator_history")
@@ -8512,8 +8744,13 @@ class JourneyRunner:
             not exports_resp.failed
             and exports_resp.status == 200
             and not find_surrogate_values(exports_resp.payload)
+            and not _forbidden_keys(exports_resp.payload)
             and not _payload_tenant_mismatch(exports_resp.payload, self.scope.tenant_id)
-            and _object_rows(exports_rows)
+            and _export_history_rows_approved(
+                exports_rows,
+                operator_format=False,
+                forbidden_decision_id=foreign_decision_id,
+            )
             and _export_history_rows_unchanged_or_delivered(
                 prev_home_exports, exports_rows, operator_format=False
             )
@@ -8533,10 +8770,15 @@ class JourneyRunner:
             not foreign_exports_resp.failed
             and foreign_exports_resp.status == 200
             and not find_surrogate_values(foreign_exports_resp.payload)
+            and not _forbidden_keys(foreign_exports_resp.payload)
             and not _payload_tenant_mismatch(
                 foreign_exports_resp.payload, self.scope.foreign_tenant_id
             )
-            and _object_rows(foreign_exports_rows)
+            and _export_history_rows_approved(
+                foreign_exports_rows,
+                operator_format=False,
+                forbidden_decision_id=home_decision_id,
+            )
             and _export_history_rows_unchanged_or_delivered(
                 prev_foreign_exports, foreign_exports_rows, operator_format=False
             )
@@ -8556,8 +8798,13 @@ class JourneyRunner:
             not op_packages_resp.failed
             and op_packages_resp.status == 200
             and not find_surrogate_values(op_packages_resp.payload)
+            and not _forbidden_keys(op_packages_resp.payload)
             and not _payload_tenant_mismatch(op_packages_resp.payload, self.scope.tenant_id)
-            and _object_rows(op_packages_rows)
+            and _export_history_rows_approved(
+                op_packages_rows,
+                operator_format=True,
+                forbidden_decision_id=foreign_decision_id,
+            )
             and _export_history_rows_unchanged_or_delivered(
                 prev_home_op_packages, op_packages_rows, operator_format=True
             )
@@ -8577,10 +8824,15 @@ class JourneyRunner:
             not foreign_op_packages_resp.failed
             and foreign_op_packages_resp.status == 200
             and not find_surrogate_values(foreign_op_packages_resp.payload)
+            and not _forbidden_keys(foreign_op_packages_resp.payload)
             and not _payload_tenant_mismatch(
                 foreign_op_packages_resp.payload, self.scope.foreign_tenant_id
             )
-            and _object_rows(foreign_op_packages_rows)
+            and _export_history_rows_approved(
+                foreign_op_packages_rows,
+                operator_format=True,
+                forbidden_decision_id=home_decision_id,
+            )
             and _export_history_rows_unchanged_or_delivered(
                 prev_foreign_op_packages, foreign_op_packages_rows, operator_format=True
             )
@@ -12126,6 +12378,36 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and not _payload_tenant_mismatch({"items": before_op_packages}, scope_tenant)
             and not _payload_tenant_mismatch({"items": after_op_packages}, scope_tenant)
             and not _payload_tenant_mismatch({"items": before_foreign_op_packages}, scope_foreign_tenant)
+            and _export_history_rows_approved(
+                before_exports,
+                operator_format=False,
+                forbidden_decision_id=foreign_decision_id,
+            )
+            and _export_history_rows_approved(
+                before_op_packages,
+                operator_format=True,
+                forbidden_decision_id=foreign_decision_id,
+            )
+            and _export_history_rows_approved(
+                after_exports,
+                operator_format=False,
+                forbidden_decision_id=foreign_decision_id,
+            )
+            and _export_history_rows_approved(
+                after_op_packages,
+                operator_format=True,
+                forbidden_decision_id=foreign_decision_id,
+            )
+            and _export_history_rows_approved(
+                before_foreign_exports,
+                operator_format=False,
+                forbidden_decision_id=decision_id,
+            )
+            and _export_history_rows_approved(
+                before_foreign_op_packages,
+                operator_format=True,
+                forbidden_decision_id=decision_id,
+            )
             and type(exporter_read.get("count")) is int
             and exporter_read.get("count") == len(before_exports)
             and _nonempty_str(exporter_read.get("correlation_id"))
@@ -12949,6 +13231,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and _object_rows(before_exports)
             and _object_rows(decision_exports)
             and not _payload_tenant_mismatch({"exports": decision_exports}, scope_tenant)
+            and _export_history_rows_approved(
+                decision_exports,
+                operator_format=False,
+                forbidden_decision_id=foreign_decision_id,
+            )
             and type(refusal_decision.get("exporter_exports_count")) is int
             and refusal_decision.get("exporter_exports_count")
             == len(decision_exports)
@@ -12957,6 +13244,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and _object_rows(before_op_packages)
             and _object_rows(decision_op_packages)
             and not _payload_tenant_mismatch({"items": decision_op_packages}, scope_tenant)
+            and _export_history_rows_approved(
+                decision_op_packages,
+                operator_format=True,
+                forbidden_decision_id=foreign_decision_id,
+            )
             and type(refusal_decision.get("exporter_operator_packages_count")) is int
             and refusal_decision.get("exporter_operator_packages_count")
             == len(decision_op_packages)
@@ -13056,6 +13348,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             if _nonempty_str(cross_date_to) and cross_date_to == cross_date_to.strip()
             else None
         )
+        home_decision_id = records.get("evidence_decision_id")
         cross_refusal_ok = (
             _nonempty_str(cross_corr_val)
             and cross_corr_val not in write_corr_set
@@ -13092,7 +13385,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and _object_rows(decision_exports)
             and _object_rows(cross_exports)
             and not _payload_tenant_mismatch({"exports": cross_exports}, scope_tenant)
-            and not any(row.get("decision_id") == foreign_decision_id for row in cross_exports)
+            and _export_history_rows_approved(
+                cross_exports,
+                operator_format=False,
+                forbidden_decision_id=foreign_decision_id,
+            )
             and type(cross_proof.get("exporter_exports_count")) is int
             and cross_proof.get("exporter_exports_count")
             == len(cross_exports)
@@ -13102,7 +13399,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and _object_rows(decision_op_packages)
             and _object_rows(cross_op_packages)
             and not _payload_tenant_mismatch({"items": cross_op_packages}, scope_tenant)
-            and not any(row.get("decisionId") == foreign_decision_id for row in cross_op_packages)
+            and _export_history_rows_approved(
+                cross_op_packages,
+                operator_format=True,
+                forbidden_decision_id=foreign_decision_id,
+            )
             and type(cross_proof.get("exporter_operator_packages_count")) is int
             and cross_proof.get("exporter_operator_packages_count")
             == len(cross_op_packages)
@@ -13163,6 +13464,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and not _payload_tenant_mismatch(
                 {"exports": cross_foreign_exports}, scope_foreign_tenant
             )
+            and _export_history_rows_approved(
+                cross_foreign_exports,
+                operator_format=False,
+                forbidden_decision_id=home_decision_id,
+            )
             and type(cross_proof.get("foreign_exports_count")) is int
             and cross_proof.get("foreign_exports_count")
             == len(cross_foreign_exports)
@@ -13172,6 +13478,11 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and _object_rows(cross_foreign_op_packages)
             and not _payload_tenant_mismatch(
                 {"items": cross_foreign_op_packages}, scope_foreign_tenant
+            )
+            and _export_history_rows_approved(
+                cross_foreign_op_packages,
+                operator_format=True,
+                forbidden_decision_id=home_decision_id,
             )
             and type(cross_proof.get("foreign_operator_packages_count")) is int
             and cross_proof.get("foreign_operator_packages_count")

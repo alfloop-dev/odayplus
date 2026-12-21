@@ -1647,3 +1647,149 @@ def test_shared_retained_export_audit_matches_and_single_integrity_vs_outage(
             SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
         ):
             reader.tenant_retained_ledger(observer, correlation_id=record.correlation_id)
+
+
+@pytest.mark.parametrize("decode_fault", ["bad_occurred_at", "bad_metadata_json"])
+def test_reader_single_decode_errors_separate_from_outage(
+    case, tmp_path, monkeypatch, decode_fault
+):
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    _service, delivery, actor, _request, _sink = parts
+    restricted_actor = replace(
+        actor,
+        scope=replace(
+            actor.scope,
+            clearance=DataClassification.HIGHLY_RESTRICTED,
+            store_ids=frozenset({"invisible-other-candidate"}),
+        ),
+    )
+    full_actor = replace(
+        actor, scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    before_restricted = reader.tenant_retained_ledger(
+        restricted_actor, correlation_id=record.correlation_id
+    )
+    if decode_fault == "bad_occurred_at":
+        delivery.engine.execute(
+            "UPDATE durable_audit_events SET occurred_at = ? WHERE event_id = ?",
+            ("not-an-iso-timestamp", record.audit_event_id),
+        )
+    else:
+        delivery.engine.execute(
+            "UPDATE durable_audit_events SET metadata_json = ? WHERE event_id = ?",
+            ("{corrupt-json", record.audit_event_id),
+        )
+    assert (
+        reader.tenant_retained_ledger(restricted_actor, correlation_id=record.correlation_id)
+        == before_restricted
+    )
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+    ):
+        reader.tenant_retained_ledger(full_actor, correlation_id=record.correlation_id)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("db outage")
+
+    monkeypatch.setattr(delivery.audit_log, "get_event", _boom)
+    for observer in (restricted_actor, full_actor):
+        with pytest.raises(
+            SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
+        ):
+            reader.tenant_retained_ledger(observer, correlation_id=record.correlation_id)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["subject_mismatch", "missing_subject", "extra_key", "stripped_boundary"],
+)
+def test_reader_active_identity_boundary_requires_exact_subject_match(
+    case, tmp_path, variant
+):
+    from shared.audit.persistence import attach_retained_evidence_integrity
+
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    _service, delivery, actor, _request, _sink = parts
+    other_full = replace(
+        actor,
+        subject_id="other.full.observer",
+        scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED),
+    )
+    full_actor = replace(
+        actor, scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    restricted_actor = replace(
+        other_full,
+        scope=replace(other_full.scope, store_ids=frozenset({"invisible-other-candidate"})),
+    )
+
+    new_bundle = dict(record.bundle)
+    if variant == "subject_mismatch":
+        new_bundle["identity_boundary"] = {
+            "tenant_id": actor.tenant_id,
+            "subject_id": "conflicting.subject.id",
+        }
+    elif variant == "missing_subject":
+        new_bundle["identity_boundary"] = {"tenant_id": actor.tenant_id}
+    elif variant == "extra_key":
+        new_bundle["identity_boundary"] = {
+            "tenant_id": actor.tenant_id,
+            "subject_id": record.requested_by,
+            "extra": "unexpected",
+        }
+    else:
+        new_bundle.pop("identity_boundary", None)
+
+    delivery.engine.execute(
+        "UPDATE durable_evidence_bundles SET bundle_json = ? WHERE export_id = ?",
+        (json.dumps(new_bundle), record.export_id),
+    )
+    raw_row = delivery.engine.query_one(
+        "SELECT * FROM durable_evidence_bundles WHERE export_id = ?", (record.export_id,)
+    )
+    updated = attach_retained_evidence_integrity(
+        delivery.evidence_store._row_to_record(raw_row),
+        sequence=record.sequence,
+        previous_hash=record.previous_hash,
+    )
+    delivery.engine.execute(
+        "UPDATE durable_evidence_bundles SET record_hash = ?, governance_hash = ? WHERE export_id = ?",
+        (updated.record_hash, updated.governance_hash, record.export_id),
+    )
+    intent = delivery.store.get("audit.retained_evidence_delivery", record.export_id)
+    if isinstance(intent, dict):
+        delivery.store.put(
+            "audit.retained_evidence_delivery",
+            record.export_id,
+            {**intent, "record_hash": updated.record_hash},
+        )
+
+    reloaded = delivery.evidence_store.get(record.export_id)
+    assert reader._classify_record_tenant(reloaded, tenant_id=actor.tenant_id) == (
+        "indeterminate",
+        True,
+    )
+    for observer in (full_actor, other_full):
+        with pytest.raises(
+            SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+        ):
+            reader.tenant_retained_ledger(observer, correlation_id=record.correlation_id)
+
+    restricted_view = reader.tenant_retained_ledger(
+        restricted_actor, correlation_id=record.correlation_id
+    )
+    assert restricted_view["tenant_retained_count"] == 0
+    assert restricted_view["correlation_match_count"] == 0
+
+    if variant == "stripped_boundary":
+        governance(delivery, updated, "purge")
+        purged_own = reader.tenant_retained_ledger(
+            full_actor, correlation_id=record.correlation_id
+        )
+        purged_other = reader.tenant_retained_ledger(
+            other_full, correlation_id=record.correlation_id
+        )
+        assert purged_own["tenant_retained_count"] == 1
+        assert purged_own["correlation_export_ids"] == [record.export_id]
+        assert purged_other["tenant_retained_count"] == 1
+        assert purged_other["correlation_export_ids"] == []
