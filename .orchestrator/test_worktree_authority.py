@@ -2929,7 +2929,7 @@ class SparseDriftRebuildTests(unittest.TestCase):
 
         def recording_run(args, *a, **kw):
             commands.append([str(arg) for arg in args])
-            if isinstance(kw.get("input"), (bytes, str)):
+            if isinstance(kw.get("input"), bytes | str):
                 stdin.append(kw["input"] if isinstance(kw["input"], bytes) else kw["input"].encode())
             return real_run(args, *a, **kw)
 
