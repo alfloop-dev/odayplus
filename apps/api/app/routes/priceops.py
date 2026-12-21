@@ -841,11 +841,12 @@ else:
             request: Request,
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
+            reason = body.reason or "demand and margin simulation"
             return _run(
                 lambda: service.simulate(
                     plan_id,
                     actor=body.actor,
-                    reason=body.reason or "demand and margin simulation",
+                    reason=reason,
                     generated_at=_parse_time(body.occurred_at),
                 ),
                 active_audit_log,
@@ -857,6 +858,7 @@ else:
                 tenant_id=tenant_id(request),
                 idempotency_key=idempotency_key,
                 body=body,
+                transition_reason=reason,
             )
 
         @router.post("/plans/{plan_id}/simulate-scenario", dependencies=[Depends(require_plan_permission(Action.EXECUTE))])
@@ -929,11 +931,12 @@ else:
             request: Request,
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
+            reason = body.reason or "constrained price optimization"
             return _run(
                 lambda: service.optimize(
                     plan_id,
                     actor=body.actor,
-                    reason=body.reason or "constrained price optimization",
+                    reason=reason,
                     optimized_at=_parse_time(body.occurred_at),
                     exploration_gate_id=body.exploration_gate_id,
                     exploration_algorithm=body.exploration_algorithm,
@@ -949,6 +952,7 @@ else:
                 tenant_id=tenant_id(request),
                 idempotency_key=idempotency_key,
                 body=body,
+                transition_reason=reason,
             )
 
         @router.post("/plans/{plan_id}/submit", dependencies=[Depends(require_plan_permission(Action.CREATE))])
@@ -965,11 +969,12 @@ else:
                 tenant=principal.tenant_id,
                 error_prefix="PRICEOPS_SUBMIT",
             )
+            reason = body.reason or "submitted for pilot approval"
             return _run(
                 lambda: service.submit_for_approval(
                     plan_id,
                     actor=body.actor,
-                    reason=body.reason or "submitted for pilot approval",
+                    reason=reason,
                     occurred_at=_parse_time(body.occurred_at),
                     correlation_id=request.state.correlation_id,
                     expected_status_history_count=body.expected_status_history_count,
@@ -983,6 +988,7 @@ else:
                 tenant_id=tenant_id(request),
                 idempotency_key=idempotency_key,
                 body=body,
+                transition_reason=reason,
             )
 
         @router.post("/plans/{plan_id}/approve", dependencies=[Depends(require_plan_permission(Action.APPROVE))])
@@ -993,11 +999,12 @@ else:
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> dict[str, Any]:
             require_independent_approval(plan_id, body.decision, request)
+            reason = body.reason
             return _run(
                 lambda: service.approve(
                     plan_id,
                     actor_id=body.actor_id,
-                    reason=body.reason,
+                    reason=reason,
                     decision=body.decision,
                     approved_at=_parse_time(body.approved_at),
                 ),
@@ -1010,6 +1017,7 @@ else:
                 tenant_id=tenant_id(request),
                 idempotency_key=idempotency_key,
                 body=body,
+                transition_reason=reason,
             )
 
         def activation_handoff(result: Any, request: Request) -> dict[str, Any]:
@@ -1575,6 +1583,7 @@ else:
         command_store: TenantScopedCommandReceiptStore | None = None,
         tenant_id: str | None = None,
         idempotency_key: str | None = None,
+        transition_reason: str | None = None,
         body: Any = None,
         result_projection: Any = None,
     ) -> dict[str, Any]:
@@ -1691,16 +1700,16 @@ else:
             payload = result.to_dict()
             if result_projection is not None:
                 payload.update(result_projection(result))
-            submission_metadata = {}
-            if event_type == "priceops.submitted.v1":
-                submission_metadata["reason"] = payload["status_history"][-1]["reason"]
+            # Activation owns its reason in the service. Use the exact transition
+            # returned by this command, never a later read of the mutable plan.
+            reason = result.plan.status_history[-1].reason if activation else transition_reason
             audit_event = _record_audit(
                 audit_log,
                 request,
                 event_type,
                 audit_action,
                 f"priceops/plans/{plan_id}",
-                {"plan_id": plan_id, **submission_metadata, **{
+                {"plan_id": plan_id, **{
                     key: payload.get("solver_metadata", {})[key]
                     for key in ("gate_id", "decision_policy_version_id", "exploration_decision_ids", "exploration_budget_consumed")
                     if key in payload.get("solver_metadata", {})
@@ -1709,7 +1718,7 @@ else:
                         "decision_id", "scenario_id", "selected_scenario_id",
                         "reason", "policy_version", "solver_version",
                     ) if key in payload
-                }},
+                }, **({"reason": reason} if reason is not None else {})},
             )
             payload["audit_event_id"] = audit_event.event_id
             payload["correlation_id"] = request.state.correlation_id

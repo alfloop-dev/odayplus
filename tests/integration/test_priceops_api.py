@@ -6,6 +6,16 @@ from fastapi.testclient import TestClient
 from apps.api.oday_api.main import create_app
 from shared.auth import Role
 from tests.integration._authz import auth_headers
+from tests.integration.test_priceops_activation_feature_flag import (
+    context,
+    enable_with_two_verified_admins,
+)
+from tests.integration.test_priceops_activation_feature_flag import (
+    headers as actor_headers,
+)
+from tests.integration.test_priceops_command_authority import proposal
+
+activation_context = context
 
 PRICEOPS_HEADERS = {**auth_headers(Role.PRICING_MANAGER), "x-tenant-id": "oday-tw"}
 
@@ -127,3 +137,37 @@ def test_priceops_runtime_error_does_not_leak_raw_message(monkeypatch) -> None:
     assert "secret_internal_pricing_cluster_leak" not in response.text
     assert correlation_id in response.text
     assert "PriceOps plan transition failed" in response.json()["detail"]
+
+
+def test_transition_audit_matches_durable_history_on_replay(activation_context) -> None:
+    case = activation_context
+    enable_with_two_verified_admins(case)
+    plan_id = "audit-reasons"
+    created = case.client.post("/priceops/plans", json=proposal(plan_id))
+    assert created.status_code == 201, created.text
+    for operation, body in (
+        ("simulate", {}),
+        ("optimize", {"reason": "constrain price change"}),
+        ("submit", {}),
+        ("approve", {"actor_id": "reviewer", "reason": "reviewed pilot limits"}),
+        ("activate", {"executor": "pricer"}),
+    ):
+        path = f"/priceops/plans/{plan_id}/{operation}"
+        headers = actor_headers("reviewer" if operation == "approve" else "pricer")
+        headers["Idempotency-Key"] = f"audit-{operation}"
+        headers["x-correlation-id"] = f"corr-{operation}"
+        first = case.client.post(path, headers=headers, json=body)
+        assert first.status_code == 200, first.text
+        payload = first.json()
+        history = case.repository.get_plan(plan_id).status_history
+        before = [e for e in case.audit.list_events() if e.event_type.startswith("priceops.")]
+        replay = case.client.post(path, headers=headers, json=body)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["idempotent_replay"] is True
+        assert replay.json()["audit_event_id"] == payload["audit_event_id"]
+        assert case.repository.get_plan(plan_id).status_history == history
+        assert [e for e in case.audit.list_events() if e.event_type.startswith("priceops.")] == before
+        (event,) = (item for item in before if item.event_id == payload["audit_event_id"])
+        assert event.correlation_id == payload["correlation_id"] == f"corr-{operation}"
+        assert event.metadata["reason"] == history[-1].reason
+        assert history[-1].reason
