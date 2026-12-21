@@ -28,7 +28,8 @@ CANONICAL_SOURCE_CONTRACT = f"model_ready.candidate_site_view@{CANONICAL_INVENTO
 MATURITY_90D_DEFINITION = (
     "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL "
     "AND realized_90d_net_revenue >= 0; effective_90d_days = "
-    "min(available 90d_days, store_age_days, UTC observed_at date - opened_on calendar date); "
+    "min(available 90d_days, m6_days, m12_days, store_age_days, "
+    "UTC observed_at date - opened_on calendar date); "
     "at least one age/window bound is required; invalid supplied bounds or dates reject maturity"
 )
 
@@ -1213,7 +1214,10 @@ def evaluate_sitescore_opening_outcome_benchmark(
         if ref_date is None:
             return None
         bounds: list[int] = []
-        for field_name in (key, "store_age_days"):
+        # A complete longer-horizon window also supplies observation evidence
+        # for 90d. Any shorter supplied window must still cap that evidence.
+        window_fields = ("90d_days", "m6_days", "m12_days") if key == "90d_days" else (key,)
+        for field_name in (*window_fields, "store_age_days"):
             value = r.get(field_name)
             if value is not None:
                 if not isinstance(value, (int, float)) or not _is_finite_float(value):

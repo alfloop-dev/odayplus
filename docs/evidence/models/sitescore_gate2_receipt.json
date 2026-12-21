@@ -1,6 +1,6 @@
 {
   "artifact_hashes": {
-    "handback_hash": "e8e4c32406839fafdf0680ed71cd33792c5c02b1c046b146700168be9b6d3595",
+    "handback_hash": "f623b555b211d9fe6c9bc8e2e08acc1205dacba58690eb8db3ff2d8cd2705445",
     "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
     "prediction_receipt_hash": "UNVERIFIED"
   },
@@ -71,7 +71,7 @@
         "matched_prediction_count": 0,
         "mature_count": 0,
         "mature_population_digest": "UNAVAILABLE",
-        "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0",
+        "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0; effective_90d_days = min(available 90d_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one age/window bound is required; invalid supplied bounds or dates reject maturity",
         "note": "Store age (store_age_days) and 90-day discovery inventory are preconditions/discovery only; they are not M6/M12 outcome evidence. ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001 must supply realized_180d_net_revenue and realized_365d_net_revenue.",
         "observed_count": 0,
         "owner": "Human/Ops",
@@ -86,6 +86,11 @@
           "artifact_lineage_id",
           "evidence_owner",
           "source_freshness_timestamp",
+          "maturity_definition",
+          "opened_on",
+          "store_age_days",
+          "90d_days",
+          "realized_90d_net_revenue",
           "m6_maturity_definition",
           "m12_maturity_definition",
           "realized_180d_net_revenue",
@@ -125,7 +130,7 @@
       },
       "prediction_source_task_id": "ODP-PLAN-SITESCORE-PREDICTION-SOURCE-001",
       "provenance": "no_source",
-      "realized_revenue_sum": 0,
+      "realized_revenue_sum": 0.0,
       "reason_code": "NO_SOURCE_INVENTORY",
       "reasons": [
         "No database connection or candidate site records were provided"
@@ -157,7 +162,7 @@
     "prediction_receipt_hash": "UNVERIFIED",
     "prediction_source_verified": false,
     "provenance": "no_source",
-    "realized_revenue_sum": 0,
+    "realized_revenue_sum": 0.0,
     "reason_code": "NO_SOURCE_INVENTORY",
     "segment_metrics": [],
     "status": "GOVERNED_DISABLED",
@@ -209,7 +214,7 @@
       "matched_prediction_count": 0,
       "mature_count": 0,
       "mature_population_digest": "UNAVAILABLE",
-      "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0",
+      "maturity_definition": "effective_90d_days >= 90 AND realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0; effective_90d_days = min(available 90d_days, m6_days, m12_days, store_age_days, UTC observed_at date - opened_on calendar date); at least one age/window bound is required; invalid supplied bounds or dates reject maturity",
       "note": "Store age (store_age_days) and 90-day discovery inventory are preconditions/discovery only; they are not M6/M12 outcome evidence. ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001 must supply realized_180d_net_revenue and realized_365d_net_revenue.",
       "observed_count": 0,
       "owner": "Human/Ops",
@@ -224,6 +229,11 @@
         "artifact_lineage_id",
         "evidence_owner",
         "source_freshness_timestamp",
+        "maturity_definition",
+        "opened_on",
+        "store_age_days",
+        "90d_days",
+        "realized_90d_net_revenue",
         "m6_maturity_definition",
         "m12_maturity_definition",
         "realized_180d_net_revenue",
@@ -263,7 +273,7 @@
     },
     "prediction_source_task_id": "ODP-PLAN-SITESCORE-PREDICTION-SOURCE-001",
     "provenance": "no_source",
-    "realized_revenue_sum": 0,
+    "realized_revenue_sum": 0.0,
     "reason_code": "NO_SOURCE_INVENTORY",
     "reasons": [
       "No database connection or candidate site records were provided"
@@ -271,8 +281,8 @@
     "unmatched_mean_y": 0.0
   },
   "integrity": {
-    "content_sha256": "f557abb7e6058d6716d6636c17d2b2c9011ddec7f4c5392c3e2babdae73fed43",
-    "handback_hash": "e8e4c32406839fafdf0680ed71cd33792c5c02b1c046b146700168be9b6d3595",
+    "content_sha256": "6533fc5b18dccefff41b8fb0ce30fd3cab6dae910c813669f9b3b0d2a71023a2",
+    "handback_hash": "f623b555b211d9fe6c9bc8e2e08acc1205dacba58690eb8db3ff2d8cd2705445",
     "model_card_hash": "4863bb960abfed7249a64daccf22baa5afa6a85d58a12aa6816fb701abaa10c4",
     "prediction_receipt_hash": "UNVERIFIED"
   },

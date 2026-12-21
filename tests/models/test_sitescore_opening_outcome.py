@@ -305,6 +305,9 @@ def test_sitescore_model_card_generation():
         ({"opened_on": "2026-09-14"}, 1),  # exactly 90 days
         ({"store_age_days": 89}, 0),
         ({"store_age_days": 90}, 1),
+        ({"m6_days": 180, "m12_days": 365}, 1),
+        ({"m6_days": 89, "store_age_days": 400}, 0),
+        ({"m12_days": 89, "opened_on": "2025-01-01"}, 0),
         ({"90d_days": 89, "store_age_days": 400}, 0),
         ({"90d_days": 90, "store_age_days": 400}, 1),
         ({"90d_days": 400, "opened_on": "2026-09-15", "store_age_days": 400}, 0),
@@ -325,7 +328,7 @@ def test_90d_maturity_uses_age_and_complete_window_before_all_aggregates(monkeyp
     _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
     records = [dict(
         is_training_eligible=True, realized_90d_net_revenue=0, predicted_revenue=0,
-        p10=0, p90=0, m6_days=400, m12_days=400,
+        p10=0, p90=0,
         realized_180d_net_revenue=0, realized_365d_net_revenue=0, **evidence,
     )]
     result = run_benchmark_from_inventory(records=records, observed_at=observed)
@@ -479,6 +482,52 @@ def test_cli_inventory_runner_and_evidence_doc(tmp_path):
     assert "Gate 2 Receipt: SiteScore Opening Outcome Calibration Benchmark" in content
     assert "REJECTED_GOVERNED_DISABLED" in content
     assert "NO_SOURCE_INVENTORY" in content
+
+
+def test_inventory_db_rows_apply_same_fixed_90d_maturity(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import psycopg
+
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value.fetchall.return_value = [
+        ("young", "young", "STANDARD", "2026-09-15", True, 0, None, None, 400,
+         None, None, "90d", 0, 0, 0, 0, None, None),
+        ("mature", "mature", "STANDARD", "2026-09-14", True, 0, None, None, 400,
+         None, None, "90d", 0, 0, 0, 0, None, None),
+    ]
+    monkeypatch.setattr(psycopg, "connect", lambda _: connection)
+    result = run_benchmark_from_inventory(
+        db_url="postgresql://mock", observed_at="2026-12-13T00:00:00Z",
+    )
+    assert result.provenance == "pg16_query"
+    assert result.observed_count == 2
+    assert result.mature_label_count == 1
+    assert result.observed_at == "2026-12-13T00:00:00Z"
+    assert result.realized_revenue_sum == 0
+
+
+def test_inventory_cli_preserves_explicit_observation_date(tmp_path, monkeypatch):
+    from product_ops.modeling.sitescore_outcome_benchmark import main
+
+    for key in ("ODAY_DATABASE_URL", "ODP_DATABASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    observed = "2026-12-13T00:00:00Z"
+    receipt_path = tmp_path / "receipt.json"
+    card_path = tmp_path / "card.json"
+    assert main([
+        "--observed-at", observed, "--output-receipt", str(receipt_path),
+        "--output-model-card", str(card_path), "--output-evidence", str(tmp_path / "evidence.md"),
+    ]) == 0
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["observed_at"] == observed
+    assert receipt["benchmark_summary"]["observed_at"] == observed
+    assert receipt["is_governed_disabled"] is True
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    verification = verify_sitescore_gate2_receipt(
+        receipt, model_card_artifact=json.loads(card_path.read_text()), dataset_manifest=[],
+    )
+    assert verification.is_valid, verification.errors
 
 
 def test_sitescore_opening_outcome_db_unreachable_fails_closed():
@@ -1276,6 +1325,17 @@ def test_sitescore_committed_evidence_files_round_trip_verification_b2(monkeypat
     mc_hash = compute_model_card_sha256(model_card)
     assert receipt["artifact_hashes"]["model_card_hash"] == mc_hash
     assert receipt["integrity"]["model_card_hash"] == mc_hash
+
+    from pathlib import Path
+    handback_path = Path(__file__).resolve().parents[2] / "docs/evidence/models/sitescore/human-data-gate/DATA_HANDBACK.json"
+    handback = json.loads(handback_path.read_text(encoding="utf-8"))
+    assert handback["current_status"]["handback_hash"] == receipt["artifact_hashes"]["handback_hash"]
+    assert handback["current_status"]["model_card_hash"] == mc_hash
+    assert handback["current_status"]["reason_code"] == receipt["handback"]["reason_code"]
+    assert handback["discovery_contract"]["maturity_definition"] == receipt["handback"]["outcome_backfill_contract"]["maturity_definition"]
+    assert receipt["observed_at"] == "2026-08-31T16:06:05.300715Z"  # no new data observation
+    assert receipt["provenance"] == "no_source"
+    assert receipt["is_governed_disabled"] is True
 
     _freeze_verifier_clock(monkeypatch, _committed_receipt_observed_at(receipt) + timedelta(days=1))
     verif = verify_sitescore_gate2_receipt(receipt, model_card_artifact=model_card)
