@@ -4099,23 +4099,24 @@ class SparseDriftRebuildTests(unittest.TestCase):
     def test_supervisor_stopped_once_git_registered_the_new_checkout_recovers_next_round(self) -> None:
         if threading.current_thread() is not threading.main_thread():
             self.skipTest("signal handlers belong to the main thread")
-        real_add, real_identity = worker_workspace._run_git_letting_it_undo, worker_workspace._registration_identity
+        real_add, real_identity = worker_workspace._run_git_letting_it_undo, worker_workspace._NewRegistration.identity_refusal
 
         def stopped_when_git_returned(command, cwd):
             done = real_add(command, cwd)
             os.kill(os.getpid(), signal.SIGTERM)  # the handler raises before the identity is taken
             return done
 
-        def stopped_while_reading_the_identity(path):
+        def stopped_while_reading_the_identity(registration):
             os.kill(os.getpid(), signal.SIGTERM)
-            return real_identity(path)
+            return real_identity(registration)
 
         windows = {
             "git returned": mock.patch.object(
                 worker_workspace, "_run_git_letting_it_undo", side_effect=stopped_when_git_returned
             ),
             "identity being read": mock.patch.object(
-                worker_workspace, "_registration_identity", side_effect=stopped_while_reading_the_identity
+                worker_workspace._NewRegistration, "identity_refusal", autospec=True,
+                side_effect=stopped_while_reading_the_identity,
             ),
         }
         for window, patcher in windows.items():
@@ -4149,13 +4150,16 @@ class SparseDriftRebuildTests(unittest.TestCase):
     def test_registration_locked_by_another_attempt_is_never_taken_for_this_one(self) -> None:
         path = Path(self.tmp.name) / "worktrees" / "pantheon" / "new-003"
         self._git(self.checkout, "worktree", "add", "--lock", "--reason", "orchestrator-creating-1-other", str(path), "-b", "task/NEW-003", self.base)
-        records = worker_workspace._git_worktree_records(self.checkout)
+        mine = worker_workspace._NewRegistration(self.checkout, path)
+        self.assertIn("held by something this attempt did not create", mine.identity_refusal() or "")
         self.assertIn(
             "held by something this attempt did not create",
-            worker_workspace._discard_new_worktree(self.checkout, path, worker_workspace._NewRegistration()) or "",
+            worker_workspace._discard_new_worktree(self.checkout, path, mine) or "",
         )
-        self.assertFalse(worker_workspace._NewRegistration().holds(self.checkout, path, records))
+        self.assertIn("held by something this attempt did not create", mine.discard() or "")
+        self.assertIsNone(mine.release())
         self.assertEqual(self._registrations("task/NEW-003"), [str(path)])
+        self.assertEqual(self._locks()[str(path)], "orchestrator-creating-1-other")
 
     def _scripted_git(self, script):
         """Every Git command runs, except that ``script(args)`` may answer one in its place."""

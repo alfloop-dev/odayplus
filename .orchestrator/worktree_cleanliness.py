@@ -430,7 +430,9 @@ def _stat_matches_index(metadata: os.stat_result, mode: str, recorded: dict[str,
     """Whether ``lstat`` alone proves this working file is what the index recorded.
 
     A racily clean entry (written no earlier than the index itself) is never
-    proven here: Git would have to hash it, and that is a content read.
+    proven here: Git would have to hash it, and that is a content read.  Nor
+    is an entry recorded without nanoseconds: whole seconds cannot exclude a
+    same-size change within the second the entry was recorded in.
     """
     if mode == "120000":
         kind_ok = stat.S_ISLNK(metadata.st_mode)
@@ -441,8 +443,9 @@ def _stat_matches_index(metadata: os.stat_result, mode: str, recorded: dict[str,
     for key, value in (("mtime", metadata.st_mtime_ns), ("ctime", metadata.st_ctime_ns)):
         if recorded[key] != (value // 1_000_000_000) % _U32:
             return False
-        # An index written without nanoseconds records 0 for all of them.
-        if recorded[f"{key}_ns"] and recorded[f"{key}_ns"] != value % 1_000_000_000:
+        # An index written without nanoseconds records 0 for all of them; so
+        # does a file stamped at exactly a whole second, refused alike.
+        if not recorded[f"{key}_ns"] or recorded[f"{key}_ns"] != value % 1_000_000_000:
             return False
     if (
         recorded["size"] != metadata.st_size % _U32
@@ -586,12 +589,14 @@ def _ignored_untracked_entries(
             why = why or _rule_file_refusal(root.resolve() / rules, protected_name)
             if why:
                 return f"rebuild_refused: ignore rules {rules} may not be read: {why}", {}
+        # ``./`` keeps each name the literal path judged above: Git reads a
+        # leading ``:`` as pathspec magic naming some other path and rules.
         proc = _git_metadata_input(
-            root, b"\0".join(os.fsencode(name) for name in level) + b"\0", excludes_file
+            root, b"\0".join(os.fsencode(f"./{name}") for name in level) + b"\0", excludes_file
         )
         if proc is None or proc.returncode not in {0, 1}:
             return "rebuild_refused: unreadable_metadata: ignore rules", {}
-        ignored = {os.fsdecode(name) for name in proc.stdout.split(b"\0") if name}
+        ignored = {os.fsdecode(name).removeprefix("./") for name in proc.stdout.split(b"\0") if name}
         remaining = []
         for path in pending:
             entry = "/".join(path.split("/")[:depth])
@@ -1376,28 +1381,30 @@ def plan_protected_execution(
         except (OSError, RuntimeError):
             raise ProtectedExecutionUnavailable(f"alias root {item} cannot be resolved") from None
     roots: list[Path] = [workspace]
-    vacated: list[Path] = []
-    for root in [*_registered_worktrees(workspace), *aliases]:
+    recorded: set[Path] = {workspace.parent}
+    registered = _registered_worktrees(workspace)
+    for root in [*registered, *aliases]:
         try:
             resolved = Path(root).resolve()
         except (OSError, RuntimeError):
             raise ProtectedExecutionUnavailable(f"registered root {root} cannot be resolved") from None
+        if root in registered:
+            recorded.add(resolved.parent)
         if resolved not in roots and resolved.is_dir():
             roots.append(resolved)
-        elif not os.path.lexists(resolved):
-            vacated.append(resolved)
 
     common_dir = _git_metadata_path(workspace, "rev-parse", "--git-common-dir")
     if common_dir is None:
         raise ProtectedExecutionUnavailable("workspace Git common directory cannot be resolved")
-    if vacated:
-        # A checkout renamed before Git rewrote its record (a stopped ``git
-        # worktree move``) is listed only where it was.  Its own link file
-        # still leads into this repository, so it is found beside the place it
-        # left, or beside this workspace, and covered like any other checkout.
-        for found in _relocated_checkouts({workspace.parent, *(path.parent for path in vacated)}, common_dir):
-            if found not in roots:
-                roots.append(found)
+    # A recorded path says where Git last put a checkout, not that it is still
+    # there: a stopped ``git worktree move`` renames the checkout before Git
+    # rewrites its record, and another directory may take the old path.  So
+    # every checkout is also found by its own link file into this repository,
+    # beside each recorded place and this workspace, whether or not the old
+    # path is free; a link that cannot be read refuses the launch.
+    for found in _relocated_checkouts(recorded, common_dir):
+        if found not in roots:
+            roots.append(found)
     required = (workspace, *aliases)
     if runner_root is not None:
         try:

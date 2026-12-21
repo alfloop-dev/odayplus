@@ -562,13 +562,21 @@ def _plan_worker_worktree_creation(
     protected_paths: Iterable[str] = (),
     frozen_base: str | None = None,
     expected_head: str | None = None,
+    reclaimable: frozenset[Path] = frozenset(),
 ) -> _WorktreeCreationPlan:
     """Judge one task checkout's creation without creating anything.
 
     ``expected_head`` is the exact commit the existing local ``branch`` must
     hold (a rebuild's): the branch tip at this moment is no substitute.
+    ``reclaimable`` names registrations the lease removes first
+    (``_abandoned_creations``); they are judged as already gone.
     """
-    if path.exists():
+    try:
+        gone = {Path(item).resolve() for item in reclaimable}
+        reclaimed = path.resolve() in gone
+    except (OSError, RuntimeError):
+        return _WorktreeCreationPlan(f"Worker worktree path cannot be resolved: {path}")
+    if path.exists() and not reclaimed:
         if not path.is_dir():
             return _WorktreeCreationPlan(f"Worker worktree path already exists and is not empty: {path}")
         if any(path.iterdir()) and (
@@ -612,6 +620,8 @@ def _plan_worker_worktree_creation(
         return _WorktreeCreationPlan(f"Refusing worker worktree {path}: the registered worktrees cannot be read")
     for record in records:
         registered = record.get("worktree")
+        if registered and Path(registered).resolve() in gone:
+            continue
         if registered and (_worktree_record_branch(record) == branch or Path(registered).resolve() == path.resolve()):
             return _WorktreeCreationPlan(
                 f"Worker worktree {path} for {branch} is still registered at {registered}"
@@ -640,47 +650,124 @@ def _worktree_registered_at(repo_root: Path, path: Path) -> bool:
         return True
 
 
-def _registration_identity(path: Path) -> tuple[object, ...] | None:
-    """Which registration holds ``path``: its Git record and both link files, as made.
+#: The lock reason ``_create_worker_worktree`` gives the registration it makes, and nothing else does.
+_CREATION_NONCE = re.compile(r"orchestrator-creating-(?P<pid>[0-9]+)-[0-9a-f]{32}")
 
-    Git writes ``.git`` and the record's ``gitdir`` once, when it adds the
-    checkout, so another registration at the same path never matches.
+#: Nonces of this process's creations whose lease is neither recorded nor abandoned yet.
+_CREATIONS_IN_FLIGHT: set[str] = set()
+
+
+def _record_at(records: list[dict[str, str]], path: Path) -> dict[str, str] | None:
+    """Git's one record of a checkout at ``path``, or None."""
+    try:
+        place = path.resolve()
+        return next(
+            (record for record in records if record.get("worktree") and Path(record["worktree"]).resolve() == place),
+            None,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _linked_registration(path: Path) -> Path | None:
+    """The registration directory the checkout at ``path`` links to, when it links back; else None.
+
+    ``.git`` is a regular file naming the registration, whose ``gitdir`` names
+    this very ``.git``.  Only these two link files are read.
     """
     link = path / ".git"
     try:
-        kind, _, record = link.read_text(encoding="utf-8").strip().partition(": ")
-        if kind != "gitdir" or link.is_symlink():
+        if not stat.S_ISREG(link.lstat().st_mode):
             return None
-        files = [entry.lstat() for entry in (link, Path(record) / "gitdir")]
-    except (OSError, ValueError):
+        kind, _, admin = link.read_text(encoding="utf-8").strip().partition(": ")
+        if kind != "gitdir" or not admin:
+            return None
+        registration = Path(admin)
+        back = Path((registration / "gitdir").read_text(encoding="utf-8").strip())
+        return registration if back.resolve() == link.resolve() else None
+    except (OSError, RuntimeError, ValueError):
         return None
-    return (record, *((item.st_dev, item.st_ino, item.st_ctime_ns) for item in files))
 
 
 class _NewRegistration:
-    """The registration one ``_create_worker_worktree`` call makes, known before Git makes it.
+    """The registration one ``_create_worker_worktree`` call makes, named before Git is asked to make it.
 
-    Git writes the lock reason (``nonce``) into the record right after creating
-    it, before the checkout's own link file, and keeps it until this call
-    takes the record's identity (``made``) and unlocks it.  Whenever a stop
-    lands, one of the two names the registration as this call's.
+    Git records ``nonce`` as the registration's lock reason in the same step
+    that makes it, and the lock stays until the lease handing the checkout out
+    is recorded (``release``).  Until then the registration at ``path`` is
+    this attempt's exactly while Git's record of it carries ``nonce``; nothing
+    else is ever taken for it, and ``discard`` removes nothing else.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, repo_root: Path, path: Path) -> None:
+        self.repo_root, self.path = repo_root, path
         self.nonce = f"orchestrator-creating-{os.getpid()}-{secrets.token_hex(16)}"
-        self.made: tuple[object, ...] | None = None
+        _CREATIONS_IN_FLIGHT.add(self.nonce)
 
-    def holds(self, repo_root: Path, path: Path, records: list[dict[str, str]]) -> bool:
-        if self.made is not None:
-            return _registration_identity(path) == self.made
+    def _locked_here(self) -> bool | None:
+        """Whether Git's record at ``path`` still carries this nonce; None when the records cannot be read."""
+        records = _known_worktree_records(self.repo_root)
+        if records is None:
+            return None
+        record = _record_at(records, self.path)
+        return record is not None and record.get("locked") == self.nonce
+
+    def _links_here(self) -> bool:
+        """Whether the directory at ``path`` is the checkout of the registration locked with this nonce."""
+        registration = _linked_registration(self.path)
         try:
-            return any(
-                record.get("locked") == self.nonce and Path(record["worktree"]).resolve() == path.resolve()
-                for record in records
-                if record.get("worktree")
-            )
-        except (OSError, RuntimeError):
+            return registration is not None and (registration / "locked").read_text(encoding="utf-8").strip() == self.nonce
+        except (OSError, ValueError):
             return False
+
+    def identity_refusal(self) -> str | None:
+        """Why the checkout at ``path`` is not the registration Git made locked with this nonce."""
+        held = self._locked_here()
+        if held is None:
+            return "the registered worktrees cannot be read"
+        if not held or not self._links_here():
+            return f"{self.path} is held by something this attempt did not create, left untouched"
+        return None
+
+    def discard(self) -> str | None:
+        """Remove the registration while Git's record still carries this nonce; why something is left.
+
+        Anything else at ``path`` belongs to whoever put it there and is left untouched.
+        """
+        try:
+            if not os.path.lexists(self.path) and not _worktree_registered_at(self.repo_root, self.path):
+                return None
+            held = self._locked_here()
+            if held is None:
+                return "the registered worktrees cannot be read; anything at the path is left untouched"
+            if not held or (os.path.lexists(self.path) and not self._links_here()):
+                return f"{self.path} is held by something this attempt did not create, left untouched"
+            # Twice forced: Git removes a locked registration no other way.
+            proc = subprocess.run(
+                ["git", "worktree", "remove", "--force", "--force", str(self.path)],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if not _worktree_registered_at(self.repo_root, self.path) and not os.path.lexists(self.path):
+                return None
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            return detail[0] if detail else "registration or files remain"
+        except OSError as error:
+            return f"{type(error).__name__}: {error}"
+        finally:
+            _CREATIONS_IN_FLIGHT.discard(self.nonce)
+
+    def release(self) -> str | None:
+        """Unlock the registration once its lease is recorded; why it is still locked."""
+        try:
+            if not self._locked_here():
+                return None
+            _git_output(self.repo_root, "worktree", "unlock", str(self.path))
+            return None if self._locked_here() is False else f"{self.path} could not be unlocked"
+        finally:
+            _CREATIONS_IN_FLIGHT.discard(self.nonce)
 
 
 def _run_git_letting_it_undo(command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -706,32 +793,12 @@ def _run_git_letting_it_undo(command: list[str], cwd: Path) -> subprocess.Comple
 
 
 def _discard_new_worktree(repo_root: Path, path: Path, mine: _NewRegistration | None) -> str | None:
-    """Remove the checkout this attempt registered (``mine``); why something is still there.
-
-    Anything else at ``path`` belongs to whoever put it there and is left untouched.
-    """
+    """Remove the checkout this attempt registered (``mine``); why something is still at ``path``."""
+    if mine is not None:
+        return mine.discard()
     if not os.path.lexists(path) and not _worktree_registered_at(repo_root, path):
         return None
-    records = _known_worktree_records(repo_root)
-    if records is None:
-        return "the registered worktrees cannot be read; anything at the path is left untouched"
-    if mine is None or not mine.holds(repo_root, path, records):
-        return f"{path} is held by something this attempt did not create, left untouched"
-    try:
-        # Twice forced: a registration still locked with this attempt's own nonce goes too.
-        proc = subprocess.run(
-            ["git", "worktree", "remove", "--force", "--force", str(path)],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as error:
-        return f"{type(error).__name__}: {error}"
-    if not _worktree_registered_at(repo_root, path) and not os.path.lexists(path):
-        return None
-    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-    return detail[0] if detail else "registration or files remain"
+    return f"{path} is held by something this attempt did not create, left untouched"
 
 
 @_entrypoint
@@ -752,10 +819,14 @@ def _create_worker_worktree(
     to ``git clone``: a clone has its own common-dir and turns one registry
     repository into a second, competing source authority.
 
-    ``registered`` receives what names the registration this call makes
-    before Git is even asked to make it, so whatever becomes of the call
-    afterwards -- a supervisor stop included -- the caller can tell it apart.
-    ``expected_head`` pins an existing branch to that exact commit.
+    Git makes the registration locked with a nonce named before it is asked
+    (``_NewRegistration``).  From Git's answer on, whatever stops this call --
+    a refusal, an error, a supervisor stop -- removes the registration only
+    while it still carries that nonce, and a stop is raised again.  A caller
+    passing ``registered`` receives the registration still locked and
+    releases it once it has recorded the lease (or discards it); otherwise it
+    is released here.  ``expected_head`` pins an existing branch to that
+    exact commit.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     plan = _plan_worker_worktree_creation(
@@ -770,13 +841,13 @@ def _create_worker_worktree(
     if plan.refusal:
         return False, plan.refusal
     expected_sha, protected = plan.expected_sha, plan.protected
-    mine = _NewRegistration()
+    mine = _NewRegistration(repo_root, path)
     if registered is not None:
         registered.append(mine)
 
     def _abandon(reason: str) -> tuple[bool, str]:
         # Nothing here is anyone's work yet: no lease has handed it out.
-        leftover = _discard_new_worktree(repo_root, path, mine)
+        leftover = mine.discard()
         left = f"; the new registration could not be removed: {leftover}" if leftover else ""
         return False, f"Refusing worker worktree {path} for {branch}: {reason}{left}"
 
@@ -786,17 +857,12 @@ def _create_worker_worktree(
         if proc.returncode != 0:
             # Git removes a registration it failed to finish on its way out.
             details = (proc.stderr or proc.stdout or "").strip()
-            return False, f"Failed to create worker worktree {path} for {branch}: {details}"
-        mine.made = _registration_identity(path)
-        if mine.made is None:
-            return _abandon("the new registration's link files cannot be read")
-        unlocked = _git_output(repo_root, "worktree", "unlock", str(path))[0]
-        records = _known_worktree_records(repo_root)
-        if unlocked != 0 or records is None or any(
-            "locked" in record and Path(record.get("worktree") or "/").resolve() == path.resolve() for record in records
-        ):
-            return _abandon("the new registration could not be unlocked")
-
+            leftover = mine.discard()
+            left = f"; {leftover}" if leftover else ""
+            return False, f"Failed to create worker worktree {path} for {branch}: {details}{left}"
+        refusal = mine.identity_refusal()
+        if refusal:
+            return _abandon(refusal)
         ref_rc, attached = _git_output(path, "symbolic-ref", "--quiet", "HEAD")
         if ref_rc != 0 or attached != f"refs/heads/{branch}":
             return _abandon(f"created HEAD is not attached to {branch}")
@@ -826,16 +892,152 @@ def _create_worker_worktree(
             return _abandon(f"materialization failed: {details}")
         ref_rc, attached = _git_output(path, "symbolic-ref", "--quiet", "HEAD")
         if ref_rc != 0 or attached != f"refs/heads/{branch}" or _git_commit_oid(path, "HEAD") != created_sha:
-            return False, f"Worker worktree {path} HEAD drifted from {created_sha} during materialization"
+            return _abandon(f"HEAD drifted from {created_sha} during materialization")
         body_refusal = protected_body_checkout_refusal(
             path, require_sparse=True, frozen_paths=protected if frozen_base else ()
         )
-    except OSError as error:
-        return _abandon(f"{type(error).__name__}: {error}")
-    if body_refusal:
-        # Left in place, unread: every later lease refuses it the same way.
-        return False, f"Refusing worker worktree {path} for {branch}: protected_metadata_refused: {body_refusal}"
+        if body_refusal:
+            # Left in place, unread and unlocked: every later lease refuses it the same way.
+            mine.release()
+            return False, f"Refusing worker worktree {path} for {branch}: protected_metadata_refused: {body_refusal}"
+        if registered is None:
+            unlocked = mine.release()
+            if unlocked:
+                return _abandon(unlocked)
+    except BaseException as failure:
+        leftover = "it could not be judged"
+        with contextlib.suppress(Exception):
+            leftover = mine.discard()
+        if not isinstance(failure, Exception):
+            raise
+        left = f"; the new registration could not be removed: {leftover}" if leftover else ""
+        return False, f"Refusing worker worktree {path} for {branch}: {type(failure).__name__}: {failure}{left}"
     return True, None
+
+
+def _creator_running(nonce: str, pid: int) -> bool:
+    """Whether the creation that locked a registration with ``nonce`` may still be under way."""
+    if nonce in _CREATIONS_IN_FLIGHT:
+        return True
+    if pid == os.getpid():
+        return False  # this process, and none of its creations holds it
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # alive under another user, or unanswerable
+    return True
+
+
+def _abandoned_creation_refusal(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    target: WorkerLeaseTarget,
+    record: dict[str, str],
+    tip: str | None,
+) -> str | None:
+    """Why the registration ``record``, locked by a creation nonce, is not provably abandoned.
+
+    Abandoned means nothing of it can be anybody's: the creation that locked
+    it is no longer running, no active worker or other task's lease holds it,
+    Git never materialized it (no index, nothing beside its link file) and it
+    is attached to the task branch at exactly ``tip``.  Metadata only.
+    """
+    path, nonce = Path(record["worktree"]), record["locked"]
+    match = _CREATION_NONCE.fullmatch(nonce)
+    if match is None:
+        return "it is not locked by a creation"
+    if _creator_running(nonce, int(match["pid"])):
+        return f"still being created (pid {match['pid']})"
+    active = {status.lower() for status in active_worker_statuses(config)}
+    try:
+        place = path.resolve()
+        for worker_id, worker in (state.get("workers") or {}).items():
+            claimed = worker.get("workspace_path") if isinstance(worker, dict) else None
+            if (
+                claimed
+                and str(worker.get("status") or "").strip().lower() in active
+                and Path(str(claimed)).resolve() == place
+            ):
+                return f"active worker {worker_id} holds it"
+        for task_id, lease in ((state.get("worker_worktrees") or {}).get("leases") or {}).items():
+            leased = lease.get("path") if isinstance(lease, dict) else None
+            if leased and task_id != target.workspace_task_id and Path(str(leased)).resolve() == place:
+                return f"the lease of {task_id} names it"
+    except (OSError, RuntimeError, ValueError):
+        return "its holders cannot be resolved"
+    registration = _linked_registration(path)
+    try:
+        locked = (registration / "locked").read_text(encoding="utf-8").strip() if registration else None
+        entries = sorted(entry.name for entry in os.scandir(path)) if registration else None
+        has_index = registration is not None and os.path.lexists(registration / "index")
+    except OSError as error:
+        return f"its files cannot be listed: {type(error).__name__}"
+    if registration is None or locked != nonce:
+        return "its link files do not lead to this registration"
+    if has_index or entries != [".git"]:
+        return "materialized: it has an index or files"
+    if _worktree_record_branch(record) != target.branch:
+        return f"it is not attached to {target.branch}"
+    if not tip or record.get("HEAD") != tip:
+        return f"it is at {record.get('HEAD') or 'no commit'}, not at {target.branch}'s {tip or 'missing commit'}"
+    return None
+
+
+def _abandoned_creations(
+    config: dict[str, Any], state: dict[str, Any], target: WorkerLeaseTarget, *, reclaim: bool
+) -> tuple[str | None, frozenset[Path]]:
+    """``(refusal, paths)``: creations stopped before their lease that this dispatch takes back first.
+
+    Only a registration at this task's own path, locked by a creation nonce
+    (``_NewRegistration``), is considered; it goes only when
+    ``_abandoned_creation_refusal`` finds it provably abandoned, and only
+    while the branch still holds the full commit read when this judgment
+    began.  Any other is kept and refuses the dispatch with its reason; an
+    unreadable registry refuses rather than counting as none.  ``reclaim``
+    False only answers, as the read-only question must.
+    """
+    records = _known_worktree_records(target.repo_root)
+    if records is None:
+        return "abandoned_creation_refused: the registered worktrees cannot be read", frozenset()
+    record = _record_at(records, target.worktree_path)
+    if record is None or not _CREATION_NONCE.fullmatch(record.get("locked") or ""):
+        return None, frozenset()
+    path = Path(record["worktree"])
+    tip = _git_commit_oid(target.repo_root, f"refs/heads/{target.branch}")
+    refusal = _abandoned_creation_refusal(config, state, target, record, tip)
+    if refusal:
+        return f"abandoned_creation_kept: {path}: {refusal}", frozenset()
+    if not reclaim:
+        return None, frozenset({path.resolve()})
+    records = _known_worktree_records(target.repo_root)
+    now = _git_commit_oid(target.repo_root, f"refs/heads/{target.branch}")
+    if now != tip:
+        return f"abandoned_creation_kept: {path}: {target.branch} moved from {tip} to {now or 'no commit'}", frozenset()
+    again = _record_at(records, path) if records is not None else None
+    refusal = (
+        "the registered worktrees cannot be read" if records is None
+        else "its registration changed" if again != record
+        else _abandoned_creation_refusal(config, state, target, again, now)
+    )
+    if refusal:
+        return f"abandoned_creation_kept: {path}: {refusal}", frozenset()
+    try:
+        proc = subprocess.run(
+            ["git", "worktree", "remove", "--force", "--force", str(path)],
+            cwd=target.repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        detail = (proc.stderr or proc.stdout or "").strip()
+    except OSError as error:
+        detail = f"{type(error).__name__}: {error}"
+    if _worktree_registered_at(target.repo_root, path) or os.path.lexists(path):
+        return f"abandoned_creation_kept: {path}: it could not be removed: {detail or 'it remains'}", frozenset()
+    return None, frozenset({path.resolve()})
+
 
 def _classify_worktree_dirt(
     porcelain_status: str | bytes,
@@ -3341,13 +3543,18 @@ def _reused_worktree_lease_refusal(
 
 
 def _new_worktree_lease_refusal(
-    target: WorkerLeaseTarget, base_sha: str, *, rebuild_head: str | None = None
+    target: WorkerLeaseTarget,
+    base_sha: str,
+    *,
+    rebuild_head: str | None = None,
+    reclaimable: frozenset[Path] = frozenset(),
 ) -> str | None:
     """What creating this task's checkout, then refreshing it, would refuse.
 
     ``rebuild_head`` asks it for a drifted checkout ``_drift_rebuild_refusal``
     cleared: that one moves aside first, then the branch it held is checked
-    out again exactly as it stands.
+    out again exactly as it stands.  ``reclaimable`` names abandoned
+    creations (``_abandoned_creations``) the lease removes before it creates.
     """
     if rebuild_head is None:
         refusal, creation_sha = _new_checkout_start(target, base_sha)
@@ -3360,6 +3567,7 @@ def _new_worktree_lease_refusal(
             creation_sha,
             protected_paths=target.protected_paths,
             frozen_base=target.frozen_base,
+            reclaimable=reclaimable,
         )
         if creation.refusal or not creation.expected_sha:
             return creation.refusal or "unresolvable creation commit"
@@ -3757,6 +3965,8 @@ def _rebuild_drifted_worker_worktree(
     worktree_path: Path,
     base_sha: str,
     materialized_paths,
+    *,
+    registered: list[_NewRegistration] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Replace a provably lossless drifted checkout with a fresh one at the same branch and commit.
 
@@ -3768,10 +3978,13 @@ def _rebuild_drifted_worker_worktree(
     proven commit under the domain's own sparse exclusion.  ``worktree_path``
     may be a checkout an interrupted rebuild left aside: it is finished the
     same way.  Any failure -- a supervisor stop included -- removes the
-    half-made checkout this attempt registered and moves the old one back,
+    checkout this attempt registered, only while Git's record of it still
+    carries this attempt's creation nonce, and moves the old one back,
     attached only where ``_reattach_refusal`` allows; if someone else took the
     path meanwhile, both checkouts stay where they are and are named.  The
-    branch ref is never touched.  Returns ``(rebuilt, message, details)``.
+    branch ref is never touched.  The new checkout stays locked by its nonce
+    in ``registered`` until the caller records its lease (released here when
+    no list is given).  Returns ``(rebuilt, message, details)``.
     """
     proof = _drift_rebuild_preflight(config, state, target, worktree_path, base_sha, materialized_paths)
     if proof.refusal or not proof.head:
@@ -3779,7 +3992,8 @@ def _rebuild_drifted_worker_worktree(
     repo_root, home, branch, head = target.repo_root, target.worktree_path, target.branch, proof.head
     path = worktree_path.resolve()
     retained = path if path != home else _retained_worktree_path(home)
-    registered: list[_NewRegistration] = []
+    made: list[_NewRegistration] = registered if registered is not None else []
+    first = len(made)
 
     def _replacement_error() -> str | None:
         if path != home and _recorded_location(path) == home:
@@ -3801,7 +4015,7 @@ def _rebuild_drifted_worker_worktree(
                 home,
                 branch,
                 head,
-                registered=registered,
+                registered=made,
                 expected_head=head,
                 **({"protected_paths": target.protected_paths} if target.protected_paths else {}),
                 **({"frozen_base": target.frozen_base} if target.frozen_base is not None else {}),
@@ -3842,7 +4056,7 @@ def _rebuild_drifted_worker_worktree(
                     f"{_head_state(retained)}, and could not be moved back: {moved}"
                 )
             return f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is back in place"
-        stuck = _discard_new_worktree(repo_root, home, registered[0] if registered else None)
+        stuck = _discard_new_worktree(repo_root, home, made[first] if len(made) > first else None)
         if stuck:
             return (
                 f"{failed}; the old checkout is at {retained}, {_head_state(retained)}, "
@@ -3876,6 +4090,9 @@ def _rebuild_drifted_worker_worktree(
         raise
     if error is not None:
         return False, _put_back(error), {}
+    if registered is None:
+        for mine in made:
+            mine.release()
     message = f"rebuilt_at_{head[:12]}; the old checkout is kept at {retained}"
     if proof.ignored:
         listed = ", ".join(f"{entry} ({count})" for entry, count in list(proof.ignored.items())[:10])
@@ -3975,12 +4192,17 @@ def _worker_workspace_lease_refusal(
         )
         if refusal:
             return refusal
+    refusal, reclaimable = _abandoned_creations(config, state, target, reclaim=False)
+    if refusal:
+        return refusal
     aside = _interrupted_rebuild_checkout(target)
     existing = aside or _existing_worktree_for_branch(
         target.repo_root, target.branch, exclude_root=True, expected_path=target.worktree_path
     )
+    if existing is not None and existing.resolve() in reclaimable:
+        existing = None
     if existing is None:
-        return _new_worktree_lease_refusal(target, base.sha)
+        return _new_worktree_lease_refusal(target, base.sha, reclaimable=reclaimable)
     materialized_paths = _orchestrator_materialized_paths(state, request, target.workspace_task_id)
     refusal = (
         _INTERRUPTED_REBUILD if aside else _reused_worktree_lease_refusal(target, existing, base.sha, materialized_paths)
@@ -4054,6 +4276,58 @@ def prepare_worker_workspace(
     target_agent: str | None,
     base_cache: dict[str, WorkerBaseResolution | str] | None = None,
 ) -> tuple[bool, str | None]:
+    """Lease the task's isolated checkout, creating or rebuilding it through ``_create_worker_worktree``.
+
+    A checkout this call creates stays locked by its creation nonce until its
+    lease is recorded.  Whatever ends the call before that -- a supervisor
+    stop included -- removes it again while it still carries that nonce, and
+    the lease record it may have written goes with it; a refusal leaves it as
+    the whole, unlocked checkout it is.
+    """
+    registered: list[_NewRegistration] = []
+    worktrees = state.get("worker_worktrees")
+    leases = worktrees.get("leases") if isinstance(worktrees, dict) else None
+    before = dict(leases) if isinstance(leases, dict) else {}
+
+    def _abandon() -> None:
+        for mine in registered:
+            with contextlib.suppress(Exception):
+                mine.discard()
+        current = (state.get("worker_worktrees") or {}).get("leases")
+        if registered and isinstance(current, dict):
+            current.clear()
+            current.update(before)
+
+    try:
+        leased, message = _lease_worker_workspace(
+            config,
+            state,
+            request,
+            queue_event_id=queue_event_id,
+            target_agent=target_agent,
+            base_cache=base_cache,
+            registered=registered,
+        )
+        stuck = next((error for error in [mine.release() for mine in registered] if error), None)
+        if stuck:
+            _abandon()
+            return False, f"Cannot lease isolated worker worktree: {stuck}"
+    except BaseException:
+        _abandon()
+        raise
+    return leased, message
+
+
+def _lease_worker_workspace(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    request: DeliveryRequest,
+    *,
+    queue_event_id: str | None,
+    target_agent: str | None,
+    base_cache: dict[str, WorkerBaseResolution | str] | None,
+    registered: list[_NewRegistration],
+) -> tuple[bool, str | None]:
     settings = worker_worktree_settings(config)
     target, refusal, unresolved_repository = _resolve_worker_lease_target(config, request, settings)
     if target is None:
@@ -4115,6 +4389,48 @@ def prepare_worker_workspace(
         if refusal:
             return False, f"Cannot lease isolated worker worktree for {workspace_task_id}: {refusal}"
 
+    refusal, reclaimed = _abandoned_creations(config, state, target, reclaim=True)
+    if reclaimed:
+        write_activity_log(
+            config,
+            {
+                "type": "worker_worktree_abandoned_creation_reclaimed",
+                "task_id": request.task_id,
+                "workspace_task_id": workspace_task_id,
+                "target_agent": target_agent,
+                "queue_event_id": queue_event_id,
+                "workspace_branch": branch,
+                "workspace_path": str(worktree_path),
+            },
+        )
+    if refusal:
+        message = f"Cannot lease isolated worker worktree for {workspace_task_id}: {refusal}"
+        _record_worktree_lease_block(
+            config,
+            state,
+            task_id=str(request.task_id or workspace_task_id),
+            refresh_status=refusal,
+            message=message,
+            worktree_path=worktree_path,
+            materialized_paths=_orchestrator_materialized_paths(state, request, workspace_task_id),
+            protected_paths=protected_paths,
+            **({"frozen_base": frozen_base} if frozen_base is not None else {}),
+        )
+        write_activity_log(
+            config,
+            {
+                "type": "dispatch_blocked_worktree_lease",
+                "task_id": request.task_id,
+                "workspace_task_id": workspace_task_id,
+                "target_agent": target_agent,
+                "queue_event_id": queue_event_id,
+                "message": message,
+                "workspace_branch": branch,
+                "workspace_path": str(worktree_path),
+            },
+        )
+        return False, message
+
     reused = False
     base_relation = "created_from_exact_base"
     materialized_paths = _orchestrator_materialized_paths(state, request, workspace_task_id)
@@ -4151,7 +4467,7 @@ def prepare_worker_workspace(
             # Drifted sparse patterns are never repaired in place; a checkout
             # proven to hold nothing but its pushed branch tip is rebuilt.
             rebuilt, rebuild_status, rebuild_details = _rebuild_drifted_worker_worktree(
-                config, state, target, worktree_path, base.sha, materialized_paths
+                config, state, target, worktree_path, base.sha, materialized_paths, registered=registered
             )
             write_activity_log(
                 config,
@@ -4401,6 +4717,7 @@ def prepare_worker_workspace(
             worktree_path,
             branch,
             creation_sha,
+            registered=registered,
             **({"protected_paths": protected_paths} if protected_paths else {}),
             **({"frozen_base": frozen_base} if frozen_base is not None else {}),
         )
