@@ -356,6 +356,10 @@ def test_adopt_geocode_refuses_another_address_or_tenant(tmp_path: Path) -> None
         _adopt(svc, _clean_selected(), address="新北市新莊區興德路200號")
     with pytest.raises(NetworkListingPolicyError, match="not issued by a geocode search"):
         _adopt(_make_durable_service(db_path, TENANT_B), _clean_selected())
+    for tenant in (TENANT_A, TENANT_B):
+        reloaded = _make_durable_service(db_path, tenant)
+        reloaded._load_candidates()
+        assert reloaded.snapshot(tenant_id=tenant)["candidates"] == []
 
 
 def test_adopt_geocode_reads_quality_from_the_issued_result(tmp_path: Path) -> None:
