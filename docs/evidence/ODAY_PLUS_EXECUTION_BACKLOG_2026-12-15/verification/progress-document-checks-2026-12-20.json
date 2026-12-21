@@ -1,0 +1,38 @@
+{
+  "schema": "oday-document-verification.v1",
+  "date": "2026-12-20",
+  "timezone": "Asia/Taipei",
+  "scope": "36-card synchronization; per-card review date; original acceptance/subtask/Collector-scope preservation; dependency graph; new-report relative links; whitespace; source snapshot metadata",
+  "cards": 36,
+  "updated_cards": [
+    "W03",
+    "W14",
+    "W18",
+    "W20",
+    "W21",
+    "W22",
+    "W23",
+    "W25",
+    "W27",
+    "W29",
+    "W34",
+    "W35",
+    "W36"
+  ],
+  "source_subtasks": 16,
+  "capability_subtasks": 5,
+  "new_report_relative_links_checked": 16,
+  "original_acceptance_preserved": true,
+  "product_tests_executed": false,
+  "runtime_operations_performed": false,
+  "files_sha256": {
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/README.md": "3e08014cc820dfd71402ddef5e477b052544a457bdb10fa7f763caacd4f110c6",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/work-items.json": "5ca7ffedeb71b192ea114c6637ad3fa35c8a205182aceb309262c12825391965",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/progress-review-2026-12-16.md": "78c5db2a12f08b3193dedf13ba449747c782ab5520c6f846ef3e69c5ce8e833b",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/progress-review-2026-12-20.md": "b01f44c52e4c151485fec1b358d458a3171a91b0a3cb154a7cff313997d85fc6",
+    "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/progress-snapshot-2026-12-20.json": "4dfcf3ea3a98a50fb1cc962c3ed0841e4f8a6ef6462ef7e6012881c13bb1e7e5",
+    "docs/evidence/WEB_API_BINDING_MATRIX.md": "f34ba58bce49dbbeca514f3b3642411689910a0820e07902cdf90cebe6dd80c3"
+  },
+  "errors": [],
+  "exit_code": 0
+}

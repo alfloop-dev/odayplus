@@ -1,0 +1,1506 @@
+{
+  "schema": "oday-progress-handoff.v1",
+  "date": "2026-12-20",
+  "timezone": "Asia/Taipei",
+  "authoritative_task_registry": false,
+  "dispatch_performed": false,
+  "baselines": {
+    "alfloop-dev/odayplus": "ee8c9d1bd7cea3350153d0996cc42dd15fe42986",
+    "alfloop-dev/oday-data-platform": "e6a4c59ec83d6bf840a4021768b8d27d29ae814d"
+  },
+  "review_scope": {
+    "report": "progress-review-2026-12-20.md",
+    "previous_report": "progress-review-2026-12-16.md",
+    "kind": "targeted_status_and_correction_handoff_update",
+    "updated_work_items": [
+      "W03",
+      "W14",
+      "W18",
+      "W20",
+      "W21",
+      "W22",
+      "W23",
+      "W25",
+      "W27",
+      "W29",
+      "W34",
+      "W35",
+      "W36"
+    ],
+    "unchanged_work_items": [
+      "W01",
+      "W02",
+      "W04",
+      "W05",
+      "W06",
+      "W07",
+      "W08",
+      "W09",
+      "W10",
+      "W11",
+      "W12",
+      "W13",
+      "W15",
+      "W16",
+      "W17",
+      "W19",
+      "W24",
+      "W26",
+      "W28",
+      "W30",
+      "W31",
+      "W32",
+      "W33"
+    ],
+    "per_card_last_review_date_is_authoritative": true,
+    "full_code_review_repeated": false,
+    "new_product_tests_run": false,
+    "new_runtime_or_business_operations": false,
+    "canonical_registry_updated": false,
+    "source_files_loaded_from": "ee8c9d1bd7cea3350153d0996cc42dd15fe42986"
+  },
+  "comparison": {
+    "base": "72da41adccb63f44180f220e9f519ad96d844784",
+    "head": "ee8c9d1bd7cea3350153d0996cc42dd15fe42986",
+    "status": "ahead",
+    "ahead_by": 120,
+    "total_commits": 120,
+    "files": [
+      {
+        "path": ".github/workflows/ci.yml",
+        "status": "modified",
+        "sha": "b17a0f31326ca0828b99eff2b6b286cfd0f2ebdb",
+        "additions": 199,
+        "deletions": 4
+      },
+      {
+        "path": ".github/workflows/tooling-scope-review-gate.yml",
+        "status": "modified",
+        "sha": "830d098e947acc1821d26dce4cbf3c4757d4f0d4",
+        "additions": 18,
+        "deletions": 5
+      },
+      {
+        "path": ".orchestrator/common.py",
+        "status": "modified",
+        "sha": "d28f8e2c49e64f9483397b7bc201b25bbe32a96d",
+        "additions": 35,
+        "deletions": 15
+      },
+      {
+        "path": ".orchestrator/config.example.json",
+        "status": "modified",
+        "sha": "ce80c9a4982f612dbc03814d19ce828ede1e66a5",
+        "additions": 1,
+        "deletions": 43
+      },
+      {
+        "path": ".orchestrator/config.schema.json",
+        "status": "modified",
+        "sha": "9be1c05777bbccb55cd06e62c41fbfc1f891eb66",
+        "additions": 5,
+        "deletions": 24
+      },
+      {
+        "path": ".orchestrator/dispatch_engine.py",
+        "status": "modified",
+        "sha": "9e9bf42c0779b0c414bcb6fde650e69cb8f9233d",
+        "additions": 596,
+        "deletions": 397
+      },
+      {
+        "path": ".orchestrator/model_rotation.py",
+        "status": "modified",
+        "sha": "b77faeea1d6e018e0b088b5c7e04255c7f3b7865",
+        "additions": 0,
+        "deletions": 24
+      },
+      {
+        "path": ".orchestrator/provider_permissions.py",
+        "status": "modified",
+        "sha": "faff25ba3148b424fd927f66a10de754996a7825",
+        "additions": 0,
+        "deletions": 3
+      },
+      {
+        "path": ".orchestrator/supervisor.py",
+        "status": "modified",
+        "sha": "23c7da7eedcb40bc4dfd198460e247e254c5ed2d",
+        "additions": 120,
+        "deletions": 298
+      },
+      {
+        "path": ".orchestrator/test_account_pool_queue_recovery.py",
+        "status": "modified",
+        "sha": "7a7f5c3dd8b079097bca6ecb25beef0671abe3b0",
+        "additions": 1,
+        "deletions": 1
+      },
+      {
+        "path": ".orchestrator/test_adapter_fallback_policy.py",
+        "status": "modified",
+        "sha": "0a3e12ea8ab09a80b1b72afc7ac1e828691663a1",
+        "additions": 16,
+        "deletions": 1
+      },
+      {
+        "path": ".orchestrator/test_blocker_recovery_authority.py",
+        "status": "modified",
+        "sha": "8a66fef5ca8dcb94644ad22e983467c6d13d550a",
+        "additions": 1,
+        "deletions": 1
+      },
+      {
+        "path": ".orchestrator/test_dispatch_engine.py",
+        "status": "modified",
+        "sha": "0bbe0b40fb9ade935e500186fe7819333242d12b",
+        "additions": 47,
+        "deletions": 58
+      },
+      {
+        "path": ".orchestrator/test_dispatch_policy.py",
+        "status": "modified",
+        "sha": "6c66066f7f3e935295670683d541cd145d52ebe2",
+        "additions": 1655,
+        "deletions": 47
+      },
+      {
+        "path": ".orchestrator/test_model_rotation.py",
+        "status": "modified",
+        "sha": "529b6e061bf0995f0918edbfc4683e3190a5b906",
+        "additions": 36,
+        "deletions": 104
+      },
+      {
+        "path": ".orchestrator/test_role_provider_policy.py",
+        "status": "modified",
+        "sha": "1bcd3ce133bd812ff77a506c03c83b3049500255",
+        "additions": 70,
+        "deletions": 278
+      },
+      {
+        "path": ".orchestrator/test_supervisor.py",
+        "status": "modified",
+        "sha": "134679cb47f705cf20cf8a0123759e2ce8f45d04",
+        "additions": 398,
+        "deletions": 611
+      },
+      {
+        "path": ".orchestrator/test_watch_events.py",
+        "status": "modified",
+        "sha": "deedf3acf6bad59388db9a66c52e77cce40664ff",
+        "additions": 27,
+        "deletions": 15
+      },
+      {
+        "path": ".orchestrator/test_worker_failure_policy.py",
+        "status": "modified",
+        "sha": "65b32680667be93fdeea3c3d9539611852b22de3",
+        "additions": 536,
+        "deletions": 446
+      },
+      {
+        "path": ".orchestrator/test_worker_hard_inactivity.py",
+        "status": "modified",
+        "sha": "d3d345915ba0ccb45916d05ee0b3be7690922be5",
+        "additions": 0,
+        "deletions": 1
+      },
+      {
+        "path": ".orchestrator/test_worker_settlement_paths.py",
+        "status": "modified",
+        "sha": "b776aa2ec403fd0d53eb8a060b6cbb447b01deef",
+        "additions": 5,
+        "deletions": 6
+      },
+      {
+        "path": ".orchestrator/test_worktree_authority.py",
+        "status": "modified",
+        "sha": "ad0e64c6341a86ba1b725c762121116dc6e2c19a",
+        "additions": 583,
+        "deletions": 0
+      },
+      {
+        "path": ".orchestrator/worker_failure_policy.py",
+        "status": "modified",
+        "sha": "9174ecd3715043202d77288eadb9007639342459",
+        "additions": 147,
+        "deletions": 722
+      },
+      {
+        "path": ".orchestrator/worker_lifecycle.py",
+        "status": "modified",
+        "sha": "28c06e7d498f487fbc8d74023424c10230515106",
+        "additions": 101,
+        "deletions": 234
+      },
+      {
+        "path": ".orchestrator/worker_workspace.py",
+        "status": "modified",
+        "sha": "abf13c0beeba10a516aac485c4a47c67f20f440d",
+        "additions": 843,
+        "deletions": 327
+      },
+      {
+        "path": "apps/api/app/routes/operator_modules/users_roles.py",
+        "status": "modified",
+        "sha": "417a2df7483eaa35aa7959312d9edb775833eeb8",
+        "additions": 12,
+        "deletions": 2
+      },
+      {
+        "path": "apps/web/features/operator/adapters.ts",
+        "status": "removed",
+        "sha": "e9f117e079d0236ed070e80939a0cacca9bf4709",
+        "additions": 0,
+        "deletions": 133
+      },
+      {
+        "path": "apps/web/features/operator/index.ts",
+        "status": "modified",
+        "sha": "7c2b49172fb994175b708fcd91a5ea4fdbaa018c",
+        "additions": 0,
+        "deletions": 3
+      },
+      {
+        "path": "apps/web/features/operator/network/intake/__tests__/IntakeProcessingDetail.test.tsx",
+        "status": "modified",
+        "sha": "6263b240753db8be659a91f916c1595a7486421d",
+        "additions": 0,
+        "deletions": 6
+      },
+      {
+        "path": "apps/web/features/operator/network/intake/index.ts",
+        "status": "modified",
+        "sha": "ebca1f543fe7ff6eb9ed6b059584f5a05b24490a",
+        "additions": 0,
+        "deletions": 1
+      },
+      {
+        "path": "apps/web/features/operator/network/intake/intakeFreshness.ts",
+        "status": "removed",
+        "sha": "77be3e1607f720b4b2730efa60392eed7c5f4f51",
+        "additions": 0,
+        "deletions": 7
+      },
+      {
+        "path": "apps/web/features/operator/policy.ts",
+        "status": "removed",
+        "sha": "8507225e4707229c65420ebcb54a97a148fadad7",
+        "additions": 0,
+        "deletions": 172
+      },
+      {
+        "path": "apps/web/features/operator/state.ts",
+        "status": "removed",
+        "sha": "c1a55cc089e37fe1e8cf6911d10c66186ae62cf3",
+        "additions": 0,
+        "deletions": 580
+      },
+      {
+        "path": "apps/web/src/components/ClientApprovalForm.tsx",
+        "status": "removed",
+        "sha": "b8f6a8d35bda49bc74072b09fd5b189d6bc5fb9d",
+        "additions": 0,
+        "deletions": 188
+      },
+      {
+        "path": "apps/web/src/components/ClientCreateCaseButton.tsx",
+        "status": "removed",
+        "sha": "92dbf1ddf491002f35ea028839fd7d97ee85a2cf",
+        "additions": 0,
+        "deletions": 421
+      },
+      {
+        "path": "apps/web/src/components/ClientRetryButton.tsx",
+        "status": "removed",
+        "sha": "57087b9b9300760b45f8a8196693df4d3118a773",
+        "additions": 0,
+        "deletions": 35
+      },
+      {
+        "path": "apps/web/src/components/DataSourceBadge.tsx",
+        "status": "removed",
+        "sha": "0b176b06973b27d543090efc547c2953cf5ac0bd",
+        "additions": 0,
+        "deletions": 41
+      },
+      {
+        "path": "apps/web/src/components/OfflineIndicator.tsx",
+        "status": "removed",
+        "sha": "cbe88f17a54630f846e9acb86b68b936ff00d722",
+        "additions": 0,
+        "deletions": 44
+      },
+      {
+        "path": "apps/web/src/components/__tests__/DataSourceBadge.test.tsx",
+        "status": "removed",
+        "sha": "0329f6bb93e0caa6aafd9f82611d029fb4fae6ca",
+        "additions": 0,
+        "deletions": 26
+      },
+      {
+        "path": "apps/web/src/lib/feature-flags/FeatureFlagGuard.tsx",
+        "status": "removed",
+        "sha": "f2ebb8028bff159358238262f7075adbc35b0b3c",
+        "additions": 0,
+        "deletions": 65
+      },
+      {
+        "path": "config/change-review-scopes.json",
+        "status": "modified",
+        "sha": "5f0c46a1413d036e0d82d1cbf7c5efc91122dc11",
+        "additions": 18,
+        "deletions": 0
+      },
+      {
+        "path": "config/code-boundaries.yaml",
+        "status": "modified",
+        "sha": "246440b23b5c7e997cb47c360a13ae79b7630034",
+        "additions": 1,
+        "deletions": 0
+      },
+      {
+        "path": "delivery_toolchain/e2e/check_live_e2e_gate.py",
+        "status": "modified",
+        "sha": "a3d4e6641dfebb628152b0c49c3efd2fc175ed93",
+        "additions": 19,
+        "deletions": 1
+      },
+      {
+        "path": "delivery_toolchain/e2e/check_product_grade_ci_gates.py",
+        "status": "modified",
+        "sha": "d10b071b34c225ab696e0f0955775d15e5fcea91",
+        "additions": 95,
+        "deletions": 26
+      },
+      {
+        "path": "delivery_toolchain/e2e/live_business_journeys.py",
+        "status": "modified",
+        "sha": "26f4b53526a48631c493cdac70e4d386693cf25d",
+        "additions": 468,
+        "deletions": 50
+      },
+      {
+        "path": "delivery_toolchain/governance/classify_change_review_scope.py",
+        "status": "modified",
+        "sha": "e438203d37c50bd458897ce779b630bc4a5e06a7",
+        "additions": 51,
+        "deletions": 5
+      },
+      {
+        "path": "delivery_toolchain/governance/test_check_measurement_defaults.py",
+        "status": "modified",
+        "sha": "dc88d5816278acef32acb5a22c4e04c9ec61744a",
+        "additions": 9,
+        "deletions": 5
+      },
+      {
+        "path": "delivery_toolchain/governance/test_classify_change_review_scope.py",
+        "status": "modified",
+        "sha": "776890693312cd1d96205b88dba491d958861dcc",
+        "additions": 42,
+        "deletions": 0
+      },
+      {
+        "path": "delivery_toolchain/release/provision_dev_smoke.py",
+        "status": "modified",
+        "sha": "0890a22387cb362e9066f3bf8d815fc4112bec58",
+        "additions": 18,
+        "deletions": 3
+      },
+      {
+        "path": "docs/audits/code-boundary-inventory.csv",
+        "status": "modified",
+        "sha": "2f550bd38e0945214e7d74aa3a15ebafc4574a35",
+        "additions": 3,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_COMPREHENSIVE_PROJECT_STATUS_AUDIT_2026-12-13.md",
+        "status": "modified",
+        "sha": "3a835891979262d0fa044ef0092ad762133ee946",
+        "additions": 6,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/README.md",
+        "status": "added",
+        "sha": "e5fd4dc7010e8283ae7b816e6fa475e399f7e16a",
+        "additions": 2485,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/progress-review-2026-12-16.md",
+        "status": "added",
+        "sha": "8c16f3119d4207279604ea820985d71d234a27df",
+        "additions": 200,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/backend-junit.xml",
+        "status": "added",
+        "sha": "f435e752acc62b36bff554ce91d2abb30d828f7c",
+        "additions": 1,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/backlog-review-and-resolution.md",
+        "status": "added",
+        "sha": "867c4de1adbe392207db130bacdf67b79159380a",
+        "additions": 130,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/cleanup-check-2026-12-16.json",
+        "status": "added",
+        "sha": "bea58a04791784145b67777e08b7de00b6e3c421",
+        "additions": 12,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/cleanup-diff.json",
+        "status": "added",
+        "sha": "54b242f21f9580ff167a50d0dc098ba8b0ba0ddb",
+        "additions": 15,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/cleanup-independent-review.md",
+        "status": "added",
+        "sha": "d5d5e9ad5c644068f483be405784228cd2bbd53e",
+        "additions": 82,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/frontend-diff.json",
+        "status": "added",
+        "sha": "bf9fd235f3bf980e0177ce6db8fd682bfcdd4b88",
+        "additions": 79,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/frontend-import-audit.json",
+        "status": "added",
+        "sha": "9b7bd2aa96472bd4f7d53fd4d9b89c21703aaad3",
+        "additions": 19,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/frontend-receipt.json",
+        "status": "added",
+        "sha": "5b8bf43d52de2c91ee09feb1f9585873e44bfbfd",
+        "additions": 51,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/frontend-targeted-ui.log",
+        "status": "added",
+        "sha": "fa058ac12e032ff4f0f2c656afbca58f32087acc",
+        "additions": 43,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/frontend-typecheck.log",
+        "status": "added",
+        "sha": "d7d2a5b405dc35f1e907205e6e0d084fe11a2b6a",
+        "additions": 9,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/pr-status-snapshot.json",
+        "status": "added",
+        "sha": "9896f8ce2446e77705d48a13f22aae95ef74a3a5",
+        "additions": 258,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/progress-document-checks-2026-12-16.json",
+        "status": "added",
+        "sha": "9c5d9e6f9d225f9cdab16326ff7208170b2ccdf4",
+        "additions": 24,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/progress-review-and-resolution-2026-12-16.md",
+        "status": "added",
+        "sha": "89ff373913d910323c11866e926a359f2af2fcda",
+        "additions": 54,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/progress-snapshot-2026-12-16.json",
+        "status": "added",
+        "sha": "4fdd0b46dbad525e962324760d3be677957fe7dd",
+        "additions": 1722,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/verification/structural-checks.json",
+        "status": "added",
+        "sha": "346a19d612fda7bc3fa7474ea97d646212a0fc4f",
+        "additions": 72,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/work-items.json",
+        "status": "added",
+        "sha": "31620fd19e60ed49daf98562734e06f056bb8a4a",
+        "additions": 2478,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/WEB_API_BINDING_MATRIX.md",
+        "status": "modified",
+        "sha": "a060da20c6158208be7322cbf82372ab7b5dc6cd",
+        "additions": 40,
+        "deletions": 79
+      },
+      {
+        "path": "docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+        "status": "added",
+        "sha": "e854df2ea2f053e0c114f37952345be425864674",
+        "additions": 46,
+        "deletions": 0
+      },
+      {
+        "path": "docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/uat-plan.md",
+        "status": "modified",
+        "sha": "5873bee8c8970ceaca3fb6fec147b1878df246e0",
+        "additions": 6,
+        "deletions": 3
+      },
+      {
+        "path": "models/model_ready/storage.py",
+        "status": "modified",
+        "sha": "dab79974e075274addca4284b6a550117ab6e433",
+        "additions": 39,
+        "deletions": 19
+      },
+      {
+        "path": "modules/heatzone/application/absorption_inputs.py",
+        "status": "modified",
+        "sha": "ca07b1e335ce1c97a43ae74c5a0cd59bd55cca45",
+        "additions": 0,
+        "deletions": 39
+      },
+      {
+        "path": "modules/netplan/application/planning.py",
+        "status": "modified",
+        "sha": "ced57e4b090ea271d3dc7c9ef963fe8cc907593c",
+        "additions": 119,
+        "deletions": 40
+      },
+      {
+        "path": "modules/netplan/application/production.py",
+        "status": "modified",
+        "sha": "d233c2b9cb8d030359ee5d7f3115248dc46bf3fe",
+        "additions": 593,
+        "deletions": 166
+      },
+      {
+        "path": "modules/netplan/domain/planning.py",
+        "status": "modified",
+        "sha": "de47e92b270e2d75847559b049d786632932949a",
+        "additions": 786,
+        "deletions": 190
+      },
+      {
+        "path": "modules/netplan/tests/test_netplan_production_execution.py",
+        "status": "modified",
+        "sha": "c68a6c377eaac4a920c92210afdcd5c71c9f709e",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "modules/opsboard/application/network_rebalance.py",
+        "status": "modified",
+        "sha": "722d9281cc01f5a7a8a4c881697c21625d445cd1",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "modules/opsboard/application/network_scoring.py",
+        "status": "modified",
+        "sha": "cf571b2b9c86ba43b8071c2410ece7f8a1e94ec2",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "modules/site_economics/domain/format_conversion.py",
+        "status": "modified",
+        "sha": "e071ff63087cc776107726a5fbf61645eb7ef6a1",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "scripts/ai_status.py",
+        "status": "modified",
+        "sha": "c9c77b642e54aacd472a88c4f03843123e0d5b2f",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "scripts/test_ai_status.py",
+        "status": "modified",
+        "sha": "7ab0470271739eff3cafb8b502ff3d6a976470ac",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "scripts/test_review_transfer_pool_recovery.py",
+        "status": "added",
+        "sha": "b7a71cf5dc3d1b6f213e9f247c364414b3c12538",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "shared/identity/invitation_provenance.py",
+        "status": "modified",
+        "sha": "0b6954062dbca782ac235e3de0d99f40c44c2ca3",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "solver/netplan/lease.py",
+        "status": "modified",
+        "sha": "1425625a35aa969e11d51634134f6a604846fa48",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "solver/netplan/model.py",
+        "status": "modified",
+        "sha": "2c3aa364d8624dc8a65a8299a90238a65db75b1a",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "solver/netplan/optimizer.py",
+        "status": "modified",
+        "sha": "a5ece660c39f6a7071ac90c55721655658be8ef2",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/contract/test_merge_queue_batch_policy.py",
+        "status": "modified",
+        "sha": "7e125994f8f97823fda019834e41b8948d3307b8",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/domain/test_canonical_measurement_nullable.py",
+        "status": "modified",
+        "sha": "c353f0d1bdf05e7af5a0b61d0d647ebbf3f7d803",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/e2e/test_live_business_journeys.py",
+        "status": "modified",
+        "sha": "8385205fb97d7d3f11a796330fe1a6a1412a38ea",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/e2e/test_live_e2e_gate.py",
+        "status": "modified",
+        "sha": "28cb811f38f7395e6f668e1624a3b7df5a475e2c",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/e2e/test_live_journey_evidence_coverage.py",
+        "status": "modified",
+        "sha": "a6a4fd3fd4d7c782b4a376cc2fdea551d8cde481",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/e2e/test_package10_product_grade_ci_gate.py",
+        "status": "modified",
+        "sha": "7f5d2abf40022dda791deb2e2449e4cfc7f03192",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/identity/test_invitation_provenance_roles.py",
+        "status": "added",
+        "sha": "b028435b5f119b43ccf0a2bae1d7a03202186d2d",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/integration/test_dev_smoke_provisioning.py",
+        "status": "modified",
+        "sha": "53c822ba3994ae92f5b6fa6fdbe18f8a2b50b4ef",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/integration/test_model_ready_geo_views.py",
+        "status": "modified",
+        "sha": "c28d110a644e4a0a4389549658604e96d16a2e8a",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/integration/test_model_registry_artifacts.py",
+        "status": "modified",
+        "sha": "4eb9cd55c152301b960d141ba12f41dc7f5798a1",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/integration/test_netplan_disclosure_ui_e2e.py",
+        "status": "modified",
+        "sha": "8b55aac183966051433d653bb5d99073924a1c7b",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/integration/test_netplan_hard_constraints.py",
+        "status": "modified",
+        "sha": "51754e45a5908389321082624d7a9260886c79b9",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/integration/test_netplan_production_constraints.py",
+        "status": "modified",
+        "sha": "4fc4fa60884bb05a88fb1346a466dcf22cdbce21",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/integration/test_netplan_solver.py",
+        "status": "modified",
+        "sha": "e7122755dc2e2b8aa1958ec06f764c2138b78439",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/integration/test_operator_canonical_wiring.py",
+        "status": "modified",
+        "sha": "1e0a79ca59c2a619d2208e6fe84bdb2994c56e16",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/security/test_dev_smoke_invitation.py",
+        "status": "modified",
+        "sha": "4c4f1b485c4597df9badf1af4584fcabf822eba7",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/solver/test_lease_admissibility.py",
+        "status": "modified",
+        "sha": "68a842d551f806a0002adf8dbcdf58b5a9b3a58a",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/tooling/test_ci_orchestrator_parallel.py",
+        "status": "added",
+        "sha": "05f983cc3b809363ddf9d2d2c1ed23d4ef189ab2",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/tooling/test_ci_product_parallel.py",
+        "status": "modified",
+        "sha": "0555af9ec01a38dd901b3506a1fd159de4d902ce",
+        "additions": 0,
+        "deletions": 0
+      },
+      {
+        "path": "tests/tooling/test_staging_iac_ci_collection.py",
+        "status": "modified",
+        "sha": "a9b2164b09880b330541184690a90abd3638269e",
+        "additions": 0,
+        "deletions": 0
+      }
+    ]
+  },
+  "product_prs": [
+    {
+      "number": 1931,
+      "title": "[ReviewBus] ODP-NETPLAN-MULTIPERIOD-001 以正式 CP-SAT 路徑驗證 NetPlan 跨期決策與資源限制",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-20T02:32:31Z",
+      "head_sha": "a2a05d084e3182fbc40de7d78481cf28e3f27706",
+      "merge_commit_sha": "f9c898e851eabd2b359b4085c2990f7ad6a9dccc",
+      "base": "dev",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1931"
+    },
+    {
+      "number": 1982,
+      "title": "[ReviewBus] ODP-SIM-JOURNEY-INVITE-261213 核對七個業務角色的邀請、接受與稽核紀錄",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-16T18:01:40Z",
+      "head_sha": "8831a26c2a4efb9f7e5ecea85ab6b747508685da",
+      "merge_commit_sha": "e995f08df7c3497bd035463f3c1399563381b77d",
+      "base": "dev",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1982"
+    },
+    {
+      "number": 1899,
+      "title": "Dev Stage 2: bind simulated store openings and verify model registrations",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-20T10:44:44Z",
+      "head_sha": "6d0e0d9f1f0518f40541c86491361287f31cb3c6",
+      "merge_commit_sha": "d9af14220bb442ea57d5310b77c201f4d9e8b3d1",
+      "base": "seed-dev-data-backfill",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1899"
+    },
+    {
+      "number": 1985,
+      "title": "[ReviewBus] ODP-BUSINESS-LIVE-E2E-ACCEPTANCE-001-DEV-3 邀請來源驗證改由呼叫端明確指定預期角色與範圍，以支援業務角色",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-17T03:49:34Z",
+      "head_sha": "efbae4f5e2fe0f4eabd65ad29f9df953994fccf5",
+      "merge_commit_sha": "ca124b05e7c5b93971588bad94b78db938e75356",
+      "base": "dev",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1985"
+    },
+    {
+      "number": 1993,
+      "title": "[ReviewBus] ODP-NETPLAN-MULTIPERIOD-001-DEV 沿 NetPlan 現有跨期候選修正 OpsBoard 揭露簽章並補正式入口回歸",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-20T04:00:10Z",
+      "head_sha": "ce7a2121ed596638a32e229789819094031981c4",
+      "merge_commit_sha": "30bb55917f89071feab6d3962eae3de661956a99",
+      "base": "dev",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1993"
+    },
+    {
+      "number": 1995,
+      "title": "[ReviewBus] ODP-PRODUCTION-MODEL-REGISTRY-001-DEV-2 補齊模型 inventory 同版資料分母及訓練資格排除統計",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-20T13:41:07Z",
+      "head_sha": "b9191e605672ff701895738f58531ff7da0fc2b5",
+      "merge_commit_sha": "4981eec7c11582fc8a22062b6643fb2b116369de",
+      "base": "dev",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1995"
+    },
+    {
+      "number": 2001,
+      "title": "ODP-TIERED-ACCEPTANCE-GATES-001: add Tier 0/1/2 acceptance gates",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-20T15:10:39Z",
+      "head_sha": "53726659d9ec801578aa6753aeb64e6fba79acfe",
+      "merge_commit_sha": "ee8c9d1bd7cea3350153d0996cc42dd15fe42986",
+      "base": "dev",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/2001"
+    }
+  ],
+  "runtime_receipts": [
+    {
+      "kind": "simulated_store_opening_apply",
+      "run_id": 50615566198,
+      "job_id": 156181455238,
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50615566198/job/156181455238",
+      "observed_at_utc": "2026-12-20T11:02:32Z",
+      "mode": "apply",
+      "processed": 360,
+      "updated": 360,
+      "verified_store_count": 360,
+      "result": "OK",
+      "limit": "開店日期與lineage，非360店全模型訓練"
+    },
+    {
+      "kind": "model_state",
+      "run_id": 50617162498,
+      "job_id": 156186445525,
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50617162498/job/156186445525",
+      "action": "state",
+      "model": "forecastops",
+      "product_sha": "1e1a353a11ed363c81ba49dbb0f7ba8f0b1ea69b",
+      "champion": "dev-forecast-20261115-2",
+      "production": "dev-forecast-20261115-2",
+      "shadow": "dev-forecast-20261115-1",
+      "durable_remote_aliases_match": true,
+      "new_training_in_this_run": false,
+      "historical_compensation_failed_observed": true,
+      "limit": "目前alias一致，不代表歷史saga問題全部解決；模型stage名稱production屬dev模型登錄，非本輪正式production部署"
+    },
+    {
+      "kind": "model_state",
+      "run_id": 50617166281,
+      "job_id": 156186450172,
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50617166281/job/156186450172",
+      "action": "state",
+      "model": "sitescore",
+      "product_sha": "1e1a353a11ed363c81ba49dbb0f7ba8f0b1ea69b",
+      "all_queried_aliases": null,
+      "new_training_in_this_run": false,
+      "result": "OK (state)",
+      "limit": "success表示查詢完成，沒有可用alias/新訓練成果"
+    },
+    {
+      "kind": "model_state",
+      "run_id": 50617170261,
+      "job_id": 156186460519,
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50617170261/job/156186460519",
+      "action": "state",
+      "model": "heatzone",
+      "product_sha": "1e1a353a11ed363c81ba49dbb0f7ba8f0b1ea69b",
+      "all_queried_aliases": null,
+      "new_training_in_this_run": false,
+      "result": "OK (state)",
+      "limit": "success表示查詢完成，沒有可用alias/新訓練成果"
+    },
+    {
+      "kind": "model_state",
+      "run_id": 50617172978,
+      "job_id": 156186469136,
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50617172978/job/156186469136",
+      "action": "state",
+      "model": "avm",
+      "product_sha": "1e1a353a11ed363c81ba49dbb0f7ba8f0b1ea69b",
+      "all_queried_aliases": null,
+      "new_training_in_this_run": false,
+      "result": "OK (state)",
+      "limit": "success表示查詢完成，沒有可用alias/新訓練成果"
+    },
+    {
+      "kind": "model_health_probe",
+      "run_id": 50617366007,
+      "job_id": 156187076919,
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50617366007/job/156187076919",
+      "observed_at_utc": "2026-12-20T11:09:38Z",
+      "http": 200,
+      "data_mode": "live",
+      "models_mode": "mlflow-production",
+      "productionBindingsReady": true,
+      "forecastops_available": true,
+      "unavailable": {
+        "avm": "DATA_CONTRACT_NOT_MATURE",
+        "sitescore": "DATA_CONTRACT_NOT_MATURE",
+        "heatzone": "DATA_CONTRACT_NOT_MATURE"
+      },
+      "provider": {
+        "mode": "disabled",
+        "live": false
+      },
+      "limit": "既有Actions於19:09台北的讀取，非此輪直接探測；health data_mode=live不代表營業資料不是SIMULATED，也不表示全模型或外部資料可用"
+    }
+  ],
+  "flow_prs": [
+    {
+      "number": 1996,
+      "head_sha": "74e714383a2f8cede75c030bd84f307c09a551fb",
+      "state": "open",
+      "merged": false,
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1996",
+      "files": [
+        ".github/workflows/ci.yml",
+        "delivery_toolchain/e2e/live_business_journeys.py",
+        "tests/e2e/test_live_business_journeys.py",
+        "tests/e2e/test_live_journey_evidence_coverage.py",
+        "tests/tooling/test_ci_orchestrator_parallel.py",
+        "tests/tooling/test_ci_product_parallel.py"
+      ]
+    },
+    {
+      "number": 1997,
+      "head_sha": "724b932684ab6ef6881b7c7af08cc2d31859377c",
+      "state": "open",
+      "merged": false,
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1997",
+      "files": [
+        "apps/web/features/operator/OperatorConsole.tsx",
+        "apps/web/src/app/operator/operator-layout.css",
+        "tests/e2e/operator-shell-layout.spec.ts"
+      ]
+    },
+    {
+      "number": 1998,
+      "head_sha": "1e178ad8d36c83d65088a9a884a9b2ce0745f02a",
+      "state": "open",
+      "merged": false,
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1998",
+      "files": [
+        "apps/web/features/operator/GrowthWorkspace.tsx",
+        "apps/web/features/operator/OperatorConsole.tsx",
+        "apps/web/features/operator/PriceOpsWorkbench.tsx",
+        "apps/web/features/operator/__tests__/GrowthWorkspace.test.tsx",
+        "apps/web/features/operator/growthViewModel.ts",
+        "apps/web/features/operator/priceOpsApi.ts",
+        "apps/web/src/lib/api/__tests__/client.test.ts",
+        "apps/web/src/lib/api/client.ts"
+      ]
+    },
+    {
+      "number": 1999,
+      "head_sha": "3e5aade9fe5c0f09a6003a0abc109113f4cf7d55",
+      "state": "open",
+      "merged": false,
+      "draft": false,
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1999",
+      "files": [
+        "apps/api/app/routes/operator.py",
+        "apps/api/app/routes/operator_modules/governance.py",
+        "apps/api/oday_api/main.py",
+        "modules/opsboard/application/governance.py",
+        "tests/integration/test_operator_live_domain_modules.py"
+      ]
+    }
+  ],
+  "f11": {
+    "issue": 1433,
+    "url": "https://github.com/alfloop-dev/odayplus/issues/1433",
+    "status": "blocked",
+    "reported_screenshots": 18,
+    "tier2_required": 21,
+    "screenshots_independently_opened": false
+  },
+  "release": {
+    "observed_at": "2026-12-20T15:21:14Z",
+    "cleanup": {
+      "pr": 1963,
+      "state": "merged",
+      "merged_at": "2026-12-17T12:06:24Z",
+      "merged_at_taipei": "2026-12-17 20:06:24",
+      "head_sha": "738f4286c3a5853fe6a14e6d9bcfcae0a23b5212",
+      "merge_sha": "87d08723c1e425d41695e71c08032598628f5185",
+      "url": "https://github.com/alfloop-dev/odayplus/pull/1963"
+    },
+    "dev": {
+      "head_sha": "ee8c9d1bd7cea3350153d0996cc42dd15fe42986",
+      "latest_push_ci": {
+        "run_id": 50642004213,
+        "conclusion": "success",
+        "product_lanes": "7 product lanes skipped by development_tooling scope; product aggregate success is not proof that all product lanes ran on this SHA",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50642004213"
+      },
+      "last_full_product_ci": {
+        "sha": "4981eec7c11582fc8a22062b6643fb2b116369de",
+        "run_id": 50632601016,
+        "conclusion": "success",
+        "actual_lanes": "product-lint-unit lint/0/1/2, product-db0/1/2, product-node, product-api-contract, product-security, product-e2e-gate, performance-gate all success",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50632601016"
+      },
+      "latest_release": {
+        "run_id": 50642603815,
+        "sha": "ee8c9d1bd7cea3350153d0996cc42dd15fe42986",
+        "status": "in_progress",
+        "conclusion": null,
+        "updated_at": "2026-12-20T15:20:46Z",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50642603815"
+      },
+      "latest_successful_release": {
+        "run_id": 50637131272,
+        "sha": "4981eec7c11582fc8a22062b6643fb2b116369de",
+        "completed_at": "2026-12-20T14:57:15Z",
+        "completed_at_taipei": "2026-12-20 22:57:15",
+        "profile": "dev-admin",
+        "deploy_job_id": 156255284944,
+        "manifest_digest": "sha256:0ca6e39ed903057b0c72149421fb14b514f0e17317fb5338e4ee02be08f40590",
+        "business_acceptance": "release profile 'dev-admin' has no full business acceptance admission",
+        "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50637131272"
+      }
+    },
+    "production": {
+      "latest_observed_successful_candidate": "23959badb6e5d6b0d02c22cb2e61c63a6baeab6b",
+      "run_id": 47809053296,
+      "profile": "core-ops",
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/47809053296",
+      "observation_window": "Latest100 workflow_dispatch runs cover 2026-12-04 to 2026-12-20; no newer production/staging deploy observed; this is repository evidence, not fresh runtime probe."
+    },
+    "main": {
+      "sha": "574dde52b56992b5088aedc74332e2e90fb40b44",
+      "latest_promotion_run": 50642610650,
+      "promotion_job": 156265958522,
+      "conclusion": "failure",
+      "failed_step": "Require final production release GO",
+      "reasons": [
+        "old f2a97 candidate and staging-only admission do not bind expected ee8c9 candidate; intervening non-evidence changes",
+        "E2E-EXP-002 exact result missing",
+        "receipt scenario bindings/counts do not prove 18 specs/130passes"
+      ],
+      "url": "https://github.com/alfloop-dev/odayplus/actions/runs/50642610650/job/156265958522"
+    },
+    "registry": {
+      "candidate_sha": "f2a97f4308908d14b8d3217841381b8abeb0e7b0",
+      "admission_target": "staging",
+      "decision": "go",
+      "gate_statuses": [
+        {
+          "id": "gate-0",
+          "status": "passed"
+        },
+        {
+          "id": "gate-1",
+          "status": "blocked"
+        },
+        {
+          "id": "gate-2",
+          "status": "passed-with-deviation"
+        },
+        {
+          "id": "gate-3",
+          "status": "blocked"
+        },
+        {
+          "id": "gate-4",
+          "status": "blocked"
+        },
+        {
+          "id": "gate-5",
+          "status": "blocked"
+        },
+        {
+          "id": "gate-6",
+          "status": "blocked"
+        }
+      ],
+      "url": "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
+    },
+    "tier_policy_summary": {
+      "pr": 2001,
+      "merged_at": "2026-12-20T15:10:39Z",
+      "url": "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+      "tier0": "Dev/PR 一般功能與工具變更以現行 CI 與自動 gate；高風險 auth/security/branch-protection/migrations/billing/promote 路徑仍需獨立審查。不得以此規避必要 CI。",
+      "tier1": "Dev/Staging 的技術驗收可由 AI 執行多角色登入、權限負向、API/DB 讀回、瀏覽器截圖並交機器可驗證收據；不再要求 Human/Ops 逐項人工批准。",
+      "tier2": "Production cutover、GO/NO-GO、CANARY/FULL、憑證/IAM、高風險遷移刪除保留具名批准；未明標層級舊任務預設 tier2。",
+      "visual_tier1": "呼叫端明示 --tier tier1；automated_approved 收據須 authenticated_business_role=true、console_errors=0、horizontal_overflow_count=0，真實非platform_admin業務帳號，Web/API/expected同40碼SHA，production_fixture_count=0，截圖hash/解碼/像素驗證。僅/intake/:intakeId可列有reason的na_routes，核心18slots不得豁免。",
+      "visual_tier2": "21/21截圖、approved、無na_routes；收據不可自行降低呼叫端 tier。",
+      "separate_dimensions": "SIMULATED/LIVE是資料來源；tier是驗收環境與風險。來源核准、身分/租戶隔離、不可變證據不因tier略過。政策與文件本身不代替Runtime Release准入、角色變更或production授權。",
+      "activation": "原任務的owner按既有欄位指定acceptance_tier並提交verify_automated收據；本輪不修改任務登記或宣稱自動結案。",
+      "implemented_paths": [
+        ".github/workflows/tooling-scope-review-gate.yml",
+        "config/change-review-scopes.json",
+        "delivery_toolchain/e2e/check_product_grade_ci_gates.py",
+        "delivery_toolchain/governance/classify_change_review_scope.py",
+        "delivery_toolchain/governance/test_classify_change_review_scope.py",
+        "docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+        "docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/uat-plan.md",
+        "scripts/ai_status.py",
+        "scripts/test_ai_status.py",
+        "tests/e2e/test_package10_product_grade_ci_gate.py"
+      ],
+      "implementation_gaps": [
+        {
+          "label": "W20-TIER1-SHADOW-CONTRACT",
+          "parent_work_items": [
+            "W20",
+            "W03"
+          ],
+          "status": "POLICY_IMPLEMENTATION_MISMATCH",
+          "finding": "政策第5層宣稱 shadow 可用 automated-validation-gate，實際 contracts.py:513–516 仍只允許 model-review-board/model-risk-owner，再於518–522驗release_type含shadow。#2001未修改此檔。",
+          "owner": "既有 model-ready require_approval_document / 原模型發布owner",
+          "paths": [
+            "models/model_ready/contracts.py"
+          ],
+          "next_actions": [
+            "核對已採用分級政策與目前共用approval owner，沿該入口補適用Tier1 shadow行為或更正政策宣稱；不得旁建validator。",
+            "必須保留model/version/requested_by/time等既有綁定；CANARY/FULL保留獨立批准與rollback，不用文件標示繞過實際拒絕。"
+          ],
+          "source_refs": [
+            "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+            "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L469-L530"
+          ]
+        },
+        {
+          "label": "W22-TIER1-INTAKE-FLAG",
+          "parent_work_items": [
+            "W22",
+            "W23"
+          ],
+          "status": "POLICY_IMPLEMENTATION_MISMATCH",
+          "finding": "政策第7層宣稱runtime_env分級與tier1_non_production稽核；實際feature_flags.py沒有兩者，enable assisted_intake_v1_read仍無條件呼叫require_intake_flag_activation():189。#2001未修改此檔。",
+          "owner": "既有 DurableFeatureFlagRegistry / Intake release governance owner",
+          "paths": [
+            "shared/infrastructure/persistence/feature_flags.py"
+          ],
+          "next_actions": [
+            "沿既有flag/approval/configuration_version/tenant scope與Intake owner核對落地，分清已定政策與尚未實作。",
+            "保留雙管理員核准、同版scope及稽核；Production仍驗require_intake_flag_activation；未接線flag所有環境仍拒絕。"
+          ],
+          "source_refs": [
+            "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+            "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/shared/infrastructure/persistence/feature_flags.py#L173-L193"
+          ]
+        }
+      ]
+    }
+  },
+  "updated_work_items": [
+    {
+      "work_item_id": "W03",
+      "last_review_date": "2026-12-20",
+      "observed_status": "開店日期與 lineage 已有新的指定 Dev 實際完成證據：12/20 opening run 50615566198 為 MODE=apply，processed=360、updated=360，360 店 opening dates/lineage 驗證通過。舊 PR #1899 已於 12/20 合併，但 target 是 seed-dev-data-backfill，不能當作進 dev；#1995 已合併到 dev，原 inventory 增加同 view_name/version 的總分母、FALSE/NULL 資格與缺標籤計數。",
+      "current_gap": "360 店開店權威資料完成不等於 360 店合格模型樣本。12/20 19:09 的遠端 state 查詢中 SiteScore/HeatZone/AVM aliases 均 None，health 回報三者 DATA_CONTRACT_NOT_MATURE；仍待用含 #1995 的指定產品版本重新讀 inventory，交代實際可訓練分母與排除原因，再按原母卡補訓練/artifact/registry/inference。這批 state 查詢使用 product 1e1a353a，不是目前 ee8c9d1。 政策第5層宣稱 shadow 可用 automated-validation-gate，實際 contracts.py:513–516 仍只允許 model-review-board/model-risk-owner，再於518–522驗release_type含shadow。#2001未修改此檔。",
+      "evidence_level": "SOURCE_AND_MERGE_METADATA_PLUS_EXISTING_REMOTE_APPLY_AND_READBACK_LOGS",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1958",
+        "https://github.com/alfloop-dev/odayplus/pull/1899",
+        "https://github.com/alfloop-dev/odayplus/pull/1900",
+        "https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/store_opening_backfill.py",
+        "https://github.com/alfloop-dev/odayplus/pull/1995",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/storage.py#L240-L302",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50615566198/job/156181455238",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50617166281/job/156186450172",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50617170261/job/156186460519",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50617172978/job/156186469136",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50617366007/job/156187076919",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L469-L530"
+      ]
+    },
+    {
+      "work_item_id": "W14",
+      "last_review_date": "2026-12-20",
+      "observed_status": "12/20 固定 dev 再讀 models/sitescore/opening_outcome.py：M6/M12 仍有 get_days_elapsed 限制；90d mature_records 仍只檢 eligible 與 realized_90d_net_revenue，尚未核對 90 天店齡/完整觀測窗。",
+      "current_gap": "W14 的 90d 成熟規則工程缺口仍存在。此次未執行新反例或重新校準曲線；#1995 inventory 統計修正不會替代此成熟規則。固定暖機、H3 粒度等原卡剩餘要求未由本次定向讀取認列完成。",
+      "evidence_level": "STATIC_SOURCE_RECHECK_NO_NEW_PRODUCT_EXECUTION",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1937",
+        "https://github.com/alfloop-dev/odayplus/pull/1981",
+        "https://github.com/alfloop-dev/odayplus/pull/1981#issuecomment-7763115867",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/sitescore/opening_outcome.py#L1184-L1240",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/sitescore/domain/scoring.py#L37",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/heatzone/application/absorption_inputs.py#L417-L426",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/sitescore/opening_outcome.py#L1184-L1245"
+      ]
+    },
+    {
+      "work_item_id": "W18",
+      "last_review_date": "2026-12-20",
+      "observed_status": "PR #1931 已於 12/20 10:32（台北）合併到 dev，merge f9c898e851eabd2b359b4085c2990f7ad6a9dccc。#1993 亦已合併；現用 production.py 包含多期 CP-SAT 路徑，network_rebalance.py 已使用共用 _action_signature_for_actions。12/16 queue failure 應保留為歷史，不再列目前尚未進 dev 的阻塞。",
+      "current_gap": "多期工程已進 dev，仍應由原母卡接回指定環境的正式 API/worker、同筆決策/核准/UI 版本與六旅程收據。此次僅讀合併狀態與實作入口，未執行求解或遠端業務驗收，未認列整體旅程通過。",
+      "evidence_level": "MERGED_IMPLEMENTATION_RECHECK_NO_NEW_RUNTIME_ACCEPTANCE",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1931",
+        "https://github.com/alfloop-dev/odayplus/issues/1952",
+        "https://github.com/alfloop-dev/odayplus/pull/1931#issuecomment-7766481270",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49788208224",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/netplan/application/production.py",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49788208224/job/153388946495",
+        "https://github.com/alfloop-dev/odayplus/pull/1993",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/netplan/application/production.py#L501-L616",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/opsboard/application/network_rebalance.py#L49"
+      ]
+    },
+    {
+      "work_item_id": "W20",
+      "last_review_date": "2026-12-20",
+      "observed_status": "12/20 有新的遠端 registry/state 與 /health 證據，但四個 seed-dev-forecast-train 命名的 run 實際 ACTION=state，沒有在這批 run 訓練模型。Forecast 的 durable/remote champion 與 production 同為 dev-forecast-20261115-2，shadow 同為 dev-forecast-20261115-1。SiteScore/HeatZone/AVM 所有查詢 aliases 均 None；health 中 Forecast available=True，其餘三者 DATA_CONTRACT_NOT_MATURE。#1995 inventory 分母已合併。",
+      "current_gap": "全模型訓練/artifact/registry/inference 仍未完成；已有 Forecast 狀態讀回，不能再說完全沒有遠端模型證據。固定 dev 的 ModelSpec.required_columns 尚未選 data_quality_score/confidence，而 release mapping 仍預設 1.0。LearningHub register_model_version 與 _assert_release_gate 仍沒有完整一致核對 ValidationRun 的模型名/版本。Forecast state log 也讀到一筆歷史 COMPENSATION_FAILED saga，與目前 aliases 對齊並列，須原 owner 對帳，不能僅因整個 state job success 就認為沒有殘留問題。 政策第5層宣稱 shadow 可用 automated-validation-gate，實際 contracts.py:513–516 仍只允許 model-review-board/model-risk-owner，再於518–522驗release_type含shadow。#2001未修改此檔。",
+      "evidence_level": "STATIC_SOURCE_AND_EXISTING_REMOTE_STATE_LOGS_NO_NEW_TRAINING_EXECUTION",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1956",
+        "https://github.com/alfloop-dev/odayplus/pull/1940",
+        "https://github.com/alfloop-dev/odayplus/pull/1935",
+        "https://github.com/alfloop-dev/odayplus/pull/1970",
+        "https://github.com/alfloop-dev/odayplus/pull/1970#issuecomment-7724741878",
+        "https://github.com/alfloop-dev/odayplus/pull/1958#issuecomment-7735934902",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L3406",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_training_release.py#L4554",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/models/model_ready/contracts.py#L117",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/product_ops/modeling/release.py#L1247",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L419",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/learninghub/application/release.py#L2306",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/learninghub.py#L675",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/tests/integration/test_model_registry_artifacts.py#L1156",
+        "https://github.com/alfloop-dev/odayplus/pull/1995",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L117-L150",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/product_ops/modeling/release.py#L1247-L1255",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/learninghub/application/release.py#L419-L465",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/learninghub/application/release.py#L2306-L2350",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50617162498/job/156186445525",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50617366007/job/156187076919",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/models/model_ready/contracts.py#L469-L530"
+      ]
+    },
+    {
+      "work_item_id": "W21",
+      "last_review_date": "2026-12-20",
+      "observed_status": "七角色來源驗證 #1982 已於 12/17 02:01（台北）合併；後續 #1985 已於 12/17 11:49 合併，改由 caller 明示 expected_roles/expected_scope，現用共用驗證已不再只接受寫死的 platform_admin。這是驗證器與 caller 工程交付，不代表六旅程已實跑通過。 #1996 已有獨立 exporter 角色、canonical audit export、持久讀回與拒絕驗證的 runner 候選，仍 open 未合併。#1998 PR 報告已在 Dev 1e1a353a 的 VM Chromium 重現 Growth/PriceOps 角色 header 錯配，並有 activeRoleId 全鏈傳遞修正，仍 open 未合併。本次未讀到同版六旅程全部通過收據，不能沿用『完全未做過任何遠端實跑』的舊說法，也不能把這些修正算六旅程完成。",
+      "current_gap": "12/20 固定 dev 仍見 PriceOps _transition_plan 只在 submitted 取 status_history.reason，PricingPlan.to_dict 沒有頂層 reason；simulate/optimize/activate/approve 的同筆 audit reason 缺口仍需原 owner 處理。完整六旅程是否通過須依同版實際收據；本次定向讀取未取得可認列全六條通過的新證據，不能以 #1982/#1985 或 NetPlan 合併替代。 治理旅程須具獨立 exporter 與已完成 SiteScore decision 的來源、版本及跨租戶控制對象；#1996 的 SIMULATED_BUSINESS_ROLES 尚未擴張 exporter，仍按原 provenance fail closed，原 owner 須明列適用驗收模式與合法准入。Growth 與 PriceOps 的 activeRoleId 修正待原 #1998 合併和同版瀏覽器複驗；仍缺每旅程逐寫／GET／audit／worker終態與完整通過證據。",
+      "evidence_level": "MERGED_IDENTITY_HELPER_AND_STATIC_AUDIT_RECHECK_NO_NEW_JOURNEY_RUN PR_CANDIDATE_PATCH_READ; ORIGINAL_PR_REPORTS_PARTIAL_LIVE_REPRODUCTION; NO_NEW_REMOTE_RUN_OR_FULL_JOURNEY_ACCEPTANCE",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1930",
+        "https://github.com/alfloop-dev/odayplus/pull/1926",
+        "https://github.com/alfloop-dev/odayplus/pull/1960#issuecomment-7722659611",
+        "https://github.com/alfloop-dev/odayplus/pull/1982",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/shared/identity/invitation_provenance.py#L64",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/priceops.py#L1691-L1714",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/modules/priceops/domain/pricing.py#L351-L361",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/live_business_journeys.py",
+        "https://github.com/alfloop-dev/odayplus/pull/1985",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/shared/identity/invitation_provenance.py#L130-L165",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/apps/api/app/routes/priceops.py#L1691-L1717",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/modules/priceops/domain/pricing.py#L351-L362",
+        "https://github.com/alfloop-dev/odayplus/pull/2001",
+        "https://github.com/alfloop-dev/odayplus/pull/1996",
+        "https://github.com/alfloop-dev/odayplus/pull/1998",
+        "https://github.com/alfloop-dev/odayplus/pull/1999",
+        "https://github.com/alfloop-dev/odayplus/blob/74e714383a2f8cede75c030bd84f307c09a551fb/delivery_toolchain/e2e/live_business_journeys.py",
+        "https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/features/operator/growthViewModel.ts",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md"
+      ]
+    },
+    {
+      "work_item_id": "W22",
+      "last_review_date": "2026-12-20",
+      "observed_status": "F11 #1433 在 12/20 更新了非平台管理員 Staging 實際瀏覽器驗收：已完成邀請／接受、首次登入改密碼、bootstrap來源與零fixture核對，擷取18/21張（6條路由×390/1024/1440）。Issue仍blocked，尚無獨立正式核准。#1997 有窄版導覽／搜尋焦點的原產品修正與本機瀏覽器回歸候選，仍open未合併。",
+      "current_gap": "F11 尚缺可讀 /intake/<id> 造成的3張畫面、radar/listings同像素的頁籤內容對照、release-identity冷啟動504後同版身份讀回，以及作者之外 reviewer 正式結論。#1997 本機合成瀏覽器測試不取代遠端 F11；五類治理／通知／附件能力的其餘原驗收要求保留。 依原任務Tier政策，未明標任務仍為Tier 2；如原owner明標Tier 1，才按既有規則使用AI收據。本次文件不改Tier，18/21紀錄不等於任一Tier已通過。 政策第7層宣稱runtime_env分級與tier1_non_production稽核；實際feature_flags.py沒有兩者，enable assisted_intake_v1_read仍無條件呼叫require_intake_flag_activation():189。#2001未修改此檔。",
+      "evidence_level": "REMOTE_VISUAL_PROGRESS_REPORTED_IN_ISSUE_1433; PR_CANDIDATE_PATCH_READ; NO_NEW_BROWSER_OPERATION",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/issues/1433",
+        "https://github.com/alfloop-dev/odayplus/pull/1953",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsWorkflowDialogs.tsx",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/CanonicalEvidencePanel.tsx",
+        "https://github.com/alfloop-dev/odayplus/pull/1997",
+        "https://github.com/alfloop-dev/odayplus/blob/724b932684ab6ef6881b7c7af08cc2d31859377c/apps/web/features/operator/OperatorConsole.tsx",
+        "https://github.com/alfloop-dev/odayplus/blob/724b932684ab6ef6881b7c7af08cc2d31859377c/apps/web/src/app/operator/operator-layout.css",
+        "https://github.com/alfloop-dev/odayplus/blob/724b932684ab6ef6881b7c7af08cc2d31859377c/tests/e2e/operator-shell-layout.spec.ts",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/shared/infrastructure/persistence/feature_flags.py#L173-L193"
+      ]
+    },
+    {
+      "work_item_id": "W23",
+      "last_review_date": "2026-12-20",
+      "observed_status": "#1968 已於 2026-12-16 06:29:15 Asia/Taipei 合併，無網址人工進件沿原表單與同案補錄/回執恢復。仍不能以此當作 backfill/reconciliation/shadow/canary/rollback核准全部通過，native/operator皆有caller。原runbook明列若干browser/真人/rollout仍待驗；禁止直接整包刪legacy。 12/20另定向核對分級政策與現用flag owner；本次未重跑遷移或正式切換。",
+      "current_gap": "#1968已接通無網址人工進件與同案補錄；剩餘是既有runbook的backfill/reconciliation/shadow/canary/rollback與真人驗收，不是再寫一套表單。整批來源PG驗證保留1件政策時限逾時（單獨原時限重跑通過）。 政策第7層宣稱runtime_env分級與tier1_non_production稽核；實際feature_flags.py沒有兩者，enable assisted_intake_v1_read仍無條件呼叫require_intake_flag_activation():189。#2001未修改此檔。",
+      "evidence_level": "PRIOR_AUDIT_PLUS_TARGETED_TIER_POLICY_SOURCE_RECHECK",
+      "evidence_refs": [
+        "../../operations/ODAY_PLUS_ASSISTED_LISTING_INTAKE_MIGRATION_ROLLOUT_RUNBOOK.md",
+        "https://github.com/alfloop-dev/odayplus/pull/1968",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/shared/infrastructure/persistence/feature_flags.py#L173-L193"
+      ]
+    },
+    {
+      "work_item_id": "W25",
+      "last_review_date": "2026-12-20",
+      "observed_status": "#1998 PR 報告在 Dev 1e1a353a 的 VM Chromium 已重現 /franchisee SSR403、同使用者BFF200，根因為SSR缺Cloud Run服務身分。候選沿既有 resolveGoogleMetadataIdentityToken 加入服務token及fail-closed處理，尚未合併。PR記錄typecheck及5組228個測試通過；當前head CI仍在執行。",
+      "current_gap": "修正尚未進dev；原 W25 franchisee與MarketIntelligence兩個SSR呼叫端、BFF既有行為、身份取得失敗與跨session隔離，仍要在同一候選／部署版驗證。PR中的局部live重現不能當修正後遠端驗收。",
+      "evidence_level": "PR_REPORTS_LIVE_REPRODUCTION; PATCH_CONFIRMS_EXISTING_RESOLVER_REUSE; CANDIDATE_NOT_MERGED; NEW_HEAD_CI_RUNNING",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/api/client.ts",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/src/lib/auth/proxy.ts",
+        "https://github.com/alfloop-dev/odayplus/pull/1998",
+        "https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/src/lib/api/client.ts",
+        "https://github.com/alfloop-dev/odayplus/blob/1e178ad8d36c83d65088a9a884a9b2ce0745f02a/apps/web/src/lib/api/__tests__/client.test.ts",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50642048048"
+      ]
+    },
+    {
+      "work_item_id": "W27",
+      "last_review_date": "2026-12-20",
+      "observed_status": "PR #1963 已於 12/17 20:06 台北合併至 dev，merge 87d08723c1e4；原廢碼清理與36卡／12/16報告已進版本控制主開發分支。舊『Draft未合併／待送審』屬12/16歷史狀態。",
+      "current_gap": "清理的合併階段已完成；本輪未逐檔重新執行產品或現場驗收。仍有caller的Intake／frozen producer遷移與退役繼續歸W23／W24，不把合併清理擴成全部入口收斂已完成。",
+      "evidence_level": "MERGED_TO_DEV; NO_NEW_CODE_TEST_OR_RUNTIME_PROBE",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/pull/1963",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49696297133",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49696296872",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49696296865",
+        "https://github.com/alfloop-dev/odayplus/commit/87d08723c1e425d41695e71c08032598628f5185"
+      ]
+    },
+    {
+      "work_item_id": "W29",
+      "last_review_date": "2026-12-20",
+      "observed_status": "#1999 有治理正式證據匯出接回既有 GeneralSiteScoreExportFactory／受治理留存服務的候選；其scope為有完整來源可證明的SiteScore決策JSON（decision_log/audit）。已加入隔離SQLite正式API重啟讀回／冪等／audit與留存測試，但PR仍open，head3e5aade的CI product總gate失敗。",
+      "current_gap": "#1999 的product-lint-unit(0)/(1)及product-api-contract失敗待原owner修復；尚未合併與母卡遠端複驗。該候選明確不支援PDF/CSV、非SiteScore模組及其他未映射內容，不能視為完整預測／估值／原始附件報告已交付。W29原AVM附件provider與完整報告內容缺口保留。",
+      "evidence_level": "PR_CANDIDATE_PATCH_AND_CI_READ; ISOLATED_TEST_CODE_EXISTS; NO_NEW_RUNTIME_RUN; CI_FAILED",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/governance/CanonicalEvidencePanel.tsx#L251",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/avm/AVMDealRoomWorkspace.tsx#L139",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/StoreOpsForecastSection.tsx",
+        "https://github.com/alfloop-dev/odayplus/pull/1999",
+        "https://github.com/alfloop-dev/odayplus/pull/1996",
+        "https://github.com/alfloop-dev/odayplus/blob/3e5aade9fe5c0f09a6003a0abc109113f4cf7d55/modules/opsboard/application/governance.py",
+        "https://github.com/alfloop-dev/odayplus/blob/3e5aade9fe5c0f09a6003a0abc109113f4cf7d55/tests/integration/test_operator_live_domain_modules.py",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50634331022"
+      ]
+    },
+    {
+      "work_item_id": "W34",
+      "last_review_date": "2026-12-20",
+      "observed_status": "12/17 #1963 已合併，原孤立 intakeFreshness.ts 已隨清理移除。這項刪碼不代表 canonical Intake freshness 已交付；本輪只核對清理合併與變更清單。",
+      "current_gap": "仍須沿 canonical evidence/source-policy owner 提供 fresh/stale/unknown 與時間依據，UI 使用同一判定。原W34整合及指定環境驗收未取得新的完成收據；不要重新新增已移除的前端私有24h判定。",
+      "evidence_level": "CLEANUP_MERGE_AND_COMPARE_RECHECK; CANONICAL_FRESHNESS_ACCEPTANCE_NOT_NEWLY_PROVEN",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/tree/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/api/app/routes/canonical_intakes.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/apps/web/features/operator/network/intake/intakeFreshness.ts",
+        "https://github.com/alfloop-dev/odayplus/pull/1963"
+      ]
+    },
+    {
+      "work_item_id": "W35",
+      "last_review_date": "2026-12-20",
+      "observed_status": "12/20最新dev ee8c9d1的push CI 50642004213成功，但產品7類lanes按tooling scope skipped；最近完整產品CI 50632601016及成功Dev部署50637131272綁4981eec7（22:57台北，dev-admin）。ee8c9d1部署50642603815在23:21查核時仍in_progress。#2001分級技術驗收已合併。",
+      "current_gap": "新正式候選的Staging/Production准入與正式驗收未完成；registry仍指舊f2a97 staging GO，不能覆蓋最新dev。Tier1可自動技術驗收，並不代表Runtime Release准入、Production GO或六旅程收據已完成。最新可查Production成功候選仍23959badb6e5，非本輪GCP探測。",
+      "evidence_level": "READ_EXISTING_CI_DEPLOY_LOGS; LATEST_RELEASE_IN_PROGRESS_AT_CUTOFF; NO_NEW_RUNTIME_OPERATION",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49467054557",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49470683296",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/47775487887",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/47809053296",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/48015386038",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49782232252",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49784285503",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49784285503/job/153387839395",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/gates/RELEASE_GATE_REGISTRY.json",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/docs/evidence/runtime/ODP-PRODUCTION-CLOSEOUT-23959BADB-1783/README.md",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/infra/db/migrations/versions/0033_store_opening_authority_lineage.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/deploy-dev.yml#L975-L988",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/deploy-dev.yml#L1107-L1137",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50642004213",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50632601016",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50637131272",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50642603815",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/gates/RELEASE_GATE_REGISTRY.json"
+      ]
+    },
+    {
+      "work_item_id": "W36",
+      "last_review_date": "2026-12-20",
+      "observed_status": "main仍574dde52b569（8/7）；最新promotion 50642610650在Require final production release GO失敗，job156265958522已讀到舊f2a97候選/staging界線與E2E-EXP-002/receipt-count不符。#2001未完成main對齊或改production promotion的授權語意。",
+      "current_gap": "promotion觸發/目標仍未按實際production closeout收斂；main未首次對齊。新分級不把staging自動收據轉成production GO。祖先rollback與FF-only/main=runtime的政策例外仍需原owner定案；dev準備workflow不代表default branch已載入。",
+      "evidence_level": "READ_CURRENT_BRANCH_AND_FAILED_ACTIONS_LOG; NO_MAIN_MUTATION",
+      "evidence_refs": [
+        "https://github.com/alfloop-dev/odayplus/actions/runs/47809053296",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49470692571",
+        "https://github.com/alfloop-dev/odayplus/tree/574dde52b56992b5088aedc74332e2e90fb40b44",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49784299841",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/49784299841/job/153375252189",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/.github/workflows/promote-dev-to-main.yml",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/check_product_release_gate.py",
+        "https://github.com/alfloop-dev/odayplus/blob/72da41adccb63f44180f220e9f519ad96d844784/delivery_toolchain/e2e/check_release_gate_registry.py",
+        "https://github.com/alfloop-dev/odayplus/actions/runs/50642610650/job/156265958522",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/.github/workflows/promote-dev-to-main.yml",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/delivery_toolchain/e2e/check_product_release_gate.py",
+        "https://github.com/alfloop-dev/odayplus/blob/ee8c9d1bd7cea3350153d0996cc42dd15fe42986/docs/evidence/runtime/ODP-CORE-OPS-PROD-READINESS-PACK-001/tiered-acceptance-policy.md"
+      ]
+    }
+  ],
+  "limits": [
+    "本次只讀既有GitHub/Actions與源碼，沒有新產品測試、資料寫入、訓練、瀏覽器業務操作或部署。",
+    "PR body及Issue的遠端證據是原作者報告；本輪沒有下載全部截圖或代替正式驗收。",
+    "工作卡保存原條件；新的適用Tier須由原owner依既有流程明標，本文件沒有更改task registry。"
+  ]
+}

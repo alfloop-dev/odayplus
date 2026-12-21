@@ -1,5 +1,7 @@
 # Web → API 接線矩陣（2026-12-16 複查）
 
+> **12/20交付註記（接線矩陣增補）：** 以下為12/16固定基準。原清理#1963與NetPlan#1931、角色#1982/#1985已有後續合併；SSR/Growth與治理匯出另有#1996–#1999候選。最新狀態、分級驗收及修正工作見 [12/20報告](ODAY_PLUS_EXECUTION_BACKLOG_2026-12-15/progress-review-2026-12-20.md)，不把舊狀態當現在未完成項。
+
 狀態：目前程式接線盤點；不是新的 E2E／部署驗收收據。
 檢查基準：`alfloop-dev/odayplus dev 72da41adccb63f44180f220e9f519ad96d844784`。
 範圍：原 ODP-PV-010 表中的 9 個 feature，核對現用頁面／workspace、前端 client、後端 router 與資料缺件處理。

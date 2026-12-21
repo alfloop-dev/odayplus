@@ -426,3 +426,43 @@ def test_cli_require_go_tier1_skips_production_go_and_validates_visual_receipt(
     assert result.value.code == 0, output
     assert "[SKIP] Tier tier1" in output
     assert "[PASS] Package 10 authenticated Cloud Run visual approval is complete." in output
+
+
+def test_aliased_radar_and_listings_routes_allow_identical_pixels_at_same_viewport(tmp_path: Path) -> None:
+    payload = valid_remote_visual_payload(tmp_path)
+    by_pair = {(s["route"], s["viewport"]): s for s in payload["screenshots"]}
+    radar = by_pair[("/operator?ws=network&tab=radar", 1024)]
+    listings = by_pair[("/operator?ws=network&tab=listings", 1024)]
+    listings_path = tmp_path / listings["path"]
+    listings_path.write_bytes((tmp_path / radar["path"]).read_bytes())
+    listings["sha256"] = radar["sha256"]
+    assert check_payload(tmp_path, payload) == []
+
+    # Reusing the same file path between aliased routes is still forbidden.
+    listings["path"] = radar["path"]
+    errors = check_payload(tmp_path, payload)
+    assert any("reuses a screenshot path" in error for error in errors), errors
+
+
+def test_aliased_routes_still_reject_pixel_reuse_across_viewports_or_other_routes(tmp_path: Path) -> None:
+    payload = valid_remote_visual_payload(tmp_path)
+    by_pair = {(s["route"], s["viewport"]): s for s in payload["screenshots"]}
+    # Non-aliased routes at the same viewport must remain distinct.
+    op = by_pair[("/operator", 1024)]
+    store = by_pair[("/operator?ws=store", 1024)]
+    (tmp_path / store["path"]).write_bytes((tmp_path / op["path"]).read_bytes())
+    store["sha256"] = op["sha256"]
+    errors = check_payload(tmp_path, payload)
+    assert any("reuses screenshot content" in error for error in errors), errors
+    assert any("reuses screenshot pixels" in error for error in errors), errors
+
+    # Same aliased routes at different viewports must remain distinct.
+    payload2 = valid_remote_visual_payload(tmp_path)
+    by_pair2 = {(s["route"], s["viewport"]): s for s in payload2["screenshots"]}
+    r1024 = by_pair2[("/operator?ws=network&tab=radar", 1024)]
+    l1440 = by_pair2[("/operator?ws=network&tab=listings", 1440)]
+    (tmp_path / l1440["path"]).write_bytes((tmp_path / r1024["path"]).read_bytes())
+    l1440["sha256"] = r1024["sha256"]
+    errors2 = check_payload(tmp_path, payload2)
+    assert any("width matching" in error for error in errors2), errors2
+    assert any("reuses screenshot content" in error for error in errors2), errors2
