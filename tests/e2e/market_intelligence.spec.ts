@@ -1,25 +1,46 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+import { primeOperatorPersona } from "./_operatorPersona";
+
+const MARKET_INTELLIGENCE_DEEP_LINK =
+  "/operator?ws=network&panel=market-intelligence&site_id=site-1&site_ids=site-1,site-2";
+
+async function expectMarketIntelligenceInNetwork(page: Page) {
+  // One panel only, mounted inside the Network workspace and nowhere else.
+  await expect(page.getByTestId("market-intelligence-panel")).toHaveCount(1);
+  const panel = page
+    .getByTestId("network-find-areas-workspace")
+    .getByTestId("market-intelligence-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel.getByRole("heading", { level: 2, name: "Market Intelligence", exact: true })).toBeVisible();
+
+  // Since the backend might not have mocked data for these endpoints, the
+  // sections may be empty. An error state is not accepted here.
+  await expect(panel.getByTestId("market-explorer").or(panel.getByTestId("market-explorer-empty"))).toBeVisible();
+  await expect(panel.getByTestId("site-dossier").or(panel.getByTestId("site-dossier-empty"))).toBeVisible();
+  await expect(panel.getByTestId("candidate-compare").or(panel.getByTestId("candidate-compare-empty"))).toBeVisible();
+}
 
 test.describe("Market Intelligence Features", () => {
-  test("Market Explorer, Site Dossier, and Candidate Compare render without crashing", async ({ page }) => {
-    // Market intelligence is an operator network panel, not a standalone route.
-    await page.goto(
-      "/operator?ws=network&panel=market-intelligence&site_id=site-1&site_ids=site-1,site-2",
-    );
+  test("Market Explorer, Site Dossier, and Candidate Compare render inside Network and survive a reload", async ({ page }) => {
+    await primeOperatorPersona(page, "expansion-manager");
+    await page.goto(MARKET_INTELLIGENCE_DEEP_LINK);
+    await expectMarketIntelligenceInNetwork(page);
 
-    // The page should have the headers
-    await expect(page.getByRole("heading", { level: 1, name: "Market Intelligence", exact: true })).toHaveText("Market Intelligence");
+    await page.reload();
+    await expectMarketIntelligenceInNetwork(page);
+    const params = new URL(page.url()).searchParams;
+    expect(params.get("ws")).toBe("network");
+    expect(params.get("panel")).toBe("market-intelligence");
+    expect(params.get("site_id")).toBe("site-1");
+    expect(params.get("site_ids")).toBe("site-1,site-2");
+  });
 
-    // Since the backend might not have mocked data for these endpoints,
-    // the components might show "No cells found" or "No evidence" or throw errors.
-    // We just verify they are mounted and not completely crashing the app.
-    const marketExplorer = page.getByTestId("market-explorer").or(page.getByTestId("market-explorer-empty"));
-    await expect(marketExplorer).toBeVisible();
-
-    const siteDossier = page.getByTestId("site-dossier").or(page.getByTestId("site-dossier-empty"));
-    await expect(siteDossier).toBeVisible();
-
-    const candidateCompare = page.getByTestId("candidate-compare").or(page.getByTestId("candidate-compare-empty"));
-    await expect(candidateCompare).toBeVisible();
+  test("the deep link does not show the panel to a persona without the Network workspace", async ({ page }) => {
+    await primeOperatorPersona(page, "ops-lead");
+    await page.goto(MARKET_INTELLIGENCE_DEEP_LINK);
+    await expect(page.getByRole("region", { name: "Today KPI cards" })).toBeVisible();
+    await expect(page.getByTestId("network-find-areas-workspace")).toHaveCount(0);
+    await expect(page.getByTestId("market-intelligence-panel")).toHaveCount(0);
   });
 });
