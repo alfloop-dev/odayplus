@@ -77,6 +77,9 @@ from packages.oday_data_product_contracts_client.models.site_market_context impo
 from packages.oday_data_product_contracts_client.models.site_market_context import (
     CONTRACT_VERSION as MARKET_CONTEXT_CONTRACT_VERSION,
 )
+from packages.oday_data_product_contracts_client.models.site_market_context import (
+    PeriodGrain,
+)
 
 CONTRACT_ID = "odayplus.netplan-emgi.v1"
 CONTRACT_VERSION = "1.0.0"
@@ -143,9 +146,12 @@ def _text(value: Any) -> str | None:
 
 
 _SUPPORTED_CURRENCIES = frozenset({"TWD"})
-_SUPPORTED_PERIOD_UNITS = frozenset({"month"})
+_SUPPORTED_SOURCE_PERIOD_GRAINS = frozenset({PeriodGrain.MONTHLY.value})
+_SUPPORTED_FINANCIAL_PERIOD_UNITS = frozenset({"month"})
 _VERSIONED_BASIS_FIELDS = (
     "as_of",
+    "effective_as_of",
+    "knowledge_as_of",
     "currency",
     "period_grain",
     "period_key",
@@ -972,6 +978,8 @@ class NetPlanEmgiIntegrationService:
                 )
 
         ctx_as_of_raw = _ctx_value("as_of")
+        ctx_effective_as_of_raw = _ctx_value("effective_as_of")
+        ctx_knowledge_as_of_raw = _ctx_value("knowledge_as_of")
         ctx_currency_raw = _ctx_value("currency")
         ctx_period_grain_raw = _ctx_value("period_grain")
         ctx_period_key_raw = _ctx_value("period_key")
@@ -998,13 +1006,42 @@ class NetPlanEmgiIntegrationService:
                     "Economics financial basis as_of is invalid.",
                 )
 
+        ctx_effective_as_of: datetime | None = None
+        if ctx_effective_as_of_raw is not None:
+            ctx_effective_as_of = _parse_utc_instant(ctx_effective_as_of_raw)
+            if ctx_effective_as_of is None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Market context effective_as_of is invalid.",
+                )
+
+        ctx_knowledge_as_of: datetime | None = None
+        if ctx_knowledge_as_of_raw is not None:
+            ctx_knowledge_as_of = _parse_utc_instant(ctx_knowledge_as_of_raw)
+            if ctx_knowledge_as_of is None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Market context knowledge_as_of is invalid.",
+                )
+
         if (
-            ctx_period_grain_raw is not None
-            and _text(ctx_period_grain_raw) not in _SUPPORTED_PERIOD_UNITS
+            ctx_effective_as_of is not None
+            and ctx_as_of is not None
+            and ctx_effective_as_of != ctx_as_of
         ):
             verdict.downgrade(
                 CandidateAdmission.WITHHELD_PROVENANCE,
-                "Economics financial basis period_grain must be 'month'.",
+                "Market context effective_as_of disagrees with as_of.",
+            )
+        resolved_ctx_as_of = ctx_effective_as_of or ctx_as_of or ctx_knowledge_as_of
+
+        if (
+            ctx_period_grain_raw is not None
+            and _text(ctx_period_grain_raw) not in _SUPPORTED_SOURCE_PERIOD_GRAINS
+        ):
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Market context period_grain must be 'MONTHLY'.",
             )
 
         assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
@@ -1043,6 +1080,46 @@ class NetPlanEmgiIntegrationService:
                     "Economics format_code or format_version does not match persisted format snapshot.",
                 )
 
+        # Verify persisted metrics/decision match the persisted base scenario summary
+        # without recomputing SiteEconomics.
+        scenarios_map = _as_mapping(_field(economics_doc, "scenarios"))
+        base_scenario = _as_mapping(scenarios_map.get("base"))
+        if base_scenario:
+            econ_metrics = _field(economics_doc, "metrics")
+            metrics_ebitda = _number(_field(econ_metrics, "average_monthly_ebitda"))
+            base_ebitda = _number(base_scenario.get("average_monthly_ebitda"))
+            if (
+                metrics_ebitda is None
+                or base_ebitda is None
+                or not math.isclose(metrics_ebitda, base_ebitda, rel_tol=0.0, abs_tol=1e-6)
+            ):
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics metrics average_monthly_ebitda does not match persisted base scenario.",
+                )
+            for metric_name in ("levered_npv", "unlevered_npv"):
+                metric_val = _number(_field(econ_metrics, metric_name))
+                base_val = _number(base_scenario.get(metric_name))
+                if metric_val is not None and base_val is not None and not math.isclose(
+                    metric_val, base_val, rel_tol=0.0, abs_tol=1e-6
+                ):
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        f"Economics metrics {metric_name} does not match persisted base scenario.",
+                    )
+            doc_rec = _text(_field(_field(economics_doc, "decision"), "recommendation"))
+            base_rec = _text(base_scenario.get("recommendation"))
+            if doc_rec is not None and base_rec is not None and doc_rec != base_rec:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics decision recommendation does not match persisted base scenario.",
+                )
+        elif assumptions_map and "scenarios" in _as_mapping(economics_doc):
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics document is missing persisted base scenario summary.",
+            )
+
         fb = _as_mapping(econ_meta.get("financial_basis"))
         hash_currency = ctx_currency or _text(fb.get("currency")) or "TWD"
         computed_assumptions_sha = compute_economics_assumptions_sha256(
@@ -1057,10 +1134,53 @@ class NetPlanEmgiIntegrationService:
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics financial basis as_of is missing or invalid.",
                 )
-            elif ctx_as_of is not None and fb_as_of != ctx_as_of:
+            elif resolved_ctx_as_of is not None and fb_as_of != resolved_ctx_as_of:
                 verdict.downgrade(
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics financial basis as_of mismatch.",
+                )
+
+            fb_effective_as_of: datetime | None = None
+            if fb.get("effective_as_of") is not None:
+                fb_effective_as_of = _parse_utc_instant(fb.get("effective_as_of"))
+                if fb_effective_as_of is None:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Economics financial basis effective_as_of is invalid.",
+                    )
+                elif ctx_effective_as_of is not None and fb_effective_as_of != ctx_effective_as_of:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Economics financial basis effective_as_of mismatch.",
+                    )
+                elif fb_as_of is not None and fb_effective_as_of != fb_as_of:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Economics financial basis effective_as_of disagrees with as_of.",
+                    )
+            elif ctx_effective_as_of is not None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis effective_as_of is missing.",
+                )
+
+            fb_knowledge_as_of: datetime | None = None
+            if fb.get("knowledge_as_of") is not None:
+                fb_knowledge_as_of = _parse_utc_instant(fb.get("knowledge_as_of"))
+                if fb_knowledge_as_of is None:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Economics financial basis knowledge_as_of is invalid.",
+                    )
+                elif ctx_knowledge_as_of is not None and fb_knowledge_as_of != ctx_knowledge_as_of:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Economics financial basis knowledge_as_of mismatch.",
+                    )
+            elif ctx_knowledge_as_of is not None:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis knowledge_as_of is missing.",
                 )
 
             fb_currency = _text(fb.get("currency"))
@@ -1076,17 +1196,17 @@ class NetPlanEmgiIntegrationService:
                 )
 
             fb_period_unit = _text(fb.get("period_unit"))
-            if fb_period_unit not in _SUPPORTED_PERIOD_UNITS:
+            if fb_period_unit not in _SUPPORTED_FINANCIAL_PERIOD_UNITS:
                 verdict.downgrade(
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics financial basis period_unit must be 'month'.",
                 )
 
             fb_period_grain = _text(fb.get("period_grain"))
-            if fb_period_grain not in _SUPPORTED_PERIOD_UNITS:
+            if fb_period_grain not in _SUPPORTED_SOURCE_PERIOD_GRAINS:
                 verdict.downgrade(
                     CandidateAdmission.WITHHELD_PROVENANCE,
-                    "Economics financial basis period_grain must be 'month'.",
+                    "Economics financial basis period_grain must be 'MONTHLY'.",
                 )
             elif ctx_period_grain_raw is not None and fb_period_grain != _text(ctx_period_grain_raw):
                 verdict.downgrade(
@@ -1163,6 +1283,18 @@ class NetPlanEmgiIntegrationService:
 
             return (
                 ("as_of", fb_as_of.isoformat() if fb_as_of is not None else fb.get("as_of")),
+                (
+                    "effective_as_of",
+                    fb_effective_as_of.isoformat()
+                    if fb_effective_as_of is not None
+                    else fb.get("effective_as_of"),
+                ),
+                (
+                    "knowledge_as_of",
+                    fb_knowledge_as_of.isoformat()
+                    if fb_knowledge_as_of is not None
+                    else fb.get("knowledge_as_of"),
+                ),
                 ("currency", fb_currency),
                 ("period_unit", fb_period_unit),
                 ("period_grain", fb_period_grain),
@@ -1186,14 +1318,16 @@ class NetPlanEmgiIntegrationService:
 
         # Case B: real SiteEconomicsDocument with full persisted assumptions snapshot.
         if computed_assumptions_sha is not None:
-            resolved_as_of = ctx_as_of or _parse_utc_instant(_field(economics_doc, "evaluated_at"))
+            resolved_as_of = resolved_ctx_as_of or _parse_utc_instant(
+                _field(economics_doc, "evaluated_at")
+            )
             if resolved_as_of is None:
                 verdict.downgrade(
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics financial basis as_of is missing or invalid.",
                 )
             resolved_currency = ctx_currency or "TWD"
-            resolved_period_grain = _text(ctx_period_grain_raw) or "month"
+            resolved_period_grain = _text(ctx_period_grain_raw) or PeriodGrain.MONTHLY.value
             resolved_period_key = _text(ctx_period_key_raw)
             format_code = _text(_field(economics_doc, "format_code")) or "unknown"
             format_version = _text(_field(economics_doc, "format_version")) or "unknown"
@@ -1205,6 +1339,14 @@ class NetPlanEmgiIntegrationService:
             )
             return (
                 ("as_of", resolved_as_of.isoformat() if resolved_as_of is not None else None),
+                (
+                    "effective_as_of",
+                    ctx_effective_as_of.isoformat() if ctx_effective_as_of is not None else None,
+                ),
+                (
+                    "knowledge_as_of",
+                    ctx_knowledge_as_of.isoformat() if ctx_knowledge_as_of is not None else None,
+                ),
                 ("currency", resolved_currency),
                 ("period_unit", "month"),
                 ("period_grain", resolved_period_grain),

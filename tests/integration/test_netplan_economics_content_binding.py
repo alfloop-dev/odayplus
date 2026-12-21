@@ -123,9 +123,10 @@ def test_same_version_financial_readback_across_economics_repository_avm_netplan
     context = {
         **_market_context(),
         "tenant_id": TENANT_ID,
-        "as_of": as_of,
+        "effective_as_of": as_of,
+        "knowledge_as_of": as_of,
         "currency": "TWD",
-        "period_grain": "month",
+        "period_grain": "MONTHLY",
         "period_key": "2026-12",
         "dataset_version": "sim-unified-v1",
     }
@@ -207,9 +208,11 @@ def test_same_version_financial_readback_across_economics_repository_avm_netplan
 
     expected_basis = candidate.evidence.to_dict()["financial_basis"]
     assert expected_basis["as_of"] == as_of
+    assert expected_basis["effective_as_of"] == as_of
+    assert expected_basis["knowledge_as_of"] == as_of
     assert expected_basis["currency"] == "TWD"
     assert expected_basis["period_unit"] == "month"
-    assert expected_basis["period_grain"] == "month"
+    assert expected_basis["period_grain"] == "MONTHLY"
     assert expected_basis["period_key"] == "2026-12"
     assert expected_basis["horizon_months"] == persisted_economics.horizon_months
     assert expected_basis["lease_term_months"] == persisted_economics.assumptions.lease_term_months
@@ -291,9 +294,10 @@ def test_versioned_financial_basis_mismatch_is_withheld_by_netplan_adapter(tampe
     context = {
         **_market_context(),
         "tenant_id": TENANT_ID,
-        "as_of": "2026-12-02T00:00:00+00:00",
+        "effective_as_of": "2026-12-02T00:00:00+00:00",
+        "knowledge_as_of": "2026-12-02T00:00:00+00:00",
         "currency": "TWD",
-        "period_grain": "month",
+        "period_grain": "MONTHLY",
         "period_key": "2026-12",
         "dataset_version": "sim-unified-v1",
     }
@@ -351,9 +355,11 @@ def test_versioned_financial_basis_mismatch_is_withheld_by_netplan_adapter(tampe
         sha = compute_economics_assumptions_sha256(economics, currency="TWD")
         basis = {
             "as_of": "2026-12-02T00:00:00+00:00",
+            "effective_as_of": "2026-12-02T00:00:00+00:00",
+            "knowledge_as_of": "2026-12-02T00:00:00+00:00",
             "currency": "TWD",
             "period_unit": "month",
-            "period_grain": "month",
+            "period_grain": "MONTHLY",
             "period_key": "2026-12",
             "horizon_months": economics.horizon_months,
             "lease_term_months": economics.assumptions.lease_term_months,
@@ -363,6 +369,7 @@ def test_versioned_financial_basis_mismatch_is_withheld_by_netplan_adapter(tampe
         }
         if tamper == "as_of":
             basis["as_of"] = "2026-12-03T00:00:00+00:00"
+            basis["effective_as_of"] = "2026-12-03T00:00:00+00:00"
         elif tamper == "period_key":
             basis["period_key"] = "2026-11"
         elif tamper == "source_version":
@@ -398,9 +405,10 @@ def test_explicit_financial_basis_rejects_unverifiable_assumptions_snapshot(
     context = {
         **_market_context(),
         "tenant_id": TENANT_ID,
-        "as_of": "2026-12-02T00:00:00+00:00",
+        "effective_as_of": "2026-12-02T00:00:00+00:00",
+        "knowledge_as_of": "2026-12-02T00:00:00+00:00",
         "currency": "TWD",
-        "period_grain": "month",
+        "period_grain": "MONTHLY",
         "period_key": "2026-12",
         "dataset_version": "sim-unified-v1",
     }
@@ -427,9 +435,11 @@ def test_explicit_financial_basis_rejects_unverifiable_assumptions_snapshot(
     assert sha is not None
     explicit_basis = {
         "as_of": "2026-12-02T00:00:00+00:00",
+        "effective_as_of": "2026-12-02T00:00:00+00:00",
+        "knowledge_as_of": "2026-12-02T00:00:00+00:00",
         "currency": "TWD",
         "period_unit": "month",
-        "period_grain": "month",
+        "period_grain": "MONTHLY",
         "period_key": "2026-12",
         "horizon_months": economics.horizon_months,
         "lease_term_months": economics.assumptions.lease_term_months,
@@ -469,9 +479,10 @@ def test_tampered_target_format_snapshot_without_explicit_basis_is_withheld():
     context = {
         **_market_context(),
         "tenant_id": TENANT_ID,
-        "as_of": "2026-12-02T00:00:00+00:00",
+        "effective_as_of": "2026-12-02T00:00:00+00:00",
+        "knowledge_as_of": "2026-12-02T00:00:00+00:00",
         "currency": "TWD",
-        "period_grain": "month",
+        "period_grain": "MONTHLY",
         "period_key": "2026-12",
         "dataset_version": "sim-unified-v1",
     }
@@ -524,7 +535,7 @@ def test_outer_wrapper_version_change_cannot_relabel_old_economics_document(
 
     child_context = {
         **_market_context(),
-        "period_grain": "month",
+        "period_grain": "MONTHLY",
         "period_key": "2026-12",
     }
     wrapper = {
@@ -532,9 +543,10 @@ def test_outer_wrapper_version_change_cannot_relabel_old_economics_document(
         "contract_id": "emgi.site-market-context.v1",
         "tenant_id": TENANT_ID,
         "dataset_version": "sim-unified-v1",
-        "as_of": "2026-12-02T00:00:00+00:00",
+        "effective_as_of": "2026-12-02T00:00:00+00:00",
+        "knowledge_as_of": "2026-12-02T00:00:00+00:00",
         "currency": "TWD",
-        "period_grain": "month",
+        "period_grain": "MONTHLY",
         "period_key": "2026-12",
         "contexts": [child_context],
     }
@@ -565,7 +577,7 @@ def test_outer_wrapper_version_change_cannot_relabel_old_economics_document(
     if wrapper_tamper == "dataset_version":
         candidate_wrapper["dataset_version"] = "sim-unified-v2"
     elif wrapper_tamper == "as_of":
-        candidate_wrapper["as_of"] = "2026-12-09T00:00:00+00:00"
+        candidate_wrapper["effective_as_of"] = "2026-12-09T00:00:00+00:00"
     elif wrapper_tamper == "strip_document_sha":
         stripped_meta = deepcopy(economics.metadata)
         stripped_meta.pop("source_market_context_document_sha256", None)
@@ -592,6 +604,10 @@ def test_outer_wrapper_version_change_cannot_relabel_old_economics_document(
     "tamper",
     [
         "tamper_metrics_outlay_zero",
+        "tamper_metrics_ebitda_vs_base_scenario",
+        "tamper_metrics_levered_npv_vs_base_scenario",
+        "tamper_decision_rec_vs_base_scenario",
+        "drop_base_scenario",
         "tamper_outer_format_version_no_fb",
         "tamper_outer_format_version_with_fb",
         "tamper_outer_format_code",
@@ -599,7 +615,13 @@ def test_outer_wrapper_version_change_cannot_relabel_old_economics_document(
         "tamper_fb_period_unit_year",
         "tamper_fb_period_unit_missing",
         "tamper_fb_period_grain_year",
+        "tamper_fb_period_grain_annual",
+        "tamper_fb_period_grain_lowercase_month",
+        "tamper_fb_effective_as_of_mismatch",
+        "tamper_fb_knowledge_as_of_mismatch",
         "tamper_context_period_grain_year",
+        "tamper_context_period_grain_annual",
+        "tamper_context_period_grain_lowercase_month",
         "tamper_fb_lease_term_missing",
         "tamper_operating_snapshot_area_ping",
     ],
@@ -617,9 +639,10 @@ def test_economics_internal_consistency_and_unit_tampers_withhold_candidate_inpu
     context = {
         **_market_context(),
         "tenant_id": TENANT_ID,
-        "as_of": "2026-12-02T00:00:00+00:00",
+        "effective_as_of": "2026-12-02T00:00:00+00:00",
+        "knowledge_as_of": "2026-12-02T00:00:00+00:00",
         "currency": "TWD",
-        "period_grain": "month",
+        "period_grain": "MONTHLY",
         "period_key": "2026-12",
         "dataset_version": "sim-unified-v1",
     }
@@ -647,9 +670,11 @@ def test_economics_internal_consistency_and_unit_tampers_withhold_candidate_inpu
     assert sha is not None
     explicit_basis = {
         "as_of": "2026-12-02T00:00:00+00:00",
+        "effective_as_of": "2026-12-02T00:00:00+00:00",
+        "knowledge_as_of": "2026-12-02T00:00:00+00:00",
         "currency": "TWD",
         "period_unit": "month",
-        "period_grain": "month",
+        "period_grain": "MONTHLY",
         "period_key": "2026-12",
         "horizon_months": economics.horizon_months,
         "lease_term_months": economics.assumptions.lease_term_months,
@@ -665,6 +690,28 @@ def test_economics_internal_consistency_and_unit_tampers_withhold_candidate_inpu
             economics,
             metrics=replace(economics.metrics, total_initial_cash_outlay=0.0),
         )
+    elif tamper == "tamper_metrics_ebitda_vs_base_scenario":
+        tampered_econ = replace(
+            economics,
+            metrics=replace(economics.metrics, average_monthly_ebitda=1_000_000.0),
+        )
+    elif tamper == "tamper_metrics_levered_npv_vs_base_scenario":
+        tampered_econ = replace(
+            economics,
+            metrics=replace(
+                economics.metrics, levered_npv=economics.metrics.levered_npv + 500_000.0
+            ),
+        )
+    elif tamper == "tamper_decision_rec_vs_base_scenario":
+        from modules.site_economics.domain.models import EconomicsDecision
+
+        bad_scenarios = deepcopy(economics.scenarios)
+        bad_scenarios["base"] = replace(
+            bad_scenarios["base"], recommendation=EconomicsDecision.REJECT.value
+        )
+        tampered_econ = replace(economics, scenarios=bad_scenarios)
+    elif tamper == "drop_base_scenario":
+        tampered_econ = replace(economics, scenarios={})
     elif tamper == "tamper_outer_format_version_no_fb":
         tampered_econ = replace(economics, format_version="9.9.9-tampered")
     elif tamper == "tamper_outer_format_version_with_fb":
@@ -693,14 +740,44 @@ def test_economics_internal_consistency_and_unit_tampers_withhold_candidate_inpu
             economics,
             metadata={**deepcopy(economics.metadata), "financial_basis": bad_basis},
         )
-    elif tamper == "tamper_fb_period_grain_year":
-        bad_basis = {**explicit_basis, "period_grain": "year"}
+    elif tamper in (
+        "tamper_fb_period_grain_year",
+        "tamper_fb_period_grain_annual",
+        "tamper_fb_period_grain_lowercase_month",
+    ):
+        bad_grain = {
+            "tamper_fb_period_grain_year": "year",
+            "tamper_fb_period_grain_annual": "ANNUAL",
+            "tamper_fb_period_grain_lowercase_month": "month",
+        }[tamper]
+        bad_basis = {**explicit_basis, "period_grain": bad_grain}
         tampered_econ = replace(
             economics,
             metadata={**deepcopy(economics.metadata), "financial_basis": bad_basis},
         )
-    elif tamper == "tamper_context_period_grain_year":
-        tampered_context["period_grain"] = "year"
+    elif tamper == "tamper_fb_effective_as_of_mismatch":
+        bad_basis = {**explicit_basis, "effective_as_of": "2026-12-09T00:00:00+00:00"}
+        tampered_econ = replace(
+            economics,
+            metadata={**deepcopy(economics.metadata), "financial_basis": bad_basis},
+        )
+    elif tamper == "tamper_fb_knowledge_as_of_mismatch":
+        bad_basis = {**explicit_basis, "knowledge_as_of": "2026-12-09T00:00:00+00:00"}
+        tampered_econ = replace(
+            economics,
+            metadata={**deepcopy(economics.metadata), "financial_basis": bad_basis},
+        )
+    elif tamper in (
+        "tamper_context_period_grain_year",
+        "tamper_context_period_grain_annual",
+        "tamper_context_period_grain_lowercase_month",
+    ):
+        bad_grain = {
+            "tamper_context_period_grain_year": "year",
+            "tamper_context_period_grain_annual": "ANNUAL",
+            "tamper_context_period_grain_lowercase_month": "month",
+        }[tamper]
+        tampered_context["period_grain"] = bad_grain
         tampered_feas = SiteFeasibilityService().evaluate_feasibility(
             site_id=SITE_ID,
             market_context=tampered_context,
@@ -776,3 +853,131 @@ def test_missing_economics_metrics_withholds_candidate_input_none(missing_metric
     assert decision.admission is CandidateAdmission.WITHHELD_INCOMPLETE
     assert decision.candidate_input is None
     assert plan_doc.candidate_site_inputs() == ()
+
+
+def test_official_site_market_context_document_monthly_and_clocks_admitted():
+    from modules.site_economics import SimulationOverrides, SiteEconomicsService
+    from modules.site_feasibility import SiteFeasibilityService
+    from modules.sitescore.v3 import SiteScoreV3Service
+    from packages.oday_data_product_contracts_client.models.site_market_context import (
+        PeriodGrain,
+        SiteMarketContextDocument,
+    )
+    from tests.integration.test_netplan_emgi import _survey
+    from tests.site_economics_fixtures import synthetic_g2_registry
+
+    effective = "2026-12-01T00:00:00+00:00"
+    knowledge = "2026-12-02T06:00:00+00:00"
+    support = {"sample_count": 1, "observation_count": 1}
+    child = {
+        "context_id": "ctx-official-001",
+        "period_grain": PeriodGrain.MONTHLY.value,
+        "period_key": "2026-12",
+        "effective_as_of": effective,
+        "knowledge_as_of": knowledge,
+        "identity": {
+            "site_id": SITE_ID,
+            "latitude": 25.0,
+            "longitude": 121.0,
+            "h3_resolution": 9,
+            "primary_h3_index": "8928308280fffff",
+            "metadata": {"zoning": "commercial"},
+        },
+        "listing": {
+            "status": "available",
+            "average_area_ping": 28.0,
+            "median_asking_rent_per_ping": 2_400.0,
+        },
+        "demand": {
+            "status": "available",
+            "total_population": 22_000.0,
+            "density_per_sq_km": 14_000.0,
+        },
+        "competitor": {
+            "status": "available",
+            "active_competitors": 2,
+            "competitor_density_per_sq_km": 1.5,
+        },
+        "rent": {"status": "available", "median_rent_per_ping": 2_400.0},
+        "catchment": {
+            "status": "available",
+            "catchment_id": "catchment-official-001",
+            "cutoff_seconds": 600,
+            "geom": {"type": "Polygon", "coordinates": []},
+            "graph_version": "engineering",
+            "routing_engine": "engineering",
+            "travel_mode": "pedestrian",
+        },
+        "poi": {"status": "unavailable"},
+        "traffic": {"status": "unavailable"},
+        "mobility": {"status": "unavailable"},
+        "event": {"status": "unavailable"},
+        "coverage": {"overall_readiness": "ready", "domain_coverage": {}},
+        "source_support": support,
+        "component_manifest_refs": [
+            {
+                "component_id": "component-official-001",
+                "component_kind": "CUSTOM",
+                "contract_id": "emgi.site-market-context.v1",
+                "sha256": "a" * 64,
+                "feature_manifest_id": MANIFEST_ID,
+            }
+        ],
+        "metadata": {
+            "demand_score": 0.8,
+            "format_score": 0.9,
+            "ramp_score": 0.85,
+            "cannibalization_score": 0.1,
+            "economics_score": 0.95,
+            "policy_score": 1.0,
+        },
+    }
+    doc = SiteMarketContextDocument.from_dict(
+        {
+            "document_id": "smc-official-001",
+            "generated_at": knowledge,
+            "period_grain": PeriodGrain.MONTHLY.value,
+            "period_key": "2026-12",
+            "effective_as_of": effective,
+            "knowledge_as_of": knowledge,
+            "tenant_id": TENANT_ID,
+            "source_support": support,
+            "component_manifest_refs": child["component_manifest_refs"],
+            "contexts": [child],
+        }
+    )
+    payload = doc.to_dict()
+    payload["contexts"][0].update(child["metadata"])
+    feasibility = SiteFeasibilityService().evaluate_feasibility(
+        site_id=SITE_ID,
+        market_context=payload,
+        surveys=[_survey(SITE_ID)],
+        tenant_id=TENANT_ID,
+    )
+    economics = SiteEconomicsService(registry=synthetic_g2_registry()).evaluate_site_market_context(
+        market_context=payload,
+        tenant_id=TENANT_ID,
+        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0),
+    )
+    sitescore = SiteScoreV3Service().evaluate(
+        site_id=SITE_ID,
+        manifest_id=MANIFEST_ID,
+        market_context=payload,
+        feasibility_doc=feasibility,
+        economics_doc=economics,
+        tenant_id=TENANT_ID,
+    )
+    decision = _build(
+        market_context=payload,
+        sitescore_doc=sitescore,
+        feasibility_doc=feasibility,
+        economics_doc=economics,
+    )
+    assert decision.admission is CandidateAdmission.ADMITTED
+    assert decision.candidate_input is not None
+    basis = dict(decision.evidence.financial_basis)
+    assert basis["period_grain"] == "MONTHLY"
+    assert basis["period_unit"] == "month"
+    assert basis["effective_as_of"] == effective
+    assert basis["knowledge_as_of"] == knowledge
+    assert basis["as_of"] == effective

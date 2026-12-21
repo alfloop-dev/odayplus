@@ -102,6 +102,7 @@ class ModelSpec:
     risk_level: str = "R3"
     event_column: str | None = None
     label_maturity_column: str | None = None
+    prior_feature_maturity_column: str | None = None
     scope_columns: tuple[str, ...] = ()
     output_transform: Mapping[str, Any] = field(default_factory=dict)
     production_release_enabled: bool = True
@@ -177,6 +178,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         label_set_id="ls_forecastops_horizon_average_revenue_v1",
         temporal_column="date",
         label_maturity_column="label_maturity_time",
+        prior_feature_maturity_column="prior_feature_maturity_time",
         segment_column="store_id",
         feature_columns=FORECASTOPS_MODEL_FEATURES,
         derived_feature_columns=("horizon_weeks",),

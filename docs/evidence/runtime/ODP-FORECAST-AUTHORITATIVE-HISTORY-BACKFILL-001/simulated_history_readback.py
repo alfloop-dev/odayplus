@@ -2142,6 +2142,74 @@ class SimulatedBatchCanonicalProof:
     daily_revenue_proof_sha256: str
     daily_ledger: Mapping[tuple[str, date], Mapping[str, Any]]
     place_geographies: Mapping[str, Mapping[str, Any]]
+    orders_per_kind_sha256: str = ""
+    place_per_kind_sha256: str = ""
+    place_snapshot_set_checksum: str = ""
+    place_geography_proof_sha256: str = ""
+
+
+def _per_kind_lineage_sha256(entries: Sequence[Mapping[str, Any]]) -> str:
+    """Compute the same content digest format as manifest['per_kind_sha256'][kind]."""
+    normalized = sorted(
+        (
+            {
+                "source_id": str(entry["source_id"]),
+                "source_snapshot_id": str(entry["source_snapshot_id"]),
+                "content_sha256": str(entry["content_sha256"]),
+            }
+            for entry in entries
+        ),
+        key=lambda item: (item["source_id"], item["source_snapshot_id"]),
+    )
+    return sha256_json(normalized)
+
+
+def _normalize_place_geography_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    lat = entry.get("latitude")
+    lon = entry.get("longitude")
+    return {
+        "tenant_id": str(entry["tenant_id"]),
+        "store_id": str(entry["store_id"]),
+        "h3_res_9": entry.get("h3_res_9"),
+        "latitude": round(float(lat), 6) if lat is not None else None,
+        "longitude": round(float(lon), 6) if lon is not None else None,
+        "city": entry.get("city"),
+        "district": entry.get("district"),
+        "source_snapshot_id": str(entry["source_snapshot_id"])
+        if entry.get("source_snapshot_id") is not None
+        else None,
+    }
+
+
+def _compute_place_geography_proof_sha256(
+    place_geographies: Mapping[str, Mapping[str, Any]],
+) -> str:
+    entries = [
+        _normalize_place_geography_entry(geo)
+        for _, geo in sorted(place_geographies.items(), key=lambda item: str(item[0]))
+    ]
+    return sha256_json(entries)
+
+
+def _compute_reconciliation_core_sha256(
+    *,
+    first_utc_order_date: str | None,
+    last_utc_order_date: str | None,
+    daily_revenue_proof_sha256: str,
+    place_geography_proof_sha256: str,
+    snapshot_set_checksum_by_kind: Mapping[str, Any],
+    per_kind_sha256: Mapping[str, Any],
+) -> str:
+    return sha256_json(
+        {
+            "first_utc_order_date": first_utc_order_date,
+            "last_utc_order_date": last_utc_order_date,
+            "daily_revenue_proof_sha256": daily_revenue_proof_sha256,
+            "place_geography_proof_sha256": place_geography_proof_sha256,
+            "snapshot_set_checksum_by_kind": dict(snapshot_set_checksum_by_kind),
+            "per_kind_sha256": dict(per_kind_sha256),
+        }
+    )
 
 
 def _compute_daily_revenue_proof_sha256(
@@ -2188,6 +2256,7 @@ def _build_proof_from_strict_store(
     store: _StrictLineageCanonicalStore,
     *,
     order_snapshot_set_checksum: str,
+    place_snapshot_set_checksum: str,
     settled_utc_dates: frozenset[date],
 ) -> SimulatedBatchCanonicalProof:
     expected_tenant = str(spec.tenant_id)
@@ -2222,6 +2291,23 @@ def _build_proof_from_strict_store(
             "source_snapshot_ids": tuple(sorted(grouped_snaps[key])),
             "max_observation_time": grouped_max_obs[key],
         }
+    orders_lineage = [
+        row
+        for row in store.lineage_by_key.values()
+        if row["source_kind"] == SourceKind.ORDERS.value and str(row["tenant_id"]) == expected_tenant
+    ]
+    place_lineage = [
+        row
+        for row in store.lineage_by_key.values()
+        if row["source_kind"] == SourceKind.PLACE.value
+        and row["canonical_table"] == "core.stores"
+        and str(row["tenant_id"]) == expected_tenant
+    ]
+    place_geographies = {
+        sid: dict(geo)
+        for sid, geo in sorted(store.place_geographies.items())
+        if str(geo.get("tenant_id")) == expected_tenant
+    }
     return SimulatedBatchCanonicalProof(
         tenant_id=expected_tenant,
         first_utc_order_date=min(all_utc_dates) if all_utc_dates else None,
@@ -2230,11 +2316,11 @@ def _build_proof_from_strict_store(
         order_snapshot_set_checksum=order_snapshot_set_checksum,
         daily_revenue_proof_sha256=_compute_daily_revenue_proof_sha256(daily_ledger),
         daily_ledger=daily_ledger,
-        place_geographies={
-            sid: dict(geo)
-            for sid, geo in sorted(store.place_geographies.items())
-            if str(geo.get("tenant_id")) == expected_tenant
-        },
+        place_geographies=place_geographies,
+        orders_per_kind_sha256=_per_kind_lineage_sha256(orders_lineage),
+        place_per_kind_sha256=_per_kind_lineage_sha256(place_lineage),
+        place_snapshot_set_checksum=place_snapshot_set_checksum,
+        place_geography_proof_sha256=_compute_place_geography_proof_sha256(place_geographies),
     )
 
 
@@ -2483,6 +2569,7 @@ def _reconcile_simulated_dataset_with_snapshots(
         spec,
         store,
         order_snapshot_set_checksum=snapshot_set_checksum_by_kind[SourceKind.ORDERS.value],
+        place_snapshot_set_checksum=snapshot_set_checksum_by_kind[SourceKind.PLACE.value],
         settled_utc_dates=settled_utc_dates,
     )
     if out_proof is not None:
@@ -2516,6 +2603,10 @@ def _reconcile_simulated_dataset_with_snapshots(
             "quarantined_count": first["quarantined_count"],
             "quarantine_reason_counts": first["quarantine_reason_counts"],
             "snapshot_set_checksum_by_kind": snapshot_set_checksum_by_kind,
+            "per_kind_sha256": {
+                SourceKind.ORDERS.value: proof.orders_per_kind_sha256,
+                SourceKind.PLACE.value: proof.place_per_kind_sha256,
+            },
             "first_utc_order_date": (
                 proof.first_utc_order_date.isoformat()
                 if proof.first_utc_order_date is not None
@@ -2527,6 +2618,7 @@ def _reconcile_simulated_dataset_with_snapshots(
                 else None
             ),
             "daily_revenue_proof_sha256": proof.daily_revenue_proof_sha256,
+            "place_geography_proof_sha256": proof.place_geography_proof_sha256,
             "place_geography_by_store": {
                 sid: dict(geo) for sid, geo in sorted(proof.place_geographies.items())
             },
@@ -2553,117 +2645,6 @@ def build_simulated_batch_canonical_proof(
         out_proof=proof_holder,
     )
     return proof_holder["proof"]
-
-
-def build_loaded_forecast_rows_from_batch_proof(
-    spec: SimulatedDatasetSpec,
-    proof: SimulatedBatchCanonicalProof,
-    *,
-    as_of_time: datetime | None = None,
-) -> LoadedModelReadyRows:
-    """Build LoadedModelReadyRows strictly from a verified SimulatedBatchCanonicalProof."""
-    from statistics import fmean
-
-    forecast_spec = MODEL_SPECS["forecastops"]
-    if proof.first_utc_order_date is None or proof.last_utc_order_date is None:
-        raise SimulatedDataValidationError(
-            "EMPTY_FORECAST_ROWS",
-            "Cannot build Forecast model-ready rows from a batch proof with no canonical orders",
-        )
-    max_obs_time = max(
-        (entry["max_observation_time"] for entry in proof.daily_ledger.values()),
-        default=spec.as_of,
-    )
-    effective_as_of = (
-        as_of_time.astimezone(UTC)
-        if as_of_time is not None
-        else max(
-            spec.as_of.astimezone(UTC),
-            max_obs_time.astimezone(UTC) + timedelta(microseconds=1),
-        )
-    )
-    by_store: dict[str, dict[date, Mapping[str, Any]]] = defaultdict(dict)
-    for (store_id, utc_day), entry in proof.daily_ledger.items():
-        by_store[store_id][utc_day] = entry
-
-    rows: list[dict[str, Any]] = []
-    for store_id, days_map in sorted(by_store.items()):
-        for utc_day in sorted(days_map):
-            prior_days = [utc_day - timedelta(days=offset) for offset in range(28, 0, -1)]
-            if not all(d in days_map for d in prior_days):
-                continue
-            target_entry = days_map[utc_day]
-            prior_revs = [float(days_map[d]["daily_net_revenue"]) for d in prior_days]
-            day_close = datetime.combine(utc_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
-            label_maturity = max(day_close, target_entry["max_observation_time"])
-            prior_max_maturity = max(
-                max(
-                    datetime.combine(d + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
-                    days_map[d]["max_observation_time"],
-                )
-                for d in prior_days
-            )
-            feature_snapshot_time = max(label_maturity, prior_max_maturity)
-            prediction_origin_time = feature_snapshot_time + timedelta(microseconds=1)
-            window_source_ids = sorted(
-                {
-                    snap
-                    for d in (*prior_days, utc_day)
-                    for snap in days_map[d]["source_snapshot_ids"]
-                }
-            )
-            rows.append(
-                {
-                    "view_name": "forecast_training_view",
-                    "view_version": forecast_spec.expected_view_version,
-                    "entity_id": f"{proof.tenant_id}:{store_id}:{utc_day.isoformat()}",
-                    "tenant_id": proof.tenant_id,
-                    "store_id": store_id,
-                    "date": utc_day,
-                    "feature_snapshot_time": feature_snapshot_time,
-                    "prediction_origin_time": prediction_origin_time,
-                    "label_maturity_time": label_maturity,
-                    "daily_net_revenue": float(target_entry["daily_net_revenue"]),
-                    "revenue_lag_1": float(days_map[utc_day - timedelta(days=1)]["daily_net_revenue"]),
-                    "revenue_lag_7": float(days_map[utc_day - timedelta(days=7)]["daily_net_revenue"]),
-                    "rolling_mean_7": fmean(prior_revs[-7:]),
-                    "rolling_mean_28": fmean(prior_revs),
-                    "source_snapshot_ids": window_source_ids,
-                    "data_quality_score": 1.0,
-                    "confidence": 1.0,
-                    "is_training_eligible": label_maturity <= effective_as_of
-                    and prior_max_maturity <= effective_as_of,
-                    "is_scoring_eligible": False,
-                    "exclusion_reason": None,
-                }
-            )
-    if not rows:
-        raise SimulatedDataValidationError(
-            "EMPTY_FORECAST_ROWS",
-            "Batch proof does not contain 29 consecutive UTC order days for any store",
-        )
-    min_dt = datetime.combine(proof.first_utc_order_date, datetime.min.time(), tzinfo=UTC)
-    max_dt = datetime.combine(
-        proof.last_utc_order_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC
-    )
-    query_sha256 = sha256_json(
-        {
-            "relation": forecast_spec.relation,
-            "view_version": forecast_spec.expected_view_version,
-            "tenant_id": proof.tenant_id,
-            "first_utc_order_date": proof.first_utc_order_date.isoformat(),
-            "last_utc_order_date": proof.last_utc_order_date.isoformat(),
-            "order_snapshot_set_checksum": proof.order_snapshot_set_checksum,
-            "daily_revenue_proof_sha256": proof.daily_revenue_proof_sha256,
-        }
-    )
-    return LoadedModelReadyRows(
-        rows=tuple(rows),
-        relation=forecast_spec.relation,
-        bounds=DataBounds(min_dt, max_dt, 100_000),
-        query_sha256=query_sha256,
-        as_of_time=effective_as_of,
-    )
 
 
 def reconcile_simulated_dataset(
@@ -2799,6 +2780,10 @@ def _build_manifest_from_prepared_with_snapshots(
         if population_comparison is not None
         else None
     )
+    snapshot_set_checksum_by_kind = {
+        kind.value: aggregate_checksum(per_kind_snapshot_digests.get(kind.value, []))
+        for kind in (*REFERENCE_KINDS, SourceKind.ORDERS)
+    }
     operational_content_sha256 = sha256_json(per_kind_sha256)
     manifest_core = {
         "schema_version": SIMULATION_SCHEMA_VERSION,
@@ -2809,6 +2794,7 @@ def _build_manifest_from_prepared_with_snapshots(
         "store_inventory_sha256": sha256_json(store_inventory),
         "store_population_comparison_sha256": population_comparison_sha256,
         "per_kind_sha256": per_kind_sha256,
+        "snapshot_set_checksum_by_kind": snapshot_set_checksum_by_kind,
         "excluded_future_documents": sorted_excluded_docs,
         "excluded_future_events": sorted_excluded_events,
     }
@@ -2829,6 +2815,7 @@ def _build_manifest_from_prepared_with_snapshots(
             "operational_content_sha256": operational_content_sha256,
             "scenario_content_sha256": scenario_summary["scenario_content_sha256"],
             "store_population_comparison_sha256": population_comparison_sha256,
+            "snapshot_set_checksum_by_kind": snapshot_set_checksum_by_kind,
             "manifest_version_sha256": manifest_version_sha256,
             "per_kind_counts": identity_summary["per_kind_counts"],
             "per_kind_sha256": per_kind_sha256,
@@ -3002,7 +2989,52 @@ def _build_simulated_manifest_receipt_with_proof(
                 f"reconciled={len(reconciled_digests)} (count={reconciled_count})",
             )
     reconciliation["snapshot_set_verified"] = True
+    empty_kind_sha = sha256_json([])
+    if reconciliation["per_kind_sha256"].get(SourceKind.ORDERS.value) != manifest[
+        "per_kind_sha256"
+    ].get(SourceKind.ORDERS.value, empty_kind_sha) or reconciliation["per_kind_sha256"].get(
+        SourceKind.PLACE.value
+    ) != manifest["per_kind_sha256"].get(SourceKind.PLACE.value, empty_kind_sha):
+        raise SimulatedDataValidationError(
+            "MANIFEST_RECONCILIATION_MISMATCH",
+            "Reconciled orders/place per_kind_sha256 does not match manifest per_kind_sha256",
+        )
+    if (
+        reconciliation["snapshot_set_checksum_by_kind"]
+        != manifest["snapshot_set_checksum_by_kind"]
+    ):
+        raise SimulatedDataValidationError(
+            "MANIFEST_RECONCILIATION_MISMATCH",
+            "Reconciled snapshot_set_checksum_by_kind does not match manifest",
+        )
+    reconciliation_core_sha256 = _compute_reconciliation_core_sha256(
+        first_utc_order_date=reconciliation["first_utc_order_date"],
+        last_utc_order_date=reconciliation["last_utc_order_date"],
+        daily_revenue_proof_sha256=reconciliation["daily_revenue_proof_sha256"],
+        place_geography_proof_sha256=reconciliation["place_geography_proof_sha256"],
+        snapshot_set_checksum_by_kind=reconciliation["snapshot_set_checksum_by_kind"],
+        per_kind_sha256=reconciliation["per_kind_sha256"],
+    )
     manifest["reconciliation"] = reconciliation
+    manifest["reconciliation_core_sha256"] = reconciliation_core_sha256
+    manifest_core = {
+        "schema_version": SIMULATION_SCHEMA_VERSION,
+        "config_sha256": spec.config_sha256(),
+        "generator": {
+            "seed_commit": manifest["generator"]["seed_commit"],
+            "sha256": manifest["generator"]["sha256"],
+        },
+        "operational_content_sha256": manifest["operational_content_sha256"],
+        "scenario_content_sha256": manifest["scenario_content_sha256"],
+        "store_inventory_sha256": sha256_json(manifest["store_inventory"]),
+        "store_population_comparison_sha256": manifest["store_population_comparison_sha256"],
+        "per_kind_sha256": dict(manifest["per_kind_sha256"]),
+        "snapshot_set_checksum_by_kind": dict(manifest["snapshot_set_checksum_by_kind"]),
+        "excluded_future_documents": manifest["excluded_future_documents"],
+        "excluded_future_events": manifest["excluded_future_events"],
+        "reconciliation_core_sha256": reconciliation_core_sha256,
+    }
+    manifest["manifest_version_sha256"] = sha256_json(manifest_core)
     return manifest, proof
 
 
@@ -3700,6 +3732,7 @@ def _collect_readback_state(
                    txn.currency,
                    txn.net_amount,
                    txn.observation_time,
+                   lineage.source_id,
                    lineage.source_snapshot_id::text AS source_snapshot_id,
                    lineage.content_sha256
             FROM core.transactions AS txn
@@ -3711,6 +3744,18 @@ def _collect_readback_state(
                AND lineage.tenant_id = store.tenant_id
             WHERE store.tenant_id = ?
               AND lineage.source_kind = 'orders'
+            """,
+            (spec.tenant_id,),
+        )
+        place_lineage_rows = client.query(
+            """
+            SELECT source_id,
+                   source_snapshot_id::text AS source_snapshot_id,
+                   content_sha256
+            FROM data_plane.canonical_lineage
+            WHERE tenant_id = ?
+              AND source_kind = 'place'
+              AND canonical_table = 'core.stores'
             """,
             (spec.tenant_id,),
         )
@@ -3732,10 +3777,12 @@ def _collect_readback_state(
                 f"Disposable database core.stores contains rows outside tenant {spec.tenant_id}",
             )
         source = PostgresModelReadySource(client)
+        cohort_store_ids = sorted(str(row["store_id"]) for row in store_rows)
         model_inventories = {
             model_key: {
                 **source.inventory(MODEL_SPECS[model_key]).to_dict(),
                 "tenant_id": str(spec.tenant_id),
+                "store_ids": list(cohort_store_ids),
             }
             for model_key in ("forecastops", "sitescore", "heatzone", "avm")
         }
@@ -3777,6 +3824,22 @@ def _collect_readback_state(
             "source_snapshot_ids": tuple(sorted(grouped_snaps[key])),
             "max_observation_time": grouped_max_obs[key],
         }
+    place_snapshot_digests = sorted(
+        {f"{row['source_snapshot_id']}:{row['content_sha256']}" for row in place_lineage_rows}
+    )
+    place_geographies = {
+        str(row["store_id"]): {
+            "tenant_id": str(row["tenant_id"]),
+            "store_id": str(row["store_id"]),
+            "h3_res_9": row["h3_res_9"],
+            "latitude": float(row["latitude"]) if row["latitude"] is not None else None,
+            "longitude": float(row["longitude"]) if row["longitude"] is not None else None,
+            "city": row["city"],
+            "district": row["district"],
+            "source_snapshot_id": row["source_snapshot_id"],
+        }
+        for row in geo_rows
+    }
     canonical_batch_proof = SimulatedBatchCanonicalProof(
         tenant_id=expected_tenant,
         first_utc_order_date=min(all_utc_dates) if all_utc_dates else None,
@@ -3785,19 +3848,11 @@ def _collect_readback_state(
         order_snapshot_set_checksum=aggregate_checksum(sorted(order_snapshot_digests)),
         daily_revenue_proof_sha256=_compute_daily_revenue_proof_sha256(pg_daily_ledger),
         daily_ledger=pg_daily_ledger,
-        place_geographies={
-            str(row["store_id"]): {
-                "tenant_id": str(row["tenant_id"]),
-                "store_id": str(row["store_id"]),
-                "h3_res_9": row["h3_res_9"],
-                "latitude": float(row["latitude"]) if row["latitude"] is not None else None,
-                "longitude": float(row["longitude"]) if row["longitude"] is not None else None,
-                "city": row["city"],
-                "district": row["district"],
-                "source_snapshot_id": row["source_snapshot_id"],
-            }
-            for row in geo_rows
-        },
+        place_geographies=place_geographies,
+        orders_per_kind_sha256=_per_kind_lineage_sha256(order_lineage_rows),
+        place_per_kind_sha256=_per_kind_lineage_sha256(place_lineage_rows),
+        place_snapshot_set_checksum=aggregate_checksum(place_snapshot_digests),
+        place_geography_proof_sha256=_compute_place_geography_proof_sha256(place_geographies),
     )
     if out_loaded_rows is not None:
         out_loaded_rows["canonical_batch_proof"] = canonical_batch_proof
@@ -4732,6 +4787,12 @@ def _validate_manifest_for_spec(
             "MANIFEST_CONTENT_HASH_MISMATCH",
             "manifest excluded_future_documents and excluded_future_events must be lists",
         )
+    snapshot_set_checksum_by_kind = manifest.get("snapshot_set_checksum_by_kind")
+    if not isinstance(snapshot_set_checksum_by_kind, Mapping):
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH",
+            "manifest snapshot_set_checksum_by_kind is required",
+        )
     manifest_core = {
         "schema_version": SIMULATION_SCHEMA_VERSION,
         "config_sha256": spec.config_sha256(),
@@ -4744,15 +4805,10 @@ def _validate_manifest_for_spec(
         "store_inventory_sha256": sha256_json(store_inventory),
         "store_population_comparison_sha256": population_comparison_sha256,
         "per_kind_sha256": dict(per_kind_sha256),
+        "snapshot_set_checksum_by_kind": dict(snapshot_set_checksum_by_kind),
         "excluded_future_documents": excluded_future_documents,
         "excluded_future_events": excluded_future_events,
     }
-    if sha256_json(manifest_core) != manifest_version_sha256:
-        raise SimulatedDataValidationError(
-            "MANIFEST_CONTENT_HASH_MISMATCH",
-            "manifest_version_sha256 does not match recomputed manifest content hash",
-        )
-
     if "reconciliation" in manifest:
         rec = manifest.get("reconciliation")
         if (
@@ -4764,6 +4820,178 @@ def _validate_manifest_for_spec(
             raise SimulatedDataValidationError(
                 "MANIFEST_RECONCILIATION_INVALID",
                 "manifest reconciliation must verify every_order_landed_once, reconciled, and snapshot_set_verified",
+            )
+        rec_per_kind = rec.get("per_kind_sha256")
+        rec_snap_checksums = rec.get("snapshot_set_checksum_by_kind")
+        rec_place_geo = rec.get("place_geography_by_store")
+        empty_kind_sha = sha256_json([])
+        if (
+            not isinstance(rec_per_kind, Mapping)
+            or rec_per_kind.get(SourceKind.ORDERS.value)
+            != per_kind_sha256.get(SourceKind.ORDERS.value, empty_kind_sha)
+            or rec_per_kind.get(SourceKind.PLACE.value)
+            != per_kind_sha256.get(SourceKind.PLACE.value, empty_kind_sha)
+        ):
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest reconciliation per_kind_sha256 does not match manifest per_kind_sha256",
+            )
+        if (
+            not isinstance(rec_snap_checksums, Mapping)
+            or dict(rec_snap_checksums) != dict(snapshot_set_checksum_by_kind)
+        ):
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest reconciliation snapshot_set_checksum_by_kind does not match manifest",
+            )
+        if not isinstance(rec_place_geo, Mapping):
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest reconciliation place_geography_by_store must be a mapping",
+            )
+        recomputed_place_geo_sha = _compute_place_geography_proof_sha256(rec_place_geo)
+        if rec.get("place_geography_proof_sha256") != recomputed_place_geo_sha:
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest reconciliation place_geography_proof_sha256 does not match geography content",
+            )
+        recomputed_rec_core_sha = _compute_reconciliation_core_sha256(
+            first_utc_order_date=rec.get("first_utc_order_date"),
+            last_utc_order_date=rec.get("last_utc_order_date"),
+            daily_revenue_proof_sha256=str(rec.get("daily_revenue_proof_sha256") or ""),
+            place_geography_proof_sha256=recomputed_place_geo_sha,
+            snapshot_set_checksum_by_kind=rec_snap_checksums,
+            per_kind_sha256=rec_per_kind,
+        )
+        if manifest.get("reconciliation_core_sha256") != recomputed_rec_core_sha:
+            raise SimulatedDataValidationError(
+                "MANIFEST_CONTENT_HASH_MISMATCH",
+                "manifest reconciliation_core_sha256 does not match reconciliation content",
+            )
+        manifest_core["reconciliation_core_sha256"] = recomputed_rec_core_sha
+    if sha256_json(manifest_core) != manifest_version_sha256:
+        raise SimulatedDataValidationError(
+            "MANIFEST_CONTENT_HASH_MISMATCH",
+            "manifest_version_sha256 does not match recomputed manifest content hash",
+        )
+
+
+def _validate_canonical_batch_proof_for_manifest(
+    spec: SimulatedDatasetSpec,
+    manifest: Mapping[str, Any],
+    proof: SimulatedBatchCanonicalProof,
+) -> None:
+    """Verify one canonical batch proof matches manifest orders, place, and content hashes."""
+    expected_tenant = str(spec.tenant_id)
+    valid_store_ids = {str(entry["store_id"]) for entry in manifest["store_inventory"]}
+    per_kind_sha256 = manifest.get("per_kind_sha256") or {}
+    snap_checksums = manifest.get("snapshot_set_checksum_by_kind") or {}
+    rec = manifest.get("reconciliation")
+
+    if proof.tenant_id != expected_tenant:
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_TENANT_MISMATCH",
+            f"Canonical proof tenant {proof.tenant_id!r} != {expected_tenant!r}",
+        )
+    empty_kind_sha = sha256_json([])
+    if (
+        not proof.orders_per_kind_sha256
+        or proof.orders_per_kind_sha256
+        != per_kind_sha256.get(SourceKind.ORDERS.value, empty_kind_sha)
+    ):
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_ORDERS_MANIFEST_MISMATCH",
+            "Canonical proof orders content hash does not match manifest per_kind_sha256.orders",
+        )
+    if (
+        not proof.place_per_kind_sha256
+        or proof.place_per_kind_sha256
+        != per_kind_sha256.get(SourceKind.PLACE.value, empty_kind_sha)
+    ):
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_PLACE_MANIFEST_MISMATCH",
+            "Canonical proof place content hash does not match manifest per_kind_sha256.place",
+        )
+    if proof.order_snapshot_set_checksum != snap_checksums.get(SourceKind.ORDERS.value):
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_ORDERS_MANIFEST_MISMATCH",
+            "Canonical proof order snapshot-set checksum does not match manifest",
+        )
+    if (
+        not proof.place_snapshot_set_checksum
+        or proof.place_snapshot_set_checksum != snap_checksums.get(SourceKind.PLACE.value)
+    ):
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_PLACE_MANIFEST_MISMATCH",
+            "Canonical proof place snapshot-set checksum does not match manifest",
+        )
+    recomputed_rev_sha = _compute_daily_revenue_proof_sha256(proof.daily_ledger)
+    if proof.daily_revenue_proof_sha256 != recomputed_rev_sha:
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_CONTENT_MISMATCH",
+            "Canonical proof daily_revenue_proof_sha256 does not match daily_ledger content",
+        )
+    if set(proof.place_geographies.keys()) != valid_store_ids:
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_PLACE_MANIFEST_MISMATCH",
+            "Canonical proof place_geographies store set does not match manifest store_inventory",
+        )
+    for sid, geo in proof.place_geographies.items():
+        if str(geo.get("tenant_id")) != expected_tenant or not str(
+            geo.get("source_snapshot_id") or ""
+        ).strip():
+            raise SimulatedDataValidationError(
+                "BATCH_PROOF_PLACE_MANIFEST_MISMATCH",
+                f"Canonical proof place geography for {sid!r} has invalid tenant or snapshot lineage",
+            )
+    recomputed_place_sha = _compute_place_geography_proof_sha256(proof.place_geographies)
+    if proof.place_geography_proof_sha256 != recomputed_place_sha:
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_CONTENT_MISMATCH",
+            "Canonical proof place_geography_proof_sha256 does not match place_geographies content",
+        )
+    if (
+        proof.first_utc_order_date is None
+        or proof.last_utc_order_date is None
+        or proof.first_utc_order_date > proof.last_utc_order_date
+        or proof.last_utc_order_date > spec.as_of.date()
+    ):
+        raise SimulatedDataValidationError(
+            "FORECAST_BATCH_PERIOD_INVALID",
+            f"Canonical proof UTC order period {proof.first_utc_order_date}..{proof.last_utc_order_date} "
+            f"is invalid for as_of={spec.as_of.date()}",
+        )
+    for (sid, day) in proof.daily_ledger:
+        if sid not in valid_store_ids:
+            raise SimulatedDataValidationError(
+                "BATCH_PROOF_CONTENT_MISMATCH",
+                f"Canonical proof daily_ledger store {sid!r} is not in manifest store_inventory",
+            )
+        if day < proof.first_utc_order_date or day > proof.last_utc_order_date or day > spec.as_of.date():
+            raise SimulatedDataValidationError(
+                "BATCH_PROOF_CONTENT_MISMATCH",
+                f"Canonical proof daily_ledger date {day.isoformat()} is outside declared batch period",
+            )
+    if isinstance(rec, Mapping):
+        rec_first = rec.get("first_utc_order_date")
+        rec_last = rec.get("last_utc_order_date")
+        if (
+            proof.first_utc_order_date.isoformat() != rec_first
+            or proof.last_utc_order_date.isoformat() != rec_last
+        ):
+            raise SimulatedDataValidationError(
+                "FORECAST_DATE_OUT_OF_BATCH_PERIOD",
+                "Canonical proof UTC order period does not match manifest reconciliation period",
+            )
+        if proof.daily_revenue_proof_sha256 != rec.get("daily_revenue_proof_sha256"):
+            raise SimulatedDataValidationError(
+                "BATCH_PROOF_CONTENT_MISMATCH",
+                "Canonical proof daily revenue digest does not match manifest reconciliation",
+            )
+        if proof.place_geography_proof_sha256 != rec.get("place_geography_proof_sha256"):
+            raise SimulatedDataValidationError(
+                "BATCH_PROOF_PLACE_MANIFEST_MISMATCH",
+                "Canonical proof place geography digest does not match manifest reconciliation",
             )
 
 
@@ -4961,6 +5189,51 @@ def _validate_forecast_daily_rows_for_batch(
                 "FORECAST_SOURCE_SNAPSHOT_MISMATCH",
                 f"Forecast row ({row_store}, {row_date.isoformat()}) source_snapshot_ids do not match canonical lineage",
             )
+        day_close = datetime.combine(row_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+        min_label_maturity = max(
+            day_close,
+            _coerce_utc_datetime(
+                expected_day["max_observation_time"], field_name="max_observation_time"
+            ),
+        )
+        row_label_maturity = _coerce_utc_datetime(
+            row.get("label_maturity_time"), field_name="label_maturity_time"
+        )
+        if row_label_maturity < min_label_maturity:
+            raise SimulatedDataValidationError(
+                "FORECAST_CONTENT_MISMATCH",
+                f"Forecast row ({row_store}, {row_date.isoformat()}) label_maturity_time "
+                f"{row_label_maturity.isoformat()} precedes canonical maturity {min_label_maturity.isoformat()}",
+            )
+        prior_days = [row_date - timedelta(days=offset) for offset in range(28, 0, -1)]
+        if not all((row_store, d) in ledger for d in prior_days):
+            raise SimulatedDataValidationError(
+                "FORECAST_CONTENT_MISMATCH",
+                f"Forecast row ({row_store}, {row_date.isoformat()}) lacks 28 consecutive prior days in canonical ledger",
+            )
+        prior_revs = [float(ledger[(row_store, d)]["daily_net_revenue"]) for d in prior_days]
+        expected_features = {
+            "revenue_lag_1": float(ledger[(row_store, row_date - timedelta(days=1))]["daily_net_revenue"]),
+            "revenue_lag_7": float(ledger[(row_store, row_date - timedelta(days=7))]["daily_net_revenue"]),
+            "rolling_mean_7": sum(prior_revs[-7:]) / 7.0,
+            "rolling_mean_28": sum(prior_revs) / 28.0,
+        }
+        for feat_name, expected_val in expected_features.items():
+            try:
+                actual_val = float(row[feat_name])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise SimulatedDataValidationError(
+                    "FORECAST_CONTENT_MISMATCH",
+                    f"Forecast row ({row_store}, {row_date.isoformat()}) has invalid {feat_name}",
+                ) from exc
+            if not math.isfinite(actual_val) or not math.isclose(
+                actual_val, expected_val, rel_tol=0.0, abs_tol=1e-6
+            ):
+                raise SimulatedDataValidationError(
+                    "FORECAST_CONTENT_MISMATCH",
+                    f"Forecast row ({row_store}, {row_date.isoformat()}) {feat_name} {actual_val} "
+                    f"does not match canonical batch value {expected_val}",
+                )
 
     if forecast_loaded is None:
         raise SimulatedDataValidationError(
@@ -5003,7 +5276,12 @@ def _validate_forecast_daily_rows_for_batch(
     if forecast_dataset_snapshot is not None:
         if (
             forecast_dataset_snapshot.dataset_snapshot_id != expected_snapshot.dataset_snapshot_id
-            or forecast_dataset_snapshot.source_snapshot_ids != expected_snapshot.source_snapshot_ids
+            or dict(forecast_dataset_snapshot.view_versions) != dict(expected_snapshot.view_versions)
+            or forecast_dataset_snapshot.feature_snapshot_time != expected_snapshot.feature_snapshot_time
+            or forecast_dataset_snapshot.prediction_origin_time != expected_snapshot.prediction_origin_time
+            or forecast_dataset_snapshot.time_range != expected_snapshot.time_range
+            or tuple(sorted(forecast_dataset_snapshot.source_snapshot_ids))
+            != tuple(sorted(expected_snapshot.source_snapshot_ids))
             or forecast_dataset_snapshot.entity_count != expected_snapshot.entity_count
             or len(forecast_dataset_snapshot.records) != len(expected_snapshot.records)
         ):
@@ -5012,8 +5290,101 @@ def _validate_forecast_daily_rows_for_batch(
                 f"Persisted dataset snapshot {forecast_dataset_snapshot.dataset_snapshot_id} does not match "
                 f"validated batch snapshot {expected_snapshot.dataset_snapshot_id}",
             )
+        persisted_records = sorted(
+            forecast_dataset_snapshot.records, key=lambda r: (r.view_name, r.entity_id)
+        )
+        expected_records = sorted(
+            expected_snapshot.records, key=lambda r: (r.view_name, r.entity_id)
+        )
+        for persisted_rec, expected_rec in zip(persisted_records, expected_records, strict=True):
+            if not _model_ready_records_equal(persisted_rec, expected_rec):
+                raise SimulatedDataValidationError(
+                    "FORECAST_SNAPSHOT_MISMATCH",
+                    f"Persisted snapshot record {persisted_rec.entity_id!r} content or clocks "
+                    "do not match validated batch records",
+                )
         return expansion, forecast_dataset_snapshot.dataset_snapshot_id, True
     return expansion, expected_snapshot.dataset_snapshot_id, False
+
+
+def _values_equal_or_close(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        lf, rf = float(left), float(right)
+        return math.isfinite(lf) and math.isfinite(rf) and math.isclose(
+            lf, rf, rel_tol=0.0, abs_tol=1e-6
+        )
+    return left == right
+
+
+def _mappings_equal_or_close(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    if set(left.keys()) != set(right.keys()):
+        return False
+    return all(_values_equal_or_close(left[k], right[k]) for k in left)
+
+
+def _model_ready_records_equal(persisted: Any, expected: Any) -> bool:
+    return (
+        persisted.view_name == expected.view_name
+        and persisted.view_version == expected.view_version
+        and persisted.entity_id == expected.entity_id
+        and persisted.feature_snapshot_time == expected.feature_snapshot_time
+        and persisted.prediction_origin_time == expected.prediction_origin_time
+        and persisted.label_maturity_time == expected.label_maturity_time
+        and persisted.training_as_of_time == expected.training_as_of_time
+        and tuple(sorted(persisted.source_snapshot_ids))
+        == tuple(sorted(expected.source_snapshot_ids))
+        and persisted.is_training_eligible == expected.is_training_eligible
+        and persisted.is_scoring_eligible == expected.is_scoring_eligible
+        and persisted.exclusion_reason == expected.exclusion_reason
+        and _values_equal_or_close(persisted.data_quality_score, expected.data_quality_score)
+        and _values_equal_or_close(persisted.confidence, expected.confidence)
+        and _mappings_equal_or_close(persisted.features, expected.features)
+        and _mappings_equal_or_close(persisted.labels, expected.labels)
+    )
+
+
+def _verify_inventory_cohort_identity(
+    inv: Mapping[str, Any] | None,
+    *,
+    expected_tenant_id: str,
+    expected_store_ids: Sequence[str],
+    tenant_mismatch_code: str,
+    cohort_mismatch_code: str,
+    label: str,
+) -> bool:
+    """Validate inventory tenant & store cohort; return False when identity evidence is absent."""
+    if inv is None or not expected_tenant_id or not expected_store_ids:
+        return False
+    inv_tenant = str(inv.get("tenant_id") or "").strip()
+    if inv_tenant and inv_tenant != expected_tenant_id:
+        raise SimulatedDataValidationError(
+            tenant_mismatch_code,
+            f"Inventory {label!r} tenant {inv_tenant!r} does not match expected {expected_tenant_id!r}",
+        )
+    raw_tenant_count = inv.get("tenant_count")
+    if raw_tenant_count is not None and int(raw_tenant_count) > 1:
+        raise SimulatedDataValidationError(
+            tenant_mismatch_code,
+            f"Inventory {label!r} contains {raw_tenant_count} tenants; expected single tenant {expected_tenant_id!r}",
+        )
+    raw_store_ids = inv.get("store_ids")
+    expected_sorted = sorted(str(s) for s in expected_store_ids)
+    if raw_store_ids is not None:
+        if isinstance(raw_store_ids, (str, bytes)) or not isinstance(raw_store_ids, Sequence):
+            raise SimulatedDataValidationError(
+                cohort_mismatch_code,
+                f"Inventory {label!r} store_ids must be a sequence of store IDs",
+            )
+        actual_sorted = sorted(str(s) for s in raw_store_ids)
+        if actual_sorted != expected_sorted:
+            raise SimulatedDataValidationError(
+                cohort_mismatch_code,
+                f"Inventory {label!r} store_ids ({len(actual_sorted)} stores) do not match "
+                f"expected cohort ({len(expected_sorted)} stores)",
+            )
+    return bool(inv_tenant) and raw_store_ids is not None
 
 
 def build_cohort_denominator_ledger(
@@ -5030,13 +5401,28 @@ def build_cohort_denominator_ledger(
     per_kind_counts = manifest.get("per_kind_counts") or {}
     inventories = dict(model_inventories or {})
     expected_forecast_tenant = str(forecast_spec.tenant_id)
+    manifest_store_ids = sorted(
+        str(entry["store_id"])
+        for entry in (manifest.get("store_inventory") or ())
+        if isinstance(entry, Mapping) and entry.get("store_id")
+    )
+    outer_cohort_complete = len(manifest_store_ids) == int(forecast_spec.store_count)
+    verified_inventories: dict[str, bool] = {}
     for model_key, inv in inventories.items():
-        if inv is not None and inv.get("tenant_id") not in (None, "") and str(inv["tenant_id"]) != expected_forecast_tenant:
-            raise SimulatedDataValidationError(
-                "INVENTORY_TENANT_MISMATCH",
-                f"Inventory {model_key!r} tenant {inv['tenant_id']!r} does not match "
-                f"forecast batch tenant {expected_forecast_tenant!r}",
+        if inv is None:
+            verified_inventories[model_key] = False
+            continue
+        verified_inventories[model_key] = (
+            _verify_inventory_cohort_identity(
+                inv,
+                expected_tenant_id=expected_forecast_tenant,
+                expected_store_ids=manifest_store_ids,
+                tenant_mismatch_code="INVENTORY_TENANT_MISMATCH",
+                cohort_mismatch_code="INVENTORY_COHORT_MISMATCH",
+                label=model_key,
             )
+            and outer_cohort_complete
+        )
     comparison = manifest.get("store_population_comparison")
     comparison_right = (
         comparison.get("right")
@@ -5065,12 +5451,14 @@ def build_cohort_denominator_ledger(
         horizon_status = "unknown_unmeasured"
 
     forecast_inv = inventories.get("forecastops")
+    forecast_inv_verified = verified_inventories.get("forecastops", False)
     resolved_daily_rows: int | None
     if forecast_eligible_daily_rows is not None:
         resolved_daily_rows = int(forecast_eligible_daily_rows)
         daily_status = "measured"
     elif (
         forecast_inv is not None
+        and forecast_inv_verified
         and forecast_inv.get("contract_trainable") is True
         and forecast_inv.get("total_row_count") is not None
     ):
@@ -5084,6 +5472,40 @@ def build_cohort_denominator_ledger(
     for model_key in ("forecastops", "sitescore", "heatzone", "avm"):
         spec = MODEL_SPECS[model_key]
         inv = inventories.get(model_key)
+        inv_verified = verified_inventories.get(model_key, False)
+        if inv is not None and not inv_verified:
+            model_ready_rows[model_key] = {
+                "relation": spec.relation,
+                "tenant_id": expected_forecast_tenant,
+                "cohort_scope": "forecast_transaction_tenant_database",
+                "minimum_rows": int(spec.minimum_rows),
+                "measurement_status": "unknown_unmeasured",
+                "contract_trainable": inv.get("contract_trainable"),
+                "contract_blocked_reason": inv.get("blocked_reason"),
+                "total_rows": None,
+                "eligible_rows": None,
+                "ineligible_rows": None,
+                "unknown_eligibility_rows": None,
+                "eligible_unlabeled_rows": None,
+                "qualified_rows": (
+                    forecast_horizon_total
+                    if model_key == "forecastops" and forecast_horizon_total is not None
+                    else None
+                ),
+                "meets_minimum_rows": (
+                    forecast_horizon_total >= int(spec.minimum_rows)
+                    if model_key == "forecastops" and forecast_horizon_total is not None
+                    else None
+                ),
+                "ready": None,
+                "prototype_3_row_fixture_not_equivalent_to_production_training": True,
+                "exclusion_reasons": ["INVENTORY_COHORT_EVIDENCE_MISSING"],
+            }
+            if model_key == "forecastops":
+                model_ready_rows[model_key]["horizon_rows_by_weeks"] = dict(
+                    resolved_horizon_counts
+                )
+            continue
         if inv is not None and inv.get("contract_trainable") is False:
             blocked_reason = str(inv.get("blocked_reason") or "MODEL_READY_CONTRACT_BLOCKED")
             model_ready_rows[model_key] = {
@@ -5111,17 +5533,25 @@ def build_cohort_denominator_ledger(
             ineligible_rows = int(inv["ineligible_row_count"])
             unknown_elig_rows = int(inv["unknown_eligibility_row_count"])
             eligible_unlabeled_rows = int(inv["eligible_unlabeled_row_count"])
-            qualified_rows = (
-                forecast_horizon_total
-                if model_key == "forecastops" and forecast_horizon_total is not None
-                else labeled_rows
-            )
-            meets_min = qualified_rows >= int(spec.minimum_rows)
             reasons: list[str] = []
-            if not meets_min:
-                reasons.append("BELOW_MODEL_MINIMUM_ROWS")
-            if qualified_rows == 0:
-                reasons.append("NO_ELIGIBLE_LABELED_ROWS_IN_VIEW")
+            if model_key == "forecastops" and forecast_horizon_total is None:
+                # Daily rows are NOT horizon-expanded training samples.
+                qualified_rows: int | None = None
+                meets_min: bool | None = None
+                measurement_status = "unknown_unmeasured"
+                reasons.append("FORECAST_HORIZON_ROWS_UNMEASURED")
+            else:
+                qualified_rows = (
+                    forecast_horizon_total
+                    if model_key == "forecastops" and forecast_horizon_total is not None
+                    else labeled_rows
+                )
+                meets_min = qualified_rows >= int(spec.minimum_rows)
+                measurement_status = "measured"
+                if not meets_min:
+                    reasons.append("BELOW_MODEL_MINIMUM_ROWS")
+                if qualified_rows == 0:
+                    reasons.append("NO_ELIGIBLE_LABELED_ROWS_IN_VIEW")
             if ineligible_rows > 0:
                 reasons.append("INELIGIBLE_ROWS_PRESENT")
             if unknown_elig_rows > 0:
@@ -5133,7 +5563,7 @@ def build_cohort_denominator_ledger(
                 "tenant_id": expected_forecast_tenant,
                 "cohort_scope": "forecast_transaction_tenant_database",
                 "minimum_rows": int(spec.minimum_rows),
-                "measurement_status": "measured",
+                "measurement_status": measurement_status,
                 "contract_trainable": True,
                 "contract_blocked_reason": inv.get("blocked_reason"),
                 "total_rows": int(inv["total_row_count"]),
@@ -5201,10 +5631,16 @@ def build_cohort_denominator_ledger(
         right_tenant_id = str(comparison_right.get("tenant_id") or "")
         right_merchant_id = str(comparison_right.get("merchant_source_id") or "")
         right_store_count = int(comparison_right["store_count"])
+        right_store_ids = sorted(
+            str(entry["store_id"])
+            for entry in (comparison_right.get("store_inventory") or ())
+            if isinstance(entry, Mapping) and entry.get("store_id")
+        )
         sitescore_reasons = list(comparison_reasons)
         v1_count: int | None = None
         v2_count: int | None = None
         opening_sitescore_inv: Mapping[str, Any] | None = None
+        opening_inv_verified = False
         if opening_cohort_evidence is not None:
             if (
                 str(opening_cohort_evidence.get("tenant_id") or "") != right_tenant_id
@@ -5215,6 +5651,12 @@ def build_cohort_denominator_ledger(
                     "OPENING_COHORT_EVIDENCE_MISMATCH",
                     "opening_cohort_evidence must match comparison_right tenant_id, merchant_source_id, and store_count",
                 )
+            if opening_cohort_evidence.get("store_ids") is not None:
+                if sorted(str(s) for s in opening_cohort_evidence["store_ids"]) != right_store_ids:
+                    raise SimulatedDataValidationError(
+                        "OPENING_COHORT_EVIDENCE_MISMATCH",
+                        "opening_cohort_evidence store_ids do not match comparison_right store_inventory",
+                    )
             v1_count = (
                 int(opening_cohort_evidence["opening_v1_count"])
                 if opening_cohort_evidence.get("opening_v1_count") is not None
@@ -5227,22 +5669,28 @@ def build_cohort_denominator_ledger(
             )
             raw_opening_inv = opening_cohort_evidence.get("sitescore_inventory")
             if isinstance(raw_opening_inv, Mapping):
-                if (
-                    raw_opening_inv.get("tenant_id") not in (None, "")
-                    and str(raw_opening_inv["tenant_id"]) != right_tenant_id
-                ):
-                    raise SimulatedDataValidationError(
-                        "OPENING_COHORT_EVIDENCE_MISMATCH",
-                        "opening_cohort_evidence.sitescore_inventory tenant_id does not match opening cohort",
-                    )
+                opening_inv_verified = _verify_inventory_cohort_identity(
+                    raw_opening_inv,
+                    expected_tenant_id=right_tenant_id,
+                    expected_store_ids=right_store_ids,
+                    tenant_mismatch_code="OPENING_COHORT_EVIDENCE_MISMATCH",
+                    cohort_mismatch_code="OPENING_COHORT_EVIDENCE_MISMATCH",
+                    label="opening_cohort_evidence.sitescore_inventory",
+                )
                 opening_sitescore_inv = raw_opening_inv
         opening_total = (
             v1_count + v2_count if v1_count is not None and v2_count is not None else None
         )
-        # Never borrow the 10-store Forecast tenant database's SiteScore inventory
-        # for a disjoint opening-only cohort belonging to another tenant.
-        if (
+        # Never borrow the Forecast tenant database's SiteScore inventory, and never
+        # accept an opening-only inner inventory lacking verifiable tenant/store identity.
+        if opening_sitescore_inv is not None and not opening_inv_verified:
+            trainable_sample_count = None
+            trainable_status = "unknown_unmeasured"
+            is_trainable = False
+            sitescore_reasons.append("OPENING_COHORT_INVENTORY_IDENTITY_MISSING")
+        elif (
             opening_sitescore_inv is not None
+            and opening_inv_verified
             and opening_sitescore_inv.get("contract_trainable") is True
             and opening_sitescore_inv.get("total_row_count") is not None
         ):
@@ -5255,6 +5703,7 @@ def build_cohort_denominator_ledger(
                 sitescore_reasons.append("NO_ELIGIBLE_LABELED_ROWS_IN_VIEW")
         elif (
             opening_sitescore_inv is not None
+            and opening_inv_verified
             and opening_sitescore_inv.get("contract_trainable") is False
         ):
             trainable_sample_count = None
@@ -5399,9 +5848,14 @@ def build_cross_module_simulated_reconciliation(
     from packages.oday_data_product_contracts_client.models.site_market_context import (
         CONTRACT_ID as MARKET_CONTEXT_CONTRACT_ID,
     )
+    from packages.oday_data_product_contracts_client.models.site_market_context import (
+        PeriodGrain,
+    )
     from shared.auth import Role
 
     _validate_manifest_for_spec(spec, manifest)
+    if canonical_batch_proof is not None:
+        _validate_canonical_batch_proof_for_manifest(spec, manifest, canonical_batch_proof)
     manifest_version_sha256 = str(manifest["manifest_version_sha256"])
     store_inventory = manifest["store_inventory"]
     target_store = store_inventory[0]
@@ -5473,9 +5927,10 @@ def build_cross_module_simulated_reconciliation(
     market_context: dict[str, Any] = {
         "context_id": context_id,
         "tenant_id": tenant_id,
-        "as_of": as_of_iso,
+        "effective_as_of": as_of_iso,
+        "knowledge_as_of": as_of_iso,
         "currency": "TWD",
-        "period_grain": "month",
+        "period_grain": PeriodGrain.MONTHLY.value,
         "period_key": period_key,
         "dataset_version": spec.dataset_version,
         "component_manifest_refs": [
@@ -5570,7 +6025,9 @@ def build_cross_module_simulated_reconciliation(
         )
     # Built strictly from persisted SiteEconomicsDocument + input market context (never from NetPlan).
     economics_persisted_basis: dict[str, Any] = {
-        "as_of": _parse_as_of(market_context["as_of"]).isoformat(),
+        "as_of": _parse_as_of(market_context["effective_as_of"]).isoformat(),
+        "effective_as_of": _parse_as_of(market_context["effective_as_of"]).isoformat(),
+        "knowledge_as_of": _parse_as_of(market_context["knowledge_as_of"]).isoformat(),
         "currency": market_context["currency"],
         "period_unit": "month",
         "period_grain": market_context["period_grain"],
@@ -5921,6 +6378,12 @@ def build_cross_module_simulated_reconciliation(
             == opsboard_basis.get("period_unit")
             == "month"
         ),
+        "period_grain_monthly": (
+            economics_persisted_basis["period_grain"]
+            == netplan_basis.get("period_grain")
+            == opsboard_basis.get("period_grain")
+            == PeriodGrain.MONTHLY.value
+        ),
         "currency_equal": (
             economics_persisted_basis["currency"]
             == netplan_basis.get("currency")
@@ -5931,6 +6394,12 @@ def build_cross_module_simulated_reconciliation(
             economics_persisted_basis["as_of"]
             == netplan_basis.get("as_of")
             == opsboard_basis.get("as_of")
+            == economics_persisted_basis["effective_as_of"]
+            == netplan_basis.get("effective_as_of")
+            == opsboard_basis.get("effective_as_of")
+            == economics_persisted_basis["knowledge_as_of"]
+            == netplan_basis.get("knowledge_as_of")
+            == opsboard_basis.get("knowledge_as_of")
             == as_of_iso
         ),
         "format_version_equal": (

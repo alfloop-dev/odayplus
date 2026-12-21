@@ -826,7 +826,8 @@ SELECT
         -- source scope; do not relabel a known bad prior input as target failure.
         WHEN NOT source_scope_settled THEN 'SOURCE_RUN_NOT_COMPLETE'
         ELSE NULL
-    END AS exclusion_reason
+    END AS exclusion_reason,
+    prior_feature_maturity_time
 FROM point_in_time;
 
 COMMENT ON VIEW model_ready.forecast_training_view IS

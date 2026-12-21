@@ -180,13 +180,39 @@ def expand_forecast_horizon_samples(
                     tzinfo=UTC,
                 )
                 horizon_window_end = prediction_origin_time + timedelta(weeks=horizon_weeks)
+                origin_label_maturity = row_maturities[origin_index]
+                causal_window_start = origin_date - timedelta(days=28)
+                loaded_prior_maturities = [
+                    mat
+                    for d, mat in zip(dates, row_maturities, strict=True)
+                    if causal_window_start <= d < origin_date
+                ]
+                raw_prior_maturity = origin.get("prior_feature_maturity_time")
+                if raw_prior_maturity is not None:
+                    prior_maturity = _datetime(raw_prior_maturity)
+                    origin_day_start = datetime.combine(origin_date, time.min, tzinfo=UTC)
+                    if prior_maturity < origin_day_start:
+                        raise ForecastHorizonContractError(
+                            "prior_feature_maturity_time cannot precede origin date"
+                        )
+                    if loaded_prior_maturities and prior_maturity < max(loaded_prior_maturities):
+                        raise ForecastHorizonContractError(
+                            "prior_feature_maturity_time cannot precede loaded prior-window label maturity"
+                        )
+                    if len(loaded_prior_maturities) == 28 and prior_maturity != max(
+                        loaded_prior_maturities
+                    ):
+                        raise ForecastHorizonContractError(
+                            "prior_feature_maturity_time does not match loaded 28-day prior window maturity"
+                        )
+                    causal_max_maturity = max(origin_label_maturity, prior_maturity)
+                    if feature_snapshot_time < causal_max_maturity:
+                        raise ForecastHorizonContractError(
+                            "feature_snapshot_time cannot precede prior_feature_maturity_time or label_maturity_time"
+                        )
+                else:
+                    causal_max_maturity = max([origin_label_maturity, *loaded_prior_maturities])
                 if label_maturity_time < prediction_origin_time:
-                    causal_window_start = origin_date - timedelta(days=28)
-                    causal_max_maturity = max(
-                        mat
-                        for d, mat in zip(dates, row_maturities, strict=True)
-                        if causal_window_start <= d <= origin_date
-                    )
                     if (
                         label_maturity_time < horizon_calendar_end
                         or policy is HistoricalCorrectionPolicy.FAIL_BATCH
