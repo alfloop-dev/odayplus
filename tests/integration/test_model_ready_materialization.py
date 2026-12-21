@@ -1320,6 +1320,10 @@ def test_canonical_store_keeps_availability_only_for_exact_transaction_replays(
 
     migrations = Path(__file__).resolve().parents[2] / "infra/db/migrations"
     with intake_blank_db.connect() as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Full canonical migrations require PostGIS; bundled pgserver lacks it")
         for name in (
             "000001_baseline_canonical_schema.sql",
             "000002_data_domain_canonical_entities.sql",
@@ -1455,15 +1459,22 @@ def test_readback_cli_full_replay_on_isolated_postgresql(
     """
     import psycopg
 
+    from product_ops.modeling import release as modeling_release
+
+    with intake_pg_server.connect(intake_pg_server.admin_params["dbname"]) as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Readback CLI canonical migrations require PostGIS; bundled pgserver lacks it")
     readback = _load_readback()
-    real_prepare = readback.prepare_model_rows
+    real_prepare = modeling_release.prepare_model_rows
 
     def prepare_with_measured_confidence_fixture(spec, loaded):
         prepared = real_prepare(spec, loaded)
         assert all(row.mapping["confidence"] is None for row in prepared)
         return tuple(replace(row, mapping={**row.mapping, "confidence": 0.8}) for row in prepared)
 
-    monkeypatch.setattr(readback, "prepare_model_rows", prepare_with_measured_confidence_fixture)
+    monkeypatch.setattr(modeling_release, "prepare_model_rows", prepare_with_measured_confidence_fixture)
     admin_dsn = psycopg.conninfo.make_conninfo(**intake_pg_server.admin_params)
     common = ["--admin-dsn", admin_dsn, "--stores", "2", "--order-days", "120"]
 
