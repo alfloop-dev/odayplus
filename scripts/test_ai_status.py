@@ -17113,10 +17113,26 @@ class HumanContinuationApprovalTests(unittest.TestCase):
             mock.patch.object(ai_status, "iso_now", return_value=fixed_ts),
             mock.patch.object(ai_status, "append_log"),
         ):
+            # Binding the note does not prove that a bare task wait belongs
+            # to it. Without the native handover receipt, keep the wait.
+            unbacked = copy.deepcopy(state)
+            ai_status.command_note(
+                unbacked,
+                ["ODP-LEGACY-001", "Legacy decision", f"--legacy-event-id={legacy_id}"],
+            )
+            self.assertEqual(unbacked["tasks"][0]["status"], "blocked")
+            self.assertEqual(unbacked["tasks"][0]["waiting_for"], "Orchestrator")
+            self.assertNotIn("settled_by_event_id", unbacked["tasks"][0]["review_churn_decision_event"])
+            # Real legacy handover persists its source on the original card.
+            state.setdefault("handoffs", []).append({
+                "task_id": "ODP-LEGACY-001", "legacy_event_id": legacy_id,
+                "from": "Claude", "to": "Orchestrator", "status": "pending", "created_at": fixed_ts,
+            })
             ai_status.command_note(
                 state,
                 ["ODP-LEGACY-001", "Legacy decision", f"--legacy-event-id={legacy_id}"],
             )
+            self.assertEqual(state["handoffs"][-1]["status"], "done")
         self.assertEqual(task["status"], "in_progress")
         self.assertNotIn("waiting_for", task)
         self.assertEqual(task["note_history"][-1]["decided_event"], {"task_id": "ODP-LEGACY-001", "legacy_event_id": legacy_id})
