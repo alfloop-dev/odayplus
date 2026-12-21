@@ -2492,7 +2492,7 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     pos_window = {pos_origin - timedelta(days=91) + timedelta(days=i) for i in range(90)}
     early_clock_ledger = {k: dict(v) for k, v in pos_proof_1.daily_ledger.items()}
     rewritten_days = 0
-    for (sid, day), entry in early_clock_ledger.items():
+    for (_sid, day), entry in early_clock_ledger.items():
         if day in pos_window and entry["h3_res_9"] == rec_1["heatzone"]["h3_index"]:
             entry["max_observation_time"] = entry["max_event_time"]
             rewritten_days += 1

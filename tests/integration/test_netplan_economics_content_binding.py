@@ -3,6 +3,7 @@
 These tests exercise the native input mapping, not authenticated HTTP ownership.
 """
 from copy import deepcopy
+from dataclasses import fields as dataclass_fields
 from dataclasses import replace
 
 import pytest
@@ -13,6 +14,7 @@ from modules.netplan.integrations.emgi import (
     NetPlanEmgiIntegrationService,
 )
 from modules.site_economics.application.context_inputs import content_sha256
+from modules.site_economics.domain.contracts import SimulationAssumptionsSnapshot
 from tests.integration.test_netplan_emgi import (
     MANIFEST_ID,
     SITE_ID,
@@ -884,6 +886,94 @@ def test_economics_internal_consistency_and_unit_tampers_withhold_candidate_inpu
     assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
     assert decision.candidate_input is None
     assert plan_doc.candidate_site_inputs() == ()
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [f.name for f in dataclass_fields(SimulationAssumptionsSnapshot)],
+)
+def test_producer_economics_missing_required_assumption_withholds_with_reason(
+    missing_field: str,
+):
+    """Codex round-5 #2: the real producer document with one SimulationAssumptionsSnapshot
+    field removed (e.g. total_equipment_capex) is never versioned or admitted; the
+    adapter names the missing assumption instead of defaulting it or treating it as 0."""
+    from modules.netplan.integrations.emgi import (
+        compute_economics_assumptions_sha256,
+        economics_assumptions_contract_gaps,
+    )
+    from modules.site_economics import SimulationOverrides, SiteEconomicsService
+    from modules.site_feasibility import SiteFeasibilityService
+    from modules.sitescore.v3 import SiteScoreV3Service
+    from tests.integration.test_netplan_emgi import _survey
+    from tests.site_economics_fixtures import synthetic_g2_registry
+
+    context = {
+        **_market_context(),
+        "tenant_id": TENANT_ID,
+        "effective_as_of": "2026-12-02T00:00:00+00:00",
+        "knowledge_as_of": "2026-12-02T00:00:00+00:00",
+        "currency": "TWD",
+        "period_grain": "MONTHLY",
+        "period_key": "2026-12",
+        "dataset_version": "sim-unified-v1",
+    }
+    feasibility = SiteFeasibilityService().evaluate_feasibility(
+        site_id=SITE_ID,
+        market_context=context,
+        surveys=[_survey(SITE_ID)],
+        tenant_id=TENANT_ID,
+    )
+    economics = SiteEconomicsService(registry=synthetic_g2_registry()).evaluate_site_market_context(
+        market_context=context,
+        tenant_id=TENANT_ID,
+        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0),
+    )
+    sitescore = SiteScoreV3Service().evaluate(
+        site_id=SITE_ID,
+        manifest_id=MANIFEST_ID,
+        market_context=context,
+        feasibility_doc=feasibility,
+        economics_doc=economics,
+        tenant_id=TENANT_ID,
+    )
+    service = NetPlanEmgiIntegrationService()
+
+    # The untouched producer document is complete and admitted.
+    econ_dict = economics.to_dict()
+    assert economics_assumptions_contract_gaps(econ_dict["assumptions"]) == ()
+    assert compute_economics_assumptions_sha256(econ_dict, currency="TWD") is not None
+    baseline = service.build_plan_document(
+        tenant_id=TENANT_ID,
+        scenario_key=f"w17-complete-{missing_field}",
+        manifest_id=MANIFEST_ID,
+        market_context=context,
+        requests=[CandidateDecisionRequest(SITE_ID, sitescore, feasibility, econ_dict)],
+    ).candidates[0]
+    assert baseline.admission is CandidateAdmission.ADMITTED
+    assert baseline.candidate_input is not None
+
+    for absent in ("drop", "null"):
+        tampered = economics.to_dict()
+        if absent == "drop":
+            tampered["assumptions"].pop(missing_field)
+        else:
+            tampered["assumptions"][missing_field] = None
+        assert economics_assumptions_contract_gaps(tampered["assumptions"]) == (missing_field,)
+        assert compute_economics_assumptions_sha256(tampered, currency="TWD") is None
+        decision = service.build_plan_document(
+            tenant_id=TENANT_ID,
+            scenario_key=f"w17-{absent}-{missing_field}",
+            manifest_id=MANIFEST_ID,
+            market_context=context,
+            requests=[CandidateDecisionRequest(SITE_ID, sitescore, feasibility, tampered)],
+        ).candidates[0]
+        assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
+        assert decision.candidate_input is None
+        assert any(
+            "missing required producer-contract fields" in reason and missing_field in reason
+            for reason in decision.reasons
+        ), decision.reasons
 
 
 @pytest.mark.parametrize(

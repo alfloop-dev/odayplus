@@ -33,6 +33,7 @@ import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from dataclasses import fields as dataclass_fields
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -50,6 +51,9 @@ from modules.site_economics.domain.contracts import (
 )
 from modules.site_economics.domain.contracts import (
     CONTRACT_VERSION as ECONOMICS_CONTRACT_VERSION,
+)
+from modules.site_economics.domain.contracts import (
+    SimulationAssumptionsSnapshot,
 )
 from modules.site_economics.domain.models import EconomicsDecision
 from modules.site_feasibility.domain.contracts import (
@@ -280,6 +284,32 @@ def _economics_cross_checks_consistent(
     return True
 
 
+_ECONOMICS_ASSUMPTION_TEXT_FIELDS = frozenset({"format_code", "format_version"})
+
+
+def economics_assumptions_contract_gaps(assumptions_map: Mapping[str, Any]) -> tuple[str, ...]:
+    """Producer-contract fields of a persisted assumptions snapshot that are missing or invalid.
+
+    SiteEconomics persists ``SimulationAssumptionsSnapshot.to_dict()``; every field of that
+    contract is required here so an absent value is never defaulted or treated as zero.
+    """
+    gaps: list[str] = []
+    for contract_field in dataclass_fields(SimulationAssumptionsSnapshot):
+        name = contract_field.name
+        value = assumptions_map.get(name)
+        if name in _ECONOMICS_ASSUMPTION_TEXT_FIELDS:
+            if _text(value) is None:
+                gaps.append(name)
+        elif _number(value) is None:
+            gaps.append(name)
+    if not gaps:
+        try:
+            SimulationAssumptionsSnapshot.from_dict(assumptions_map)
+        except (KeyError, TypeError, ValueError):
+            gaps.append("assumptions")
+    return tuple(gaps)
+
+
 def compute_economics_assumptions_sha256(
     economics_doc: Any, *, currency: str = "TWD"
 ) -> str | None:
@@ -305,6 +335,7 @@ def compute_economics_assumptions_sha256(
     snapshot_format_version = _text(target_format_snapshot.get("format_version"))
     if (
         not assumptions_map
+        or economics_assumptions_contract_gaps(assumptions_map)
         or doc_horizon is None
         or discount_rate is None
         or target_format_sha is None
@@ -1164,6 +1195,18 @@ class NetPlanEmgiIntegrationService:
         operating_snapshot = _as_mapping(econ_meta.get("operating_parameters_snapshot"))
         doc_format_code = _text(_field(economics_doc, "format_code"))
         doc_format_version = _text(_field(economics_doc, "format_version"))
+        if (
+            assumptions_map
+            or has_versioned_context
+            or _as_mapping(econ_meta.get("financial_basis"))
+        ):
+            assumption_gaps = economics_assumptions_contract_gaps(assumptions_map)
+            if assumption_gaps:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics assumptions snapshot is missing required producer-contract "
+                    f"fields: {', '.join(assumption_gaps)}.",
+                )
         if assumptions_map:
             assumptions_outlay = _number(assumptions_map.get("total_initial_cash_outlay"))
             metrics_outlay = _number(
