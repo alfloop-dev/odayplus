@@ -288,6 +288,19 @@ def _normalize_geocode_address(raw: str) -> str:
     return normalize_address(raw or "").normalized_address
 
 
+def _geocode_result_key(
+    *, tenant_id: str, address: str, provider: str, provider_request_id: str,
+    latitude: float, longitude: float,
+) -> str:
+    """Identity of one search result issued to one tenant for one address."""
+    encoded = json.dumps(
+        [tenant_id, _normalize_geocode_address(address), provider, provider_request_id,
+         latitude, longitude],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def _derive_h3_res_9(latitude: float, longitude: float, fallback: str | None = None) -> str:
     try:
         import h3
@@ -1567,6 +1580,35 @@ class NetworkListingService:
             ).strip()
             row_copy["observed_at"] = str(row.get("observed_at") or fallback_observed_at).strip()
             valid_rows.append(row_copy)
+            # Adoption only accepts results this service issued, and reads their
+            # quality facts from here instead of trusting the browser's copy.
+            row_confidence = row.get("confidence")
+            issued_key = _geocode_result_key(
+                tenant_id=self._tenant_id or "tenant-a",
+                address=trimmed,
+                provider=provider_id,
+                provider_request_id=row_copy["provider_request_id"],
+                latitude=row_copy["latitude"],
+                longitude=row_copy["longitude"],
+            )
+            self._save_idempotency(
+                "geocode_search_result",
+                issued_key,
+                {
+                    "precision": str(row.get("precision") or row.get("geocode_precision") or "").strip(),
+                    "confidence": (
+                        float(row_confidence)
+                        if isinstance(row_confidence, (int, float))
+                        and not isinstance(row_confidence, bool)
+                        and math.isfinite(row_confidence)
+                        else None
+                    ),
+                    "observedAt": row_copy["observed_at"],
+                    "searchCorrelationId": corr_id,
+                },
+                actor_subject_id=actor_name,
+                request_sha256=issued_key,
+            )
 
         self._audit(
             action="geocode.search",
@@ -1720,22 +1762,29 @@ class NetworkListingService:
 
         provider = str(selected.get("provider") or "").strip()
         provider_request_id = str(selected.get("providerRequestId") or "").strip()
-        precision = str(selected.get("precision") or "").strip()
         if not provider or provider.lower() in _UNTRUSTED_GEOCODE_PROVIDERS:
             raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: trusted geocode provider is required")
         if not provider_request_id:
             raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: providerRequestId is required")
+        issued = self._idempotency_cache.get((
+            "geocode_search_result",
+            _geocode_result_key(
+                tenant_id=self._tenant_id or "tenant-a",
+                address=trimmed_address,
+                provider=provider,
+                provider_request_id=provider_request_id,
+                latitude=latitude,
+                longitude=longitude,
+            ),
+        ))
+        if issued is None:
+            raise NetworkListingPolicyError(
+                "GEOCODE_SOURCE_REQUIRED: coordinates were not issued by a geocode search for this address"
+            )
+        precision = issued["precision"]
+        confidence: float | None = issued["confidence"]
         if not precision:
             raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: geocode precision is required")
-
-        raw_confidence = selected.get("confidence")
-        confidence: float | None
-        if raw_confidence is None:
-            confidence = None
-        elif isinstance(raw_confidence, (int, float)) and not isinstance(raw_confidence, bool) and math.isfinite(raw_confidence):
-            confidence = float(raw_confidence)
-        else:
-            confidence = None
 
         from modules.external_data.geo.pipeline import coordinates_in_market
 
@@ -1760,7 +1809,7 @@ class NetworkListingService:
 
         visible_tenant = self._tenant_id or "tenant-a"
         formatted_address = str(selected.get("formattedAddress") or trimmed_address).strip()
-        observed_at = str(selected.get("observedAt") or occurred_at).strip()
+        observed_at = issued["observedAt"]
         h3_res_9 = _derive_h3_res_9(latitude, longitude, selected.get("h3Index"))
         manual_override = action == "low_confidence_override" or needs_review
 

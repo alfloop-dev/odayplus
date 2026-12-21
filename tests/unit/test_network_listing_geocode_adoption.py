@@ -58,6 +58,43 @@ def _clean_selected(provider: str = "geocode.primary_api", req_id: str = "req-1"
     }
 
 
+def _adopt(
+    svc: NetworkListingService, selected: dict[str, Any], address: str = "新北市新莊區興德路100號"
+) -> dict[str, Any]:
+    return svc.adopt_geocode(
+        action="candidate_selected",
+        address_raw=address,
+        heat_zone_id="HZ-01",
+        selected=selected,
+        risk_summary="audited selection",
+        actor_role_id="expansion_user",
+        actor_name=ACTOR_A,
+        idempotency_key="idem-adopt",
+        correlation_id="corr-adopt",
+    )
+
+
+def _issue_result(svc: NetworkListingService, selected: dict[str, Any]) -> None:
+    """Run the real search so ``selected`` is a result the service issued."""
+    svc.search_geocode(
+        address="新北市新莊區興德路100號",
+        actor_role_id="expansion_user",
+        actor_name=ACTOR_A,
+        correlation_id="corr-issue",
+        geocode_provider=lambda _address, _corr: {
+            "results": [{
+                "latitude": selected["latitude"],
+                "longitude": selected["longitude"],
+                "confidence": selected["confidence"],
+                "precision": selected["precision"],
+                "provider_id": selected["provider"],
+                "provider_request_id": selected["providerRequestId"],
+                "observed_at": selected["observedAt"],
+            }],
+        },
+    )
+
+
 def test_search_geocode_enforces_1418_billing_guard_and_filters_invalid_rows(tmp_path: Path) -> None:
     svc = _make_durable_service(tmp_path / "geocode.db", TENANT_A)
     calls: list[str] = []
@@ -134,6 +171,8 @@ def test_adopt_geocode_persists_across_reload_and_enforces_idempotency_and_tenan
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "adopt.db"
+    _issue_result(_make_durable_service(db_path, TENANT_A), _clean_selected())
+    # A separate instance adopts: the issued result must survive the request.
     svc = _make_durable_service(db_path, TENANT_A)
 
     created = svc.adopt_geocode(
@@ -253,6 +292,7 @@ def test_adopt_geocode_rejects_untrusted_source_unauthorized_role_and_missing_re
     # Low-confidence candidate requires explicit acknowledgement & reason.
     low = _clean_selected()
     low["confidence"] = 0.4
+    _issue_result(svc, low)
     with pytest.raises(NetworkListingPolicyError, match="GEOCODE_REVIEW_REQUIRED"):
         svc.adopt_geocode(
             action="low_confidence_override",
@@ -287,6 +327,43 @@ def test_adopt_geocode_rejects_untrusted_source_unauthorized_role_and_missing_re
     assert rejected["status"] == "rejected"
     assert rejected["candidate"] is None
     assert svc.snapshot(tenant_id=TENANT_A)["candidates"] == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"provider": "invented.provider"},
+        {"providerRequestId": "never-issued"},
+        {"latitude": 25.05},
+        {"longitude": 121.5},
+    ],
+)
+def test_adopt_geocode_refuses_coordinates_no_search_issued(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    svc = _make_durable_service(tmp_path / "unissued.db", TENANT_A)
+    _issue_result(svc, _clean_selected())
+    with pytest.raises(NetworkListingPolicyError, match="not issued by a geocode search"):
+        _adopt(svc, {**_clean_selected(), **change})
+    assert svc.snapshot(tenant_id=TENANT_A)["candidates"] == []
+
+
+def test_adopt_geocode_refuses_another_address_or_tenant(tmp_path: Path) -> None:
+    db_path = tmp_path / "scope.db"
+    svc = _make_durable_service(db_path, TENANT_A)
+    _issue_result(svc, _clean_selected())
+    with pytest.raises(NetworkListingPolicyError, match="not issued by a geocode search"):
+        _adopt(svc, _clean_selected(), address="新北市新莊區興德路200號")
+    with pytest.raises(NetworkListingPolicyError, match="not issued by a geocode search"):
+        _adopt(_make_durable_service(db_path, TENANT_B), _clean_selected())
+
+
+def test_adopt_geocode_reads_quality_from_the_issued_result(tmp_path: Path) -> None:
+    svc = _make_durable_service(tmp_path / "quality.db", TENANT_A)
+    _issue_result(svc, {**_clean_selected(), "confidence": 0.4})
+    # The caller claims 0.96; the search recorded 0.4, so review stays required.
+    with pytest.raises(NetworkListingPolicyError, match="GEOCODE_REVIEW_REQUIRED"):
+        _adopt(svc, _clean_selected())
 
 
 def test_geocode_http_routes_integration(tmp_path: Path) -> None:
