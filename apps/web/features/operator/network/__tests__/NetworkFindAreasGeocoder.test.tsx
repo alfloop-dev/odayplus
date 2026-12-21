@@ -635,6 +635,79 @@ describe("Find Areas geocoder wiring (W11 / UX-SCR-EXP-001)", () => {
     expect(lastHref).not.toContain("panel=market-intelligence");
   });
 
+  it("opens Compare from Market Intelligence through the canonical compare selection, on entry, refresh and deep link", async () => {
+    navigation.search = "ws=network&tab=areas&panel=market-intelligence&site_id=CS-1001&site_ids=CS-1001,CS-1002";
+    const titles: Record<string, string> = { "CS-1001": "信義松仁", "CS-1002": "板橋文化", "CS-1004": "大安和平" };
+    let compareSet = ["CS-1001", "CS-1002", "CS-1004"];
+    const comparePosts: string[][] = [];
+    const scoring = () => ({
+      source: "api",
+      candidates: Object.keys(titles).map((id) => ({
+        id, listingId: `L-${id}`, heatZoneId: "HZ-01", title: titles[id], zoneLabel: "Area", address: titles[id],
+        modelVersion: "", datasetSnapshotId: "", stage: "scored", scored: true, score: 80, recommendation: "GO",
+        inCompare: compareSet.includes(id),
+        gate: { state: "ready", passed: true, missing: [], otherMissing: [], checks: [], okCount: 1, totalCount: 1, blockNote: "" },
+      })),
+      scorecards: [],
+      compare: {
+        columns: compareSet.map((id, index) => ({
+          id, title: titles[id], priority: `P${index + 1}`, recommendation: "GO", score: 80, isBest: index === 0,
+        })),
+        metrics: [],
+        recommendation: null,
+        empty: compareSet.length === 0,
+      },
+      compareSet,
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/operator/network-scoring/compare")) {
+        const body = JSON.parse(String(init?.body));
+        comparePosts.push(body.candidateIds);
+        compareSet = body.candidateIds;
+        return Response.json({ compareSet, compare: scoring().compare });
+      }
+      if (url.includes("/api/v1/operator/network-scoring")) return Response.json(scoring());
+      if (url.includes("/api/v1/market-intelligence/compare")) {
+        return Response.json({
+          candidates: [{ site_id: "CS-1001" }, { site_id: "CS-1002" }],
+          readiness_breakdown: {},
+          missing_domains_by_candidate: {},
+        });
+      }
+      if (url.includes("/api/v1/market-intelligence/")) return Response.json({}, { status: 404 });
+      if (url.includes("/api/v1/operator/network-listings")) return Response.json(makeSnapshot([]));
+      return Response.json({}, { status: 404 });
+    });
+
+    const market = renderFindAreas("expansion-manager", fetchMock as unknown as typeof fetch);
+    await waitFor(() => expect(screen.getByTestId("mi-open-compare")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("mi-open-compare"));
+    const compareHref = new URL(navigation.push.mock.calls.at(-1)?.[0] as string, "http://local");
+    expect(compareHref.searchParams.get("site_ids")).toBe("CS-1001,CS-1002");
+    market.unmount();
+
+    // Entering Compare (and any later refresh of the same URL) applies the
+    // Market selection through the existing compare flow, then shows it.
+    const compare = renderFindAreas("expansion-manager", fetchMock as unknown as typeof fetch);
+    await waitFor(() => expect(comparePosts).toEqual([["CS-1001", "CS-1002"]]));
+    await waitFor(() => {
+      const table = screen.getByTestId("network-compare-table");
+      expect(table).toHaveTextContent("CS-1001");
+      expect(table).toHaveTextContent("CS-1002");
+      expect(table).not.toHaveTextContent("CS-1004");
+    });
+    compare.unmount();
+
+    renderFindAreas("expansion-manager", fetchMock as unknown as typeof fetch);
+    await waitFor(() => {
+      const table = screen.getByTestId("network-compare-table");
+      expect(table).toHaveTextContent("CS-1001");
+      expect(table).toHaveTextContent("CS-1002");
+    });
+    expect(comparePosts).toHaveLength(1);
+  });
+
   it("switches views from the lens rail so the map stays flush with both side rails", () => {
     renderFindAreas("expansion-manager");
 

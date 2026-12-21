@@ -1964,6 +1964,27 @@ export function NetworkFindAreasWorkspace({
     await postScoringAction("compare", { candidateIds: next }, candidateId, `r4-006-compare-${candidateId}`);
   }
 
+  // Compare shows the canonical compare set. A Market Intelligence or receipt
+  // hand-off, a refresh, or a deep link names its candidates in `site_ids`;
+  // apply them once per context through the same compare selection write.
+  const compareSiteIdsKey = activeTab === 4 ? marketIntelligenceState.siteIds.join(",") : "";
+  const compareSelectionSyncRef = useRef<string | null>(null);
+  const currentCompareSetKey = scoringSnapshot?.compareSet?.join(",") ?? null;
+  useEffect(() => {
+    if (!compareSiteIdsKey || currentCompareSetKey === null) return;
+    if (currentCompareSetKey === compareSiteIdsKey) return;
+    const attempt = `${navigationContextKey}|${compareSiteIdsKey}`;
+    if (compareSelectionSyncRef.current === attempt) return;
+    compareSelectionSyncRef.current = attempt;
+    void postScoringAction(
+      "compare",
+      { candidateIds: compareSiteIdsKey.split(",") },
+      null,
+      `r4-006-compare-set-${compareSiteIdsKey}`,
+    );
+    // postScoringAction is a render-scoped helper; the keys above decide when to run.
+  }, [compareSiteIdsKey, currentCompareSetKey, navigationContextKey]);
+
   async function reloadRebalanceSnapshot() {
     const generation = navigationContext.current.generation;
     const read = await fetchNetworkRebalanceSnapshot(activeRoleId, snapshotReadGuard(), fetchImpl);
@@ -3121,7 +3142,8 @@ export function NetworkFindAreasWorkspace({
               {
                 [CANDIDATE_SELECTION_PARAM]: candidateId,
                 site_id: candidateId,
-                ...(targetTab === "compare" ? { site_ids: Array.from(new Set([...marketIntelligenceState.siteIds, candidateId])).join(",") } : {}),
+                // Add to the canonical compare set rather than to a Market-only list.
+                ...(targetTab === "compare" ? { site_ids: Array.from(new Set([...(scoringSnapshot?.compareSet ?? []), candidateId])).join(",") } : {}),
               },
             )}
             onChangeFindAreasView={(nextView) => switchFindAreasView(nextView)}
