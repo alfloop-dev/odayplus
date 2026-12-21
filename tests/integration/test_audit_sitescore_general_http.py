@@ -2972,3 +2972,365 @@ def test_round16_http_ledger_postgresql_audit_timestamp_decode_error(
         )
         assert outage.status_code == 503, (sub, outage.text)
         assert "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE" in outage.text
+
+
+def _setup_two_tenant_canonical_pg(pg_db, tmp_path, monkeypatch):
+    """Build two canonical tenants sharing one real PostgreSQL 16 PostgresEngine."""
+    from modules.listing.domain.models import CandidateSiteDraft, ListingDedupKey
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from modules.opsboard.application.network_reviews import NetworkReviewService
+    from modules.opsboard.audit.application.evidence_general_admission import (
+        GeneralDecisionEvidenceSelection,
+        GeneralSiteScoreEvidenceAdmission,
+    )
+    from modules.opsboard.audit.application.evidence_general_retention import (
+        GeneralSiteScoreRetainedExport,
+    )
+    from modules.opsboard.audit.application.evidence_projection import EvidencePolicyScope
+    from modules.opsboard.audit.application.sitescore_evidence import (
+        SiteScoreCanonicalEvidenceResolver,
+        SiteScoreEvidenceSelector,
+    )
+    from modules.opsboard.audit.evidence_store import DurableEvidenceBundleStore
+    from shared.audit.durable_delivery import DurableAuditDelivery
+    from shared.audit.retained_delivery import RetainedEvidenceDelivery
+    from shared.audit.worm import LocalAppendOnlyWormSink
+    from shared.auth import Principal, Role, Scope
+    from shared.domain.models import AddressLocation, CandidateSite, Listing
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.command_receipts import TenantScopedCommandReceiptStore
+    from shared.infrastructure.persistence.job_queue import DurableJobQueue
+    from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+    from shared.infrastructure.persistence.operator_network_listings import (
+        DurableAssistedIntakeRepository,
+    )
+    from shared.infrastructure.persistence.postgresql import PostgresDocumentStore, PostgresEngine
+    from shared.infrastructure.persistence.repositories import (
+        DurableApprovalRepository,
+        DurableDecisionStore,
+        DurableListingRepository,
+        DurableSiteScoreRepository,
+    )
+    from shared.workflow.sitescore import DecisionAction, SiteScoreDecisionWorkflow
+    from tests.integration._operation_flag_fixtures import (
+        SITE_GO_FLAG,
+        enable_operation_flag,
+        new_operation_flags,
+    )
+    from tests.unit.test_network_canonical_review_projection import report
+
+    engine = PostgresEngine(
+        pg_db.url(),
+        min_pool_size=1,
+        max_pool_size=4,
+        bootstrap=False,
+        validate_schema=False,
+    )
+    engine.apply_runtime_migration()
+    sink = LocalAppendOnlyWormSink(tmp_path / "pg-r18-worm-only")
+    audit = DurableAuditLog(engine, worm_sink=sink)
+    evidence_store = DurableEvidenceBundleStore(engine, worm_sink=sink)
+    queue = DurableJobQueue(engine)
+
+    def _build_tenant(tenant_id: str, suffix: str, subject_id: str, reviewer_actor: str):
+        t_store = TenantScopedDocumentStore(PostgresDocumentStore(engine), tenant_id)
+        t_scores = DurableSiteScoreRepository(t_store)
+        t_decisions = DurableDecisionStore(t_store)
+        t_workflow = SiteScoreDecisionWorkflow(store=t_decisions, audit_log=audit)
+        t_flags, t_queue = new_operation_flags(engine)
+        enable_operation_flag(
+            t_flags, key=SITE_GO_FLAG, tenant_id=tenant_id, queue=t_queue, audit_log=audit
+        )
+        t_review = NetworkReviewService(
+            seed_fixtures=False,
+            require_canonical=True,
+            decision_repository=t_decisions,
+            sitescore_repository=t_scores,
+            decision_workflow=t_workflow,
+            feature_flags=t_flags,
+            job_queue=t_queue,
+        )
+        t_approvals = DurableApprovalRepository(t_store)
+        t_workflow._approval_store = t_approvals
+        t_listings = DurableListingRepository(t_store)
+        t_intake = DurableAssistedIntakeRepository(t_store)
+        listing_id = f"pg-listing-{suffix}"
+        addr_id = f"pg-address-{suffix}"
+        cand_id = f"pg-candidate-{suffix}"
+        t_listing = Listing(listing_id=listing_id, address_id=addr_id, tenant_id=tenant_id)
+        t_address = AddressLocation(
+            address_id=addr_id, raw_address=f"{suffix} recorded address", tenant_id=tenant_id
+        )
+        t_listings.save_listing(
+            t_listing,
+            t_address,
+            ListingDedupKey(f"src-{suffix}", f"prop-{suffix}", f"addr-{suffix}", 0, 0),
+        )
+        t_candidate = CandidateSite(
+            candidate_site_id=cand_id,
+            listing_id=listing_id,
+            address_id=addr_id,
+            site_status="scored",
+        )
+        t_listings.save_candidate(
+            CandidateSiteDraft(listing=t_listing, address=t_address, candidate_site=t_candidate)
+        )
+        t_cand_service = NetworkListingService(
+            listing_repository=t_listings,
+            intake_repository=t_intake,
+            seed_fixtures=False,
+            tenant_id=tenant_id,
+        )
+        t_cand_service._review_decision_repository = t_decisions
+        t_review._candidate_workflow_service = t_cand_service
+        t_review._audit_delivery_factory = lambda tenant: DurableAuditDelivery(
+            engine, tenant, queue, sink
+        )
+        saved = t_scores.save_report(report(candidate_id=cand_id))
+        dec = t_workflow.open_decision(
+            saved,
+            created_by=f"maker-{suffix}",
+            tenant_id=tenant_id,
+            correlation_id=f"create-cid-{suffix}",
+            verified_creator=True,
+        )
+        t_workflow.submit_for_review(
+            dec.decision_id,
+            submitted_by=f"maker-{suffix}",
+            correlation_id=f"submit-cid-{suffix}",
+            submission_summary=f"Submission {suffix}",
+            verified_submitter=True,
+        )
+        outcome = t_workflow.decide(
+            dec.decision_id,
+            action=DecisionAction.REJECT,
+            actor=reviewer_actor,
+            reason=f"Canonical decision {suffix}",
+            correlation_id=f"decide-cid-{suffix}",
+            network_action="REJECT",
+            actor_role_id="siteReviewer",
+        )
+        delivery = RetainedEvidenceDelivery(
+            engine=engine,
+            tenant_id=tenant_id,
+            queue=queue,
+            evidence_store=evidence_store,
+            audit_log=audit,
+        )
+        resolver = SiteScoreCanonicalEvidenceResolver(
+            decisions=t_decisions,
+            reports=t_scores,
+            approvals=t_approvals,
+            audit_log=audit,
+            review_owner=t_review,
+        )
+        admission = GeneralSiteScoreEvidenceAdmission(resolver)
+        actor = Principal(
+            subject_id=subject_id,
+            roles=frozenset({Role.AUDITOR, Role.SITE_REVIEWER}),
+            scope=Scope(tenant_id=tenant_id),
+        )
+        selector = SiteScoreEvidenceSelector(outcome.decision.decision_id, outcome.decision.version)
+        source = admission.source_owner.resolve_source(actor, selector)
+        ev_scope = EvidencePolicyScope(
+            "json",
+            "authenticated-response",
+            source.events[0].occurred_at,
+            source.events[-1].occurred_at,
+        )
+        req = GeneralDecisionEvidenceSelection(selector, f"Canonical export {suffix}", ev_scope)
+        receipts = TenantScopedCommandReceiptStore(
+            queue, "sitescore-general-export", transaction_factory=engine.transaction
+        )
+        service = GeneralSiteScoreRetainedExport(admission, delivery, receipts)
+        return service, delivery, actor, req
+
+    home_tenant = "home-canonical-r18-pg"
+    home_subject = "home.r18.auditor"
+    foreign_tenant = "foreign-canonical-r18-pg"
+    foreign_subject = "foreign.r18.auditor"
+    foreign_restricted_subject = "foreign.r18.restricted"
+
+    home_service, home_delivery, home_actor, home_req = _build_tenant(
+        home_tenant, "home", home_subject, "home-reviewer"
+    )
+    f_service, f_delivery, f_actor, f_req = _build_tenant(
+        foreign_tenant, "foreign", foreign_subject, "foreign-reviewer"
+    )
+
+    key = SigningKey(
+        kid="owned-round18-pg",
+        algorithm="HS256",
+        secret=b"engineering-round18-pg-only-key",
+    )
+    principal_map = {
+        home_subject: {
+            "roles": [Role.AUDITOR.value, Role.SITE_REVIEWER.value],
+            "scope": {"tenant_id": home_tenant, "clearance": "HIGHLY_RESTRICTED"},
+        },
+        foreign_subject: {
+            "roles": [Role.AUDITOR.value, Role.SITE_REVIEWER.value],
+            "scope": {"tenant_id": foreign_tenant, "clearance": "HIGHLY_RESTRICTED"},
+        },
+        foreign_restricted_subject: {
+            "roles": [Role.AUDITOR.value, Role.SITE_REVIEWER.value],
+            "scope": {
+                "tenant_id": foreign_tenant,
+                "clearance": "HIGHLY_RESTRICTED",
+                "store_ids": ["invisible-foreign-candidate"],
+            },
+        },
+    }
+    boundary = AuthenticationBoundary(
+        AuthBoundaryConfig(
+            issuer="https://round18-pg.invalid",
+            audiences=frozenset({"owned-audit-api"}),
+            signing_keys={key.kid: key},
+            principal_mappings=principal_map,
+        )
+    )
+    now = datetime.now(UTC)
+
+    def _tok(sub: str) -> str:
+        return encode_compact_jwt(
+            {
+                "sub": sub,
+                "iss": "https://round18-pg.invalid",
+                "aud": "owned-audit-api",
+                "iat": now.timestamp(),
+                "exp": (now + timedelta(minutes=5)).timestamp(),
+            },
+            key,
+        )
+
+    services = {home_tenant: home_service, foreign_tenant: f_service}
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def correlation(request, call_next):
+        request.state.correlation_id = request.headers.get("x-correlation-id", "round18-pg-cid")
+        return await call_next(request)
+
+    app.include_router(
+        create_audit_router(
+            audit_log=audit,
+            evidence_store=evidence_store,
+            boundary=boundary,
+            canonical_service_for_tenant=lambda tenant: services[tenant],
+        )
+    )
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    return {
+        "client": TestClient(app),
+        "tok": _tok,
+        "engine": engine,
+        "home_actor": home_actor,
+        "home_request": home_req,
+        "foreign_actor": f_actor,
+        "foreign_delivery": f_delivery,
+        "foreign_request": f_req,
+        "foreign_restricted": foreign_restricted_subject,
+    }
+
+
+@pytest.mark.requires_live_env
+def test_round18_postgresql_http_ledger_timestamptz_decode_error_real_db(
+    intake_blank_db, tmp_path, monkeypatch
+):
+    """Real PostgreSQL 16 formal GET /audit/evidence/ledger isolates TIMESTAMPTZ 'infinity' decode DataError."""
+    ctx = _setup_two_tenant_canonical_pg(intake_blank_db, tmp_path, monkeypatch)
+    engine = ctx["engine"]
+    client = ctx["client"]
+    tok = ctx["tok"]
+    f_req = ctx["foreign_request"]
+    f_corr = "corr-r18-real-pg-http"
+    renamed = False
+    try:
+        assert engine.dialect == "postgresql"
+        f_body = {
+            "decision_id": f_req.selector.decision_id,
+            "expected_decision_version": f_req.selector.expected_decision_version,
+            "sections": list(f_req.selector.sections),
+            "reason": f_req.reason,
+            "from_time": f_req.scope.period_start.isoformat(),
+            "to_time": f_req.scope.period_end.isoformat(),
+            "format": "json",
+        }
+        created = client.post(
+            "/audit/evidence/export",
+            json=f_body,
+            headers={
+                "Authorization": f"Bearer {tok(ctx['foreign_actor'].subject_id)}",
+                "Idempotency-Key": "r18-real-pg-http-key",
+                "x-correlation-id": f_corr,
+            },
+        )
+        assert created.status_code == 201, created.text
+        export_id = created.json()["export_id"]
+        rec = ctx["foreign_delivery"].evidence_store.get(export_id)
+        assert rec is not None
+        governance(ctx["foreign_delivery"], rec, "purge")
+
+        # Mutate the actual PostgreSQL TIMESTAMPTZ cell so psycopg raises DataError on fetch.
+        with intake_blank_db.connect(autocommit=True) as conn:
+            cur = conn.execute(
+                "UPDATE odp_runtime.durable_audit_events "
+                "SET occurred_at = 'infinity'::timestamptz WHERE event_id = %s",
+                (rec.audit_event_id,),
+            )
+            assert cur.rowcount == 1
+
+        # Unrelated home tenant completes foreign attribution within the real PG transaction -> 200.
+        home_resp = client.get(
+            "/audit/evidence/ledger",
+            params={"correlation_id": "corr-unrelated"},
+            headers={"Authorization": f"Bearer {tok(ctx['home_actor'].subject_id)}"},
+        )
+        assert home_resp.status_code == 200, home_resp.text
+        assert home_resp.json()["tenant_retained_count"] == 0
+        assert home_resp.json()["correlation_match_count"] == 0
+        assert export_id not in home_resp.text
+
+        # Own tenant full observer fails closed -> 503 OWNERSHIP_INDETERMINATE.
+        own_resp = client.get(
+            "/audit/evidence/ledger",
+            params={"correlation_id": f_corr},
+            headers={"Authorization": f"Bearer {tok(ctx['foreign_actor'].subject_id)}"},
+        )
+        assert own_resp.status_code == 503, own_resp.text
+        assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in own_resp.text
+
+        # Own tenant restricted observer stays 200 with zero counts (no existence oracle).
+        restricted_resp = client.get(
+            "/audit/evidence/ledger",
+            params={"correlation_id": f_corr},
+            headers={"Authorization": f"Bearer {tok(ctx['foreign_restricted'])}"},
+        )
+        assert restricted_resp.status_code == 200, restricted_resp.text
+        assert restricted_resp.json()["tenant_retained_count"] == 0
+        assert restricted_resp.json()["correlation_match_count"] == 0
+        assert export_id not in restricted_resp.text
+
+        # Real PostgreSQL dependency outage -> 503 AUDIT_UNAVAILABLE for both tenants.
+        with intake_blank_db.connect(autocommit=True) as conn:
+            conn.execute(
+                "ALTER TABLE odp_runtime.durable_audit_events "
+                "RENAME TO durable_audit_events_unavailable"
+            )
+            renamed = True
+        for sub in (ctx["home_actor"].subject_id, ctx["foreign_actor"].subject_id):
+            outage = client.get(
+                "/audit/evidence/ledger",
+                params={"correlation_id": "corr-unrelated"},
+                headers={"Authorization": f"Bearer {tok(sub)}"},
+            )
+            assert outage.status_code == 503, (sub, outage.text)
+            assert "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE" in outage.text
+    finally:
+        if renamed:
+            with intake_blank_db.connect(autocommit=True) as conn:
+                conn.execute(
+                    "ALTER TABLE odp_runtime.durable_audit_events_unavailable "
+                    "RENAME TO durable_audit_events"
+                )
+        engine.close()

@@ -9042,6 +9042,13 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "exporter_readback_foreign_operator_packages_none",
         "exporter_readback_foreign_operator_packages_status_403",
         "exporter_readback_foreign_operator_packages_count_mismatch",
+        "export_audit_source_digest_mismatch",
+        "export_audit_bundle_checksum_mismatch",
+        "export_audit_source_digest_missing",
+        "export_audit_bundle_checksum_missing",
+        "foreign_exports_correlation_reused",
+        "foreign_operator_packages_correlation_reused",
+        "readback_operator_packages_correlation_reused",
     ],
 )
 def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
@@ -9075,6 +9082,30 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
     elif fault == "export_audit_sha256":
         ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
         ref["artifact_sha256"] = "0" * 64
+    elif fault == "export_audit_source_digest_mismatch":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["source_digest"] = "0" * 64
+    elif fault == "export_audit_bundle_checksum_mismatch":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["bundle_checksum"] = "0" * 64
+    elif fault == "export_audit_source_digest_missing":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref.pop("source_digest", None)
+    elif fault == "export_audit_bundle_checksum_missing":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref.pop("bundle_checksum", None)
+    elif fault == "foreign_exports_correlation_reused":
+        gov["captured"]["exporter_readback"]["foreign_exports_correlation_id"] = gov[
+            "captured"
+        ]["foreign_exporter_read"]["correlation_id"]
+    elif fault == "foreign_operator_packages_correlation_reused":
+        gov["captured"]["exporter_readback"][
+            "foreign_operator_packages_correlation_id"
+        ] = gov["captured"]["foreign_exporter_read"]["operator_packages_correlation_id"]
+    elif fault == "readback_operator_packages_correlation_reused":
+        gov["captured"]["exporter_readback"]["operator_packages_correlation_id"] = gov[
+            "captured"
+        ]["exporter_read"]["operator_packages_correlation_id"]
     elif fault == "decision_role_export_denied":
         gov["negative_probes"]["decision_role_export_denied"] = False
     elif fault == "cross_tenant_export_denied":
@@ -9875,6 +9906,8 @@ def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields(
     gov_scope = receipt["journeys"]["governance"]["scope"]
     home_dec = gov_scope["records"]["evidence_decision_id"]
     foreign_dec = gov_scope["foreign_records"]["evidence_decision_id"]
+    home_exporter_acct = gov_scope["account_ids"]["exporter"]
+    foreign_exporter_acct = gov_scope["account_ids"]["foreign_exporter"]
 
     def _canon_row(export_id: str, dec_id: str) -> dict[str, Any]:
         return {
@@ -9903,7 +9936,7 @@ def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields(
         decision_version: Any = 1,
         source_digest: Any = "c" * 64,
         artifact_sha256: Any = "d" * 64,
-        by: str = "acct-governance-auditor",
+        by: str = home_exporter_acct,
     ) -> dict[str, Any]:
         return {
             "id": export_id,
@@ -9999,7 +10032,7 @@ def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields(
         _prepend_foreign(
             bad["journeys"]["governance"]["captured"],
             _canon_row(eid, home_dec),
-            _op_row(eid, op_dec, op_ent, by="acct-foreign-auditor"),
+            _op_row(eid, op_dec, op_ent, by=foreign_exporter_acct),
         )
         _resealed_refusal(bad, "governance")
 
@@ -10109,7 +10142,7 @@ def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields(
     _prepend_foreign(
         bad_shared["journeys"]["governance"]["captured"],
         _canon_row(shared_eid, shared_dec),
-        _op_row(shared_eid, shared_dec, by="acct-foreign-auditor"),
+        _op_row(shared_eid, shared_dec, by=foreign_exporter_acct),
     )
     _resealed_refusal(bad_shared, "governance")
 
@@ -10123,7 +10156,7 @@ def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields(
     _prepend_foreign(
         good_distinct["journeys"]["governance"]["captured"],
         _canon_row("evd-foreign-distinct-id", shared_dec),
-        _op_row("evd-foreign-distinct-id", shared_dec, by="acct-foreign-auditor"),
+        _op_row("evd-foreign-distinct-id", shared_dec, by=foreign_exporter_acct),
     )
     assert (
         fixtures.bj.journey_receipt_problems(
@@ -10131,3 +10164,20 @@ def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields(
         )
         == []
     )
+
+    # 6. Round-17 Finding 3: stably misplaced 'by' on prior operator history rows rejected on both tenants.
+    bad_home_actor = deepcopy(receipt)
+    _prepend_home(
+        bad_home_actor["journeys"]["governance"]["captured"],
+        _canon_row("evd-r18-home-bad-by", shared_dec),
+        _op_row("evd-r18-home-bad-by", shared_dec, by=foreign_exporter_acct),
+    )
+    _resealed_refusal(bad_home_actor, "governance")
+
+    bad_foreign_actor = deepcopy(receipt)
+    _prepend_foreign(
+        bad_foreign_actor["journeys"]["governance"]["captured"],
+        _canon_row("evd-r18-foreign-bad-by", shared_dec),
+        _op_row("evd-r18-foreign-bad-by", shared_dec, by=home_exporter_acct),
+    )
+    _resealed_refusal(bad_foreign_actor, "governance")

@@ -1432,6 +1432,8 @@ class BusinessWeb:
                     "classification": "CONFIDENTIAL",
                     "masking_profile": "masked",
                     "artifact_sha256": artifact_sha,
+                    "source_digest": self.evidence_source["source_digest"],
+                    "bundle_checksum": bundle_checksum,
                     "external_acknowledged": False,
                 },
             )
@@ -11055,3 +11057,342 @@ def test_governance_runner_and_gate_call_shared_history_evaluator(
     assert problems == []
     gate_calls = len(calls)
     assert gate_calls == 14, gate_calls
+
+
+_R18_SENTINEL = "SENTINEL-RAW-EXPORT-LEAK-R18"
+_R18_ALL_CAPTURE_KEYS = (
+    "evidence_export_id",
+    "evidence_export_audit_event_id",
+    "evidence_export_source_digest",
+    "evidence_export_bundle_checksum",
+    "evidence_export_artifact_sha256",
+    "evidence_export_record_hash",
+)
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "source_digest_non_hex_sentinel",
+        "source_digest_uppercase_hex",
+        "source_digest_non_string",
+        "source_digest_mismatched_hex64",
+        "bundle_checksum_non_hex_sentinel",
+        "bundle_checksum_uppercase_hex",
+        "bundle_checksum_non_string",
+        "export_id_mismatch_sentinel",
+        "export_id_untrimmed",
+        "audit_event_id_untrimmed_sentinel",
+        "record_hash_non_hex_sentinel",
+        "artifact_sha256_non_hex_sentinel",
+        "program_label_mismatch_sentinel",
+        "response_binding_decision_id_sentinel",
+    ],
+)
+def test_round18_export_metadata_validated_before_capture_and_never_leaks_to_receipt(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+) -> None:
+    """Round-17 Finding 1a: malformed POST export fields fail before captured and never leak."""
+
+    class _BadExportPostWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = path.split("?", 1)[0]
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                payload = deepcopy(resp.payload)
+                pkg = payload["package"]
+                exp = payload["export"]
+                if case_id == "source_digest_non_hex_sentinel":
+                    pkg["sourceDigest"] = _R18_SENTINEL
+                elif case_id == "source_digest_uppercase_hex":
+                    pkg["sourceDigest"] = pkg["sourceDigest"].upper()
+                elif case_id == "source_digest_non_string":
+                    pkg["sourceDigest"] = {"bad": _R18_SENTINEL}
+                elif case_id == "source_digest_mismatched_hex64":
+                    pkg["sourceDigest"] = "f" * 64
+                elif case_id == "bundle_checksum_non_hex_sentinel":
+                    pkg["bundleChecksum"] = _R18_SENTINEL
+                elif case_id == "bundle_checksum_uppercase_hex":
+                    pkg["bundleChecksum"] = pkg["bundleChecksum"].upper()
+                elif case_id == "bundle_checksum_non_string":
+                    pkg["bundleChecksum"] = [_R18_SENTINEL]
+                elif case_id == "export_id_mismatch_sentinel":
+                    pkg["id"] = _R18_SENTINEL
+                elif case_id == "export_id_untrimmed":
+                    exp["export_id"] = f" {exp['export_id']} "
+                elif case_id == "audit_event_id_untrimmed_sentinel":
+                    pkg["auditEventId"] = f" {_R18_SENTINEL} "
+                elif case_id == "record_hash_non_hex_sentinel":
+                    exp["record_hash"] = _R18_SENTINEL
+                elif case_id == "artifact_sha256_non_hex_sentinel":
+                    exp["artifact_sha256"] = _R18_SENTINEL
+                elif case_id == "program_label_mismatch_sentinel":
+                    pkg["programLabel"] = _R18_SENTINEL
+                elif case_id == "response_binding_decision_id_sentinel":
+                    pkg["decisionId"] = _R18_SENTINEL
+                return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = _BadExportPostWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, f"r18-meta-{case_id}")
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (case_id, entry["first_failure"])
+    assert entry["status"] == "FAILED", case_id
+    for key in _R18_ALL_CAPTURE_KEYS:
+        assert key not in entry["captured"], (case_id, key, entry["captured"])
+    assert "export_evidence_package" not in entry["write_readbacks"], case_id
+    assert _R18_SENTINEL not in raw_text, (case_id, "sentinel leaked into serialized receipt")
+    if case_id == "response_binding_decision_id_sentinel":
+        assert "write:export_evidence_package" in blockers(receipt, "governance")
+    else:
+        assert "write:export_evidence_package:metadata" in blockers(receipt, "governance")
+
+
+@pytest.mark.parametrize(
+    "surface",
+    [
+        "preflight_canonical",
+        "readback_canonical",
+        "post_export_package",
+        "preflight_home_ledger",
+    ],
+)
+def test_round18_unapproved_raw_key_names_never_leak_into_cli_failure_receipt(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+) -> None:
+    """Round-17 Finding 1b: unapproved raw mapping keys never leak via surrogatePaths."""
+    bad_key = "unapproved_secret_col_r18"
+    bad_val = "mock-value-r18"
+
+    class _BadKeyWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._canon_calls = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = path.split("?", 1)[0]
+            cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            if (
+                surface == "preflight_canonical"
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_home
+                and resp.status == 200
+            ):
+                self._canon_calls += 1
+                if self._canon_calls == 1:
+                    payload = deepcopy(resp.payload)
+                    payload["exports"][0][bad_key] = bad_val
+                    return Resp(resp.status, payload, resp.headers)
+            elif (
+                surface == "readback_canonical"
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_home
+                and resp.status == 200
+            ):
+                self._canon_calls += 1
+                if self._canon_calls == 4:
+                    payload = deepcopy(resp.payload)
+                    payload["exports"][-1][bad_key] = bad_val
+                    return Resp(resp.status, payload, resp.headers)
+            elif (
+                surface == "post_export_package"
+                and method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                payload = deepcopy(resp.payload)
+                payload["package"][bad_key] = bad_val
+                return Resp(resp.status, payload, resp.headers)
+            elif (
+                surface == "preflight_home_ledger"
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/ledger"
+                and is_home
+                and resp.status == 200
+            ):
+                payload = deepcopy(resp.payload)
+                payload["tenant_retained_digest"] = _R18_SENTINEL
+                payload[bad_key] = bad_val
+                return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = _BadKeyWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, f"r18-key-{surface}")
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1 and entry["status"] == "FAILED"
+    assert bad_key not in raw_text, (surface, "unapproved raw key leaked into receipt")
+    assert bad_val not in raw_text, (surface, "mock value leaked into receipt")
+    assert _R18_SENTINEL not in raw_text, (surface, "sentinel leaked into receipt")
+
+
+@pytest.mark.parametrize("target_tenant", ["home", "foreign"])
+def test_round18_existing_operator_history_actor_bound_to_resolved_exporter(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_tenant: str,
+) -> None:
+    """Round-17 Finding 3: stable prior operator history with wrong 'by' fails runner and gate."""
+    wrong_actor = account_id("governance.compliance")
+
+    class _WrongPriorActorWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = path.split("?", 1)[0]
+            cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            is_foreign = "odp_session=sess-foreign.auditor" in cookie
+            if (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and resp.status == 200
+                and ((target_tenant == "home" and is_home) or (target_tenant == "foreign" and is_foreign))
+            ):
+                payload = deepcopy(resp.payload)
+                payload["items"][0]["by"] = wrong_actor
+                return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = _WrongPriorActorWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r18-actor-{target_tenant}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (target_tenant, entry["first_failure"])
+    assert "read:governance_history" in blockers(receipt, "governance")
+    assert "operator_row_actor_mismatch" in str(entry["first_failure"]["detail"])
+    assert wrong_actor not in str(entry["first_failure"]["detail"])
+    assert "exporter_read" not in entry["captured"]
+    assert "foreign_exporter_read" not in entry["captured"]
+    assert raw_text
+
+    # Gate also rejects a resealed valid receipt whose stable prior operator row has a wrong 'by'.
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _raw, good_receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, good_web, f"r18-actor-good-{target_tenant}"
+    )
+    assert good_rc == 0
+    tampered = deepcopy(good_receipt["journeys"]["governance"])
+    cap = tampered["captured"]
+    if target_tenant == "home":
+        for container, key in (
+            (cap["exporter_read"], "operator_packages"),
+            (cap["decision_role_export_denied"], "exporter_operator_packages"),
+            (cap["cross_tenant_export_denied"], "exporter_operator_packages"),
+            (cap["exporter_readback"], "operator_packages"),
+        ):
+            container[key][0]["by"] = wrong_actor
+    else:
+        for container, key in (
+            (cap["foreign_exporter_read"], "operator_packages"),
+            (cap["cross_tenant_export_denied"], "foreign_operator_packages"),
+            (cap["exporter_readback"], "foreign_operator_packages"),
+        ):
+            container[key][0]["by"] = wrong_actor
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "both_responses_same_wrong_bundle_checksum",
+        "audit_event_wrong_source_digest",
+        "audit_event_wrong_bundle_checksum",
+        "audit_event_missing_source_digest",
+        "audit_event_missing_bundle_checksum",
+    ],
+)
+def test_round18_audit_event_binds_source_digest_and_bundle_checksum(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tamper: str,
+) -> None:
+    """Round-17 Finding 4: POST and operator GET agreeing on a wrong digest still fails audit check."""
+    wrong_digest = "e" * 64
+
+    class _AuditDigestWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = path.split("?", 1)[0]
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                if tamper == "both_responses_same_wrong_bundle_checksum":
+                    self.evidence_exports[-1]["_bundle_checksum"] = wrong_digest
+                    payload = deepcopy(resp.payload)
+                    payload["package"]["bundleChecksum"] = wrong_digest
+                    return Resp(resp.status, payload, resp.headers)
+                ev = next(
+                    e
+                    for e in reversed(self.audit)
+                    if e["event_type"] == "audit.evidence_export.v1"
+                )
+                if tamper == "audit_event_wrong_source_digest":
+                    ev["metadata"]["source_digest"] = wrong_digest
+                elif tamper == "audit_event_wrong_bundle_checksum":
+                    ev["metadata"]["bundle_checksum"] = wrong_digest
+                elif tamper == "audit_event_missing_source_digest":
+                    ev["metadata"].pop("source_digest", None)
+                elif tamper == "audit_event_missing_bundle_checksum":
+                    ev["metadata"].pop("bundle_checksum", None)
+            return resp
+
+    web = _AuditDigestWeb()
+    _r16_seed_priors(web)
+    rc, _raw, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r18-audit-dig-{tamper}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (tamper, entry["first_failure"])
+    assert entry["status"] == "FAILED", tamper
+    assert "audit:export_evidence_package" in blockers(receipt, "governance")
+
+
+def test_round18_foreign_readback_correlations_must_be_distinct(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-17 Finding 5: post-write foreign readback cannot reuse an earlier correlation."""
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _raw, good_receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, good_web, "r18-corr-distinct"
+    )
+    assert good_rc == 0
+    base_entry = good_receipt["journeys"]["governance"]
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], base_entry) == []
+
+    for field_name, reused_val in (
+        ("foreign_exports_correlation_id", base_entry["captured"]["foreign_exporter_read"]["correlation_id"]),
+        ("foreign_operator_packages_correlation_id", base_entry["captured"]["foreign_exporter_read"]["operator_packages_correlation_id"]),
+        ("operator_packages_correlation_id", base_entry["captured"]["exporter_read"]["operator_packages_correlation_id"]),
+    ):
+        tampered = deepcopy(base_entry)
+        tampered["captured"]["exporter_readback"][field_name] = reused_val
+        problems = bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+        assert "one audit event or correlation stands for two requests" in problems, (
+            field_name,
+            problems,
+        )

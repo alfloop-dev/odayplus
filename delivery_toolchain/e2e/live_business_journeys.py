@@ -1505,14 +1505,6 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                     "export.receipt_id",
                     "correlation_id",
                 ),
-                capture={
-                    "evidence_export_id": "export.export_id",
-                    "evidence_export_audit_event_id": "package.auditEventId",
-                    "evidence_export_source_digest": "package.sourceDigest",
-                    "evidence_export_bundle_checksum": "package.bundleChecksum",
-                    "evidence_export_artifact_sha256": "export.artifact_sha256",
-                    "evidence_export_record_hash": "export.record_hash",
-                },
                 response_bindings={
                     "package.decisionId": "{record.evidence_decision_id}",
                     "package.format": "json",
@@ -3582,7 +3574,9 @@ def _export_history_has_forbidden_decision(
     return any(row.get("decision_id") == forbidden_decision_id for row in rows)
 
 
-def _export_history_row_approved(row: Any, *, operator_format: bool) -> bool:
+def _export_history_row_approved(
+    row: Any, *, operator_format: bool, expected_actor: Any = None
+) -> bool:
     """Validate approved keys and formal projection value types for one export history row."""
     if not isinstance(row, Mapping) or _forbidden_keys(row):
         return False
@@ -3596,11 +3590,15 @@ def _export_history_row_approved(row: Any, *, operator_format: bool) -> bool:
         program_label = row.get("programLabel")
         source_digest = row.get("sourceDigest")
         artifact_sha = row.get("artifactSha256")
+        actor_ok = _nonempty_str(row.get("by")) and (
+            expected_actor is None
+            or (_nonempty_str(expected_actor) and row.get("by") == expected_actor)
+        )
         return (
             row.get("mod") == "SiteScore"
             and row.get("module") == "SiteScore"
             and row.get("fmt") == "json"
-            and _nonempty_str(row.get("by"))
+            and actor_ok
             and _nonempty_str(row.get("entityRef"))
             and row.get("entityRef") == row.get("decisionId")
             and (
@@ -3626,26 +3624,18 @@ def _export_history_row_approved(row: Any, *, operator_format: bool) -> bool:
     return _nonempty_str(row.get("classification")) and row.get("masked") is True
 
 
-def _export_history_rows_keys_approved(rows: Any, *, operator_format: bool) -> bool:
+def _export_history_rows_keys_approved(
+    rows: Any, *, operator_format: bool, expected_actor: Any = None
+) -> bool:
     return (
         _object_rows(rows)
         and not _forbidden_keys(rows)
         and all(
-            _export_history_row_approved(row, operator_format=operator_format)
+            _export_history_row_approved(
+                row, operator_format=operator_format, expected_actor=expected_actor
+            )
             for row in rows
         )
-    )
-
-
-def _export_history_rows_approved(
-    rows: Any, *, operator_format: bool, forbidden_decision_id: Any = None
-) -> bool:
-    return _export_history_rows_keys_approved(
-        rows, operator_format=operator_format
-    ) and not _export_history_has_forbidden_decision(
-        rows,
-        operator_format=operator_format,
-        forbidden_decision_id=forbidden_decision_id,
     )
 
 
@@ -3782,6 +3772,148 @@ def _canonical_export_history_row_ok(
 
 
 @dataclass(frozen=True)
+class GovernanceExportMetadataValidation:
+    """Single formal export metadata contract validation result (validate-before-store)."""
+
+    ok: bool
+    captured: dict[str, str]
+    reasons: tuple[str, ...]
+    dependency: str
+
+
+def validate_governance_export_response_metadata(
+    payload: Mapping[str, Any],
+    *,
+    tenant_id: Any,
+    expected_actor: Any,
+    expected_source_digest: Any,
+    expected_export: Mapping[str, Any],
+) -> GovernanceExportMetadataValidation:
+    """Validate formal POST /operator/governance/evidence-package metadata before saving.
+
+    Returns sanitized fixed error codes only; raw response values and key names
+    are never interpolated into ``reasons`` and ``captured`` is empty on failure.
+    """
+    reasons: list[str] = []
+    normalized_tenant = _canonical_uuid(tenant_id)
+    tenant_bad = False
+    if normalized_tenant is None:
+        reasons.append("export_response_tenant_invalid")
+    elif _payload_tenant_mismatch(payload, normalized_tenant):
+        tenant_bad = True
+        reasons.append("export_response_foreign_tenant")
+    export_markers = bool(find_surrogate_values(payload))
+    if export_markers:
+        reasons.append("export_response_surrogate_values_present")
+    forbidden_keys = bool(_forbidden_keys(payload))
+    if forbidden_keys:
+        reasons.append("export_response_forbidden_keys_present")
+
+    pkg = _as_dict(payload.get("package"))
+    exp = _as_dict(payload.get("export"))
+    pkg_scope = _as_dict(pkg.get("scope"))
+
+    export_id = exp.get("export_id")
+    if not _nonempty_str(export_id) or export_id != export_id.strip():
+        reasons.append("export.export_id_invalid")
+    elif pkg.get("id") != export_id:
+        reasons.append("package.id_mismatch")
+
+    audit_event_id = pkg.get("auditEventId")
+    if not _nonempty_str(audit_event_id) or audit_event_id != audit_event_id.strip():
+        reasons.append("package.auditEventId_invalid")
+
+    source_digest = pkg.get("sourceDigest")
+    if not isinstance(source_digest, str) or not HEX64_PATTERN.fullmatch(source_digest):
+        reasons.append("package.sourceDigest_invalid_hex64")
+    elif (
+        not isinstance(expected_source_digest, str)
+        or not HEX64_PATTERN.fullmatch(expected_source_digest)
+        or source_digest != expected_source_digest
+    ):
+        reasons.append("package.sourceDigest_mismatch")
+
+    bundle_checksum = pkg.get("bundleChecksum")
+    if not isinstance(bundle_checksum, str) or not HEX64_PATTERN.fullmatch(bundle_checksum):
+        reasons.append("package.bundleChecksum_invalid_hex64")
+
+    record_hash = exp.get("record_hash")
+    if not isinstance(record_hash, str) or not HEX64_PATTERN.fullmatch(record_hash):
+        reasons.append("export.record_hash_invalid_hex64")
+    elif pkg.get("recordHash") != record_hash:
+        reasons.append("package.recordHash_mismatch")
+
+    artifact_sha256 = exp.get("artifact_sha256")
+    if not isinstance(artifact_sha256, str) or not HEX64_PATTERN.fullmatch(artifact_sha256):
+        reasons.append("export.artifact_sha256_invalid_hex64")
+    elif pkg.get("artifactSha256") != artifact_sha256:
+        reasons.append("package.artifactSha256_mismatch")
+
+    if type(exp.get("artifact_bytes")) is not int or exp["artifact_bytes"] <= 0:
+        reasons.append("export.artifact_bytes_invalid")
+    if exp.get("external_acknowledged") is not False:
+        reasons.append("export.external_acknowledged_not_false")
+    if exp.get("download_ready") is not False:
+        reasons.append("export.download_ready_not_false")
+    if exp.get("replayed") is not False:
+        reasons.append("export.replayed_not_false")
+    if "idempotentReplay" in payload and payload["idempotentReplay"] is not False:
+        reasons.append("export.idempotentReplay_not_false")
+    if not _nonempty_str(expected_actor) or pkg.get("actor") != expected_actor:
+        reasons.append("package.actor_mismatch")
+    if pkg.get("decisionVersion") != expected_export.get("expected_decision_version"):
+        reasons.append("package.decisionVersion_mismatch")
+    if pkg.get("reason") != expected_export.get("reason"):
+        reasons.append("package.reason_mismatch")
+    if pkg.get("sections") != expected_export.get("sections"):
+        reasons.append("package.sections_mismatch")
+    if pkg.get("retentionPolicy") != OPERATOR_EXPORT_RETENTION_CLASS:
+        reasons.append("package.retentionPolicy_mismatch")
+    if pkg_scope.get("modules") != ["SiteScore"]:
+        reasons.append("package.scope.modules_mismatch")
+    if not _iso_instants_equal(
+        pkg_scope.get("dateFrom"), expected_export.get("from_time")
+    ) or not _iso_instants_equal(
+        pkg_scope.get("dateTo"), expected_export.get("to_time")
+    ):
+        reasons.append("package.scope.window_mismatch")
+    if (
+        "program_label" in expected_export
+        and pkg.get("programLabel") != expected_export.get("program_label")
+    ) or (
+        "program_label" not in expected_export
+        and pkg.get("programLabel") is not None
+    ):
+        reasons.append("package.programLabel_mismatch")
+
+    dependency = (
+        "tenant-isolation"
+        if tenant_bad
+        else ("data-binding" if (export_markers or forbidden_keys) else "business-write")
+    )
+    if reasons:
+        return GovernanceExportMetadataValidation(
+            ok=False,
+            captured={},
+            reasons=tuple(reasons),
+            dependency=dependency,
+        )
+    return GovernanceExportMetadataValidation(
+        ok=True,
+        captured={
+            "evidence_export_id": export_id,
+            "evidence_export_audit_event_id": audit_event_id,
+            "evidence_export_source_digest": source_digest,
+            "evidence_export_bundle_checksum": bundle_checksum,
+            "evidence_export_artifact_sha256": artifact_sha256,
+            "evidence_export_record_hash": record_hash,
+        },
+        reasons=(),
+        dependency=dependency,
+    )
+
+
+@dataclass(frozen=True)
 class GovernanceExportHistoryEvaluation:
     """Single shared evaluation result used by both runner and receipt gate."""
 
@@ -3792,7 +3924,6 @@ class GovernanceExportHistoryEvaluation:
     foreign_decision: bool = False
     shared_export_id: bool = False
     unapproved_fields: bool = False
-    surrogate_paths: tuple[str, ...] = ()
 
 
 def evaluate_governance_export_history(
@@ -3801,6 +3932,7 @@ def evaluate_governance_export_history(
     operator_format: bool,
     tenant_id: Any,
     forbidden_decision_id: Any,
+    expected_actor: Any = None,
     opposite_tenant_histories: Sequence[tuple[Any, bool]] = (),
     payload: Mapping[str, Any] | None = None,
     status: int | None = 200,
@@ -3827,7 +3959,7 @@ def evaluate_governance_export_history(
         else ({"items": rows} if operator_format else {"exports": rows})
     )
     normalized_tenant = _canonical_uuid(tenant_id)
-    markers: tuple[str, ...] = ()
+    markers = False
     forbidden_keys = False
     tenant_bad = False
     unapproved_rows = False
@@ -3838,8 +3970,11 @@ def evaluate_governance_export_history(
         reasons.append(f"{label}:unreadable(status={status})")
     if normalized_tenant is None:
         reasons.append(f"{label}:tenant_invalid")
+    actor_uuid = _canonical_uuid(expected_actor) if operator_format else None
+    if operator_format and actor_uuid is None:
+        reasons.append(f"{label}:expected_actor_invalid")
     if not failed:
-        markers = tuple(find_surrogate_values(effective_payload))
+        markers = bool(find_surrogate_values(effective_payload))
         if markers:
             reasons.append(f"{label}:surrogate_values_present")
         forbidden_keys = bool(_forbidden_keys(effective_payload))
@@ -3859,7 +3994,18 @@ def evaluate_governance_export_history(
             type(recorded_count) is not int or recorded_count != len(rows)
         ):
             reasons.append(f"{label}:recorded_count_mismatch")
-        if not _export_history_rows_keys_approved(rows, operator_format=operator_format):
+        if (
+            operator_format
+            and actor_uuid is not None
+            and any(row.get("by") != expected_actor for row in rows)
+        ):
+            unapproved_rows = True
+            reasons.append(f"{label}:operator_row_actor_mismatch")
+        if not _export_history_rows_keys_approved(
+            rows,
+            operator_format=operator_format,
+            expected_actor=expected_actor if operator_format else None,
+        ):
             unapproved_rows = True
             reasons.append(f"{label}:unapproved_fields")
         if _export_history_has_forbidden_decision(
@@ -3984,7 +4130,6 @@ def evaluate_governance_export_history(
         foreign_decision=foreign_decision,
         shared_export_id=shared_export_id,
         unapproved_fields=bool(forbidden_keys or unapproved_rows),
-        surrogate_paths=markers,
     )
 
 
@@ -5101,9 +5246,41 @@ def audit_identities(entry: Mapping[str, Any]) -> list[tuple[str, Any]]:
     refs = [_as_dict(ref) for ref in raw_refs] if isinstance(raw_refs, list) else []
     policy = _as_dict(entry.get("policy_outcome"))
     native = _as_dict(policy.get("submission")).get("correlation_id")
+    extra_gov_correlations: list[Any] = []
+    if "exporter_read" in captured:
+        exp_read = _as_dict(captured["exporter_read"])
+        extra_gov_correlations.extend(
+            exp_read.get(k)
+            for k in (
+                "sources_correlation_id",
+                "ledger_correlation_id",
+                "operator_packages_correlation_id",
+            )
+        )
+    if "foreign_exporter_read" in captured:
+        fexp_read = _as_dict(captured["foreign_exporter_read"])
+        extra_gov_correlations.extend(
+            fexp_read.get(k)
+            for k in (
+                "sources_correlation_id",
+                "ledger_correlation_id",
+                "operator_packages_correlation_id",
+            )
+        )
+    if "exporter_readback" in captured:
+        exp_rb = _as_dict(captured["exporter_readback"])
+        extra_gov_correlations.extend(
+            exp_rb.get(k)
+            for k in (
+                "operator_packages_correlation_id",
+                "foreign_exports_correlation_id",
+                "foreign_operator_packages_correlation_id",
+            )
+        )
     correlations = [
         *(_as_dict(read).get("correlation_id") for read in reads),
         *_as_dict(entry.get("correlation_ids")).values(),
+        *extra_gov_correlations,
         # The canonical intake may record its event under its own correlation.
         *([native] if _present(native) and native != policy.get("correlation_id") else []),
     ]
@@ -7023,7 +7200,15 @@ class JourneyRunner:
                 and not self._mismatches(extra_response.payload, extra.response_bindings),
                 f"read:{extra.name}",
                 _failure_detail(extra_response, expected="200 live")
-                + (f" surrogatePaths={extra_markers[:5]}" if extra_markers else ""),
+                + (
+                    (
+                        " surrogateValuesPresent=True"
+                        if self.spec.journey_id == "governance"
+                        else f" surrogatePaths={extra_markers[:5]}"
+                    )
+                    if extra_markers
+                    else ""
+                ),
                 "data-binding" if extra_markers else "business-data",
             ):
                 return None
@@ -7373,6 +7558,7 @@ class JourneyRunner:
                 operator_format=True,
                 tenant_id=self.scope.tenant_id,
                 forbidden_decision_id=foreign_decision_id,
+                expected_actor=self.scope.account_ids.get("exporter"),
                 opposite_tenant_histories=[
                     (foreign_exports_rows, False),
                     (foreign_op_packages_rows, True),
@@ -7405,6 +7591,7 @@ class JourneyRunner:
                 operator_format=True,
                 tenant_id=self.scope.foreign_tenant_id,
                 forbidden_decision_id=target_decision_id,
+                expected_actor=self.scope.account_ids.get("foreign_exporter"),
                 opposite_tenant_histories=[
                     (exports_rows, False),
                     (op_packages_rows, True),
@@ -8029,11 +8216,6 @@ class JourneyRunner:
                 f"export={export_id} count={len(exports)}"
                 if canonical_eval.ok
                 else _failure_detail(response, expected="200 matching new canonical export")
-                + (
-                    f" surrogatePaths={list(canonical_eval.surrogate_paths[:5])}"
-                    if canonical_eval.surrogate_paths
-                    else ""
-                )
                 + (" foreignDecision=True" if canonical_eval.foreign_decision else "")
                 + (" sharedExportId=True" if canonical_eval.shared_export_id else "")
                 + (" unapprovedFields=True" if canonical_eval.unapproved_fields else "")
@@ -8110,6 +8292,7 @@ class JourneyRunner:
             operator_format=True,
             tenant_id=self.scope.tenant_id,
             forbidden_decision_id=foreign_decision_id,
+            expected_actor=self.scope.account_ids.get("exporter"),
             opposite_tenant_histories=[
                 (before_foreign.get("exports"), False),
                 (before_foreign.get("operator_packages"), True),
@@ -8168,6 +8351,7 @@ class JourneyRunner:
             operator_format=True,
             tenant_id=self.scope.foreign_tenant_id,
             forbidden_decision_id=decision_id,
+            expected_actor=self.scope.account_ids.get("foreign_exporter"),
             opposite_tenant_histories=[
                 (before_exports, False),
                 (before_op_packages, True),
@@ -8381,7 +8565,8 @@ class JourneyRunner:
             tenant_id = _canonical_uuid(meta.get("tenant_id"))
             if (
                 outcome in allowed_outcomes
-                and _present(ev.get("event_id"))
+                and _nonempty_str(ev.get("event_id"))
+                and ev["event_id"] == ev["event_id"].strip()
                 and ev.get("actor") == expected_actor
                 and tenant_id == self.scope.tenant_id
                 and decision_authorizes(ev.get("action"), ev.get("resource"), expected_authz)
@@ -8423,56 +8608,69 @@ class JourneyRunner:
             label=label,
         )
         payload = resp.payload if not resp.failed else {}
-        proof: dict[str, Any] = {
+        sanitized_proof: dict[str, Any] = {
             "status": resp.status,
-            "tenant_id": _canonical_uuid(payload.get("tenant_id")),
-            "correlation_id": payload.get("correlation_id"),
-            "correlation_match_count": payload.get("correlation_match_count"),
-            "correlation_export_ids": (
-                list(payload["correlation_export_ids"])
-                if isinstance(payload.get("correlation_export_ids"), list)
-                else None
-            ),
-            "tenant_retained_count": payload.get("tenant_retained_count"),
-            "tenant_retained_digest": payload.get("tenant_retained_digest"),
-            "observer_coverage": copy.deepcopy(payload.get("observer_coverage")),
+            "tenant_id": None,
+            "correlation_id": None,
+            "correlation_match_count": None,
+            "correlation_export_ids": None,
+            "tenant_retained_count": None,
+            "tenant_retained_digest": None,
+            "observer_coverage": None,
         }
         reasons: list[str] = []
         if resp.failed or resp.status != 200:
-            return proof, [f"{label}:ledger_unreadable(status={resp.status})"]
-        reasons.extend(_ledger_observer_coverage_problems(proof["observer_coverage"], label=label))
-        if proof["tenant_id"] != expected_tenant_id:
+            return sanitized_proof, [f"{label}:ledger_unreadable(status={resp.status})"]
+        if find_surrogate_values(payload):
+            reasons.append(f"{label}:ledger_surrogate_values_present")
+        if _forbidden_keys(payload):
+            reasons.append(f"{label}:ledger_forbidden_keys_present")
+        parsed_tenant_id = _canonical_uuid(payload.get("tenant_id"))
+        parsed_corr_id = payload.get("correlation_id")
+        parsed_match_count = payload.get("correlation_match_count")
+        parsed_export_ids = payload.get("correlation_export_ids")
+        parsed_retained_count = payload.get("tenant_retained_count")
+        parsed_digest = payload.get("tenant_retained_digest")
+        parsed_coverage = payload.get("observer_coverage")
+        reasons.extend(_ledger_observer_coverage_problems(parsed_coverage, label=label))
+        if parsed_tenant_id != expected_tenant_id:
             reasons.append(f"{label}:ledger_tenant_mismatch")
-        if proof["correlation_id"] != correlation_id:
+        if parsed_corr_id != correlation_id:
             reasons.append(f"{label}:ledger_correlation_mismatch")
+        if type(parsed_match_count) is not int or parsed_match_count != expected_match_count:
+            reasons.append(f"{label}:ledger_correlation_match_count_mismatch")
         if (
-            type(proof["correlation_match_count"]) is not int
-            or proof["correlation_match_count"] != expected_match_count
+            not isinstance(parsed_export_ids, list)
+            or not all(_nonempty_str(eid) for eid in parsed_export_ids)
+            or parsed_export_ids != expected_export_ids
         ):
-            reasons.append(
-                f"{label}:ledger_correlation_match_count={proof['correlation_match_count']!r}"
-            )
-        if proof["correlation_export_ids"] != expected_export_ids:
-            reasons.append(
-                f"{label}:ledger_correlation_export_ids={proof['correlation_export_ids']!r}"
-            )
+            reasons.append(f"{label}:ledger_correlation_export_ids_mismatch")
         if (
             type(expected_retained_count) is not int
-            or type(proof["tenant_retained_count"]) is not int
-            or proof["tenant_retained_count"] != expected_retained_count
+            or type(parsed_retained_count) is not int
+            or parsed_retained_count != expected_retained_count
         ):
-            reasons.append(
-                f"{label}:ledger_retained_count={proof['tenant_retained_count']!r}(expected={expected_retained_count!r})"
-            )
-        digest = proof["tenant_retained_digest"]
-        if not isinstance(digest, str) or not HEX64_PATTERN.fullmatch(digest):
+            reasons.append(f"{label}:ledger_retained_count_mismatch")
+        if not isinstance(parsed_digest, str) or not HEX64_PATTERN.fullmatch(parsed_digest):
             reasons.append(f"{label}:ledger_digest_invalid")
         else:
-            if expected_digest is not None and digest != expected_digest:
+            if expected_digest is not None and parsed_digest != expected_digest:
                 reasons.append(f"{label}:ledger_digest_changed")
-            if forbid_digest is not None and digest == forbid_digest:
+            if forbid_digest is not None and parsed_digest == forbid_digest:
                 reasons.append(f"{label}:ledger_digest_unchanged")
-        return proof, reasons
+        if reasons:
+            return sanitized_proof, reasons
+        proof: dict[str, Any] = {
+            "status": resp.status,
+            "tenant_id": parsed_tenant_id,
+            "correlation_id": parsed_corr_id,
+            "correlation_match_count": parsed_match_count,
+            "correlation_export_ids": list(parsed_export_ids),
+            "tenant_retained_count": parsed_retained_count,
+            "tenant_retained_digest": parsed_digest,
+            "observer_coverage": copy.deepcopy(parsed_coverage),
+        }
+        return proof, []
 
     def _verify_foreign_tenant_no_export_audit(
         self,
@@ -8795,6 +8993,7 @@ class JourneyRunner:
             operator_format=True,
             tenant_id=self.scope.tenant_id,
             forbidden_decision_id=foreign_decision_id,
+            expected_actor=self.scope.account_ids.get("exporter"),
             opposite_tenant_histories=[
                 (prev_foreign_exports, False),
                 (prev_foreign_op_packages, True),
@@ -9103,6 +9302,7 @@ class JourneyRunner:
             operator_format=True,
             tenant_id=self.scope.tenant_id,
             forbidden_decision_id=foreign_decision_id,
+            expected_actor=self.scope.account_ids.get("exporter"),
             opposite_tenant_histories=[
                 (prev_foreign_exports, False),
                 (prev_foreign_op_packages, True),
@@ -9147,6 +9347,7 @@ class JourneyRunner:
             operator_format=True,
             tenant_id=self.scope.foreign_tenant_id,
             forbidden_decision_id=home_decision_id,
+            expected_actor=self.scope.account_ids.get("foreign_exporter"),
             opposite_tenant_histories=[
                 (prev_home_exports, False),
                 (prev_home_op_packages, True),
@@ -9323,18 +9524,27 @@ class JourneyRunner:
             if price_act == "activate" and "plan_id" not in payload:
                 # ActivationResult names its plan inside each part, not at the root.
                 payload = {**payload, "plan_id": dig(payload, "execution.plan_id")}
+            is_gov_export = (
+                self.spec.journey_id == "governance" and step.name == "export_evidence_package"
+            )
             missing = self._missing(payload, step.required)
             empty = self._empty_lists(payload, step.nonempty_lists)
             mismatched = self._mismatches(payload, step.response_bindings)
-            self.result.write_readbacks[step.name] = self._served_bindings(
-                payload, step.response_bindings
-            )
+            if not is_gov_export:
+                self.result.write_readbacks[step.name] = self._served_bindings(
+                    payload, step.response_bindings
+                )
             replayed = replayed_write_markers(payload, headers=getattr(response, "headers", None))
+            mismatched_detail = (
+                list(step.response_bindings.keys())
+                if is_gov_export and mismatched
+                else mismatched
+            )
             problems = (
                 (f" replayed={replayed}" if replayed else "")
                 + (f" missing={missing}" if missing else "")
                 + (f" emptyLists={empty}" if empty else "")
-                + (f" mismatched={mismatched}" if mismatched else "")
+                + (f" mismatched={mismatched_detail}" if mismatched else "")
             )
             if not self.result.check(
                 not response.failed
@@ -9348,107 +9558,49 @@ class JourneyRunner:
                 "business-write",
             ):
                 return False
-            for name, dotted in step.capture.items():
-                value = dig(payload, self.path_of(dotted))
-                if not self.result.check(
-                    _nonempty_str(value),
-                    f"write:{step.name}:capture:{name}",
-                    f"{dotted}={'present' if _nonempty_str(value) else '<missing or not one string>'}",
-                    "business-write",
-                ):
-                    return False
-                self.captured[name] = value
-                self.result.captured[name] = value
-            self.write_responses[step.name] = copy.deepcopy(payload)
-            if self.spec.journey_id == "governance" and step.name == "export_evidence_package":
-                export_markers = find_surrogate_values(payload)
-                tenant_bad = _payload_tenant_mismatch(payload, self.scope.tenant_id)
-                pkg = _as_dict(payload.get("package"))
-                exp = _as_dict(payload.get("export"))
-                pkg_scope = _as_dict(pkg.get("scope"))
+            if is_gov_export:
                 expected_export = governance_export_outcome(
                     _as_dict(
                         _as_dict(self.scope.writes.get("export_evidence_package")).get("body")
                     ),
                     decision_id=self.scope.records.get("evidence_decision_id"),
                 )
-                meta_errors: list[str] = []
-                if tenant_bad:
-                    meta_errors.append("export response carries a foreign tenant")
-                if export_markers:
-                    meta_errors.append(f"surrogatePaths={export_markers[:5]}")
-                if not _nonempty_str(pkg.get("auditEventId")) or pkg["auditEventId"] != pkg["auditEventId"].strip():
-                    meta_errors.append("package.auditEventId must be a non-empty trimmed string")
-                if not isinstance(pkg.get("sourceDigest"), str) or not HEX64_PATTERN.fullmatch(
-                    pkg["sourceDigest"]
-                ):
-                    meta_errors.append("package.sourceDigest must be 64 lowercase hex")
-                elif pkg.get("sourceDigest") != _as_dict(
-                    self.result.captured.get("exporter_read")
-                ).get("source_digest"):
-                    meta_errors.append("package.sourceDigest must match preflight source_digest")
-                if not isinstance(pkg.get("bundleChecksum"), str) or not HEX64_PATTERN.fullmatch(
-                    pkg["bundleChecksum"]
-                ):
-                    meta_errors.append("package.bundleChecksum must be 64 lowercase hex")
-                if not isinstance(exp.get("record_hash"), str) or not HEX64_PATTERN.fullmatch(
-                    exp["record_hash"]
-                ):
-                    meta_errors.append("export.record_hash must be 64 lowercase hex")
-                if not isinstance(
-                    exp.get("artifact_sha256"), str
-                ) or not HEX64_PATTERN.fullmatch(exp["artifact_sha256"]):
-                    meta_errors.append("export.artifact_sha256 must be 64 lowercase hex")
-                if pkg.get("id") != exp.get("export_id"):
-                    meta_errors.append("package.id must match export.export_id")
-                if pkg.get("recordHash") != exp.get("record_hash"):
-                    meta_errors.append("package.recordHash must match export.record_hash")
-                if pkg.get("artifactSha256") != exp.get("artifact_sha256"):
-                    meta_errors.append("package.artifactSha256 must match export.artifact_sha256")
-                if type(exp.get("artifact_bytes")) is not int or exp["artifact_bytes"] <= 0:
-                    meta_errors.append("export.artifact_bytes must be a positive integer")
-                if exp.get("external_acknowledged") is not False:
-                    meta_errors.append("export.external_acknowledged must be false on initial export")
-                if exp.get("download_ready") is not False:
-                    meta_errors.append("export.download_ready must be false before delivery")
-                if exp.get("replayed") is not False:
-                    meta_errors.append("export.replayed must be false on fresh export")
-                if "idempotentReplay" in payload and payload["idempotentReplay"] is not False:
-                    meta_errors.append("idempotentReplay must be absent or false on fresh export")
-                if pkg.get("actor") != self.scope.account_ids.get("exporter"):
-                    meta_errors.append("package.actor must match independent exporter account")
-                if pkg.get("decisionVersion") != expected_export.get("expected_decision_version"):
-                    meta_errors.append("package.decisionVersion must match expectedDecisionVersion")
-                if pkg.get("reason") != expected_export.get("reason"):
-                    meta_errors.append("package.reason must match requested reason")
-                if pkg.get("sections") != expected_export.get("sections"):
-                    meta_errors.append("package.sections must match normalized sections")
-                if pkg.get("retentionPolicy") != OPERATOR_EXPORT_RETENTION_CLASS:
-                    meta_errors.append(
-                        f"package.retentionPolicy must be {OPERATOR_EXPORT_RETENTION_CLASS!r}"
-                    )
-                if pkg_scope.get("modules") != ["SiteScore"]:
-                    meta_errors.append("package.scope.modules must be ['SiteScore']")
-                if not _iso_instants_equal(
-                    pkg_scope.get("dateFrom"), expected_export.get("from_time")
-                ) or not _iso_instants_equal(
-                    pkg_scope.get("dateTo"), expected_export.get("to_time")
-                ):
-                    meta_errors.append("package.scope window must match normalized UTC bounds")
-                if (
-                    "program_label" in expected_export
-                    and pkg.get("programLabel") != expected_export.get("program_label")
-                ):
-                    meta_errors.append("package.programLabel must match requested programLabel")
+                meta_eval = validate_governance_export_response_metadata(
+                    payload,
+                    tenant_id=self.scope.tenant_id,
+                    expected_actor=self.scope.account_ids.get("exporter"),
+                    expected_source_digest=_as_dict(
+                        self.result.captured.get("exporter_read")
+                    ).get("source_digest"),
+                    expected_export=expected_export,
+                )
                 if not self.result.check(
-                    not meta_errors,
+                    meta_eval.ok,
                     "write:export_evidence_package:metadata",
-                    "valid" if not meta_errors else "; ".join(meta_errors),
-                    "tenant-isolation"
-                    if tenant_bad
-                    else ("data-binding" if export_markers else "business-write"),
+                    "valid" if meta_eval.ok else "; ".join(meta_eval.reasons),
+                    meta_eval.dependency,
                 ):
                     return False
+                self.result.write_readbacks[step.name] = self._served_bindings(
+                    payload, step.response_bindings
+                )
+                for name, value in meta_eval.captured.items():
+                    self.captured[name] = value
+                    self.result.captured[name] = value
+                self.write_responses[step.name] = copy.deepcopy(payload)
+            else:
+                for name, dotted in step.capture.items():
+                    value = dig(payload, self.path_of(dotted))
+                    if not self.result.check(
+                        _nonempty_str(value),
+                        f"write:{step.name}:capture:{name}",
+                        f"{dotted}={'present' if _nonempty_str(value) else '<missing or not one string>'}",
+                        "business-write",
+                    ):
+                        return False
+                    self.captured[name] = value
+                    self.result.captured[name] = value
+                self.write_responses[step.name] = copy.deepcopy(payload)
             if self.spec.journey_id == "operations" and step.name == "transition":
                 op_write = _as_dict(self.scope.writes.get("transition"))
                 op_action = str(op_write.get("action") or "")
@@ -10938,6 +11090,10 @@ class JourneyRunner:
                             meta.get("decision_id") != self.scope.records.get("evidence_decision_id")
                             or meta.get("artifact_sha256")
                             != self.captured.get("evidence_export_artifact_sha256")
+                            or meta.get("source_digest")
+                            != self.captured.get("evidence_export_source_digest")
+                            or meta.get("bundle_checksum")
+                            != self.captured.get("evidence_export_bundle_checksum")
                             or meta.get("selected_sections") != expected_export["sections"]
                             or meta.get("classification") != "CONFIDENTIAL"
                             or meta.get("masking_profile") != "masked"
@@ -11020,6 +11176,8 @@ class JourneyRunner:
                     if self.spec.journey_id == "governance" and step.name == "export_evidence_package":
                         candidate["decision_id"] = meta.get("decision_id")
                         candidate["artifact_sha256"] = meta.get("artifact_sha256")
+                        candidate["source_digest"] = meta.get("source_digest")
+                        candidate["bundle_checksum"] = meta.get("bundle_checksum")
                     if self.spec.journey_id == "operations" and step.name == "transition":
                         candidate["actor_subject_id"] = _canonical_uuid(meta.get("actor_subject_id"))
                         candidate["issue_id"] = meta.get("issueId")
@@ -11888,6 +12046,10 @@ class ExpectedAuditBinding:
     require_decision_id: bool = False
     artifact_sha256: str | None = None
     require_artifact_sha256: bool = False
+    source_digest: str | None = None
+    require_source_digest: bool = False
+    bundle_checksum: str | None = None
+    require_bundle_checksum: bool = False
     workflow_audit_id: str | None = None
     review_record_hash: str | None = None
     require_workflow_record: bool = False
@@ -12062,6 +12224,8 @@ def expected_audit_binding(
         audit_event_id = captured.get("evidence_export_audit_event_id")
         decision_id = records.get("evidence_decision_id")
         artifact_sha256 = captured.get("evidence_export_artifact_sha256")
+        source_digest = captured.get("evidence_export_source_digest")
+        bundle_checksum = captured.get("evidence_export_bundle_checksum")
         return ExpectedAuditBinding(
             source="platform",
             actor=actor,
@@ -12078,6 +12242,10 @@ def expected_audit_binding(
             require_decision_id=True,
             artifact_sha256=str(artifact_sha256) if _nonempty_str(artifact_sha256) else None,
             require_artifact_sha256=True,
+            source_digest=str(source_digest) if _nonempty_str(source_digest) else None,
+            require_source_digest=True,
+            bundle_checksum=str(bundle_checksum) if _nonempty_str(bundle_checksum) else None,
+            require_bundle_checksum=True,
         )
     if spec.journey_id == "franchise" and step.name == "report":
         report_id = captured.get("report_id")
@@ -12214,6 +12382,20 @@ def audit_ref_matches_binding(ref: Mapping[str, Any], binding: ExpectedAuditBind
             not isinstance(binding.artifact_sha256, str)
             or not HEX64_PATTERN.fullmatch(binding.artifact_sha256)
             or ref.get("artifact_sha256") != binding.artifact_sha256
+        ):
+            return False
+    if binding.require_source_digest:
+        if (
+            not isinstance(binding.source_digest, str)
+            or not HEX64_PATTERN.fullmatch(binding.source_digest)
+            or ref.get("source_digest") != binding.source_digest
+        ):
+            return False
+    if binding.require_bundle_checksum:
+        if (
+            not isinstance(binding.bundle_checksum, str)
+            or not HEX64_PATTERN.fullmatch(binding.bundle_checksum)
+            or ref.get("bundle_checksum") != binding.bundle_checksum
         ):
             return False
     if binding.require_workflow_record:
@@ -12658,6 +12840,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         )
         expected_export = dict(gov_export_dict) if not export_problems else {}
         exporter_account = _as_dict(scope.get("account_ids")).get("exporter")
+        foreign_exporter_account = _as_dict(scope.get("account_ids")).get("foreign_exporter")
         export_id = captures.get("evidence_export_id")
         export_audit_event_id = captures.get("evidence_export_audit_event_id")
         export_source_digest = captures.get("evidence_export_source_digest")
@@ -12704,6 +12887,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and ref.get("entity") == f"audit-evidence/{export_id}"
             and ref.get("decision_id") == decision_id
             and ref.get("artifact_sha256") == artifact_sha
+            and ref.get("source_digest") == export_source_digest
+            and ref.get("bundle_checksum") == export_bundle_checksum
             and ref.get("correlation_id") == correlation_ids.get("export_evidence_package")
             and ref.get("reason") == expected_export.get("reason")
             for ref in audit_refs
@@ -12751,6 +12936,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             operator_format=True,
             tenant_id=scope_tenant,
             forbidden_decision_id=foreign_decision_id,
+            expected_actor=exporter_account,
             opposite_tenant_histories=[
                 (before_foreign_exports, False),
                 (before_foreign_op_packages, True),
@@ -12779,6 +12965,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             operator_format=True,
             tenant_id=scope_foreign_tenant,
             forbidden_decision_id=decision_id,
+            expected_actor=foreign_exporter_account,
             opposite_tenant_histories=[
                 (before_exports, False),
                 (before_op_packages, True),
@@ -12818,6 +13005,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             operator_format=True,
             tenant_id=scope_tenant,
             forbidden_decision_id=foreign_decision_id,
+            expected_actor=exporter_account,
             opposite_tenant_histories=[
                 (before_foreign_exports, False),
                 (before_foreign_op_packages, True),
@@ -12871,6 +13059,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             operator_format=True,
             tenant_id=scope_foreign_tenant,
             forbidden_decision_id=decision_id,
+            expected_actor=foreign_exporter_account,
             opposite_tenant_histories=[
                 (before_exports, False),
                 (before_op_packages, True),
@@ -13662,6 +13851,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             operator_format=True,
             tenant_id=scope_tenant,
             forbidden_decision_id=foreign_decision_id,
+            expected_actor=exporter_account,
             opposite_tenant_histories=[
                 (before_foreign_exports, False),
                 (before_foreign_op_packages, True),
@@ -13785,6 +13975,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             operator_format=True,
             tenant_id=scope_tenant,
             forbidden_decision_id=foreign_decision_id,
+            expected_actor=exporter_account,
             opposite_tenant_histories=[
                 (before_foreign_exports, False),
                 (before_foreign_op_packages, True),
@@ -13829,6 +14020,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             operator_format=True,
             tenant_id=scope_foreign_tenant,
             forbidden_decision_id=home_decision_id,
+            expected_actor=foreign_exporter_account,
             opposite_tenant_histories=[
                 (before_exports, False),
                 (before_op_packages, True),
