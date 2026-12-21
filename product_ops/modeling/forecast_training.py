@@ -142,6 +142,13 @@ def expand_forecast_horizon_samples(
             raise ForecastHorizonContractError(
                 "forecast daily rows contain duplicate dates for tenant/store"
             )
+        row_maturities = [_datetime(row.get("label_maturity_time")) for row in ordered]
+        row_origins = [_datetime(row.get("prediction_origin_time")) for row in ordered]
+        min_horizon = min(FORECASTOPS_HORIZON_WEEKS)
+        store_has_normal_maturity_day = any(
+            mat <= orig + timedelta(weeks=min_horizon)
+            for mat, orig in zip(row_maturities, row_origins, strict=True)
+        )
         for origin_index, origin in enumerate(ordered):
             origin_date = dates[origin_index]
             for horizon_weeks in FORECASTOPS_HORIZON_WEEKS:
@@ -174,9 +181,16 @@ def expand_forecast_horizon_samples(
                 )
                 horizon_window_end = prediction_origin_time + timedelta(weeks=horizon_weeks)
                 if label_maturity_time < prediction_origin_time:
+                    causal_window_start = origin_date - timedelta(days=28)
+                    causal_max_maturity = max(
+                        mat
+                        for d, mat in zip(dates, row_maturities, strict=True)
+                        if causal_window_start <= d <= origin_date
+                    )
                     if (
                         label_maturity_time < horizon_calendar_end
                         or policy is HistoricalCorrectionPolicy.FAIL_BATCH
+                        or feature_snapshot_time > causal_max_maturity
                     ):
                         raise ForecastHorizonContractError(
                             "horizon label maturity cannot precede prediction origin"
@@ -200,20 +214,21 @@ def expand_forecast_horizon_samples(
                         raise ForecastHorizonContractError(
                             "horizon label maturity cannot exceed declared horizon observation window"
                         )
-                    excluded_samples.append(
-                        ExcludedForecastHorizonSample(
-                            entity_id=entity_id,
-                            tenant_id=tenant_id,
-                            store_id=store_id,
-                            origin_date=origin_date,
-                            horizon_weeks=horizon_weeks,
-                            feature_snapshot_time=feature_snapshot_time,
-                            prediction_origin_time=prediction_origin_time,
-                            label_maturity_time=label_maturity_time,
-                            reason=HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON,
+                    if store_has_normal_maturity_day:
+                        excluded_samples.append(
+                            ExcludedForecastHorizonSample(
+                                entity_id=entity_id,
+                                tenant_id=tenant_id,
+                                store_id=store_id,
+                                origin_date=origin_date,
+                                horizon_weeks=horizon_weeks,
+                                feature_snapshot_time=feature_snapshot_time,
+                                prediction_origin_time=prediction_origin_time,
+                                label_maturity_time=label_maturity_time,
+                                reason=HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON,
+                            )
                         )
-                    )
-                    continue
+                        continue
                 window_source_ids: set[str] = set()
                 for row in window:
                     row_source_ids = _source_ids(row.get("source_snapshot_ids"))

@@ -143,6 +143,7 @@ def _text(value: Any) -> str | None:
 
 
 _SUPPORTED_CURRENCIES = frozenset({"TWD"})
+_SUPPORTED_PERIOD_UNITS = frozenset({"month"})
 _VERSIONED_BASIS_FIELDS = (
     "as_of",
     "currency",
@@ -159,6 +160,8 @@ def compute_economics_assumptions_sha256(
 ) -> str | None:
     """Hash a SiteEconomics document's persisted assumptions and snapshots without recomputing."""
 
+    if currency not in _SUPPORTED_CURRENCIES:
+        return None
     assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
     doc_horizon = _field(economics_doc, "horizon_months")
     discount_rate = _field(economics_doc, "annual_discount_rate")
@@ -166,6 +169,12 @@ def compute_economics_assumptions_sha256(
     target_format_sha = _text(econ_meta.get("target_format_sha256"))
     target_format_snapshot = _as_mapping(econ_meta.get("target_format_snapshot"))
     operating_snapshot = _as_mapping(econ_meta.get("operating_parameters_snapshot"))
+    doc_format_code = _text(_field(economics_doc, "format_code"))
+    doc_format_version = _text(_field(economics_doc, "format_version"))
+    assumptions_format_code = _text(assumptions_map.get("format_code"))
+    assumptions_format_version = _text(assumptions_map.get("format_version"))
+    snapshot_format_code = _text(target_format_snapshot.get("format_code"))
+    snapshot_format_version = _text(target_format_snapshot.get("format_version"))
     if (
         not assumptions_map
         or doc_horizon is None
@@ -173,9 +182,31 @@ def compute_economics_assumptions_sha256(
         or target_format_sha is None
         or not target_format_snapshot
         or not operating_snapshot
+        or doc_format_code is None
+        or doc_format_version is None
+        or doc_format_code != assumptions_format_code
+        or doc_format_code != snapshot_format_code
+        or doc_format_version != assumptions_format_version
+        or doc_format_version != snapshot_format_version
+    ):
+        return None
+    op_area_ping = _number(operating_snapshot.get("area_ping"))
+    assumptions_area_ping = _number(assumptions_map.get("area_ping"))
+    op_lease_raw = operating_snapshot.get("lease_term_months")
+    assumptions_lease_raw = assumptions_map.get("lease_term_months")
+    if (
+        op_area_ping is None
+        or assumptions_area_ping is None
+        or not math.isclose(op_area_ping, assumptions_area_ping, rel_tol=0.0, abs_tol=1e-6)
+        or isinstance(op_lease_raw, bool)
+        or isinstance(assumptions_lease_raw, bool)
+        or op_lease_raw is None
+        or assumptions_lease_raw is None
     ):
         return None
     try:
+        if int(op_lease_raw) != int(assumptions_lease_raw):
+            return None
         if content_sha256(dict(target_format_snapshot)) != target_format_sha:
             return None
         operating_parameters_sha256 = content_sha256(dict(operating_snapshot))
@@ -967,6 +998,51 @@ class NetPlanEmgiIntegrationService:
                     "Economics financial basis as_of is invalid.",
                 )
 
+        if (
+            ctx_period_grain_raw is not None
+            and _text(ctx_period_grain_raw) not in _SUPPORTED_PERIOD_UNITS
+        ):
+            verdict.downgrade(
+                CandidateAdmission.WITHHELD_PROVENANCE,
+                "Economics financial basis period_grain must be 'month'.",
+            )
+
+        assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
+        doc_format_code = _text(_field(economics_doc, "format_code"))
+        doc_format_version = _text(_field(economics_doc, "format_version"))
+        if assumptions_map:
+            assumptions_outlay = _number(assumptions_map.get("total_initial_cash_outlay"))
+            metrics_outlay = _number(
+                _field(_field(economics_doc, "metrics"), "total_initial_cash_outlay")
+            )
+            if (
+                assumptions_outlay is None
+                or metrics_outlay is None
+                or not math.isclose(metrics_outlay, assumptions_outlay, rel_tol=0.0, abs_tol=1e-6)
+            ):
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics metrics total_initial_cash_outlay does not match persisted assumptions snapshot.",
+                )
+            target_snapshot = _as_mapping(econ_meta.get("target_format_snapshot"))
+            if (
+                doc_format_code is None
+                or doc_format_version is None
+                or doc_format_code != _text(assumptions_map.get("format_code"))
+                or doc_format_version != _text(assumptions_map.get("format_version"))
+                or (
+                    target_snapshot
+                    and (
+                        doc_format_code != _text(target_snapshot.get("format_code"))
+                        or doc_format_version != _text(target_snapshot.get("format_version"))
+                    )
+                )
+            ):
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics format_code or format_version does not match persisted format snapshot.",
+                )
+
         fb = _as_mapping(econ_meta.get("financial_basis"))
         hash_currency = ctx_currency or _text(fb.get("currency")) or "TWD"
         computed_assumptions_sha = compute_economics_assumptions_sha256(
@@ -999,8 +1075,20 @@ class NetPlanEmgiIntegrationService:
                     "Economics financial basis currency mismatch.",
                 )
 
+            fb_period_unit = _text(fb.get("period_unit"))
+            if fb_period_unit not in _SUPPORTED_PERIOD_UNITS:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis period_unit must be 'month'.",
+                )
+
             fb_period_grain = _text(fb.get("period_grain"))
-            if ctx_period_grain_raw is not None and fb_period_grain != _text(ctx_period_grain_raw):
+            if fb_period_grain not in _SUPPORTED_PERIOD_UNITS:
+                verdict.downgrade(
+                    CandidateAdmission.WITHHELD_PROVENANCE,
+                    "Economics financial basis period_grain must be 'month'.",
+                )
+            elif ctx_period_grain_raw is not None and fb_period_grain != _text(ctx_period_grain_raw):
                 verdict.downgrade(
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics financial basis period_grain mismatch.",
@@ -1027,10 +1115,8 @@ class NetPlanEmgiIntegrationService:
                     "Economics financial basis horizon_months mismatch.",
                 )
 
-            assumptions_map = _as_mapping(_field(economics_doc, "assumptions"))
             if (
                 "lease_term_months" in assumptions_map
-                and fb.get("lease_term_months") is not None
                 and fb.get("lease_term_months") != assumptions_map["lease_term_months"]
             ):
                 verdict.downgrade(
@@ -1044,6 +1130,19 @@ class NetPlanEmgiIntegrationService:
                     CandidateAdmission.WITHHELD_PROVENANCE,
                     "Economics financial basis assumption_version is missing.",
                 )
+            elif (
+                computed_assumptions_sha is not None
+                and doc_format_code is not None
+                and doc_format_version is not None
+            ):
+                expected_assumption_version = (
+                    f"{doc_format_code}:{doc_format_version}:{computed_assumptions_sha[:12]}"
+                )
+                if fb_assumption_version != expected_assumption_version:
+                    verdict.downgrade(
+                        CandidateAdmission.WITHHELD_PROVENANCE,
+                        "Economics financial basis assumption_version mismatch.",
+                    )
 
             fb_assumptions_sha = _text(fb.get("assumptions_sha256"))
             if fb_assumptions_sha is None:
@@ -1065,7 +1164,7 @@ class NetPlanEmgiIntegrationService:
             return (
                 ("as_of", fb_as_of.isoformat() if fb_as_of is not None else fb.get("as_of")),
                 ("currency", fb_currency),
-                ("period_unit", _text(fb.get("period_unit"))),
+                ("period_unit", fb_period_unit),
                 ("period_grain", fb_period_grain),
                 ("period_key", fb_period_key),
                 ("horizon_months", fb.get("horizon_months")),

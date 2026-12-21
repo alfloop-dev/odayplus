@@ -586,3 +586,193 @@ def test_outer_wrapper_version_change_cannot_relabel_old_economics_document(
     else:
         assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
         assert decision.candidate_input is None
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "tamper_metrics_outlay_zero",
+        "tamper_outer_format_version_no_fb",
+        "tamper_outer_format_version_with_fb",
+        "tamper_outer_format_code",
+        "tamper_fb_assumption_version",
+        "tamper_fb_period_unit_year",
+        "tamper_fb_period_unit_missing",
+        "tamper_fb_period_grain_year",
+        "tamper_context_period_grain_year",
+        "tamper_fb_lease_term_missing",
+        "tamper_operating_snapshot_area_ping",
+    ],
+)
+def test_economics_internal_consistency_and_unit_tampers_withhold_candidate_input(
+    tamper: str,
+):
+    from modules.netplan.integrations.emgi import compute_economics_assumptions_sha256
+    from modules.site_economics import SimulationOverrides, SiteEconomicsService
+    from modules.site_feasibility import SiteFeasibilityService
+    from modules.sitescore.v3 import SiteScoreV3Service
+    from tests.integration.test_netplan_emgi import _survey
+    from tests.site_economics_fixtures import synthetic_g2_registry
+
+    context = {
+        **_market_context(),
+        "tenant_id": TENANT_ID,
+        "as_of": "2026-12-02T00:00:00+00:00",
+        "currency": "TWD",
+        "period_grain": "month",
+        "period_key": "2026-12",
+        "dataset_version": "sim-unified-v1",
+    }
+    feasibility = SiteFeasibilityService().evaluate_feasibility(
+        site_id=SITE_ID,
+        market_context=context,
+        surveys=[_survey(SITE_ID)],
+        tenant_id=TENANT_ID,
+    )
+    economics = SiteEconomicsService(registry=synthetic_g2_registry()).evaluate_site_market_context(
+        market_context=context,
+        tenant_id=TENANT_ID,
+        overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0),
+    )
+    sitescore = SiteScoreV3Service().evaluate(
+        site_id=SITE_ID,
+        manifest_id=MANIFEST_ID,
+        market_context=context,
+        feasibility_doc=feasibility,
+        economics_doc=economics,
+        tenant_id=TENANT_ID,
+    )
+
+    sha = compute_economics_assumptions_sha256(economics, currency="TWD")
+    assert sha is not None
+    explicit_basis = {
+        "as_of": "2026-12-02T00:00:00+00:00",
+        "currency": "TWD",
+        "period_unit": "month",
+        "period_grain": "month",
+        "period_key": "2026-12",
+        "horizon_months": economics.horizon_months,
+        "lease_term_months": economics.assumptions.lease_term_months,
+        "assumption_version": f"{economics.format_code}:{economics.format_version}:{sha[:12]}",
+        "assumptions_sha256": sha,
+        "source_version": "sim-unified-v1",
+    }
+
+    tampered_context = deepcopy(context)
+    tampered_econ = economics
+    if tamper == "tamper_metrics_outlay_zero":
+        tampered_econ = replace(
+            economics,
+            metrics=replace(economics.metrics, total_initial_cash_outlay=0.0),
+        )
+    elif tamper == "tamper_outer_format_version_no_fb":
+        tampered_econ = replace(economics, format_version="9.9.9-tampered")
+    elif tamper == "tamper_outer_format_version_with_fb":
+        tampered_econ = replace(
+            economics,
+            format_version="9.9.9-tampered",
+            metadata={**deepcopy(economics.metadata), "financial_basis": explicit_basis},
+        )
+    elif tamper == "tamper_outer_format_code":
+        tampered_econ = replace(economics, format_code="WRONG_FORMAT")
+    elif tamper == "tamper_fb_assumption_version":
+        bad_basis = {**explicit_basis, "assumption_version": "ODAY_G2:9.9.9:deadbeef0000"}
+        tampered_econ = replace(
+            economics,
+            metadata={**deepcopy(economics.metadata), "financial_basis": bad_basis},
+        )
+    elif tamper == "tamper_fb_period_unit_year":
+        bad_basis = {**explicit_basis, "period_unit": "year"}
+        tampered_econ = replace(
+            economics,
+            metadata={**deepcopy(economics.metadata), "financial_basis": bad_basis},
+        )
+    elif tamper == "tamper_fb_period_unit_missing":
+        bad_basis = {**explicit_basis, "period_unit": None}
+        tampered_econ = replace(
+            economics,
+            metadata={**deepcopy(economics.metadata), "financial_basis": bad_basis},
+        )
+    elif tamper == "tamper_fb_period_grain_year":
+        bad_basis = {**explicit_basis, "period_grain": "year"}
+        tampered_econ = replace(
+            economics,
+            metadata={**deepcopy(economics.metadata), "financial_basis": bad_basis},
+        )
+    elif tamper == "tamper_context_period_grain_year":
+        tampered_context["period_grain"] = "year"
+        tampered_feas = SiteFeasibilityService().evaluate_feasibility(
+            site_id=SITE_ID,
+            market_context=tampered_context,
+            surveys=[_survey(SITE_ID)],
+            tenant_id=TENANT_ID,
+        )
+        tampered_econ = SiteEconomicsService(
+            registry=synthetic_g2_registry()
+        ).evaluate_site_market_context(
+            market_context=tampered_context,
+            tenant_id=TENANT_ID,
+            overrides=SimulationOverrides(demand_multiplier=1.8, monthly_rent=40_000.0),
+        )
+        sitescore = SiteScoreV3Service().evaluate(
+            site_id=SITE_ID,
+            manifest_id=MANIFEST_ID,
+            market_context=tampered_context,
+            feasibility_doc=tampered_feas,
+            economics_doc=tampered_econ,
+            tenant_id=TENANT_ID,
+        )
+        feasibility = tampered_feas
+    elif tamper == "tamper_fb_lease_term_missing":
+        bad_basis = {**explicit_basis, "lease_term_months": None}
+        tampered_econ = replace(
+            economics,
+            metadata={**deepcopy(economics.metadata), "financial_basis": bad_basis},
+        )
+    elif tamper == "tamper_operating_snapshot_area_ping":
+        bad_meta = deepcopy(economics.metadata)
+        bad_meta["operating_parameters_snapshot"]["area_ping"] = (
+            float(bad_meta["operating_parameters_snapshot"]["area_ping"]) + 10.0
+        )
+        tampered_econ = replace(economics, metadata=bad_meta)
+
+    plan_doc = NetPlanEmgiIntegrationService().build_plan_document(
+        tenant_id=TENANT_ID,
+        scenario_key=f"w17-{tamper}",
+        manifest_id=MANIFEST_ID,
+        market_context=tampered_context,
+        requests=[CandidateDecisionRequest(SITE_ID, sitescore, feasibility, tampered_econ)],
+    )
+    decision = plan_doc.candidates[0]
+    assert decision.admission is CandidateAdmission.WITHHELD_PROVENANCE
+    assert decision.candidate_input is None
+    assert plan_doc.candidate_site_inputs() == ()
+
+
+@pytest.mark.parametrize(
+    "missing_metric",
+    ["total_initial_cash_outlay", "average_monthly_ebitda"],
+)
+def test_missing_economics_metrics_withholds_candidate_input_none(missing_metric: str):
+    from tests.integration.test_netplan_emgi import _feasibility_wire, _sitescore_wire
+
+    context = _market_context()
+    ctx_sha = content_sha256(context)
+    kwargs: dict[str, object] = {missing_metric: None}
+    wire = _economics_wire(**kwargs)  # type: ignore[arg-type]
+    wire["source_market_context_sha256"] = ctx_sha
+    sitescore = _sitescore_wire()
+    sitescore["source_market_context_sha256"] = ctx_sha
+    feasibility = _feasibility_wire()
+    feasibility["source_market_context_sha256"] = ctx_sha
+    plan_doc = NetPlanEmgiIntegrationService().build_plan_document(
+        tenant_id=TENANT_ID,
+        scenario_key=f"w17-missing-{missing_metric}",
+        manifest_id=MANIFEST_ID,
+        market_context=context,
+        requests=[CandidateDecisionRequest(SITE_ID, sitescore, feasibility, wire)],
+    )
+    decision = plan_doc.candidates[0]
+    assert decision.admission is CandidateAdmission.WITHHELD_INCOMPLETE
+    assert decision.candidate_input is None
+    assert plan_doc.candidate_site_inputs() == ()

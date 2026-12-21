@@ -27,6 +27,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import subprocess
 import sys
 import time
@@ -37,6 +38,7 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -98,7 +100,11 @@ from apps.data_platform.store_opening import (  # noqa: E402
     validate_store_opening_record,
 )
 from models.model_ready.contracts import MODEL_SPECS, DataBounds  # noqa: E402
-from models.model_ready.storage import ModelReadyDataError, PostgresModelReadySource  # noqa: E402
+from models.model_ready.storage import (  # noqa: E402
+    LoadedModelReadyRows,
+    ModelReadyDataError,
+    PostgresModelReadySource,
+)
 from modules.forecastops.model_contract import FORECASTOPS_HORIZON_WEEKS  # noqa: E402
 from product_ops.data_platform import backfill  # noqa: E402
 from product_ops.modeling.forecast_training import (  # noqa: E402
@@ -1683,6 +1689,7 @@ class _StrictLineageCanonicalStore(MappingLookup):
     def __init__(self) -> None:
         self.merchants: dict[str, MerchantIdentity] = {}
         self.places: dict[str, StoreIdentity] = {}
+        self.place_geographies: dict[str, dict[str, Any]] = {}
         self.devices: dict[str, MachineIdentity] = {}
         self.transactions: dict[uuid.UUID, dict[str, Any]] = {}
         self.raw_loaded: dict[str, list[tuple[str, str]]] = {}
@@ -1812,6 +1819,17 @@ class _StrictLineageCanonicalStore(MappingLookup):
                         proj.brand_id,
                         proj.store_id,
                     )
+                    self.place_geographies[str(proj.store_id)] = {
+                        "tenant_id": str(proj.tenant_id),
+                        "store_id": str(proj.store_id),
+                        "source_store_id": proj.source_id,
+                        "h3_res_9": proj.h3_res_9,
+                        "latitude": float(proj.latitude) if proj.latitude is not None else None,
+                        "longitude": float(proj.longitude) if proj.longitude is not None else None,
+                        "city": proj.city,
+                        "district": proj.district,
+                        "source_snapshot_id": envelope.source_snapshot_id,
+                    }
                     self._record_lineage(envelope, proj.tenant_id, "core.stores", proj.store_id)
                 elif source_kind is SourceKind.DEVICE:
                     proj = project_device(envelope, self)
@@ -1830,6 +1848,12 @@ class _StrictLineageCanonicalStore(MappingLookup):
                         "source_id": proj.source_id,
                         "status": proj.transaction_status,
                         "gross_amount": str(proj.gross_amount),
+                        "net_amount": str(proj.net_amount),
+                        "currency": proj.currency,
+                        "utc_date": proj.event_time.astimezone(UTC).date().isoformat(),
+                        "event_time": proj.event_time.isoformat(),
+                        "observation_time": proj.observation_time.isoformat(),
+                        "source_snapshot_id": envelope.source_snapshot_id,
                     }
                 else:
                     raise AssertionError(f"Unsupported source kind in reconciler: {source_kind}")
@@ -2106,6 +2130,114 @@ def prepare_point_in_time_simulated_inputs(
     return normalized_docs, list(scenario_events), [], []
 
 
+@dataclass(frozen=True)
+class SimulatedBatchCanonicalProof:
+    """Canonical daily revenue, lineage, period, and geography proof for one batch."""
+
+    tenant_id: str
+    first_utc_order_date: date | None
+    last_utc_order_date: date | None
+    settled_utc_dates: frozenset[date]
+    order_snapshot_set_checksum: str
+    daily_revenue_proof_sha256: str
+    daily_ledger: Mapping[tuple[str, date], Mapping[str, Any]]
+    place_geographies: Mapping[str, Mapping[str, Any]]
+
+
+def _compute_daily_revenue_proof_sha256(
+    daily_ledger: Mapping[tuple[str, date], Mapping[str, Any]],
+) -> str:
+    entries = [
+        [
+            store_id,
+            day.isoformat(),
+            round(float(entry["daily_net_revenue"]), 6),
+            aggregate_checksum(list(entry["source_snapshot_ids"])),
+        ]
+        for (store_id, day), entry in sorted(
+            daily_ledger.items(), key=lambda item: (item[0][0], item[0][1])
+        )
+    ]
+    return sha256_json(entries)
+
+
+def _settled_utc_dates_for_taipei_order_days(order_days: Sequence[date]) -> frozenset[date]:
+    if not order_days:
+        return frozenset()
+    first_day = min(order_days)
+    last_day = max(order_days) + timedelta(days=1)
+    win_start = datetime.combine(
+        first_day, datetime.min.time(), tzinfo=ORDERS_BUSINESS_TIMEZONE
+    ).astimezone(UTC)
+    win_end = datetime.combine(
+        last_day + timedelta(days=1), datetime.min.time(), tzinfo=ORDERS_BUSINESS_TIMEZONE
+    ).astimezone(UTC)
+    settled: set[date] = set()
+    cursor = win_start.date()
+    while cursor <= win_end.date():
+        day_start = datetime.combine(cursor, datetime.min.time(), tzinfo=UTC)
+        day_end = day_start + timedelta(days=1)
+        if win_start <= day_start and day_end <= win_end:
+            settled.add(cursor)
+        cursor += timedelta(days=1)
+    return frozenset(settled)
+
+
+def _build_proof_from_strict_store(
+    spec: SimulatedDatasetSpec,
+    store: _StrictLineageCanonicalStore,
+    *,
+    order_snapshot_set_checksum: str,
+    settled_utc_dates: frozenset[date],
+) -> SimulatedBatchCanonicalProof:
+    expected_tenant = str(spec.tenant_id)
+    grouped_rev: dict[tuple[str, date], Decimal] = defaultdict(lambda: Decimal("0"))
+    grouped_rev_count: dict[tuple[str, date], int] = defaultdict(int)
+    grouped_snaps: dict[tuple[str, date], set[str]] = defaultdict(set)
+    grouped_max_obs: dict[tuple[str, date], datetime] = {}
+    all_utc_dates: set[date] = set()
+    for txn in store.transactions.values():
+        if str(txn["tenant_id"]) != expected_tenant:
+            continue
+        store_id = str(txn["store_id"])
+        utc_day = date.fromisoformat(str(txn["utc_date"]))
+        all_utc_dates.add(utc_day)
+        key = (store_id, utc_day)
+        grouped_snaps[key].add(str(txn["source_snapshot_id"]))
+        obs_dt = _parse_as_of(txn["observation_time"])
+        prev_obs = grouped_max_obs.get(key)
+        if prev_obs is None or obs_dt > prev_obs:
+            grouped_max_obs[key] = obs_dt
+        if txn["status"] == "succeeded" and txn["currency"] == "TWD":
+            grouped_rev[key] += Decimal(str(txn["net_amount"]))
+            grouped_rev_count[key] += 1
+
+    daily_ledger: dict[tuple[str, date], dict[str, Any]] = {}
+    for key, rev_count in sorted(grouped_rev_count.items()):
+        if rev_count <= 0:
+            continue
+        daily_ledger[key] = {
+            "daily_net_revenue": float(grouped_rev[key]),
+            "revenue_transaction_count": int(rev_count),
+            "source_snapshot_ids": tuple(sorted(grouped_snaps[key])),
+            "max_observation_time": grouped_max_obs[key],
+        }
+    return SimulatedBatchCanonicalProof(
+        tenant_id=expected_tenant,
+        first_utc_order_date=min(all_utc_dates) if all_utc_dates else None,
+        last_utc_order_date=max(all_utc_dates) if all_utc_dates else None,
+        settled_utc_dates=settled_utc_dates,
+        order_snapshot_set_checksum=order_snapshot_set_checksum,
+        daily_revenue_proof_sha256=_compute_daily_revenue_proof_sha256(daily_ledger),
+        daily_ledger=daily_ledger,
+        place_geographies={
+            sid: dict(geo)
+            for sid, geo in sorted(store.place_geographies.items())
+            if str(geo.get("tenant_id")) == expected_tenant
+        },
+    )
+
+
 def _reconcile_simulated_dataset_with_snapshots(
     spec: SimulatedDatasetSpec,
     documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
@@ -2115,6 +2247,7 @@ def _reconcile_simulated_dataset_with_snapshots(
     scenario_events: Sequence[SimulatedScenarioEvent] = (),
     filter_future: bool = False,
     guard_scenario_events: Sequence[SimulatedScenarioEvent] | None = None,
+    out_proof: dict[str, SimulatedBatchCanonicalProof] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     spec.require_pinned_generator_compatible()
     all_scenario_events = tuple(scenario_events)
@@ -2344,6 +2477,17 @@ def _reconcile_simulated_dataset_with_snapshots(
         for kind_name, digests in reconciled_snapshot_digests.items()
     }
 
+    order_days = sorted({_taipei_day(parse_datetime(o["createdAt"], field_name="orders.createdAt")) for o in orders})
+    settled_utc_dates = _settled_utc_dates_for_taipei_order_days(order_days)
+    proof = _build_proof_from_strict_store(
+        spec,
+        store,
+        order_snapshot_set_checksum=snapshot_set_checksum_by_kind[SourceKind.ORDERS.value],
+        settled_utc_dates=settled_utc_dates,
+    )
+    if out_proof is not None:
+        out_proof["proof"] = proof
+
     return (
         {
             "label": SIMULATED_LABEL,
@@ -2372,8 +2516,153 @@ def _reconcile_simulated_dataset_with_snapshots(
             "quarantined_count": first["quarantined_count"],
             "quarantine_reason_counts": first["quarantine_reason_counts"],
             "snapshot_set_checksum_by_kind": snapshot_set_checksum_by_kind,
+            "first_utc_order_date": (
+                proof.first_utc_order_date.isoformat()
+                if proof.first_utc_order_date is not None
+                else None
+            ),
+            "last_utc_order_date": (
+                proof.last_utc_order_date.isoformat()
+                if proof.last_utc_order_date is not None
+                else None
+            ),
+            "daily_revenue_proof_sha256": proof.daily_revenue_proof_sha256,
+            "place_geography_by_store": {
+                sid: dict(geo) for sid, geo in sorted(proof.place_geographies.items())
+            },
         },
         reconciled_snapshot_digests,
+    )
+
+
+def build_simulated_batch_canonical_proof(
+    spec: SimulatedDatasetSpec,
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    *,
+    scenario_events: Sequence[SimulatedScenarioEvent] = (),
+    filter_future: bool = True,
+) -> SimulatedBatchCanonicalProof:
+    """Build canonical daily revenue, lineage, and geography proof via native DataPlaneRunner."""
+    proof_holder: dict[str, SimulatedBatchCanonicalProof] = {}
+    _reconcile_simulated_dataset_with_snapshots(
+        spec,
+        documents_by_kind,
+        replay=False,
+        scenario_events=scenario_events,
+        filter_future=filter_future,
+        out_proof=proof_holder,
+    )
+    return proof_holder["proof"]
+
+
+def build_loaded_forecast_rows_from_batch_proof(
+    spec: SimulatedDatasetSpec,
+    proof: SimulatedBatchCanonicalProof,
+    *,
+    as_of_time: datetime | None = None,
+) -> LoadedModelReadyRows:
+    """Build LoadedModelReadyRows strictly from a verified SimulatedBatchCanonicalProof."""
+    from statistics import fmean
+
+    forecast_spec = MODEL_SPECS["forecastops"]
+    if proof.first_utc_order_date is None or proof.last_utc_order_date is None:
+        raise SimulatedDataValidationError(
+            "EMPTY_FORECAST_ROWS",
+            "Cannot build Forecast model-ready rows from a batch proof with no canonical orders",
+        )
+    max_obs_time = max(
+        (entry["max_observation_time"] for entry in proof.daily_ledger.values()),
+        default=spec.as_of,
+    )
+    effective_as_of = (
+        as_of_time.astimezone(UTC)
+        if as_of_time is not None
+        else max(
+            spec.as_of.astimezone(UTC),
+            max_obs_time.astimezone(UTC) + timedelta(microseconds=1),
+        )
+    )
+    by_store: dict[str, dict[date, Mapping[str, Any]]] = defaultdict(dict)
+    for (store_id, utc_day), entry in proof.daily_ledger.items():
+        by_store[store_id][utc_day] = entry
+
+    rows: list[dict[str, Any]] = []
+    for store_id, days_map in sorted(by_store.items()):
+        for utc_day in sorted(days_map):
+            prior_days = [utc_day - timedelta(days=offset) for offset in range(28, 0, -1)]
+            if not all(d in days_map for d in prior_days):
+                continue
+            target_entry = days_map[utc_day]
+            prior_revs = [float(days_map[d]["daily_net_revenue"]) for d in prior_days]
+            day_close = datetime.combine(utc_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+            label_maturity = max(day_close, target_entry["max_observation_time"])
+            prior_max_maturity = max(
+                max(
+                    datetime.combine(d + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
+                    days_map[d]["max_observation_time"],
+                )
+                for d in prior_days
+            )
+            feature_snapshot_time = max(label_maturity, prior_max_maturity)
+            prediction_origin_time = feature_snapshot_time + timedelta(microseconds=1)
+            window_source_ids = sorted(
+                {
+                    snap
+                    for d in (*prior_days, utc_day)
+                    for snap in days_map[d]["source_snapshot_ids"]
+                }
+            )
+            rows.append(
+                {
+                    "view_name": "forecast_training_view",
+                    "view_version": forecast_spec.expected_view_version,
+                    "entity_id": f"{proof.tenant_id}:{store_id}:{utc_day.isoformat()}",
+                    "tenant_id": proof.tenant_id,
+                    "store_id": store_id,
+                    "date": utc_day,
+                    "feature_snapshot_time": feature_snapshot_time,
+                    "prediction_origin_time": prediction_origin_time,
+                    "label_maturity_time": label_maturity,
+                    "daily_net_revenue": float(target_entry["daily_net_revenue"]),
+                    "revenue_lag_1": float(days_map[utc_day - timedelta(days=1)]["daily_net_revenue"]),
+                    "revenue_lag_7": float(days_map[utc_day - timedelta(days=7)]["daily_net_revenue"]),
+                    "rolling_mean_7": fmean(prior_revs[-7:]),
+                    "rolling_mean_28": fmean(prior_revs),
+                    "source_snapshot_ids": window_source_ids,
+                    "data_quality_score": 1.0,
+                    "confidence": 1.0,
+                    "is_training_eligible": label_maturity <= effective_as_of
+                    and prior_max_maturity <= effective_as_of,
+                    "is_scoring_eligible": False,
+                    "exclusion_reason": None,
+                }
+            )
+    if not rows:
+        raise SimulatedDataValidationError(
+            "EMPTY_FORECAST_ROWS",
+            "Batch proof does not contain 29 consecutive UTC order days for any store",
+        )
+    min_dt = datetime.combine(proof.first_utc_order_date, datetime.min.time(), tzinfo=UTC)
+    max_dt = datetime.combine(
+        proof.last_utc_order_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+    )
+    query_sha256 = sha256_json(
+        {
+            "relation": forecast_spec.relation,
+            "view_version": forecast_spec.expected_view_version,
+            "tenant_id": proof.tenant_id,
+            "first_utc_order_date": proof.first_utc_order_date.isoformat(),
+            "last_utc_order_date": proof.last_utc_order_date.isoformat(),
+            "order_snapshot_set_checksum": proof.order_snapshot_set_checksum,
+            "daily_revenue_proof_sha256": proof.daily_revenue_proof_sha256,
+        }
+    )
+    return LoadedModelReadyRows(
+        rows=tuple(rows),
+        relation=forecast_spec.relation,
+        bounds=DataBounds(min_dt, max_dt, 100_000),
+        query_sha256=query_sha256,
+        as_of_time=effective_as_of,
     )
 
 
@@ -2627,7 +2916,7 @@ def build_simulated_snapshot_manifest(
     )
 
 
-def build_simulated_manifest_receipt(
+def _build_simulated_manifest_receipt_with_proof(
     spec: SimulatedDatasetSpec,
     documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
     *,
@@ -2637,8 +2926,8 @@ def build_simulated_manifest_receipt(
     comparison_target_place_ids: Sequence[str] | None = None,
     filter_future: bool = False,
     replay: bool = True,
-) -> dict[str, Any]:
-    """Build manifest + reconciliation + replay from one shared point-in-time dataset."""
+) -> tuple[dict[str, Any], SimulatedBatchCanonicalProof]:
+    """Build manifest + reconciliation + replay + canonical batch proof from one PIT dataset."""
     all_scenario_events = tuple(scenario_events)
     effective_docs, effective_events, excluded_docs, excluded_events = (
         prepare_point_in_time_simulated_inputs(
@@ -2659,14 +2948,19 @@ def build_simulated_manifest_receipt(
         comparison_target_place_ids=comparison_target_place_ids,
         guard_scenario_events=all_scenario_events,
     )
-    reconciliation, reconciled_snapshot_digests = _reconcile_simulated_dataset_with_snapshots(
-        spec,
-        effective_docs,
-        replay=replay,
-        scenario_events=effective_events,
-        filter_future=False,
-        guard_scenario_events=all_scenario_events,
+    proof_holder: dict[str, SimulatedBatchCanonicalProof] = {}
+    reconciliation, reconciled_snapshot_digests = (
+        _reconcile_simulated_dataset_with_snapshots(
+            spec,
+            effective_docs,
+            replay=replay,
+            scenario_events=effective_events,
+            filter_future=False,
+            guard_scenario_events=all_scenario_events,
+            out_proof=proof_holder,
+        )
     )
+    proof = proof_holder["proof"]
     if (
         not reconciliation["all_references_reconciled"]
         or reconciliation["quarantined_count"] > 0
@@ -2709,6 +3003,31 @@ def build_simulated_manifest_receipt(
             )
     reconciliation["snapshot_set_verified"] = True
     manifest["reconciliation"] = reconciliation
+    return manifest, proof
+
+
+def build_simulated_manifest_receipt(
+    spec: SimulatedDatasetSpec,
+    documents_by_kind: dict[SourceKind, list[dict[str, Any]]],
+    *,
+    generator_digests: dict[str, str] | None = None,
+    scenario_events: Sequence[SimulatedScenarioEvent] = (),
+    comparison_target_spec: SimulatedDatasetSpec | None = None,
+    comparison_target_place_ids: Sequence[str] | None = None,
+    filter_future: bool = False,
+    replay: bool = True,
+) -> dict[str, Any]:
+    """Build manifest + reconciliation + replay from one shared point-in-time dataset."""
+    manifest, _ = _build_simulated_manifest_receipt_with_proof(
+        spec,
+        documents_by_kind,
+        generator_digests=generator_digests,
+        scenario_events=scenario_events,
+        comparison_target_spec=comparison_target_spec,
+        comparison_target_place_ids=comparison_target_place_ids,
+        filter_future=filter_future,
+        replay=replay,
+    )
     return manifest
 
 
@@ -2834,7 +3153,7 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
         if args.include_default_scenarios and place_ids
         else []
     )
-    manifest = build_simulated_manifest_receipt(
+    manifest, proof = _build_simulated_manifest_receipt_with_proof(
         spec,
         documents,
         generator_digests=digests,
@@ -2845,6 +3164,7 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
     cross_module = build_cross_module_simulated_reconciliation(
         spec=spec,
         manifest=manifest,
+        canonical_batch_proof=proof,
     )
     manifest["cross_module_reconciliation"] = cross_module
     manifest["cohort_denominators"] = cross_module["cohort_denominators"]
@@ -3372,9 +3692,51 @@ def _collect_readback_state(
             "SELECT tenant_id, store_id, date, is_training_eligible, exclusion_reason "
             "FROM model_ready.forecast_training_view"
         )
+        order_lineage_rows = client.query(
+            """
+            SELECT txn.store_id,
+                   (txn.event_time AT TIME ZONE 'UTC')::date AS utc_date,
+                   txn.transaction_status,
+                   txn.currency,
+                   txn.net_amount,
+                   txn.observation_time,
+                   lineage.source_snapshot_id::text AS source_snapshot_id,
+                   lineage.content_sha256
+            FROM core.transactions AS txn
+            INNER JOIN core.stores AS store
+                ON store.store_id = txn.store_id
+            INNER JOIN data_plane.canonical_lineage AS lineage
+                ON lineage.canonical_table = 'core.transactions'
+               AND lineage.canonical_id = txn.transaction_id
+               AND lineage.tenant_id = store.tenant_id
+            WHERE store.tenant_id = ?
+              AND lineage.source_kind = 'orders'
+            """,
+            (spec.tenant_id,),
+        )
+        geo_rows = client.query(
+            """
+            SELECT DISTINCT ON (store_id)
+                   store_id, tenant_id, h3_res_9, latitude, longitude,
+                   city, district, source_snapshot_id::text AS source_snapshot_id
+            FROM data_plane.place_geography
+            WHERE tenant_id = ?
+            ORDER BY store_id, valid_from DESC, observed_at DESC
+            """,
+            (spec.tenant_id,),
+        )
+        store_tenants = client.query("SELECT DISTINCT tenant_id FROM core.stores")
+        if any(str(row["tenant_id"]) != str(spec.tenant_id) for row in store_tenants):
+            raise SimulatedDataValidationError(
+                "TENANT_OWNERSHIP_MISMATCH",
+                f"Disposable database core.stores contains rows outside tenant {spec.tenant_id}",
+            )
         source = PostgresModelReadySource(client)
         model_inventories = {
-            model_key: source.inventory(MODEL_SPECS[model_key]).to_dict()
+            model_key: {
+                **source.inventory(MODEL_SPECS[model_key]).to_dict(),
+                "tenant_id": str(spec.tenant_id),
+            }
             for model_key in ("forecastops", "sitescore", "heatzone", "avm")
         }
         inventory = source.inventory(model_spec)
@@ -3383,11 +3745,67 @@ def _collect_readback_state(
             load_error = None
         except ModelReadyDataError as exc:
             loaded, load_error = None, str(exc)
-        if out_loaded_rows is not None and loaded is not None:
+
+    expected_tenant = str(spec.tenant_id)
+    settled_utc_dates = frozenset(row["partition_date"] for row in settled_utc_rows)
+    grouped_rev: dict[tuple[str, date], Decimal] = defaultdict(lambda: Decimal("0"))
+    grouped_rev_count: dict[tuple[str, date], int] = defaultdict(int)
+    grouped_snaps: dict[tuple[str, date], set[str]] = defaultdict(set)
+    grouped_max_obs: dict[tuple[str, date], datetime] = {}
+    all_utc_dates: set[date] = set()
+    order_snapshot_digests: set[str] = set()
+    for row in order_lineage_rows:
+        order_snapshot_digests.add(f"{row['source_snapshot_id']}:{row['content_sha256']}")
+        utc_day = row["utc_date"]
+        all_utc_dates.add(utc_day)
+        key = (str(row["store_id"]), utc_day)
+        grouped_snaps[key].add(str(row["source_snapshot_id"]))
+        obs_dt = _coerce_utc_datetime(row["observation_time"], field_name="observation_time")
+        prev_obs = grouped_max_obs.get(key)
+        if prev_obs is None or obs_dt > prev_obs:
+            grouped_max_obs[key] = obs_dt
+        if row["transaction_status"] == "succeeded" and row["currency"] == "TWD":
+            grouped_rev[key] += Decimal(str(row["net_amount"]))
+            grouped_rev_count[key] += 1
+    pg_daily_ledger: dict[tuple[str, date], dict[str, Any]] = {}
+    for key, rev_count in sorted(grouped_rev_count.items()):
+        if rev_count <= 0:
+            continue
+        pg_daily_ledger[key] = {
+            "daily_net_revenue": float(grouped_rev[key]),
+            "revenue_transaction_count": int(rev_count),
+            "source_snapshot_ids": tuple(sorted(grouped_snaps[key])),
+            "max_observation_time": grouped_max_obs[key],
+        }
+    canonical_batch_proof = SimulatedBatchCanonicalProof(
+        tenant_id=expected_tenant,
+        first_utc_order_date=min(all_utc_dates) if all_utc_dates else None,
+        last_utc_order_date=max(all_utc_dates) if all_utc_dates else None,
+        settled_utc_dates=settled_utc_dates,
+        order_snapshot_set_checksum=aggregate_checksum(sorted(order_snapshot_digests)),
+        daily_revenue_proof_sha256=_compute_daily_revenue_proof_sha256(pg_daily_ledger),
+        daily_ledger=pg_daily_ledger,
+        place_geographies={
+            str(row["store_id"]): {
+                "tenant_id": str(row["tenant_id"]),
+                "store_id": str(row["store_id"]),
+                "h3_res_9": row["h3_res_9"],
+                "latitude": float(row["latitude"]) if row["latitude"] is not None else None,
+                "longitude": float(row["longitude"]) if row["longitude"] is not None else None,
+                "city": row["city"],
+                "district": row["district"],
+                "source_snapshot_id": row["source_snapshot_id"],
+            }
+            for row in geo_rows
+        },
+    )
+    if out_loaded_rows is not None:
+        out_loaded_rows["canonical_batch_proof"] = canonical_batch_proof
+        if loaded is not None:
+            out_loaded_rows["loaded"] = loaded
             out_loaded_rows["rows"] = loaded.rows
             out_loaded_rows["as_of_time"] = loaded.as_of_time
 
-    expected_tenant = str(spec.tenant_id)
     by_store: dict[str, list[date]] = defaultdict(list)
     utc_tenants: set[str] = set()
     store_day_map: dict[tuple[str, date], Mapping[str, Any]] = {}
@@ -3408,7 +3826,6 @@ def _collect_readback_state(
     daily_txn_stats = {
         (str(row["store_id"]), row["utc_date"]): row for row in txn_stat_rows
     }
-    settled_utc_dates = {row["partition_date"] for row in settled_utc_rows}
     observation_report = classify_forecast_store_day_observations(
         store_inventory=store_rows,
         first_utc_date=first_utc_day,
@@ -3494,6 +3911,8 @@ def _collect_readback_state(
                 "SNAPSHOT_RELOAD_FAILED",
                 f"Failed to reload dataset snapshot {materialized.snapshot.dataset_snapshot_id}",
             )
+        if out_loaded_rows is not None:
+            out_loaded_rows["dataset_snapshot"] = reloaded.snapshot
         dataset_snapshot_summary = {
             "status": "materialized",
             "dataset_snapshot_id": materialized.snapshot.dataset_snapshot_id,
@@ -3734,6 +4153,16 @@ def evaluate_rerun_idempotency(
             and first_state.get("cross_module_reconciliation_sha256")
             == second_state.get("cross_module_reconciliation_sha256")
         )
+    if "cross_module_forecast_snapshot_id" in first_state or (
+        "cross_module_forecast_snapshot_id" in second_state
+    ):
+        checks["cross_module_forecast_snapshot_id_matches_persisted"] = (
+            first_snapshot.get("dataset_snapshot_id") is not None
+            and first_state.get("cross_module_forecast_snapshot_id")
+            == first_snapshot.get("dataset_snapshot_id")
+            == second_state.get("cross_module_forecast_snapshot_id")
+            == second_snapshot.get("dataset_snapshot_id")
+        )
     return {
         "verified": True,
         "idempotent": all(checks.values()),
@@ -3783,9 +4212,17 @@ def readback_receipt_failures(receipt: Mapping[str, Any], *, verify_rerun: bool)
         cross_module = receipt.get("cross_module_reconciliation") or {}
         if (
             cross_module.get("netplan", {}).get("admission") != "ADMITTED"
+            or cross_module.get("netplan", {}).get("candidate_input") is None
             or cross_module.get("financial_reconciliation", {}).get("reconciled") is not True
         ):
             failures.append("CROSS_MODULE_RECONCILIATION_FAILED")
+        cm_forecast = cross_module.get("forecast") or {}
+        if cm_forecast.get("status") == "expanded":
+            if (
+                cm_forecast.get("dataset_snapshot_id") != snapshot.get("dataset_snapshot_id")
+                or cm_forecast.get("snapshot_reused_from_persisted_readback") is not True
+            ):
+                failures.append("CROSS_MODULE_SNAPSHOT_ID_MISMATCH")
     if verify_rerun:
         rerun = receipt.get("rerun_idempotency")
         if not rerun or rerun.get("verified") is not True:
@@ -3967,11 +4404,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         cross_module = build_cross_module_simulated_reconciliation(
             spec=spec,
             manifest=manifest,
-            forecast_daily_rows=loaded_capture.get("rows"),
+            forecast_loaded=loaded_capture.get("loaded"),
+            forecast_dataset_snapshot=loaded_capture.get("dataset_snapshot"),
+            canonical_batch_proof=loaded_capture.get("canonical_batch_proof"),
             forecast_as_of_time=loaded_capture.get("as_of_time"),
             model_inventories=state["model_inventories"],
         )
         state["cross_module_reconciliation_sha256"] = cross_module["reconciliation_sha256"]
+        state["cross_module_forecast_snapshot_id"] = cross_module["forecast"].get(
+            "dataset_snapshot_id"
+        )
 
         rerun_idempotency: dict[str, Any] | None = None
         second_pass: dict[str, Any] | None = None
@@ -3993,16 +4435,27 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 snapshot_run_id=f"sim-readback-{dbname}-2",
                 out_loaded_rows=rerun_loaded_capture,
             )
-            rerun_cross_module = build_cross_module_simulated_reconciliation(
-                spec=spec,
-                manifest=manifest,
-                forecast_daily_rows=rerun_loaded_capture.get("rows"),
-                forecast_as_of_time=rerun_loaded_capture.get("as_of_time"),
-                model_inventories=rerun_state["model_inventories"],
-            )
-            rerun_state["cross_module_reconciliation_sha256"] = rerun_cross_module[
-                "reconciliation_sha256"
-            ]
+            try:
+                rerun_cross_module = build_cross_module_simulated_reconciliation(
+                    spec=spec,
+                    manifest=manifest,
+                    forecast_loaded=rerun_loaded_capture.get("loaded"),
+                    forecast_dataset_snapshot=rerun_loaded_capture.get("dataset_snapshot"),
+                    canonical_batch_proof=rerun_loaded_capture.get("canonical_batch_proof"),
+                    forecast_as_of_time=rerun_loaded_capture.get("as_of_time"),
+                    model_inventories=rerun_state["model_inventories"],
+                )
+            except SimulatedDataValidationError as exc:
+                rerun_state["cross_module_reconciliation_sha256"] = None
+                rerun_state["cross_module_forecast_snapshot_id"] = None
+                rerun_state["cross_module_reconciliation_error"] = str(exc)
+            else:
+                rerun_state["cross_module_reconciliation_sha256"] = rerun_cross_module[
+                    "reconciliation_sha256"
+                ]
+                rerun_state["cross_module_forecast_snapshot_id"] = rerun_cross_module[
+                    "forecast"
+                ].get("dataset_snapshot_id")
             rerun_idempotency = evaluate_rerun_idempotency(
                 first_pass=first_pass,
                 second_pass=second_pass,
@@ -4339,25 +4792,47 @@ def _coerce_date(value: Any) -> date:
 def _validate_forecast_daily_rows_for_batch(
     spec: SimulatedDatasetSpec,
     manifest: Mapping[str, Any],
-    forecast_daily_rows: Sequence[Mapping[str, Any]],
     *,
+    forecast_loaded: LoadedModelReadyRows | None = None,
+    forecast_daily_rows: Sequence[Mapping[str, Any]] | None = None,
+    canonical_batch_proof: SimulatedBatchCanonicalProof | None = None,
+    forecast_dataset_snapshot: Any | None = None,
     as_of_time: datetime,
     historical_correction_policy: HistoricalCorrectionPolicy,
-) -> tuple[Any, str]:
-    """Validate Forecast daily rows against batch tenant/stores, version, and PIT cutoff via native owners."""
-    from models.model_ready.storage import LoadedModelReadyRows
+) -> tuple[Any, str, bool]:
+    """Validate Forecast daily rows against manifest period, canonical lineage, and persisted snapshot."""
     from modules.learninghub.domain.dataset_snapshot import build_dataset_snapshot
     from product_ops.modeling.release import prepare_model_rows
 
-    if not forecast_daily_rows:
+    rows: Sequence[Mapping[str, Any]] = (
+        forecast_loaded.rows
+        if forecast_loaded is not None
+        else (forecast_daily_rows if forecast_daily_rows is not None else ())
+    )
+    if not rows:
         raise SimulatedDataValidationError(
             "EMPTY_FORECAST_ROWS", "forecast_daily_rows must be non-empty when supplied"
         )
+    rec = manifest.get("reconciliation")
+    manifest_first_str = rec.get("first_utc_order_date") if isinstance(rec, Mapping) else None
+    manifest_last_str = rec.get("last_utc_order_date") if isinstance(rec, Mapping) else None
+    if not manifest_first_str or not manifest_last_str:
+        raise SimulatedDataValidationError(
+            "FORECAST_BATCH_PERIOD_MISSING",
+            "Manifest reconciliation must declare first_utc_order_date and last_utc_order_date",
+        )
+    manifest_first = date.fromisoformat(str(manifest_first_str))
+    manifest_last = date.fromisoformat(str(manifest_last_str))
+    if manifest_first > manifest_last or manifest_last > spec.as_of.date():
+        raise SimulatedDataValidationError(
+            "FORECAST_BATCH_PERIOD_INVALID",
+            f"Manifest batch period {manifest_first}..{manifest_last} is invalid for as_of={spec.as_of.date()}",
+        )
+
     expected_tenant = str(spec.tenant_id)
     valid_store_ids = {str(entry["store_id"]) for entry in manifest["store_inventory"]}
     forecast_spec = MODEL_SPECS["forecastops"]
-    row_dates: list[date] = []
-    for row in forecast_daily_rows:
+    for row in rows:
         row_tenant = str(row.get("tenant_id") or "").strip()
         if row_tenant != expected_tenant:
             raise SimulatedDataValidationError(
@@ -4390,7 +4865,12 @@ def _validate_forecast_daily_rows_for_batch(
                 "FUTURE_FORECAST_ROW",
                 f"Forecast row date {row_date.isoformat()} exceeds batch as_of date {spec.as_of.date().isoformat()}",
             )
-        row_dates.append(row_date)
+        if row_date < manifest_first or row_date > manifest_last:
+            raise SimulatedDataValidationError(
+                "FORECAST_DATE_OUT_OF_BATCH_PERIOD",
+                f"Forecast row date {row_date.isoformat()} is outside manifest batch period "
+                f"{manifest_first.isoformat()}..{manifest_last.isoformat()}",
+            )
         for ts_field in ("feature_snapshot_time", "prediction_origin_time", "label_maturity_time"):
             ts_value = _coerce_utc_datetime(row.get(ts_field), field_name=ts_field)
             if ts_value > as_of_time:
@@ -4399,31 +4879,141 @@ def _validate_forecast_daily_rows_for_batch(
                     f"Forecast row {ts_field}={ts_value.isoformat()} exceeds cutoff {as_of_time.isoformat()}",
                 )
 
+    if canonical_batch_proof is None:
+        raise SimulatedDataValidationError(
+            "FORECAST_CANONICAL_PROOF_REQUIRED",
+            "Authoritative canonical_batch_proof is required to verify Forecast rows",
+        )
+    if canonical_batch_proof.tenant_id != expected_tenant:
+        raise SimulatedDataValidationError(
+            "FORECAST_TENANT_MISMATCH",
+            f"Canonical proof tenant {canonical_batch_proof.tenant_id!r} != {expected_tenant!r}",
+        )
+    if (
+        canonical_batch_proof.first_utc_order_date != manifest_first
+        or canonical_batch_proof.last_utc_order_date != manifest_last
+    ):
+        raise SimulatedDataValidationError(
+            "FORECAST_DATE_OUT_OF_BATCH_PERIOD",
+            "Canonical proof UTC order period does not match manifest reconciliation period",
+        )
+    expected_order_checksum = (
+        rec.get("snapshot_set_checksum_by_kind", {}).get(SourceKind.ORDERS.value)
+        if isinstance(rec, Mapping)
+        else None
+    )
+    if canonical_batch_proof.order_snapshot_set_checksum != expected_order_checksum:
+        raise SimulatedDataValidationError(
+            "FORECAST_LINEAGE_PROOF_MISMATCH",
+            "Canonical proof order snapshot-set checksum does not match manifest reconciliation",
+        )
+    expected_daily_proof_sha = (
+        rec.get("daily_revenue_proof_sha256") if isinstance(rec, Mapping) else None
+    )
+    if canonical_batch_proof.daily_revenue_proof_sha256 != expected_daily_proof_sha:
+        raise SimulatedDataValidationError(
+            "FORECAST_CONTENT_PROOF_MISMATCH",
+            "Canonical proof daily revenue digest does not match manifest reconciliation",
+        )
+
+    ledger = canonical_batch_proof.daily_ledger
+    for row in rows:
+        row_store = str(row["store_id"])
+        row_date = _coerce_date(row["date"])
+        expected_day = ledger.get((row_store, row_date))
+        if expected_day is None:
+            raise SimulatedDataValidationError(
+                "FORECAST_ROW_NOT_IN_CANONICAL_BATCH",
+                f"Forecast row ({row_store}, {row_date.isoformat()}) is absent from canonical batch ledger",
+            )
+        try:
+            actual_rev = float(row["daily_net_revenue"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SimulatedDataValidationError(
+                "FORECAST_CONTENT_MISMATCH",
+                f"Forecast row ({row_store}, {row_date.isoformat()}) has invalid daily_net_revenue",
+            ) from exc
+        if not math.isfinite(actual_rev) or not math.isclose(
+            actual_rev,
+            float(expected_day["daily_net_revenue"]),
+            rel_tol=0.0,
+            abs_tol=1e-6,
+        ):
+            raise SimulatedDataValidationError(
+                "FORECAST_CONTENT_MISMATCH",
+                f"Forecast row ({row_store}, {row_date.isoformat()}) daily_net_revenue {actual_rev} "
+                f"does not match canonical batch value {expected_day['daily_net_revenue']}",
+            )
+        expected_window_snaps = sorted(
+            {
+                snap
+                for offset in range(29)
+                if (entry := ledger.get((row_store, row_date - timedelta(days=offset)))) is not None
+                for snap in entry["source_snapshot_ids"]
+            }
+        )
+        raw_snaps = row.get("source_snapshot_ids") or ()
+        if isinstance(raw_snaps, str):
+            raw_snaps = (raw_snaps,)
+        actual_snaps = sorted(str(s).strip() for s in raw_snaps if str(s).strip())
+        if actual_snaps != expected_window_snaps:
+            raise SimulatedDataValidationError(
+                "FORECAST_SOURCE_SNAPSHOT_MISMATCH",
+                f"Forecast row ({row_store}, {row_date.isoformat()}) source_snapshot_ids do not match canonical lineage",
+            )
+
+    if forecast_loaded is None:
+        raise SimulatedDataValidationError(
+            "FORECAST_LOADED_ROWS_REQUIRED",
+            "LoadedModelReadyRows with original query_sha256 and bounds is required to reuse snapshot identity",
+        )
+    if not str(forecast_loaded.query_sha256 or "").strip():
+        raise SimulatedDataValidationError(
+            "FORECAST_LOADED_ROWS_REQUIRED",
+            "LoadedModelReadyRows must carry a non-empty query_sha256",
+        )
+    manifest_start_dt = datetime.combine(manifest_first, datetime.min.time(), tzinfo=UTC)
+    manifest_end_dt = datetime.combine(
+        manifest_last + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+    )
+    if (
+        forecast_loaded.bounds.start > manifest_start_dt
+        or forecast_loaded.bounds.end < manifest_end_dt
+    ):
+        raise SimulatedDataValidationError(
+            "FORECAST_DATE_OUT_OF_BATCH_PERIOD",
+            "LoadedModelReadyRows bounds do not cover the manifest batch period",
+        )
+
     expansion = expand_forecast_horizon_samples(
-        forecast_daily_rows,
+        forecast_loaded.rows,
         historical_correction_policy=historical_correction_policy,
     )
-    min_dt = datetime.combine(min(row_dates), datetime.min.time(), tzinfo=UTC)
-    max_dt = datetime.combine(max(row_dates) + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
-    loaded = LoadedModelReadyRows(
-        rows=tuple(forecast_daily_rows),
-        relation=forecast_spec.relation,
-        bounds=DataBounds(min_dt, max_dt, max(10_000, len(forecast_daily_rows) + 10)),
-        query_sha256=sha256_json(
-            {
-                "manifest_version_sha256": manifest["manifest_version_sha256"],
-                "dataset_version": spec.dataset_version,
-                "row_count": len(forecast_daily_rows),
-            }
-        ),
-        as_of_time=as_of_time,
-    )
-    prepared = prepare_model_rows(forecast_spec, loaded)
-    snapshot = build_dataset_snapshot(
+    snapshot_as_of = max(r["label_maturity_time"] for r in expansion.rows)
+    if snapshot_as_of > as_of_time:
+        raise SimulatedDataValidationError(
+            "IMMATURE_SNAPSHOT_AS_OF",
+            f"Expanded snapshot label_maturity_time {snapshot_as_of.isoformat()} exceeds {as_of_time.isoformat()}",
+        )
+    prepared = prepare_model_rows(forecast_spec, replace(forecast_loaded, as_of_time=snapshot_as_of))
+    expected_snapshot = build_dataset_snapshot(
         [row.mapping for row in prepared],
         require_training_eligible=True,
     )
-    return expansion, snapshot.dataset_snapshot_id
+    if forecast_dataset_snapshot is not None:
+        if (
+            forecast_dataset_snapshot.dataset_snapshot_id != expected_snapshot.dataset_snapshot_id
+            or forecast_dataset_snapshot.source_snapshot_ids != expected_snapshot.source_snapshot_ids
+            or forecast_dataset_snapshot.entity_count != expected_snapshot.entity_count
+            or len(forecast_dataset_snapshot.records) != len(expected_snapshot.records)
+        ):
+            raise SimulatedDataValidationError(
+                "FORECAST_SNAPSHOT_MISMATCH",
+                f"Persisted dataset snapshot {forecast_dataset_snapshot.dataset_snapshot_id} does not match "
+                f"validated batch snapshot {expected_snapshot.dataset_snapshot_id}",
+            )
+        return expansion, forecast_dataset_snapshot.dataset_snapshot_id, True
+    return expansion, expected_snapshot.dataset_snapshot_id, False
 
 
 def build_cohort_denominator_ledger(
@@ -4439,6 +5029,14 @@ def build_cohort_denominator_ledger(
     """Explicitly separate transaction, opening-only, and model-ready denominators; never default unknown to 0."""
     per_kind_counts = manifest.get("per_kind_counts") or {}
     inventories = dict(model_inventories or {})
+    expected_forecast_tenant = str(forecast_spec.tenant_id)
+    for model_key, inv in inventories.items():
+        if inv is not None and inv.get("tenant_id") not in (None, "") and str(inv["tenant_id"]) != expected_forecast_tenant:
+            raise SimulatedDataValidationError(
+                "INVENTORY_TENANT_MISMATCH",
+                f"Inventory {model_key!r} tenant {inv['tenant_id']!r} does not match "
+                f"forecast batch tenant {expected_forecast_tenant!r}",
+            )
     comparison = manifest.get("store_population_comparison")
     comparison_right = (
         comparison.get("right")
@@ -4490,6 +5088,8 @@ def build_cohort_denominator_ledger(
             blocked_reason = str(inv.get("blocked_reason") or "MODEL_READY_CONTRACT_BLOCKED")
             model_ready_rows[model_key] = {
                 "relation": spec.relation,
+                "tenant_id": expected_forecast_tenant,
+                "cohort_scope": "forecast_transaction_tenant_database",
                 "minimum_rows": int(spec.minimum_rows),
                 "measurement_status": "blocked_contract",
                 "contract_trainable": False,
@@ -4530,6 +5130,8 @@ def build_cohort_denominator_ledger(
                 reasons.append("ELIGIBLE_UNLABELED_ROWS_PRESENT")
             entry: dict[str, Any] = {
                 "relation": spec.relation,
+                "tenant_id": expected_forecast_tenant,
+                "cohort_scope": "forecast_transaction_tenant_database",
                 "minimum_rows": int(spec.minimum_rows),
                 "measurement_status": "measured",
                 "contract_trainable": True,
@@ -4553,6 +5155,8 @@ def build_cohort_denominator_ledger(
             meets_min = forecast_horizon_total >= int(spec.minimum_rows)
             model_ready_rows[model_key] = {
                 "relation": spec.relation,
+                "tenant_id": expected_forecast_tenant,
+                "cohort_scope": "forecast_transaction_tenant_database",
                 "minimum_rows": int(spec.minimum_rows),
                 "measurement_status": "measured_from_supplied_rows",
                 "contract_trainable": None,
@@ -4574,6 +5178,8 @@ def build_cohort_denominator_ledger(
         else:
             model_ready_rows[model_key] = {
                 "relation": spec.relation,
+                "tenant_id": expected_forecast_tenant,
+                "cohort_scope": "forecast_transaction_tenant_database",
                 "minimum_rows": int(spec.minimum_rows),
                 "measurement_status": "unknown_unmeasured",
                 "contract_trainable": None,
@@ -4592,46 +5198,82 @@ def build_cohort_denominator_ledger(
 
     opening_cohort: dict[str, Any]
     if comparison_right is not None:
-        v1_count = (
-            int(opening_cohort_evidence["opening_v1_count"])
-            if opening_cohort_evidence is not None
-            and opening_cohort_evidence.get("opening_v1_count") is not None
-            else None
-        )
-        v2_count = (
-            int(opening_cohort_evidence["opening_v2_count"])
-            if opening_cohort_evidence is not None
-            and opening_cohort_evidence.get("opening_v2_count") is not None
-            else None
-        )
-        opening_total = v1_count + v2_count if v1_count is not None and v2_count is not None else None
-        sitescore_inv = inventories.get("sitescore")
+        right_tenant_id = str(comparison_right.get("tenant_id") or "")
+        right_merchant_id = str(comparison_right.get("merchant_source_id") or "")
+        right_store_count = int(comparison_right["store_count"])
         sitescore_reasons = list(comparison_reasons)
+        v1_count: int | None = None
+        v2_count: int | None = None
+        opening_sitescore_inv: Mapping[str, Any] | None = None
+        if opening_cohort_evidence is not None:
+            if (
+                str(opening_cohort_evidence.get("tenant_id") or "") != right_tenant_id
+                or str(opening_cohort_evidence.get("merchant_source_id") or "") != right_merchant_id
+                or int(opening_cohort_evidence.get("store_count", -1)) != right_store_count
+            ):
+                raise SimulatedDataValidationError(
+                    "OPENING_COHORT_EVIDENCE_MISMATCH",
+                    "opening_cohort_evidence must match comparison_right tenant_id, merchant_source_id, and store_count",
+                )
+            v1_count = (
+                int(opening_cohort_evidence["opening_v1_count"])
+                if opening_cohort_evidence.get("opening_v1_count") is not None
+                else None
+            )
+            v2_count = (
+                int(opening_cohort_evidence["opening_v2_count"])
+                if opening_cohort_evidence.get("opening_v2_count") is not None
+                else None
+            )
+            raw_opening_inv = opening_cohort_evidence.get("sitescore_inventory")
+            if isinstance(raw_opening_inv, Mapping):
+                if (
+                    raw_opening_inv.get("tenant_id") not in (None, "")
+                    and str(raw_opening_inv["tenant_id"]) != right_tenant_id
+                ):
+                    raise SimulatedDataValidationError(
+                        "OPENING_COHORT_EVIDENCE_MISMATCH",
+                        "opening_cohort_evidence.sitescore_inventory tenant_id does not match opening cohort",
+                    )
+                opening_sitescore_inv = raw_opening_inv
+        opening_total = (
+            v1_count + v2_count if v1_count is not None and v2_count is not None else None
+        )
+        # Never borrow the 10-store Forecast tenant database's SiteScore inventory
+        # for a disjoint opening-only cohort belonging to another tenant.
         if (
-            sitescore_inv is not None
-            and sitescore_inv.get("contract_trainable") is True
-            and sitescore_inv.get("total_row_count") is not None
+            opening_sitescore_inv is not None
+            and opening_sitescore_inv.get("contract_trainable") is True
+            and opening_sitescore_inv.get("total_row_count") is not None
         ):
-            trainable_sample_count: int | None = int(sitescore_inv["labeled_row_count"])
+            trainable_sample_count: int | None = int(opening_sitescore_inv["labeled_row_count"])
             trainable_status = "measured"
             is_trainable = trainable_sample_count >= int(MODEL_SPECS["sitescore"].minimum_rows)
-            sitescore_reasons.extend(model_ready_rows["sitescore"]["exclusion_reasons"])
-        elif sitescore_inv is not None and sitescore_inv.get("contract_trainable") is False:
+            if not is_trainable:
+                sitescore_reasons.append("BELOW_MODEL_MINIMUM_ROWS")
+            if trainable_sample_count == 0:
+                sitescore_reasons.append("NO_ELIGIBLE_LABELED_ROWS_IN_VIEW")
+        elif (
+            opening_sitescore_inv is not None
+            and opening_sitescore_inv.get("contract_trainable") is False
+        ):
             trainable_sample_count = None
             trainable_status = "blocked_contract"
             is_trainable = False
-            sitescore_reasons.extend(model_ready_rows["sitescore"]["exclusion_reasons"])
+            sitescore_reasons.append(
+                str(opening_sitescore_inv.get("blocked_reason") or "MODEL_READY_CONTRACT_BLOCKED")
+            )
         else:
             trainable_sample_count = None
             trainable_status = "unknown_unmeasured"
             is_trainable = False
-            sitescore_reasons.append("SITESCORE_INVENTORY_NOT_MEASURED")
+            sitescore_reasons.append("SITESCORE_OPENING_COHORT_INVENTORY_NOT_MEASURED")
         opening_cohort = {
             "present_in_manifest": True,
             "source": "manifest.store_population_comparison.right",
-            "merchant_source_id": comparison_right.get("merchant_source_id"),
-            "tenant_id": comparison_right.get("tenant_id"),
-            "store_count": int(comparison_right["store_count"]),
+            "merchant_source_id": right_merchant_id,
+            "tenant_id": right_tenant_id,
+            "store_count": right_store_count,
             "comparison_only": bool(comparison_right.get("comparison_only", True)),
             "requires_extended_generator_ref": comparison_right.get(
                 "requires_extended_generator_ref"
@@ -4709,7 +5351,10 @@ def build_cross_module_simulated_reconciliation(
     spec: SimulatedDatasetSpec,
     manifest: Mapping[str, Any],
     format_spec: Any = None,
+    forecast_loaded: LoadedModelReadyRows | None = None,
     forecast_daily_rows: Sequence[Mapping[str, Any]] | None = None,
+    forecast_dataset_snapshot: Any | None = None,
+    canonical_batch_proof: SimulatedBatchCanonicalProof | None = None,
     forecast_as_of_time: datetime | None = None,
     historical_correction_policy: HistoricalCorrectionPolicy = (
         HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
@@ -4721,8 +5366,6 @@ def build_cross_module_simulated_reconciliation(
     demand_multiplier: float = 1.8,
 ) -> dict[str, Any]:
     """Drive SiteEconomics, Feasibility, SiteScore v3, HeatZone, AVM, NetPlan/OpsBoard, and Forecast from one SIMULATED batch."""
-    import h3
-
     from modules.avm.application.valuation import AVMService
     from modules.avm.domain.valuation import AVM_DEPRECIATION_VERSION
     from modules.avm.infrastructure import InMemoryAVMRepository
@@ -4783,37 +5426,36 @@ def build_cross_module_simulated_reconciliation(
     forecast_horizon_counts: dict[str, int] | None = None
     forecast_eligible_daily: int | None = None
     forecast_exclusion_counts: dict[str, int] = {}
-    validated_target_store_rows: list[Mapping[str, Any]] = []
-    if forecast_daily_rows is not None:
-        effective_forecast_as_of = forecast_as_of_time or spec.as_of
-        expansion, forecast_snapshot_id = _validate_forecast_daily_rows_for_batch(
+    if forecast_loaded is not None or forecast_daily_rows is not None:
+        effective_forecast_as_of = forecast_as_of_time or (
+            forecast_loaded.as_of_time if forecast_loaded is not None else spec.as_of
+        )
+        expansion, forecast_snapshot_id, snapshot_reused = _validate_forecast_daily_rows_for_batch(
             spec,
             manifest,
-            forecast_daily_rows,
+            forecast_loaded=forecast_loaded,
+            forecast_daily_rows=forecast_daily_rows,
+            canonical_batch_proof=canonical_batch_proof,
+            forecast_dataset_snapshot=forecast_dataset_snapshot,
             as_of_time=effective_forecast_as_of,
             historical_correction_policy=historical_correction_policy,
         )
+        supplied_rows = forecast_loaded.rows if forecast_loaded is not None else forecast_daily_rows
+        assert supplied_rows is not None
         per_hw = Counter(int(row["horizon_weeks"]) for row in expansion.rows)
         forecast_horizon_counts = {
             str(hw): int(per_hw.get(hw, 0)) for hw in FORECASTOPS_HORIZON_WEEKS
         }
-        forecast_eligible_daily = len(forecast_daily_rows)
+        forecast_eligible_daily = len(supplied_rows)
         exp_summary = expansion.summary()
         forecast_exclusion_counts = dict(exp_summary["exclusion_reason_counts"])
         expanded_store_ids = sorted({str(row["store_id"]) for row in expansion.rows})
-        validated_target_store_rows = sorted(
-            [
-                row
-                for row in forecast_daily_rows
-                if str(row.get("store_id")) == store_id
-            ],
-            key=lambda row: _coerce_date(row.get("date")),
-        )
         forecast_summary = {
             "status": "expanded",
             "dataset_version": spec.dataset_version,
             "manifest_version_sha256": manifest_version_sha256,
             "dataset_snapshot_id": forecast_snapshot_id,
+            "snapshot_reused_from_persisted_readback": snapshot_reused,
             "tenant_id": tenant_id,
             "target_store_id": store_id,
             "store_ids": expanded_store_ids,
@@ -4960,44 +5602,233 @@ def build_cross_module_simulated_reconciliation(
         tenant_id=tenant_id,
     )
 
-    # Wire HeatZone scoring onto the same SIMULATED batch/tenant/manifest.
-    h3_index = h3.latlng_to_cell(25.0330, 121.5654, 9)
-    prior_revenue_measured = bool(validated_target_store_rows)
-    if prior_revenue_measured:
-        last_28 = validated_target_store_rows[-28:]
-        last_90 = validated_target_store_rows[-90:]
-        hz_prior_28d_rev = round(sum(float(r["daily_net_revenue"]) for r in last_28), 6)
-        hz_prior_90d_rev = round(sum(float(r["daily_net_revenue"]) for r in last_90), 6)
-        hz_prior_90d_days = len(last_90)
-    else:
-        hz_prior_28d_rev = 0.0
-        hz_prior_90d_rev = 0.0
-        hz_prior_90d_days = 0
-    hz_input = HeatZoneFeatureInput(
-        h3_index=h3_index,
-        tenant_id=tenant_id,
-        h3_resolution=9,
-        feature_snapshot_time=spec.as_of,
-        view_version=HEATZONE_FEATURE_VERSION,
-        poi_count=12,
-        competitor_count=int(market_context["competitor"]["active_competitors"]),
-        active_listing_count=3,
-        median_listing_rent=float(market_context["rent"]["median_rent_per_ping"]),
-        competitor_capacity=float(market_context["competitor"]["active_competitors"]) * 10.0,
-        average_confidence=0.9,
-        source_snapshot_ids=(manifest_version_sha256,),
-        existing_store_count=len(store_inventory),
-        data_quality_score=0.95,
-        prior_opened_store_count=len(store_inventory),
-        prior_28d_cell_net_revenue=hz_prior_28d_rev,
-        prior_90d_cell_net_revenue=hz_prior_90d_rev,
-        prior_90d_transaction_days=hz_prior_90d_days,
+    # Wire HeatZone scoring strictly by tenant, H3 cell, and calendar window (no list slicing, no zero-fill).
+    rec_meta = manifest.get("reconciliation") if isinstance(manifest.get("reconciliation"), Mapping) else {}
+    place_geographies: Mapping[str, Mapping[str, Any]] = (
+        canonical_batch_proof.place_geographies
+        if canonical_batch_proof is not None and canonical_batch_proof.place_geographies
+        else (rec_meta.get("place_geography_by_store") or {})
     )
-    hz_result = score_heatzones(
-        [hz_input],
-        prediction_origin_time=spec.as_of,
-        scored_at=spec.as_of,
-    )[0]
+    target_geo = place_geographies.get(store_id)
+    target_h3_index = (
+        str(target_geo["h3_res_9"])
+        if target_geo is not None
+        and str(target_geo.get("tenant_id")) == tenant_id
+        and target_geo.get("h3_res_9")
+        else None
+    )
+    cell_store_ids = (
+        sorted(
+            sid
+            for sid, geo in place_geographies.items()
+            if str(geo.get("tenant_id")) == tenant_id and geo.get("h3_res_9") == target_h3_index
+        )
+        if target_h3_index is not None
+        else []
+    )
+    origin_date = spec.as_of.date()
+    window_28d_start = origin_date - timedelta(days=29)
+    window_90d_start = origin_date - timedelta(days=91)
+    window_end_exclusive = origin_date - timedelta(days=1)
+    expected_28d_days = {window_28d_start + timedelta(days=i) for i in range(28)}
+    expected_90d_days = {window_90d_start + timedelta(days=i) for i in range(90)}
+
+    hz_result_id: str | None = None
+    if canonical_batch_proof is None or target_h3_index is None:
+        hz_reasons: list[str] = []
+        if canonical_batch_proof is None:
+            hz_reasons.append("CANONICAL_BATCH_PROOF_MISSING")
+        if target_h3_index is None:
+            hz_reasons.append("TARGET_STORE_H3_MISSING")
+        heatzone_summary: dict[str, Any] = {
+            "status": "unknown_unmeasured",
+            "heat_zone_id": None,
+            "h3_index": target_h3_index,
+            "tenant_id": tenant_id,
+            "cell_store_ids": cell_store_ids,
+            "dataset_version": spec.dataset_version,
+            "manifest_version_sha256": manifest_version_sha256,
+            "model_version": None,
+            "feature_version": HEATZONE_FEATURE_VERSION,
+            "state": None,
+            "score": None,
+            "confidence": None,
+            "window_28d_start": window_28d_start.isoformat(),
+            "window_90d_start": window_90d_start.isoformat(),
+            "window_end_exclusive": window_end_exclusive.isoformat(),
+            "window_28d_covered_days": None,
+            "window_90d_covered_days": None,
+            "prior_revenue_measured": False,
+            "prior_28d_cell_net_revenue": None,
+            "prior_90d_cell_net_revenue": None,
+            "prior_90d_transaction_days": None,
+            "source_snapshot_ids": [],
+            "exclusion_reasons": hz_reasons,
+            "reasons": [],
+            "warnings": [],
+        }
+    else:
+        if canonical_batch_proof.tenant_id != tenant_id:
+            raise SimulatedDataValidationError(
+                "HEATZONE_TENANT_MISMATCH",
+                f"Canonical proof tenant {canonical_batch_proof.tenant_id!r} != {tenant_id!r}",
+            )
+        covered_28d_days = len(expected_28d_days & canonical_batch_proof.settled_utc_dates)
+        covered_90d_days = len(expected_90d_days & canonical_batch_proof.settled_utc_dates)
+        daily_ledger = canonical_batch_proof.daily_ledger
+        cell_store_set = set(cell_store_ids)
+        rev_28d = round(
+            sum(
+                float(entry["daily_net_revenue"])
+                for (sid, day), entry in daily_ledger.items()
+                if sid in cell_store_set and day in expected_28d_days
+            ),
+            6,
+        )
+        rev_90d = round(
+            sum(
+                float(entry["daily_net_revenue"])
+                for (sid, day), entry in daily_ledger.items()
+                if sid in cell_store_set and day in expected_90d_days
+            ),
+            6,
+        )
+        tx_days_90d = len(
+            {
+                day
+                for (sid, day) in daily_ledger
+                if sid in cell_store_set and day in expected_90d_days
+            }
+        )
+        tx_count_28d = sum(
+            int(entry["revenue_transaction_count"])
+            for (sid, day), entry in daily_ledger.items()
+            if sid in cell_store_set and day in expected_28d_days
+        )
+        tx_count_90d = sum(
+            int(entry["revenue_transaction_count"])
+            for (sid, day), entry in daily_ledger.items()
+            if sid in cell_store_set and day in expected_90d_days
+        )
+        window_28d_complete = covered_28d_days == 28
+        window_90d_complete = covered_90d_days == 90
+        prior_revenue_measured = window_28d_complete and window_90d_complete and tx_days_90d > 0
+        if prior_revenue_measured:
+            cell_snapshot_ids = sorted(
+                {
+                    manifest_version_sha256,
+                    *(
+                        str(place_geographies[sid]["source_snapshot_id"])
+                        for sid in cell_store_ids
+                        if place_geographies[sid].get("source_snapshot_id")
+                    ),
+                    *(
+                        snap
+                        for (sid, day), entry in daily_ledger.items()
+                        if sid in cell_store_set and day in expected_90d_days
+                        for snap in entry["source_snapshot_ids"]
+                    ),
+                }
+            )
+            assert target_geo is not None
+            hz_input = HeatZoneFeatureInput(
+                h3_index=target_h3_index,
+                tenant_id=tenant_id,
+                h3_resolution=9,
+                feature_snapshot_time=spec.as_of,
+                view_version=HEATZONE_FEATURE_VERSION,
+                poi_count=12,
+                competitor_count=int(market_context["competitor"]["active_competitors"]),
+                active_listing_count=3,
+                median_listing_rent=float(market_context["rent"]["median_rent_per_ping"]),
+                competitor_capacity=float(market_context["competitor"]["active_competitors"]) * 10.0,
+                average_confidence=0.9,
+                source_snapshot_ids=tuple(cell_snapshot_ids),
+                existing_store_count=len(cell_store_ids),
+                data_quality_score=0.95,
+                admin_city=str(target_geo.get("city") or ""),
+                admin_district=str(target_geo.get("district") or ""),
+                cell_latitude=float(target_geo.get("latitude") or 0.0),
+                cell_longitude=float(target_geo.get("longitude") or 0.0),
+                prior_opened_store_count=len(cell_store_ids),
+                prior_28d_cell_net_revenue=rev_28d,
+                prior_90d_cell_net_revenue=rev_90d,
+                prior_28d_transaction_count=tx_count_28d,
+                prior_90d_transaction_count=tx_count_90d,
+                prior_90d_transaction_days=tx_days_90d,
+            )
+            hz_result = score_heatzones(
+                [hz_input],
+                prediction_origin_time=spec.as_of,
+                scored_at=spec.as_of,
+            )[0]
+            hz_result_id = hz_result.heat_zone_id
+            heatzone_summary = {
+                "status": "scored",
+                "heat_zone_id": hz_result.heat_zone_id,
+                "h3_index": hz_result.h3_index,
+                "tenant_id": tenant_id,
+                "cell_store_ids": cell_store_ids,
+                "dataset_version": spec.dataset_version,
+                "manifest_version_sha256": manifest_version_sha256,
+                "model_version": hz_result.model_version,
+                "feature_version": hz_result.feature_version,
+                "state": hz_result.state.value,
+                "score": hz_result.score,
+                "confidence": hz_result.confidence,
+                "feature_snapshot_time": hz_result.feature_snapshot_time.isoformat(),
+                "prediction_origin_time": hz_result.prediction_origin_time.isoformat(),
+                "window_28d_start": window_28d_start.isoformat(),
+                "window_90d_start": window_90d_start.isoformat(),
+                "window_end_exclusive": window_end_exclusive.isoformat(),
+                "window_28d_covered_days": covered_28d_days,
+                "window_90d_covered_days": covered_90d_days,
+                "source_snapshot_ids": list(hz_result.source_snapshot_ids),
+                "prior_revenue_measured": True,
+                "prior_28d_cell_net_revenue": rev_28d,
+                "prior_90d_cell_net_revenue": rev_90d,
+                "prior_90d_transaction_days": tx_days_90d,
+                "exclusion_reasons": [],
+                "reasons": list(hz_result.reasons),
+                "warnings": list(hz_result.warnings),
+            }
+        else:
+            hz_reasons = []
+            if not window_28d_complete:
+                hz_reasons.append("MISSING_28D_CALENDAR_DAYS")
+            if not window_90d_complete:
+                hz_reasons.append("MISSING_90D_CALENDAR_DAYS")
+            if tx_days_90d == 0:
+                hz_reasons.append("NO_CELL_OBSERVATIONS_IN_90D_WINDOW")
+            heatzone_summary = {
+                "status": "unknown_unmeasured",
+                "heat_zone_id": None,
+                "h3_index": target_h3_index,
+                "tenant_id": tenant_id,
+                "cell_store_ids": cell_store_ids,
+                "dataset_version": spec.dataset_version,
+                "manifest_version_sha256": manifest_version_sha256,
+                "model_version": None,
+                "feature_version": HEATZONE_FEATURE_VERSION,
+                "state": None,
+                "score": None,
+                "confidence": None,
+                "window_28d_start": window_28d_start.isoformat(),
+                "window_90d_start": window_90d_start.isoformat(),
+                "window_end_exclusive": window_end_exclusive.isoformat(),
+                "window_28d_covered_days": covered_28d_days,
+                "window_90d_covered_days": covered_90d_days,
+                "prior_revenue_measured": False,
+                "prior_28d_cell_net_revenue": (
+                    rev_28d if (window_28d_complete and tx_count_28d > 0) else None
+                ),
+                "prior_90d_cell_net_revenue": None,
+                "prior_90d_transaction_days": None,
+                "source_snapshot_ids": [],
+                "exclusion_reasons": hz_reasons,
+                "reasons": [],
+                "warnings": [],
+            }
 
     items = resolved_format.machine_mix.items
     fee = float(resolved_format.machine_mix.installation_and_delivery_fee)
@@ -5081,8 +5912,39 @@ def build_cross_module_simulated_reconciliation(
 
     candidate_input_dict = netplan_candidate.to_dict()["candidate_input"]
     financial_checks = {
+        "candidate_input_present": candidate_input_dict is not None,
         "economics_vs_netplan_basis_equal": economics_persisted_basis == netplan_basis,
         "netplan_vs_opsboard_basis_equal": netplan_basis == opsboard_basis,
+        "period_unit_monthly": (
+            economics_persisted_basis["period_unit"]
+            == netplan_basis.get("period_unit")
+            == opsboard_basis.get("period_unit")
+            == "month"
+        ),
+        "currency_equal": (
+            economics_persisted_basis["currency"]
+            == netplan_basis.get("currency")
+            == opsboard_basis.get("currency")
+            == "TWD"
+        ),
+        "as_of_equal": (
+            economics_persisted_basis["as_of"]
+            == netplan_basis.get("as_of")
+            == opsboard_basis.get("as_of")
+            == as_of_iso
+        ),
+        "format_version_equal": (
+            persisted_economics.format_version
+            == persisted_economics.assumptions.format_version
+            == persisted_economics.metadata["target_format_snapshot"]["format_version"]
+        ),
+        "outlay_snapshot_equal": math.isclose(
+            float(persisted_economics.metrics.total_initial_cash_outlay),
+            float(persisted_economics.assumptions.total_initial_cash_outlay),
+            rel_tol=0.0,
+            abs_tol=1e-6,
+        ),
+        "economics_document_digest_equal": persisted_economics.digest == reloaded_economics.digest,
         "market_context_sha256_equal": (
             persisted_economics.source_market_context_sha256
             == netplan_candidate.evidence.market_context_sha256
@@ -5163,27 +6025,7 @@ def build_cross_module_simulated_reconciliation(
             "availability": sitescore_doc.assessment.availability.value,
             "decision": sitescore_doc.assessment.decision.value,
         },
-        "heatzone": {
-            "heat_zone_id": hz_result.heat_zone_id,
-            "h3_index": hz_result.h3_index,
-            "tenant_id": tenant_id,
-            "dataset_version": spec.dataset_version,
-            "manifest_version_sha256": manifest_version_sha256,
-            "model_version": hz_result.model_version,
-            "feature_version": hz_result.feature_version,
-            "state": hz_result.state.value,
-            "score": hz_result.score,
-            "confidence": hz_result.confidence,
-            "feature_snapshot_time": hz_result.feature_snapshot_time.isoformat(),
-            "prediction_origin_time": hz_result.prediction_origin_time.isoformat(),
-            "source_snapshot_ids": list(hz_result.source_snapshot_ids),
-            "prior_revenue_measured": prior_revenue_measured,
-            "prior_28d_cell_net_revenue": hz_prior_28d_rev if prior_revenue_measured else None,
-            "prior_90d_cell_net_revenue": hz_prior_90d_rev if prior_revenue_measured else None,
-            "prior_90d_transaction_days": hz_prior_90d_days if prior_revenue_measured else None,
-            "reasons": list(hz_result.reasons),
-            "warnings": list(hz_result.warnings),
-        },
+        "heatzone": heatzone_summary,
         "avm": {
             "model_version": avm_report.model_version,
             "feature_version": avm_report.feature_version,
@@ -5222,7 +6064,7 @@ def build_cross_module_simulated_reconciliation(
             "economics_document_id": persisted_economics.document_id,
             "feasibility_document_id": feasibility_doc.document_id,
             "sitescore_document_id": sitescore_doc.document_id,
-            "heat_zone_id": hz_result.heat_zone_id,
+            "heat_zone_id": hz_result_id,
             "avm_case_id": avm_case.case_id,
             "avm_report_id": avm_report.report_id,
             "netplan_document_id": netplan_doc.document_id,
@@ -5274,6 +6116,7 @@ def main(argv: list[str] | None = None) -> int:
             and rec.get("reconciled")
             and rec.get("replay_verified")
             and cm.get("netplan", {}).get("admission") == "ADMITTED"
+            and cm.get("netplan", {}).get("candidate_input") is not None
             and cm.get("financial_reconciliation", {}).get("reconciled") is True
         )
         return 0 if ok else 1
