@@ -26,11 +26,12 @@ import pytest
 
 from models.model_ready.contracts import MODEL_SPECS, DataBounds
 from models.model_ready.storage import ModelReadyDataError, PostgresModelReadySource
-from modules.learninghub.domain import PointInTimeViolation
+from modules.learninghub.domain import DatasetQualityAdmissionError, PointInTimeViolation
+from modules.learninghub.domain.dataset_snapshot import model_ready_record_from_mapping
 from modules.learninghub.infrastructure import InMemoryLearningHubRepository
 from product_ops.modeling.forecast_training import expand_forecast_horizon_rows
 from product_ops.modeling.install_views import ModelReadyViewInstaller
-from product_ops.modeling.release import prepare_model_rows
+from product_ops.modeling.release import _content_snapshot_id, _snapshot_payload, prepare_model_rows
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.model_ready import (
@@ -920,8 +921,14 @@ def test_postgresql_forecast_24w_vs_180d_counterexample_segment_and_snapshot_ide
                     DurableLearningHubRepository(doc_store),
                     DocumentStoreLineageRecorder(doc_store),
                 )
+                raw_snapshot_rows = [r.mapping for r in prepared]
+                assert all(row["confidence"] is None for row in raw_snapshot_rows)
+                with pytest.raises(DatasetQualityAdmissionError, match="confidence"):
+                    materializer.materialize(raw_snapshot_rows, run_id=run_id)
+                # Idempotency below uses explicit measured-confidence fixture
+                # rows; the canonical view above has no such measurement.
                 mat = materializer.materialize(
-                    [r.mapping for r in prepared],
+                    [{**row, "confidence": 0.8} for row in raw_snapshot_rows],
                     run_id=run_id,
                     require_training_eligible=True,
                     materialized_at=snapshot_as_of,
@@ -1111,11 +1118,11 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
                 assert {row[field] for row in loaded.rows} == {None}
             prepared = prepare_model_rows(spec, loaded)
             materializer = DatasetSnapshotMaterializer(InMemoryLearningHubRepository())
-            snapshot = materializer.materialize(
-                [row.mapping for row in prepared], run_id=f"unknown-{key}",
-            ).snapshot
+            records = [model_ready_record_from_mapping(row.mapping) for row in prepared]
             for field in unknown_fields:
-                assert {getattr(record, field) for record in snapshot.records} == {None}
+                assert {getattr(record, field) for record in records} == {None}
+            with pytest.raises(DatasetQualityAdmissionError, match="missing quality fields"):
+                materializer.materialize(records, run_id=f"unknown-{key}")
             # Explicitly measured fixture scores exercise the same loader's output
             # mapping, not evidence that the official source measured these values.
             for measured in (0.0, 0.25):
@@ -1123,13 +1130,14 @@ def test_postgresql_quality_projection_preserves_unknown_through_loader_and_snap
                     {**row, **{field: measured for field in unknown_fields}} for row in loaded.rows
                 ))
                 measured_prepared = prepare_model_rows(spec, measured_loaded)
+                measured_mappings = [row.mapping for row in measured_prepared]
                 measured_snapshot = materializer.materialize(
-                    [row.mapping for row in measured_prepared],
+                    measured_mappings,
+                    dataset_snapshot_id=_content_snapshot_id(_snapshot_payload(measured_mappings)),
                     run_id=f"measured-{key}-{measured}",
                 ).snapshot
                 for field in unknown_fields:
                     assert {getattr(record, field) for record in measured_snapshot.records} == {measured}
-                assert measured_snapshot.dataset_snapshot_id != snapshot.dataset_snapshot_id
 
 
 def test_classifier_refuses_transactions_without_an_explained_reason() -> None:
@@ -1441,11 +1449,21 @@ def test_readback_cli_full_replay_on_isolated_postgresql(
     The second pass is a full ``--no-resume`` replay of the same batch. It must
     re-project every record and still reproduce the same dataset_snapshot_id with
     one lineage record. If the source content really changed in between, the same
-    command must report a non-idempotent rerun and exit non-zero.
+    command must report a non-idempotent rerun and exit non-zero. Snapshot
+    idempotency uses an explicit confidence fixture, not a canonical measurement;
+    the unmodified PostgreSQL path's missing-quality rejection is tested above.
     """
     import psycopg
 
     readback = _load_readback()
+    real_prepare = readback.prepare_model_rows
+
+    def prepare_with_measured_confidence_fixture(spec, loaded):
+        prepared = real_prepare(spec, loaded)
+        assert all(row.mapping["confidence"] is None for row in prepared)
+        return tuple(replace(row, mapping={**row.mapping, "confidence": 0.8}) for row in prepared)
+
+    monkeypatch.setattr(readback, "prepare_model_rows", prepare_with_measured_confidence_fixture)
     admin_dsn = psycopg.conninfo.make_conninfo(**intake_pg_server.admin_params)
     common = ["--admin-dsn", admin_dsn, "--stores", "2", "--order-days", "120"]
 
