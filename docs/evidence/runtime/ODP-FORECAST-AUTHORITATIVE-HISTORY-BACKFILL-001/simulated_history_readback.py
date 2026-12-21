@@ -1690,6 +1690,7 @@ class _StrictLineageCanonicalStore(MappingLookup):
         self.merchants: dict[str, MerchantIdentity] = {}
         self.places: dict[str, StoreIdentity] = {}
         self.place_geographies: dict[str, dict[str, Any]] = {}
+        self.place_geography_history: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self.devices: dict[str, MachineIdentity] = {}
         self.transactions: dict[uuid.UUID, dict[str, Any]] = {}
         self.raw_loaded: dict[str, list[tuple[str, str]]] = {}
@@ -1819,7 +1820,7 @@ class _StrictLineageCanonicalStore(MappingLookup):
                         proj.brand_id,
                         proj.store_id,
                     )
-                    self.place_geographies[str(proj.store_id)] = {
+                    geography_version = {
                         "tenant_id": str(proj.tenant_id),
                         "store_id": str(proj.store_id),
                         "source_store_id": proj.source_id,
@@ -1831,6 +1832,12 @@ class _StrictLineageCanonicalStore(MappingLookup):
                         "source_snapshot_id": envelope.source_snapshot_id,
                         "valid_from": proj.effective_from.astimezone(UTC).isoformat(),
                     }
+                    self.place_geographies[str(proj.store_id)] = geography_version
+                    history = self.place_geography_history[str(proj.store_id)]
+                    if all(
+                        v["source_snapshot_id"] != envelope.source_snapshot_id for v in history
+                    ):
+                        history.append(dict(geography_version))
                     self._record_lineage(envelope, proj.tenant_id, "core.stores", proj.store_id)
                 elif source_kind is SourceKind.DEVICE:
                     proj = project_device(envelope, self)
@@ -2147,6 +2154,7 @@ class SimulatedBatchCanonicalProof:
     place_per_kind_sha256: str = ""
     place_snapshot_set_checksum: str = ""
     place_geography_proof_sha256: str = ""
+    daily_ledger_sha256: str = ""
 
 
 def _per_kind_lineage_sha256(entries: Sequence[Mapping[str, Any]]) -> str:
@@ -2226,21 +2234,177 @@ def _compute_reconciliation_core_sha256(
     )
 
 
-def _compute_daily_revenue_proof_sha256(
+# The one field list for the canonical daily ledger. ``_build_canonical_daily_ledger``
+# emits exactly these fields, both ledger digests are generated from this list, and the
+# HeatZone / transaction-volume admission reads ledger entries only through
+# ``_daily_ledger_admission_view`` (which reads only these fields).
+CANONICAL_DAILY_LEDGER_FIELDS: tuple[str, ...] = (
+    "daily_net_revenue",
+    "revenue_transaction_count",
+    "source_snapshot_ids",
+    "h3_res_9",
+    "h3_valid_from",
+    "max_event_time",
+    "max_observation_time",
+)
+# Fields recording when the canonical run observed the source. They differ between two
+# real backfills of the same content, so they are bound to that run's canonical readback
+# receipt (``daily_ledger_sha256``) instead of the deterministic manifest version.
+CANONICAL_DAILY_LEDGER_RUN_CLOCK_FIELDS: frozenset[str] = frozenset({"max_observation_time"})
+CANONICAL_DAILY_LEDGER_CONTENT_FIELDS: tuple[str, ...] = tuple(
+    name for name in CANONICAL_DAILY_LEDGER_FIELDS
+    if name not in CANONICAL_DAILY_LEDGER_RUN_CLOCK_FIELDS
+)
+_DAILY_LEDGER_TIME_FIELDS = frozenset({"h3_valid_from", "max_event_time", "max_observation_time"})
+
+
+def _normalize_daily_ledger_field(name: str, value: Any) -> Any:
+    if value is None or value == "":
+        return None
+    try:
+        if name == "daily_net_revenue":
+            return round(float(value), 6)
+        if name == "revenue_transaction_count":
+            if isinstance(value, bool):
+                raise TypeError("bool is not a transaction count")
+            return int(value)
+        if name == "source_snapshot_ids":
+            return aggregate_checksum(sorted(str(s) for s in value))
+        if name in _DAILY_LEDGER_TIME_FIELDS:
+            return _coerce_utc_datetime(value, field_name=name).isoformat()
+        if name == "h3_res_9":
+            return str(value)
+    except (SimulatedDataValidationError, TypeError, ValueError):
+        # Malformed values still change the digest instead of collapsing to None.
+        return f"unparsed:{value!r}"
+    raise AssertionError(f"daily ledger field {name!r} is not in CANONICAL_DAILY_LEDGER_FIELDS")
+
+
+def _daily_ledger_digest(
     daily_ledger: Mapping[tuple[str, date], Mapping[str, Any]],
+    fields: Sequence[str],
 ) -> str:
     entries = [
         [
             store_id,
             day.isoformat(),
-            round(float(entry["daily_net_revenue"]), 6),
-            aggregate_checksum(list(entry["source_snapshot_ids"])),
+            *(_normalize_daily_ledger_field(name, entry.get(name)) for name in fields),
         ]
         for (store_id, day), entry in sorted(
             daily_ledger.items(), key=lambda item: (item[0][0], item[0][1])
         )
     ]
-    return sha256_json(entries)
+    return sha256_json({"fields": list(fields), "entries": entries})
+
+
+def _compute_daily_revenue_proof_sha256(
+    daily_ledger: Mapping[tuple[str, date], Mapping[str, Any]],
+) -> str:
+    """Deterministic content digest bound into the manifest version."""
+    return _daily_ledger_digest(daily_ledger, CANONICAL_DAILY_LEDGER_CONTENT_FIELDS)
+
+
+def _compute_daily_ledger_sha256(
+    daily_ledger: Mapping[tuple[str, date], Mapping[str, Any]],
+) -> str:
+    """Digest of every ledger field, including run-observed clocks (canonical run receipt)."""
+    return _daily_ledger_digest(daily_ledger, CANONICAL_DAILY_LEDGER_FIELDS)
+
+
+def _daily_ledger_admission_view(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """The only ledger read used by HeatZone and transaction-volume admission."""
+    return {name: entry.get(name) for name in CANONICAL_DAILY_LEDGER_FIELDS}
+
+
+def _effective_geography_at(
+    versions: Sequence[Mapping[str, Any]], event_time: datetime
+) -> Mapping[str, Any] | None:
+    """Geography version in effect at ``event_time`` (valid_from <= event_time), as the
+    HeatZone model-ready view selects it per transaction."""
+    effective: Mapping[str, Any] | None = None
+    for version in versions:
+        valid_from = version.get("valid_from")
+        if valid_from in (None, ""):
+            continue
+        if _coerce_utc_datetime(valid_from, field_name="valid_from") <= event_time:
+            effective = version
+        else:
+            break
+    return effective
+
+
+def _build_canonical_daily_ledger(
+    transactions: Iterable[Mapping[str, Any]],
+    geography_history: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> dict[tuple[str, date], dict[str, Any]]:
+    """Aggregate canonical transactions into the daily ledger (one shared builder).
+
+    ``transactions`` carry ``store_id``, ``utc_date``, ``event_time``,
+    ``observation_time``, ``status``, ``currency``, ``net_amount`` and
+    ``source_snapshot_id``. Each revenue transaction is attributed to the H3 cell of the
+    geography version in effect at its own ``event_time``; a day whose revenue spans
+    several versions, or precedes every version, keeps ``h3_res_9=None`` (unattributed,
+    never guessed from the store's latest location).
+    """
+    ordered_history = {
+        str(store_id): sorted(
+            versions,
+            key=lambda v: (
+                _coerce_utc_datetime(v["valid_from"], field_name="valid_from")
+                if v.get("valid_from") not in (None, "")
+                else datetime.min.replace(tzinfo=UTC),
+                str(v.get("source_snapshot_id") or ""),
+            ),
+        )
+        for store_id, versions in geography_history.items()
+    }
+    revenue: dict[tuple[str, date], Decimal] = defaultdict(lambda: Decimal("0"))
+    revenue_count: dict[tuple[str, date], int] = defaultdict(int)
+    snapshots: dict[tuple[str, date], set[str]] = defaultdict(set)
+    max_obs: dict[tuple[str, date], datetime] = {}
+    max_event: dict[tuple[str, date], datetime] = {}
+    cells: dict[tuple[str, date], set[tuple[str | None, str | None]]] = defaultdict(set)
+    for txn in transactions:
+        store_id = str(txn["store_id"])
+        key = (store_id, _coerce_date(txn["utc_date"]))
+        snapshots[key].add(str(txn["source_snapshot_id"]))
+        obs_dt = _coerce_utc_datetime(txn["observation_time"], field_name="observation_time")
+        if key not in max_obs or obs_dt > max_obs[key]:
+            max_obs[key] = obs_dt
+        if txn["status"] != "succeeded" or txn["currency"] != "TWD":
+            continue
+        revenue[key] += Decimal(str(txn["net_amount"]))
+        revenue_count[key] += 1
+        event_dt = _coerce_utc_datetime(txn["event_time"], field_name="event_time")
+        if key not in max_event or event_dt > max_event[key]:
+            max_event[key] = event_dt
+        geo = _effective_geography_at(ordered_history.get(store_id, ()), event_dt)
+        cells[key].add(
+            (
+                str(geo["h3_res_9"]) if geo is not None and geo.get("h3_res_9") else None,
+                _coerce_utc_datetime(geo["valid_from"], field_name="valid_from").isoformat()
+                if geo is not None
+                else None,
+            )
+        )
+    ledger: dict[tuple[str, date], dict[str, Any]] = {}
+    for key, count in sorted(revenue_count.items()):
+        if count <= 0:
+            continue
+        cell = next(iter(cells[key])) if len(cells[key]) == 1 else (None, None)
+        h3_res_9, h3_valid_from = cell if cell[0] is not None else (None, None)
+        entry = {
+            "daily_net_revenue": float(revenue[key]),
+            "revenue_transaction_count": int(count),
+            "source_snapshot_ids": tuple(sorted(snapshots[key])),
+            "h3_res_9": h3_res_9,
+            "h3_valid_from": h3_valid_from,
+            "max_event_time": max_event[key],
+            "max_observation_time": max_obs[key],
+        }
+        assert tuple(entry) == CANONICAL_DAILY_LEDGER_FIELDS
+        ledger[key] = entry
+    return ledger
 
 
 def _settled_utc_dates_for_taipei_order_days(order_days: Sequence[date]) -> frozenset[date]:
@@ -2274,43 +2438,28 @@ def _build_proof_from_strict_store(
     settled_utc_dates: frozenset[date],
 ) -> SimulatedBatchCanonicalProof:
     expected_tenant = str(spec.tenant_id)
-    grouped_rev: dict[tuple[str, date], Decimal] = defaultdict(lambda: Decimal("0"))
-    grouped_rev_count: dict[tuple[str, date], int] = defaultdict(int)
-    grouped_snaps: dict[tuple[str, date], set[str]] = defaultdict(set)
-    grouped_max_obs: dict[tuple[str, date], datetime] = {}
-    grouped_max_event: dict[tuple[str, date], datetime] = {}
-    all_utc_dates: set[date] = set()
-    for txn in store.transactions.values():
-        if str(txn["tenant_id"]) != expected_tenant:
-            continue
-        store_id = str(txn["store_id"])
-        utc_day = date.fromisoformat(str(txn["utc_date"]))
-        all_utc_dates.add(utc_day)
-        key = (store_id, utc_day)
-        grouped_snaps[key].add(str(txn["source_snapshot_id"]))
-        obs_dt = _parse_as_of(txn["observation_time"])
-        prev_obs = grouped_max_obs.get(key)
-        if prev_obs is None or obs_dt > prev_obs:
-            grouped_max_obs[key] = obs_dt
-        if txn["status"] == "succeeded" and txn["currency"] == "TWD":
-            grouped_rev[key] += Decimal(str(txn["net_amount"]))
-            grouped_rev_count[key] += 1
-            event_dt = _parse_as_of(txn["event_time"])
-            prev_event = grouped_max_event.get(key)
-            if prev_event is None or event_dt > prev_event:
-                grouped_max_event[key] = event_dt
-
-    daily_ledger: dict[tuple[str, date], dict[str, Any]] = {}
-    for key, rev_count in sorted(grouped_rev_count.items()):
-        if rev_count <= 0:
-            continue
-        daily_ledger[key] = {
-            "daily_net_revenue": float(grouped_rev[key]),
-            "revenue_transaction_count": int(rev_count),
-            "source_snapshot_ids": tuple(sorted(grouped_snaps[key])),
-            "max_observation_time": grouped_max_obs[key],
-            "max_event_time": grouped_max_event[key],
+    tenant_transactions = [
+        {
+            "store_id": str(txn["store_id"]),
+            "utc_date": txn["utc_date"],
+            "event_time": txn["event_time"],
+            "observation_time": txn["observation_time"],
+            "status": txn["status"],
+            "currency": txn["currency"],
+            "net_amount": txn["net_amount"],
+            "source_snapshot_id": txn["source_snapshot_id"],
         }
+        for txn in store.transactions.values()
+        if str(txn["tenant_id"]) == expected_tenant
+    ]
+    all_utc_dates = {date.fromisoformat(str(txn["utc_date"])) for txn in tenant_transactions}
+    daily_ledger = _build_canonical_daily_ledger(
+        tenant_transactions,
+        {
+            sid: [v for v in versions if str(v.get("tenant_id")) == expected_tenant]
+            for sid, versions in store.place_geography_history.items()
+        },
+    )
     orders_lineage = [
         row
         for row in store.lineage_by_key.values()
@@ -2335,6 +2484,7 @@ def _build_proof_from_strict_store(
         settled_utc_dates=settled_utc_dates,
         order_snapshot_set_checksum=order_snapshot_set_checksum,
         daily_revenue_proof_sha256=_compute_daily_revenue_proof_sha256(daily_ledger),
+        daily_ledger_sha256=_compute_daily_ledger_sha256(daily_ledger),
         daily_ledger=daily_ledger,
         place_geographies=place_geographies,
         orders_per_kind_sha256=_per_kind_lineage_sha256(orders_lineage),
@@ -2640,6 +2790,9 @@ def _reconcile_simulated_dataset_with_snapshots(
             "settled_utc_dates": sorted(d.isoformat() for d in proof.settled_utc_dates),
             "settled_utc_dates_sha256": _compute_settled_utc_dates_sha256(proof.settled_utc_dates),
             "daily_revenue_proof_sha256": proof.daily_revenue_proof_sha256,
+            # Run-bound canonical readback receipt (includes observation clocks); kept out
+            # of reconciliation_core_sha256 so the manifest version stays deterministic.
+            "daily_ledger_sha256": proof.daily_ledger_sha256,
             "place_geography_proof_sha256": proof.place_geography_proof_sha256,
             "place_geography_by_store": {
                 sid: dict(geo) for sid, geo in sorted(proof.place_geographies.items())
@@ -3795,6 +3948,16 @@ def _collect_readback_state(
             """,
             (spec.tenant_id,),
         )
+        geo_history_rows = client.query(
+            """
+            SELECT store_id, h3_res_9, source_snapshot_id::text AS source_snapshot_id,
+                   valid_from
+            FROM data_plane.place_geography
+            WHERE tenant_id = ?
+            ORDER BY store_id, valid_from, observed_at
+            """,
+            (spec.tenant_id,),
+        )
         store_tenants = client.query("SELECT DISTINCT tenant_id FROM core.stores")
         if any(str(row["tenant_id"]) != str(spec.tenant_id) for row in store_tenants):
             raise SimulatedDataValidationError(
@@ -3820,41 +3983,36 @@ def _collect_readback_state(
 
     expected_tenant = str(spec.tenant_id)
     settled_utc_dates = frozenset(row["partition_date"] for row in settled_utc_rows)
-    grouped_rev: dict[tuple[str, date], Decimal] = defaultdict(lambda: Decimal("0"))
-    grouped_rev_count: dict[tuple[str, date], int] = defaultdict(int)
-    grouped_snaps: dict[tuple[str, date], set[str]] = defaultdict(set)
-    grouped_max_obs: dict[tuple[str, date], datetime] = {}
-    grouped_max_event: dict[tuple[str, date], datetime] = {}
     all_utc_dates: set[date] = set()
     order_snapshot_digests: set[str] = set()
     for row in order_lineage_rows:
         order_snapshot_digests.add(f"{row['source_snapshot_id']}:{row['content_sha256']}")
-        utc_day = row["utc_date"]
-        all_utc_dates.add(utc_day)
-        key = (str(row["store_id"]), utc_day)
-        grouped_snaps[key].add(str(row["source_snapshot_id"]))
-        obs_dt = _coerce_utc_datetime(row["observation_time"], field_name="observation_time")
-        prev_obs = grouped_max_obs.get(key)
-        if prev_obs is None or obs_dt > prev_obs:
-            grouped_max_obs[key] = obs_dt
-        if row["transaction_status"] == "succeeded" and row["currency"] == "TWD":
-            grouped_rev[key] += Decimal(str(row["net_amount"]))
-            grouped_rev_count[key] += 1
-            event_dt = _coerce_utc_datetime(row["event_time"], field_name="event_time")
-            prev_event = grouped_max_event.get(key)
-            if prev_event is None or event_dt > prev_event:
-                grouped_max_event[key] = event_dt
-    pg_daily_ledger: dict[tuple[str, date], dict[str, Any]] = {}
-    for key, rev_count in sorted(grouped_rev_count.items()):
-        if rev_count <= 0:
-            continue
-        pg_daily_ledger[key] = {
-            "daily_net_revenue": float(grouped_rev[key]),
-            "revenue_transaction_count": int(rev_count),
-            "source_snapshot_ids": tuple(sorted(grouped_snaps[key])),
-            "max_observation_time": grouped_max_obs[key],
-            "max_event_time": grouped_max_event[key],
-        }
+        all_utc_dates.add(row["utc_date"])
+    geography_history: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in geo_history_rows:
+        geography_history[str(row["store_id"])].append(
+            {
+                "h3_res_9": row["h3_res_9"],
+                "source_snapshot_id": row["source_snapshot_id"],
+                "valid_from": row["valid_from"],
+            }
+        )
+    pg_daily_ledger = _build_canonical_daily_ledger(
+        (
+            {
+                "store_id": row["store_id"],
+                "utc_date": row["utc_date"],
+                "event_time": row["event_time"],
+                "observation_time": row["observation_time"],
+                "status": row["transaction_status"],
+                "currency": row["currency"],
+                "net_amount": row["net_amount"],
+                "source_snapshot_id": row["source_snapshot_id"],
+            }
+            for row in order_lineage_rows
+        ),
+        geography_history,
+    )
     place_snapshot_digests = sorted(
         {f"{row['source_snapshot_id']}:{row['content_sha256']}" for row in place_lineage_rows}
     )
@@ -3881,6 +4039,7 @@ def _collect_readback_state(
         settled_utc_dates=settled_utc_dates,
         order_snapshot_set_checksum=aggregate_checksum(sorted(order_snapshot_digests)),
         daily_revenue_proof_sha256=_compute_daily_revenue_proof_sha256(pg_daily_ledger),
+        daily_ledger_sha256=_compute_daily_ledger_sha256(pg_daily_ledger),
         daily_ledger=pg_daily_ledger,
         place_geographies=place_geographies,
         orders_per_kind_sha256=_per_kind_lineage_sha256(order_lineage_rows),
@@ -4048,6 +4207,14 @@ def _collect_readback_state(
             "max_observation_time": _iso_or_none(canonical_clocks[1]),
             "min_ingested_at": _iso_or_none(canonical_clocks[2]),
             "max_ingested_at": _iso_or_none(canonical_clocks[3]),
+        },
+        # Canonical readback receipt for the daily ledger (every field, including the
+        # observation clocks this run read back from core.transactions).
+        "canonical_daily_ledger": {
+            "fields": list(CANONICAL_DAILY_LEDGER_FIELDS),
+            "entries": len(pg_daily_ledger),
+            "daily_ledger_sha256": canonical_batch_proof.daily_ledger_sha256,
+            "daily_revenue_proof_sha256": canonical_batch_proof.daily_revenue_proof_sha256,
         },
         "run_states": [list(map(str, row)) for row in run_states],
         "views": {
@@ -4496,6 +4663,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             forecast_loaded=loaded_capture.get("loaded"),
             forecast_dataset_snapshot=loaded_capture.get("dataset_snapshot"),
             canonical_batch_proof=loaded_capture.get("canonical_batch_proof"),
+            canonical_daily_ledger_sha256=state["canonical_daily_ledger"]["daily_ledger_sha256"],
             forecast_as_of_time=loaded_capture.get("as_of_time"),
             model_inventories=state["model_inventories"],
         )
@@ -4531,6 +4699,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     forecast_loaded=rerun_loaded_capture.get("loaded"),
                     forecast_dataset_snapshot=rerun_loaded_capture.get("dataset_snapshot"),
                     canonical_batch_proof=rerun_loaded_capture.get("canonical_batch_proof"),
+                    canonical_daily_ledger_sha256=rerun_state["canonical_daily_ledger"]["daily_ledger_sha256"],
                     forecast_as_of_time=rerun_loaded_capture.get("as_of_time"),
                     model_inventories=rerun_state["model_inventories"],
                 )
@@ -4944,8 +5113,17 @@ def _validate_canonical_batch_proof_for_manifest(
     spec: SimulatedDatasetSpec,
     manifest: Mapping[str, Any],
     proof: SimulatedBatchCanonicalProof,
-) -> None:
-    """Verify one canonical batch proof matches manifest orders, place, and content hashes."""
+    *,
+    canonical_daily_ledger_sha256: str | None = None,
+) -> bool:
+    """Verify one canonical batch proof matches manifest orders, place, and content hashes.
+
+    Returns whether the ledger's run-observed clocks are bound to a canonical readback
+    receipt: ``canonical_daily_ledger_sha256`` from the caller's canonical readback, or
+    else the manifest reconciliation run that produced this proof. A receipt that does
+    not match is rejected; no receipt leaves the clocks unverified (callers keep any
+    clock-dependent admission unknown).
+    """
     expected_tenant = str(spec.tenant_id)
     valid_store_ids = {str(entry["store_id"]) for entry in manifest["store_inventory"]}
     per_kind_sha256 = manifest.get("per_kind_sha256") or {}
@@ -4995,6 +5173,19 @@ def _validate_canonical_batch_proof_for_manifest(
             "BATCH_PROOF_CONTENT_MISMATCH",
             "Canonical proof daily_revenue_proof_sha256 does not match daily_ledger content",
         )
+    if proof.daily_ledger_sha256 != _compute_daily_ledger_sha256(proof.daily_ledger):
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_CONTENT_MISMATCH",
+            "Canonical proof daily_ledger_sha256 does not match daily_ledger fields "
+            f"{list(CANONICAL_DAILY_LEDGER_FIELDS)}",
+        )
+    for (sid, day), entry in proof.daily_ledger.items():
+        if tuple(entry) != CANONICAL_DAILY_LEDGER_FIELDS:
+            raise SimulatedDataValidationError(
+                "BATCH_PROOF_CONTENT_MISMATCH",
+                f"Canonical proof daily_ledger entry ({sid}, {day.isoformat()}) fields "
+                f"{list(entry)} != {list(CANONICAL_DAILY_LEDGER_FIELDS)}",
+            )
     if set(proof.place_geographies.keys()) != valid_store_ids:
         raise SimulatedDataValidationError(
             "BATCH_PROOF_PLACE_MANIFEST_MISMATCH",
@@ -5068,6 +5259,20 @@ def _validate_canonical_batch_proof_for_manifest(
             "BATCH_PROOF_PLACE_MANIFEST_MISMATCH",
             "Canonical proof place geography digest does not match manifest reconciliation",
         )
+    expected_ledger_sha = (
+        canonical_daily_ledger_sha256
+        if canonical_daily_ledger_sha256 is not None
+        else rec.get("daily_ledger_sha256")
+    )
+    if not expected_ledger_sha:
+        return False
+    if proof.daily_ledger_sha256 != expected_ledger_sha:
+        raise SimulatedDataValidationError(
+            "BATCH_PROOF_CONTENT_MISMATCH",
+            "Canonical proof daily ledger (clocks, transaction counts, H3 attribution) does "
+            "not match the canonical readback receipt",
+        )
+    return True
 
 
 def _coerce_utc_datetime(value: Any, *, field_name: str) -> datetime:
@@ -5879,6 +6084,7 @@ def build_cross_module_simulated_reconciliation(
     forecast_daily_rows: Sequence[Mapping[str, Any]] | None = None,
     forecast_dataset_snapshot: Any | None = None,
     canonical_batch_proof: SimulatedBatchCanonicalProof | None = None,
+    canonical_daily_ledger_sha256: str | None = None,
     forecast_as_of_time: datetime | None = None,
     historical_correction_policy: HistoricalCorrectionPolicy = (
         HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
@@ -5929,8 +6135,14 @@ def build_cross_module_simulated_reconciliation(
     from shared.auth import Role
 
     _validate_manifest_for_spec(spec, manifest)
+    ledger_clocks_verified = False
     if canonical_batch_proof is not None:
-        _validate_canonical_batch_proof_for_manifest(spec, manifest, canonical_batch_proof)
+        ledger_clocks_verified = _validate_canonical_batch_proof_for_manifest(
+            spec,
+            manifest,
+            canonical_batch_proof,
+            canonical_daily_ledger_sha256=canonical_daily_ledger_sha256,
+        )
     manifest_version_sha256 = str(manifest["manifest_version_sha256"])
     store_inventory = manifest["store_inventory"]
     target_store = store_inventory[0]
@@ -6181,6 +6393,7 @@ def build_cross_module_simulated_reconciliation(
             "h3_index": target_h3_index,
             "tenant_id": tenant_id,
             "cell_store_ids": cell_store_ids,
+            "attributed_store_ids": [],
             "dataset_version": spec.dataset_version,
             "manifest_version_sha256": manifest_version_sha256,
             "model_version": None,
@@ -6214,59 +6427,57 @@ def build_cross_module_simulated_reconciliation(
         verified_settled_dates = canonical_batch_proof.settled_utc_dates & rec_settled_dates
         covered_28d_days = len(expected_28d_days & verified_settled_dates)
         covered_90d_days = len(expected_90d_days & verified_settled_dates)
-        daily_ledger = canonical_batch_proof.daily_ledger
-        cell_store_set = set(cell_store_ids)
+        # Admission reads ledger entries only through the canonical field list. Each day
+        # counts toward the cell of the geography in effect at its transactions'
+        # event_time (h3_res_9 / h3_valid_from), never the store's latest location.
+        window_entries: list[tuple[str, date, dict[str, Any]]] = []
+        unattributed_28d = False
+        unattributed_90d = False
+        for (sid, day), raw_entry in sorted(canonical_batch_proof.daily_ledger.items()):
+            if day not in expected_90d_days:
+                continue
+            entry = _daily_ledger_admission_view(raw_entry)
+            if entry["h3_res_9"] in (None, ""):
+                unattributed_90d = True
+                if day in expected_28d_days:
+                    unattributed_28d = True
+                continue
+            if str(entry["h3_res_9"]) == target_h3_index:
+                window_entries.append((sid, day, entry))
+        attributed_store_ids = sorted({sid for sid, _, _ in window_entries})
         rev_28d = round(
             sum(
                 float(entry["daily_net_revenue"])
-                for (sid, day), entry in daily_ledger.items()
-                if sid in cell_store_set and day in expected_28d_days
+                for _, day, entry in window_entries
+                if day in expected_28d_days
             ),
             6,
         )
-        rev_90d = round(
-            sum(
-                float(entry["daily_net_revenue"])
-                for (sid, day), entry in daily_ledger.items()
-                if sid in cell_store_set and day in expected_90d_days
-            ),
-            6,
-        )
-        tx_days_90d = len(
-            {
-                day
-                for (sid, day) in daily_ledger
-                if sid in cell_store_set and day in expected_90d_days
-            }
-        )
+        rev_90d = round(sum(float(entry["daily_net_revenue"]) for _, _, entry in window_entries), 6)
+        tx_days_90d = len({day for _, day, _ in window_entries})
         tx_count_28d = sum(
             int(entry["revenue_transaction_count"])
-            for (sid, day), entry in daily_ledger.items()
-            if sid in cell_store_set and day in expected_28d_days
+            for _, day, entry in window_entries
+            if day in expected_28d_days
         )
-        tx_count_90d = sum(
-            int(entry["revenue_transaction_count"])
-            for (sid, day), entry in daily_ledger.items()
-            if sid in cell_store_set and day in expected_90d_days
-        )
-        # Verify real source availability clock (source_available_at < feature_cutoff_time)
-        # matching model_ready_views.sql:1314-1322,1515-1520 without rewriting clocks.
+        tx_count_90d = sum(int(entry["revenue_transaction_count"]) for _, _, entry in window_entries)
+        # Real source availability (source_available_at < feature_cutoff_time) per
+        # model_ready_views.sql: greatest(event_time, observation_time, geography.valid_from)
+        # of the geography version in effect at event_time. Clocks are never rewritten.
         geo_clock_missing = False
         geo_late = False
-        store_geo_valid_from: dict[str, datetime] = {}
-        for sid in cell_store_ids:
-            raw_valid_from = place_geographies[sid].get("valid_from")
-            if raw_valid_from in (None, ""):
-                geo_clock_missing = True
-                continue
+        raw_target_valid_from = target_geo.get("valid_from") if target_geo is not None else None
+        if raw_target_valid_from in (None, ""):
+            geo_clock_missing = True
+        else:
             try:
-                valid_from_dt = _coerce_utc_datetime(raw_valid_from, field_name="valid_from")
+                target_valid_from = _coerce_utc_datetime(
+                    raw_target_valid_from, field_name="valid_from"
+                )
             except (SimulatedDataValidationError, TypeError, ValueError):
                 geo_clock_missing = True
-                continue
-            store_geo_valid_from[sid] = valid_from_dt
-            if valid_from_dt >= feature_cutoff_time:
-                geo_late = True
+            else:
+                geo_late = target_valid_from >= feature_cutoff_time
 
         clock_missing_28d = False
         clock_missing_90d = False
@@ -6274,20 +6485,16 @@ def build_cross_module_simulated_reconciliation(
         obs_precedes_event_90d = False
         late_28d = False
         late_90d = False
-        for (sid, day), entry in daily_ledger.items():
-            if sid not in cell_store_set or day not in expected_90d_days:
-                continue
+        for _sid, day, entry in window_entries:
             in_28d = day in expected_28d_days
-            obs_raw = entry.get("max_observation_time")
-            event_raw = entry.get("max_event_time")
-            if obs_raw in (None, "") or event_raw in (None, ""):
-                clock_missing_90d = True
-                if in_28d:
-                    clock_missing_28d = True
-                continue
             try:
-                obs_dt = _coerce_utc_datetime(obs_raw, field_name="max_observation_time")
-                event_dt = _coerce_utc_datetime(event_raw, field_name="max_event_time")
+                obs_dt = _coerce_utc_datetime(
+                    entry["max_observation_time"], field_name="max_observation_time"
+                )
+                event_dt = _coerce_utc_datetime(entry["max_event_time"], field_name="max_event_time")
+                valid_from_dt = _coerce_utc_datetime(
+                    entry["h3_valid_from"], field_name="h3_valid_from"
+                )
             except (SimulatedDataValidationError, TypeError, ValueError):
                 clock_missing_90d = True
                 if in_28d:
@@ -6297,32 +6504,28 @@ def build_cross_module_simulated_reconciliation(
                 obs_precedes_event_90d = True
                 if in_28d:
                     obs_precedes_event_28d = True
-            valid_from_dt = store_geo_valid_from.get(sid)
-            source_available_at = (
-                max(event_dt, obs_dt, valid_from_dt)
-                if valid_from_dt is not None
-                else max(event_dt, obs_dt)
-            )
-            if source_available_at >= feature_cutoff_time:
+            if max(event_dt, obs_dt, valid_from_dt) >= feature_cutoff_time:
                 late_90d = True
                 if in_28d:
                     late_28d = True
 
         window_28d_complete = covered_28d_days == 28
         window_90d_complete = covered_90d_days == 90
-        window_28d_available = not (
+        window_28d_available = ledger_clocks_verified and not (
             geo_clock_missing
             or geo_late
             or clock_missing_28d
             or obs_precedes_event_28d
             or late_28d
+            or unattributed_28d
         )
-        window_90d_available = not (
+        window_90d_available = ledger_clocks_verified and not (
             geo_clock_missing
             or geo_late
             or clock_missing_90d
             or obs_precedes_event_90d
             or late_90d
+            or unattributed_90d
         )
         prior_revenue_measured = (
             window_28d_complete
@@ -6341,9 +6544,8 @@ def build_cross_module_simulated_reconciliation(
                         if place_geographies[sid].get("source_snapshot_id")
                     ),
                     *(
-                        snap
-                        for (sid, day), entry in daily_ledger.items()
-                        if sid in cell_store_set and day in expected_90d_days
+                        str(snap)
+                        for _, _, entry in window_entries
                         for snap in entry["source_snapshot_ids"]
                     ),
                 }
@@ -6387,6 +6589,7 @@ def build_cross_module_simulated_reconciliation(
                 "h3_index": hz_result.h3_index,
                 "tenant_id": tenant_id,
                 "cell_store_ids": cell_store_ids,
+                "attributed_store_ids": attributed_store_ids,
                 "dataset_version": spec.dataset_version,
                 "manifest_version_sha256": manifest_version_sha256,
                 "model_version": hz_result.model_version,
@@ -6420,6 +6623,10 @@ def build_cross_module_simulated_reconciliation(
                 hz_reasons.append("NO_CELL_OBSERVATIONS_IN_90D_WINDOW")
             if geo_clock_missing or clock_missing_90d:
                 hz_reasons.append("AVAILABILITY_CLOCK_MISSING")
+            if not ledger_clocks_verified:
+                hz_reasons.append("AVAILABILITY_CLOCK_UNVERIFIED")
+            if unattributed_90d:
+                hz_reasons.append("H3_ATTRIBUTION_UNRESOLVED")
             if obs_precedes_event_90d:
                 hz_reasons.append("OBSERVATION_PRECEDES_EVENT")
             if geo_late or late_90d:
@@ -6430,6 +6637,7 @@ def build_cross_module_simulated_reconciliation(
                 "h3_index": target_h3_index,
                 "tenant_id": tenant_id,
                 "cell_store_ids": cell_store_ids,
+                "attributed_store_ids": attributed_store_ids,
                 "dataset_version": spec.dataset_version,
                 "manifest_version_sha256": manifest_version_sha256,
                 "model_version": None,

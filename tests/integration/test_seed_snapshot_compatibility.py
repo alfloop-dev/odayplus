@@ -2476,25 +2476,104 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     assert timely_rec_1["heatzone"]["window_28d_covered_days"] == 28
     assert timely_rec_1["heatzone"]["window_90d_covered_days"] == 90
 
-    # Missing availability clock (max_observation_time=None or missing valid_from) MUST stay unknown.
-    missing_obs_ledger = {k: dict(v) for k, v in timely_proof_1.daily_ledger.items()}
+    # Codex round-5 #1: the late 210-day batch keeps manifest, revenue and lineage; only the
+    # observation clocks of the H3-window days are rewritten to each day's max_event_time.
+    # The canonical ledger receipt covers every admission field, so this is rejected whether
+    # or not the proof's own digests are recomputed; late transactions are never scored.
+    def _reseal(proof, ledger):
+        return replace(
+            proof,
+            daily_ledger=ledger,
+            daily_revenue_proof_sha256=readback._compute_daily_revenue_proof_sha256(ledger),
+            daily_ledger_sha256=readback._compute_daily_ledger_sha256(ledger),
+        )
+
+    pos_origin = pos_spec.as_of.date()
+    pos_window = {pos_origin - timedelta(days=91) + timedelta(days=i) for i in range(90)}
+    early_clock_ledger = {k: dict(v) for k, v in pos_proof_1.daily_ledger.items()}
+    rewritten_days = 0
+    for (sid, day), entry in early_clock_ledger.items():
+        if day in pos_window and entry["h3_res_9"] == rec_1["heatzone"]["h3_index"]:
+            entry["max_observation_time"] = entry["max_event_time"]
+            rewritten_days += 1
+    assert rewritten_days > 0
+    for tampered in (
+        replace(pos_proof_1, daily_ledger=early_clock_ledger),
+        _reseal(pos_proof_1, early_clock_ledger),
+    ):
+        with pytest.raises(readback.SimulatedDataValidationError, match="BATCH_PROOF_CONTENT_MISMATCH"):
+            readback.build_cross_module_simulated_reconciliation(
+                spec=pos_spec,
+                manifest=pos_manifest_1,
+                format_spec=format_spec,
+                canonical_batch_proof=tampered,
+                model_inventories=measured_inventories,
+            )
+
+    # Transaction volume only (revenue, lineage and clocks untouched) is also rejected.
+    volume_ledger = {k: dict(v) for k, v in timely_proof_1.daily_ledger.items()}
     in_window_key = next(
         (sid, day)
-        for (sid, day) in missing_obs_ledger
+        for (sid, day) in volume_ledger
         if timely_spec.as_of.date() - timedelta(days=91)
         <= day
         < timely_spec.as_of.date() - timedelta(days=1)
     )
+    volume_ledger[in_window_key]["revenue_transaction_count"] += 1
+    with pytest.raises(readback.SimulatedDataValidationError, match="BATCH_PROOF_CONTENT_MISMATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=timely_spec,
+            manifest=timely_manifest_1,
+            format_spec=format_spec,
+            canonical_batch_proof=_reseal(timely_proof_1, volume_ledger),
+        )
+
+    # Dropping an availability clock is a tamper too, not a silent unknown.
+    missing_obs_ledger = {k: dict(v) for k, v in timely_proof_1.daily_ledger.items()}
     missing_obs_ledger[in_window_key]["max_observation_time"] = None
-    missing_obs_rec = readback.build_cross_module_simulated_reconciliation(
+    for tampered in (
+        replace(timely_proof_1, daily_ledger=missing_obs_ledger),
+        _reseal(timely_proof_1, missing_obs_ledger),
+    ):
+        with pytest.raises(readback.SimulatedDataValidationError, match="BATCH_PROOF_CONTENT_MISMATCH"):
+            readback.build_cross_module_simulated_reconciliation(
+                spec=timely_spec,
+                manifest=timely_manifest_1,
+                format_spec=format_spec,
+                canonical_batch_proof=tampered,
+            )
+
+    # No canonical readback receipt for the clocks: HeatZone stays unknown with a reason
+    # (the receipt is run-bound, outside the deterministic manifest version).
+    unreceipted_manifest = {
+        **timely_manifest_1,
+        "reconciliation": {
+            k: v
+            for k, v in timely_manifest_1["reconciliation"].items()
+            if k != "daily_ledger_sha256"
+        },
+    }
+    unreceipted_rec = readback.build_cross_module_simulated_reconciliation(
         spec=timely_spec,
-        manifest=timely_manifest_1,
+        manifest=unreceipted_manifest,
         format_spec=format_spec,
-        canonical_batch_proof=replace(timely_proof_1, daily_ledger=missing_obs_ledger),
+        canonical_batch_proof=timely_proof_1,
     )
-    assert missing_obs_rec["heatzone"]["status"] == "unknown_unmeasured"
-    assert missing_obs_rec["heatzone"]["score"] is None
-    assert "AVAILABILITY_CLOCK_MISSING" in missing_obs_rec["heatzone"]["exclusion_reasons"]
+    assert unreceipted_rec["heatzone"]["status"] == "unknown_unmeasured"
+    assert unreceipted_rec["heatzone"]["score"] is None
+    assert unreceipted_rec["heatzone"]["prior_90d_cell_net_revenue"] is None
+    assert "AVAILABILITY_CLOCK_UNVERIFIED" in unreceipted_rec["heatzone"]["exclusion_reasons"]
+    # A receipt from another canonical run (explicit readback receipt) is rejected.
+    with pytest.raises(readback.SimulatedDataValidationError, match="BATCH_PROOF_CONTENT_MISMATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=timely_spec,
+            manifest=timely_manifest_1,
+            format_spec=format_spec,
+            canonical_batch_proof=timely_proof_1,
+            canonical_daily_ledger_sha256=timely_proof_2.daily_ledger_sha256
+            if timely_proof_2.daily_ledger_sha256 != timely_proof_1.daily_ledger_sha256
+            else "0" * 64,
+        )
 
     # Missing geography valid_from also keeps HeatZone unknown_unmeasured.
     timely_store_id = str(timely_manifest_1["store_inventory"][0]["store_id"])
@@ -2551,6 +2630,132 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     assert missing_geo_rec["heatzone"]["status"] == "unknown_unmeasured"
     assert missing_geo_rec["heatzone"]["score"] is None
     assert "AVAILABILITY_CLOCK_MISSING" in missing_geo_rec["heatzone"]["exclusion_reasons"]
+
+    # Codex 10:08Z supplement: a store that moves from cell A to cell B inside the window.
+    # Each day is attributed to the geography in effect at its event_time, so cell B never
+    # receives pre-move revenue (the old path summed every day under the latest H3).
+    def _reseal_batch(manifest, proof, ledger, geographies):
+        rev_sha = readback._compute_daily_revenue_proof_sha256(ledger)
+        ledger_sha = readback._compute_daily_ledger_sha256(ledger)
+        geo_sha = readback._compute_place_geography_proof_sha256(geographies)
+        rec = {
+            **manifest["reconciliation"],
+            "daily_revenue_proof_sha256": rev_sha,
+            "daily_ledger_sha256": ledger_sha,
+            "place_geography_by_store": geographies,
+            "place_geography_proof_sha256": geo_sha,
+        }
+        core_sha = readback._compute_reconciliation_core_sha256(
+            first_utc_order_date=rec["first_utc_order_date"],
+            last_utc_order_date=rec["last_utc_order_date"],
+            settled_utc_dates_sha256=rec["settled_utc_dates_sha256"],
+            daily_revenue_proof_sha256=rev_sha,
+            place_geography_proof_sha256=geo_sha,
+            snapshot_set_checksum_by_kind=rec["snapshot_set_checksum_by_kind"],
+            per_kind_sha256=rec["per_kind_sha256"],
+        )
+        version_core = {
+            "schema_version": readback.SIMULATION_SCHEMA_VERSION,
+            "config_sha256": timely_spec.config_sha256(),
+            "generator": {
+                "seed_commit": manifest["generator"]["seed_commit"],
+                "sha256": manifest["generator"]["sha256"],
+            },
+            "operational_content_sha256": manifest["operational_content_sha256"],
+            "scenario_content_sha256": manifest["scenario_content_sha256"],
+            "store_inventory_sha256": readback.sha256_json(manifest["store_inventory"]),
+            "store_population_comparison_sha256": manifest["store_population_comparison_sha256"],
+            "per_kind_sha256": dict(manifest["per_kind_sha256"]),
+            "snapshot_set_checksum_by_kind": dict(manifest["snapshot_set_checksum_by_kind"]),
+            "excluded_future_documents": manifest["excluded_future_documents"],
+            "excluded_future_events": manifest["excluded_future_events"],
+            "reconciliation_core_sha256": core_sha,
+        }
+        return (
+            {
+                **manifest,
+                "reconciliation": rec,
+                "reconciliation_core_sha256": core_sha,
+                "manifest_version_sha256": readback.sha256_json(version_core),
+            },
+            replace(
+                proof,
+                daily_ledger=ledger,
+                daily_revenue_proof_sha256=rev_sha,
+                daily_ledger_sha256=ledger_sha,
+                place_geographies=geographies,
+                place_geography_proof_sha256=geo_sha,
+            ),
+        )
+
+    cell_b = timely_rec_1["heatzone"]["h3_index"]
+    cell_a = "89" + "f" * 13
+    assert cell_a != cell_b
+    timely_origin = timely_spec.as_of.date()
+    timely_window = [timely_origin - timedelta(days=91) + timedelta(days=i) for i in range(90)]
+    move_day = timely_window[45]
+    move_at = datetime.combine(move_day, datetime.min.time(), tzinfo=UTC)
+    moved_ledger = {k: dict(v) for k, v in timely_proof_1.daily_ledger.items()}
+    for (sid, day), entry in moved_ledger.items():
+        if sid != timely_store_id:
+            continue
+        if day < move_day:
+            entry["h3_res_9"] = cell_a
+        else:
+            entry["h3_res_9"] = cell_b
+            entry["h3_valid_from"] = move_at.isoformat()
+    moved_geos = {k: dict(v) for k, v in timely_proof_1.place_geographies.items()}
+    moved_geos[timely_store_id]["valid_from"] = move_at.isoformat()
+    moved_manifest, moved_proof = _reseal_batch(
+        timely_manifest_1, timely_proof_1, moved_ledger, moved_geos
+    )
+    moved_rec = readback.build_cross_module_simulated_reconciliation(
+        spec=timely_spec,
+        manifest=moved_manifest,
+        format_spec=format_spec,
+        canonical_batch_proof=moved_proof,
+    )
+    expected_cell_b_90d = round(
+        sum(
+            float(entry["daily_net_revenue"])
+            for (sid, day), entry in moved_ledger.items()
+            if day in set(timely_window) and entry["h3_res_9"] == cell_b
+        ),
+        6,
+    )
+    latest_location_90d = round(
+        sum(
+            float(entry["daily_net_revenue"])
+            for (sid, day), entry in moved_ledger.items()
+            if day in set(timely_window)
+            and (sid == timely_store_id or entry["h3_res_9"] == cell_b)
+        ),
+        6,
+    )
+    assert expected_cell_b_90d < latest_location_90d
+    assert moved_rec["heatzone"]["status"] == "scored"
+    assert moved_rec["heatzone"]["h3_index"] == cell_b
+    assert moved_rec["heatzone"]["prior_90d_cell_net_revenue"] == expected_cell_b_90d
+    assert timely_store_id in moved_rec["heatzone"]["attributed_store_ids"]
+
+    # A day whose revenue cannot be attributed to one effective geography stays unknown.
+    unresolved_ledger = {k: dict(v) for k, v in moved_ledger.items()}
+    unresolved_key = (timely_store_id, move_day)
+    assert unresolved_key in unresolved_ledger
+    unresolved_ledger[unresolved_key]["h3_res_9"] = None
+    unresolved_ledger[unresolved_key]["h3_valid_from"] = None
+    unresolved_manifest, unresolved_proof = _reseal_batch(
+        timely_manifest_1, timely_proof_1, unresolved_ledger, moved_geos
+    )
+    unresolved_rec = readback.build_cross_module_simulated_reconciliation(
+        spec=timely_spec,
+        manifest=unresolved_manifest,
+        format_spec=format_spec,
+        canonical_batch_proof=unresolved_proof,
+    )
+    assert unresolved_rec["heatzone"]["status"] == "unknown_unmeasured"
+    assert unresolved_rec["heatzone"]["prior_90d_cell_net_revenue"] is None
+    assert "H3_ATTRIBUTION_UNRESOLVED" in unresolved_rec["heatzone"]["exclusion_reasons"]
 
     # Codex2 Finding #5: _capital_asset_format() includes payment equipment (cost 2468, life 2m,
     # residual 617); AVM MUST include the cost (no silent omission) and explicitly report
@@ -2821,11 +3026,7 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     rewritten_ledger[first_key]["daily_net_revenue"] = (
         float(rewritten_ledger[first_key]["daily_net_revenue"]) + 500.0
     )
-    rewritten_proof = replace(
-        pos_proof_1,
-        daily_ledger=rewritten_ledger,
-        daily_revenue_proof_sha256=readback._compute_daily_revenue_proof_sha256(rewritten_ledger),
-    )
+    rewritten_proof = _reseal(pos_proof_1, rewritten_ledger)
     with pytest.raises(
         readback.SimulatedDataValidationError,
         match="MANIFEST_RECONCILIATION_REQUIRED",
@@ -3971,3 +4172,103 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
             canonical_batch_proof=proof,
             forecast_as_of_time=as_of_time,
         )
+
+
+def test_canonical_daily_ledger_digest_covers_every_admission_field_and_event_time_h3() -> None:
+    """One field list drives the ledger, both digests and HeatZone admission reads."""
+    readback = _load_readback_module()
+    fields = readback.CANONICAL_DAILY_LEDGER_FIELDS
+    for required in ("max_observation_time", "max_event_time", "revenue_transaction_count"):
+        assert required in fields
+    assert set(readback.CANONICAL_DAILY_LEDGER_CONTENT_FIELDS) | set(
+        readback.CANONICAL_DAILY_LEDGER_RUN_CLOCK_FIELDS
+    ) == set(fields)
+
+    def _txn(store_id: str, day: date, hour: int, amount: str, *, status: str = "succeeded"):
+        event = datetime.combine(day, datetime.min.time(), tzinfo=UTC) + timedelta(hours=hour)
+        return {
+            "store_id": store_id,
+            "utc_date": day,
+            "event_time": event,
+            "observation_time": event + timedelta(days=19),
+            "status": status,
+            "currency": "TWD",
+            "net_amount": amount,
+            "source_snapshot_id": f"snap-{store_id}-{day.isoformat()}-{hour}",
+        }
+
+    day_1, day_2, day_3 = date(2026, 9, 1), date(2026, 9, 2), date(2026, 9, 3)
+    move_at = datetime(2026, 9, 2, 12, tzinfo=UTC)
+    history = {
+        "s-move": [
+            {"h3_res_9": "cell-b", "valid_from": move_at, "source_snapshot_id": "geo-2"},
+            {
+                "h3_res_9": "cell-a",
+                "valid_from": datetime(2026, 1, 1, tzinfo=UTC),
+                "source_snapshot_id": "geo-1",
+            },
+        ],
+    }
+    ledger = readback._build_canonical_daily_ledger(
+        [
+            _txn("s-move", day_1, 9, "100"),
+            _txn("s-move", day_2, 9, "50"),
+            _txn("s-move", day_2, 15, "70"),
+            _txn("s-move", day_3, 9, "30"),
+            _txn("s-move", day_3, 10, "999", status="failed"),
+            _txn("s-late", day_3, 9, "40"),
+        ],
+        history,
+    )
+    assert all(tuple(entry) == fields for entry in ledger.values())
+    # Pre-move day stays in cell A, post-move day in cell B; the move day mixes both cells.
+    assert ledger[("s-move", day_1)]["h3_res_9"] == "cell-a"
+    assert ledger[("s-move", day_3)]["h3_res_9"] == "cell-b"
+    assert ledger[("s-move", day_3)]["h3_valid_from"] == move_at.isoformat()
+    assert ledger[("s-move", day_3)]["revenue_transaction_count"] == 1
+    assert ledger[("s-move", day_2)]["h3_res_9"] is None
+    assert ledger[("s-move", day_2)]["revenue_transaction_count"] == 2
+    # No geography version in effect at event_time: unattributed, not guessed.
+    assert ledger[("s-late", day_3)]["h3_res_9"] is None
+    # Failed transactions still advance the observation clock but not revenue/volume.
+    assert ledger[("s-move", day_3)]["max_observation_time"] == datetime.combine(
+        day_3, datetime.min.time(), tzinfo=UTC
+    ) + timedelta(hours=10, days=19)
+
+    base_full = readback._compute_daily_ledger_sha256(ledger)
+    base_content = readback._compute_daily_revenue_proof_sha256(ledger)
+    key = ("s-move", day_3)
+    perturbations = {
+        "daily_net_revenue": 31.0,
+        "revenue_transaction_count": 2,
+        "source_snapshot_ids": ("snap-other",),
+        "h3_res_9": "cell-c",
+        "h3_valid_from": (move_at - timedelta(hours=1)).isoformat(),
+        "max_event_time": ledger[key]["max_event_time"] + timedelta(microseconds=1),
+        "max_observation_time": ledger[key]["max_event_time"],
+    }
+    assert set(perturbations) == set(fields)
+    for name, value in perturbations.items():
+        perturbed = {k: dict(v) for k, v in ledger.items()}
+        perturbed[key][name] = value
+        assert readback._daily_ledger_admission_view(perturbed[key])[name] == value
+        assert readback._compute_daily_ledger_sha256(perturbed) != base_full, name
+        content_changed = readback._compute_daily_revenue_proof_sha256(perturbed) != base_content
+        assert content_changed is (name in readback.CANONICAL_DAILY_LEDGER_CONTENT_FIELDS), name
+        missing = {k: dict(v) for k, v in ledger.items()}
+        missing[key][name] = None
+        assert readback._compute_daily_ledger_sha256(missing) != base_full, name
+    # Same content rebuilt from the same transactions is identical (replay idempotent).
+    assert readback._compute_daily_ledger_sha256(
+        readback._build_canonical_daily_ledger(
+            [
+                _txn("s-move", day_1, 9, "100"),
+                _txn("s-move", day_2, 9, "50"),
+                _txn("s-move", day_2, 15, "70"),
+                _txn("s-move", day_3, 9, "30"),
+                _txn("s-move", day_3, 10, "999", status="failed"),
+                _txn("s-late", day_3, 9, "40"),
+            ],
+            history,
+        )
+    ) == base_full
