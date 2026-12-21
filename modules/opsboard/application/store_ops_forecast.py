@@ -6,8 +6,11 @@ Model metadata is recorded execution evidence, not a new artifact verification.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -19,6 +22,13 @@ from modules.forecastops.domain.forecasting import (
     _stable_id,
 )
 from modules.opsboard.application.store_ops import StoreOpsLiveDataUnavailable
+from modules.opsboard.audit.application.evidence_artifact import (
+    EvidenceArtifact,
+    EvidenceArtifactUnavailable,
+    _csv_bytes,
+)
+from modules.opsboard.audit.application.evidence_general_formats import _pdf
+from modules.opsboard.audit.application.report_provenance import classify_report_provenance
 from shared.domain.models import ForecastOutput as CanonicalForecastOutput
 from shared.domain.models import Prediction, PredictionRun
 from shared.infrastructure.persistence.repositories import DurableForecastOpsRepository
@@ -418,3 +428,133 @@ def current_issue_forecast(
                    "versionId": alert.policy_version_id},
     })
     return result
+
+
+def build_forecast_report_document(forecast_envelope: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a canonical JSON document strictly from an already verified forecast read."""
+    if forecast_envelope.get("status") != "recorded" or not isinstance(forecast_envelope.get("data"), dict):
+        raise ValueError("FORECAST_REPORT_UNAVAILABLE")
+    data = forecast_envelope["data"]
+    binding = data.get("modelBinding") if isinstance(data.get("modelBinding"), dict) else {}
+    provenance = classify_report_provenance(
+        source_snapshot_ids=data.get("sourceSnapshotIds") or (),
+        dataset_snapshot_id=binding.get("dataset_snapshot_id"),
+        unrecorded_reason_code="FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
+    )
+    root_cause = data.get("rootCause") if isinstance(data.get("rootCause"), dict) else {}
+    limitations = [
+        "Model stage or execution engine does not establish SIMULATED or external observed data provenance.",
+    ]
+    if root_cause.get("state") != "recorded":
+        limitations.append("Root-cause candidate is unavailable and has not been synthesized.")
+    limitations.append("Realized post-forecast outcome is not included in this recorded prediction report.")
+    return {
+        "schema": "forecastops.issue-report.v1",
+        "issueId": forecast_envelope.get("issueId"),
+        "storeId": forecast_envelope.get("storeId"),
+        "alertId": data["alertId"],
+        "forecastOutputId": data["forecastOutputId"],
+        "predictionRunId": data["predictionRunId"],
+        "forecastVersion": data["forecastVersion"],
+        "targetMetric": data["targetMetric"],
+        "bands": list(data["bands"]),
+        "actualRevenue": data["actualRevenue"],
+        "siteScoreBaselineP50": data["siteScoreBaselineP50"],
+        "siteScoreGapRatio": data["siteScoreGapRatio"],
+        "trajectoryClass": data["trajectoryClass"],
+        "turningPointProbability": data["turningPointProbability"],
+        "predictionOriginTime": data["predictionOriginTime"],
+        "scoredAt": data["scoredAt"],
+        "featureSnapshotTime": data.get("featureSnapshotTime"),
+        "featureVersion": data["featureVersion"],
+        "sourceSnapshotIds": list(data["sourceSnapshotIds"]),
+        "dataQualityScore": data["dataQualityScore"],
+        "dataStalenessDays": data["dataStalenessDays"],
+        "qualityAtRun": data.get("qualityAtRun"),
+        "alertAtRun": data.get("alertAtRun"),
+        "recommendationAtAlert": data.get("recommendationAtAlert"),
+        "rootCause": root_cause,
+        "modelBinding": dict(binding),
+        "policy": dict(data["policy"]),
+        "dataProvenance": provenance,
+        "limitations": limitations,
+    }
+
+
+def render_forecast_report(forecast_envelope: Mapping[str, Any], format: str) -> tuple[EvidenceArtifact, str]:
+    """Render an already verified forecast envelope to JSON, CSV, or PDF without recalculation."""
+    if format not in {"json", "csv", "pdf"}:
+        raise EvidenceArtifactUnavailable("unsupported forecast report format")
+    document = build_forecast_report_document(forecast_envelope)
+    canonical_bytes = json.dumps(
+        document, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    canonical_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
+    if format == "json":
+        return EvidenceArtifact(canonical_bytes, canonical_sha256, "application/json"), canonical_sha256
+    if format == "pdf":
+        provenance = document["dataProvenance"]
+        header = (
+            "Recorded Store Ops Forecast Report (4 / 8 / 12 / 24 weeks)\n"
+            f"Store: {document['storeId']}  Output: {document['forecastOutputId']}  v{document['forecastVersion']}\n"
+            f"Data provenance: business={provenance['businessData']}, external={provenance['externalData']} "
+            f"(basis={provenance['classificationBasis']}).\n"
+            "Model execution mode does not establish SIMULATED or external observed data provenance.\n\n"
+        )
+        text = header + json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+        return _pdf(text), canonical_sha256
+
+    quality = document.get("qualityAtRun") if isinstance(document.get("qualityAtRun"), dict) else {}
+    saved_guard = quality.get("data") if quality.get("state") == "recorded" and isinstance(quality.get("data"), dict) else {}
+    binding = document["modelBinding"]
+    provenance = document["dataProvenance"]
+    root_cause = document["rootCause"] if isinstance(document.get("rootCause"), dict) else {}
+    rows = [
+        {
+            "store_id": document["storeId"],
+            "horizon_weeks": band["horizonWeeks"],
+            "p10": band["p10"],
+            "p50": band["p50"],
+            "p90": band["p90"],
+            "actual_revenue": document["actualRevenue"],
+            "sitescore_baseline_p50": document["siteScoreBaselineP50"],
+            "forecast_output_id": document["forecastOutputId"],
+            "prediction_run_id": document["predictionRunId"],
+            "model_id": binding.get("model_id"),
+            "model_version": binding.get("model_version"),
+            "feature_version": document["featureVersion"],
+            "policy_version_id": document["policy"]["versionId"],
+            "prediction_origin_time": document["predictionOriginTime"],
+            "scored_at": document["scoredAt"],
+            "source_snapshot_ids": ";".join(document["sourceSnapshotIds"]),
+            "trajectory_class": document["trajectoryClass"],
+            "sitescore_gap_ratio": document["siteScoreGapRatio"],
+            "turning_point_probability": document["turningPointProbability"],
+            "data_quality_score": document["dataQualityScore"],
+            "data_staleness_days": document["dataStalenessDays"],
+            "model_name": binding.get("model_name"),
+            "model_stage": binding.get("model_stage"),
+            "model_engine": binding.get("model_engine"),
+            "artifact_sha256": binding.get("artifact_sha256"),
+            "dataset_snapshot_id": binding.get("dataset_snapshot_id"),
+            "feature_schema_version": binding.get("feature_schema_version"),
+            "label_version": binding.get("label_version"),
+            "registry_version": binding.get("registry_version"),
+            "feature_snapshot_time": document.get("featureSnapshotTime"),
+            "quality_guard_state_at_run": quality.get("state", "unavailable"),
+            "quality_evaluated_at": saved_guard.get("evaluatedAt"),
+            "quality_max_staleness_days": saved_guard.get("maxStalenessDays"),
+            "quality_violated_at_run": str(saved_guard["violated"]).lower() if "violated" in saved_guard else None,
+            "quality_on_violation": saved_guard.get("onViolation"),
+            "actual_alert_level_at_run": saved_guard.get("actualAlertLevel"),
+            "threshold_alert_level_at_run": saved_guard.get("thresholdAlertLevel"),
+            "alert_reason_code": saved_guard.get("alertReasonCode"),
+            "data_provenance_business": provenance["businessData"],
+            "data_provenance_external": provenance["externalData"],
+            "data_provenance_basis": provenance["classificationBasis"],
+            "root_cause_state": root_cause.get("state", "unavailable"),
+        }
+        for band in document["bands"]
+    ]
+    data = _csv_bytes(rows)
+    return EvidenceArtifact(data, hashlib.sha256(data).hexdigest(), "text/csv"), canonical_sha256

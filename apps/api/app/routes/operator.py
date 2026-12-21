@@ -138,6 +138,7 @@ def create_operator_router(
     avm_production_executor: Any | None = None,
     avm_depreciation_version_pin: str | None = None,
     avm_rollback_receipt: DepreciationRollbackReceipt | None = None,
+    avm_attachment_provider: Any | None = None,
     netplan_production_executor: Any | None = None,
     netplan_policy_repository: Any | None = None,
     netplan_approval_verifier: Any | None = None,
@@ -359,6 +360,7 @@ def create_operator_router(
             production_executor=avm_production_executor,
             depreciation_version_pin=avm_depreciation_version_pin, rollback_receipt=avm_rollback_receipt,
             force_production=effective_require_live_data or live_data_required(),
+            attachment_provider=avm_attachment_provider,
         )
 
     router.include_router(create_avm_dealroom_router(

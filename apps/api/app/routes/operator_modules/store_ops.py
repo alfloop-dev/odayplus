@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from apps.api.oday_api.runtime_mode import live_data_required
@@ -18,7 +18,11 @@ from modules.opsboard.application.store_ops import (
     StoreOpsService,
 )
 from modules.opsboard.application.store_ops_audit_delivery import StoreOpsAuditDelivery
-from modules.opsboard.application.store_ops_forecast import current_issue_forecast
+from modules.opsboard.application.store_ops_forecast import (
+    current_issue_forecast,
+    render_forecast_report,
+)
+from modules.opsboard.audit.application.evidence_artifact import EvidenceArtifactUnavailable
 from modules.opsboard.application.store_ops_native_summary import native_store_summary
 from modules.opsboard.application.store_ops_scope import ScopedStoreOpsRepository, binding_hash
 from modules.opsboard.domain.r4_dtos import AttachmentUploadRequest
@@ -113,6 +117,8 @@ def create_operator_store_ops_router(
     ) -> Any:
         try:
             if not live_required:
+                if operation == "store_ops.issue_forecast_report":
+                    raise HTTPException(status_code=503, detail="FORECAST_REPORT_UNAVAILABLE")
                 return method(*args, **kwargs)
             principal = getattr(request.state, "operator_principal", None)
             scope = getattr(principal, "scope", None)
@@ -214,6 +220,21 @@ def create_operator_store_ops_router(
                     # Authorize the current record before even looking up a
                     # receipt; scope reduction cannot reveal an old response.
                     scoped_service.get_issue(str(issue_id))
+                report_format = (
+                    kwargs.pop("report_format", "json")
+                    if operation == "store_ops.issue_forecast_report"
+                    else None
+                )
+                expected_output_id = (
+                    kwargs.pop("expected_output_id", None)
+                    if operation == "store_ops.issue_forecast_report"
+                    else None
+                )
+                expected_forecast_version = (
+                    kwargs.pop("expected_forecast_version", None)
+                    if operation == "store_ops.issue_forecast_report"
+                    else None
+                )
                 result = getattr(scoped_service, method.__name__)(*args, **kwargs)
                 if operation == "store_ops.issue":
                     stored_tenant_id = result.get("tenantId")
@@ -227,6 +248,56 @@ def create_operator_store_ops_router(
                         issue=result["issue"], tenant_id=tenant_id,
                         repository=forecastops_repository, engine=engine,
                     )
+                if operation == "store_ops.issue_forecast_report" and isinstance(result, dict):
+                    forecast = current_issue_forecast(
+                        issue=result["issue"], tenant_id=tenant_id,
+                        repository=forecastops_repository, engine=engine,
+                    )
+                    if forecast.get("status") != "recorded":
+                        raise HTTPException(status_code=503, detail="FORECAST_REPORT_UNAVAILABLE")
+                    if (
+                        expected_output_id is not None
+                        and forecast["data"]["forecastOutputId"] != expected_output_id
+                    ) or (
+                        expected_forecast_version is not None
+                        and forecast["data"]["forecastVersion"] != expected_forecast_version
+                    ):
+                        raise HTTPException(status_code=409, detail="FORECAST_REPORT_VERSION_MISMATCH")
+                    try:
+                        artifact, canonical_sha256 = render_forecast_report(
+                            forecast, report_format or "json"
+                        )
+                    except (EvidenceArtifactUnavailable, ImportError, OSError, ValueError) as exc:
+                        raise HTTPException(status_code=503, detail="FORECAST_REPORT_FORMAT_UNAVAILABLE") from exc
+                    audit.record(
+                        AuditEvent(
+                            event_type="operator.store_ops.forecast_report_downloaded.v1",
+                            actor=subject_id,
+                            action="export",
+                            resource=f"operator/store-ops/issues/{issue_id}/forecast/report",
+                            outcome="response_generated",
+                            correlation_id=request.state.correlation_id,
+                            metadata={
+                                "tenant_id": tenant_id,
+                                "issue_id": issue_id,
+                                "store_id": forecast["storeId"],
+                                "forecast_output_id": forecast["data"]["forecastOutputId"],
+                                "forecast_version": forecast["data"]["forecastVersion"],
+                                "format": report_format or "json",
+                                "canonical_json_sha256": canonical_sha256,
+                                "artifact_sha256": artifact.sha256,
+                                "artifact_bytes": len(artifact.content),
+                                "external_acknowledged": False,
+                            },
+                        )
+                    )
+                    result = {
+                        "artifact": artifact,
+                        "canonical_sha256": canonical_sha256,
+                        "store_id": forecast["storeId"],
+                        "forecast_version": forecast["data"]["forecastVersion"],
+                        "format": report_format or "json",
+                    }
                 if isinstance(result, dict) and result.get("idempotentReplay") is True:
                     result.update(scoped_service.snapshot())
                     if issue_id is not None:
@@ -246,7 +317,7 @@ def create_operator_store_ops_router(
                             engine=engine, store_repository=store_repository,
                             machine_repository=machine_repository, as_of=observed_at,
                         )
-                if not audit.recorded:
+                if not audit.recorded and operation != "store_ops.issue_forecast_report":
                     for event in scoped_repository.new_audits:
                         audit.record(
                             AuditEvent(
@@ -366,6 +437,43 @@ def create_operator_store_ops_router(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         result["correlation_id"] = request.state.correlation_id
         return result
+
+    @router.get("/issues/{issue_id}/forecast/report", dependencies=[Depends(read_guard)])
+    def download_issue_forecast_report(
+        issue_id: str,
+        request: Request,
+        format: Literal["json", "csv", "pdf"] = "json",
+        expected_output_id: str | None = None,
+        expected_forecast_version: int | None = None,
+    ) -> Response:
+        import re
+
+        try:
+            result = call_service(
+                request,
+                "store_ops.issue_forecast_report",
+                service.issue_evidence,
+                issue_id,
+                report_format=format,
+                expected_output_id=expected_output_id,
+                expected_forecast_version=expected_forecast_version,
+            )
+        except StoreOpsNotFound as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        artifact = result["artifact"]
+        safe_store = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(result["store_id"]))
+        filename = f"forecast-{safe_store}-v{result['forecast_version']}.{result['format']}"
+        return Response(
+            content=artifact.content,
+            media_type=artifact.media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Content-SHA256": artifact.sha256,
+                "ETag": f'"{artifact.sha256}:{result["canonical_sha256"]}"',
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
+            },
+        )
 
     @router.get("/issues/{issue_id}/attachments", dependencies=[Depends(read_guard)])
     def list_issue_attachments(

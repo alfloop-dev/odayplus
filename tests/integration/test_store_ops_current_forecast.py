@@ -734,3 +734,123 @@ def test_later_policy_handoff_does_not_replace_old_selected_alert_recommendation
     assert "executedBy" not in saved and "approved" not in saved
     assert data["rootCause"]["state"] == "unavailable"
     _assert_read_only(case, before, calls)
+
+
+def test_forecast_report_exports_match_evidence_across_json_csv_and_pdf_with_audit(case):
+    import csv
+    import hashlib
+    import io
+    import json
+
+    from pypdf import PdfReader
+
+    evidence = _read(case)
+    assert evidence.status_code == 200, evidence.text
+    recorded = evidence.json()["forecast"]["data"]
+
+    responses = {}
+    for fmt in ("json", "csv", "pdf"):
+        resp = case.client.get(
+            f"{BASE}/issues/{case.issue_id}/forecast/report",
+            headers=_headers("ops", correlation_id=f"forecast-report-{fmt}"),
+            params={
+                "format": fmt,
+                "expected_output_id": recorded["forecastOutputId"],
+                "expected_forecast_version": recorded["forecastVersion"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        digest = hashlib.sha256(resp.content).hexdigest()
+        assert resp.headers["X-Content-SHA256"] == digest
+        assert resp.headers["ETag"].startswith(f'"{digest}:')
+        assert resp.headers["ETag"].endswith('"')
+        assert resp.headers["Content-Disposition"].endswith(f'.{fmt}"')
+        responses[fmt] = resp
+
+    doc = json.loads(responses["json"].content)
+    assert doc["schema"] == "forecastops.issue-report.v1"
+    assert doc["forecastOutputId"] == recorded["forecastOutputId"]
+    assert doc["forecastVersion"] == recorded["forecastVersion"]
+    assert doc["bands"] == recorded["bands"]
+    assert doc["actualRevenue"] == recorded["actualRevenue"]
+    assert doc["dataProvenance"]["businessData"] == "unknown"
+    assert doc["dataProvenance"]["externalData"] == "unknown"
+    assert doc["dataProvenance"]["reasonCode"] == "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED"
+
+    csv_rows = list(csv.DictReader(io.StringIO(responses["csv"].text)))
+    assert len(csv_rows) == 4
+    for row, band in zip(csv_rows, recorded["bands"], strict=True):
+        assert int(row["horizon_weeks"]) == band["horizonWeeks"]
+        assert float(row["p10"]) == band["p10"]
+        assert float(row["p50"]) == band["p50"]
+        assert float(row["p90"]) == band["p90"]
+        assert row["forecast_output_id"] == recorded["forecastOutputId"]
+        assert row["data_provenance_business"] == "unknown"
+        assert row["data_provenance_external"] == "unknown"
+
+    pdf_text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(responses["pdf"].content)).pages)
+    assert recorded["forecastOutputId"] in pdf_text
+    assert "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED" in pdf_text
+    assert "business=unknown, external=unknown" in pdf_text
+
+    # Transactional download audits recorded for all three formats.
+    dl_events = [
+        e for e in case.audit.list_events()
+        if e.event_type == "operator.store_ops.forecast_report_downloaded.v1"
+    ]
+    assert {e.metadata["format"] for e in dl_events} == {"json", "csv", "pdf"}
+
+
+def test_forecast_report_version_mismatch_scope_denial_and_renderer_unavailable(case, monkeypatch):
+    recorded = _read(case).json()["forecast"]["data"]
+
+    mismatch = case.client.get(
+        f"{BASE}/issues/{case.issue_id}/forecast/report",
+        headers=_headers("ops", correlation_id="forecast-report-mismatch"),
+        params={"format": "json", "expected_forecast_version": recorded["forecastVersion"] + 1},
+    )
+    assert mismatch.status_code == 409
+    assert mismatch.json()["detail"] == "FORECAST_REPORT_VERSION_MISMATCH"
+
+    for actor, expected_status in (
+        ("outside-store", 404),
+        ("outside-brand", 404),
+        ("outside-region", 404),
+        ("outside-module", 403),
+        ("foreign", 503),
+    ):
+        denied = case.client.get(
+            f"{BASE}/issues/{case.issue_id}/forecast/report",
+            headers=_headers(actor, correlation_id=f"forecast-report-{actor}"),
+            params={"format": "json"},
+        )
+        assert denied.status_code == expected_status, denied.text
+        assert recorded["forecastOutputId"] not in denied.text
+        assert recorded["predictionRunId"] not in denied.text
+
+    unsupported = case.client.get(
+        f"{BASE}/issues/{case.issue_id}/forecast/report",
+        headers=_headers("ops", correlation_id="forecast-report-bad-fmt"),
+        params={"format": "html"},
+    )
+    assert unsupported.status_code == 422
+
+    before_audits = len([
+        e for e in case.audit.list_events()
+        if e.event_type == "operator.store_ops.forecast_report_downloaded.v1"
+    ])
+    def boom(*_args, **_kwargs):
+        raise ImportError("missing pdf renderer")
+    monkeypatch.setattr("apps.api.app.routes.operator_modules.store_ops.render_forecast_report", boom)
+    unavailable = case.client.get(
+        f"{BASE}/issues/{case.issue_id}/forecast/report",
+        headers=_headers("ops", correlation_id="forecast-report-boom"),
+        params={"format": "pdf"},
+    )
+    assert unavailable.status_code == 503
+    assert unavailable.json()["detail"] == "FORECAST_REPORT_FORMAT_UNAVAILABLE"
+    after_audits = len([
+        e for e in case.audit.list_events()
+        if e.event_type == "operator.store_ops.forecast_report_downloaded.v1"
+    ])
+    assert after_audits == before_audits

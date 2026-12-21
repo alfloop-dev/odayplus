@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApprovalPanel, AuditMetadata, Badge, Button, Card, Drawer, Form, PageHeader, Table, type TableColumnSpec } from "@oday-plus/ui";
-import { createAVMDealRoomClient, SupersededAVMRead, type Artifact, type Context, type Detail, type Report, type Row, type Receipt, type Operation, type ValuationInput, type ReportFormat } from "./avmDealRoomClient";
+import { createAVMDealRoomClient, SupersededAVMRead, type Artifact, type Attachment, type Context, type Detail, type Report, type Row, type Receipt, type Operation, type ValuationInput, type ReportFormat } from "./avmDealRoomClient";
 
 type Location = { caseId: string | null; selected: string | null; store: string; status: string; confidence: string; pending: boolean; room: boolean; from: string; to: string };
 function location(): Location {
@@ -92,9 +92,10 @@ function CreateCase({ submit, busy }: { submit: (value: ValuationInput) => Promi
   </Form></Card>;
 }
 
-function CaseDetail({ detail, execute, download, busy, receipt }: { detail: Detail; busy: boolean; receipt: Receipt | null;
+function CaseDetail({ detail, execute, download, downloadAttachment, busy, receipt }: { detail: Detail; busy: boolean; receipt: Receipt | null;
   execute: (operation: Operation, reason: string, reserve: number | null) => Promise<Receipt>;
-  download: (artifact: Artifact, format: ReportFormat) => Promise<void> }) {
+  download: (artifact: Artifact, format: ReportFormat) => Promise<void>;
+  downloadAttachment: (attachment: Attachment) => Promise<void> }) {
   const [reserve, setReserve] = useState(""); const [reason, setReason] = useState(""); const [roomOperation, setRoomOperation] = useState<"build" | "export">("build");
   const [workflowReason, setWorkflowReason] = useState(""); const [workflowError, setWorkflowError] = useState("");
   const [roomError, setRoomError] = useState(""); const report = detail.report; const approval = report?.finance_approval;
@@ -136,7 +137,17 @@ function CaseDetail({ detail, execute, download, busy, receipt }: { detail: Deta
     </Card>
     <Card title="DataRoom" type="evidence">
       {!detail.financeVerification.verified && approval ? <p>核准的受信來源尚未取得；未將歷史 actor 字串視為已核可資料室的權威。</p> : null}
-      <p>以下為原生資料室清單與實際估值參照；原始附件檔案尚無提供者，未提供文件下載。</p>
+      {!detail.attachmentProvider.available
+        ? <p>以下為原生資料室清單與實際估值參照；原始附件檔案尚無提供者，未提供文件下載。</p>
+        : <section aria-label="原始附件">
+            <h3>原始附件</h3>
+            {(detail.attachments ?? []).length === 0 ? <p>尚無已上傳的原始附件。</p>
+              : <ol>{(detail.attachments ?? []).map((att) => <li key={`${att.fileId}-v${att.version}`}>
+                  {att.filename} · {att.documentId} · v{att.version} · {att.status} · SHA-256 {att.sha256.slice(0, 12)}…
+                  <Button disabled={busy || !detail.actions.export || att.status !== "available"}
+                    onClick={() => { void downloadAttachment(att); }}>下載原始附件 {att.filename}</Button>
+                </li>)}</ol>}
+          </section>}
       <p>JSON／CSV／PDF 僅呈現同次留存的估值、核准與清單，非完整原始附件包；現金流明細與敏感度情境未提供。來源尚未記錄 SIMULATED／external observed 分類，維持 unknown，不由模型模式推定。</p>
       {detail.dataRoom ? <><p>資料室 {detail.dataRoom.dataroom_id} · 完整度 {detail.dataRoom.completeness * 100}% · {detail.dataRoom.is_complete ? "清單項目已就緒" : "仍有缺件"}</p>
         <dl><dt>Valuation card</dt><dd>{detail.dataRoom.valuation_card.case_id as string}／{detail.dataRoom.valuation_card.store_id as string}</dd>
@@ -237,6 +248,19 @@ export function AVMDealRoomWorkspace() {
     } }
     finally { if (current()) { busyRef.current = false; setBusy(false); } }
   };
+  const downloadAttachment = async (attachment: Attachment) => {
+    if (!detail || latest.current !== query || lease.current.query !== query || busyRef.current) return; const own = lease.current; const id = epoch.current; const current = () => own.active && lease.current === own && epoch.current === id;
+    busyRef.current = true; setBusy(true); setError("");
+    try { const blob = await createAVMDealRoomClient(current).downloadAttachment(detail, attachment); if (!current()) return;
+      const url = URL.createObjectURL(blob);
+      try { const anchor = document.createElement("a"); anchor.href = url; anchor.download = attachment.filename; anchor.click(); }
+      finally { URL.revokeObjectURL(url); }
+    } catch (failure) { if (current()) {
+      if (failure instanceof SupersededAVMRead) { setRows([]); setDetail(null); setContext(null); }
+      setError(failure instanceof Error ? failure.message : "原始附件下載未完成。");
+    } }
+    finally { if (current()) { busyRef.current = false; setBusy(false); } }
+  };
   const visible = scope === query; const filtered = (visible ? rows : []).filter((row) => (!view.store || row.case.store_id === view.store) && (!view.status || row.case.status === view.status)
     && (!view.confidence || row.report?.confidence === view.confidence) && (!view.pending || row.case.status === "REVIEW_REQUIRED") && (!view.room || row.dataRoom !== null)
     && (!view.from || row.case.created_at.slice(0, 10) >= view.from) && (!view.to || row.case.created_at.slice(0, 10) <= view.to));
@@ -272,6 +296,6 @@ export function AVMDealRoomWorkspace() {
         {detail && visible ? <><p>{detail.case.case_id}／{detail.case.store_id} · {detail.case.status}</p><p>Fair P50 {number(detail.report?.fair_price.p50)}；Reserve {number(detail.report?.reserve_price)}；Asking {number(detail.report?.asking_price)}；信心 {detail.report?.confidence ?? "未提供"}</p>
           <a href={`/w/dealroom/cases/${encodeURIComponent(detail.case.case_id)}`}>開啟案件詳情</a></> : <p>{loading ? "正在核對案件…" : "指定案件不存在、無權限或來源尚未取得；未改開第一案。"}</p>}
       </Drawer>
-    </> : detail && visible ? <CaseDetail key={`${detail.context.contextKey}:${detail.case.case_id}`} detail={detail} execute={execute} download={download} busy={busy} receipt={receipt} /> : null}
+    </> : detail && visible ? <CaseDetail key={`${detail.context.contextKey}:${detail.case.case_id}`} detail={detail} execute={execute} download={download} downloadAttachment={downloadAttachment} busy={busy} receipt={receipt} /> : null}
   </main>;
 }

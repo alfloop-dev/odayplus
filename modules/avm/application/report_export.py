@@ -29,8 +29,13 @@ def render_avm_report(content: bytes, format: str) -> EvidenceArtifact:
     if not isinstance(document, dict) or document.get("format") != "avm-dataroom-json-v1":
         raise EvidenceArtifactUnavailable("unsupported retained AVM snapshot")
     if format == "pdf":
+        provenance = document.get("dataProvenance") if isinstance(document.get("dataProvenance"), dict) else {}
+        business_prov = provenance.get("businessData", "unknown")
+        external_prov = provenance.get("externalData", "unknown")
+        basis = provenance.get("classificationBasis", "unrecorded")
         return _pdf("Recorded AVM valuation / DataRoom snapshot\n"
             "Not a complete source-document package. Missing data is not supplied.\n"
+            f"Data provenance: business={business_prov}, external={external_prov} (basis={basis}).\n"
             "Source provenance is unknown unless explicitly recorded; model mode is not data provenance.\n\n"
             + json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False))
 

@@ -123,3 +123,35 @@ it("shows unavailable production report provenance without exposing POC prices o
   expect(screen.queryByText("由 AVM 模型產生 · actual-model")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "核准此決策" })).not.toBeInTheDocument();
 });
+
+it("renders bound original attachments when provider is available and disables revoked or expired downloads", async () => {
+  const data = detail();
+  data.actions.export = true;
+  data.attachmentProvider = { available: true, reasonCode: null };
+  data.attachments = [
+    {
+      fileId: "avm-att-1", documentId: "lease", version: 1, filename: "lease_v1.pdf",
+      contentType: "application/pdf", sizeBytes: 128, sha256: "e".repeat(64),
+      uploadedBy: "actual-finance", uploadedAt: "2026-12-21T00:00:00Z",
+      expiresAt: null, revokedAt: null, revokedBy: null, revokedReason: null, status: "available",
+    },
+    {
+      fileId: "avm-att-2", documentId: "assets", version: 1, filename: "assets_revoked.pdf",
+      contentType: "application/pdf", sizeBytes: 64, sha256: "f".repeat(64),
+      uploadedBy: "actual-finance", uploadedAt: "2026-12-21T00:00:00Z",
+      expiresAt: null, revokedAt: "2026-12-21T01:00:00Z", revokedBy: "actual-finance", revokedReason: "replaced", status: "revoked",
+    },
+    {
+      fileId: "avm-att-3", documentId: "financials", version: 1, filename: "fin_expired.pdf",
+      contentType: "application/pdf", sizeBytes: 32, sha256: "1".repeat(64),
+      uploadedBy: "actual-finance", uploadedAt: "2026-12-21T00:00:00Z",
+      expiresAt: "2026-12-20T00:00:00Z", revokedAt: null, revokedBy: null, revokedReason: null, status: "expired",
+    },
+  ];
+  window.history.replaceState(null, "", "/w/dealroom/cases/actual-case");
+  transport(data);
+  render(<AVMDealRoomWorkspace />);
+  expect(await screen.findByRole("button", { name: "下載原始附件 lease_v1.pdf" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "下載原始附件 assets_revoked.pdf" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "下載原始附件 fin_expired.pdf" })).toBeDisabled();
+});

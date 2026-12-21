@@ -511,3 +511,30 @@ it("masks the saved advice immediately across current workspace owner A-B-A epoc
   expect(screen.getByText(/handoff-owner-a-fresh/)).toBeVisible();
   expect(evidenceReads).toBe(3);
 });
+
+it.each(["json", "csv", "pdf"] as const)("verifies server forecast report %s hash, ETag, version query and auth guard", async (format) => {
+  const { webcrypto } = await import("node:crypto");
+  const { downloadRecordedForecastReport } = await import("../storeOpsForecastClient");
+  vi.stubGlobal("crypto", webcrypto);
+  const bytes = new TextEncoder().encode(format === "json" ? '{"schema":"forecastops.issue-report.v1"}' : "recorded-forecast-bytes");
+  const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
+  const canonical = "b".repeat(64);
+  const media = { json: "application/json", csv: "text/csv", pdf: "application/pdf" }[format];
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(bytes, {
+    headers: { "Content-Type": media, "X-Content-SHA256": digest, "ETag": `"${digest}:${canonical}"` },
+  }));
+  const owner = ownerLease();
+  const data = forecast();
+  const result = await downloadRecordedForecastReport({
+    issueId: ISSUE, storeId: STORE, forecast: data, format,
+    headers: { "X-Operator-Role": "ops-lead" }, guard: owner.capture(() => true), fetcher,
+  });
+  expect(result.sha256).toBe(digest);
+  expect(result.blob.type).toBe(media);
+  expect(result.filename).toBe(`forecast-${STORE}-v${data.forecastVersion}.${format}`);
+  const requestedUrl = String(fetcher.mock.calls[0][0]);
+  expect(requestedUrl).toContain(`/issues/${ISSUE}/forecast/report?`);
+  expect(requestedUrl).toContain(`format=${format}`);
+  expect(requestedUrl).toContain(`expected_output_id=${data.forecastOutputId}`);
+  expect(requestedUrl).toContain(`expected_forecast_version=${data.forecastVersion}`);
+});

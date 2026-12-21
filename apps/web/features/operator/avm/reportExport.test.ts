@@ -50,3 +50,107 @@ it("rejects a late binary response after the authenticated context changes", asy
   });
   await expect(createAVMDealRoomClient(() => true, fetcher).download(detail, artifact, "csv")).rejects.toBeInstanceOf(SupersededAVMRead);
 });
+
+it("verifies original attachment bytes, SHA-256, ETag, and size before returning a blob", async () => {
+  vi.stubGlobal("crypto", webcrypto);
+  const bytes = new TextEncoder().encode("%PDF-1.4 original lease");
+  const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
+  const attachment = {
+    fileId: "avm-att-1",
+    documentId: "lease",
+    version: 2,
+    filename: "lease_v2.pdf",
+    contentType: "application/pdf",
+    sizeBytes: bytes.length,
+    sha256: digest,
+    uploadedBy: "actual-finance",
+    uploadedAt: "2026-12-21T00:00:00Z",
+    expiresAt: null,
+    revokedAt: null,
+    revokedBy: null,
+    revokedReason: null,
+    status: "available" as const,
+  };
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === "/auth/session") return new Response(JSON.stringify({ subject: context.subjectId }));
+    if (url.endsWith("/context")) return new Response(JSON.stringify(context));
+    return new Response(bytes, {
+      headers: {
+        "Content-Type": "application/pdf",
+        "X-Content-SHA256": digest,
+        "ETag": `"${digest}:v2"`,
+      },
+    });
+  });
+  const blob = await createAVMDealRoomClient(() => true, fetcher).downloadAttachment(detail, attachment);
+  expect(blob.size).toBe(bytes.length);
+  expect(blob.type).toBe("application/pdf");
+  expect(fetcher.mock.calls.some(([url]) => String(url).endsWith("/attachments/avm-att-1?version=2"))).toBe(true);
+});
+
+it("rejects attachment download when ETag or SHA-256 does not match", async () => {
+  vi.stubGlobal("crypto", webcrypto);
+  const bytes = new TextEncoder().encode("%PDF-1.4 original lease");
+  const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
+  const attachment = {
+    fileId: "avm-att-1",
+    documentId: "lease",
+    version: 1,
+    filename: "lease.pdf",
+    contentType: "application/pdf",
+    sizeBytes: bytes.length,
+    sha256: digest,
+    uploadedBy: "actual-finance",
+    uploadedAt: "2026-12-21T00:00:00Z",
+    expiresAt: null,
+    revokedAt: null,
+    revokedBy: null,
+    revokedReason: null,
+    status: "available" as const,
+  };
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === "/auth/session") return new Response(JSON.stringify({ subject: context.subjectId }));
+    if (url.endsWith("/context")) return new Response(JSON.stringify(context));
+    return new Response(bytes, {
+      headers: {
+        "Content-Type": "application/pdf",
+        "X-Content-SHA256": digest,
+        "ETag": `"${digest}:v99"`,
+      },
+    });
+  });
+  await expect(createAVMDealRoomClient(() => true, fetcher).downloadAttachment(detail, attachment)).rejects.toThrow("來源格式");
+});
+
+it("rejects late attachment bytes after auth context changes", async () => {
+  vi.stubGlobal("crypto", webcrypto);
+  let actual = context;
+  const bytes = new TextEncoder().encode("%PDF-1.4 original lease");
+  const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
+  const attachment = {
+    fileId: "avm-att-1",
+    documentId: "lease",
+    version: 1,
+    filename: "lease.pdf",
+    contentType: "application/pdf",
+    sizeBytes: bytes.length,
+    sha256: digest,
+    uploadedBy: "actual-finance",
+    uploadedAt: "2026-12-21T00:00:00Z",
+    expiresAt: null,
+    revokedAt: null,
+    revokedBy: null,
+    revokedReason: null,
+    status: "available" as const,
+  };
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === "/auth/session") return new Response(JSON.stringify({ subject: actual.subjectId }));
+    if (url.endsWith("/context")) return new Response(JSON.stringify(actual));
+    actual = { ...context, contextKey: "c".repeat(64) };
+    return new Response(bytes, { headers: { "Content-Type": "application/pdf", "X-Content-SHA256": digest, "ETag": `"${digest}:v1"` } });
+  });
+  await expect(createAVMDealRoomClient(() => true, fetcher).downloadAttachment(detail, attachment)).rejects.toBeInstanceOf(SupersededAVMRead);
+});

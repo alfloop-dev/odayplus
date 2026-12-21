@@ -261,3 +261,53 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
   ])];
   return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }
+
+export type ForecastReportFormat = "json" | "csv" | "pdf";
+
+export async function downloadRecordedForecastReport({
+  issueId, storeId, forecast, format, headers, guard, fetcher = fetch,
+}: {
+  issueId: string; storeId: string; forecast: RecordedForecast; format: ForecastReportFormat;
+  headers: Record<string, string>; guard?: () => Promise<boolean>; fetcher?: typeof fetch;
+}): Promise<{ blob: Blob; filename: string; sha256: string }> {
+  if (!guard || !["json", "csv", "pdf"].includes(format)) {
+    throw new Error("目前登入者未取得已驗證的預測報告匯出權限。");
+  }
+  const current = async () => {
+    try { return await guard(); }
+    catch { return false; }
+  };
+  if (!await current()) throw new Error("登入身分或授權範圍已變更，請重新核對來源。");
+  const query = new URLSearchParams({
+    format,
+    expected_output_id: forecast.forecastOutputId,
+    expected_forecast_version: String(forecast.forecastVersion),
+  });
+  const response = await fetcher(
+    `/api/v1/operator/store-ops/issues/${encodeURIComponent(issueId)}/forecast/report?${query.toString()}`,
+    { method: "GET", cache: "no-store", credentials: "same-origin", headers },
+  );
+  if (!await current()) throw new Error("登入身分或授權範圍已變更，請重新核對來源。");
+  if (!response.ok) throw new Error(`預測報告下載未完成（HTTP ${response.status}）。`);
+  const bytes = await response.arrayBuffer();
+  if (!await current()) throw new Error("登入身分或授權範圍已變更，請重新核對來源。");
+  const sha256 = Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+    v => v.toString(16).padStart(2, "0"),
+  ).join("");
+  if (!await current()) throw new Error("登入身分或授權範圍已變更，請重新核對來源。");
+  const expectedMedia = { json: "application/json", csv: "text/csv", pdf: "application/pdf" }[format];
+  const etag = response.headers.get("ETag") ?? "";
+  if (bytes.byteLength < 1
+    || response.headers.get("X-Content-SHA256") !== sha256
+    || !new RegExp(`^"${sha256}:[a-f0-9]{64}"$`).test(etag)
+    || response.headers.get("Content-Type")?.split(";")[0] !== expectedMedia) {
+    throw new Error("預測報告雜湊或格式無法核對。");
+  }
+  const safeStore = storeId.replace(/[^a-zA-Z0-9_.-]/g, "_");
+  return {
+    blob: new Blob([bytes], { type: expectedMedia }),
+    filename: `forecast-${safeStore}-v${forecast.forecastVersion}.${format}`,
+    sha256,
+  };
+}

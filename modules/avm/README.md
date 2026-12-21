@@ -23,18 +23,35 @@ A newer valuation does not replace an earlier export's report/version.
 - Unsupported formats are rejected. Missing renderer dependencies/fonts or
   unsupported glyphs remain unavailable, not empty successful downloads.
 
-### Explicit limits
+### Original attachments and provenance
 
-DataRoom checklist readiness is reference coverage, not source-file availability.
-Raw attachments remain unavailable: the current document contract has no
-verified file ID/version or expiry/revocation binding. This change creates no
-file storage, export queue, audit registry or calculation path.
+When `ODP_SOURCE_SNAPSHOT_BUCKET` is configured with the existing GCS/object-store
+owner (`SurveyGcsObjectStore` via `VerifiedAVMAttachmentContent`), the dealroom
+supports generation-pinned original attachment upload, revocation, and download
+bound to `fileId`, `version`, `sha256`, optional `expiresAt`, and revocation state:
 
-The retained source does not record SIMULATED versus external-observed
-provenance, so both remain **unknown**, not inferred from model execution mode.
-Cash-flow schedules and sensitivity scenarios are not supplied. Forecast,
-complete SiteScore/valuation reports, original attachments and same-version
-remote acceptance remain W29 work; this slice does not close the whole card.
+- `POST /api/v1/operator/avm/cases/{case_id}/dataroom/attachments`
+- `POST /api/v1/operator/avm/cases/{case_id}/dataroom/attachments/{file_id}/revoke`
+- `GET /api/v1/operator/avm/cases/{case_id}/dataroom/attachments/{file_id}?version=<n>`
+
+Without a configured object-store bucket, `attachmentProvider.available` stays
+`false` (`AVM_SOURCE_DOCUMENT_BYTES_NOT_PROVIDED`) and attachment endpoints fail
+closed with `503 AVM_ATTACHMENT_PROVIDER_UNAVAILABLE` rather than returning empty
+files. No second object store backend, export queue, audit registry, or
+calculation path is created here.
+
+Data provenance (`businessData`, `externalData`) is classified strictly by the
+shared fail-closed classifier (`modules/opsboard/audit/application/report_provenance.py`)
+from explicit recorded metadata or canonical snapshot namespace prefixes
+(`sim-unified-`/`simulated:` vs `live-observed:` vs `emgi:`/`external-observed:`).
+Opaque snapshot IDs remain **unknown** (`AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED`),
+never inferred from model execution mode.
+
+Valuation assumptions (normalized margin, depreciation metadata, and sanitized
+lens evidence) are exported directly from the retained snapshot. Cash-flow
+schedules and sensitivity scenarios remain explicitly marked `unavailable` because
+the underlying valuation contract does not record them. Same-version remote UAT
+remains pending; this slice does not close the entire W29 card.
 
 ### Focused verification
 

@@ -5,8 +5,8 @@ import { DataStatusBadge, Table, type TableColumnSpec } from "@oday-plus/ui";
 import { Button, StatusBadge } from "./components";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import {
-  readCurrentForecast, recordedQualityAtRun, visibleForecastCsv, type ForecastBand, type ForecastReadGuardFactory,
-  type ForecastReadResult, type RecordedForecast,
+  downloadRecordedForecastReport, readCurrentForecast, recordedQualityAtRun, visibleForecastCsv,
+  type ForecastBand, type ForecastReadGuardFactory, type ForecastReadResult, type ForecastReportFormat, type RecordedForecast,
 } from "./storeOpsForecastClient";
 import styles from "./designAligned.module.css";
 
@@ -169,6 +169,33 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
     }
   };
 
+  const exportVerified = async (format: ForecastReportFormat) => {
+    if (!forecast || exporting || context.current !== contextKey) return;
+    const epoch = generation.current;
+    const current = () => epoch === generation.current && context.current === contextKey;
+    const guard = sourceGuard.current;
+    setExportError(false);
+    setExporting(true);
+    let url: string | null = null;
+    try {
+      const report = await downloadRecordedForecastReport({
+        issueId: `ISS-FC-${forecast.alertId}`,
+        storeId,
+        forecast,
+        format,
+        headers: operatorSecurityHeaders(JSON.parse(contextKey)[3] as string),
+        guard: guard ? async () => current() && await guard() : undefined,
+      });
+      if (!current()) return;
+      url = URL.createObjectURL(report.blob);
+      const link = document.createElement("a"); link.href = url; link.download = report.filename; link.click();
+    } catch { if (current()) setExportError(true); }
+    finally {
+      if (url !== null) URL.revokeObjectURL(url);
+      if (current()) setExporting(false);
+    }
+  };
+
   return <div className={styles.forecastChartSection} role="tabpanel" id="store-evidence-panel"
     aria-labelledby="store-evidence-tab-forecastOps" tabIndex={0} data-testid={forecast ? "store-forecast-recorded" : "store-forecast-unavailable"}>
     <h4 id={title}>門市營收預測 · 4／8／12／24 週</h4>
@@ -185,6 +212,11 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
         <Table columns={columns} data={forecast.bands} density="compact" getRowKey={row => String(row.horizonWeeks)}
           summary="四個原始預測週期的 P10／P50／P90（TWD），非每日營收序列" />
         <Button size="sm" disabled={exporting} onClick={() => void exportVisible()}>匯出目前顯示的預測 CSV</Button>
+        {(["json", "csv", "pdf"] as const).map(format => (
+          <Button key={format} size="sm" disabled={exporting} onClick={() => void exportVerified(format)}>
+            下載已驗證報告 {format.toUpperCase()}
+          </Button>
+        ))}
         {exportError ? <p role="alert">匯出未完成，請重試。</p> : null}
         <details>
           <summary>版本與來源</summary>

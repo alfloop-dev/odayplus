@@ -41,3 +41,77 @@ def test_format_rejects_non_snapshot_content(format):
 def test_unknown_format_is_not_an_empty_artifact():
     with pytest.raises(EvidenceArtifactUnavailable):
         render_avm_report(b'{}', "html")
+
+
+def test_shared_report_provenance_classifier_rules():
+    from modules.opsboard.audit.application.report_provenance import classify_report_provenance
+
+    sim = classify_report_provenance(
+        source_snapshot_ids=["sim-unified-v1:store-1", "emgi:moi-rental:2026q1"],
+        unrecorded_reason_code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
+    )
+    assert sim["businessData"] == "SIMULATED"
+    assert sim["externalData"] == "external_observed"
+    assert sim["classificationBasis"] == "canonical_snapshot_namespace"
+    assert sim["reasonCode"] is None
+
+    opaque = classify_report_provenance(
+        source_snapshot_ids=["snap-opaque-1"],
+        unrecorded_reason_code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
+    )
+    assert opaque["businessData"] == "unknown"
+    assert opaque["externalData"] == "unknown"
+    assert opaque["classificationBasis"] == "unrecorded"
+    assert opaque["reasonCode"] == "AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED"
+
+    mixed = classify_report_provenance(
+        source_snapshot_ids=["simulated:pos-1", "live-observed:pos-2"],
+        unrecorded_reason_code="AVM_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
+    )
+    assert mixed["businessData"] == "unknown"
+    assert mixed["reasonCode"] == "SOURCE_DATA_PROVENANCE_AMBIGUOUS"
+
+    partial = classify_report_provenance(
+        source_snapshot_ids=["simulated:pos-1"],
+        unrecorded_reason_code="FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED",
+    )
+    assert partial["businessData"] == "SIMULATED"
+    assert partial["externalData"] == "unknown"
+    assert partial["reasonCode"] == "FORECAST_SOURCE_DATA_PROVENANCE_NOT_RECORDED_PARTIAL"
+
+
+def test_enriched_avm_report_formats_preserve_assumptions_provenance_and_unavailable_sections():
+    document = {
+        "format": "avm-dataroom-json-v1",
+        "report": {"fair_price": {"p10": 100.0, "p50": 150.0, "p90": 200.0}, "valuation_version": 2},
+        "dataProvenance": {
+            "businessData": "SIMULATED",
+            "externalData": "external_observed",
+            "classificationBasis": "canonical_snapshot_namespace",
+            "reasonCode": None,
+            "sourceSnapshotIds": ["sim-unified-v1:1", "emgi:tdx:1"],
+        },
+        "valuationAssumptions": {
+            "normalizedMargin": {"normalized_gm": 55.0},
+            "depreciationVersion": "avm-depreciation-not-applicable-v1",
+            "depreciationApplied": False,
+            "lensAssumptions": [],
+        },
+        "cashFlowSchedule": {"status": "unavailable", "reasonCode": "AVM_CASH_FLOW_SCHEDULE_NOT_RECORDED", "periods": []},
+        "sensitivityAnalysis": {"status": "unavailable", "reasonCode": "AVM_SENSITIVITY_SCENARIOS_NOT_RECORDED", "scenarios": []},
+        "attachments": [],
+        "sourceDocumentBytesIncluded": False,
+    }
+    raw = json.dumps(document, ensure_ascii=False).encode()
+    csv_artifact = render_avm_report(raw, "csv")
+    pdf_artifact = render_avm_report(raw, "pdf")
+    values = {row["field"]: json.loads(row["value"]) for row in csv.DictReader(io.StringIO(csv_artifact.content.decode()))}
+    assert values["dataProvenance.businessData"] == "SIMULATED"
+    assert values["dataProvenance.externalData"] == "external_observed"
+    assert values["valuationAssumptions.normalizedMargin.normalized_gm"] == 55.0
+    assert values["cashFlowSchedule.status"] == "unavailable"
+    assert values["sensitivityAnalysis.status"] == "unavailable"
+    pdf_text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf_artifact.content)).pages)
+    assert "business=SIMULATED, external=external_observed" in pdf_text
+    assert "AVM_CASH_FLOW_SCHEDULE_NOT_RECORDED" in pdf_text
+    assert "AVM_SENSITIVITY_SCENARIOS_NOT_RECORDED" in pdf_text
