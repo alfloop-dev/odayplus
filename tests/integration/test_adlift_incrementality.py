@@ -3769,7 +3769,7 @@ def test_partial_control_coverage_reports_the_estimated_cohort_and_never_claims_
     assert report.evidence_level is EvidenceLevel.L2_MATCHED_DESCRIPTIVE
     assert report.causal_claim_allowed is False
     assert report.recommendation is Recommendation.INCONCLUSIVE
-    assert report.label_registry_entry["can_claim_causal"] is False
+    assert report.label_registry_entry["causal_claim_allowed"] is False
 
     full = run_incrementality(_campaign(_flat_observations(treatment_pre=1_000, treatment_post=1_300,
         control_pre=1_000, control_post=1_100)), generated_at=GENERATED_AT)

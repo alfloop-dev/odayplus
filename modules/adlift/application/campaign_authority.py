@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from math import isfinite
 from typing import Any
 from uuid import UUID
@@ -921,6 +921,29 @@ class AdLiftCampaignBudgetAuthority:
         def _date_of(value: date | datetime) -> date:
             return value.date() if hasattr(value, "date") else value
 
+        def _utc(value: datetime) -> datetime:
+            return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+        # Matching may only read what was on record when the pre-period closed.
+        cutoff = datetime.combine(actual.pre_period_end + timedelta(days=1), time.min, tzinfo=UTC)
+        never = datetime.max.replace(tzinfo=UTC)
+
+        def _case_window(iv: Any, status: InterventionStatus, as_of: datetime):
+            """The window a case in ``status`` occupied, from facts on record by ``as_of``."""
+            if status in {InterventionStatus.INELIGIBLE, InterventionStatus.REJECTED}:
+                return None
+            exposure = iv.exposure_period()
+            if (exposure is not None and iv.execution is not None
+                    and _utc(iv.execution.executed_at) < as_of):
+                start, end = exposure
+                if status not in {InterventionStatus.STOPPED, InterventionStatus.ROLLED_BACK}:
+                    # A stop recorded after as_of was not yet known then.
+                    end = max(iv.planned_end, iv.observation_window.outcome_window_end)
+                return start, end
+            if status in active_planned_statuses:
+                return iv.planned_start, iv.planned_end
+            return None
+
         composed: list[StoreContext] = []
         for store_id in store_ids:
             store = self.campaigns.store_repository.get_store(store_id)
@@ -939,14 +962,31 @@ class AdLiftCampaignBudgetAuthority:
             for iv in self.interventions.list_by_store(store_id):
                 if store_id in treatment_set and (store_id, iv.intervention_id) in own_set:
                     continue
-                if iv.status in {InterventionStatus.INELIGIBLE, InterventionStatus.REJECTED}:
-                    continue
-                exposure = iv.exposure_period()
-                if exposure is not None:
-                    iv_start, iv_end = exposure
-                elif iv.status in active_planned_statuses:
-                    iv_start, iv_end = iv.planned_start, iv.planned_end
-                else:
+                # The status provable at the cutoff is replayed from the case
+                # history; a case without transitions has held its status since
+                # creation. Its window is knowable from that transition's time.
+                # Whatever changed later (approval, start, stop) is known only
+                # from then on, so it reaches contamination and never matching.
+                history = sorted(iv.history, key=lambda t: _utc(t.at))
+                before = [t for t in history if _utc(t.at) < cutoff]
+                after = [t for t in history if _utc(t.at) >= cutoff]
+                windows: list[tuple[Any, Any, datetime]] = []
+                at_cutoff = None
+                if _utc(iv.created_at) < cutoff:
+                    if before:
+                        status_then, known_then = before[-1].to_status, before[-1].at
+                    elif history:
+                        status_then, known_then = history[0].from_status, iv.created_at
+                    else:
+                        status_then, known_then = iv.status, iv.created_at
+                    at_cutoff = _case_window(iv, status_then, cutoff)
+                    if at_cutoff is not None:
+                        windows.append((*at_cutoff, known_then))
+                current = _case_window(iv, iv.status, never)
+                if current is not None and current != at_cutoff:
+                    known_now = after[0].at if after else iv.created_at
+                    windows.append((*current, max(_utc(known_now), cutoff)))
+                if not windows:
                     continue
                 if iv.kind in promotion_kinds:
                     ev_type = "promotion"
@@ -959,15 +999,16 @@ class AdLiftCampaignBudgetAuthority:
                         if any(tok in blob for tok in ("construction", "road", "renovation"))
                         else "downtime"
                     )
-                canonical_events.append(
+                canonical_events.extend(
                     StoreContextEvent(
                         event_type=ev_type,
                         start_date=_date_of(iv_start),
                         end_date=_date_of(iv_end),
-                        known_at=iv.created_at,
+                        known_at=known_at,
                         source="canonical:interventions",
                         event_id=iv.intervention_id,
                     )
+                    for iv_start, iv_end, known_at in windows
                 )
                 if iv.outcome is not None:
                     for conf in iv.outcome.confounders:
@@ -1019,9 +1060,10 @@ class AdLiftCampaignBudgetAuthority:
                 and _date_of(master.context_as_of) <= actual.pre_period_end
             )
             for requested in req_by_store.get(store_id, []):
-                if requested.event_status == "clean" and not requested.source_snapshot_ids:
+                if requested.event_status == "clean" and not requested.has_source_lineage:
                     # Same lineage rule as the observations: an unsourced claim
-                    # of a clean window leaves its coverage unknown.
+                    # ([null], blank or unparseable sources included, which the
+                    # domain rejects before conversion) leaves coverage unknown.
                     requested = replace(requested, event_status="unknown")
                 if master_known:
                     requested = replace(

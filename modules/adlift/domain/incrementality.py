@@ -239,7 +239,13 @@ class StoreContext:
             event_status=raw_status.strip().lower() if raw_status is not None else None,
             events=events,
             context_as_of=_parse_datetime_or_date(data.get("context_as_of")),
-            source_snapshot_ids=tuple(str(v) for v in data.get("source_snapshot_ids", ())),
+            source_snapshot_ids=_source_snapshot_lineage(data.get("source_snapshot_ids")),
+        )
+
+    @property
+    def has_source_lineage(self) -> bool:
+        return bool(self.source_snapshot_ids) and all(
+            isinstance(snapshot, str) and snapshot.strip() for snapshot in self.source_snapshot_ids
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -431,6 +437,7 @@ CONTEXTUAL_MATCHED_CONTROL_FIELDS = (
 )
 CONTEXTUAL_MATCHING_REPORT_FIELDS = (
     "context_sources",
+    "estimation_scope",
     "matching_mode",
     "matching_window",
     "effective_control_count",
@@ -721,9 +728,13 @@ class IncrementalityReport:
     # The dated, sourced context statements and event identities the clean,
     # excluded and contaminated verdicts were read from.
     context_sources: tuple[StoreContext, ...] | None = ()
+    # The treatment stores the effect, its diagnostics and its spend denominator
+    # actually describe, and the ones left without a usable control.
+    estimation_scope: dict[str, Any] | None = None
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        self.__dict__.setdefault("estimation_scope", None)
         if "matching_mode" not in state:
             self.__dict__.update(dict.fromkeys(CONTEXTUAL_MATCHING_REPORT_FIELDS))
             self.__dict__["uncertainty_reasons"] = (MATCHING_DIAGNOSTICS_UNAVAILABLE,)
@@ -843,6 +854,9 @@ class IncrementalityReport:
                 if self.context_sources is None
                 else [context.to_dict() for context in self.context_sources]
             ),
+            "estimation_scope": (
+                None if self.estimation_scope is None else dict(self.estimation_scope)
+            ),
             "report_card": self.to_report_card(),
         }
 
@@ -875,7 +889,7 @@ def _pit_knowable_context(
     """
     result: dict[str, list[StoreContext]] = defaultdict(list)
     missing_as_of_stores: set[str] = set()
-    for ctx in sorted(campaign.store_contexts, key=lambda c: c.store_id):
+    for ctx in sorted(campaign.store_contexts, key=_context_order_key):
         if ctx.context_as_of is None:
             missing_as_of_stores.add(ctx.store_id)
             continue
@@ -890,7 +904,7 @@ def _context_sources(campaign: AdCampaign, store_ids: Iterable[str]) -> tuple[St
     selected = set(store_ids)
     return tuple(sorted(
         (context for context in campaign.store_contexts if context.store_id in selected),
-        key=lambda context: (context.store_id, repr(context.to_dict())),
+        key=_context_order_key,
     ))
 
 
@@ -932,10 +946,7 @@ def _build_pre_treatment_profile(
     metric_prices = [m.avg_price for m in pre_metrics if m.avg_price is not None]
     metric_tiers = [m.price_tier for m in pre_metrics if m.price_tier]
 
-    ordered_contexts = sorted(
-        contexts,
-        key=lambda c: _as_date(c.context_as_of) if c.context_as_of is not None else date.min,
-    )
+    ordered_contexts = sorted(contexts, key=_context_order_key)
     store_type = next((c.store_type for c in reversed(ordered_contexts) if c.store_type is not None), None) or (
         metric_types[-1] if metric_types else None
     )
@@ -965,8 +976,10 @@ def _build_pre_treatment_profile(
 
     for context in ordered_contexts:
         if context.event_status == "clean":
-            # Attested before the pre-period began, it covers none of the window.
-            if _as_date(context.context_as_of) >= campaign.pre_period_start:
+            # A clean statement speaks for the days up to its date. Only one made
+            # at the end of the matching window covers all of it; an earlier one
+            # (say, the first day) leaves the remaining days unknown.
+            if _as_date(context.context_as_of) >= campaign.pre_period_end:
                 context_reports_clean = True
         elif context.event_status == "unknown":
             unknown_event = True
@@ -1722,11 +1735,36 @@ def run_incrementality(
         raise AdLiftProductionExecutionError("production AdLift could not create matched controls")
     control_store_ids = tuple(match.control_store_id for match in evaluable_matches)
     treatment_store_ids = campaign.treatment_store_ids
+    # The effect is estimated only for treatment stores with a usable pair, so
+    # its diagnostics, contamination checks and spend denominator read that same
+    # cohort. Without any pair the before/after read covers every store (L1).
+    matched_treatments = {match.treatment_store_id for match in evaluable_matches}
+    cohort = (
+        tuple(sid for sid in dict.fromkeys(treatment_store_ids) if sid in matched_treatments)
+        if evaluable_matches
+        else tuple(dict.fromkeys(treatment_store_ids))
+    )
+    uncovered = tuple(sid for sid in dict.fromkeys(treatment_store_ids) if sid not in cohort)
+    if uncovered:
+        estimated_ad_spend = round(sum(
+            metric.ad_spend
+            for metric in _period_metrics(campaign, by_store, cohort, "campaign")
+        ), 2)
+        spend_basis = "cohort_observed_panel_spend"
+    else:
+        estimated_ad_spend = campaign.ad_spend
+        spend_basis = "campaign_ad_spend"
+    estimation_scope = {
+        "estimated_treatment_store_ids": list(cohort),
+        "uncovered_treatment_store_ids": list(uncovered),
+        "estimated_ad_spend": estimated_ad_spend,
+        "spend_basis": spend_basis,
+    }
 
     pre_trend = evaluate_pre_trend(
         campaign,
         by_store=by_store,
-        treatment_store_ids=treatment_store_ids,
+        treatment_store_ids=cohort,
         control_store_ids=control_store_ids,
         threshold=pre_trend_threshold,
     )
@@ -1739,14 +1777,15 @@ def run_incrementality(
         detect_contamination(
             campaign,
             by_store=by_store,
-            treatment_store_ids=treatment_store_ids,
+            treatment_store_ids=cohort,
             control_store_ids=control_store_ids,
         )
     )
     # Pre-treatment flags cap the claim exactly like campaign-window overlap does.
     flags_by_store = {(f.role, f.store_id): set(f.intervention_ids) for f in contamination}
     for store_id, flags in matching.treatment_flags.items():
-        flags_by_store.setdefault(("treatment", store_id), set()).update(flags)
+        if store_id in cohort:
+            flags_by_store.setdefault(("treatment", store_id), set()).update(flags)
     for match in evaluable_matches:
         if match.uncertainty_reasons:
             flags_by_store.setdefault(("control", match.control_store_id), set()).update(
@@ -1754,7 +1793,7 @@ def run_incrementality(
             )
     contamination = [
         ContaminationFinding(store_id=store_id, role=role, intervention_ids=tuple(sorted(flags)))
-        for role, store_ids in (("treatment", treatment_store_ids), ("control", control_store_ids))
+        for role, store_ids in (("treatment", cohort), ("control", control_store_ids))
         for store_id in dict.fromkeys(store_ids)
         if (flags := flags_by_store.get((role, store_id)))
     ]
@@ -1764,7 +1803,7 @@ def run_incrementality(
             campaign,
             by_store=by_store,
             matches=evaluable_matches,
-            treatment_store_ids=treatment_store_ids,
+            treatment_store_ids=cohort,
         )
     except Exception as exc:
         if require_statsmodels:
@@ -1777,20 +1816,23 @@ def run_incrementality(
             "production AdLift did not execute the statsmodels DiD contract"
         )
     iromi = (
-        round(estimate.incremental_gross_margin / campaign.ad_spend, 4)
-        if campaign.ad_spend > 0
+        round(estimate.incremental_gross_margin / estimated_ad_spend, 4)
+        if estimated_ad_spend > 0
         else 0.0
     )
 
     has_treatment_data = any(
         _in_period(by_store.get(store_id, []), campaign, period="campaign")
-        for store_id in treatment_store_ids
+        for store_id in cohort
     )
     uncertainty_reasons = {
         reason
         for match in evaluable_matches
         for reason in match.uncertainty_reasons
     } | missing_obs_reasons
+    if uncovered:
+        # A pair for part of the campaign does not support a claim about all of it.
+        uncertainty_reasons.add("partial_treatment_coverage")
     for finding in contamination:
         if "unknown_event_context" in finding.intervention_ids:
             uncertainty_reasons.add("unknown_event_context")
@@ -1900,6 +1942,7 @@ def run_incrementality(
         placebo_test=placebo_test,
         uncertainty_reasons=tuple(sorted(uncertainty_reasons)),
         context_sources=context_sources,
+        estimation_scope=estimation_scope,
         store_results=tuple(
             _store_incrementality_result(
                 campaign,
@@ -2322,6 +2365,39 @@ def _smd(treatment_values: Sequence[float], control_values: Sequence[float]) -> 
 
 def _as_date(value: date | datetime) -> date:
     return value.date() if isinstance(value, datetime) else value
+
+
+def _source_snapshot_lineage(raw: Any) -> tuple[str, ...]:
+    """Snapshot identities from a raw payload, checked before any conversion.
+
+    Only a list of non-blank strings names a source. ``[null]``, blanks, a bare
+    string (which would iterate into characters) or nested objects name none,
+    and one bad entry voids the whole claim rather than being dropped from it.
+    """
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return ()
+    if any(not isinstance(item, str) or not item.strip() for item in raw):
+        return ()
+    return tuple(raw)
+
+
+def _as_utc_instant(value: date | datetime | None) -> datetime:
+    """A total order for date and datetime statements; a bare date is its day start."""
+    if value is None:
+        return datetime.min.replace(tzinfo=UTC)
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    return datetime.combine(value, time.min, tzinfo=UTC)
+
+
+def _context_order_key(context: StoreContext) -> tuple[Any, ...]:
+    """Full statement time, then a unique content key: never the array position."""
+    return (
+        context.store_id,
+        _as_utc_instant(context.context_as_of),
+        context.source_snapshot_ids,
+        repr(context.to_dict()),
+    )
 
 
 def _parse_datetime_or_date(value: Any) -> date | datetime | None:
