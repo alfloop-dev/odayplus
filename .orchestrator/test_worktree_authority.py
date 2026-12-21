@@ -2798,11 +2798,31 @@ class SparseDriftRebuildTests(unittest.TestCase):
             mock.patch.object(supervisor, "materialize_worker_context_files", return_value=[]),
             mock.patch.object(supervisor, "write_activity_log", side_effect=lambda _c, event: self.logs.append(event)),
         ):
+            before, state_before = self._footprint(task_id), json.dumps(self.state, sort_keys=True)
             asked = worker_workspace.worker_workspace_lease_refusal(config, self.state, request, target_agent="Claude")
+            # Asking moves, removes and records nothing, whatever the answer.
+            self.assertEqual(self._footprint(task_id), before)
+            self.assertEqual(json.dumps(self.state, sort_keys=True), state_before)
             ok, message = supervisor.prepare_worker_workspace(
                 config, self.state, request, queue_event_id="event", target_agent="Claude", base_cache={}
             )
         return asked, ok, message
+
+    def _footprint(self, task_id: str) -> tuple:
+        """Registrations, refs and the task checkout's metadata and sparse rules, as bytes."""
+        records = self._out(self.checkout, "worktree", "list", "--porcelain")
+        refs = self._out(self.checkout, "for-each-ref")
+        worktree = Path(self.tmp.name) / "worktrees" / "pantheon" / task_id.lower()
+        if not (worktree / ".git").exists():
+            return records, refs, None
+        git_dir = Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-dir"))
+        files = sorted(
+            (str(path.relative_to(git_dir)), path.read_bytes())
+            for path in git_dir.rglob("*")
+            if path.is_file() and not path.is_symlink()
+        )
+        on_disk = sorted(str(path.relative_to(worktree)) for path in worktree.rglob("*"))
+        return records, refs, files, on_disk
 
     def _sparse_file(self, worktree: Path) -> Path:
         return Path(self._out(worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout"))
