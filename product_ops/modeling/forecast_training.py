@@ -68,9 +68,23 @@ class ForecastHorizonExpansionResult:
     excluded_samples: tuple[ExcludedForecastHorizonSample, ...]
     policy: HistoricalCorrectionPolicy
 
+    def training_rejection_reason(self) -> str | None:
+        """Why these samples cannot train, or ``None`` when admitted rows exist."""
+        if self.rows:
+            return None
+        if any(
+            sample.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON
+            for sample in self.excluded_samples
+        ):
+            return "horizon label maturity cannot precede prediction origin"
+        if self.excluded_samples:
+            return "horizon label maturity cannot exceed declared horizon observation window"
+        return "daily forecast rows do not contain a complete canonical horizon window"
+
     def summary(self) -> dict[str, Any]:
         return {
             "policy": self.policy.value,
+            "training_rejection_reason": self.training_rejection_reason(),
             "admitted_count": len(self.rows),
             "excluded_count": len(self.excluded_samples),
             "exclusion_reason_counts": dict(
@@ -212,29 +226,35 @@ def expand_forecast_horizon_samples(
                         )
                 else:
                     causal_max_maturity = max([origin_label_maturity, *loaded_prior_maturities])
+                correction_explains_origin = (
+                    policy is HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
+                    and label_maturity_time >= horizon_calendar_end
+                    and feature_snapshot_time <= causal_max_maturity
+                )
                 if label_maturity_time <= prediction_origin_time:
-                    if (
-                        label_maturity_time < horizon_calendar_end
-                        or policy is HistoricalCorrectionPolicy.FAIL_BATCH
-                        or feature_snapshot_time > causal_max_maturity
-                    ):
-                        raise ForecastHorizonContractError(
-                            "horizon label maturity cannot precede prediction origin"
+                    if not correction_explains_origin:
+                        if label_maturity_time < prediction_origin_time:
+                            raise ForecastHorizonContractError(
+                                "horizon label maturity cannot precede prediction origin"
+                            )
+                        # An origin exactly at label maturity that no correction
+                        # explains is kept so the release holdout gate rejects it
+                        # as an already-mature label; it is never silently dropped.
+                    else:
+                        excluded_samples.append(
+                            ExcludedForecastHorizonSample(
+                                entity_id=entity_id,
+                                tenant_id=tenant_id,
+                                store_id=store_id,
+                                origin_date=origin_date,
+                                horizon_weeks=horizon_weeks,
+                                feature_snapshot_time=feature_snapshot_time,
+                                prediction_origin_time=prediction_origin_time,
+                                label_maturity_time=label_maturity_time,
+                                reason=HISTORICAL_CORRECTION_EXCLUSION_REASON,
+                            )
                         )
-                    excluded_samples.append(
-                        ExcludedForecastHorizonSample(
-                            entity_id=entity_id,
-                            tenant_id=tenant_id,
-                            store_id=store_id,
-                            origin_date=origin_date,
-                            horizon_weeks=horizon_weeks,
-                            feature_snapshot_time=feature_snapshot_time,
-                            prediction_origin_time=prediction_origin_time,
-                            label_maturity_time=label_maturity_time,
-                            reason=HISTORICAL_CORRECTION_EXCLUSION_REASON,
-                        )
-                    )
-                    continue
+                        continue
                 if label_maturity_time > horizon_window_end:
                     if policy is HistoricalCorrectionPolicy.FAIL_BATCH:
                         raise ForecastHorizonContractError(
@@ -276,21 +296,14 @@ def expand_forecast_horizon_samples(
                         "source_snapshot_ids": source_snapshot_ids,
                     }
                 )
-    if not expanded:
-        if excluded_samples:
-            if any(
-                sample.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON
-                for sample in excluded_samples
-            ):
-                raise ForecastHorizonContractError(
-                    "horizon label maturity cannot precede prediction origin"
-                )
-            raise ForecastHorizonContractError(
-                "horizon label maturity cannot exceed declared horizon observation window"
-            )
+    if not expanded and not excluded_samples:
         raise ForecastHorizonContractError(
             "daily forecast rows do not contain a complete canonical horizon window"
         )
+    # When the correction policy excluded every complete origin, the result
+    # still carries the affected-origin receipts with zero admitted rows so a
+    # readback can report them; ``expand_forecast_horizon_rows`` (the training
+    # entry) refuses that result.
     return ForecastHorizonExpansionResult(
         rows=tuple(
             sorted(
@@ -325,10 +338,14 @@ def expand_forecast_horizon_rows(
         HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
     ),
 ) -> tuple[dict[str, Any], ...]:
-    return expand_forecast_horizon_samples(
+    result = expand_forecast_horizon_samples(
         rows,
         historical_correction_policy=historical_correction_policy,
-    ).rows
+    )
+    rejection = result.training_rejection_reason()
+    if rejection is not None:
+        raise ForecastHorizonContractError(rejection)
+    return result.rows
 
 
 def _date(value: Any) -> date:
