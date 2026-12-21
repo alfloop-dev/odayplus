@@ -5600,8 +5600,12 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
                 self._set_task(status="in_progress")
 
     def test_requeued_event_survives_the_assignment_mismatch_fallback_and_preemption(self) -> None:
-        for higher_priority in (False, True):
-            with self.subTest(higher_priority=higher_priority):
+        for higher_priority, alive, expected in (
+            (False, False, "superseded"),
+            (True, True, "superseded"),
+            (True, False, "failed"),
+        ):
+            with self.subTest(higher_priority=higher_priority, alive=alive):
                 self._dispatch()
                 self._commit()
                 if higher_priority:
@@ -5610,8 +5614,16 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
                     self._set_task(status="blocked", owner="Codex", reviewer="Claude")
                 record = self._requeue()
                 before = dict(record)
-                self._poll(higher_priority=higher_priority)
-                self.assertEqual(self.worker["status"], "superseded")
+                with (
+                    mock.patch.object(supervisor, "pid_is_alive", return_value=alive),
+                    mock.patch.object(supervisor, "terminate_worker_pid") as terminate,
+                ):
+                    self._poll(higher_priority=higher_priority)
+                if alive:
+                    terminate.assert_called_once_with(self.worker["pid"])
+                else:
+                    terminate.assert_not_called()
+                self.assertEqual(self.worker["status"], expected)
                 self.assertEqual(self.state["queue"]["events"]["evt-1"], before)
                 self.task.update(owner="Claude", reviewer="Codex", status="in_progress")
                 self._write_board()
