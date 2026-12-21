@@ -2122,3 +2122,122 @@ def test_geographic_lineage_types_are_refused_by_real_callers_without_traces(
     finally:
         engine.close()
     assert persisted() == dict.fromkeys(admitted, 1)
+
+
+def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denominators(
+    tmp_path: Path,
+) -> None:
+    from tests.site_economics_fixtures import synthetic_g2_format
+
+    readback = _load_readback_module()
+    spec = readback.forecast_simulated_spec(store_count=10, order_history_days=30, seed=20261111)
+    synthetic, seeder, digests = readback._load_generator(tmp_path / "gen")
+    dataset = synthetic.SyntheticDataset(synthetic.SyntheticConfig(**spec.to_synthetic_config_kwargs()))
+    documents = seeder.bson_documents(dataset)
+    place_ids = [
+        readback._native_source_id(SourceKind.PLACE, doc)
+        for doc in documents.get(SourceKind.PLACE, [])
+    ]
+    events = readback.default_simulated_scenario_events(spec, place_ids)
+    manifest_1 = readback.build_simulated_manifest_receipt(
+        spec,
+        documents,
+        generator_digests=digests,
+        scenario_events=events,
+        filter_future=True,
+        replay=True,
+    )
+    manifest_2 = readback.build_simulated_manifest_receipt(
+        spec,
+        documents,
+        generator_digests=digests,
+        scenario_events=events,
+        filter_future=True,
+        replay=True,
+    )
+    assert manifest_1["manifest_version_sha256"] == manifest_2["manifest_version_sha256"]
+
+    format_spec = synthetic_g2_format()
+    rec_1 = readback.build_cross_module_simulated_reconciliation(
+        spec=spec,
+        manifest=manifest_1,
+        format_spec=format_spec,
+        sitescore_opening_count=360,
+    )
+    rec_2 = readback.build_cross_module_simulated_reconciliation(
+        spec=spec,
+        manifest=manifest_2,
+        format_spec=format_spec,
+        sitescore_opening_count=360,
+    )
+
+    assert rec_1["reconciliation_sha256"] == rec_2["reconciliation_sha256"]
+    assert rec_1["market_context_sha256"] == rec_2["market_context_sha256"]
+    assert rec_1["site_economics"]["financial_basis"]["assumptions_sha256"] == (
+        rec_2["site_economics"]["financial_basis"]["assumptions_sha256"]
+    )
+    assert rec_1["site_economics"]["metrics"] == rec_2["site_economics"]["metrics"]
+    assert rec_1["avm"]["fair_price"] == rec_2["avm"]["fair_price"]
+    assert rec_1["sitescore_v3"]["decision"] == rec_2["sitescore_v3"]["decision"]
+    assert rec_1["netplan"]["admission"] == "ADMITTED"
+    assert rec_1["netplan"]["candidate_input"] == rec_2["netplan"]["candidate_input"]
+    assert rec_1["run_artifacts"]["netplan_document_digest"] == (
+        rec_1["run_artifacts"]["opsboard_document_digest"]
+    )
+
+    # Every module output traces to the exact same dataset_version, manifest, tenant and store.
+    assert rec_1["dataset_version"] == "sim-unified-v1"
+    assert rec_1["tenant_id"] == str(spec.tenant_id)
+    assert rec_1["sitescore_v3"]["manifest_id"] == manifest_1["manifest_version_sha256"]
+    assert rec_1["netplan"]["financial_basis"]["source_version"] == "sim-unified-v1"
+    assert rec_1["netplan"]["financial_basis"]["assumptions_sha256"] == (
+        rec_1["site_economics"]["financial_basis"]["assumptions_sha256"]
+    )
+    assert rec_1["netplan"]["market_context_sha256"] == rec_1["market_context_sha256"]
+    assert rec_1["avm"]["perspective_reconciliation"]["avm_imports_site_economics"] is False
+
+    # Three denominators remain strictly separated (360 opening-only != 360 trainable).
+    cohorts = rec_1["cohort_denominators"]
+    assert cohorts["denominators_kept_distinct"] is True
+    assert cohorts["forecast_transaction_cohort"]["store_count"] == 10
+    assert cohorts["forecast_transaction_cohort"]["eligible_for_sitescore_training"] is False
+    assert cohorts["sitescore_opening_only_cohort"]["store_count"] == 360
+    assert cohorts["sitescore_opening_only_cohort"]["trainable_sample_count"] == 0
+    assert cohorts["sitescore_opening_only_cohort"]["is_trainable_cohort"] is False
+    assert "OPENING_ONLY_COHORT_LACKS_PIT_TRANSACTIONS_AND_GEO_LABELS" in (
+        cohorts["sitescore_opening_only_cohort"]["exclusion_reasons"]
+    )
+    assert cohorts["model_ready_qualified_rows"]["sitescore"]["qualified_rows"] == 0
+    assert cohorts["model_ready_qualified_rows"]["sitescore"]["meets_minimum_rows"] is False
+
+    # Negative guards: future scenario event, wrong tenant, and non-SIMULATED manifest fail closed.
+    future_event = replace(
+        events[0],
+        injected_at=spec.as_of + timedelta(days=1),
+        effective_from=spec.as_of + timedelta(days=1),
+        effective_until=spec.as_of + timedelta(days=2),
+    )
+    with pytest.raises(readback.SimulatedDataValidationError, match="FUTURE_INFORMATION_LEAKAGE"):
+        readback.build_simulated_manifest_receipt(
+            spec,
+            documents,
+            generator_digests=digests,
+            scenario_events=[future_event],
+            filter_future=False,
+        )
+    with pytest.raises(readback.SimulatedDataValidationError, match="NON_SIMULATED_LABEL"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest={**manifest_1, "label": "LIVE"},
+            format_spec=format_spec,
+        )
+    wrong_tenant_manifest = {
+        **manifest_1,
+        "store_inventory": [{**manifest_1["store_inventory"][0], "tenant_id": str(uuid.uuid4())}],
+    }
+    with pytest.raises(readback.SimulatedDataValidationError, match="TENANT_OWNERSHIP_MISMATCH"):
+        readback.build_cross_module_simulated_reconciliation(
+            spec=spec,
+            manifest=wrong_tenant_manifest,
+            format_spec=format_spec,
+        )

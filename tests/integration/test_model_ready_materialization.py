@@ -1451,3 +1451,131 @@ def test_readback_cli_full_replay_on_isolated_postgresql(
         "single_lineage_record",
     } <= set(changed["failed_checks"])
     assert changed["dataset_snapshot_ids"][0] != changed["dataset_snapshot_ids"][1]
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and_origin_rows(
+    intake_blank_db,
+) -> None:
+    """Compare exact replay, latest correction, and mid-series historical correction on PG16."""
+    from product_ops.modeling.forecast_training import (
+        HISTORICAL_CORRECTION_EXCLUSION_REASON,
+        ForecastHorizonContractError,
+        HistoricalCorrectionPolicy,
+        expand_forecast_horizon_samples,
+    )
+
+    tenant_id = _uuid("tenant:hist-corr")
+    store_corrected = _uuid("store:hist-corr-a")
+    store_healthy = _uuid("store:hist-corr-b")
+    start_day = date(2026, 1, 1)
+    total_days = 150
+    end_day = start_day + timedelta(days=total_days - 1)
+    spec = MODEL_SPECS["forecastops"]
+    bounds = DataBounds(_utc_at(start_day, 0), _utc_at(end_day + timedelta(days=1), 0), 100_000)
+
+    with intake_blank_db.connect() as connection:
+        _install_forecast_canonical_schema(connection)
+        for sid, code in ((store_corrected, "HC-STORE-A"), (store_healthy, "HC-STORE-B")):
+            connection.execute(
+                """
+                INSERT INTO core.stores (store_id, tenant_id, store_format_code, opened_on, source_store_id)
+                VALUES (%s, %s, 'laundry', %s, %s)
+                """,
+                (sid, tenant_id, date(2025, 1, 1), code),
+            )
+        runs: dict[date, UUID] = {}
+        txn_ids_a: dict[date, UUID] = {}
+        for offset in range(total_days):
+            day = start_day + timedelta(days=offset)
+            runs[day] = _insert_settled_utc_order_run(
+                connection, day, name_prefix="hc", processed_count=2, valid_loaded=2
+            )
+            txn_ids_a[day] = _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_corrected,
+                run_id=runs[day],
+                day=day,
+                label=f"hc-a-{offset}",
+                net_amount=500.0 + offset,
+            )
+            _insert_store_txn(
+                connection,
+                tenant_id=tenant_id,
+                store_id=store_healthy,
+                run_id=runs[day],
+                day=day,
+                label=f"hc-b-{offset}",
+                net_amount=400.0 + offset,
+            )
+
+        client = _PsycopgClient(connection)
+        ModelReadyViewInstaller(client).install()
+        source = PostgresModelReadySource(client)
+
+        # 1. Baseline load before any correction: 0 excluded samples.
+        baseline_loaded = source.load(spec, bounds)
+        baseline_exp = expand_forecast_horizon_samples(baseline_loaded.rows)
+        assert len(baseline_exp.excluded_samples) == 0
+        baseline_healthy_count = sum(
+            1 for r in baseline_exp.rows if str(r["store_id"]) == str(store_healthy)
+        )
+
+        # Record untouched transaction clock for comparison.
+        untouched_day = start_day + timedelta(days=40)
+        untouched_clock_before = connection.execute(
+            "SELECT observation_time, ingested_at FROM core.transactions WHERE transaction_id = %s",
+            (txn_ids_a[untouched_day],),
+        ).fetchone()
+
+        # 2. Mid-series historical correction on store_corrected day 60:
+        # only that transaction's observation_time/ingested_at advances honestly.
+        corr_day = start_day + timedelta(days=60)
+        corr_time = _utc_at(end_day + timedelta(days=2), 12)
+        connection.execute(
+            "UPDATE core.transactions SET net_amount = net_amount + 1, "
+            "observation_time = %s, ingested_at = %s WHERE transaction_id = %s",
+            (corr_time, corr_time, txn_ids_a[corr_day]),
+        )
+
+        # Untouched order clock must NOT have been pushed forward.
+        untouched_clock_after = connection.execute(
+            "SELECT observation_time, ingested_at FROM core.transactions WHERE transaction_id = %s",
+            (txn_ids_a[untouched_day],),
+        ).fetchone()
+        assert untouched_clock_after == untouched_clock_before
+
+        # 3. Real PG16 model-ready load + expansion excludes affected origins of store_corrected
+        # while keeping ALL healthy origins of store_healthy and unaffected origins of store_corrected.
+        after_loaded = source.load(spec, bounds)
+        after_exp = expand_forecast_horizon_samples(after_loaded.rows)
+        assert after_exp.policy is HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
+        assert len(after_exp.excluded_samples) > 0
+        assert all(s.store_id == str(store_corrected) for s in after_exp.excluded_samples)
+        assert all(
+            s.reason == HISTORICAL_CORRECTION_EXCLUSION_REASON
+            for s in after_exp.excluded_samples
+        )
+        after_healthy_count = sum(
+            1 for r in after_exp.rows if str(r["store_id"]) == str(store_healthy)
+        )
+        assert after_healthy_count == baseline_healthy_count
+        assert all(
+            row["feature_snapshot_time"] < row["prediction_origin_time"] <= row["label_maturity_time"]
+            for row in after_exp.rows
+        )
+        # Snapshot preparation still succeeds with the explicit policy and as_of maturity gate.
+        snapshot_as_of = max(r["label_maturity_time"] for r in after_exp.rows)
+        prepared = prepare_model_rows(spec, replace(after_loaded, as_of_time=snapshot_as_of))
+        assert len(prepared) == len(after_exp.rows)
+
+        # Explicit FAIL_BATCH policy still rejects the batch on the same PG16 rows.
+        with pytest.raises(
+            ForecastHorizonContractError,
+            match="horizon label maturity cannot precede prediction origin",
+        ):
+            expand_forecast_horizon_samples(
+                after_loaded.rows,
+                historical_correction_policy=HistoricalCorrectionPolicy.FAIL_BATCH,
+            )

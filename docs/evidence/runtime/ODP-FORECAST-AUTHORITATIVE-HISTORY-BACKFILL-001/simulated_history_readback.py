@@ -101,7 +101,10 @@ from models.model_ready.contracts import MODEL_SPECS, DataBounds  # noqa: E402
 from models.model_ready.storage import ModelReadyDataError, PostgresModelReadySource  # noqa: E402
 from modules.forecastops.model_contract import FORECASTOPS_HORIZON_WEEKS  # noqa: E402
 from product_ops.data_platform import backfill  # noqa: E402
-from product_ops.modeling.forecast_training import expand_forecast_horizon_rows  # noqa: E402
+from product_ops.modeling.forecast_training import (  # noqa: E402
+    HistoricalCorrectionPolicy,
+    expand_forecast_horizon_samples,
+)
 from product_ops.modeling.install_views import (  # noqa: E402
     MODEL_READY_SQL_PATH,
     ModelReadyViewInstaller,
@@ -3407,7 +3410,8 @@ def _collect_readback_state(
     horizon: dict[str, Any] = {"status": "not_loaded", "load_error": load_error}
     dataset_snapshot_summary: dict[str, Any] = {"status": "not_materialized"}
     if loaded is not None:
-        expanded = expand_forecast_horizon_rows(loaded.rows)
+        expansion = expand_forecast_horizon_samples(loaded.rows)
+        expanded = expansion.rows
         _verify_24w_contiguous_windows(loaded.rows, expanded)
         per_horizon = Counter(int(r["horizon_weeks"]) for r in expanded)
         per_store = Counter(str(r["store_id"]) for r in expanded)
@@ -3421,6 +3425,12 @@ def _collect_readback_state(
             "horizon_weeks": list(FORECASTOPS_HORIZON_WEEKS),
             "horizon_rows": len(expanded),
             "horizon_rows_by_weeks": {str(k): v for k, v in sorted(per_horizon.items())},
+            "historical_correction_policy": expansion.policy.value,
+            "excluded_horizon_sample_count": len(expansion.excluded_samples),
+            "excluded_horizon_reason_counts": dict(
+                sorted(Counter(s.reason for s in expansion.excluded_samples).items())
+            ),
+            "excluded_horizon_samples": [s.to_dict() for s in expansion.excluded_samples],
             "minimum_rows": model_spec.minimum_rows,
             "minimum_rows_met": len(expanded) >= model_spec.minimum_rows,
             "minimum_segment_rows": model_spec.minimum_segment_rows,
@@ -3669,6 +3679,8 @@ def evaluate_rerun_idempotency(
             and first_contract.get("horizon_rows") == second_contract.get("horizon_rows")
             and first_contract.get("horizon_rows_by_weeks")
             == second_contract.get("horizon_rows_by_weeks")
+            and first_contract.get("excluded_horizon_sample_count", 0)
+            == second_contract.get("excluded_horizon_sample_count", 0)
         ),
         "dataset_snapshot_id": (
             first_snapshot.get("status") == second_snapshot.get("status") == "materialized"
@@ -4012,6 +4024,468 @@ def _assert_isolated_output(out_path: Path) -> None:
             "HISTORICAL_READBACK_OVERWRITE_FORBIDDEN",
             f"Refusing to overwrite historical {HISTORICAL_READBACK_PATH}",
         )
+
+
+def build_cohort_denominator_ledger(
+    *,
+    forecast_spec: SimulatedDatasetSpec,
+    manifest: Mapping[str, Any],
+    sitescore_opening_count: int = 360,
+    opening_v1_count: int = 280,
+    opening_v2_count: int = 360,
+    forecast_eligible_daily_rows: int = 0,
+    forecast_horizon_rows_by_weeks: Mapping[str, int] | None = None,
+    qualified_model_rows: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Explicitly separate 10-store transaction, 360-store opening-only, and model-ready denominators."""
+    per_kind_counts = manifest.get("per_kind_counts", {})
+    qualified = dict(qualified_model_rows or {})
+    horizon_counts = dict(forecast_horizon_rows_by_weeks or {})
+    forecast_horizon_total = sum(int(v) for v in horizon_counts.values())
+    if "forecastops" not in qualified:
+        qualified["forecastops"] = forecast_horizon_total
+
+    sitescore_spec = sitescore_1899_simulated_spec(
+        store_count=sitescore_opening_count,
+        dataset_version=forecast_spec.dataset_version,
+    )
+    model_ready_rows: dict[str, dict[str, Any]] = {}
+    for model_key in ("forecastops", "sitescore", "heatzone", "avm"):
+        spec = MODEL_SPECS[model_key]
+        row_count = int(qualified.get(model_key, 0))
+        meets_min = row_count >= int(spec.minimum_rows)
+        reasons: list[str] = []
+        if not meets_min:
+            reasons.append("BELOW_MODEL_MINIMUM_ROWS")
+        if model_key in ("sitescore", "heatzone") and row_count == 0:
+            reasons.append("NO_QUALIFIED_PIT_GEO_LABELS")
+        if model_key == "avm" and row_count == 0:
+            reasons.append("NO_QUALIFIED_DEAL_OUTCOMES")
+        model_ready_rows[model_key] = {
+            "relation": spec.relation,
+            "minimum_rows": int(spec.minimum_rows),
+            "qualified_rows": row_count,
+            "meets_minimum_rows": meets_min,
+            "prototype_3_row_fixture_not_equivalent_to_production_training": True,
+            "exclusion_reasons": reasons,
+        }
+
+    ledger: dict[str, Any] = {
+        "label": SIMULATED_LABEL,
+        "dataset_version": forecast_spec.dataset_version,
+        "manifest_version_sha256": manifest.get("manifest_version_sha256"),
+        "denominators_kept_distinct": True,
+        "forecast_transaction_cohort": {
+            "merchant_source_id": forecast_spec.merchant_source_id,
+            "tenant_id": str(forecast_spec.tenant_id),
+            "store_count": int(forecast_spec.store_count),
+            "order_count": int(per_kind_counts.get(SourceKind.ORDERS.value, 0)),
+            "eligible_daily_rows": int(forecast_eligible_daily_rows),
+            "horizon_rows_by_weeks": {str(k): int(v) for k, v in sorted(horizon_counts.items())},
+            "eligible_for_sitescore_training": False,
+            "exclusion_reasons": [
+                "NO_SHARED_OPENING_SNAPSHOT_WITH_SITESCORE_COHORT",
+                "DIFFERENT_TENANT_IDENTITY",
+            ],
+        },
+        "sitescore_opening_only_cohort": {
+            "merchant_source_id": sitescore_spec.merchant_source_id,
+            "tenant_id": str(sitescore_spec.tenant_id),
+            "store_count": int(sitescore_opening_count),
+            "opening_v1_count": int(opening_v1_count),
+            "opening_v2_count": int(opening_v2_count),
+            "opening_lineage_total": int(opening_v1_count + opening_v2_count),
+            "trainable_sample_count": int(qualified.get("sitescore", 0)),
+            "is_trainable_cohort": False,
+            "exclusion_reasons": [
+                "OPENING_ONLY_COHORT_LACKS_PIT_TRANSACTIONS_AND_GEO_LABELS",
+                "COMPARISON_ONLY_EXTENDED_GENERATOR_SPEC",
+            ],
+        },
+        "model_ready_qualified_rows": model_ready_rows,
+    }
+    ledger["cohort_ledger_sha256"] = sha256_json(ledger)
+    return ledger
+
+
+def build_cross_module_simulated_reconciliation(
+    *,
+    spec: SimulatedDatasetSpec,
+    manifest: Mapping[str, Any],
+    format_spec: Any,
+    forecast_daily_rows: Sequence[Mapping[str, Any]] | None = None,
+    historical_correction_policy: HistoricalCorrectionPolicy = (
+        HistoricalCorrectionPolicy.EXCLUDE_AFFECTED_ORIGINS
+    ),
+    sitescore_opening_count: int = 360,
+    monthly_rent: float = 40_000.0,
+    area_ping: float = 28.0,
+    demand_multiplier: float = 1.8,
+) -> dict[str, Any]:
+    """Drive SiteEconomics, Feasibility, SiteScore v3, AVM, NetPlan/OpsBoard, and optional Forecast from one SIMULATED batch."""
+    from modules.avm.application.valuation import AVMService
+    from modules.avm.domain.valuation import AVM_DEPRECIATION_VERSION
+    from modules.avm.infrastructure import InMemoryAVMRepository
+    from modules.netplan.domain.planning import build_scenario_options
+    from modules.netplan.integrations.emgi import (
+        CandidateDecisionRequest,
+        NetPlanEmgiIntegrationService,
+    )
+    from modules.opsboard.integrations.emgi import (
+        ApprovalActor,
+        OpsBoardEmgiApprovalService,
+    )
+    from modules.site_economics.application.context_inputs import content_sha256
+    from modules.site_economics.application.service import (
+        SimulationOverrides,
+        SiteEconomicsService,
+    )
+    from modules.site_economics.domain.formats import TargetFormatRegistry
+    from modules.site_economics.infrastructure.repositories import (
+        InMemorySiteEconomicsRepository,
+    )
+    from modules.site_feasibility.application.service import SiteFeasibilityService
+    from modules.sitescore.v3.application.service import SiteScoreV3Service
+    from packages.oday_data_product_contracts_client.models.site_market_context import (
+        CONTRACT_ID as MARKET_CONTEXT_CONTRACT_ID,
+    )
+    from shared.auth import Role
+
+    manifest_version_sha256 = str(manifest.get("manifest_version_sha256") or "").strip()
+    if not manifest_version_sha256:
+        raise SimulatedDataValidationError(
+            "INVALID_MANIFEST", "manifest_version_sha256 is required for cross-module reconciliation"
+        )
+    if manifest.get("label") != SIMULATED_LABEL:
+        raise SimulatedDataValidationError(
+            "NON_SIMULATED_LABEL", "cross-module reconciliation requires a SIMULATED manifest"
+        )
+    store_inventory = manifest.get("store_inventory") or []
+    if not store_inventory:
+        raise SimulatedDataValidationError(
+            "EMPTY_STORE_INVENTORY", "manifest store_inventory must be non-empty"
+        )
+    target_store = store_inventory[0]
+    tenant_id = str(spec.tenant_id)
+    if str(target_store.get("tenant_id")) != tenant_id:
+        raise SimulatedDataValidationError(
+            "TENANT_OWNERSHIP_MISMATCH",
+            f"Store tenant {target_store.get('tenant_id')!r} != {tenant_id!r}",
+        )
+    store_id = str(target_store["store_id"])
+    source_store_id = str(target_store["source_store_id"])
+    as_of_iso = spec.as_of.isoformat()
+    period_key = spec.as_of.strftime("%Y-%m")
+    context_id = f"ctx-{manifest_version_sha256[:16]}-{store_id}"
+
+    market_context: dict[str, Any] = {
+        "context_id": context_id,
+        "tenant_id": tenant_id,
+        "as_of": as_of_iso,
+        "currency": "TWD",
+        "period_grain": "month",
+        "period_key": period_key,
+        "dataset_version": spec.dataset_version,
+        "component_manifest_refs": [
+            {
+                "component_id": f"sim-component-{manifest_version_sha256[:12]}",
+                "component_kind": "CUSTOM",
+                "contract_id": MARKET_CONTEXT_CONTRACT_ID,
+                "sha256": manifest_version_sha256,
+                "feature_manifest_id": manifest_version_sha256,
+            }
+        ],
+        "identity": {
+            "site_id": store_id,
+            "metadata": {
+                "zoning": "commercial",
+                "source_store_id": source_store_id,
+                "data_label": SIMULATED_LABEL,
+            },
+        },
+        "listing": {
+            "average_area_ping": float(area_ping),
+            "median_asking_rent_per_ping": float(monthly_rent) / float(area_ping),
+        },
+        "demand": {"total_population": 22_000.0, "density_per_sq_km": 14_000.0},
+        "competitor": {"active_competitors": 2, "competitor_density_per_sq_km": 1.5},
+        "rent": {"median_rent_per_ping": float(monthly_rent) / float(area_ping)},
+        "catchment": {"catchment_id": f"catchment-{manifest_version_sha256[:12]}"},
+        "demand_score": 0.8,
+        "format_score": 0.9,
+        "ramp_score": 0.85,
+        "cannibalization_score": 0.1,
+        "economics_score": 0.95,
+        "policy_score": 1.0,
+    }
+    market_context_sha256 = content_sha256(market_context)
+
+    survey = {
+        "survey_id": f"sim-survey-{manifest_version_sha256[:12]}",
+        "target_entity_id": store_id,
+        "survey_type": "PHYSICAL_FEASIBILITY",
+        "review_status": "APPROVED",
+        "attributes": {
+            "legal_use_restrictions": "NONE",
+            "frontage_meters": 5.0,
+            "utilities_power_capacity_amp": 100,
+            "utilities_water_pressure_psi": 40,
+            "utilities_drainage_available": True,
+            "flood_risk_level": "LOW",
+            "loading_zone_available": True,
+            "temporary_stop_allowed": True,
+        },
+    }
+
+    registry = TargetFormatRegistry()
+    registry.register(format_spec)
+    economics_repo = InMemorySiteEconomicsRepository()
+    economics_doc = SiteEconomicsService(registry=registry).evaluate_site_market_context(
+        market_context=market_context,
+        tenant_id=tenant_id,
+        overrides=SimulationOverrides(
+            demand_multiplier=demand_multiplier,
+            monthly_rent=monthly_rent,
+            area_ping=area_ping,
+        ),
+        as_of=spec.as_of,
+        currency="TWD",
+        source_version=spec.dataset_version,
+    )
+    economics_repo.save(economics_doc)
+    readback_economics = economics_repo.get_by_document_id(economics_doc.document_id)
+    if readback_economics is None:
+        raise SimulatedDataValidationError(
+            "ECONOMICS_READBACK_MISSING", "Saved SiteEconomicsDocument could not be read back"
+        )
+    financial_basis = readback_economics.metadata["financial_basis"]
+
+    feasibility_doc = SiteFeasibilityService().evaluate_feasibility(
+        site_id=store_id,
+        market_context=market_context,
+        surveys=[survey],
+        tenant_id=tenant_id,
+    )
+    sitescore_doc = SiteScoreV3Service().evaluate(
+        site_id=store_id,
+        manifest_id=manifest_version_sha256,
+        market_context=market_context,
+        feasibility_doc=feasibility_doc,
+        economics_doc=readback_economics,
+        tenant_id=tenant_id,
+    )
+
+    items = format_spec.machine_mix.items
+    fee = float(format_spec.machine_mix.installation_and_delivery_fee)
+    equipment_cost = sum(float(i.total_capex) for i in items) + fee
+    equipment_salvage = sum(float(i.total_residual_value) for i in items)
+    useful_life_months = max(int(i.machine_model.useful_life_months) for i in items)
+    in_service_date = (spec.as_of.date() - timedelta(days=365)).isoformat()
+    avm_service = AVMService(repository=InMemoryAVMRepository())
+    avm_case = avm_service.create_case(
+        {
+            "store_id": store_id,
+            "source_snapshot_ids": [manifest_version_sha256, readback_economics.document_id],
+            "prediction_origin_time": as_of_iso,
+            "gm_ttm": max(0.0, float(readback_economics.metrics.average_monthly_ebitda) * 12.0),
+            "forecast_gm_next_12m": max(
+                0.0, float(readback_economics.metrics.average_monthly_ebitda) * 12.0
+            ),
+            "quality_score": 0.95,
+            "asset_book_value": 0.0,
+            "equipment_fair_value": 0.0,
+            "working_capital": 0.0,
+            "lease_liability": 0.0,
+            "comparable_multiples": [2.4],
+            "liquidity_discount": 0.1,
+            "equipment_depreciation_basis": "original_cost",
+            "asset_book_value_includes_equipment": False,
+            "equipment_original_cost": equipment_cost,
+            "useful_life_months": useful_life_months,
+            "residual_value_ratio": equipment_salvage / equipment_cost if equipment_cost > 0 else 0.0,
+            "depreciation_method": "straight_line",
+            "asset_in_service_date": in_service_date,
+            "depreciation_effective_date": spec.as_of.date().isoformat(),
+        },
+        created_by=SIMULATED_LABEL,
+        correlation_id=manifest_version_sha256,
+    )
+    avm_report = avm_service.value(
+        avm_case.case_id,
+        actor=SIMULATED_LABEL,
+        correlation_id=manifest_version_sha256,
+    )
+    avm_asset_lens = next(lens for lens in avm_report.lenses if lens.lens == "asset")
+
+    id_seq = iter(range(1, 100))
+    netplan_service = NetPlanEmgiIntegrationService(
+        clock=lambda: spec.as_of,
+        id_factory=lambda: f"sim-{next(id_seq):03d}",
+    )
+    netplan_doc = netplan_service.build_plan_document(
+        tenant_id=tenant_id,
+        scenario_key=f"sim-reconciliation-{spec.dataset_version}",
+        manifest_id=manifest_version_sha256,
+        market_context=market_context,
+        requests=[
+            CandidateDecisionRequest(
+                site_id=store_id,
+                sitescore_doc=sitescore_doc,
+                feasibility_doc=feasibility_doc,
+                economics_doc=readback_economics,
+            )
+        ],
+    )
+    netplan_candidate = netplan_doc.candidates[0]
+    solver_options = build_scenario_options(
+        candidate_sites=netplan_doc.candidate_site_inputs()
+    )
+    opsboard_service = OpsBoardEmgiApprovalService(
+        clock=lambda: spec.as_of,
+        id_factory=lambda: f"sim-pkt-{next(id_seq):03d}",
+    )
+    review_packet = opsboard_service.open_review(
+        netplan_doc,
+        requested_by=ApprovalActor(
+            subject_id="sim-reconciliation-operator",
+            roles=frozenset({Role.OPERATIONS_MANAGER}),
+        ),
+    )
+    evidence_bundle = opsboard_service.evidence_bundle(review_packet.packet_id)
+
+    forecast_summary: dict[str, Any] = {
+        "status": "not_supplied",
+        "dataset_version": spec.dataset_version,
+        "manifest_version_sha256": manifest_version_sha256,
+        "tenant_id": tenant_id,
+        "store_id": store_id,
+    }
+    forecast_horizon_counts: dict[str, int] = {}
+    forecast_eligible_daily = 0
+    if forecast_daily_rows is not None:
+        expansion = expand_forecast_horizon_samples(
+            forecast_daily_rows,
+            historical_correction_policy=historical_correction_policy,
+        )
+        per_hw = Counter(int(row["horizon_weeks"]) for row in expansion.rows)
+        forecast_horizon_counts = {str(k): int(v) for k, v in sorted(per_hw.items())}
+        forecast_eligible_daily = len(forecast_daily_rows)
+        forecast_summary = {
+            "status": "expanded",
+            "dataset_version": spec.dataset_version,
+            "manifest_version_sha256": manifest_version_sha256,
+            "tenant_id": tenant_id,
+            "store_id": store_id,
+            "daily_rows": forecast_eligible_daily,
+            "horizon_rows_by_weeks": forecast_horizon_counts,
+            **{
+                k: v
+                for k, v in expansion.summary().items()
+                if k != "excluded_samples"
+            },
+        }
+
+    cohort_denominators = build_cohort_denominator_ledger(
+        forecast_spec=spec,
+        manifest=manifest,
+        sitescore_opening_count=sitescore_opening_count,
+        forecast_eligible_daily_rows=forecast_eligible_daily,
+        forecast_horizon_rows_by_weeks=forecast_horizon_counts,
+    )
+
+    candidate_input_dict = netplan_candidate.to_dict()["candidate_input"]
+    deterministic_candidate_input = (
+        {
+            k: v
+            for k, v in candidate_input_dict.items()
+            if k != "source_snapshot_ids"
+        }
+        if candidate_input_dict is not None
+        else None
+    )
+
+    deterministic_core: dict[str, Any] = {
+        "label": SIMULATED_LABEL,
+        "dataset_version": spec.dataset_version,
+        "manifest_version_sha256": manifest_version_sha256,
+        "tenant_id": tenant_id,
+        "store_id": store_id,
+        "source_store_id": source_store_id,
+        "as_of": as_of_iso,
+        "currency": financial_basis["currency"],
+        "period_grain": financial_basis["period_grain"],
+        "period_key": financial_basis["period_key"],
+        "market_context_id": context_id,
+        "market_context_sha256": market_context_sha256,
+        "forecast": forecast_summary,
+        "site_economics": {
+            "contract_id": readback_economics.contract_id,
+            "contract_version": readback_economics.contract_version,
+            "engine_version": readback_economics.engine_version,
+            "source_market_context_id": readback_economics.source_market_context_id,
+            "source_market_context_sha256": readback_economics.source_market_context_sha256,
+            "financial_basis": dict(financial_basis),
+            "metrics": readback_economics.metrics.to_dict(),
+            "recommendation": readback_economics.decision.recommendation.value,
+        },
+        "sitescore_v3": {
+            "contract_id": sitescore_doc.contract_id,
+            "contract_version": sitescore_doc.contract_version,
+            "manifest_id": sitescore_doc.manifest_id,
+            "readiness": sitescore_doc.assessment.readiness.value,
+            "availability": sitescore_doc.assessment.availability.value,
+            "decision": sitescore_doc.assessment.decision.value,
+        },
+        "avm": {
+            "model_version": avm_report.model_version,
+            "feature_version": avm_report.feature_version,
+            "depreciation_version": avm_report.depreciation_version,
+            "expected_depreciation_version": AVM_DEPRECIATION_VERSION,
+            "depreciation_applied": avm_report.depreciation_applied,
+            "fair_price": avm_report.fair_price.to_dict(),
+            "asset_lens_p50": avm_asset_lens.p50,
+            "asset_depreciation_evidence": dict(avm_asset_lens.evidence["depreciation"]),
+            "perspective_reconciliation": {
+                "site_economics_perspective": financial_basis["valuation_perspective"],
+                "site_economics_depreciation": financial_basis["depreciation_semantics"],
+                "avm_perspective": "existing_asset_carrying_value_straight_line",
+                "avm_depreciation_version": avm_report.depreciation_version,
+                "shared_equipment_original_cost": equipment_cost,
+                "shared_useful_life_months": useful_life_months,
+                "avm_imports_site_economics": False,
+            },
+        },
+        "netplan": {
+            "admission": netplan_candidate.admission.value,
+            "reasons": list(netplan_candidate.reasons),
+            "market_context_sha256": netplan_candidate.evidence.market_context_sha256,
+            "financial_basis": dict(netplan_candidate.evidence.financial_basis),
+            "policy_versions": dict(netplan_candidate.evidence.policy_versions),
+            "candidate_input": deterministic_candidate_input,
+            "solver_option_count": len(solver_options),
+        },
+        "cohort_denominators": cohort_denominators,
+    }
+    return {
+        **deterministic_core,
+        "reconciliation_sha256": sha256_json(deterministic_core),
+        "run_artifacts": {
+            "economics_document_id": readback_economics.document_id,
+            "feasibility_document_id": feasibility_doc.document_id,
+            "sitescore_document_id": sitescore_doc.document_id,
+            "avm_case_id": avm_case.case_id,
+            "avm_report_id": avm_report.report_id,
+            "netplan_document_id": netplan_doc.document_id,
+            "netplan_document_digest": netplan_doc.digest,
+            "netplan_source_snapshot_ids": (
+                list(candidate_input_dict["source_snapshot_ids"])
+                if candidate_input_dict is not None
+                else []
+            ),
+            "opsboard_packet_id": review_packet.packet_id,
+            "opsboard_document_digest": evidence_bundle["document_digest"],
+        },
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
