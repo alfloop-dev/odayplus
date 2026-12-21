@@ -15,11 +15,20 @@ payload answers a query is decided by the existing
 ``InMemoryDataPlatformTransport`` matcher, so local replay and the durable
 store share one matching and ambiguity rule.
 
+Period default: the platform publishes one document per period and keeps every
+period active. A query naming neither a document nor a period is answered from
+the newest published period that matches it, by the ledger's ``period_key``
+rather than by publication order, so a re-published older period never replaces
+a newer one. The answer states its own period. Two documents matching within
+one period are still a conflict and are refused.
+
 Fail-closed outcomes:
 
 - unreachable or unreadable store -> ``DataPlatformConnectionError``;
 - malformed ledger, missing bytes, hash or size mismatch, two active versions
   of one logical document -> ``DataPlatformIntegrityError``;
+- a ledger entry whose period disagrees with the period its document declares
+  -> ``DataPlatformIntegrityError``;
 - a ledger entry whose tenant disagrees with the tenant its document declares
   -> ``DataPlatformTenantConflictError``;
 - a tenant's query only ever sees entries the ledger publishes for that tenant,
@@ -56,6 +65,15 @@ DEFAULT_PUBLISHED_PRODUCTS_PREFIX = "published_products"
 
 _DATA_GAP_CONTRACT = "emgi.data-gap.v1"
 _ACQUISITION_PLAN_CONTRACT = "emgi.data-acquisition-plan.v1"
+
+#: Products published once per period, with the query parameters that already
+#: say which period is meant.
+_PERIOD_PARAMS: Mapping[str, tuple[str, ...]] = {
+    "emgi.site-market-context.v1": ("period_key",),
+    "emgi.market-cell-profile.v1": ("period_key",),
+    "emgi.catchment-profile.v1": ("period_key",),
+    "emgi.coverage-surface.v1": ("period_key", "business_date"),
+}
 
 _ACTIVE_STATUS = "active"
 _PUBLICATION_STATUSES = frozenset({"active", "superseded", "suspended", "retracted"})
@@ -139,9 +157,14 @@ class PublishedProductStoreTransport:
         document_id: str | None = None,
         params: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any] | None:
-        return self._published(contract_id, _requested_tenant(params)).fetch_document(
-            contract_id, document_id=document_id, params=params
-        )
+        entries = self.active_entries(contract_id, tenant_id=_requested_tenant(params))
+        for candidates in self._newest_period_first(contract_id, entries, document_id, params):
+            document = self._published(contract_id, candidates).fetch_document(
+                contract_id, document_id=document_id, params=params
+            )
+            if document is not None:
+                return document
+        return None
 
     def query_records(
         self,
@@ -149,7 +172,8 @@ class PublishedProductStoreTransport:
         *,
         filter_params: Mapping[str, Any] | None = None,
     ) -> Sequence[Mapping[str, Any]]:
-        return self._published(contract_id, _requested_tenant(filter_params)).query_records(
+        entries = self.active_entries(contract_id, tenant_id=_requested_tenant(filter_params))
+        return self._published(contract_id, entries).query_records(
             contract_id, filter_params=filter_params
         )
 
@@ -183,14 +207,48 @@ class PublishedProductStoreTransport:
             active[key] = entry
         return list(active.values())
 
+    @staticmethod
+    def _newest_period_first(
+        contract_id: str,
+        entries: list[Mapping[str, Any]],
+        document_id: str | None,
+        params: Mapping[str, Any] | None,
+    ) -> list[list[Mapping[str, Any]]]:
+        """``entries`` in the groups a query is put to, one after the other.
+
+        One group per period, newest first, where the query leaves the period
+        open; otherwise a single group, so every match is weighed together.
+        Periods the ledger leaves out, or states in grains the query does not
+        choose between, have no order and are not guessed at.
+        """
+        query = params or {}
+        period_params = _PERIOD_PARAMS.get(contract_id)
+        if (
+            period_params is None
+            or document_id
+            or any(query.get(name) is not None for name in period_params)
+        ):
+            return [entries]
+        by_period: dict[str, list[Mapping[str, Any]]] = {}
+        for entry in entries:
+            period_key = entry.get("period_key")
+            if not isinstance(period_key, str) or not period_key.strip():
+                return [entries]
+            by_period.setdefault(period_key, []).append(entry)
+        if query.get("period_grain") is None:
+            if len({entry.get("period_grain") for entry in entries}) > 1:
+                return [entries]
+        return [by_period[period_key] for period_key in sorted(by_period, reverse=True)]
+
     def _published(
-        self, contract_id: str, tenant_id: str | None
+        self, contract_id: str, entries: Sequence[Mapping[str, Any]]
     ) -> InMemoryDataPlatformTransport:
-        """The verified active publications, loaded into the shared matcher."""
+        """The given publications, verified and loaded into the shared matcher."""
         documents: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
-        for entry in self.active_entries(contract_id, tenant_id=tenant_id):
+        for entry in entries:
             doc = self._read_verified_document(entry)
             self._check_entry_tenant(entry, doc)
+            self._check_entry_period(entry, doc)
             documents.append((entry, doc))
 
         published = InMemoryDataPlatformTransport()
@@ -393,5 +451,22 @@ class PublishedProductStoreTransport:
                     "logical_key": entry["logical_key"],
                     "version": entry["version"],
                     "integrity_violations": ["tenant_id:conflict"],
+                },
+            )
+
+    @staticmethod
+    def _check_entry_period(entry: Mapping[str, Any], doc: Mapping[str, Any]) -> None:
+        ledger_period = entry.get("period_key")
+        metadata = doc.get("metadata")
+        sources = (doc, metadata if isinstance(metadata, Mapping) else {})
+        declared = {source["period_key"] for source in sources if source.get("period_key")}
+        if ledger_period and declared and declared != {ledger_period}:
+            raise DataPlatformIntegrityError(
+                f"{entry['contract_id']} publication period disagrees with its document",
+                details={
+                    "contract_id": entry["contract_id"],
+                    "logical_key": entry["logical_key"],
+                    "version": entry["version"],
+                    "integrity_violations": ["period_key:conflict"],
                 },
             )

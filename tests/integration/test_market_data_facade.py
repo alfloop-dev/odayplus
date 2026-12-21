@@ -789,6 +789,7 @@ def _publish(
     snapshot_id: str = "snap-2026-08-a",
     logical_key: str = "site-taipei-001:2026-08",
     contract_id: str = _SMC,
+    period_key: str | None = "2026-08",
     raw: bytes | None = None,
     entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -820,7 +821,8 @@ def _publish(
         "manifest_uri": "file:///writer-host/manifest.json",
         "component_count": 0,
         "published_at": "2026-08-14T00:00:00Z",
-        "period_key": "2026-08",
+        "period_key": period_key,
+        "period_grain": "MONTHLY",
         "scope_principal_id": scope,
         "tenant_id": tenant_id,
         "status": status,
@@ -954,6 +956,93 @@ def test_published_store_does_not_answer_another_period(
         )
 
 
+def _site_context_for(payload: dict[str, Any], period: str) -> dict[str, Any]:
+    doc = copy.deepcopy(payload)
+    doc.update(document_id=f"smc.{period}", period_key=period)
+    doc["contexts"][0]["period_key"] = period
+    return doc
+
+
+def _publish_periods(root: Any, payload: dict[str, Any], *periods: tuple[str, str]) -> None:
+    entries: list[dict[str, Any]] = []
+    for period, status in periods:
+        _publish(
+            root,
+            _site_context_for(payload, period),
+            logical_key=f"smc.{period}",
+            period_key=period,
+            status=status,
+            entries=entries,
+        )
+
+
+def _default_period(root: Any, principal: Principal) -> str:
+    return _store_facade(root).get_site_market_context(
+        "site-taipei-001", tenant_id="tenant-alpha", principal=principal
+    ).period_key
+
+
+def test_published_store_defaults_to_the_newest_period_not_the_last_published(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_periods(
+        tmp_path,
+        sample_site_context_payload,
+        ("2026-06", "active"),
+        ("2026-08", "active"),
+        ("2026-07", "active"),
+    )
+    assert _default_period(tmp_path, expansion_principal) == "2026-08"
+
+    # A withdrawn period is not served, by default or by name.
+    withdrawn = tmp_path / "withdrawn"
+    _publish_periods(
+        withdrawn, sample_site_context_payload, ("2026-07", "active"), ("2026-08", "retracted")
+    )
+    assert _default_period(withdrawn, expansion_principal) == "2026-07"
+    with pytest.raises(MarketDataNotFoundError):
+        _read_site_context(withdrawn, expansion_principal)
+
+
+def test_published_store_never_replaces_a_damaged_newest_period_with_an_older_one(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_periods(
+        tmp_path, sample_site_context_payload, ("2026-07", "active"), ("2026-08", "active")
+    )
+    [newest] = (tmp_path / "published_products" / "documents").glob("**/smc.2026-08/**/*.json")
+    newest.unlink()
+    with pytest.raises(MarketDataFacadeError) as refused:
+        _default_period(tmp_path, expansion_principal)
+    assert not isinstance(refused.value, MarketDataNotFoundError)
+
+
+def test_published_store_does_not_guess_between_periods_it_cannot_order(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    entries: list[dict[str, Any]] = []
+    for period, stated in (("2026-07", "2026-07"), ("2026-08", None)):
+        _publish(
+            tmp_path,
+            _site_context_for(sample_site_context_payload, period),
+            logical_key=f"smc.{period}",
+            period_key=stated,
+            entries=entries,
+        )
+    with pytest.raises(MarketDataValidationError):
+        _default_period(tmp_path, expansion_principal)
+    assert _read_site_context(tmp_path, expansion_principal).period_key == "2026-08"
+
+
+def test_published_store_rejects_a_ledger_period_its_document_contradicts(
+    tmp_path, sample_site_context_payload
+):
+    _publish(tmp_path, sample_site_context_payload, period_key="2026-09")
+    with pytest.raises(DataPlatformIntegrityError) as conflict:
+        PublishedProductStoreTransport(tmp_path).fetch_document(_SMC)
+    assert conflict.value.details["integrity_violations"] == ["period_key:conflict"]
+
+
 def _gap_document(period: str, **changes: Any) -> dict[str, Any]:
     # As the platform publishes it: the contract declares no tenant field.
     return {
@@ -995,6 +1084,7 @@ def test_published_store_lists_gaps_for_the_tenant_the_ledger_names(tmp_path, pe
                 _gap_document(period),
                 contract_id="emgi.data-gap.v1",
                 logical_key=f"gaps.platform.{period}",
+                period_key=period,
                 tenant_id=tenant,
                 entries=entries,
             )
@@ -1026,6 +1116,7 @@ def test_published_store_checks_every_gap_document_it_splits(tmp_path, changes):
             doc,
             contract_id="emgi.data-gap.v1",
             logical_key=f"gaps.platform.{period}",
+            period_key=period,
             entries=entries,
         )
     with pytest.raises(MarketIntelligenceValidationError):
@@ -1058,6 +1149,7 @@ def test_published_store_lists_every_active_acquisition_plan(tmp_path):
             plan,
             contract_id="emgi.data-acquisition-plan.v1",
             logical_key=plan["plan_id"],
+            period_key=period,
             tenant_id=tenant,
             status=status,
             entries=entries,

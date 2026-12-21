@@ -10,9 +10,11 @@ Acceptance Criteria:
 
 from __future__ import annotations
 
+import copy
 import itertools
 import json
 import random
+import shutil
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -1933,6 +1935,48 @@ def test_production_create_app_gates_only_market_intelligence_without_binding(
         bundle.engine.close()
 
 
+def _publish_ledger(
+    root: Path, contract_id: str, documents: list[tuple[str, str, dict[str, Any]]]
+) -> list[Path]:
+    """Lay out ``(logical_key, period_key, document)`` as the platform writer does."""
+
+    import hashlib
+
+    store = root / "published_products"
+    versions: list[dict[str, Any]] = []
+    paths: list[Path] = []
+    for logical_key, period_key, document in documents:
+        body = json.dumps(document, sort_keys=True).encode("utf-8")
+        sha = hashlib.sha256(body).hexdigest()
+        relative = f"{contract_id}/{logical_key}/v1/{sha}.json"
+        path = store / "documents" / relative
+        path.parent.mkdir(parents=True)
+        path.write_bytes(body)
+        paths.append(path)
+        versions.append(
+            {
+                "contract_id": contract_id,
+                "logical_key": logical_key,
+                "document_id": document.get("document_id") or document["surface_id"],
+                "version": 1,
+                "snapshot_id": f"snap-{period_key}",
+                "document_sha256": sha,
+                "document_size_bytes": len(body),
+                "document_uri": f"gs://platform-bucket/published_products/documents/{relative}",
+                "period_key": period_key,
+                "period_grain": "MONTHLY",
+                "tenant_id": TENANT_ALPHA,
+                "status": "active",
+            }
+        )
+    index = store / "index" / f"{contract_id}.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_text(
+        json.dumps({"contract_id": contract_id, "versions": versions}), encoding="utf-8"
+    )
+    return paths
+
+
 def test_production_create_app_reads_platform_publication_store_across_restart(
     monkeypatch: Any,
     tmp_path: Path,
@@ -1940,43 +1984,16 @@ def test_production_create_app_reads_platform_publication_store_across_restart(
 ) -> None:
     """The publish-store binding serves the released document after a rebuild."""
 
-    import hashlib
-
     from apps.api.oday_api.main import create_app
     from shared.infrastructure.persistence.factory import _durable_bundle
     from tests.production_composition_binding import bind_offline_score_participants
 
-    contract_id = "emgi.site-market-context.v1"
-    store = tmp_path / "published" / "published_products"
-    body = json.dumps(sample_site_context_payload, sort_keys=True).encode("utf-8")
-    sha = hashlib.sha256(body).hexdigest()
-    relative = f"{contract_id}/site-taipei-001_2026-08/v1/{sha}.json"
-    (store / "documents" / relative).parent.mkdir(parents=True)
-    (store / "documents" / relative).write_bytes(body)
-    (store / "index").mkdir()
-    (store / "index" / f"{contract_id}.json").write_text(
-        json.dumps(
-            {
-                "contract_id": contract_id,
-                "versions": [
-                    {
-                        "contract_id": contract_id,
-                        "logical_key": "site-taipei-001:2026-08",
-                        "document_id": sample_site_context_payload["document_id"],
-                        "version": 1,
-                        "snapshot_id": "snap-2026-08-a",
-                        "document_sha256": sha,
-                        "document_size_bytes": len(body),
-                        "document_uri": "gs://platform-bucket/published_products/documents/"
-                        + relative,
-                        "tenant_id": TENANT_ALPHA,
-                        "status": "active",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+    [document_path] = _publish_ledger(
+        tmp_path / "published",
+        "emgi.site-market-context.v1",
+        [("site-taipei-001_2026-08", "2026-08", sample_site_context_payload)],
     )
+    body = document_path.read_bytes()
 
     monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
     monkeypatch.setenv("ODAY_PUBLISHED_PRODUCTS_ROOT", str(tmp_path / "published"))
@@ -2001,7 +2018,7 @@ def test_production_create_app_reads_platform_publication_store_across_restart(
         assert bodies[0]["identity"]["site_id"] == "site-taipei-001"
 
         # A corrupted published byte is refused, never served.
-        (store / "documents" / relative).write_bytes(body.replace(b"Xinyi", b"Xinyy"))
+        document_path.write_bytes(body.replace(b"Xinyi", b"Xinyy"))
         app = create_app(persistence=bundle)
         with TestClient(app) as client:
             resp = client.get(
@@ -2012,6 +2029,88 @@ def test_production_create_app_reads_platform_publication_store_across_restart(
             assert "Xinyy" not in resp.text
     finally:
         bundle.engine.close()
+
+
+def test_web_client_requests_read_the_newest_of_several_published_periods(
+    monkeypatch: Any,
+    tmp_path: Path,
+    sample_site_context_payload: dict[str, Any],
+    sample_coverage_surface_payload: dict[str, Any],
+) -> None:
+    """The Web client names no period (apps/web/src/features/market-intelligence/api.ts)."""
+
+    from modules.external_data.infrastructure.published_product_store import (
+        PublishedProductStoreTransport,
+    )
+
+    def site_context(period: str, population: float) -> dict[str, Any]:
+        doc = copy.deepcopy(sample_site_context_payload)
+        doc.update(document_id=f"smc.{period}", period_key=period)
+        for context in doc["contexts"]:
+            context["period_key"] = period
+        doc["contexts"][0]["demand"]["total_population"] = population
+        return doc
+
+    def surface(period: str) -> dict[str, Any]:
+        doc = copy.deepcopy(sample_coverage_surface_payload)
+        doc["surface_id"] = f"surf.platform.{period}"
+        for blocker in doc.get("blockers", []):
+            if blocker.get("surface_id"):
+                blocker["surface_id"] = doc["surface_id"]
+        return doc
+
+    # The older period is published last, as a correction of it would be.
+    contexts = [
+        (f"smc.{period}", period, site_context(period, population))
+        for period, population in (("2026-08", 51000.0), ("2026-07", 41000.0))
+    ]
+    _publish_ledger(tmp_path, "emgi.site-market-context.v1", contexts)
+    _publish_ledger(
+        tmp_path,
+        "emgi.coverage-surface.v1",
+        [(f"surf.platform.{p}", p, surface(p)) for p in ("2026-08", "2026-07")],
+    )
+    monkeypatch.setenv("ODAY_PUBLISHED_PRODUCTS_ROOT", str(tmp_path))
+    monkeypatch.delenv("ODAY_PUBLISHED_PRODUCTS_PREFIX", raising=False)
+
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(
+            facade=MarketDataFacade(transport=PublishedProductStoreTransport.from_environment())
+        ),
+        prefix="/api/v1",
+    )
+    client = TestClient(app)
+
+    def read(path: str, status_code: int = 200) -> dict[str, Any]:
+        resp = client.get(f"/api/v1/market-intelligence{path}", headers=HEADERS_EXPANSION_ALPHA)
+        assert resp.status_code == status_code, resp.text
+        return resp.json()
+
+    assert read("/evidence/site-taipei-001")["period_key"] == "2026-08"
+    [candidate] = read("/compare?site_ids=site-taipei-001")["candidates"]
+    assert candidate["period_key"] == "2026-08"
+    assert read("/coverage")["surface_id"] == "surf.platform.2026-08"
+
+    # The same document answers when its period is named, and so do the others.
+    for period, population in (("2026-08", 51000.0), ("2026-07", 41000.0)):
+        named = read(f"/sites/site-taipei-001/context?period_key={period}")
+        assert (named["period_key"], named["demand"]["total_population"]) == (period, population)
+    assert read("/sites/site-taipei-001/context") == read(
+        "/sites/site-taipei-001/context?period_key=2026-08"
+    )
+    assert read("/coverage?surface_id=surf.platform.2026-07")["surface_id"].endswith("2026-07")
+
+    # Two documents claiming one site in one period stay a refused conflict.
+    rival = site_context("2026-08", 99000.0)
+    rival["document_id"] = "smc.rival"
+    ledger = tmp_path / "published_products"
+    shutil.rmtree(ledger / "documents" / "emgi.site-market-context.v1")
+    _publish_ledger(
+        tmp_path, "emgi.site-market-context.v1", [*contexts, ("smc.rival", "2026-08", rival)]
+    )
+    refused = read("/evidence/site-taipei-001", status_code=422)
+    assert "contexts:ambiguous_target" in json.dumps(refused)
 
 
 @pytest.mark.parametrize(
