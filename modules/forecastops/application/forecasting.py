@@ -33,6 +33,7 @@ from modules.forecastops.domain.forecasting import (
     build_store_timeseries,
     forecast_stores,
     prediction_identity,
+    resolve_alert_dimension,
     resolve_operational_dimension,
 )
 from modules.forecastops.infrastructure.forecast_engines import create_forecast_engine
@@ -403,10 +404,9 @@ class ForecastOpsService:
             metadata=metadata,
         )
 
+        alert = self._feedback_alert(feedback)
         if feedback.feedback_type is FeedbackType.ALERT_DISPOSITION:
-            alert = self.repository.get_alert(tenant_id, feedback.alert_id)
-            if alert is None:
-                raise ForecastOpsNotFoundError(f"alert {feedback.alert_id} not found")
+            assert alert is not None  # ForecastFeedback requires alert_id for this path.
             closed_alert = alert.close_with_disposition(
                 disposition=str(feedback.disposition),
                 actor=actor,
@@ -416,6 +416,23 @@ class ForecastOpsService:
             self.repository.save_alert(closed_alert)
 
         return self.repository.save_feedback(feedback)
+
+    def _feedback_alert(self, feedback: ForecastFeedback) -> Alert | None:
+        """Bind feedback to the retained alert before either submission or approval."""
+        if feedback.alert_id is None:
+            return None
+        alert = self.repository.get_alert(feedback.tenant_id, feedback.alert_id)
+        if alert is None:
+            raise ForecastOpsNotFoundError(f"alert {feedback.alert_id} not found")
+        if alert.store_id != feedback.store_id:
+            raise ForecastOpsError("feedback store_id does not match the referenced alert")
+        if feedback.feedback_type is FeedbackType.OUTCOME_CORRECTION:
+            spec = resolve_alert_dimension(alert)
+            if spec is None or spec.dimension is not OperationalDimension.REVENUE:
+                raise ForecastOpsError(
+                    "corrected_revenue cannot correct a non-revenue alert"
+                )
+        return alert
 
     def approve_outcome_correction(
         self,
@@ -439,6 +456,7 @@ class ForecastOpsService:
                 f"feedback {feedback_id} is in status {feedback.status.value} and cannot be approved"
             )
 
+        self._feedback_alert(feedback)
         current_time = now or datetime.now(UTC)
         updated_feedback = replace(
             feedback,
@@ -580,6 +598,8 @@ class ForecastOpsService:
             if forecast is None:
                 raise ForecastOpsNotFoundError(f"forecast {forecast_output_id} not found")
 
+        if forecast.store_id != store_id:
+            raise ForecastOpsError("store_id does not match the forecast output")
         series = self.repository.get_series(tenant_id, store_id)
         observations = series.observations if series is not None else ()
         feedbacks = self.repository.list_feedbacks(tenant_id, store_id=store_id)

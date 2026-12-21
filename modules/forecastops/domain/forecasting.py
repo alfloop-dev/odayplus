@@ -261,7 +261,7 @@ FORECAST_RECOMMENDED_ACTIONS: tuple[str, ...] = (
     "dispatch_equipment_maintenance",
 )
 
-_UNKNOWN_REASON_CODES = frozenset({"missing_data", "zero_denominator", "missing_baseline"})
+_UNKNOWN_REASON_CODES = frozenset({"missing_data", "zero_denominator", "missing_baseline", "missing_denominator"})
 
 
 def resolve_operational_dimension(key: str | None) -> OperationalDimensionSpec | None:
@@ -1901,7 +1901,7 @@ class UnitCostEvent:
     store_id: str
     business_date: date
     total_cost: float
-    service_units: float
+    service_units: float | None
     baseline_unit_cost: float | None
     source_snapshot_ids: tuple[str, ...] = ()
     data_provenance: str = "SIMULATED"
@@ -1931,7 +1931,7 @@ class UnitCostEvent:
             store_id=store_id,
             business_date=_parse_date(data.get("business_date") or data.get("date")),
             total_cost=float(data["total_cost"]),
-            service_units=float(data["service_units"]),
+            service_units=_optional_float(data.get("service_units")),
             baseline_unit_cost=_optional_float(data.get("baseline_unit_cost")),
             source_snapshot_ids=tuple(str(value) for value in data.get("source_snapshot_ids", ())),
             data_provenance=str(data.get("data_provenance") or "SIMULATED"),
@@ -1961,7 +1961,7 @@ class CustomerServiceTopicEvent:
     business_date: date
     topic: str
     topic_case_count: int
-    total_service_orders: int
+    total_service_orders: int | None
     source_snapshot_ids: tuple[str, ...] = ()
     data_provenance: str = "SIMULATED"
     data_quality_score: float | None = None
@@ -1991,7 +1991,10 @@ class CustomerServiceTopicEvent:
             business_date=_parse_date(data.get("business_date") or data.get("date")),
             topic=str(data["topic"]),
             topic_case_count=int(data["topic_case_count"]),
-            total_service_orders=int(data["total_service_orders"]),
+            total_service_orders=(
+                int(data["total_service_orders"])
+                if data.get("total_service_orders") is not None else None
+            ),
             source_snapshot_ids=tuple(str(value) for value in data.get("source_snapshot_ids", ())),
             data_provenance=str(data.get("data_provenance") or "SIMULATED"),
             data_quality_score=_optional_bounded_float(data.get("data_quality_score")),
@@ -2020,7 +2023,7 @@ class EquipmentDowntimeEvent:
     business_date: date
     machine_id: str
     downtime_minutes: float
-    scheduled_minutes: float
+    scheduled_minutes: float | None
     started_at: datetime | None = None
     ended_at: datetime | None = None
     fault_code: str | None = None
@@ -2055,7 +2058,7 @@ class EquipmentDowntimeEvent:
             business_date=_parse_date(data.get("business_date") or data.get("date")),
             machine_id=str(data["machine_id"]),
             downtime_minutes=float(data["downtime_minutes"]),
-            scheduled_minutes=float(data["scheduled_minutes"]),
+            scheduled_minutes=_optional_float(data.get("scheduled_minutes")),
             started_at=_parse_datetime(raw_started) if raw_started not in {None, ""} else None,
             ended_at=_parse_datetime(raw_ended) if raw_ended not in {None, ""} else None,
             fault_code=str(data["fault_code"]) if data.get("fault_code") not in {None, ""} else None,
@@ -2157,6 +2160,13 @@ def _compute_dimension_events(
 ) -> dict[str, Any]:
     if dimension is OperationalDimension.UNIT_COST:
         total_cost = sum(float(event.total_cost) for event in window_events)
+        if any(event.service_units is None for event in window_events):
+            return {
+                "numerator": total_cost,
+                "denominator": None,
+                "metric_value": None,
+                "unknown_reason": "missing_denominator",
+            }
         total_units = sum(float(event.service_units) for event in window_events)
         baselines = [
             event.baseline_unit_cost
@@ -2198,6 +2208,13 @@ def _compute_dimension_events(
         }
     if dimension is OperationalDimension.CS_TOPIC:
         total_cases = sum(int(event.topic_case_count) for event in window_events)
+        if any(event.total_service_orders is None for event in window_events):
+            return {
+                "numerator": float(total_cases),
+                "denominator": None,
+                "metric_value": None,
+                "unknown_reason": "missing_denominator",
+            }
         daily_orders: dict[date, int] = {}
         topic_counts: dict[str, int] = defaultdict(int)
         for event in window_events:
@@ -2223,6 +2240,13 @@ def _compute_dimension_events(
         }
     if dimension is OperationalDimension.EQUIPMENT_DOWNTIME:
         total_downtime = sum(float(event.downtime_minutes) for event in window_events)
+        if any(event.scheduled_minutes is None for event in window_events):
+            return {
+                "numerator": round(total_downtime, 2),
+                "denominator": None,
+                "metric_value": None,
+                "unknown_reason": "missing_denominator",
+            }
         total_scheduled = sum(float(event.scheduled_minutes) for event in window_events)
         machine_ids = sorted({str(event.machine_id) for event in window_events})
         fault_codes = sorted({str(event.fault_code) for event in window_events if event.fault_code})

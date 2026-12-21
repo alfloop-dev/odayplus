@@ -15,7 +15,10 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Protocol
 
-from modules.forecastops.domain.forecasting import is_green_alert_level
+from modules.forecastops.domain.forecasting import (
+    alert_is_unknown_observation,
+    is_actionable_alert_level,
+)
 from modules.opsboard.application.today_metrics import build_today_metrics
 
 # Exception-derived public messages share stable wording. Static dependency
@@ -156,14 +159,17 @@ def _roles(*role_ids: str) -> list[str]:
 def _is_surfaced_forecast_alert(alert: Any) -> bool:
     """Whether a ForecastOps alert row belongs in the active operator views.
 
-    Closed alerts are done, and GREEN rows record an in-band forecast rather
-    than something to act on, so neither may reach the work queue, risk
-    snapshot or notifications.
+    Only actionable, measurable alerts may reach the work queue, risk snapshot
+    or notifications. GREEN and UNKNOWN rows are retained scoring outcomes,
+    not work; closed alerts are done.
     """
 
     if _status(_value(alert, "status")).lower() == "closed":
         return False
-    return not is_green_alert_level(_status(_value(alert, "alert_level")))
+    return (
+        is_actionable_alert_level(_status(_value(alert, "alert_level")))
+        and not alert_is_unknown_observation(alert)[0]
+    )
 
 
 def _forecast_alert_issue_id(

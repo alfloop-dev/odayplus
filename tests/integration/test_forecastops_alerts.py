@@ -1027,3 +1027,83 @@ def test_worker_handle_forecast_rejects_cross_tenant_and_cross_store_operational
             persistence,
         )
 
+
+@pytest.mark.parametrize(
+    "dimension,denominator",
+    [
+        ("unit_cost", "service_units"),
+        ("cs_topic", "total_service_orders"),
+        ("equipment_downtime", "scheduled_minutes"),
+    ],
+)
+@pytest.mark.parametrize("missing_kind", ["absent", "null"])
+def test_missing_event_denominator_is_unknown_without_aborting_other_dimensions(
+    dimension, denominator, missing_kind,
+) -> None:
+    from types import SimpleNamespace
+
+    from apps.worker.oday_worker.handlers import handle_forecast
+    from modules.forecastops.domain.forecasting import coerce_operational_events
+    from modules.opsboard.application.store_ops_materializer import project_store_ops_state
+    from shared.domain import Store
+    from shared.jobs.queue import JobRecord
+
+    repo = InMemoryForecastOpsRepository()
+    origin = datetime(2026, 10, 15, tzinfo=UTC)
+    store = "store-denominator"
+    events = {
+        "unit_cost": {"total_cost": 1500, "service_units": 100, "baseline_unit_cost": 10},
+        "cs_topic": {"topic": "refund", "topic_case_count": 25, "total_service_orders": 100},
+        "equipment_downtime": {"machine_id": "M1", "downtime_minutes": 250, "scheduled_minutes": 1000},
+    }
+    for key, event in events.items():
+        event.update(event_id=f"event-{key}", business_date="2026-10-14", data_quality_score=1.0)
+    if missing_kind == "absent":
+        del events[dimension][denominator]
+    else:
+        events[dimension][denominator] = None
+    # A partial denominator must not be summed as if the window were complete.
+    complete_event = {
+        **events[dimension], "event_id": "complete-event", denominator: 100,
+    }
+    batch = {key: [value] for key, value in events.items()}
+    batch[dimension].append(complete_event)
+    ForecastOpsService(repository=repo, policy_repository=_policy_repository()).ingest_timeseries(
+        [{"store_id": store, "business_date": "2026-10-14", "actual_revenue": 50,
+          "site_score_baseline_p50": 100}],
+        tenant_id=TENANT_ID,
+    )
+    handle_forecast(
+        JobRecord(
+            job_id=f"missing-{dimension}-{missing_kind}", job_type="forecast",
+            payload={"store_id": store, "tenant_id": TENANT_ID,
+                     "prediction_origin_time": origin.isoformat(), "operational_events": batch},
+            correlation_id="corr-missing-denominator", created_at=origin,
+        ),
+        SimpleNamespace(forecastops_repository=repo, forecastops_policy_repository=_policy_repository()),
+    )
+    alerts = {alert.evidence_json["target_metric"]: alert for alert in repo.list_alerts(TENANT_ID)}
+    assert len(alerts) == 4
+    missing = alerts[dimension]
+    assert missing.alert_level is AlertLevel.UNKNOWN
+    assert missing.alert_reason_code == "missing_denominator"
+    assert missing.evidence_json["observation_status"] == "unknown"
+    assert missing.evidence_json["denominator"] is None
+    assert set(missing.evidence_json["source_event_ids"]) == {f"event-{dimension}", "complete-event"}
+    assert all(alert.alert_level is AlertLevel.RED for key, alert in alerts.items() if key != dimension)
+    assert {handoff.alert_id for handoff in repo.list_handoffs(TENANT_ID)} == {
+        alert.alert_id for key, alert in alerts.items() if key != dimension
+    }
+    state = project_store_ops_state(
+        stores=[Store(store_id=store, tenant_id=TENANT_ID, brand_id="brand", store_name="Test", store_status="open")],
+        alerts_by_store={store: list(alerts.values())},
+        existing_state=None,
+    )
+    assert {issue["sourceRef"]["id"] for issue in state["issues"]} == {
+        alert.alert_id for key, alert in alerts.items() if key != dimension
+    }
+    # Serialization preserves an unknown denominator, never turns it into zero.
+    event = coerce_operational_events(dimension, batch[dimension], default_tenant_id=TENANT_ID, default_store_id=store)[0]
+    restored = coerce_operational_events(dimension, [event.to_dict()], default_tenant_id=TENANT_ID, default_store_id=store)[0]
+    assert getattr(restored, denominator) is None
+

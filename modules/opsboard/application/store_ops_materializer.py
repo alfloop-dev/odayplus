@@ -38,8 +38,7 @@ from typing import Any
 from modules.forecastops.domain.forecasting import (
     LIGHT_DIMENSION_SPECS,
     alert_is_unknown_observation,
-    is_green_alert_level,
-    is_unknown_alert_level,
+    is_actionable_alert_level,
     resolve_alert_dimension,
 )
 from modules.opsboard.application.store_ops import (
@@ -289,7 +288,7 @@ def project_store_ops_state(
             level = str(_value(alert, "alert_level", "")).lower()
             if level not in _ALERT_LEVEL_TO_LIGHT:
                 continue
-            if is_green_alert_level(level) or is_unknown_alert_level(level):
+            if not is_actionable_alert_level(level):
                 continue
             if alert_is_unknown_observation(alert)[0]:
                 continue
