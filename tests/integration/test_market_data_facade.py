@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from collections.abc import Sequence
 from dataclasses import fields, replace
 from typing import Any
 
@@ -1032,6 +1033,184 @@ def test_published_store_does_not_guess_between_periods_it_cannot_order(
     with pytest.raises(MarketDataValidationError):
         _default_period(tmp_path, expansion_principal)
     assert _read_site_context(tmp_path, expansion_principal).period_key == "2026-08"
+
+
+def _site_in_period(
+    payload: dict[str, Any], site_id: str, period: str, population: float
+) -> dict[str, Any]:
+    doc = _site_context_for(payload, period)
+    doc["document_id"] = f"smc.{site_id}.{period}"
+    context = doc["contexts"][0]
+    context["context_id"] = f"smc-ctx-{site_id}-{period}"
+    context["identity"]["site_id"] = site_id
+    context["demand"]["total_population"] = population
+    return doc
+
+
+def _publish_site_periods(
+    root: Any, payload: dict[str, Any], *published: tuple[str, str, float]
+) -> None:
+    entries: list[dict[str, Any]] = []
+    for site_id, period, population in published:
+        _publish(
+            root,
+            _site_in_period(payload, site_id, period, population),
+            logical_key=f"{site_id}:{period}",
+            period_key=period,
+            entries=entries,
+        )
+
+
+#: Site A is published for two periods, site B only for the older one (the
+#: reviewed case: A in 2026-10 and 2026-11, B in 2026-10 only).
+_A_NEWER_THAN_B = (
+    ("site-a", "2026-07", 41000.0),
+    ("site-a", "2026-08", 51000.0),
+    ("site-b", "2026-07", 35000.0),
+)
+
+
+def _compare_in_store(
+    root: Any, principal: Principal, site_ids: Sequence[str], *, period_key: str | None = None
+):
+    from modules.market_intelligence_api.application.service import MarketIntelligenceService
+    from modules.market_intelligence_api.domain.models import CandidateCompareRequest
+
+    service = MarketIntelligenceService(facade=_store_facade(root), enforce_auth=True)
+    return service.compare_candidates(
+        CandidateCompareRequest(
+            site_ids=list(site_ids),
+            period_grain="MONTHLY",
+            period_key=period_key,
+            tenant_id="tenant-alpha",
+        ),
+        principal=principal,
+    )
+
+
+def test_published_store_default_period_is_the_publications_not_the_items(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_site_periods(tmp_path, sample_site_context_payload, *_A_NEWER_THAN_B)
+    facade = _store_facade(tmp_path)
+
+    def read(site_id: str, **period: str) -> SiteMarketContext:
+        return facade.get_site_market_context(
+            site_id, tenant_id="tenant-alpha", principal=expansion_principal, **period
+        )
+
+    assert read("site-a").period_key == "2026-08"
+    # Site B is not answered from an older month in place of the current one.
+    with pytest.raises(MarketDataNotFoundError):
+        read("site-b")
+    # Both periods stay valid when named.
+    for site_id in ("site-a", "site-b"):
+        assert read(site_id, period_key="2026-07").period_key == "2026-07"
+
+
+@pytest.mark.parametrize("order", [("site-a", "site-b"), ("site-b", "site-a")])
+def test_compare_never_ranks_candidates_of_different_periods_together(
+    tmp_path, sample_site_context_payload, expansion_principal, order
+):
+    _publish_site_periods(tmp_path, sample_site_context_payload, *_A_NEWER_THAN_B)
+
+    result = _compare_in_store(tmp_path, expansion_principal, order)
+
+    assert result.period_key == "2026-08"
+    assert {c.site_id: c.period_key for c in result.candidates} == {
+        "site-a": "2026-08",
+        "site-b": "2026-08",
+    }
+    by_id = {c.site_id: c for c in result.candidates}
+    assert by_id["site-a"].population == 51000.0
+    assert by_id["site-b"].overall_readiness == "unavailable"
+    assert by_id["site-b"].population is None
+    assert by_id["site-b"].reasons == [
+        "Site context not published for site_id=site-b in period 2026-08; "
+        "not comparable with the other candidates"
+    ]
+    demand = result.domain_comparisons["demand"]
+    assert demand.values_by_candidate == {"site-a": 51000.0, "site-b": None}
+    assert demand.missing_candidate_ids == ["site-b"]
+    assert result.best_in_class["demand"] == "site-a"
+    assert result.to_dict()["period_key"] == "2026-08"
+
+
+def test_compare_in_a_named_period_reads_every_candidate_in_it(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_site_periods(tmp_path, sample_site_context_payload, *_A_NEWER_THAN_B)
+
+    result = _compare_in_store(
+        tmp_path, expansion_principal, ["site-a", "site-b"], period_key="2026-07"
+    )
+    assert result.period_key == "2026-07"
+    assert {c.site_id: (c.period_key, c.population) for c in result.candidates} == {
+        "site-a": ("2026-07", 41000.0),
+        "site-b": ("2026-07", 35000.0),
+    }
+    assert result.best_in_class["demand"] == "site-a"
+    assert all(not c.reasons for c in result.candidates)
+
+    # A period nobody publishes ranks nobody, and says so for each candidate.
+    empty = _compare_in_store(
+        tmp_path, expansion_principal, ["site-a", "site-b"], period_key="2026-09"
+    )
+    assert empty.period_key == "2026-09"
+    assert empty.best_in_class["demand"] is None
+    assert [c.reasons for c in empty.candidates] == [
+        [
+            f"Site context not published for site_id={site} in period 2026-09; "
+            "not comparable with the other candidates"
+        ]
+        for site in ("site-a", "site-b")
+    ]
+
+
+def test_compare_with_a_single_published_period_ranks_every_candidate(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_site_periods(
+        tmp_path,
+        sample_site_context_payload,
+        ("site-a", "2026-08", 51000.0),
+        ("site-b", "2026-08", 35000.0),
+    )
+
+    result = _compare_in_store(tmp_path, expansion_principal, ["site-b", "site-a"])
+
+    assert result.period_key == "2026-08"
+    assert result.domain_comparisons["demand"].values_by_candidate == {
+        "site-a": 51000.0,
+        "site-b": 35000.0,
+    }
+    assert result.best_in_class["demand"] == "site-a"
+
+
+def test_compare_still_refuses_two_publications_of_one_candidate_in_its_period(
+    tmp_path, sample_site_context_payload, expansion_principal
+):
+    _publish_site_periods(
+        tmp_path,
+        sample_site_context_payload,
+        ("site-a", "2026-08", 51000.0),
+        ("site-b", "2026-08", 35000.0),
+    )
+    rival = _site_in_period(sample_site_context_payload, "site-a", "2026-08", 99000.0)
+    rival["document_id"] = "smc.site-a.rival"
+    index = json.loads(
+        (tmp_path / "published_products" / "index" / f"{_SMC}.json").read_text(encoding="utf-8")
+    )
+    _publish(
+        tmp_path, rival, logical_key="site-a:rival", period_key="2026-08", entries=index["versions"]
+    )
+
+    for period_key in (None, "2026-08"):
+        with pytest.raises(MarketIntelligenceValidationError) as refused:
+            _compare_in_store(
+                tmp_path, expansion_principal, ["site-a", "site-b"], period_key=period_key
+            )
+        assert "contexts:ambiguous_target" in refused.value.details["integrity_violations"]
 
 
 def test_published_store_rejects_a_ledger_period_its_document_contradicts(

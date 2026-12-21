@@ -5648,6 +5648,24 @@ def published_products_binding_checks(
         )
     root = env.get(PUBLISHED_PRODUCTS_ROOT_ENV, "")
     if not root:
+        # Unbound is the whole binding gone: a store still mounted under no
+        # configured path is a reader nothing verifies, so it is refused too.
+        storage_volumes = [
+            item
+            for item in entries(template, "volumes")
+            if isinstance(item.get("csi"), Mapping)
+            and item["csi"].get("driver") == _GCS_VOLUME_DRIVER
+        ]
+        checks.append(
+            CheckResult(
+                not storage_volumes,
+                "published-products:unmounted",
+                "no Cloud Storage volume is attached, as requested"
+                if not storage_volumes
+                else f"{len(storage_volumes)} Cloud Storage volume(s) still attached "
+                f"although {PUBLISHED_PRODUCTS_ROOT_ENV} is unset",
+            )
+        )
         return checks
 
     mounts = [
@@ -5694,6 +5712,25 @@ def published_products_binding_checks(
             "the mounted volume is read-only"
             if read_only
             else "the mounted volume is not read-only; the API must never write the store",
+        )
+    )
+    # A retraction reaches the API only when the ledger is re-read from the
+    # bucket; Cloud Storage FUSE otherwise serves object metadata cached for 60s.
+    mount_options = _resolve_path(csi, ("volumeAttributes", "mountOptions"))
+    options = (
+        {part.strip() for part in re.split(r"[;,]", mount_options) if part.strip()}
+        if isinstance(mount_options, str)
+        else set()
+    )
+    ttl_ok = "metadata-cache-ttl-secs=0" in options
+    checks.append(
+        CheckResult(
+            ttl_ok,
+            "published-products:metadata_ttl",
+            "the mounted volume caches no object metadata"
+            if ttl_ok
+            else "the mounted volume does not set metadata-cache-ttl-secs=0; "
+            "a retracted publication could still be served",
         )
     )
     return checks

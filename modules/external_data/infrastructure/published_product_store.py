@@ -17,10 +17,13 @@ store share one matching and ambiguity rule.
 
 Period default: the platform publishes one document per period and keeps every
 period active. A query naming neither a document nor a period is answered from
-the newest published period that matches it, by the ledger's ``period_key``
-rather than by publication order, so a re-published older period never replaces
-a newer one. The answer states its own period. Two documents matching within
-one period are still a conflict and are refused.
+the publication's default period: the newest ``period_key`` the ledger publishes
+for the tenant and grain asked about, by key rather than by publication order,
+so a re-published older period never replaces a newer one. The default belongs
+to the publication, not to the query: it is the same period for every item, so
+an item missing from it is not found rather than answered from an older period,
+and reads made together never mix months. The answer states its own period. Two
+documents matching within one period are still a conflict and are refused.
 
 Fail-closed outcomes:
 
@@ -158,13 +161,10 @@ class PublishedProductStoreTransport:
         params: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any] | None:
         entries = self.active_entries(contract_id, tenant_id=_requested_tenant(params))
-        for candidates in self._newest_period_first(contract_id, entries, document_id, params):
-            document = self._published(contract_id, candidates).fetch_document(
-                contract_id, document_id=document_id, params=params
-            )
-            if document is not None:
-                return document
-        return None
+        entries = self._in_default_period(contract_id, entries, document_id, params)
+        return self._published(contract_id, entries).fetch_document(
+            contract_id, document_id=document_id, params=params
+        )
 
     def query_records(
         self,
@@ -208,18 +208,19 @@ class PublishedProductStoreTransport:
         return list(active.values())
 
     @staticmethod
-    def _newest_period_first(
+    def _in_default_period(
         contract_id: str,
         entries: list[Mapping[str, Any]],
         document_id: str | None,
         params: Mapping[str, Any] | None,
-    ) -> list[list[Mapping[str, Any]]]:
-        """``entries`` in the groups a query is put to, one after the other.
+    ) -> list[Mapping[str, Any]]:
+        """``entries`` narrowed to the default period where a query leaves it open.
 
-        One group per period, newest first, where the query leaves the period
-        open; otherwise a single group, so every match is weighed together.
-        Periods the ledger leaves out, or states in grains the query does not
-        choose between, have no order and are not guessed at.
+        The default is chosen from the ledger alone -- the newest period
+        published for the tenant and grain asked about -- never from which item
+        a query names. Periods the ledger leaves out, or states in grains the
+        query does not choose between, have no order and are not guessed at:
+        every entry is then weighed together, so two matches are refused.
         """
         query = params or {}
         period_params = _PERIOD_PARAMS.get(contract_id)
@@ -228,17 +229,22 @@ class PublishedProductStoreTransport:
             or document_id
             or any(query.get(name) is not None for name in period_params)
         ):
-            return [entries]
-        by_period: dict[str, list[Mapping[str, Any]]] = {}
-        for entry in entries:
-            period_key = entry.get("period_key")
-            if not isinstance(period_key, str) or not period_key.strip():
-                return [entries]
-            by_period.setdefault(period_key, []).append(entry)
-        if query.get("period_grain") is None:
+            return entries
+        grain = query.get("period_grain")
+        grain = getattr(grain, "value", grain)
+        if grain is None:
             if len({entry.get("period_grain") for entry in entries}) > 1:
-                return [entries]
-        return [by_period[period_key] for period_key in sorted(by_period, reverse=True)]
+                return entries
+            in_grain = entries
+        else:
+            in_grain = [
+                entry for entry in entries if entry.get("period_grain") in (None, str(grain))
+            ]
+        periods = {entry.get("period_key") for entry in in_grain}
+        if not periods or not all(isinstance(key, str) and key.strip() for key in periods):
+            return entries
+        default = max(periods)
+        return [entry for entry in in_grain if entry["period_key"] == default]
 
     def _published(
         self, contract_id: str, entries: Sequence[Mapping[str, Any]]

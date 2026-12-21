@@ -581,6 +581,20 @@ class MarketIntelligenceService:
             )
         )
 
+        # One period for every candidate, decided before any is read: ranking
+        # values of different months together is no comparison.
+        period_key = request.period_key or self._compare_period(
+            request, tenant_id=effective_tenant, principal=principal
+        )
+
+        def not_comparable(kind: str, candidate_id: str) -> list[str]:
+            if period_key is None:
+                return [f"{kind} not found for {candidate_id}; nothing is published to compare"]
+            return [
+                f"{kind} not published for {candidate_id} in period {period_key}; "
+                "not comparable with the other candidates"
+            ]
+
         seen_digests: dict[tuple[str, ...], str] = {}
 
         # 1. Fetch site contexts
@@ -589,7 +603,7 @@ class MarketIntelligenceService:
                 ctx = self._read_site(
                     site_id,
                     period_grain=request.period_grain,
-                    period_key=request.period_key,
+                    period_key=period_key,
                     tenant_id=effective_tenant,
                     principal=principal,
                     seen_digests=seen_digests,
@@ -612,9 +626,9 @@ class MarketIntelligenceService:
                             "listing",
                             "event",
                         ],
-                        reasons=[f"Site context not found for site_id={site_id}"],
+                        reasons=not_comparable("Site context", f"site_id={site_id}"),
                         period_grain=request.period_grain,
-                        period_key=request.period_key or "",
+                        period_key=period_key or "",
                     )
                 )
 
@@ -624,7 +638,7 @@ class MarketIntelligenceService:
                 cell = self._read_cell(
                     cell_id,
                     period_grain=request.period_grain,
-                    period_key=request.period_key,
+                    period_key=period_key,
                     tenant_id=effective_tenant,
                     principal=principal,
                     seen_digests=seen_digests,
@@ -647,8 +661,9 @@ class MarketIntelligenceService:
                             "listing",
                             "event",
                         ],
+                        reasons=not_comparable("Market cell profile", f"cell_id={cell_id}"),
                         period_grain=request.period_grain,
-                        period_key=request.period_key or "",
+                        period_key=period_key or "",
                     )
                 )
 
@@ -855,8 +870,40 @@ class MarketIntelligenceService:
             missing_domains_by_candidate=missing_domains_by_candidate,
             total_candidates=len(candidates),
             period_grain=request.period_grain,
-            period_key=request.period_key,
+            period_key=period_key,
         )
+
+    def _compare_period(
+        self,
+        request: CandidateCompareRequest,
+        *,
+        tenant_id: str | None,
+        principal: Principal | None,
+    ) -> str | None:
+        """The period a comparison naming none is made in: the publication's default.
+
+        The data platform answers a read naming no period from its default
+        period, so the first candidate it publishes, in request order, states
+        that period; every candidate is then read in it by name. ``None`` when
+        no candidate is published at all.
+        """
+        reads = [(self._read_site, site_id) for site_id in request.site_ids] + [
+            (self._read_cell, cell_id) for cell_id in request.cell_ids
+        ]
+        for read, candidate_id in reads:
+            try:
+                item = read(
+                    candidate_id,
+                    period_grain=request.period_grain,
+                    period_key=None,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                    seen_digests={},
+                )
+            except MarketIntelligenceNotFoundError:
+                continue
+            return item.period_key
+        return None
 
     # -----------------------------------------------------------------------
     # Evidence & Lineage

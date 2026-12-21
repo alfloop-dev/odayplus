@@ -10730,7 +10730,10 @@ def _published_volume(name: str = "published-products", **csi: object) -> dict[s
         "csi": {
             "driver": "gcsfuse.run.googleapis.com",
             "readOnly": True,
-            "volumeAttributes": {"bucketName": "platform-publications"},
+            "volumeAttributes": {
+                "bucketName": "platform-publications",
+                "mountOptions": "metadata-cache-ttl-secs=0",
+            },
             **csi,
         },
     }
@@ -10990,8 +10993,18 @@ def test_deployment_validator_accepts_the_requested_published_products_binding()
         (lambda s, c: c["env"].pop(0), "env:ODAY_PUBLISHED_PRODUCTS_ROOT"),
         (lambda s, c: c["env"][1].update(value="other"), "env:ODAY_PUBLISHED_PRODUCTS_PREFIX"),
         (
-            lambda s, c: s["volumes"][0]["csi"].update(volumeAttributes={"bucketName": "other"}),
+            lambda s, c: s["volumes"][0]["csi"]["volumeAttributes"].update(bucketName="other"),
             "bucket",
+        ),
+        (
+            lambda s, c: s["volumes"][0]["csi"]["volumeAttributes"].pop("mountOptions"),
+            "metadata_ttl",
+        ),
+        (
+            lambda s, c: s["volumes"][0]["csi"]["volumeAttributes"].update(
+                mountOptions="metadata-cache-ttl-secs=60"
+            ),
+            "metadata_ttl",
         ),
         (lambda s, c: s["containers"].append({}), "service"),
     ],
@@ -11010,7 +11023,47 @@ def test_deployment_validator_refuses_an_unrequested_published_products_binding(
     assert _published_products_failures(_bound_api_service(), _NO_PUBLISHED_PRODUCTS) == [
         "published-products:env:ODAY_PUBLISHED_PRODUCTS_ROOT",
         "published-products:env:ODAY_PUBLISHED_PRODUCTS_PREFIX",
+        "published-products:unmounted",
     ]
+
+
+def test_deployment_validator_refuses_a_store_still_mounted_after_the_binding_is_removed() -> None:
+    # The environment is cleared as requested, but the store is still attached.
+    leftover = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/publications"}],
+        volumes=[_published_volume()],
+    )
+    assert _published_products_failures(leftover, _NO_PUBLISHED_PRODUCTS) == [
+        "published-products:unmounted"
+    ]
+    # A volume without its mount is still a residue of the binding.
+    leftover["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] = []
+    assert _published_products_failures(leftover, _NO_PUBLISHED_PRODUCTS) == [
+        "published-products:unmounted"
+    ]
+
+
+def test_release_stops_when_cloud_run_keeps_the_store_after_the_binding_is_removed(
+    tmp_path: Path,
+) -> None:
+    # The entrypoint only clears volumes when its snapshot shows a store; a
+    # snapshot that misses one must not let the candidate through.
+    previous = _api_service(
+        mounts=[{"name": "published-products", "mountPath": "/mnt/old"}],
+        volumes=[_published_volume()],
+    )
+    stale_snapshot = tmp_path / "stale-snapshot.json"
+    stale_snapshot.write_text(json.dumps(_api_service()), encoding="utf-8")
+    result, _ = _deploy_api_with_published_products(
+        tmp_path,
+        _NO_PUBLISHED_PRODUCTS,
+        previous=previous,
+        API_TRAFFIC_SNAPSHOT=str(stale_snapshot),
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "API_STEP_PASSED" not in result.stdout
+    assert "published-products:unmounted" in result.stdout
 
 
 def test_published_products_names_are_the_ones_the_api_and_workflow_use() -> None:

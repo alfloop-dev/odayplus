@@ -2113,6 +2113,88 @@ def test_web_client_requests_read_the_newest_of_several_published_periods(
     assert "contexts:ambiguous_target" in json.dumps(refused)
 
 
+def test_compare_ranks_candidates_only_within_one_published_period(
+    monkeypatch: Any,
+    tmp_path: Path,
+    sample_site_context_payload: dict[str, Any],
+) -> None:
+    """Site 001 is published for two periods, site 002 for the older one only.
+
+    The reviewed case (001 in 2026-10 and 2026-11, 002 in 2026-10 only): read
+    one by one, each site's newest month was ranked against the other's.
+    """
+
+    from modules.external_data.infrastructure.published_product_store import (
+        PublishedProductStoreTransport,
+    )
+
+    def period_document(period: str, sites: set[str], population: float) -> dict[str, Any]:
+        doc = copy.deepcopy(sample_site_context_payload)
+        doc.update(document_id=f"smc.{period}", period_key=period)
+        doc["contexts"] = [c for c in doc["contexts"] if c["identity"]["site_id"] in sites]
+        for context in doc["contexts"]:
+            context["period_key"] = period
+        doc["contexts"][0]["demand"]["total_population"] = population
+        return doc
+
+    both = {"site-taipei-001", "site-taipei-002"}
+    _publish_ledger(
+        tmp_path,
+        "emgi.site-market-context.v1",
+        [
+            ("smc.2026-08", "2026-08", period_document("2026-08", {"site-taipei-001"}, 99000.0)),
+            ("smc.2026-07", "2026-07", period_document("2026-07", both, 50000.0)),
+        ],
+    )
+    monkeypatch.setenv("ODAY_PUBLISHED_PRODUCTS_ROOT", str(tmp_path))
+    monkeypatch.delenv("ODAY_PUBLISHED_PRODUCTS_PREFIX", raising=False)
+    app = FastAPI()
+    app.include_router(
+        create_market_intelligence_router(
+            facade=MarketDataFacade(transport=PublishedProductStoreTransport.from_environment())
+        ),
+        prefix="/api/v1",
+    )
+    client = TestClient(app)
+
+    def compare(**params: str) -> dict[str, Any]:
+        resp = client.get(
+            "/api/v1/market-intelligence/compare",
+            params={"site_ids": "site-taipei-002,site-taipei-001", **params},
+            headers=HEADERS_EXPANSION_ALPHA,
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    # Unnamed: the publication's current period, for both sites.
+    current = compare()
+    assert current["period_key"] == "2026-08"
+    assert {c["site_id"]: c["period_key"] for c in current["candidates"]} == dict.fromkeys(
+        both, "2026-08"
+    )
+    [missing] = [c for c in current["candidates"] if c["site_id"] == "site-taipei-002"]
+    assert missing["overall_readiness"] == "unavailable"
+    assert missing["reasons"] == [
+        "Site context not published for site_id=site-taipei-002 in period 2026-08; "
+        "not comparable with the other candidates"
+    ]
+    demand = current["domain_comparisons"]["demand"]
+    assert demand["values_by_candidate"] == {"site-taipei-001": 99000.0, "site-taipei-002": None}
+    assert demand["missing_candidate_ids"] == ["site-taipei-002"]
+
+    # Named: both sites in that period, ranked together.
+    older = compare(period_key="2026-07")
+    assert older["period_key"] == "2026-07"
+    assert {c["site_id"]: c["period_key"] for c in older["candidates"]} == dict.fromkeys(
+        both, "2026-07"
+    )
+    assert older["domain_comparisons"]["demand"]["values_by_candidate"] == {
+        "site-taipei-001": 50000.0,
+        "site-taipei-002": 35000.0,
+    }
+    assert older["best_in_class"]["demand"] == "site-taipei-001"
+
+
 @pytest.mark.parametrize(
     ("route", "contract_id", "fixture_name", "malformed_field"),
     [
