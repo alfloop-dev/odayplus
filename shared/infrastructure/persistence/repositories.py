@@ -2796,6 +2796,19 @@ class DurableArtifactStore:
     def list_artifacts_for_version(self, model_name: str, version: str) -> list[ArtifactRecord]:
         return [record for record in self.list_artifacts(model_name) if record.version == version]
 
+    def restore_artifact(self, artifact_id: str, record: ArtifactRecord | None) -> None:
+        if record is None:
+            self._store.engine.execute(
+                "DELETE FROM durable_documents WHERE collection = ? AND doc_id = ?",
+                (self._RECORDS, artifact_id),
+            )
+            return
+        if record.artifact_id != artifact_id or self._store.get(
+            self._BLOBS, record.content_digest
+        ) is None:
+            raise ValueError(f"artifact {artifact_id!r} cannot be restored to {record.uri!r}")
+        self._store.put(self._RECORDS, artifact_id, record, group_key=record.model_name)
+
     def verify(self, artifact_id: str) -> bool:
         record = self.get_artifact(artifact_id)
         if record is None:

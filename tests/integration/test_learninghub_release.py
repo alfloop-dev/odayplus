@@ -1642,7 +1642,10 @@ def test_release_fails_closed_when_required_governance_tags_are_not_projected(
     assert repository.get_model_version(v2.model_name, v2.version).stage is ModelStage.DEV
 
 
-def _release_api_client(repository: InMemoryLearningHubRepository, registry, *, publish_enabled=False):
+def _release_api_client(
+    repository: InMemoryLearningHubRepository, registry, *, publish_enabled=False,
+    artifact_store=None,
+):
     from fastapi import FastAPI, Request
     from fastapi.testclient import TestClient
 
@@ -1668,6 +1671,7 @@ def _release_api_client(repository: InMemoryLearningHubRepository, registry, *, 
             repository=repository,
             registry=registry,
             audit_log=InMemoryAuditLog(),
+            artifact_store=artifact_store,
             feature_flags=owner, job_queue=queue,
         )
     )
@@ -3058,9 +3062,6 @@ def _registered_state(repository, registry, client, headers, model_name: str, ve
     assert (evidence.status_code, detail.status_code) == (200, 200)
     manifest = evidence.json()
     manifest.pop("generated_at")
-    for entry in manifest["versions"]:
-        for artifact in entry["artifacts"]:
-            artifact.pop("created_at")
     return {
         "version": repository.get_model_version(model_name, version),
         "remote": registry._to_domain(registry._require_model_version(model_name, version)),
@@ -3075,11 +3076,49 @@ def _registered_state(repository, registry, client, headers, model_name: str, ve
         },
         "detail": detail.json(),
         "evidence": manifest,
+        "runtime": _runtime_admission(registry, model_name),
     }
 
 
+def _runtime_admission(registry, model_name: str) -> object:
+    """What the production runtime admits for the model's production alias."""
+    from models.shared_ml.production_runtime import MlflowProductionModelRuntime
+
+    runtime = MlflowProductionModelRuntime(
+        tracking_uri=registry.tracking_uri, client=registry.client,
+        model_names={"learninghub": model_name},
+    )
+    production = registry.get_by_alias(model_name=model_name, alias=ModelAlias.PRODUCTION)
+    if production is None:
+        return None
+    # Test models lack production lineage, so compare what the runtime reads
+    # from the registry along with its verdict on it.
+    remote = registry.client.get_model_version_by_alias(model_name, ModelAlias.PRODUCTION.value)
+    read = {
+        "model_version": production.version,
+        "registry_version": str(remote.version),
+        "stage": remote.current_stage,
+        "tags": dict(remote.tags),
+        "aliases": sorted(remote.aliases),
+    }
+    try:
+        read["admission"] = runtime.read_admission(
+            service="learninghub",
+            expected_feature_schema_version=production.feature_schema_version,
+        )
+    except Exception as exc:
+        read["admission"] = ("refused", type(exc).__name__, str(exc))
+    return read
+
+
 @pytest.mark.parametrize("backend", _REGISTRY_BACKENDS)
-@pytest.mark.parametrize("failure", ["artifact-lineage", "run-lineage", "remote-write", "card-write", "sql-error"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "artifact-lineage", "run-lineage", "remote-write", "card-write", "sql-error",
+        "sql-after-remote-version", "sql-after-remote-alias", "commit-failure",
+    ],
+)
 def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
     tmp_path, monkeypatch, backend: str, failure: str,
 ) -> None:
@@ -3091,7 +3130,7 @@ def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
     from tests.integration._authz import auth_headers
 
     engine, repository, artifacts, name = _registry_backend(backend, tmp_path, monkeypatch)
-    if failure == "sql-error" and engine is None:
+    if failure in {"sql-error", "commit-failure"} and engine is None:
         pytest.skip("only a SQL backend can fail a statement inside its transaction")
     try:
         registry = MlflowRegistryAdapter(repository)
@@ -3111,6 +3150,7 @@ def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
         headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
         before = _registered_state(repository, registry, client, headers, name, version)
         assert before["detail"]["versions"][0]["validation_run"]["passed"] is True
+        assert before["runtime"]["model_version"] == version
 
         # A new snapshot, run and card that agree with each other.
         snapshot = service.register_dataset_snapshot(_rows(), dataset_snapshot_id=f"{name}-replacement")
@@ -3131,7 +3171,13 @@ def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
             "remote-write": "injected remote failure",
             "card-write": "injected card failure",
             "sql-error": "no_such_relation",
+            "sql-after-remote-version": "no_such_relation|injected durable failure",
+            "sql-after-remote-alias": "no_such_relation|injected durable failure",
+            "commit-failure": "injected commit failure",
         }[failure]
+        remote_effects = {
+            "remote-write", "sql-after-remote-version", "sql-after-remote-alias", "commit-failure",
+        }
         remote_writes: list[str] = []
         write_tags = registry._write_model_version_tags
         if failure == "artifact-lineage":
@@ -3146,6 +3192,43 @@ def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
                 raise RuntimeError(expected)
 
             monkeypatch.setattr(registry, "_transition_mlflow_stage", fail_once)
+        elif failure in {"sql-after-remote-version", "sql-after-remote-alias"}:
+            # MLflow already carries the new tags, stage and an extra alias when
+            # the durable write fails; PostgreSQL then aborts the transaction.
+            replacement = replacement._replace(
+                aliases=replacement.aliases | {ModelAlias.SHADOW}
+            )
+            method = "save_model_version" if failure.endswith("version") else "set_alias"
+            durable_write = getattr(repository, method)
+
+            def fail_durable_once(*args, **kwargs):
+                monkeypatch.setattr(repository, method, durable_write)
+                assert registry.get_by_alias(model_name=name, alias=ModelAlias.SHADOW).version == version
+                if engine is not None:
+                    engine.execute("INSERT INTO no_such_relation VALUES (1)")
+                raise RuntimeError("injected durable failure")
+
+            monkeypatch.setattr(repository, method, fail_durable_once)
+        elif failure == "commit-failure":
+            from contextlib import contextmanager
+
+            run_guard = repository.validation_run_guard
+            depth = [0]
+
+            @contextmanager
+            def fail_at_commit(*args, **kwargs):
+                depth[0] += 1
+                try:
+                    with run_guard(*args, **kwargs):
+                        yield
+                finally:
+                    depth[0] -= 1
+                if depth[0] == 0:
+                    # Everything inside is written, MLflow included; the root
+                    # transaction around it then fails to commit.
+                    raise RuntimeError(expected)
+
+            monkeypatch.setattr(repository, "validation_run_guard", fail_at_commit)
         else:
             save_card = repository.save_model_card
 
@@ -3167,8 +3250,9 @@ def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
                 model_version=replacement, model_card=card, validation_run=run
             )
 
-        # Only a failure inside MLflow itself leaves remote writes to undo.
-        assert bool(remote_writes) is (failure == "remote-write")
+        # Lineage and card refusals stop before MLflow; the rest leave remote
+        # writes that are undone only after the transaction has ended.
+        assert bool(remote_writes) is (failure in remote_effects)
         assert repository.get_validation_run(run.validation_run_id) is None
         assert _registered_state(repository, registry, client, headers, name, version) == before
     finally:
@@ -3176,38 +3260,56 @@ def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
             engine.close()
 
 
-def test_registration_api_refusal_keeps_model_artifact_detail_and_evidence() -> None:
+@pytest.mark.parametrize("backend", _REGISTRY_BACKENDS)
+@pytest.mark.parametrize("artifact_kind", ["model", "other"], ids=["existing-slot", "new-slot"])
+def test_registration_api_refusal_keeps_model_artifact_detail_and_evidence(
+    tmp_path, monkeypatch, backend: str, artifact_kind: str,
+) -> None:
     from shared.auth import Role
     from tests.integration._authz import auth_headers
 
-    repository = InMemoryLearningHubRepository()
-    registry = MlflowRegistryAdapter(repository)
-    service = LearningHubService(
-        repository=repository, registry=registry, audit_log=InMemoryAuditLog()
-    )
-    for snapshot_id in ("api-original", "api-replacement"):
-        service.register_dataset_snapshot(_rows(), dataset_snapshot_id=snapshot_id)
-    client = _release_api_client(repository, registry)
-    headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
-    name = "forecast_revenue_interval"
-    path = f"/learninghub/models/{name}/versions"
-    created = client.post(path, json=_registration_body("api-original"), headers=headers)
-    assert created.status_code == 201
-    before = _registered_state(repository, registry, client, headers, name, "2.0.0")
+    engine, repository, artifacts, name = _registry_backend(backend, tmp_path, monkeypatch)
+    try:
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository, registry=registry, artifact_store=artifacts,
+            audit_log=InMemoryAuditLog(),
+        )
+        for snapshot_id in ("api-original", "api-replacement"):
+            service.register_dataset_snapshot(_rows(), dataset_snapshot_id=f"{name}-{snapshot_id}")
+        client = _release_api_client(repository, registry, artifact_store=artifacts)
+        headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+        path = f"/learninghub/models/{name}/versions"
+        created = client.post(
+            path, json=_registration_body(f"{name}-api-original"), headers=headers
+        )
+        assert created.status_code == 201
+        before = _registered_state(repository, registry, client, headers, name, "2.0.0")
+        slot = f"{name}/2.0.0/{artifact_kind}"
+        slot_before = artifacts.get_artifact(slot)
+        assert (slot_before is not None) is (artifact_kind == "model")
 
-    refused = client.post(
-        path,
-        json={**_registration_body("api-replacement"), "artifact_content": "another-model"},
-        headers=headers,
-    )
+        refused = client.post(
+            path,
+            json={
+                **_registration_body(f"{name}-api-replacement"),
+                "artifact_content": "another-model",
+                "artifact_kind": artifact_kind,
+            },
+            headers=headers,
+        )
 
-    assert refused.status_code == 422
-    assert "immutable artifact lineage" in refused.json()["detail"]
-    after = _registered_state(repository, registry, client, headers, name, "2.0.0")
-    assert after == before
-    entry = after["evidence"]["versions"][0]
-    assert entry["validation_run_id"] == created.json()["validation"]["validation_run_id"]
-    assert entry["artifact_uri"] in {artifact["uri"] for artifact in entry["artifacts"]}
+        assert refused.status_code == 422
+        assert "immutable artifact lineage" in refused.json()["detail"]
+        assert artifacts.get_artifact(slot) == slot_before
+        after = _registered_state(repository, registry, client, headers, name, "2.0.0")
+        assert after == before
+        entry = after["evidence"]["versions"][0]
+        assert entry["validation_run_id"] == created.json()["validation"]["validation_run_id"]
+        assert entry["artifact_uri"] in {artifact["uri"] for artifact in entry["artifacts"]}
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 @pytest.mark.parametrize("backend", _REGISTRY_BACKENDS)
@@ -3285,6 +3387,73 @@ def test_rollback_refuses_backtest_receipt_replaced_between_intent_and_first_sta
         assert restored.artifact_uri == target.artifact_uri
         assert decision.backtest_receipt_id == newer_receipt_id
         assert restored.monitoring_config["backtest_receipt_id"] == newer_receipt_id
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize("backend", _REGISTRY_BACKENDS)
+def test_rollback_refuses_a_target_whose_latest_receipt_failed_before_intent(
+    tmp_path, monkeypatch, backend: str,
+) -> None:
+    from models.shared_ml import ValidationStatus
+
+    engine, repository, _, name = _registry_backend(backend, tmp_path, monkeypatch)
+    try:
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository, registry=registry,
+            audit_log=DurableAuditLog(engine) if engine is not None else InMemoryAuditLog(),
+        )
+        enable_model_publish(service, tenant_id="tenant-modeling")
+        target = _prepare_candidate(
+            service, "1.0.0", model_name=name, decision_policy=_policy_for_model(name)
+        )
+        _release_full(
+            service, version=target.version, rollback_target=target.version, model_name=name
+        )
+        current = _prepare_candidate(
+            service, "1.1.0", model_name=name, decision_policy=_policy_for_model(name)
+        )
+        _release_full(
+            service, version=current.version, rollback_target=target.version, model_name=name
+        )
+        # The target keeps its PASSED validation run and approved card, but its
+        # latest backtest receipt failed before anyone asked for the rollback.
+        passed = repository.get_backtest_receipt(name, target.version)
+        failed = service.register_backtest_receipt(
+            replace(
+                passed, receipt_id=f"bt-failed-{name}", status=ValidationStatus.FAILED,
+                audit_event_id=None,
+            )
+        )
+        assert repository.get_backtest_receipt(name, target.version) == failed
+        before = {v: repository.get_model_version(name, v) for v in (target.version, current.version)}
+        runtime_before = _runtime_admission(registry, name)
+        assert runtime_before["model_version"] == current.version
+
+        with pytest.raises(LearningHubError, match="compensated") as exc_info:
+            _request_release(
+                service, model_name=name, version=current.version,
+                release_type=ReleaseType.ROLLBACK, reason="return to previous production",
+                approval_id="rollback-failed-receipt", rollback_target=target.version,
+                monitoring_window="immediate", success_criteria=("previous model serves",),
+                fail_criteria=("receipt failed",),
+            )
+
+        assert "backtest gate failed" in str(exc_info.value.__cause__)
+        saga = repository.list_release_sagas(name)[-1]
+        assert saga.state is ReleaseSagaState.COMPENSATED
+        assert repository.get_release_decision(saga.release_id) is None
+        assert {v: repository.get_model_version(name, v) for v in before} == before
+        for alias, expected in (
+            (ModelAlias.PRODUCTION, current.version),
+            (ModelAlias.CHAMPION, current.version),
+            (ModelAlias.PREVIOUS_PRODUCTION, target.version),
+        ):
+            assert repository.get_alias(name, alias).version == expected
+            assert registry.get_by_alias(model_name=name, alias=alias).version == expected
+        assert _runtime_admission(registry, name) == runtime_before
     finally:
         if engine is not None:
             engine.close()

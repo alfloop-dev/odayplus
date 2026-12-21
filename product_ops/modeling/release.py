@@ -482,7 +482,7 @@ class BoundedModelTrainingRelease:
         self, model_version: ModelVersion, card: ModelCard, validation: ValidationRun
     ) -> ModelVersion:
         """Replace the candidate unless it was released in the meantime."""
-        with self.service.repository.release_recovery_guard(model_version.model_name):
+        with self.service.registration_guard(model_version.model_name):
             self._assert_version_unreleased(model_version.model_name, model_version.version)
             return self.service.register_model_version(
                 model_version=model_version,

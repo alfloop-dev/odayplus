@@ -408,9 +408,9 @@ else:
             model_name: str, body: ModelVersionPayload, request: Request
         ) -> dict[str, Any]:
             try:
-                # Hold the model writer key across the whole replacement: a refused
-                # one must leave the registered version's artifacts as they were.
-                with active_repository.release_recovery_guard(model_name):
+                # One writer transaction for the whole replacement; a refused one
+                # leaves the registered version, its artifacts and MLflow as they were.
+                with service.registration_guard(model_name):
                     validation = service.validate_candidate(
                         model_name=model_name,
                         model_version=body.version,
@@ -422,43 +422,43 @@ else:
                         calibration_summary=body.calibration_summary,
                         min_training_records=body.min_training_records,
                     )
-                    with service.restore_artifact_on_failure(
+                    service.track_registration_artifact(
                         model_name=model_name, version=body.version, kind=body.artifact_kind
-                    ):
-                        artifact = active_artifacts.put_artifact(
-                            model_name=model_name,
-                            version=body.version,
-                            kind=body.artifact_kind,
-                            data=body.artifact_content.encode("utf-8"),
-                            content_type=body.artifact_content_type,
-                            metadata=body.artifact_metadata,
-                        )
-                        model_version = ModelVersion(
-                            model_name=model_name,
-                            version=body.version,
-                            artifact_uri=artifact.uri,
-                            dataset_snapshot_id=body.dataset_snapshot_id,
-                            feature_schema_version=body.feature_schema_version,
-                            label_version=body.label_version,
-                            metrics=body.metrics,
-                            stage=ModelStage(body.stage),
-                            run_id=body.run_id,
-                            git_sha=body.git_sha,
-                            rollback_target=body.rollback_target,
-                            monitoring_config=body.monitoring_config,
-                        )
-                        card = _model_card(
-                            model_name,
-                            body.version,
-                            body.dataset_snapshot_id,
-                            body.model_card,
-                            validation.validation_run_id,
-                        )
-                        registered = service.register_model_version(
-                            model_version=model_version,
-                            model_card=card,
-                            validation_run=validation,
-                        )
+                    )
+                    artifact = active_artifacts.put_artifact(
+                        model_name=model_name,
+                        version=body.version,
+                        kind=body.artifact_kind,
+                        data=body.artifact_content.encode("utf-8"),
+                        content_type=body.artifact_content_type,
+                        metadata=body.artifact_metadata,
+                    )
+                    model_version = ModelVersion(
+                        model_name=model_name,
+                        version=body.version,
+                        artifact_uri=artifact.uri,
+                        dataset_snapshot_id=body.dataset_snapshot_id,
+                        feature_schema_version=body.feature_schema_version,
+                        label_version=body.label_version,
+                        metrics=body.metrics,
+                        stage=ModelStage(body.stage),
+                        run_id=body.run_id,
+                        git_sha=body.git_sha,
+                        rollback_target=body.rollback_target,
+                        monitoring_config=body.monitoring_config,
+                    )
+                    card = _model_card(
+                        model_name,
+                        body.version,
+                        body.dataset_snapshot_id,
+                        body.model_card,
+                        validation.validation_run_id,
+                    )
+                    registered = service.register_model_version(
+                        model_version=model_version,
+                        model_card=card,
+                        validation_run=validation,
+                    )
             except (LearningHubError, ValueError) as exc:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

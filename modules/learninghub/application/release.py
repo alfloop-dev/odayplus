@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -25,7 +26,11 @@ from models.shared_ml import (
     LocalModelArtifactStore,
     SegmentMetricThreshold,
 )
-from models.shared_ml.artifact_store import compute_content_digest, make_artifact_id
+from models.shared_ml.artifact_store import (
+    ArtifactRecord,
+    compute_content_digest,
+    make_artifact_id,
+)
 from models.shared_ml.backtest import (
     backtest_receipts_match,
     enforce_backtest_receipt_horizon_rules,
@@ -208,6 +213,22 @@ class AliasReconciliationReceipt:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass
+class _RegistrationScope:
+    """What one registration may leave behind outside its own transaction.
+
+    Snapshots are taken under the model writer key before the first write and
+    keep the first value seen, so several registrations inside one guard undo
+    to the state before all of them.
+    """
+
+    versions: dict[str, ModelVersion | None] = field(default_factory=dict)
+    cards: dict[str, ModelCard | None] = field(default_factory=dict)
+    aliases: dict[ModelAlias, str | None] = field(default_factory=dict)
+    artifacts: dict[str, ArtifactRecord | None] = field(default_factory=dict)
+    remote_versions: set[str] = field(default_factory=set)
+
+
 class LearningHubService:
     def __init__(
         self,
@@ -225,6 +246,7 @@ class LearningHubService:
         job_queue: Any | None = None,
     ) -> None:
         self.worker_id = worker_id or f"learninghub-worker-{uuid4()}"
+        self._registrations = threading.local()
         self.feature_flags = feature_flags
         self.job_queue = job_queue
         self.release_lease_seconds = float(release_lease_seconds)
@@ -476,68 +498,185 @@ class LearningHubService:
         )
         model_name, version = model_version.model_name, model_version.version
         try:
-            # The guard is the model writer key, so nothing else can move this
-            # version, its card or its aliases until the replacement is settled.
-            with self.repository.validation_run_guard(
-                model_name, validation_run.validation_run_id
-            ):
-                existing = self.repository.get_validation_run(validation_run.validation_run_id)
-                assert_validation_run_binding(existing, validation_run)
-                if existing is not None and not validation_runs_match(existing, validation_run):
-                    raise LearningHubConflictError(
-                        f"validation run {validation_run.validation_run_id!r} already "
-                        "registered with different evidence"
+            with self.registration_guard(model_name):
+                scope = self._active_registration(model_name)
+                with self.repository.validation_run_guard(
+                    model_name, validation_run.validation_run_id
+                ):
+                    existing = self.repository.get_validation_run(
+                        validation_run.validation_run_id
                     )
-                prior_version = self.repository.get_model_version(model_name, version)
-                prior_card = self.repository.get_model_card(model_name, version)
-                prior_aliases = {}
-                for alias in model_version.aliases:
-                    current = self.repository.get_alias(model_name, alias)
-                    prior_aliases[alias] = current.version if current is not None else None
-                if prior_version is not None:
-                    # Refuse changed artifact or run lineage before any write.
-                    remote = self.registry._find_model_version(model_name, version)
-                    if remote is not None:
-                        self.registry._assert_immutable_lineage(remote, model_version)
-                remote_started = False
-                try:
-                    with self.restore_artifact_on_failure(
-                        model_name=model_name, version=version, kind=ArtifactKind.MODEL_CARD
+                    assert_validation_run_binding(existing, validation_run)
+                    if existing is not None and not validation_runs_match(
+                        existing, validation_run
                     ):
-                        self._store_model_card_artifact(model_version, model_card)
-                        if existing is None:
-                            self.repository.save_validation_run(validation_run)
-                        self.repository.save_model_card(model_card)
-                        # Last: the guard rolls back durable writes, never MLflow.
-                        remote_started = True
-                        registered = self.registry.register_model_version(model_version)
-                except Exception as exc:
-                    if prior_version is None:
-                        raise
-                    errors: list[str] = []
-                    if remote_started:
-                        errors += self._restore_release_state(
-                            model_name=model_name,
-                            versions=(prior_version,),
-                            aliases=prior_aliases,
+                        raise LearningHubConflictError(
+                            f"validation run {validation_run.validation_run_id!r} already "
+                            "registered with different evidence"
                         )
-                    try:
-                        if prior_card is not None:
-                            if self._durable_engine(self.repository) is None:
-                                self.repository.save_model_card(prior_card)
-                            if isinstance(self.artifact_store, LocalModelArtifactStore):
-                                self._store_model_card_artifact(prior_version, prior_card)
-                    except Exception as restore_exc:
-                        errors.append(f"model-card={type(restore_exc).__name__}: {restore_exc}")
-                    if errors:
-                        raise LearningHubError(
-                            f"registration of {model_name}:{version} failed and restoring "
-                            "the previous registration is incomplete: " + "; ".join(errors)
-                        ) from exc
-                    raise
-                return registered
+                    prior_version = self.repository.get_model_version(model_name, version)
+                    if version not in scope.versions:
+                        scope.versions[version] = prior_version
+                        scope.cards[version] = self.repository.get_model_card(
+                            model_name, version
+                        )
+                    for alias in model_version.aliases:
+                        if alias not in scope.aliases:
+                            current = self.repository.get_alias(model_name, alias)
+                            scope.aliases[alias] = (
+                                current.version if current is not None else None
+                            )
+                    if prior_version is not None:
+                        # Refuse changed artifact or run lineage before any write.
+                        remote = self.registry._find_model_version(model_name, version)
+                        if remote is not None:
+                            self.registry._assert_immutable_lineage(remote, model_version)
+                    self.track_registration_artifact(
+                        model_name=model_name, version=version, kind=ArtifactKind.MODEL_CARD
+                    )
+                    self._store_model_card_artifact(model_version, model_card)
+                    if existing is None:
+                        self.repository.save_validation_run(validation_run)
+                    self.repository.save_model_card(model_card)
+                    # Last: MLflow is outside the transaction, so the guard
+                    # undoes it only after the durable writes have rolled back.
+                    scope.remote_versions.add(version)
+                    return self.registry.register_model_version(model_version)
         except LearningHubReleaseConflict as exc:
             raise LearningHubConflictError(str(exc)) from exc
+
+    @contextmanager
+    def registration_guard(self, model_name: str) -> Iterator[None]:
+        """Serialize one registration and undo what it left behind if it fails.
+
+        Durable writes, a caller's artifact and validation run included, share
+        one model writer transaction. MLflow is outside it, and an aborted
+        PostgreSQL transaction refuses every further statement, the writer key
+        included. So a failed attempt first lets that transaction roll back and
+        end, and only then restores artifact slots and the remote tags, stage
+        and aliases under a new writer transaction. The process writer lock is
+        held from the first read until that restore is done. A registration
+        nested in an active guard for the same model joins it. Callers must
+        not hold a transaction of their own around the guard.
+        """
+        scopes = self._registration_scopes()
+        if model_name in scopes:
+            yield
+            return
+        scope = _RegistrationScope()
+        scopes[model_name] = scope
+        try:
+            with self.repository.release_execution_guard(model_name):
+                try:
+                    with self.repository.release_recovery_guard(model_name):
+                        yield
+                except BaseException as exc:
+                    errors = self._undo_failed_registration(model_name, scope)
+                    if errors:
+                        raise LearningHubError(
+                            f"registration of {model_name}:"
+                            f"{','.join(sorted(scope.versions)) or '-'} failed and "
+                            "restoring the previous registration is incomplete: "
+                            + "; ".join(errors)
+                        ) from exc
+                    raise
+        finally:
+            scopes.pop(model_name, None)
+
+    def track_registration_artifact(self, *, model_name: str, version: str, kind: str) -> None:
+        """Remember an artifact slot so a failed registration puts it back.
+
+        A slot holds one current artifact per kind, and registry evidence lists
+        it next to the registered version. A refused replacement must not stay
+        there, nor a slot the version never had. Call inside
+        ``registration_guard`` before writing the slot.
+        """
+        scope = self._active_registration(model_name)
+        if isinstance(self.artifact_store, LocalModelArtifactStore):
+            return
+        artifact_id = make_artifact_id(model_name, version, str(kind))
+        if artifact_id not in scope.artifacts:
+            scope.artifacts[artifact_id] = self.artifact_store.get_artifact(artifact_id)
+
+    def _registration_scopes(self) -> dict[str, _RegistrationScope]:
+        scopes = getattr(self._registrations, "scopes", None)
+        if scopes is None:
+            scopes = self._registrations.scopes = {}
+        return scopes
+
+    def _active_registration(self, model_name: str) -> _RegistrationScope:
+        scope = self._registration_scopes().get(model_name)
+        if scope is None:
+            raise LearningHubError(
+                f"registration writes for {model_name} must run inside registration_guard"
+            )
+        return scope
+
+    def _undo_failed_registration(
+        self, model_name: str, scope: _RegistrationScope
+    ) -> list[str]:
+        """Restore what a failed registration changed outside its transaction.
+
+        Runs after that transaction has ended. A durable repository rolled its
+        writes back already; if it now differs from the snapshots, another
+        process committed in between and the remote state is its to keep.
+        """
+        errors: list[str] = []
+        try:
+            with self.repository.release_recovery_guard(model_name):
+                for artifact_id, record in scope.artifacts.items():
+                    try:
+                        if self.artifact_store.get_artifact(artifact_id) != record:
+                            self.artifact_store.restore_artifact(artifact_id, record)
+                    except Exception as exc:
+                        errors.append(f"artifact:{artifact_id}={type(exc).__name__}: {exc}")
+                if self._durable_engine(self.repository) is not None:
+                    moved = [
+                        f"version:{version}"
+                        for version, prior in scope.versions.items()
+                        if self.repository.get_model_version(model_name, version) != prior
+                    ] + [
+                        f"alias:{alias.value}"
+                        for alias, prior in scope.aliases.items()
+                        if getattr(self.repository.get_alias(model_name, alias), "version", None)
+                        != prior
+                    ]
+                    if moved:
+                        errors.append(
+                            "another writer changed " + ", ".join(moved)
+                            + " before the remote state was restored; reconcile the registry"
+                        )
+                        return errors
+                else:
+                    for card in scope.cards.values():
+                        if card is not None:
+                            try:
+                                self.repository.save_model_card(card)
+                            except Exception as exc:
+                                errors.append(f"model-card={type(exc).__name__}: {exc}")
+                if isinstance(self.artifact_store, LocalModelArtifactStore):
+                    for version, card in scope.cards.items():
+                        prior = scope.versions[version]
+                        if card is not None and prior is not None:
+                            try:
+                                self._store_model_card_artifact(prior, card)
+                            except Exception as exc:
+                                errors.append(
+                                    f"model-card-artifact={type(exc).__name__}: {exc}"
+                                )
+                if scope.remote_versions:
+                    errors += self._restore_release_state(
+                        model_name=model_name,
+                        versions=tuple(
+                            prior
+                            for version, prior in scope.versions.items()
+                            if version in scope.remote_versions and prior is not None
+                        ),
+                        aliases=scope.aliases,
+                    )
+        except Exception as exc:
+            errors.append(f"writer-guard={type(exc).__name__}: {exc}")
+        return errors
 
     @staticmethod
     def _durable_engine(owner: Any) -> Any | None:
@@ -571,52 +710,6 @@ class LearningHubService:
         )
         if not self.artifact_store.verify(record.artifact_id):
             raise LearningHubError("model card artifact verification failed")
-
-    @contextmanager
-    def restore_artifact_on_failure(
-        self, *, model_name: str, version: str, kind: str
-    ) -> Iterator[None]:
-        """Put a version's artifact slot back when the registration using it fails.
-
-        A slot holds one current artifact per kind, and registry evidence lists
-        it next to the registered version. A refused replacement must not stay
-        there as if it belonged to the version that remains registered. Callers
-        hold the model writer guard, which already rolls back a store on the
-        repository's own engine.
-        """
-        store = self.artifact_store
-        engine = self._durable_engine(self.repository)
-        if isinstance(store, LocalModelArtifactStore) or (
-            engine is not None and self._durable_engine(store) is engine
-        ):
-            yield
-            return
-        artifact_id = make_artifact_id(model_name, version, str(kind))
-        record = store.get_artifact(artifact_id)
-        data = store.open_artifact(artifact_id) if record is not None else None
-        try:
-            yield
-        except Exception as exc:
-            if record is not None:
-                try:
-                    if store.get_artifact(artifact_id) != record:
-                        if data is None:
-                            raise LearningHubError("previous artifact content is unavailable")
-                        store.put_artifact(
-                            model_name=model_name,
-                            version=version,
-                            kind=record.kind,
-                            data=data,
-                            content_type=record.content_type,
-                            metadata=dict(record.metadata),
-                        )
-                except Exception as restore_exc:
-                    raise LearningHubError(
-                        f"registration of {model_name}:{version} failed and its previous "
-                        f"{kind} artifact could not be restored: "
-                        f"{type(restore_exc).__name__}: {restore_exc}"
-                    ) from exc
-            raise
 
     def register_backtest_receipt(
         self,
@@ -1397,10 +1490,11 @@ class LearningHubService:
             "validation_run_id": model_card.validation_run_id,
             "validation_status": validation_run.status.value,
         }
-        # ROLLBACK returns to a version that was already admitted, so it does not
-        # re-run the backtest gate; SHADOW runs it only when evidence exists.
+        # ROLLBACK moves the production alias, and the runtime admits that alias
+        # only on a PASSED receipt of the same identity, so it runs the gate
+        # before any alias moves; SHADOW runs it only when evidence exists.
         backtest_receipt = self.repository.get_backtest_receipt(model_name, version)
-        if release_type in {ReleaseType.FULL, ReleaseType.CANARY} or (
+        if release_type in {ReleaseType.FULL, ReleaseType.CANARY, ReleaseType.ROLLBACK} or (
             release_type is ReleaseType.SHADOW and backtest_receipt is not None
         ):
             backtest_receipt = self._assert_backtest_gate(
