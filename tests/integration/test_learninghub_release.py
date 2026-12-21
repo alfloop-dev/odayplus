@@ -2645,6 +2645,18 @@ def test_request_release_shadow_automated_gate_vs_tier2_governance_boundary() ->
     assert repository.get_alias(candidate.model_name, ModelAlias.SHADOW).version == candidate.version
 
 
+def _patient_sqlite_engine(path) -> SqliteEngine:
+    """Wait for the other connection's whole registration, MLflow writes included.
+
+    SQLite gives up on a held write lock after five seconds, which a loaded host
+    can exceed. These cases check that writers serialize, not how fast they are;
+    PostgreSQL waits on its advisory key without that limit.
+    """
+    engine = SqliteEngine(str(path))
+    engine.execute("PRAGMA busy_timeout=120000")
+    return engine
+
+
 @pytest.mark.parametrize("durable", [False, True], ids=["in-memory", "durable-sqlite"])
 @pytest.mark.parametrize("rebind_field", ["model_name", "model_version", "dataset_snapshot_id"])
 def test_register_atomically_rejects_global_validation_run_id_rebind_and_keeps_original(
@@ -2657,8 +2669,8 @@ def test_register_atomically_rejects_global_validation_run_id_rebind_and_keeps_o
     from tests.integration._authz import auth_headers
 
     db_path = tmp_path / f"val-rebind-{rebind_field}.db"
-    engine_a = SqliteEngine(str(db_path)) if durable else None
-    engine_b = SqliteEngine(str(db_path)) if durable else None
+    engine_a = _patient_sqlite_engine(db_path) if durable else None
+    engine_b = _patient_sqlite_engine(db_path) if durable else None
     try:
         repo_a = (
             DurableLearningHubRepository(SqliteDocumentStore(engine_a))
@@ -2801,8 +2813,8 @@ def test_concurrent_first_register_same_validation_run_id_allows_only_one_owner(
     from concurrent.futures import ThreadPoolExecutor
 
     db_path = tmp_path / "concurrent-val-id.db"
-    engine_a = SqliteEngine(str(db_path))
-    engine_b = SqliteEngine(str(db_path))
+    engine_a = _patient_sqlite_engine(db_path)
+    engine_b = _patient_sqlite_engine(db_path)
     try:
         repo_a = DurableLearningHubRepository(SqliteDocumentStore(engine_a))
         repo_b = DurableLearningHubRepository(SqliteDocumentStore(engine_b))
