@@ -3374,6 +3374,8 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
         manifest=manifest,
         canonical_batch_proof=proof,
     )
+    # The receipt must re-open the complete versioned financial document after it is written.
+    read_back_receipt_financial_document(json.loads(json.dumps(cross_module)))
     manifest["cross_module_reconciliation"] = cross_module
     manifest["cohort_denominators"] = cross_module["cohort_denominators"]
     manifest["head_sha"] = _git("rev-parse", "HEAD").strip()
@@ -4459,6 +4461,60 @@ def evaluate_rerun_idempotency(
     }
 
 
+def read_back_receipt_financial_document(cross_module: Mapping[str, Any]) -> Any:
+    """Re-open the versioned SiteEconomics document from a written cross-module receipt.
+
+    The document must reproduce its recorded digest and id, and its persisted assumptions
+    must hash (without recomputing SiteEconomics) to the same assumptions_sha256, as_of,
+    currency and monthly period that SiteEconomics and NetPlan reported for this batch.
+    """
+    from modules.netplan.integrations.emgi import compute_economics_assumptions_sha256
+    from modules.site_economics.domain.contracts import (
+        SiteEconomicsDocument,
+        validate_site_economics_document,
+    )
+
+    artifacts = cross_module.get("run_artifacts") or {}
+    raw_document = artifacts.get("economics_document")
+    if not isinstance(raw_document, Mapping):
+        raise SimulatedDataValidationError(
+            "FINANCIAL_DOCUMENT_MISSING", "Receipt does not carry the SiteEconomics document"
+        )
+    try:
+        document = SiteEconomicsDocument.from_dict(raw_document)
+        validate_site_economics_document(document)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SimulatedDataValidationError(
+            "FINANCIAL_DOCUMENT_INVALID", f"Receipt SiteEconomics document is invalid: {exc}"
+        ) from exc
+    if (
+        document.digest != artifacts.get("economics_document_digest")
+        or document.document_id != artifacts.get("economics_document_id")
+    ):
+        raise SimulatedDataValidationError(
+            "FINANCIAL_DOCUMENT_DIGEST_MISMATCH",
+            "Receipt SiteEconomics document does not reproduce its recorded digest or id",
+        )
+    economics_basis = (cross_module.get("site_economics") or {}).get("financial_basis") or {}
+    netplan_basis = (cross_module.get("netplan") or {}).get("financial_basis") or {}
+    currency = economics_basis.get("currency")
+    assumptions_sha = compute_economics_assumptions_sha256(document, currency=str(currency))
+    if (
+        assumptions_sha is None
+        or assumptions_sha != economics_basis.get("assumptions_sha256")
+        or assumptions_sha != netplan_basis.get("assumptions_sha256")
+        or document.source_market_context_sha256 != cross_module.get("market_context_sha256")
+        or economics_basis.get("period_unit") != "month"
+        or economics_basis.get("as_of") != cross_module.get("as_of")
+        or economics_basis.get("currency") != cross_module.get("currency")
+    ):
+        raise SimulatedDataValidationError(
+            "FINANCIAL_DOCUMENT_VERSION_MISMATCH",
+            "Receipt SiteEconomics document does not match the reported financial basis",
+        )
+    return document
+
+
 def readback_receipt_failures(receipt: Mapping[str, Any], *, verify_rerun: bool) -> list[str]:
     """Return every reason the readback receipt must not exit 0 (empty means success)."""
     failures: list[str] = []
@@ -4485,6 +4541,10 @@ def readback_receipt_failures(receipt: Mapping[str, Any], *, verify_rerun: bool)
             or cross_module.get("financial_reconciliation", {}).get("reconciled") is not True
         ):
             failures.append("CROSS_MODULE_RECONCILIATION_FAILED")
+        try:
+            read_back_receipt_financial_document(json.loads(json.dumps(cross_module)))
+        except SimulatedDataValidationError as exc:
+            failures.append(f"FINANCIAL_DOCUMENT_READBACK_FAILED:{exc.code}")
         cm_forecast = cross_module.get("forecast") or {}
         if cm_forecast.get("status") == "expanded":
             if (
@@ -7107,6 +7167,11 @@ def build_cross_module_simulated_reconciliation(
         **deterministic_core,
         "reconciliation_sha256": sha256_json(deterministic_core),
         "run_artifacts": {
+            # Complete versioned SiteEconomics document (W13 input). It carries the run's
+            # document_id/evaluated_at, so it lives outside the deterministic core; its
+            # assumptions_sha256 must equal the core financial_basis on readback.
+            "economics_document": persisted_economics.to_dict(),
+            "economics_document_digest": persisted_economics.digest,
             "economics_document_id": persisted_economics.document_id,
             "feasibility_document_id": feasibility_doc.document_id,
             "sitescore_document_id": sitescore_doc.document_id,

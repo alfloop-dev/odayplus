@@ -21,6 +21,7 @@ import sys
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
@@ -2191,6 +2192,38 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
     assert all(cli_cm["financial_reconciliation"]["checks"].values())
     assert cli_cm["period_grain"] == "MONTHLY"
     assert cli_cm["site_economics"]["financial_basis"]["period_unit"] == "month"
+    # Codex 10:08Z supplement (W17): the complete versioned SiteEconomics document survives
+    # the run in the written receipt and re-opens for W13 with the same version/as_of/basis.
+    from modules.netplan.integrations.emgi import compute_economics_assumptions_sha256
+    from modules.site_economics.domain.contracts import SiteEconomicsDocument
+
+    reopened_payload = json.loads(cli_out.read_text(encoding="utf-8"))
+    reopened_cm = reopened_payload["cross_module_reconciliation"]
+    reopened_doc = readback.read_back_receipt_financial_document(reopened_cm)
+    assert reopened_doc.document_id == reopened_cm["run_artifacts"]["economics_document_id"]
+    assert reopened_doc.digest == reopened_cm["run_artifacts"]["economics_document_digest"]
+    assert reopened_doc.tenant_id == str(spec.tenant_id)
+    assert reopened_doc.assumptions.total_equipment_capex > 0
+    assert compute_economics_assumptions_sha256(reopened_doc, currency="TWD") == (
+        reopened_cm["site_economics"]["financial_basis"]["assumptions_sha256"]
+    ) == reopened_cm["netplan"]["financial_basis"]["assumptions_sha256"]
+    tampered_receipt_cm = deepcopy(reopened_cm)
+    tampered_receipt_cm["run_artifacts"]["economics_document"]["assumptions"][
+        "monthly_base_rent"
+    ] = 0.0
+    with pytest.raises(readback.SimulatedDataValidationError, match="FINANCIAL_DOCUMENT_DIGEST_MISMATCH"):
+        readback.read_back_receipt_financial_document(tampered_receipt_cm)
+    resealed_receipt_cm = deepcopy(tampered_receipt_cm)
+    resealed_doc = SiteEconomicsDocument.from_dict(
+        resealed_receipt_cm["run_artifacts"]["economics_document"]
+    )
+    resealed_receipt_cm["run_artifacts"]["economics_document_digest"] = resealed_doc.digest
+    with pytest.raises(readback.SimulatedDataValidationError, match="FINANCIAL_DOCUMENT_VERSION_MISMATCH"):
+        readback.read_back_receipt_financial_document(resealed_receipt_cm)
+    missing_doc_cm = deepcopy(reopened_cm)
+    missing_doc_cm["run_artifacts"].pop("economics_document")
+    with pytest.raises(readback.SimulatedDataValidationError, match="FINANCIAL_DOCUMENT_MISSING"):
+        readback.read_back_receipt_financial_document(missing_doc_cm)
     assert cli_cm["heatzone"]["manifest_version_sha256"] == cli_payload["manifest_version_sha256"]
     assert cli_cm["heatzone"]["status"] == "unknown_unmeasured"
     assert cli_cm["heatzone"]["prior_revenue_measured"] is False
