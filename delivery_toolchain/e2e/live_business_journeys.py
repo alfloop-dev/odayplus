@@ -1491,6 +1491,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                     "package.reason",
                     "package.format",
                     "package.correlationId",
+                    "package.auditEventId",
                     "package.artifactSha256",
                     "package.recordHash",
                     "export.export_id",
@@ -1504,6 +1505,7 @@ JOURNEYS: tuple[JourneySpec, ...] = (
                 ),
                 capture={
                     "evidence_export_id": "export.export_id",
+                    "evidence_export_audit_event_id": "package.auditEventId",
                     "evidence_export_artifact_sha256": "export.artifact_sha256",
                     "evidence_export_record_hash": "export.record_hash",
                 },
@@ -3309,6 +3311,7 @@ def _operator_export_history_row_ok(
     expected_export: Mapping[str, Any],
     expected_actor: Any,
     expected_correlation_id: Any,
+    expected_audit_event_id: Any,
     expected_artifact_sha: Any,
     expected_record_hash: Any,
 ) -> bool:
@@ -3330,6 +3333,8 @@ def _operator_export_history_row_ok(
         and _nonempty_str(decision_id)
         and _nonempty_str(expected_actor)
         and _nonempty_str(expected_correlation_id)
+        and _nonempty_str(expected_audit_event_id)
+        and expected_audit_event_id == expected_audit_event_id.strip()
         and row.get("id") == export_id
         and row.get("decisionId") == decision_id
         and row.get("decisionVersion") == expected_export.get("expected_decision_version")
@@ -3339,6 +3344,7 @@ def _operator_export_history_row_ok(
         and row.get("reason") == expected_export.get("reason")
         and row.get("by") == expected_actor
         and row.get("correlationId") == expected_correlation_id
+        and row.get("auditEventId") == expected_audit_event_id
         and row.get("artifactSha256") == expected_artifact_sha
         and row.get("recordHash") == expected_record_hash
         and _iso_instants_equal(range_parts[0], expected_export.get("from_time"))
@@ -6082,7 +6088,12 @@ class JourneyRunner:
         return render(dotted, self.variables(), quote=False)
 
     def send(
-        self, step: Step, *, actor: str | None = None, label: str = ""
+        self,
+        step: Step,
+        *,
+        actor: str | None = None,
+        label: str = "",
+        body_override: Mapping[str, Any] | None = None,
     ) -> tuple[Response, str]:
         acting = actor or step.actor
         correlation_id = self._correlation(label or step.name)
@@ -6098,12 +6109,15 @@ class JourneyRunner:
         if op_role:
             headers["x-operator-role"] = op_role
         body: dict[str, Any] | None = None
-        if step.body_from:
-            body = dict(_as_dict(_as_dict(self.scope.writes.get(step.body_from)).get("body")))
-        if step.body_overrides:
-            body = dict(body or {})
-            for key, template in step.body_overrides.items():
-                body[key] = render(template, variables, quote=False)
+        if body_override is not None:
+            body = copy.deepcopy(dict(body_override))
+        else:
+            if step.body_from:
+                body = dict(_as_dict(_as_dict(self.scope.writes.get(step.body_from)).get("body")))
+            if step.body_overrides:
+                body = dict(body or {})
+                for key, template in step.body_overrides.items():
+                    body[key] = render(template, variables, quote=False)
         if step.if_match_capture:
             version = self.captured.get(step.if_match_capture)
             if type(version) is not int or version < 1:
@@ -7381,6 +7395,7 @@ class JourneyRunner:
                 expected_export=expected_export,
                 expected_actor=self.scope.account_ids.get("exporter"),
                 expected_correlation_id=export_corr,
+                expected_audit_event_id=self.captured.get("evidence_export_audit_event_id"),
                 expected_artifact_sha=self.captured.get("evidence_export_artifact_sha256"),
                 expected_record_hash=self.captured.get("evidence_export_record_hash"),
             )
@@ -8050,26 +8065,13 @@ class JourneyRunner:
                 "invalid foreign export probe selection: " + "; ".join(preflight_reasons),
                 "tenant-isolation",
             )
-        cross_corr = self._correlation("cross-tenant-export")
-        self.result.correlation_ids["cross_tenant_export_denied"] = cross_corr
-        probe_headers = {
-            "accept": "application/json",
-            "content-type": "application/json",
-            "x-correlation-id": cross_corr,
-            "idempotency-key": f"idem-{cross_corr}",
-            "origin": self.origin,
-            "cookie": _cookie_header(self.cookies.get("exporter", {})),
-        }
-        op_role = self.spec.operator_role_for("exporter")
-        if op_role:
-            probe_headers["x-operator-role"] = op_role
-        response = self.http.request(
-            export_step.method,
-            render(export_step.path, self.variables(), quote=True),
-            headers=probe_headers,
-            body=probe_body,
-            worker_trigger=export_step.worker_trigger,
+        response, cross_corr = self.send(
+            export_step,
+            actor="exporter",
+            label="cross-tenant-export",
+            body_override=probe_body,
         )
+        self.result.correlation_ids["cross_tenant_export_denied"] = cross_corr
         reasons: list[str] = []
         refused = not response.failed and response.status in CROSS_TENANT_EXPORT_REFUSALS
         if not refused:
@@ -8384,6 +8386,8 @@ class JourneyRunner:
                     meta_errors.append("export response carries a foreign tenant")
                 if export_markers:
                     meta_errors.append(f"surrogatePaths={export_markers[:5]}")
+                if not _nonempty_str(pkg.get("auditEventId")) or pkg["auditEventId"] != pkg["auditEventId"].strip():
+                    meta_errors.append("package.auditEventId must be a non-empty trimmed string")
                 if not isinstance(exp.get("record_hash"), str) or not HEX64_PATTERN.fullmatch(
                     exp["record_hash"]
                 ):
@@ -11052,6 +11056,7 @@ def expected_audit_binding(
     if spec.journey_id == "governance" and step.name == "export_evidence_package":
         gov_export = _as_dict(outcomes.get("governance_export"))
         export_id = captured.get("evidence_export_id")
+        audit_event_id = captured.get("evidence_export_audit_event_id")
         decision_id = records.get("evidence_decision_id")
         artifact_sha256 = captured.get("evidence_export_artifact_sha256")
         return ExpectedAuditBinding(
@@ -11061,6 +11066,8 @@ def expected_audit_binding(
             entity=f"audit-evidence/{export_id}" if _present(export_id) else None,
             correlation_id=corr,
             event_type_exact="audit.evidence_export.v1",
+            event_id_exact=audit_event_id if _nonempty_str(audit_event_id) else None,
+            require_event_id_exact=True,
             allowed_outcomes=frozenset({"success"}),
             reason_exact=str(gov_export.get("reason") or "").strip() or None,
             require_reason_exact=True,
@@ -11649,6 +11656,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         expected_export = dict(gov_export_dict) if not export_problems else {}
         exporter_account = _as_dict(scope.get("account_ids")).get("exporter")
         export_id = captures.get("evidence_export_id")
+        export_audit_event_id = captures.get("evidence_export_audit_event_id")
         artifact_sha = captures.get("evidence_export_artifact_sha256")
         record_hash = captures.get("evidence_export_record_hash")
         exporter_read = _as_dict(captures.get("exporter_read"))
@@ -11676,6 +11684,8 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
             and _canonical_uuid(exporter_account) is not None
             and exporter_account != account
             and _nonempty_str(export_id)
+            and _nonempty_str(export_audit_event_id)
+            and export_audit_event_id == export_audit_event_id.strip()
             and isinstance(artifact_sha, str)
             and bool(HEX64_PATTERN.fullmatch(artifact_sha))
             and isinstance(record_hash, str)
@@ -11684,6 +11694,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
         export_audit_bound = any(
             ref.get("write") == "export_evidence_package"
             and ref.get("event_type") == "audit.evidence_export.v1"
+            and ref.get("event_id") == export_audit_event_id
             and ref.get("source") == "platform"
             and ref.get("outcome") == "success"
             and ref.get("actor") == exporter_account
@@ -11846,6 +11857,7 @@ def journey_receipt_problems(spec: JourneySpec, entry: Mapping[str, Any]) -> lis
                 expected_export=expected_export,
                 expected_actor=exporter_account,
                 expected_correlation_id=export_corr,
+                expected_audit_event_id=export_audit_event_id,
                 expected_artifact_sha=artifact_sha,
                 expected_record_hash=record_hash,
             )

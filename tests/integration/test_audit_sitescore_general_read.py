@@ -1142,3 +1142,179 @@ def test_restricted_ledger_observer_hides_candidate_relationship_conflict_oracle
         SiteScoreEvidenceUnavailable, match="CANONICAL_EVIDENCE_OWNER_BINDING_REQUIRED"
     ):
         reader.tenant_retained_ledger(restricted_actor, correlation_id="corr-broken-rel")
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "audit_wrong_resource",
+        "audit_wrong_decision_id",
+        "audit_wrong_checksum",
+        "audit_wrong_candidate_id",
+        "decision_log_wrong_candidate_id",
+        "decision_log_wrong_decision_id",
+        "missing_decision_audit_candidate_fallback",
+        "missing_decision_document_candidate_fallback",
+    ],
+)
+def test_ledger_verifies_shared_audit_decision_and_candidate_bindings(
+    case, tmp_path, tamper_case
+):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from shared.audit.events import AuditEvent
+    from shared.audit.integrity import sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    service, delivery, actor, _request, _sink = parts
+    decision = service.admission.source_owner.decisions.get_decision(record.program_id)
+    home_candidate_id = decision.candidate_site_id
+    corr = f"corr-bind-{tamper_case}"
+
+    same_cand_actor = replace(
+        actor,
+        scope=replace(
+            actor.scope,
+            clearance=DataClassification.HIGHLY_RESTRICTED,
+            store_ids=frozenset({home_candidate_id}),
+        ),
+    )
+    other_cand_actor = replace(
+        actor,
+        scope=replace(
+            actor.scope,
+            clearance=DataClassification.HIGHLY_RESTRICTED,
+            store_ids=frozenset({"not-this-candidate"}),
+        ),
+    )
+    full_actor = replace(
+        actor, scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+
+    before_same = reader.tenant_retained_ledger(same_cand_actor, correlation_id=corr)
+    before_other = reader.tenant_retained_ledger(other_cand_actor, correlation_id=corr)
+
+    now = datetime.now(UTC)
+    export_id = f"evd-bind-{uuid4().hex[:8]}"
+    checksum = sha256_hex({"export_id": export_id})
+    program_id = record.program_id
+    audit_event_id = ""
+    bundle: dict = {
+        "identity_boundary": {"tenant_id": actor.tenant_id, "subject_id": "governance.lead"},
+        "bundle_checksum": checksum,
+    }
+
+    def _record_event(
+        *,
+        resource: str | None = None,
+        decision_id: str | None = None,
+        bundle_checksum: str | None = None,
+        candidate_id: str | None = None,
+    ) -> str:
+        ev = delivery.audit_log.record(
+            AuditEvent(
+                event_type="audit.evidence_export.v1",
+                actor="governance.lead",
+                action="export",
+                resource=resource if resource is not None else f"audit-evidence/{export_id}",
+                outcome="success",
+                correlation_id=corr,
+                metadata={
+                    "tenant_id": actor.tenant_id,
+                    "decision_id": decision_id if decision_id is not None else program_id,
+                    "bundle_checksum": bundle_checksum if bundle_checksum is not None else checksum,
+                    "candidate_id": candidate_id if candidate_id is not None else home_candidate_id,
+                },
+            )
+        )
+        return ev.event_id
+
+    if tamper_case == "audit_wrong_resource":
+        audit_event_id = record.audit_event_id
+    elif tamper_case == "audit_wrong_decision_id":
+        audit_event_id = _record_event(decision_id="other-decision-id")
+    elif tamper_case == "audit_wrong_checksum":
+        audit_event_id = _record_event(bundle_checksum="0" * 64)
+    elif tamper_case == "audit_wrong_candidate_id":
+        audit_event_id = _record_event(candidate_id="other-candidate-id")
+    elif tamper_case == "decision_log_wrong_candidate_id":
+        bundle["document"] = {
+            "sections": {
+                "decision_log": [
+                    {"decision_id": program_id, "candidate_id": "other-candidate-id"}
+                ]
+            }
+        }
+    elif tamper_case == "decision_log_wrong_decision_id":
+        bundle["document"] = {
+            "sections": {
+                "decision_log": [
+                    {"decision_id": "other-decision-id", "candidate_id": home_candidate_id}
+                ]
+            }
+        }
+    elif tamper_case == "missing_decision_audit_candidate_fallback":
+        program_id = "missing-home-decision-id"
+        audit_event_id = _record_event(decision_id=program_id, candidate_id=home_candidate_id)
+    elif tamper_case == "missing_decision_document_candidate_fallback":
+        program_id = "missing-home-decision-id"
+        bundle["document"] = {
+            "sections": {
+                "decision_log": [
+                    {"decision_id": program_id, "candidate_id": home_candidate_id}
+                ]
+            }
+        }
+
+    saved = delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=export_id,
+            program_id=program_id,
+            purpose="tampered binding retained export",
+            requested_by="governance.lead",
+            audit_event_id=audit_event_id,
+            bundle_checksum=checksum,
+            data_classification="confidential",
+            sensitive=False,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id=corr,
+            bundle=bundle,
+        )
+    )
+
+    candidate_id, conflict_code = reader._resolve_verified_candidate_binding(
+        saved, tenant_id=actor.tenant_id
+    )
+    assert candidate_id is None, tamper_case
+    assert conflict_code == "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE", tamper_case
+
+    assert reader.tenant_retained_ledger(same_cand_actor, correlation_id=corr) == before_same
+    assert reader.tenant_retained_ledger(other_cand_actor, correlation_id=corr) == before_other
+    with pytest.raises(
+        SiteScoreEvidenceUnavailable,
+        match=(
+            "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
+            "|CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
+        ),
+    ):
+        reader.tenant_retained_ledger(full_actor, correlation_id=corr)
+
+
+def test_ledger_verifies_purged_home_record_positive_binding(case, tmp_path):
+    parts, record, _receipt, reader = delivered(case, tmp_path)
+    _service, delivery, actor, _request, _sink = parts
+    purged = governance(delivery, record, "purge")
+    full_actor = replace(
+        actor, scope=replace(actor.scope, clearance=DataClassification.HIGHLY_RESTRICTED)
+    )
+    ledger = reader.tenant_retained_ledger(full_actor, correlation_id=purged.correlation_id)
+    assert ledger["tenant_retained_count"] == 1
+    assert ledger["correlation_match_count"] == 1
+    assert ledger["correlation_export_ids"] == [purged.export_id]

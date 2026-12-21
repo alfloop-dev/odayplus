@@ -8908,6 +8908,7 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
     gov["scope"]["authorized_actions"].pop("export_evidence_package")
     gov["scope"]["authorized_outcomes"].pop("governance_export")
     gov["captured"].pop("evidence_export_id")
+    gov["captured"].pop("evidence_export_audit_event_id")
     gov["captured"].pop("evidence_export_artifact_sha256")
     gov["captured"].pop("evidence_export_record_hash")
     gov["captured"].pop("exporter_read")
@@ -8928,6 +8929,7 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
     "fault",
     [
         "evidence_export_id",
+        "evidence_export_audit_event_id",
         "evidence_export_artifact_sha256",
         "evidence_export_record_hash",
         "exporter_read",
@@ -9011,6 +9013,9 @@ def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
         "exporter_readback_home_coverage_missing",
         "exporter_readback_home_coverage_complete_false",
         "exporter_readback_foreign_coverage_missing",
+        "operator_packages_audit_event_id_missing",
+        "operator_packages_audit_event_id_mismatch",
+        "export_audit_event_id_mismatch",
         "exporter_readback_foreign_coverage_complete_false",
     ],
 )
@@ -9020,6 +9025,7 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
     gov = receipt["journeys"]["governance"]
     if fault in {
         "evidence_export_id",
+        "evidence_export_audit_event_id",
         "evidence_export_artifact_sha256",
         "evidence_export_record_hash",
         "exporter_read",
@@ -9128,6 +9134,15 @@ def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) ->
         gov["captured"]["exporter_readback"]["operator_packages_status"] = 403
     elif fault == "operator_packages_reason_tampered":
         gov["captured"]["exporter_readback"]["operator_packages"][0]["reason"] = "tampered"
+    elif fault == "operator_packages_audit_event_id_missing":
+        gov["captured"]["exporter_readback"]["operator_packages"][0].pop("auditEventId", None)
+    elif fault == "operator_packages_audit_event_id_mismatch":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["auditEventId"] = (
+            "evt-other-export"
+        )
+    elif fault == "export_audit_event_id_mismatch":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["event_id"] = "evt-other-export"
     elif fault == "after_exports_foreign_tenant_id":
         gov["captured"]["exporter_readback"]["exports"][0]["tenant_id"] = fixtures.FOREIGN_TENANT
     elif fault == "after_exports_foreign_tenantId":

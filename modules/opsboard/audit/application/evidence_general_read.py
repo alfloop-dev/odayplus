@@ -177,6 +177,45 @@ class GeneralSiteScoreRetainedReader:
             raise _missing("general_export_owner")
         self.service = service
 
+    @staticmethod
+    def _audit_event_matches_record(
+        event: AuditEvent, record, *, tenant_id: str
+    ) -> bool:
+        return (
+            event.event_type == "audit.evidence_export.v1"
+            and event.action == "export"
+            and event.resource == "audit-evidence/" + record.export_id
+            and event.metadata.get("tenant_id") == tenant_id
+            and event.metadata.get("decision_id") == record.program_id
+            and event.metadata.get("bundle_checksum") == record.bundle_checksum
+        )
+
+    @staticmethod
+    def _decision_log_matches_binding(
+        bundle: Any, *, decision_id: str, candidate_id: str
+    ) -> bool:
+        if not isinstance(bundle, dict) or "document" not in bundle or bundle["document"] is None:
+            return True
+        doc = bundle["document"]
+        if not isinstance(doc, dict):
+            return False
+        sections = doc.get("sections")
+        if sections is None:
+            return True
+        if not isinstance(sections, dict):
+            return False
+        rows = sections.get("decision_log")
+        if rows is None:
+            return True
+        if not isinstance(rows, list):
+            return False
+        return all(
+            isinstance(row, dict)
+            and row.get("decision_id") == decision_id
+            and row.get("candidate_id") == candidate_id
+            for row in rows
+        )
+
     def _current(self, principal: Principal, export_id: str):
         service = self.service
         service._binding(principal)
@@ -210,17 +249,19 @@ class GeneralSiteScoreRetainedReader:
                     tenant_id=principal.tenant_id)
             except Exception as exc:
                 raise SiteScoreEvidenceDenied("CANONICAL_EVIDENCE_SOURCE_NOT_FOUND") from exc
-            if (anchor is None or anchor.actor != principal.subject_id
-                    or anchor.resource != "audit-evidence/" + record.export_id
-                    or anchor.event_type != "audit.evidence_export.v1" or anchor.action != "export"
-                    or anchor.metadata.get("tenant_id") != principal.tenant_id
-                    or anchor.metadata.get("decision_id") != record.program_id
-                    or anchor.metadata.get("bundle_checksum") != record.bundle_checksum):
+            if (
+                anchor is None
+                or anchor.actor != principal.subject_id
+                or not self._audit_event_matches_record(
+                    anchor, record, tenant_id=principal.tenant_id
+                )
+            ):
                 raise SiteScoreEvidenceDenied("CANONICAL_EVIDENCE_SOURCE_NOT_FOUND")
         record, intent, _job = service.delivery._facts(export_id)
         event = service.delivery.audit_log.get_event(record.audit_event_id, tenant_id=principal.tenant_id)
-        if (event.event_type != "audit.evidence_export.v1" or event.action != "export"
-                or event.metadata.get("decision_id") != record.program_id):
+        if event is None or not self._audit_event_matches_record(
+            event, record, tenant_id=principal.tenant_id
+        ):
             raise _missing("general_export_audit_binding")
         decision = service.admission.source_owner.decisions.get_decision(record.program_id)
         candidate = event.metadata.get("candidate_id")
@@ -233,8 +274,9 @@ class GeneralSiteScoreRetainedReader:
             if record.bundle.get("schema") != BUNDLE_SCHEMA:
                 raise _missing("retained_general_schema")
             general_retained_document_bytes(record)
-            row = record.bundle["document"]["sections"].get("decision_log")
-            if row and (row[0].get("decision_id"), row[0].get("candidate_id")) != (record.program_id, candidate):
+            if not self._decision_log_matches_binding(
+                record.bundle, decision_id=record.program_id, candidate_id=candidate
+            ):
                 raise _missing("general_export_candidate_binding")
         return record, intent, candidate
 
@@ -358,18 +400,7 @@ class GeneralSiteScoreRetainedReader:
                     "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
                 ) from exc
             if event is not None:
-                if (
-                    event.metadata.get("tenant_id") == tenant_id
-                    and (
-                        event.resource == "audit-evidence/" + record.export_id
-                        or event.resource == f"audit-evidence/{record.program_id}/{record.export_id}"
-                        or event.metadata.get("export_id") == record.export_id
-                    )
-                    and (
-                        event.metadata.get("bundle_checksum") is None
-                        or event.metadata.get("bundle_checksum") == record.bundle_checksum
-                    )
-                ):
+                if self._audit_event_matches_record(event, record, tenant_id=tenant_id):
                     observed_tenants.add(tenant_id)
                 else:
                     has_invalid = True
@@ -466,10 +497,10 @@ class GeneralSiteScoreRetainedReader:
                     raise SiteScoreEvidenceUnavailable(
                         "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
                     ) from exc
-                if event is None:
-                    row_tenant = self._audit_event_tenant_row(record.audit_event_id)
-                    if row_tenant is not None and row_tenant != tenant_id:
-                        return "indeterminate", True
+                if event is None or not self._audit_event_matches_record(
+                    event, record, tenant_id=tenant_id
+                ):
+                    return "indeterminate", True
 
             try:
                 intent = self.service.delivery.store.get(
@@ -483,10 +514,17 @@ class GeneralSiteScoreRetainedReader:
                 if not isinstance(intent, dict):
                     return "indeterminate", True
                 raw_intent_tid = intent.get("tenant_id")
-                if (
-                    isinstance(raw_intent_tid, str)
-                    and raw_intent_tid.strip()
-                    and raw_intent_tid.strip() != tenant_id
+                intent_tid = (
+                    raw_intent_tid.strip()
+                    if isinstance(raw_intent_tid, str) and raw_intent_tid.strip()
+                    else None
+                )
+                if intent_tid is not None and intent_tid != tenant_id:
+                    return "indeterminate", True
+                if intent_tid == tenant_id and not (
+                    intent.get("export_id") == record.export_id
+                    and intent.get("bundle_checksum") == record.bundle_checksum
+                    and intent.get("record_hash") == record.record_hash
                 ):
                     return "indeterminate", True
 
@@ -530,40 +568,30 @@ class GeneralSiteScoreRetainedReader:
             record_class = DataClassification.RESTRICTED
         return principal.scope.permits_classification(record_class)
 
-    def _record_candidate_visible(
-        self,
-        record,
-        *,
-        principal: Principal,
-        tenant_id: str,
-        covers_all_candidates: bool | None = None,
-    ) -> bool:
-        """Check per-record candidate ABAC scope."""
-        unrestricted_candidates = (
-            not any(getattr(principal.scope, axis, ()) for axis in CANDIDATE_SCOPE_AXES)
-            if covers_all_candidates is None
-            else covers_all_candidates
-        )
+    def _resolve_verified_candidate_binding(
+        self, record, *, tenant_id: str
+    ) -> tuple[str | None, str | None]:
+        """Resolve and cross-verify candidate ownership from the canonical decision owner."""
+        if not isinstance(record.program_id, str) or not record.program_id.strip():
+            return None, "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
+        try:
+            decision = self.service.admission.source_owner.decisions.get_decision(
+                record.program_id
+            )
+        except Exception as exc:
+            raise SiteScoreEvidenceUnavailable(
+                "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
+            ) from exc
+        if (
+            not isinstance(decision, SiteScoreDecision)
+            or decision.tenant_id != tenant_id
+            or not isinstance(decision.candidate_site_id, str)
+            or not decision.candidate_site_id.strip()
+        ):
+            return None, "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
+        candidate_id = decision.candidate_site_id.strip()
 
-        candidate_id: str | None = None
-        if isinstance(record.program_id, str) and record.program_id.strip():
-            try:
-                decision = self.service.admission.source_owner.decisions.get_decision(
-                    record.program_id
-                )
-            except Exception as exc:
-                raise SiteScoreEvidenceUnavailable(
-                    "CANONICAL_EVIDENCE_LEDGER_DECISION_UNAVAILABLE"
-                ) from exc
-            if (
-                isinstance(decision, SiteScoreDecision)
-                and decision.tenant_id == tenant_id
-                and isinstance(decision.candidate_site_id, str)
-                and decision.candidate_site_id.strip()
-            ):
-                candidate_id = decision.candidate_site_id.strip()
-
-        if candidate_id is None and isinstance(record.audit_event_id, str) and record.audit_event_id.strip():
+        if isinstance(record.audit_event_id, str) and record.audit_event_id.strip():
             try:
                 event = self.service.delivery.audit_log.get_event(
                     record.audit_event_id, tenant_id=tenant_id
@@ -572,45 +600,21 @@ class GeneralSiteScoreRetainedReader:
                 raise SiteScoreEvidenceUnavailable(
                     "CANONICAL_EVIDENCE_LEDGER_AUDIT_UNAVAILABLE"
                 ) from exc
-            raw_candidate = (
-                event.metadata.get("candidate_id") if event is not None else None
-            )
-            if isinstance(raw_candidate, str) and raw_candidate.strip():
-                candidate_id = raw_candidate.strip()
-
-        if candidate_id is None and isinstance(record.bundle, dict):
-            doc = record.bundle.get("document")
-            sections = doc.get("sections") if isinstance(doc, dict) else None
-            decision_log = sections.get("decision_log") if isinstance(sections, dict) else None
             if (
-                isinstance(decision_log, list)
-                and decision_log
-                and isinstance(decision_log[0], dict)
+                event is None
+                or not self._audit_event_matches_record(event, record, tenant_id=tenant_id)
+                or event.metadata.get("candidate_id") != candidate_id
             ):
-                raw_candidate = decision_log[0].get("candidate_id")
-                if isinstance(raw_candidate, str) and raw_candidate.strip():
-                    candidate_id = raw_candidate.strip()
+                return None, "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
 
-        if candidate_id is not None:
-            try:
-                self.service.admission.source_owner._authorize(principal, candidate_id)
-            except SiteScoreEvidenceDenied as exc:
-                if unrestricted_candidates:
-                    raise SiteScoreEvidenceUnavailable(
-                        "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
-                    ) from exc
-                return False
-            except SiteScoreEvidenceUnavailable as exc:
-                if not unrestricted_candidates and isinstance(
-                    exc.__cause__, NetworkReviewConflict
-                ):
-                    return False
-                raise
-            return True
+        if record.purged_at is None and not self._decision_log_matches_binding(
+            record.bundle, decision_id=record.program_id, candidate_id=candidate_id
+        ):
+            return None, "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
 
-        return unrestricted_candidates
+        return candidate_id, None
 
-    def _record_visible_in_ledger(
+    def _record_candidate_visible(
         self,
         record,
         *,
@@ -618,15 +622,38 @@ class GeneralSiteScoreRetainedReader:
         tenant_id: str,
         covers_all_candidates: bool | None = None,
     ) -> bool:
-        """Check per-record classification clearance and candidate ABAC scope."""
-        return self._record_classification_visible(
-            record, principal=principal
-        ) and self._record_candidate_visible(
-            record,
-            principal=principal,
-            tenant_id=tenant_id,
-            covers_all_candidates=covers_all_candidates,
+        """Check per-record candidate ABAC scope using verified canonical bindings only."""
+        unrestricted_candidates = (
+            not any(getattr(principal.scope, axis, ()) for axis in CANDIDATE_SCOPE_AXES)
+            if covers_all_candidates is None
+            else covers_all_candidates
         )
+
+        candidate_id, conflict_code = self._resolve_verified_candidate_binding(
+            record, tenant_id=tenant_id
+        )
+        if conflict_code is not None or candidate_id is None:
+            if unrestricted_candidates:
+                raise SiteScoreEvidenceUnavailable(
+                    conflict_code or "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
+                )
+            return False
+
+        try:
+            self.service.admission.source_owner._authorize(principal, candidate_id)
+        except SiteScoreEvidenceDenied as exc:
+            if unrestricted_candidates:
+                raise SiteScoreEvidenceUnavailable(
+                    "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE"
+                ) from exc
+            return False
+        except SiteScoreEvidenceUnavailable as exc:
+            if not unrestricted_candidates and isinstance(
+                exc.__cause__, NetworkReviewConflict
+            ):
+                return False
+            raise
+        return True
 
     def _belongs_to_tenant(self, record, *, tenant_id: str) -> bool:
         """Determine whether a persisted retained export belongs to ``tenant_id``.
@@ -689,12 +716,7 @@ class GeneralSiteScoreRetainedReader:
                     ):
                         scoped_records.append(record)
                 elif classification == "indeterminate":
-                    if coverage["covers_all_candidates"] or self._record_candidate_visible(
-                        record,
-                        principal=principal,
-                        tenant_id=tenant_id,
-                        covers_all_candidates=False,
-                    ):
+                    if coverage["covers_all_candidates"]:
                         raise SiteScoreEvidenceUnavailable(
                             "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE"
                         )

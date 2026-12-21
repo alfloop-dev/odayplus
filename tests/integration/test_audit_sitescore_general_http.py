@@ -1046,3 +1046,180 @@ def test_canonical_evidence_ledger_http_hides_restricted_relationship_conflict_o
     )
     assert unavailable_resp.status_code == 503
     assert "CANONICAL_EVIDENCE_OWNER_BINDING_REQUIRED" in unavailable_resp.text
+
+
+@pytest.mark.parametrize(
+    "tamper_case",
+    [
+        "audit_wrong_resource",
+        "audit_wrong_decision_id",
+        "audit_wrong_checksum",
+        "audit_wrong_candidate_id",
+        "decision_log_wrong_candidate_id",
+        "decision_log_wrong_decision_id",
+        "missing_decision_audit_candidate_fallback",
+        "missing_decision_document_candidate_fallback",
+    ],
+)
+def test_canonical_evidence_ledger_http_verifies_audit_decision_and_candidate_bindings(
+    case, tmp_path, monkeypatch, tamper_case
+):
+    from uuid import uuid4
+
+    from shared.audit.events import AuditEvent
+    from shared.audit.persistence import RetainedEvidence
+
+    client, parts, body, mapping = client_parts(case, tmp_path, monkeypatch)
+    service, delivery, actor, _selection, _sink = parts
+    created = client.post(
+        "/audit/evidence/export",
+        json=body,
+        headers={"x-correlation-id": "corr-http-binding-base"},
+    )
+    assert created.status_code == 201
+    home_record = delivery.evidence_store.get(created.json()["export_id"])
+    home_decision = service.admission.source_owner.decisions.get_decision(home_record.program_id)
+    home_candidate_id = home_decision.candidate_site_id
+
+    corr = f"corr-http-binding-{tamper_case}"
+    same_cand_scope = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+        "store_ids": [home_candidate_id],
+    }
+    other_cand_scope = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+        "store_ids": ["not-this-candidate"],
+    }
+    full_scope = {
+        "tenant_id": actor.tenant_id,
+        "clearance": "HIGHLY_RESTRICTED",
+    }
+
+    mapping[actor.subject_id]["scope"] = same_cand_scope
+    before_same_cand = client.get("/audit/evidence/ledger", params={"correlation_id": corr})
+    assert before_same_cand.status_code == 200
+    assert before_same_cand.json()["observer_coverage"]["complete"] is False
+
+    mapping[actor.subject_id]["scope"] = other_cand_scope
+    before_other_cand = client.get("/audit/evidence/ledger", params={"correlation_id": corr})
+    assert before_other_cand.status_code == 200
+    assert before_other_cand.json()["observer_coverage"]["complete"] is False
+
+    now = datetime.now(UTC)
+    export_id = f"evd-http-bind-{uuid4().hex[:8]}"
+    checksum = sha256_hex({"export_id": export_id})
+    program_id = home_record.program_id
+    audit_event_id = ""
+    bundle: dict = {
+        "identity_boundary": {
+            "tenant_id": actor.tenant_id,
+            "subject_id": "other.privileged.subject",
+        },
+        "bundle_checksum": checksum,
+    }
+
+    def _record_event(
+        *,
+        resource: str | None = None,
+        decision_id: str | None = None,
+        bundle_checksum: str | None = None,
+        candidate_id: str | None = None,
+    ) -> str:
+        ev = delivery.audit_log.record(
+            AuditEvent(
+                event_type="audit.evidence_export.v1",
+                actor="other.privileged.subject",
+                action="export",
+                resource=resource if resource is not None else f"audit-evidence/{export_id}",
+                outcome="success",
+                correlation_id=corr,
+                metadata={
+                    "tenant_id": actor.tenant_id,
+                    "decision_id": decision_id if decision_id is not None else program_id,
+                    "bundle_checksum": bundle_checksum if bundle_checksum is not None else checksum,
+                    "candidate_id": candidate_id if candidate_id is not None else home_candidate_id,
+                },
+            )
+        )
+        return ev.event_id
+
+    if tamper_case == "audit_wrong_resource":
+        audit_event_id = home_record.audit_event_id
+    elif tamper_case == "audit_wrong_decision_id":
+        audit_event_id = _record_event(decision_id="other-decision-id")
+    elif tamper_case == "audit_wrong_checksum":
+        audit_event_id = _record_event(bundle_checksum="0" * 64)
+    elif tamper_case == "audit_wrong_candidate_id":
+        audit_event_id = _record_event(candidate_id="other-candidate-id")
+    elif tamper_case == "decision_log_wrong_candidate_id":
+        bundle["document"] = {
+            "sections": {
+                "decision_log": [
+                    {"decision_id": program_id, "candidate_id": "other-candidate-id"}
+                ]
+            }
+        }
+    elif tamper_case == "decision_log_wrong_decision_id":
+        bundle["document"] = {
+            "sections": {
+                "decision_log": [
+                    {"decision_id": "other-decision-id", "candidate_id": home_candidate_id}
+                ]
+            }
+        }
+    elif tamper_case == "missing_decision_audit_candidate_fallback":
+        program_id = "missing-home-decision-id"
+        audit_event_id = _record_event(decision_id=program_id, candidate_id=home_candidate_id)
+    elif tamper_case == "missing_decision_document_candidate_fallback":
+        program_id = "missing-home-decision-id"
+        bundle["document"] = {
+            "sections": {
+                "decision_log": [
+                    {"decision_id": program_id, "candidate_id": home_candidate_id}
+                ]
+            }
+        }
+
+    delivery.evidence_store.save(
+        RetainedEvidence(
+            export_id=export_id,
+            program_id=program_id,
+            purpose="tampered binding retained export",
+            requested_by="other.privileged.subject",
+            audit_event_id=audit_event_id,
+            bundle_checksum=checksum,
+            data_classification="confidential",
+            sensitive=False,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id=corr,
+            bundle=bundle,
+        )
+    )
+
+    mapping[actor.subject_id]["scope"] = same_cand_scope
+    after_same_cand = client.get("/audit/evidence/ledger", params={"correlation_id": corr})
+    assert after_same_cand.status_code == 200
+    assert after_same_cand.json() == before_same_cand.json(), tamper_case
+
+    mapping[actor.subject_id]["scope"] = other_cand_scope
+    after_other_cand = client.get("/audit/evidence/ledger", params={"correlation_id": corr})
+    assert after_other_cand.status_code == 200
+    assert after_other_cand.json() == before_other_cand.json(), tamper_case
+
+    mapping[actor.subject_id]["scope"] = full_scope
+    full_resp = client.get("/audit/evidence/ledger", params={"correlation_id": corr})
+    assert full_resp.status_code == 503, tamper_case
+    assert (
+        "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in full_resp.text
+        or "CANONICAL_EVIDENCE_LEDGER_CANDIDATE_UNVERIFIABLE" in full_resp.text
+    ), full_resp.text
+    assert export_id not in full_resp.text
+    assert "other-candidate-id" not in full_resp.text
+    assert "other-decision-id" not in full_resp.text
