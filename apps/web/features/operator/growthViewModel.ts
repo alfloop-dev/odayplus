@@ -198,6 +198,15 @@ export type GrowthAdLiftReadback = {
   incrementalGrossMargin?: number | null;
   surfaceRevenue?: number | null;
   iromi?: number | null;
+  /** Percent lift the saved report shows over its own counterfactual; the verdict basis. */
+  observedLift?: number | null;
+  /** Treatment stores the report's effect, diagnostics and spend describe. */
+  estimationScope?: {
+    estimated_treatment_store_ids: string[];
+    uncovered_treatment_store_ids: string[];
+    estimated_ad_spend: number;
+    spend_basis: string;
+  } | null;
   evidenceLevel?: string | null;
   evidenceAssessable?: boolean | null;
   causalClaimAllowed?: boolean | null;
@@ -1132,6 +1141,7 @@ function isAdLiftReadback(value: unknown): boolean {
       incrementalRevenue: optional(isFiniteNumber),
       incrementalGrossMargin: optional(isFiniteNumber),
       iromi: optional(isFiniteNumber),
+      observedLift: optional(isFiniteNumber),
       evidenceLevel: optional(isText),
       evidenceAssessable: optional(isBoolean),
       causalClaimAllowed: optional(isBoolean),
@@ -1444,6 +1454,35 @@ export function adLiftClaimAllowed(adlift: GrowthAdLiftReadback | null | undefin
     adlift.causalClaimAllowed === true;
 }
 
+/**
+ * The numbers a verdict rests on. A linked action is judged on its saved AdLift
+ * report as the Growth owner read it back, never on values stored beside it.
+ */
+export function outcomeBasis(item: GrowthItem): { observedLift: number | null; evidenceLevel: EvidenceLevel | null } {
+  if (item.adlift) {
+    return {
+      observedLift: typeof item.adlift.observedLift === "number" ? item.adlift.observedLift : null,
+      evidenceLevel: (item.adlift.evidenceLevel as EvidenceLevel | null | undefined) ?? null,
+    };
+  }
+  return { observedLift: item.observedLift, evidenceLevel: item.evidenceLevel };
+}
+
+/** OBSERVING with a server-recorded window that has matured: ready to be judged in place. */
+export function isJudgeableInPlace(item: GrowthItem): boolean {
+  return item.status === "OBSERVING" && hasMatureGrowthObservation(item);
+}
+
+/**
+ * The action as its verdict would find it. The server moves a matured
+ * OBSERVING action to OUTCOME_READY when it records the verdict, so the gate
+ * offered for that judgement reads it at that stage. Elapsed time alone still
+ * changes no status: judgeEffectiveness keeps OBSERVING pending.
+ */
+export function asJudged(item: GrowthItem): GrowthItem {
+  return isJudgeableInPlace(item) ? { ...item, status: "OUTCOME_READY" } : item;
+}
+
 /** Linked to AdLift, but the Growth owner returned no readback to judge it by. */
 function isUnreadAdLiftLink(item: GrowthItem): boolean {
   return !item.adlift && Boolean(item.campaignId || item.adliftJobId || item.interventionId);
@@ -1471,13 +1510,14 @@ export function judgeEffectiveness(item: GrowthItem): GrowthOutcome {
       return "INCONCLUSIVE";
     }
   }
-  if (!hasMatureGrowthObservation(item) || !OUTCOME_STAGES.includes(item.status) || item.observedLift === null) {
+  const { observedLift, evidenceLevel } = outcomeBasis(item);
+  if (!hasMatureGrowthObservation(item) || !OUTCOME_STAGES.includes(item.status) || observedLift === null) {
     return "PENDING";
   }
-  if (item.observedLift <= 0) {
+  if (observedLift <= 0) {
     return "INEFFECTIVE";
   }
-  if (!meetsCausalThreshold(item.evidenceLevel) || item.observedLift < item.targetLift) {
+  if (!meetsCausalThreshold(evidenceLevel) || observedLift < item.targetLift) {
     return "INCONCLUSIVE";
   }
   return "EFFECTIVE";

@@ -344,6 +344,44 @@ def _receipt_campaign_report(
     return None, "job_campaign_ambiguous"
 
 
+def _binding_result(**fields: Any) -> dict[str, Any]:
+    """The one shape every resolver branch returns, so no caller meets a missing key."""
+    return {
+        "linked": False,
+        "has_mismatch": False,
+        "mismatch_reasons": [],
+        "access_denied": [],
+        "campaign_id": None,
+        "job_id": None,
+        "requested_job_id": None,
+        "job_status": None,
+        "receipt": None,
+        "intervention": None,
+        "intervention_id": None,
+        "cases": [],
+        "report_dict": None,
+        "report_stage": None,
+        "readiness_report_id": None,
+        **fields,
+    }
+
+
+def _adlift_observed_lift(report: Mapping[str, Any]) -> float | None:
+    """Percent lift the saved report shows: its increment over its own counterfactual.
+
+    Both numbers describe the report's estimated cohort, so the verdict, the
+    displayed lift and the evidence rung all come from the same record.
+    """
+    incremental = report.get("incremental_revenue")
+    surface = report.get("surface_revenue")
+    if not isinstance(incremental, (int, float)) or not isinstance(surface, (int, float)):
+        return None
+    baseline = surface - incremental
+    if baseline <= 0:
+        return None
+    return round(incremental / baseline * 100, 2)
+
+
 def _resolve_and_verify_adlift_binding(
     action: Mapping[str, Any],
     *,
@@ -383,7 +421,11 @@ def _resolve_and_verify_adlift_binding(
             effective_tenant=effective_tenant,
         )
         if reverse_case is None:
-            return {"linked": False}
+            if pinned[1] is None:
+                return _binding_result()
+            # A version of no report names nothing to verify it against.
+            return _binding_result(linked=True, has_mismatch=True,
+                                   mismatch_reasons=["report_identity_required"])
         intervention_id = reverse_case.intervention_id
 
     mismatch_reasons: list[str] = []
@@ -592,25 +634,25 @@ def _resolve_and_verify_adlift_binding(
             intervention = cases[0]
 
     has_mismatch = bool(mismatch_reasons)
-    return {
-        "linked": True,
-        "has_mismatch": has_mismatch,
-        "mismatch_reasons": mismatch_reasons,
-        "access_denied": access_denied,
-        "campaign_id": campaign_id,
-        "job_id": job_id,
-        "requested_job_id": requested_job_id,
-        "job_status": None if has_mismatch else job_status,
-        "receipt": None if has_mismatch else receipt,
-        "intervention": None if has_mismatch else intervention,
-        "intervention_id": (
+    return _binding_result(
+        linked=True,
+        has_mismatch=has_mismatch,
+        mismatch_reasons=mismatch_reasons,
+        access_denied=access_denied,
+        campaign_id=campaign_id,
+        job_id=job_id,
+        requested_job_id=requested_job_id,
+        job_status=None if has_mismatch else job_status,
+        receipt=None if has_mismatch else receipt,
+        intervention=None if has_mismatch else intervention,
+        intervention_id=(
             intervention.intervention_id if intervention is not None and not has_mismatch else intervention_id
         ),
-        "cases": [] if has_mismatch else cases,
-        "report_dict": None if has_mismatch else report_dict,
-        "report_stage": None if has_mismatch else report_stage,
-        "readiness_report_id": None if has_mismatch else readiness_id,
-    }
+        cases=[] if has_mismatch else cases,
+        report_dict=None if has_mismatch else report_dict,
+        report_stage=None if has_mismatch else report_stage,
+        readiness_report_id=None if has_mismatch else readiness_id,
+    )
 
 
 def _verified_adlift_link(requested: Mapping[str, Any], **owners: Any) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -747,6 +789,7 @@ def enrich_action_with_adlift(action: dict[str, Any], **owners: Any) -> dict[str
         "accessDeniedReasons": access_denied,
         "auditEventId": (effect.audit_event_id or None) if effect is not None else None,
         "causalClaimAllowed": False,
+        "observedLift": None,
     }
     if report_dict is not None:
         control_ids = list(report_dict.get("control_store_ids") or ())
@@ -770,6 +813,8 @@ def enrich_action_with_adlift(action: dict[str, Any], **owners: Any) -> dict[str
                 "incrementalGrossMargin": report_dict.get("incremental_gross_margin"),
                 "surfaceRevenue": report_dict.get("surface_revenue"),
                 "iromi": report_dict.get("iromi"),
+                "observedLift": _adlift_observed_lift(report_dict),
+                "estimationScope": report_dict.get("estimation_scope"),
                 "evidenceLevel": report_dict.get("evidence_level"),
                 "evidenceAssessable": report_dict.get("evidence_assessable"),
                 "causalClaimAllowed": (
@@ -791,6 +836,18 @@ def enrich_action_with_adlift(action: dict[str, Any], **owners: Any) -> dict[str
             }
         )
     action["adlift"] = adlift_payload
+    return action
+
+
+def _as_judged(action: dict[str, Any]) -> dict[str, Any]:
+    """The action as its verdict would find it.
+
+    Judging a matured OBSERVING action is what makes it outcome-ready (see
+    ``GrowthService.write_outcome``), so the gate offered for that judgement
+    reads it at that stage. Elapsed time alone still changes no status.
+    """
+    if action.get("status") == "OBSERVING" and _observation_window(action)["status"] == "MATURE":
+        return {**action, "status": "OUTCOME_READY"}
     return action
 
 
@@ -853,11 +910,17 @@ def _closeout_gate(action: dict[str, Any]) -> dict[str, Any]:
                 "requiredAction": "STRENGTHEN_EVIDENCE",
                 "reason": "因果可信度或結果資格不足（未達 L3 或有混雜事件），不可直接結案。",
             }
+    status = action.get("status", "DRAFT")
+    if _observation_window(action)["status"] != "MATURE":
+        status = "OBSERVING"
+    # A linked action is judged on its saved AdLift report, never on numbers
+    # stored or supplied beside it.
+    basis = adlift if isinstance(adlift, dict) else action
     outcome = _judge_effectiveness(
-        status=action.get("status", "DRAFT") if _observation_window(action)["status"] == "MATURE" else "OBSERVING",
-        observed_lift=action.get("observedLift"),
+        status=status,
+        observed_lift=basis.get("observedLift"),
         target_lift=float(action.get("targetLift") or 0),
-        evidence_level=action.get("evidenceLevel"),
+        evidence_level=basis.get("evidenceLevel"),
     )
     if outcome == "EFFECTIVE":
         return {
@@ -1308,7 +1371,7 @@ class GrowthService:
     ) -> dict[str, Any]:
         enrich_action_with_adlift(action, **self._adlift_owners(adlift_context))
         action["observation"] = _observation_window(action)
-        action["closeoutGate"] = _closeout_gate(action)
+        action["closeoutGate"] = _closeout_gate(_as_judged(action))
         return action
 
     def list_actions(
@@ -2068,9 +2131,13 @@ class GrowthService:
     ) -> dict[str, Any]:
         """Write effectiveness verdict back to a Growth Action.
 
-        This endpoint accepts OUTCOME_READY actions.  If outcome==EFFECTIVE
-        and required_action==CLOSE, the action moves to CLOSED — but only
-        when the derived gate also confirms canClose=True.
+        This endpoint accepts OUTCOME_READY actions, and OBSERVING ones whose
+        server-recorded window has matured (they move to OUTCOME_READY here).
+        If outcome==EFFECTIVE and required_action==CLOSE, the action moves to
+        CLOSED — but only when the derived gate also confirms canClose=True.
+
+        An AdLift-linked action is judged on its saved report: the lift and rung
+        come from that record, and a caller value that differs is refused.
         """
         action = self._find_action(action_id)
         tenant = tenant_id or self._tenant_id
@@ -2097,10 +2164,10 @@ class GrowthService:
             raise GrowthConflict("UNBOUND_LEGACY_REPLAY")
         if not rationale:
             raise GrowthPolicyError("outcome rationale is required")
-        if action["status"] not in _OUTCOME_STAGES:
+        if action["status"] not in {*_OUTCOME_STAGES, "OBSERVING"}:
             raise GrowthConflict(
-                f"outcome writeback is only valid for OUTCOME_READY or CLOSED actions; "
-                f"current status: {action['status']}"
+                f"outcome writeback is only valid for matured OBSERVING, OUTCOME_READY or CLOSED "
+                f"actions; current status: {action['status']}"
             )
 
         if _observation_window(action)["status"] != "MATURE":
@@ -2112,12 +2179,7 @@ class GrowthService:
         rated_evidence_level = coerce_evidence_level(evidence_level, field="evidenceLevel")
         decision_provenance = self._decision_source_provenance(action)
 
-        candidate = _clone(action)
-        if observed_lift is not None:
-            candidate["observedLift"] = observed_lift
-        if rated_evidence_level is not None:
-            candidate["evidenceLevel"] = rated_evidence_level.value
-        enriched_candidate = self._enrich_action(candidate, adlift_context)
+        enriched_candidate = self._enrich_action(_clone(action), adlift_context)
         adlift_info = enriched_candidate.get("adlift")
         if isinstance(adlift_info, dict) and adlift_info["accessDeniedReasons"]:
             # A verdict nobody was allowed to read the evidence for is not one.
@@ -2125,41 +2187,69 @@ class GrowthService:
                 f"ADLIFT_OUTCOME_READ_DENIED: {','.join(adlift_info['accessDeniedReasons'])}"
             )
 
-        effective_evidence_level = rated_evidence_level
-        if isinstance(adlift_info, dict) and (
-            adlift_info.get("status") != "AVAILABLE"
-            or adlift_info.get("causalClaimAllowed") is not True
-            or adlift_info.get("outcomeQualified") is False
-        ):
-            if adlift_info.get("status") == "AVAILABLE":
-                reported_level = coerce_evidence_level(
-                    adlift_info.get("evidenceLevel"), field="adlift.evidenceLevel"
-                )
-                effective_evidence_level = reported_level
-                enriched_candidate["evidenceLevel"] = (
-                    reported_level.value if reported_level is not None else None
-                )
-            else:
-                effective_evidence_level = None
-                enriched_candidate["evidenceLevel"] = None
+        if isinstance(adlift_info, dict):
+            # The saved report is the only basis. A caller may restate its
+            # numbers, never replace them; no report means no numbers at all.
+            available = adlift_info.get("status") == "AVAILABLE"
+            effective_lift = adlift_info.get("observedLift") if available else None
+            effective_evidence_level = (
+                coerce_evidence_level(adlift_info.get("evidenceLevel"), field="adlift.evidenceLevel")
+                if available
+                else None
+            )
+            if observed_lift is not None and (
+                effective_lift is None or abs(float(observed_lift) - effective_lift) > 0.005
+            ):
+                raise GrowthConflict("ADLIFT_OUTCOME_CONTRADICTS_REPORT: observedLift")
+            if rated_evidence_level is not None and rated_evidence_level != effective_evidence_level:
+                raise GrowthConflict("ADLIFT_OUTCOME_CONTRADICTS_REPORT: evidenceLevel")
+        else:
+            effective_lift = observed_lift
+            effective_evidence_level = rated_evidence_level
+            if observed_lift is not None:
+                enriched_candidate["observedLift"] = observed_lift
+            if rated_evidence_level is not None:
+                enriched_candidate["evidenceLevel"] = rated_evidence_level.value
 
-        derived = _closeout_gate(enriched_candidate)
+        derived = _closeout_gate(_as_judged(enriched_candidate))
         effective_outcome = (
             derived["outcome"]
             if outcome == "EFFECTIVE" and derived["outcome"] != "EFFECTIVE"
             else outcome
         )
 
-        if observed_lift is not None:
-            action["observedLift"] = observed_lift
-        if effective_evidence_level is not None:
-            action["evidenceLevel"] = effective_evidence_level.value
-        elif isinstance(adlift_info, dict) and (
-            adlift_info.get("status") != "AVAILABLE"
-            or adlift_info.get("causalClaimAllowed") is not True
-            or adlift_info.get("outcomeQualified") is False
-        ):
-            action["evidenceLevel"] = None
+        if action["status"] == "OBSERVING":
+            # Matured (checked above): judging it is what makes it outcome-ready.
+            action["status"] = "OUTCOME_READY"
+            self._append_audit_event(
+                action="growth.action.outcome_ready",
+                actor_role_id=actor_role_id,
+                actor_name=actor_name,
+                category="workflow",
+                message=f"Growth Action {action_id} transitioned OBSERVING → OUTCOME_READY on its matured window.",
+                metadata={"actionId": action_id, "previousStatus": "OBSERVING", "status": "OUTCOME_READY",
+                          "idempotencyKey": idempotency_key},
+            )
+            self._record_shared_audit(
+                event_type="operator.growth.action.transition",
+                actor=actor_name,
+                action="transition_action",
+                resource=f"operator/growth/actions/{action_id}",
+                outcome="accepted",
+                correlation_id=correlation_id,
+                metadata={"actionId": action_id, "previousStatus": "OBSERVING", "status": "OUTCOME_READY",
+                          "trigger": "outcome_on_matured_window"},
+            )
+        if isinstance(adlift_info, dict):
+            action["observedLift"] = effective_lift
+            action["evidenceLevel"] = (
+                effective_evidence_level.value if effective_evidence_level is not None else None
+            )
+        else:
+            if observed_lift is not None:
+                action["observedLift"] = observed_lift
+            if effective_evidence_level is not None:
+                action["evidenceLevel"] = effective_evidence_level.value
         if rationale:
             action["rationale"] = rationale
         action["growthOutcome"] = effective_outcome
@@ -2202,7 +2292,7 @@ class GrowthService:
             "actionId": action_id,
             "outcome": effective_outcome,
             "requiredAction": required_action,
-            "observedLift": observed_lift,
+            "observedLift": effective_lift,
             "evidenceLevel": (
                 effective_evidence_level.value if effective_evidence_level is not None else None
             ),

@@ -18,9 +18,12 @@ import {
   GROWTH_ENTRY_CARDS,
   GROWTH_KIND_PRESETS,
   growthKindLabel,
+  asJudged,
   growthItemKind as itemKind,
+  isJudgeableInPlace,
   matchesGrowthStatusFilter as matchesStatusFilter,
   newIdempotencyKey,
+  outcomeBasis,
   outcomeLabel,
   submitGrowthForApproval,
   transitionGrowthAction,
@@ -918,7 +921,9 @@ function GrowthActionDetail({
   const adlift = item.adlift ?? null;
   const hasAdLiftLink = Boolean(linkedCampaignId || linkedJobId || adlift);
   const currentItem = { ...item, status };
-  const gate = closeoutGate(currentItem);
+  // A matured observation is judged in place; nothing waits on a separate step.
+  const judgeable = isJudgeableInPlace(currentItem);
+  const gate = closeoutGate(asJudged(currentItem));
   const stepIndex = STATUS_STEP[status] ?? 0;
   // 未評級不是最低一級：ADR-0004 D3 要求「沒有評估」與「評估後很弱」分開呈現，
   // 兩者的補救動作不同（前者要先做評估，後者要補強設計）。
@@ -1044,14 +1049,14 @@ function GrowthActionDetail({
           onStatusChange={setStatus}
         />
       ) : null}
-      {["APPROVED", "SCHEDULED", "RUNNING", "EXECUTED", "OBSERVING"].includes(status) ? (
+      {["APPROVED", "SCHEDULED", "RUNNING", "EXECUTED", "OBSERVING"].includes(status) && !judgeable ? (
         <LifecycleTransitionPanel
           activeRoleId={activeRoleId}
           item={currentItem}
           onStatusChange={setStatus}
         />
       ) : null}
-      {["OUTCOME_READY", "INEFFECTIVE", "CLOSED"].includes(status) ? (
+      {["OUTCOME_READY", "INEFFECTIVE", "CLOSED"].includes(status) || judgeable ? (
         <CloseoutPanel activeRoleId={activeRoleId} key={currentItem.id} item={currentItem} gate={gate} href={href} />
       ) : null}
 
@@ -1409,12 +1414,15 @@ function CloseoutPanel({
     setIsSubmitting(true);
     setApiError(null);
 
+    // A linked action's numbers belong to its saved AdLift report; the server
+    // reads them there, so the browser restates none of its own.
+    const linked = Boolean(item.adlift || item.campaignId || item.adliftJobId || item.interventionId);
     const request = {
       actionId: item.id,
       outcome: gate.outcome,
       requiredAction: gate.requiredAction,
-      observedLift: item.observedLift,
-      evidenceLevel: item.evidenceLevel,
+      observedLift: linked ? null : item.observedLift,
+      evidenceLevel: linked ? null : item.evidenceLevel,
       rationale: rationale.trim(),
     };
     const signature = JSON.stringify(request);
@@ -1503,6 +1511,7 @@ function GrowthOutcomeDialog({
   onSubmit: () => Promise<void>; onClose: () => void;
 }) {
   const panelRef = useModalDialogBehavior({ onClose, dismissible: !isSubmitting });
+  const { observedLift, evidenceLevel } = outcomeBasis(item);
   return (
     <div className={`${g.modalBackdrop} ${g.outcomeBackdrop}`} data-screen-label="Dialog Growth Outcome"
       data-testid="growth-outcome-modal" onMouseDown={(event) => { if (event.target === event.currentTarget && !isSubmitting) onClose(); }}>
@@ -1515,8 +1524,8 @@ function GrowthOutcomeDialog({
           <table className={g.outcomeMetrics} aria-label="活動成效指標">
             <thead><tr><th>指標</th><th>目標</th><th>實際</th><th>檢核</th></tr></thead>
             <tbody>
-              <tr><th scope="row">營收增量</th><td>{formatLift(item.targetLift)}</td><td>{formatLift(item.observedLift)}</td><td>{item.observedLift === null ? "待觀測" : item.observedLift >= item.targetLift ? "達標" : "未達標"}</td></tr>
-              <tr><th scope="row">證據等級</th><td>{CAUSAL_MIN_EVIDENCE}</td><td>{item.evidenceLevel ?? "未提供"}</td><td>{item.evidenceLevel && meetsCausalThreshold(item.evidenceLevel) ? "達標" : "不足"}</td></tr>
+              <tr><th scope="row">營收增量</th><td>{formatLift(item.targetLift)}</td><td>{formatLift(observedLift)}</td><td>{observedLift === null ? "待觀測" : observedLift >= item.targetLift ? "達標" : "未達標"}</td></tr>
+              <tr><th scope="row">證據等級</th><td>{CAUSAL_MIN_EVIDENCE}</td><td>{evidenceLevel ?? "未提供"}</td><td>{evidenceLevel && meetsCausalThreshold(evidenceLevel) ? "達標" : "不足"}</td></tr>
             </tbody>
           </table>
           <div className={gate.canClose ? g.outcomeSuccess : g.outcomeWarning}>
