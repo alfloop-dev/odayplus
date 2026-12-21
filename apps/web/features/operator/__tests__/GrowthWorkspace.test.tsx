@@ -1762,6 +1762,30 @@ describe("GrowthWorkspace API loading", () => {
     expect(sent.evidenceLevel).toBeNull();
   });
 
+  it("offers a matured unlinked OBSERVING action its judgement but never closes it without a measured lift", () => {
+    vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
+    // Mirrors seed growth-7004: no AdLift link, server-recorded window matured, no lift.
+    const matured = {
+      ...GROWTH_ITEMS[0], id: "growth-observing-matured-unmeasured", status: "OBSERVING" as const,
+      sourceRecommendationId: undefined, campaignId: null, adliftJobId: null, interventionId: null, adlift: null,
+      observedLift: null, evidenceLevel: null,
+      observation: { status: "MATURE" as const, startedAt: "2026-07-05T00:00:00+00:00",
+        endsAt: "2026-07-19T00:00:00+00:00", days: 14, observedAt: "2026-12-21T00:00:00+00:00" },
+    };
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    render(<GrowthWorkspace apiData={{ availability: "ready", freshness: FIXTURE_FRESHNESS, fromApi: true,
+      segments: SEGMENTS, recommendations: [], items: [matured] }} searchParams={{ item: matured.id }} />);
+    expect(screen.queryByTestId("growth-transition-panel")).not.toBeInTheDocument();
+    expect(screen.getByTestId("growth-closeout-gate")).toHaveAttribute("data-can-close", "false");
+    expect(screen.getByTestId("growth-required-action")).toHaveTextContent("需先：延長觀察");
+    fireEvent.click(screen.getByTestId("growth-outcome-open"));
+    const dialog = screen.getByRole("dialog", { name: "活動成效判斷" });
+    fireEvent.change(within(dialog).getByLabelText("判斷理由（寫入 Decision Log）"), { target: { value: "尚無量測" } });
+    expect(screen.getByTestId("growth-close-button")).toBeDisabled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("keeps an immature OBSERVING action on observation instead of offering a judgement", () => {
     vi.stubEnv("NEXT_PUBLIC_PRODUCTION_MODE", "true");
     const observing = {
