@@ -995,8 +995,11 @@ Supports all three creation entry points:
 export type CreateActionPayload = {
   actorName?: string | null;
   actorRoleId?: string | null;
+  adliftJobId?: string | null;
   budget?: number;
+  campaignId?: string | null;
   channel?: string;
+  interventionId?: string | null;
   kind?: string;
   name: string;
   objective: string;
