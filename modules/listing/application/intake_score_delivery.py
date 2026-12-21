@@ -605,6 +605,12 @@ class IntakeScoreJobRepository:
         return accepted or promotion["status"] == "SCORE_QUEUED"
 
     def begin_attempt(self, job: JobRecord) -> ScoreAttempt | None:
+        from modules.sitescore.application.reporting import (
+            DECISION_CONTEXT_SUPERSEDED,
+            DECISION_CONTEXT_UNVERIFIED,
+            classify_decision_context,
+        )
+
         tenant = self._authenticate_reference(job)
         with self._unit(job.job_id, tenant) as (row, intake, promotion, candidate):
             if row["status"] == "SUCCEEDED":
@@ -658,11 +664,26 @@ class IntakeScoreJobRepository:
                 decision_context, current_pin = self._resolve_decision_context(
                     tenant, candidate, actor_id=row["payload"].get("actor_id"),
                 )
-                if (
-                    "decision_context_pin" in row["payload"]
-                    and current_pin != row["payload"]["decision_context_pin"]
-                ):
+                if "decision_context_pin" not in row["payload"]:
+                    # A payload queued before decision context pinning existed:
+                    # its first claim under this fence records the context it
+                    # reads, and publication must still match it.
+                    payload = deepcopy(row["payload"])
+                    payload["decision_context_pin"] = current_pin
+                    self._update(row, payload=payload)
+                    self._audit(row, intake, "sitescore.decision_context_pinned", row["payload"]["actor_id"])
+                state = classify_decision_context(row["payload"]["decision_context_pin"], current_pin)
+                if state == DECISION_CONTEXT_SUPERSEDED:
                     raise ScoreDeliveryDenied("SITESCORE_DECISION_CONTEXT_CHANGED")
+                if state == DECISION_CONTEXT_UNVERIFIED:
+                    # Nothing is known to have changed: keep this pinned
+                    # request and retry it while budget remains.
+                    if row["attempt"] < row["max_attempts"]:
+                        self._schedule_attempt_retry(current, row, intake, "SITESCORE_DECISION_CONTEXT_UNVERIFIED")
+                    else:
+                        self._settle_failed(job, row, intake, promotion, candidate, current,
+                                            "SITESCORE_DECISION_CONTEXT_UNVERIFIED", True)
+                    return None
             except ScoreDeliveryDenied as exc:
                 self._settle_failed(job, row, intake, promotion, candidate, current, str(exc), False)
                 return None
@@ -677,6 +698,12 @@ class IntakeScoreJobRepository:
                                 deepcopy(candidate), decision_context=decision_context)
 
     def _check_attempt(self, job: JobRecord, attempt: ScoreAttempt, row: dict, intake: dict, promotion: dict, candidate: Any):
+        from modules.sitescore.application.reporting import (
+            DECISION_CONTEXT_SUPERSEDED,
+            DECISION_CONTEXT_UNVERIFIED,
+            classify_decision_context,
+        )
+
         current = self._delivery(job, row)
         if (row["status"] != "RUNNING" or row["cancellation_requested_at"]
                 or row["fence_token"] != attempt.token["fence"]
@@ -691,15 +718,21 @@ class IntakeScoreJobRepository:
             raise JobFenceRejectedError("SITESCORE_ADMISSION_CHANGED")
         if score_retry_policy() != row["payload"].get("retry_policy"):
             raise JobFenceRejectedError("SITESCORE_RETRY_POLICY_CHANGED")
-        if "decision_context_pin" in row["payload"]:
-            try:
-                _, current_pin = self._resolve_decision_context(
-                    attempt.tenant_id, candidate, actor_id=row["payload"].get("actor_id"),
-                )
-            except ScoreDeliveryDenied as exc:
-                raise JobFenceRejectedError(str(exc)) from exc
-            if current_pin != row["payload"]["decision_context_pin"]:
-                raise JobFenceRejectedError("SITESCORE_DECISION_CONTEXT_CHANGED")
+        if "decision_context_pin" not in row["payload"]:
+            # Claims pin legacy payloads, so an unpinned running attempt cannot
+            # prove what its decision read. It never publishes.
+            raise JobFenceRejectedError("SITESCORE_DECISION_CONTEXT_UNPINNED")
+        try:
+            _, current_pin = self._resolve_decision_context(
+                attempt.tenant_id, candidate, actor_id=row["payload"].get("actor_id"),
+            )
+        except ScoreDeliveryDenied as exc:
+            raise JobFenceRejectedError(str(exc)) from exc
+        state = classify_decision_context(row["payload"]["decision_context_pin"], current_pin)
+        if state == DECISION_CONTEXT_SUPERSEDED:
+            raise JobFenceRejectedError("SITESCORE_DECISION_CONTEXT_CHANGED")
+        if state == DECISION_CONTEXT_UNVERIFIED:
+            raise JobFenceRejectedError("SITESCORE_DECISION_CONTEXT_UNVERIFIED")
         # Evidence locks may have blocked past the original lease deadline.
         # Recheck both leases against the DB clock before publishing anything.
         current = self._delivery(job, row)
@@ -842,6 +875,11 @@ class IntakeScoreJobRepository:
     def retry_score(self, job_id: str, *, tenant_id: str, actor_id: str, expected_version: int,
                     checkpoint: str, reason: str, override_retry_budget: bool, risk_acknowledged: bool,
                     correlation_id: str, request_key: str) -> dict:
+        from modules.sitescore.application.reporting import (
+            DECISION_CONTEXT_UNVERIFIED,
+            classify_decision_context,
+        )
+
         if checkpoint != "SCORE_QUEUED" or not reason.strip() or not request_key:
             raise ScoreDeliveryValidationError("SITESCORE_REPLAY_CHECKPOINT_REQUIRED")
         if override_retry_budget:
@@ -874,6 +912,11 @@ class IntakeScoreJobRepository:
             _, decision_context_pin = self._resolve_decision_context(
                 tenant_id, candidate, actor_id=actor_id,
             )
+            pinned = row["payload"].get("decision_context_pin")
+            if (pinned is not None and classify_decision_context(pinned, decision_context_pin)
+                    == DECISION_CONTEXT_UNVERIFIED):
+                # A failed read is not a release: replay the same pinned context.
+                decision_context_pin = deepcopy(pinned)
             payload = deepcopy(row["payload"])
             payload["generation"] += 1
             payload.pop("model_admission", None)

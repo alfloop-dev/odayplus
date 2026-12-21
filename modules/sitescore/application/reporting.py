@@ -139,15 +139,22 @@ class SiteScoreDecisionContext:
     format_reason: str | None
     format_missing_fields: tuple[str, ...] = ()
     overrides: Mapping[str, Any] | None = None
+    market_context_document_sha256: str | None = None
 
     def pin_dict(self) -> dict[str, Any]:
-        """Return compact deterministic JSON-serializable pin for job & retry verification."""
+        """Return compact deterministic JSON-serializable pin for job & retry verification.
+
+        The selected child hash alone misses a re-released envelope that keeps
+        its document ID and child, so the whole released document hash (the
+        one SiteEconomics records as its source) is pinned as well.
+        """
         return {
             "manifest_id": self.manifest_id,
             "market_context_status": self.market_context_status,
             "market_context_id": self.market_context_id,
             "market_context_document_id": self.market_context_document_id,
             "market_context_sha256": self.market_context_sha256,
+            "market_context_document_sha256": self.market_context_document_sha256,
             "survey_status": self.survey_status,
             "survey_revisions": [dict(row) for row in self.survey_revisions],
             "format_code": self.format_code,
@@ -156,6 +163,30 @@ class SiteScoreDecisionContext:
             "format_spec_sha256": self.format_spec_sha256,
             "format_status": self.format_status,
         }
+
+
+DECISION_CONTEXT_UNCHANGED = "unchanged"
+DECISION_CONTEXT_SUPERSEDED = "superseded"
+DECISION_CONTEXT_UNVERIFIED = "unverified"
+
+# Statuses produced only when the released market document could not be read
+# or failed validation. Every other status is a confirmed source state.
+_UNVERIFIED_MARKET_CONTEXT_STATUSES = frozenset({"invalid"})
+
+
+def classify_decision_context(pinned: Mapping[str, Any], current: Mapping[str, Any]) -> str:
+    """Compare a recorded decision context pin with a freshly resolved one.
+
+    ``superseded`` means the sources were confirmed re-released, so the pinned
+    work can never publish and an authorized new attempt may re-pin.
+    ``unverified`` means the current read or validation failed; nothing is
+    known to have changed, so only the same request may be retried later.
+    """
+    if dict(current) == dict(pinned):
+        return DECISION_CONTEXT_UNCHANGED
+    if current.get("market_context_status") in _UNVERIFIED_MARKET_CONTEXT_STATUSES:
+        return DECISION_CONTEXT_UNVERIFIED
+    return DECISION_CONTEXT_SUPERSEDED
 
 
 def _non_empty_str(value: Any) -> str | None:
@@ -321,6 +352,7 @@ def resolve_decision_context(
     market_context_id: str | None = None
     market_context_document_id: str | None = None
     market_context_sha256: str | None = None
+    market_context_document_sha256: str | None = None
     manifest_id = ""
 
     facade = getattr(persistence, "market_data_facade", None)
@@ -367,6 +399,7 @@ def resolve_decision_context(
                 market_context_id = snapshot.context_id
                 market_context_document_id = snapshot.document_id
                 market_context_sha256 = snapshot.sha256
+                market_context_document_sha256 = snapshot.document_sha256
                 manifest_id = _resolve_manifest_id(detached, snapshot.context)
             except SiteEconomicsInputError as exc:
                 if exc.field == "tenant_id":
@@ -468,6 +501,7 @@ def resolve_decision_context(
         format_status=format_status,
         format_reason=format_reason,
         format_missing_fields=format_missing_fields,
+        market_context_document_sha256=market_context_document_sha256,
         overrides=dict(overrides) if isinstance(overrides, Mapping) else None,
     )
 

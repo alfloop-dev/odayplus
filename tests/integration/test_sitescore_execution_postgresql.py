@@ -2055,6 +2055,212 @@ def test_decision_stack_mid_inference_context_drift_rejects_commit_and_preserves
         bundle.engine.close()
 
 
+class _UnavailableRuntime(RecordingRuntime):
+    """Explicit synthetic transient inference outage that schedules a retry."""
+
+    def infer(self, **kwargs):
+        self.calls.append(kwargs)
+        raise ConnectionError("synthetic inference outage")
+
+
+def _strip_legacy_pin(bundle, database, job_id: str, *, request_id: str | None = None) -> None:
+    """Rewrite a payload into the shape origin/dev queued before decision pinning."""
+    with database.connect() as connection:
+        connection.execute(
+            "UPDATE workflow.jobs SET payload = payload - 'decision_context_pin' WHERE job_id=%s", (job_id,)
+        )
+    if request_id is not None:
+        with bundle.engine.lock:
+            documents = ScoreExecutionDocuments(bundle.assisted_intake_store, TENANT)
+            request = documents.locked(documents.REQUESTS, request_id)
+            request.pop("decision_context_pin")
+            documents.store.put(documents.REQUESTS, request_id, request)
+    assert "decision_context_pin" not in _physical(database, job_id)["payload"]
+
+
+def _make_retry_due(bundle, database, job_id: str) -> None:
+    with database.connect() as connection:
+        connection.execute(
+            "UPDATE workflow.jobs SET next_attempt_at = now() - interval '1 minute' WHERE job_id=%s", (job_id,)
+        )
+    bundle.engine.execute(
+        "UPDATE durable_jobs SET available_at=? WHERE job_id=?", ("2026-01-01T00:00:00+00:00", job_id)
+    )
+
+
+def _drift_during_infer(runtime, docs_dir, candidate_id: str, doc: dict) -> None:
+    original_infer = runtime.infer
+
+    def drift(**kwargs):
+        result = original_infer(**kwargs)
+        _write_market_context_doc(docs_dir, candidate_id, doc)
+        return result
+
+    runtime.infer = drift
+
+
+@pytest.mark.parametrize("lifecycle", ["initial", "rescore"])
+@pytest.mark.parametrize("legacy_state", ["queued", "retrying"])
+def test_decision_stack_legacy_unpinned_payload_pins_first_claim_and_rejects_drift(
+    bridge_database, monkeypatch, tmp_path, lifecycle, legacy_state
+):
+    """Payloads queued or retrying before the upgrade carry no decision context pin."""
+    from shared.jobs.queue import JobFenceRejectedError
+
+    docs_dir = _configure_env_decision_stack(tmp_path, monkeypatch)
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _promotion_client(bundle)
+        _, _, promotion = _approved_score(bridge_database, bundle, client)
+        candidate_id = promotion["candidate_site_id"]
+        principal = Principal(MANAGER, frozenset({Role.EXPANSION_USER}), Scope(tenant_id=TENANT))
+        authority = SyntheticModelAuthority(bundle, RecordingRuntime())
+        delivery = ScoreExecutionJobRepository(bundle, model_admission=authority)
+        request_id = None
+        if lifecycle == "initial":
+            job_id = promotion["site_score_job_id"]
+
+            def run(runtime):
+                handle_intake_score(_claim(bundle, job_id), bundle, model_runtime=runtime)
+        else:
+            handle_intake_score(_claim(bundle, promotion["site_score_job_id"]), bundle, model_runtime=RecordingRuntime())
+            bundle.assisted_intake_store.refresh(TENANT)
+            request = delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+            job_id, request_id = request["jobId"], request["executionRequestId"]
+
+            def run(runtime):
+                authority.runtime = runtime
+                handle_score_execution(_claim(bundle, job_id), bundle, model_runtime=runtime, model_admission=authority)
+        reports_before = [r.report_id for r in delivery._reports(TENANT).history(candidate_id)]
+
+        if legacy_state == "retrying":
+            run(_UnavailableRuntime())
+            assert _physical(bridge_database, job_id)["status"] == "RETRYING"
+            _strip_legacy_pin(bundle, bridge_database, job_id, request_id=request_id)
+            _make_retry_due(bundle, bridge_database, job_id)
+        else:
+            _strip_legacy_pin(bundle, bridge_database, job_id, request_id=request_id)
+
+        # The first post-upgrade claim reads mf-legacy-1; a re-release lands during inference.
+        _write_market_context_doc(
+            docs_dir, candidate_id, _released_market_context_doc(candidate_id, TENANT, manifest_id="mf-legacy-1")
+        )
+        runtime = RecordingRuntime()
+        _drift_during_infer(
+            runtime, docs_dir, candidate_id,
+            _released_market_context_doc(candidate_id, TENANT, manifest_id="mf-legacy-2", zoning="residential_only"),
+        )
+        with pytest.raises(JobFenceRejectedError, match="SITESCORE_DECISION_CONTEXT_CHANGED"):
+            run(runtime)
+        assert len(runtime.calls) == 1, "The re-release must land during actual inference"
+        row = _physical(bridge_database, job_id)
+        assert row["status"] == "RUNNING" and row["result"] is None
+        assert row["payload"]["decision_context_pin"]["manifest_id"] == "mf-legacy-1"
+        assert [r.report_id for r in delivery._reports(TENANT).history(candidate_id)] == reports_before
+        if request_id is not None:
+            bundle.assisted_intake_store.refresh(TENANT)
+            stored = delivery._documents(TENANT).store.get(ScoreExecutionDocuments.REQUESTS, request_id)
+            assert stored["decision_context_pin"] == row["payload"]["decision_context_pin"]
+    finally:
+        bundle.engine.close()
+
+
+def test_decision_stack_envelope_only_rerelease_rejects_commit(bridge_database, monkeypatch, tmp_path):
+    """Same document ID, manifest and selected child: only the released envelope changes."""
+    from shared.jobs.queue import JobFenceRejectedError
+
+    docs_dir = _configure_env_decision_stack(tmp_path, monkeypatch)
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _promotion_client(bundle)
+        _, _, promotion = _approved_score(bridge_database, bundle, client)
+        candidate_id = promotion["candidate_site_id"]
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, promotion["site_score_job_id"]), bundle, model_runtime=runtime)
+        bundle.assisted_intake_store.refresh(TENANT)
+        released = _released_market_context_doc(candidate_id, TENANT, manifest_id="mf-envelope")
+        _write_market_context_doc(docs_dir, candidate_id, released)
+        principal = Principal(MANAGER, frozenset({Role.EXPANSION_USER}), Scope(tenant_id=TENANT))
+        authority = SyntheticModelAuthority(bundle, runtime)
+        delivery = ScoreExecutionJobRepository(bundle, model_admission=authority)
+        request = delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+        pinned = _physical(bridge_database, request["jobId"])["payload"]["decision_context_pin"]
+        assert pinned["market_context_document_sha256"]
+
+        rereleased = deepcopy(released)
+        rereleased["generated_at"] = "2026-12-22T00:00:00Z"
+        rereleased["source_support"]["observation_count"] = 101
+        assert rereleased["contexts"] == released["contexts"]
+        _drift_during_infer(runtime, docs_dir, candidate_id, rereleased)
+        with pytest.raises(JobFenceRejectedError, match="SITESCORE_DECISION_CONTEXT_CHANGED"):
+            handle_score_execution(_claim(bundle, request["jobId"]), bundle, model_runtime=runtime,
+                                   model_admission=authority)
+        assert delivery._reports(TENANT).latest(candidate_id).report_version == 1
+    finally:
+        bundle.engine.close()
+
+
+def test_decision_stack_source_read_failure_retries_same_work_and_never_releases_request(
+    bridge_database, monkeypatch, tmp_path
+):
+    """A failed read or validation is not a confirmed re-release."""
+    docs_dir = _configure_env_decision_stack(tmp_path, monkeypatch)
+    unreadable = docs_dir / "unreadable-release.json"
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _promotion_client(bundle)
+        _, _, promotion = _approved_score(bridge_database, bundle, client)
+        candidate_id = promotion["candidate_site_id"]
+        job_id = promotion["site_score_job_id"]
+        pinned = _physical(bridge_database, job_id)["payload"]["decision_context_pin"]
+
+        # Initial: the claim cannot read the source, so it retries the same pinned job.
+        unreadable.write_text("{", encoding="utf-8")
+        runtime = RecordingRuntime()
+        handle_intake_score(_claim(bundle, job_id), bundle, model_runtime=runtime)
+        retrying = _physical(bridge_database, job_id)
+        assert retrying["status"] == "RETRYING", retrying["last_error"]
+        assert retrying["last_error"] == {"code": "SITESCORE_DECISION_CONTEXT_UNVERIFIED", "retryable": True}
+        assert retrying["payload"]["decision_context_pin"] == pinned
+        assert runtime.calls == []
+        unreadable.unlink()
+        _make_retry_due(bundle, bridge_database, job_id)
+        handle_intake_score(_claim(bundle, job_id), bundle, model_runtime=runtime)
+        initial = _physical(bridge_database, job_id)
+        assert initial["status"] == "SUCCEEDED"
+        assert initial["payload"]["decision_context_pin"] == pinned
+
+        # Re-score: a failed request stays authoritative while the source is unreadable.
+        bundle.assisted_intake_store.refresh(TENANT)
+        principal = Principal(MANAGER, frozenset({Role.EXPANSION_USER}), Scope(tenant_id=TENANT))
+        authority = SyntheticModelAuthority(bundle, runtime)
+        delivery = ScoreExecutionJobRepository(bundle, model_admission=authority)
+        stale = delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+        with bridge_database.connect() as connection:
+            connection.execute(
+                "UPDATE workflow.jobs SET cancellation_requested_at=now() WHERE job_id=%s", (stale["jobId"],)
+            )
+        handle_score_execution(_claim(bundle, stale["jobId"]), bundle, model_runtime=runtime, model_admission=authority)
+        cancelled = delivery.get_execution(stale["executionRequestId"], principal=principal)
+        assert cancelled["status"] == "CANCELLED"
+        unreadable.write_text("{", encoding="utf-8")
+        context = delivery.execution_context(candidate_id, principal=principal)
+        assert context["activeExecutionRequest"]["executionRequestId"] == stale["executionRequestId"]
+        with pytest.raises(ScoreDeliveryConflict, match="ACTIVE_OR_FAILED"):
+            delivery.create_execution(command(delivery, promotion, principal), principal=principal)
+        retried = delivery.retry_execution(
+            stale["executionRequestId"], principal=principal,
+            expected_version=cancelled["actualVersion"], expected_job_version=cancelled["jobVersion"],
+            reason="Source read failed; retry the same pinned request", idempotency_key=str(uuid4()),
+            correlation_id=str(uuid4()),
+        )
+        assert retried["executionRequestId"] == stale["executionRequestId"]
+        assert retried["status"] == "QUEUED"
+        assert _physical(bridge_database, job_id) == initial
+    finally:
+        bundle.engine.close()
+
+
 def test_decision_stack_cross_tenant_market_context_denied_fail_closed(
     bridge_database, monkeypatch, tmp_path
 ):

@@ -28,6 +28,10 @@ from modules.listing.application.intake_score_delivery import (
 )
 from modules.listing.application.intake_score_retry_policy import score_retry_policy
 from modules.opsboard.application.network_read_scope import record_in_scope
+from modules.sitescore.application.reporting import (
+    DECISION_CONTEXT_SUPERSEDED,
+    classify_decision_context,
+)
 from modules.sitescore.domain.scoring import SITESCORE_FEATURE_VERSION
 from shared.infrastructure.persistence.sitescore_execution import ScoreExecutionDocuments
 from shared.jobs.queue import JobDeliveryState, JobFenceRejectedError, JobRequest, JobStatus
@@ -213,7 +217,7 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
 
         ``retry_execution`` rejects such a request for its stale pin, so it must
         not keep blocking the candidate. Unchanged sources, or sources that
-        cannot be read, leave the failed request authoritative.
+        cannot be read or validated, leave the failed request authoritative.
         """
         if (request.get("status") not in {"FAILED", "DEAD_LETTER", "CANCELLED"}
                 or "decision_context_pin" not in request):
@@ -224,7 +228,8 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
             )
         except ScoreDeliveryDenied:
             return False
-        return current_pin != request["decision_context_pin"]
+        return (classify_decision_context(request["decision_context_pin"], current_pin)
+                == DECISION_CONTEXT_SUPERSEDED)
 
     def _active_receipt(self, principal: Any, candidate: Any) -> dict | None:
         candidate_id = candidate.candidate_site.candidate_site_id
@@ -387,6 +392,10 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
             raise JobFenceRejectedError("SITESCORE_EXECUTION_OWNER_REJECTED")
         saved = {**request, "status": row["status"], "job_version": row["version"],
                  "result": deepcopy(row.get("result")), "last_error": deepcopy(row.get("last_error"))}
+        if "decision_context_pin" not in request and "decision_context_pin" in row["payload"]:
+            # A request queued before pinning records the context its job's
+            # first claim read, so supersession and replay use the same pin.
+            saved["decision_context_pin"] = deepcopy(row["payload"]["decision_context_pin"])
         documents.cas(documents.REQUESTS, request_id, request["version"], saved)
         if row["status"] == "SUCCEEDED":
             head = documents.locked(documents.HEADS, row["payload"]["candidate_site_id"])
@@ -535,7 +544,8 @@ class ScoreExecutionJobRepository(IntakeScoreJobRepository):
                 _, current_pin = self._resolve_decision_context(
                     tenant, candidate, principal=principal, actor_id=principal.subject_id,
                 )
-                if current_pin != request["decision_context_pin"]:
+                if (classify_decision_context(request["decision_context_pin"], current_pin)
+                        == DECISION_CONTEXT_SUPERSEDED):
                     raise ScoreDeliveryDenied("SITESCORE_REPLAY_PINNED_INPUT_CHANGED")
             with self._reports(tenant).report_guard(candidate.candidate_site.candidate_site_id):
                 latest = self._reports(tenant).latest(candidate.candidate_site.candidate_site_id)
