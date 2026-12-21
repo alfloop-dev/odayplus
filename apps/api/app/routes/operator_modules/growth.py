@@ -66,6 +66,8 @@ class CreateActionPayload(BaseModel):
     campaignId: str | None = None
     adliftJobId: str | None = None
     interventionId: str | None = None
+    adliftReportId: str | None = None
+    adliftReportVersion: int | None = Field(default=None, ge=1)
     actorRoleId: str | None = None
     actorName: str | None = None
 
@@ -119,6 +121,11 @@ class TransitionActionPayload(BaseModel):
     """POST /operator/growth/actions/{id}/transition — lifecycle advance."""
 
     targetStatus: str
+    campaignId: str | None = None
+    adliftJobId: str | None = None
+    interventionId: str | None = None
+    adliftReportId: str | None = None
+    adliftReportVersion: int | None = Field(default=None, ge=1)
     actorRoleId: str | None = None
     actorName: str | None = None
 
@@ -280,7 +287,9 @@ def create_growth_sub_router(
 
     @router.get("/summary", dependencies=read_deps)
     def get_summary(request: Request) -> dict[str, Any]:
-        summary = read_service(request).get_summary()
+        summary = read_service(request).get_summary(
+            adlift_context=adlift_readback_context(request),
+        )
         summary["correlation_id"] = request.state.correlation_id
         return summary
 
@@ -319,11 +328,14 @@ def create_growth_sub_router(
                 campaign_id=body.campaignId,
                 adlift_job_id=body.adliftJobId,
                 intervention_id=body.interventionId,
+                adlift_report_id=body.adliftReportId,
+                adlift_report_version=body.adliftReportVersion,
                 actor_role_id=actor_role,
                 actor_name=principal.subject_id,
                 tenant_id=principal.tenant_id,
                 idempotency_key=idempotency_key,
                 correlation_id=request.state.correlation_id,
+                adlift_context=adlift_readback_context(request),
             )
         except GrowthNotFound as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -348,11 +360,17 @@ def create_growth_sub_router(
             ).transition_action(
                 action_id=action_id,
                 target_status=body.targetStatus,
+                campaign_id=body.campaignId,
+                adlift_job_id=body.adliftJobId,
+                intervention_id=body.interventionId,
+                adlift_report_id=body.adliftReportId,
+                adlift_report_version=body.adliftReportVersion,
                 actor_role_id=actor_role,
                 actor_name=principal.subject_id,
                 tenant_id=principal.tenant_id,
                 idempotency_key=idempotency_key,
                 correlation_id=request.state.correlation_id,
+                adlift_context=adlift_readback_context(request),
             )
         except GrowthNotFound as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

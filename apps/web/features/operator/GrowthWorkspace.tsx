@@ -196,6 +196,9 @@ export function GrowthWorkspace({
   const priceRecId = readParam(searchParams.prec);
   const draftId = readParam(searchParams.draft);
   const builderParam = readParam(searchParams.builder);
+  const prefillCampaignId = readParam(searchParams.campaignId);
+  const prefillJobId = readParam(searchParams.adliftJobId);
+  const prefillInterventionId = readParam(searchParams.interventionId);
   const tabParam = readParam(searchParams.gtab);
   const kindFilter = readParam(searchParams.gkind);
   const statusFilter = readParam(searchParams.gstatus);
@@ -414,14 +417,25 @@ export function GrowthWorkspace({
             builderKind,
             vm.selectedSegment?.id ?? null,
             vm.selectedSegment?.storeId ?? null,
+            prefillCampaignId ?? null,
+            prefillJobId ?? null,
+            prefillInterventionId ?? null,
           ])}
           initialForm={
             vm.dataSource === "fixture"
-              ? GROWTH_KIND_PRESETS[builderKind]
+              ? {
+                  ...GROWTH_KIND_PRESETS[builderKind],
+                  ...(prefillCampaignId ? { campaignId: prefillCampaignId } : {}),
+                  ...(prefillJobId ? { adliftJobId: prefillJobId } : {}),
+                  ...(prefillInterventionId ? { interventionId: prefillInterventionId } : {}),
+                }
               : {
                   ...GROWTH_KIND_PRESETS[builderKind],
                   segmentId: vm.selectedSegment?.id ?? "",
                   store: vm.selectedSegment?.storeId ?? "",
+                  ...(prefillCampaignId ? { campaignId: prefillCampaignId } : {}),
+                  ...(prefillJobId ? { adliftJobId: prefillJobId } : {}),
+                  ...(prefillInterventionId ? { interventionId: prefillInterventionId } : {}),
                 }
           }
           closeHref={href({ builder: undefined, draft: undefined })}
@@ -898,6 +912,8 @@ function GrowthActionDetail({
 
   const linkedCampaignId = item.campaignId ?? item.adlift?.campaignId ?? null;
   const linkedJobId = item.adliftJobId ?? item.adlift?.jobId ?? null;
+  const linkedReportId = item.adliftReportId ?? item.adlift?.reportId ?? null;
+  const linkedReportVersion = item.adliftReportVersion ?? item.adlift?.reportVersion ?? null;
   const embeddedAvailable = item.adlift?.status === "AVAILABLE";
 
   useEffect(() => {
@@ -909,6 +925,8 @@ function GrowthActionDetail({
       campaignId: linkedCampaignId,
       jobId: linkedJobId,
       interventionId: item.interventionId ?? item.adlift?.interventionId ?? null,
+      reportId: linkedReportId,
+      reportVersion: linkedReportVersion,
       roleId: activeRoleId,
     }).then((result) => {
       if (!cancelled) setFetchedAdLift(result);
@@ -916,7 +934,7 @@ function GrowthActionDetail({
     return () => {
       cancelled = true;
     };
-  }, [activeRoleId, embeddedAvailable, item.adlift?.interventionId, item.id, item.interventionId, linkedCampaignId, linkedJobId]);
+  }, [activeRoleId, embeddedAvailable, item.adlift?.interventionId, item.id, item.interventionId, linkedCampaignId, linkedJobId, linkedReportId, linkedReportVersion]);
 
   const effectiveAdLift: GrowthAdLiftReadback | null = embeddedAvailable
     ? item.adlift ?? null
@@ -1141,7 +1159,13 @@ function AdLiftReportPanel({
       <div className={g.auditHeading}>ADLIFT REPORT &amp; CAUSAL CHECK</div>
       {!available ? (
         <div className={g.outcomeWarning} role="status" data-testid="growth-adlift-unavailable">
-          <p>尚未取得已保存的 AdLift 報表／工作收據（campaign {campaignId ?? "—"} / job {jobId ?? "—"}），不使用示範效果代替實際結果。</p>
+          {adlift?.mismatchReasons?.length ? (
+            <p>
+              AdLift 綁定識別或版本不一致（{adlift.mismatchReasons.join(" / ")}），已拒絕拼湊或宣稱有效。
+            </p>
+          ) : (
+            <p>尚未取得已保存的 AdLift 報表／工作收據（campaign {campaignId ?? "—"} / job {jobId ?? "—"}），不使用示範效果代替實際結果。</p>
+          )}
         </div>
       ) : (
         <>
@@ -1640,6 +1664,11 @@ function GrowthBuilderModal({
     setApiError(null);
     const payload = {
       name: form.name, segmentId: form.segmentId, sourceRecommendationId: form.sourceRecommendationId,
+      ...(form.campaignId?.trim() ? { campaignId: form.campaignId.trim() } : {}),
+      ...(form.adliftJobId?.trim() ? { adliftJobId: form.adliftJobId.trim() } : {}),
+      ...(form.interventionId?.trim() ? { interventionId: form.interventionId.trim() } : {}),
+      ...(form.adliftReportId?.trim() ? { adliftReportId: form.adliftReportId.trim() } : {}),
+      ...(typeof form.adliftReportVersion === "number" ? { adliftReportVersion: form.adliftReportVersion } : {}),
       objective: form.objective, targetLift: parseFloat(form.targetLift) || 0, kind: form.kind,
       store: form.store, channel: form.channel, budget: parseInt(form.budget, 10) || 0,
       observationWindow: form.observationWindow, rationale: form.rationale, rollbackPlan: form.rollbackPlan,
@@ -1772,6 +1801,33 @@ function GrowthBuilderModal({
                   ))}
                 </select>
               </label>
+              <label>
+                AdLift Campaign ID（選填）
+                <input
+                  value={form.campaignId ?? ""}
+                  onChange={(e) => set({ campaignId: e.target.value })}
+                  name="campaignId"
+                  placeholder="例如 camp-spring-1"
+                />
+              </label>
+              <label>
+                AdLift Job ID（選填）
+                <input
+                  value={form.adliftJobId ?? ""}
+                  onChange={(e) => set({ adliftJobId: e.target.value })}
+                  name="adliftJobId"
+                  placeholder="例如 job-adlift-1"
+                />
+              </label>
+              <label>
+                Intervention ID（選填）
+                <input
+                  value={form.interventionId ?? ""}
+                  onChange={(e) => set({ interventionId: e.target.value })}
+                  name="interventionId"
+                  placeholder="例如 int-adlift-1"
+                />
+              </label>
             </div>
           ) : null}
 
@@ -1860,6 +1916,14 @@ function GrowthBuilderModal({
                 <dd>{form.targetLift}%</dd>
                 <dt>預算</dt>
                 <dd>NT${form.budget}</dd>
+                {form.campaignId?.trim() || form.adliftJobId?.trim() || form.interventionId?.trim() ? (
+                  <>
+                    <dt>AdLift 綁定</dt>
+                    <dd>
+                      {form.campaignId?.trim() || "—"} / {form.adliftJobId?.trim() || "—"} / {form.interventionId?.trim() || "—"}
+                    </dd>
+                  </>
+                ) : null}
               </dl>
               <p className={g.summaryNote}>
                 建立後 status = <strong>Draft</strong>。「建立並送核准」會建立 Govern 核准請求；

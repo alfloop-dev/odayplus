@@ -181,6 +181,7 @@ export type GrowthAdLiftReadback = {
   observationMature?: boolean | null;
   outcomeQualified?: boolean | null;
   disqualificationReasons?: string[];
+  mismatchReasons?: string[];
   auditEventId?: string | null;
   measurementMethod?: string | null;
   matchingMode?: string | null;
@@ -220,6 +221,8 @@ export type GrowthItem = {
   campaignId?: string | null;
   adliftJobId?: string | null;
   interventionId?: string | null;
+  adliftReportId?: string | null;
+  adliftReportVersion?: number | null;
   adlift?: GrowthAdLiftReadback | null;
   objective: string;
   status: GrowthStatus;
@@ -585,6 +588,11 @@ export async function createGrowthDraft(params: {
   name: string;
   segmentId: string;
   sourceRecommendationId?: string;
+  campaignId?: string;
+  adliftJobId?: string;
+  interventionId?: string;
+  adliftReportId?: string;
+  adliftReportVersion?: number | null;
   objective: string;
   targetLift: number;
   kind?: GrowthKind;
@@ -597,14 +605,55 @@ export async function createGrowthDraft(params: {
   rollbackPlan?: string;
   idempotencyKey?: string;
   roleId?: string | null;
-}): Promise<{ id: string; status: string; kind: string; correlationId: string } | null> {
+}): Promise<{
+  id: string;
+  status: string;
+  kind: string;
+  correlationId: string;
+  campaignId?: string | null;
+  adliftJobId?: string | null;
+  interventionId?: string | null;
+  adliftReportId?: string | null;
+  adliftReportVersion?: number | null;
+} | null> {
   const idempotencyKey = params.idempotencyKey ?? newIdempotencyKey();
   const correlationId = newCorrelationId();
+  const payload: Record<string, unknown> = {
+    name: params.name,
+    segmentId: params.segmentId,
+    sourceRecommendationId: params.sourceRecommendationId,
+    objective: params.objective,
+    targetLift: params.targetLift,
+    kind: params.kind ?? "offpeak",
+    store: params.store ?? "全品牌",
+    channel: params.channel ?? "LINE 推播",
+    budget: params.budget ?? 0,
+    observationWindow: params.observationWindow,
+    observationWindowDays: params.observationWindowDays ?? 14,
+    rationale: params.rationale ?? "",
+    rollbackPlan: params.rollbackPlan ?? "",
+  };
+  const trimmedCampaign = params.campaignId?.trim();
+  const trimmedJob = params.adliftJobId?.trim();
+  const trimmedIntervention = params.interventionId?.trim();
+  const trimmedReport = params.adliftReportId?.trim();
+  if (trimmedCampaign) payload.campaignId = trimmedCampaign;
+  if (trimmedJob) payload.adliftJobId = trimmedJob;
+  if (trimmedIntervention) payload.interventionId = trimmedIntervention;
+  if (trimmedReport) payload.adliftReportId = trimmedReport;
+  if (typeof params.adliftReportVersion === "number" && Number.isInteger(params.adliftReportVersion) && params.adliftReportVersion >= 1) {
+    payload.adliftReportVersion = params.adliftReportVersion;
+  }
   const result = await apiFetch<{
     id: string;
     status: string;
     kind: string;
     correlation_id: string;
+    campaignId?: string | null;
+    adliftJobId?: string | null;
+    interventionId?: string | null;
+    adliftReportId?: string | null;
+    adliftReportVersion?: number | null;
   }>("/actions", {
     method: "POST",
     timeoutMs: 20_000,
@@ -613,21 +662,7 @@ export async function createGrowthDraft(params: {
     headers: {
       "Idempotency-Key": idempotencyKey,
     },
-    body: JSON.stringify({
-      name: params.name,
-      segmentId: params.segmentId,
-      sourceRecommendationId: params.sourceRecommendationId,
-      objective: params.objective,
-      targetLift: params.targetLift,
-      kind: params.kind ?? "offpeak",
-      store: params.store ?? "全品牌",
-      channel: params.channel ?? "LINE 推播",
-      budget: params.budget ?? 0,
-      observationWindow: params.observationWindow,
-      observationWindowDays: params.observationWindowDays ?? 14,
-      rationale: params.rationale ?? "",
-      rollbackPlan: params.rollbackPlan ?? "",
-    }),
+    body: JSON.stringify(payload),
   });
   if (!result || typeof result.id !== "string" || !result.id.trim() || result.status !== "DRAFT" || result.kind !== (params.kind ?? "offpeak")) return null;
   return {
@@ -635,6 +670,11 @@ export async function createGrowthDraft(params: {
     status: result.status,
     kind: result.kind,
     correlationId: result.correlation_id,
+    campaignId: result.campaignId ?? null,
+    adliftJobId: result.adliftJobId ?? null,
+    interventionId: result.interventionId ?? null,
+    adliftReportId: result.adliftReportId ?? null,
+    adliftReportVersion: result.adliftReportVersion ?? null,
   };
 }
 
@@ -760,9 +800,22 @@ export async function transitionGrowthAction(params: {
   actionId: string;
   idempotencyKey?: string;
   targetStatus: GrowthStatus;
+  campaignId?: string;
+  adliftJobId?: string;
+  interventionId?: string;
+  adliftReportId?: string;
+  adliftReportVersion?: number | null;
   roleId?: string | null;
 }): Promise<{ actionId: string; status: GrowthStatus; correlationId: string } | null> {
   const correlationId = newCorrelationId();
+  const body: Record<string, unknown> = { targetStatus: params.targetStatus };
+  if (params.campaignId?.trim()) body.campaignId = params.campaignId.trim();
+  if (params.adliftJobId?.trim()) body.adliftJobId = params.adliftJobId.trim();
+  if (params.interventionId?.trim()) body.interventionId = params.interventionId.trim();
+  if (params.adliftReportId?.trim()) body.adliftReportId = params.adliftReportId.trim();
+  if (typeof params.adliftReportVersion === "number" && Number.isInteger(params.adliftReportVersion) && params.adliftReportVersion >= 1) {
+    body.adliftReportVersion = params.adliftReportVersion;
+  }
   const result = await apiFetch<{
     id: string;
     status: GrowthStatus;
@@ -773,7 +826,7 @@ export async function transitionGrowthAction(params: {
     correlationId,
     roleId: params.roleId,
     headers: { "Idempotency-Key": params.idempotencyKey ?? newIdempotencyKey() },
-    body: JSON.stringify({ targetStatus: params.targetStatus }),
+    body: JSON.stringify(body),
   });
   if (!result || result.id !== params.actionId || result.status !== params.targetStatus) return null;
   return {
@@ -900,6 +953,11 @@ export type GrowthBuilderForm = {
   rationale: string;
   rollbackPlan: string;
   sourceRecommendationId?: string;
+  campaignId?: string;
+  adliftJobId?: string;
+  interventionId?: string;
+  adliftReportId?: string;
+  adliftReportVersion?: number | null;
 };
 
 /** Per-kind builder presets that prefill each entry card's draft. */
@@ -1061,6 +1119,7 @@ function isAdLiftReadback(value: unknown): boolean {
       observationMature: optional(isBoolean),
       outcomeQualified: optional(isBoolean),
       disqualificationReasons: optional(isTextList),
+      mismatchReasons: optional(isTextList),
       effectiveControlCount: optional(isFiniteNumber),
       preTrendStatus: optional(isText),
       placeboStatus: optional(isText),
@@ -1085,6 +1144,7 @@ function isActionRow(row: unknown): row is GrowthItem {
     fieldsMatch(row, {
       kind: optional(isText), sourceRecommendationId: optional(isText),
       campaignId: optional(isText), adliftJobId: optional(isText), interventionId: optional(isText),
+      adliftReportId: optional(isText), adliftReportVersion: optional(isFiniteNumber),
       adlift: optional(isAdLiftReadback),
       objective: optional(isText), observationWindow: optional(isText),
       rationale: optional(isText), rollbackPlan: optional(isText),
@@ -1372,11 +1432,18 @@ export async function fetchAdLiftReadbackForAction(params: {
   campaignId?: string | null;
   jobId?: string | null;
   interventionId?: string | null;
+  reportId?: string | null;
+  reportVersion?: number | null;
   roleId?: string | null;
   correlationId?: string;
 }): Promise<GrowthAdLiftReadback> {
   const campaignId = params.campaignId?.trim() || null;
   const jobId = params.jobId?.trim() || null;
+  const pinnedReportId = params.reportId?.trim() || null;
+  const pinnedReportVersion =
+    typeof params.reportVersion === "number" && Number.isInteger(params.reportVersion) && params.reportVersion >= 1
+      ? params.reportVersion
+      : null;
   const correlationId = params.correlationId ?? newCorrelationId();
   const headers = {
     "Content-Type": "application/json",
@@ -1427,10 +1494,43 @@ export async function fetchAdLiftReadbackForAction(params: {
       ? jobReports[0]
       : null;
 
-  const effectiveReport = (reportJson ?? matchedJobReport) as Record<string, unknown> | null;
+  const mismatchReasons: string[] = [];
+  if (jobJson) {
+    if (campaignId && !matchedJobReport) {
+      mismatchReasons.push("job_campaign_mismatch");
+    } else if (!campaignId && jobReports.length !== 1) {
+      mismatchReasons.push("job_campaign_ambiguous");
+    }
+  }
+  const reportObj = reportJson as Record<string, unknown> | null;
+  if (reportObj && campaignId && reportObj.campaign_id !== campaignId) {
+    mismatchReasons.push("report_campaign_mismatch");
+  }
+  if (reportObj && matchedJobReport) {
+    if (reportObj.campaign_id !== matchedJobReport.campaign_id) {
+      mismatchReasons.push("report_campaign_mismatch");
+    }
+    if (
+      reportObj.report_id !== matchedJobReport.report_id ||
+      reportObj.report_version !== matchedJobReport.report_version
+    ) {
+      mismatchReasons.push("report_version_mismatch");
+    }
+  }
+  const candidateReport = (reportObj ?? matchedJobReport) as Record<string, unknown> | null;
+  if (candidateReport) {
+    if (pinnedReportId && candidateReport.report_id !== pinnedReportId) {
+      mismatchReasons.push("report_version_mismatch");
+    }
+    if (pinnedReportVersion !== null && candidateReport.report_version !== pinnedReportVersion) {
+      mismatchReasons.push("report_version_mismatch");
+    }
+  }
+
+  const effectiveReport = mismatchReasons.length > 0 ? null : candidateReport;
   const resolvedCampaignId = campaignId ?? (effectiveReport && typeof effectiveReport.campaign_id === "string" ? effectiveReport.campaign_id : null);
 
-  if (!effectiveReport && !jobJson) {
+  if (mismatchReasons.length > 0 || (!effectiveReport && !jobJson)) {
     return {
       status: "UNAVAILABLE",
       campaignId: resolvedCampaignId,
@@ -1439,14 +1539,16 @@ export async function fetchAdLiftReadbackForAction(params: {
       reportId: null,
       reportVersion: null,
       interventionId: params.interventionId ?? null,
-      reportEndpoint: resolvedCampaignId ? `/api/v1/adlift/reports/${resolvedCampaignId}` : null,
-      jobEndpoint: jobId ? `/api/v1/adlift/incrementality-jobs/${jobId}` : null,
+      reportEndpoint: resolvedCampaignId && mismatchReasons.length === 0 ? `/api/v1/adlift/reports/${resolvedCampaignId}` : null,
+      jobEndpoint: jobId && mismatchReasons.length === 0 ? `/api/v1/adlift/incrementality-jobs/${jobId}` : null,
       dataSource: "SIMULATED",
       banditEnabled: false,
       maturityStatus: "UNAVAILABLE",
       observationMature: null,
-      outcomeQualified: null,
-      disqualificationReasons: [],
+      outcomeQualified: mismatchReasons.length > 0 ? false : null,
+      causalClaimAllowed: mismatchReasons.length > 0 ? false : null,
+      disqualificationReasons: mismatchReasons,
+      mismatchReasons,
     };
   }
 
@@ -1559,6 +1661,14 @@ export type CloseoutGate = {
  */
 export function closeoutGate(item: GrowthItem): CloseoutGate {
   if (item.adlift) {
+    if (item.adlift.mismatchReasons?.length) {
+      return {
+        outcome: "INCONCLUSIVE",
+        canClose: false,
+        requiredAction: "STRENGTHEN_EVIDENCE",
+        reason: "AdLift 綁定識別或版本不一致，已拒絕宣稱有效或結案。",
+      };
+    }
     if (item.adlift.maturityStatus !== "MATURE" || item.adlift.observationMature === false) {
       return {
         outcome: "PENDING",

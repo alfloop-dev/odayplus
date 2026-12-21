@@ -1603,7 +1603,15 @@ describe("GrowthWorkspace API loading", () => {
         }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       if (url.includes("/adlift/incrementality-jobs/job-remote-1")) {
-        return new Response(JSON.stringify({ job_id: "job-remote-1", status: "succeeded", reports: [] }), {
+        return new Response(JSON.stringify({
+          job_id: "job-remote-1",
+          status: "succeeded",
+          reports: [{
+            report_id: "rep-remote-1",
+            report_version: 3,
+            campaign_id: "camp-remote-1",
+          }],
+        }), {
           status: 200, headers: { "Content-Type": "application/json" },
         });
       }
@@ -1670,5 +1678,107 @@ describe("GrowthWorkspace API loading", () => {
       />,
     );
     expect(await screen.findByTestId("growth-adlift-unavailable")).toHaveTextContent("不使用示範效果代替實際結果");
+  });
+
+  it("sends AdLift bindings through the normal draft builder flow and rejects mismatched job/report", async () => {
+    const { fetchAdLiftReadbackForAction } = await import("../growthViewModel");
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/conflicts/check")) {
+        return new Response(JSON.stringify({ checks: [], blocked: false, reasons: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/actions") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "growth-ui-linked-1",
+            status: "DRAFT",
+            kind: "offpeak",
+            correlation_id: "corr-ui-1",
+            campaignId: "camp-A",
+            adliftJobId: "job-A",
+            interventionId: "int-A",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/v1/adlift/reports/camp-A") {
+        return new Response(
+          JSON.stringify({
+            report_id: "rep-A-1",
+            report_version: 1,
+            campaign_id: "camp-A",
+            effective_control_count: 1,
+            control_store_ids: ["c1"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/v1/adlift/incrementality-jobs/job-B") {
+        return new Response(
+          JSON.stringify({
+            job_id: "job-B",
+            status: "succeeded",
+            reports: [{ report_id: "rep-B-1", report_version: 1, campaign_id: "camp-B" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <GrowthWorkspace
+        activeRoleId="marketing-manager"
+        apiData={{
+          availability: "ready",
+          freshness: FIXTURE_FRESHNESS,
+          fromApi: true,
+          segments: SEGMENTS,
+          recommendations: [],
+          items: [],
+        }}
+        searchParams={{ builder: "offpeak", segment: SEGMENTS[0].id }}
+      />,
+    );
+
+    const step1 = await screen.findByTestId("growth-builder-step-1");
+    fireEvent.change(step1.querySelector('input[name="name"]')!, { target: { value: "UI AdLift 綁定測試" } });
+    fireEvent.click(screen.getByTestId("growth-builder-next"));
+
+    const step2 = await screen.findByTestId("growth-builder-step-2");
+    fireEvent.change(step2.querySelector('input[name="campaignId"]')!, { target: { value: "camp-A" } });
+    fireEvent.change(step2.querySelector('input[name="adliftJobId"]')!, { target: { value: "job-A" } });
+    fireEvent.change(step2.querySelector('input[name="interventionId"]')!, { target: { value: "int-A" } });
+    fireEvent.click(screen.getByTestId("growth-builder-next"));
+    await screen.findByTestId("growth-builder-step-3");
+    fireEvent.click(screen.getByTestId("growth-builder-next"));
+    await screen.findByTestId("growth-builder-step-4");
+    fireEvent.click(screen.getByTestId("growth-builder-next"));
+    await screen.findByTestId("growth-builder-step-5");
+    fireEvent.click(screen.getByTestId("growth-draft-submit"));
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).endsWith("/actions") && init?.method === "POST",
+      );
+      expect(postCall).toBeTruthy();
+      const sent = JSON.parse(String(postCall?.[1]?.body));
+      expect(sent.campaignId).toBe("camp-A");
+      expect(sent.adliftJobId).toBe("job-A");
+      expect(sent.interventionId).toBe("int-A");
+    });
+
+    const mismatched = await fetchAdLiftReadbackForAction({
+      campaignId: "camp-A",
+      jobId: "job-B",
+      roleId: "marketing-manager",
+    });
+    expect(mismatched.status).toBe("UNAVAILABLE");
+    expect(mismatched.reportId).toBeNull();
+    expect(mismatched.mismatchReasons).toContain("job_campaign_mismatch");
   });
 });

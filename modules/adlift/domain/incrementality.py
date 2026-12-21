@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from importlib.metadata import version
@@ -33,15 +33,19 @@ MIN_PLACEBO_POINTS = 4
 CONFOUNDING_EVENT_ALIASES: dict[str, str] = {
     "promo": "promotion",
     "promotion": "promotion",
+    "concurrent_promotion": "promotion",
+    "overlapping_intervention": "promotion",
     "discount_promo": "promotion",
     "campaign_promo": "promotion",
     "construction": "construction",
+    "road_construction": "construction",
     "renovation": "construction",
     "roadwork": "construction",
     "store_construction": "construction",
     "downtime": "downtime",
     "outage": "downtime",
     "equipment_downtime": "downtime",
+    "equipment_outage": "downtime",
     "machine_outage": "downtime",
     "closure": "downtime",
     "unknown": "unknown",
@@ -427,17 +431,28 @@ class MatchedControl:
     feature_distances: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        fields = self.__dict__
         return {
             "treatment_store_id": self.treatment_store_id,
             "control_store_id": self.control_store_id,
             "match_distance": self.match_distance,
-            "revenue_distance": self.revenue_distance,
+            "revenue_distance": (
+                fields["revenue_distance"] if "revenue_distance" in fields else self.match_distance
+            ),
             "treatment_pre_avg": self.treatment_pre_avg,
             "control_pre_avg": self.control_pre_avg,
-            "eligibility_status": self.eligibility_status,
-            "match_reasons": list(self.match_reasons),
-            "uncertainty_reasons": list(self.uncertainty_reasons),
-            "feature_distances": dict(self.feature_distances),
+            "eligibility_status": (
+                fields["eligibility_status"] if "eligibility_status" in fields else "clean"
+            ),
+            "match_reasons": list(
+                fields["match_reasons"] if "match_reasons" in fields else ()
+            ),
+            "uncertainty_reasons": list(
+                fields["uncertainty_reasons"] if "uncertainty_reasons" in fields else ()
+            ),
+            "feature_distances": dict(
+                fields["feature_distances"] if "feature_distances" in fields else {}
+            ),
         }
 
 
@@ -749,13 +764,40 @@ class IncrementalityReport:
             "store_results": [result.to_dict() for result in self.store_results],
             "campaign_period_start": self.campaign_period_start.isoformat() if self.campaign_period_start else None,
             "campaign_period_end": self.campaign_period_end.isoformat() if self.campaign_period_end else None,
-            "matching_mode": self.matching_mode,
-            "matching_window": dict(self.matching_window),
-            "effective_control_count": self.effective_control_count,
-            "control_candidates": [candidate.to_dict() for candidate in self.control_candidates],
-            "matching_balance": self.matching_balance.to_dict() if self.matching_balance is not None else None,
-            "placebo_test": self.placebo_test.to_dict() if self.placebo_test is not None else None,
-            "uncertainty_reasons": list(self.uncertainty_reasons),
+            "matching_mode": (
+                self.__dict__["matching_mode"] if "matching_mode" in self.__dict__ else "contextual"
+            ),
+            "matching_window": dict(
+                self.__dict__["matching_window"] if "matching_window" in self.__dict__ else {}
+            ),
+            "effective_control_count": (
+                self.__dict__["effective_control_count"]
+                if "effective_control_count" in self.__dict__
+                else len(self.control_store_ids)
+            ),
+            "control_candidates": [
+                candidate.to_dict()
+                for candidate in (
+                    self.__dict__["control_candidates"]
+                    if "control_candidates" in self.__dict__
+                    else ()
+                )
+            ],
+            "matching_balance": (
+                self.__dict__["matching_balance"].to_dict()
+                if self.__dict__.get("matching_balance") is not None
+                else None
+            ),
+            "placebo_test": (
+                self.__dict__["placebo_test"].to_dict()
+                if self.__dict__.get("placebo_test") is not None
+                else None
+            ),
+            "uncertainty_reasons": list(
+                self.__dict__["uncertainty_reasons"]
+                if "uncertainty_reasons" in self.__dict__
+                else ()
+            ),
             "report_card": self.to_report_card(),
         }
 
@@ -779,22 +821,29 @@ class _PreTreatmentStoreProfile:
 
 def _pit_knowable_context(
     campaign: AdCampaign,
-) -> dict[str, StoreContext]:
-    """Return only store contexts whose ``context_as_of`` is on/before pre_period_end."""
-    result: dict[str, StoreContext] = {}
+) -> tuple[dict[str, tuple[StoreContext, ...]], set[str]]:
+    """Return PIT-knowable store contexts and stores with missing knowability timestamps.
+
+    Only contexts with an explicit ``context_as_of`` on or before
+    ``pre_period_end`` are accepted for pre-treatment matching. Contexts that
+    lack ``context_as_of`` are never treated as clean pre-treatment evidence.
+    """
+    result: dict[str, list[StoreContext]] = defaultdict(list)
+    missing_as_of_stores: set[str] = set()
     for ctx in sorted(campaign.store_contexts, key=lambda c: c.store_id):
-        if ctx.context_as_of is not None and _as_date(ctx.context_as_of) > campaign.pre_period_end:
+        if ctx.context_as_of is None:
+            missing_as_of_stores.add(ctx.store_id)
             continue
-        result[ctx.store_id] = ctx
-    return result
+        if _as_date(ctx.context_as_of) > campaign.pre_period_end:
+            continue
+        result[ctx.store_id].append(ctx)
+    return {sid: tuple(items) for sid, items in result.items()}, missing_as_of_stores
 
 
 def _event_is_pre_treatment_knowable(event: StoreContextEvent, campaign: AdCampaign) -> bool:
-    if event.known_at is not None:
-        return _as_date(event.known_at) <= campaign.pre_period_end
-    if event.start_date is not None:
-        return event.start_date <= campaign.pre_period_end
-    return True
+    if event.known_at is None:
+        return False
+    return _as_date(event.known_at) <= campaign.pre_period_end
 
 
 def _event_overlaps_window(
@@ -813,7 +862,8 @@ def _build_pre_treatment_profile(
     *,
     campaign: AdCampaign,
     pre_metrics: Sequence[StoreDayMetric],
-    context: StoreContext | None,
+    contexts: Sequence[StoreContext] = (),
+    missing_context_as_of: bool = False,
 ) -> _PreTreatmentStoreProfile:
     revenues = [m.revenue for m in pre_metrics]
     pre_avg = _mean(revenues)
@@ -828,35 +878,51 @@ def _build_pre_treatment_profile(
     metric_prices = [m.avg_price for m in pre_metrics if m.avg_price is not None]
     metric_tiers = [m.price_tier for m in pre_metrics if m.price_tier]
 
-    store_type = (context.store_type if context and context.store_type is not None else None) or (
+    ordered_contexts = sorted(
+        contexts,
+        key=lambda c: _as_date(c.context_as_of) if c.context_as_of is not None else date.min,
+    )
+    store_type = next((c.store_type for c in reversed(ordered_contexts) if c.store_type is not None), None) or (
         metric_types[-1] if metric_types else None
     )
-    store_age_days = context.store_age_days if context and context.store_age_days is not None else None
-    if store_age_days is None and context and context.opened_date is not None:
-        age = (campaign.pre_period_end - context.opened_date).days
-        if age >= 0:
-            store_age_days = age
+    store_age_days = next((c.store_age_days for c in reversed(ordered_contexts) if c.store_age_days is not None), None)
+    if store_age_days is None:
+        opened_date = next((c.opened_date for c in reversed(ordered_contexts) if c.opened_date is not None), None)
+        if opened_date is not None:
+            age = (campaign.pre_period_end - opened_date).days
+            if age >= 0:
+                store_age_days = age
     if store_age_days is None and metric_ages:
         store_age_days = metric_ages[-1]
 
-    avg_price = context.avg_price if context and context.avg_price is not None else None
+    avg_price = next((c.avg_price for c in reversed(ordered_contexts) if c.avg_price is not None), None)
     if avg_price is None and metric_prices:
         avg_price = _mean(metric_prices)
-    price_tier = (context.price_tier if context and context.price_tier is not None else None) or (
+    price_tier = next((c.price_tier for c in reversed(ordered_contexts) if c.price_tier is not None), None) or (
         metric_tiers[-1] if metric_tiers else None
     )
-    region = context.region if context and context.region is not None else None
+    region = next((c.region for c in reversed(ordered_contexts) if c.region is not None), None)
 
     confounding: set[str] = set()
-    unknown_event = False
+    unknown_event = missing_context_as_of
     explicit_confounded = False
+    context_reports_clean = False
+    context_reports_nonclean = False
 
-    if context is not None:
-        if context.event_status == "unknown":
+    for context in ordered_contexts:
+        if context.event_status == "clean":
+            context_reports_clean = True
+        elif context.event_status == "unknown":
             unknown_event = True
+            context_reports_nonclean = True
         elif context.event_status == "confounded":
             explicit_confounded = True
+            context_reports_nonclean = True
         for ev in context.events:
+            if ev.known_at is None:
+                unknown_event = True
+                context_reports_nonclean = True
+                continue
             if not _event_is_pre_treatment_knowable(ev, campaign):
                 continue
             if not _event_overlaps_window(
@@ -870,22 +936,41 @@ def _build_pre_treatment_profile(
                 confounding.add(norm)
             elif norm == "unknown":
                 unknown_event = True
+                context_reports_nonclean = True
 
     pre_interventions: set[str] = set()
+    metric_has_nonclean = False
     for m in pre_metrics:
         if m.event_status == "unknown":
             unknown_event = True
+            metric_has_nonclean = True
         elif m.event_status == "confounded":
             explicit_confounded = True
+            metric_has_nonclean = True
         for raw_ev in m.context_events:
             norm = _normalize_event_type(raw_ev)
             if norm in CONFOUNDING_EXCLUSION_EVENTS:
                 confounding.add(norm)
             elif norm == "unknown":
                 unknown_event = True
+                metric_has_nonclean = True
         for iv_id in m.active_intervention_ids:
             if iv_id:
                 pre_interventions.add(iv_id)
+
+    metrics_all_clean = (
+        bool(pre_metrics)
+        and all(m.event_status == "clean" for m in pre_metrics)
+        and not metric_has_nonclean
+    )
+    verified_clean = (
+        not missing_context_as_of
+        and not context_reports_nonclean
+        and not metric_has_nonclean
+        and (context_reports_clean or metrics_all_clean)
+    )
+    if not verified_clean and not confounding and not explicit_confounded:
+        unknown_event = True
 
     has_context = any(
         value is not None for value in (store_type, store_age_days, avg_price, price_tier, region)
@@ -997,14 +1082,15 @@ def match_controls_with_diagnostics(campaign: AdCampaign) -> ControlMatchingResu
     canonical_treatments = sorted(dict.fromkeys(campaign.treatment_store_ids))
     canonical_candidates = sorted(dict.fromkeys(campaign.candidate_control_store_ids))
     treatment_set = set(canonical_treatments)
-    pit_contexts = _pit_knowable_context(campaign)
+    pit_contexts, missing_as_of_stores = _pit_knowable_context(campaign)
 
     treatment_profiles: dict[str, _PreTreatmentStoreProfile] = {
         sid: _build_pre_treatment_profile(
             sid,
             campaign=campaign,
             pre_metrics=_in_period(by_store.get(sid, []), campaign, period="pre"),
-            context=pit_contexts.get(sid),
+            contexts=pit_contexts.get(sid, ()),
+            missing_context_as_of=sid in missing_as_of_stores,
         )
         for sid in canonical_treatments
     }
@@ -1013,7 +1099,8 @@ def match_controls_with_diagnostics(campaign: AdCampaign) -> ControlMatchingResu
             sid,
             campaign=campaign,
             pre_metrics=_in_period(by_store.get(sid, []), campaign, period="pre"),
-            context=pit_contexts.get(sid),
+            contexts=pit_contexts.get(sid, ()),
+            missing_context_as_of=sid in missing_as_of_stores,
         )
         for sid in canonical_candidates
     }
@@ -1365,7 +1452,9 @@ def detect_contamination(
     §15.3) and cap the evidence level at L2.
     """
     findings: list[ContaminationFinding] = []
-    context_by_store = {ctx.store_id: ctx for ctx in campaign.store_contexts}
+    contexts_by_store: dict[str, list[StoreContext]] = defaultdict(list)
+    for ctx in campaign.store_contexts:
+        contexts_by_store[ctx.store_id].append(ctx)
     roles = [(treatment_store_ids, "treatment"), (control_store_ids, "control")]
     for store_ids, role in roles:
         for store_id in store_ids:
@@ -1382,11 +1471,17 @@ def detect_contamination(
                         intervention_ids.add(f"event:{norm}")
                     elif norm == "unknown":
                         intervention_ids.add("unknown_event_context")
-                if metric.event_status == "unknown":
+                if metric.event_status == "confounded":
+                    intervention_ids.add("event:confounded")
+                elif metric.event_status == "unknown":
                     intervention_ids.add("unknown_event_context")
-            ctx = context_by_store.get(store_id)
-            if ctx is not None:
-                if ctx.event_status == "unknown":
+            for ctx in contexts_by_store.get(store_id, ()):
+                if ctx.event_status == "confounded":
+                    intervention_ids.add("event:confounded")
+                elif ctx.event_status == "unknown" and (
+                    ctx.context_as_of is None
+                    or _as_date(ctx.context_as_of) >= campaign.campaign_period_start
+                ):
                     intervention_ids.add("unknown_event_context")
                 for ev in ctx.events:
                     if not _event_overlaps_window(
@@ -1479,6 +1574,36 @@ def recommend(
     return Recommendation.STOP
 
 
+def _partition_evaluable_matches(
+    campaign: AdCampaign,
+    by_store: Mapping[str, list[StoreDayMetric]],
+    matches: Sequence[MatchedControl],
+) -> tuple[list[MatchedControl], set[str]]:
+    """Separate pre-treatment matched pairs that have observations in every window.
+
+    Never mutates the pre-treatment selected control set; missing campaign or
+    pre-period observations are never filled with zero during estimation.
+    """
+    evaluable: list[MatchedControl] = []
+    missing_reasons: set[str] = set()
+    for match in matches:
+        t_pre = _in_period(by_store.get(match.treatment_store_id, []), campaign, period="pre")
+        t_post = _in_period(by_store.get(match.treatment_store_id, []), campaign, period="campaign")
+        c_pre = _in_period(by_store.get(match.control_store_id, []), campaign, period="pre")
+        c_post = _in_period(by_store.get(match.control_store_id, []), campaign, period="campaign")
+        if not t_pre:
+            missing_reasons.add("missing_treatment_pre_observation")
+        if not t_post:
+            missing_reasons.add("missing_treatment_campaign_observation")
+        if not c_pre:
+            missing_reasons.add("missing_control_pre_observation")
+        if not c_post:
+            missing_reasons.add("missing_control_campaign_observation")
+        if t_pre and t_post and c_pre and c_post:
+            evaluable.append(match)
+    return evaluable, missing_reasons
+
+
 def run_incrementality(
     campaign: AdCampaign | Mapping[str, Any],
     *,
@@ -1509,9 +1634,10 @@ def run_incrementality(
     matching = match_controls_with_diagnostics(campaign)
     matches = list(matching.matches)
     by_store = matching.by_store
-    if require_statsmodels and not matches:
+    evaluable_matches, missing_obs_reasons = _partition_evaluable_matches(campaign, by_store, matches)
+    if require_statsmodels and not evaluable_matches:
         raise AdLiftProductionExecutionError("production AdLift could not create matched controls")
-    control_store_ids = tuple(match.control_store_id for match in matches)
+    control_store_ids = tuple(match.control_store_id for match in evaluable_matches)
     treatment_store_ids = campaign.treatment_store_ids
 
     pre_trend = evaluate_pre_trend(
@@ -1524,7 +1650,7 @@ def run_incrementality(
     placebo_test = evaluate_placebo(
         campaign,
         by_store=by_store,
-        matches=matches,
+        matches=evaluable_matches,
     )
     contamination = list(
         detect_contamination(
@@ -1539,7 +1665,7 @@ def run_incrementality(
         for finding in contamination
         if finding.role == "control"
     }
-    for match in matches:
+    for match in evaluable_matches:
         if match.eligibility_status == "degraded" and match.uncertainty_reasons:
             already = existing_control_flags.get(match.control_store_id, set())
             missing = tuple(sorted(set(match.uncertainty_reasons) - already))
@@ -1569,7 +1695,7 @@ def run_incrementality(
         estimate = _estimate_incrementality(
             campaign,
             by_store=by_store,
-            matches=matches,
+            matches=evaluable_matches,
             treatment_store_ids=treatment_store_ids,
         )
     except Exception as exc:
@@ -1592,17 +1718,25 @@ def run_incrementality(
         _in_period(by_store.get(store_id, []), campaign, period="campaign")
         for store_id in treatment_store_ids
     )
-    uncertainty_reasons = set(matching.uncertainty_reasons)
+    uncertainty_reasons = {
+        reason
+        for match in evaluable_matches
+        for reason in match.uncertainty_reasons
+    } | missing_obs_reasons
     for finding in contamination:
         if "unknown_event_context" in finding.intervention_ids:
             uncertainty_reasons.add("unknown_event_context")
+    matching_balance = replace(
+        matching.balance,
+        effective_control_count=len(evaluable_matches),
+    )
     assessment = assess_evidence(
         has_treatment_data=has_treatment_data,
         control_store_ids=control_store_ids,
         pre_trend_status=pre_trend.status,
         contamination=contamination,
         placebo_status=placebo_test.status,
-        has_control_uncertainty=bool(matching.uncertainty_reasons),
+        has_control_uncertainty=bool(uncertainty_reasons),
     )
     evidence_level = assessment.level
     causal_claim_allowed = is_causal_evidence(assessment)
@@ -1636,6 +1770,25 @@ def run_incrementality(
         causal_claim_allowed=causal_claim_allowed,
     )
 
+    evaluable_control_ids = {match.control_store_id for match in evaluable_matches}
+    dropped_control_reasons: dict[str, list[str]] = defaultdict(list)
+    for match in matches:
+        if match.control_store_id in evaluable_control_ids:
+            continue
+        if not _in_period(by_store.get(match.control_store_id, []), campaign, period="pre"):
+            dropped_control_reasons[match.control_store_id].append("missing_control_pre_observation")
+        if not _in_period(by_store.get(match.control_store_id, []), campaign, period="campaign"):
+            dropped_control_reasons[match.control_store_id].append("missing_control_campaign_observation")
+    control_candidates = tuple(
+        replace(
+            candidate,
+            reasons=tuple(dict.fromkeys((*candidate.reasons, *dropped_control_reasons[candidate.store_id]))),
+        )
+        if candidate.store_id in dropped_control_reasons
+        else candidate
+        for candidate in matching.candidate_decisions
+    )
+
     return IncrementalityReport(
         report_id=f"adlift-report-{uuid4()}",
         campaign_id=campaign.campaign_id,
@@ -1643,7 +1796,7 @@ def run_incrementality(
         channel=campaign.channel,
         treatment_store_ids=treatment_store_ids,
         control_store_ids=control_store_ids,
-        matched_controls=tuple(matches),
+        matched_controls=tuple(evaluable_matches),
         pre_trend_status=pre_trend.status,
         pre_trend=pre_trend,
         measurement_method=ADLIFT_MEASUREMENT_METHOD,
@@ -1670,14 +1823,20 @@ def run_incrementality(
         source_snapshot_ids=source_snapshot_ids,
         matching_mode=matching.matching_mode,
         matching_window=matching.matching_window,
-        effective_control_count=len(matches),
-        control_candidates=matching.candidate_decisions,
-        matching_balance=matching.balance,
+        effective_control_count=len(evaluable_matches),
+        control_candidates=control_candidates,
+        matching_balance=matching_balance,
         placebo_test=placebo_test,
         uncertainty_reasons=tuple(sorted(uncertainty_reasons)),
         store_results=tuple(
-            _store_incrementality_result(campaign, store_id=store_id, by_store=by_store,
-                matches=matches, pre_trend_threshold=pre_trend_threshold)
+            _store_incrementality_result(
+                campaign,
+                store_id=store_id,
+                by_store=by_store,
+                matches=matches,
+                pre_trend_threshold=pre_trend_threshold,
+                campaign_placebo_status=placebo_test.status,
+            )
             for store_id in treatment_store_ids
         ),
         estimator_metadata=(
@@ -1697,22 +1856,39 @@ def _store_incrementality_result(
     campaign: AdCampaign, *, store_id: str,
     by_store: Mapping[str, list[StoreDayMetric]], matches: Sequence[MatchedControl],
     pre_trend_threshold: float,
+    campaign_placebo_status: PreTrendStatus = PreTrendStatus.NOT_TESTED,
 ) -> StoreIncrementalityResult:
-    # Use the original match, not another matching pass or a share of totals.
+    # Use the original pre-treatment match, filtering out pairs missing window observations.
     store_matches = tuple(match for match in matches if match.treatment_store_id == store_id)
-    controls = tuple(match.control_store_id for match in store_matches)
+    evaluable_matches, missing_reasons = _partition_evaluable_matches(campaign, by_store, store_matches)
+    controls = tuple(match.control_store_id for match in evaluable_matches)
     estimate = _estimate_incrementality(campaign, by_store=by_store,
-        matches=store_matches, treatment_store_ids=(store_id,))
+        matches=evaluable_matches, treatment_store_ids=(store_id,))
     pre_trend = evaluate_pre_trend(campaign, by_store=by_store,
         treatment_store_ids=(store_id,), control_store_ids=controls, threshold=pre_trend_threshold)
-    placebo_test = evaluate_placebo(campaign, by_store=by_store, matches=store_matches)
+    placebo_test = evaluate_placebo(campaign, by_store=by_store, matches=evaluable_matches)
     contamination = detect_contamination(campaign, by_store=by_store,
         treatment_store_ids=(store_id,), control_store_ids=controls)
-    has_uncertainty = any(match.eligibility_status == "degraded" for match in store_matches)
+    has_uncertainty = bool(missing_reasons) or any(
+        match.eligibility_status == "degraded" for match in evaluable_matches
+    )
+    effective_pretrend_status = (
+        PreTrendStatus.FAIL
+        if (
+            pre_trend.status is PreTrendStatus.FAIL
+            or placebo_test.status is PreTrendStatus.FAIL
+            or campaign_placebo_status is PreTrendStatus.FAIL
+        )
+        else pre_trend.status
+    )
     assessment = assess_evidence(
         has_treatment_data=bool(_in_period(by_store.get(store_id, []), campaign, period="campaign")),
-        control_store_ids=controls, pre_trend_status=pre_trend.status, contamination=contamination,
-        placebo_status=placebo_test.status, has_control_uncertainty=has_uncertainty)
+        control_store_ids=controls,
+        pre_trend_status=effective_pretrend_status,
+        contamination=contamination,
+        placebo_status=placebo_test.status,
+        has_control_uncertainty=has_uncertainty,
+    )
     snapshots = tuple(dict.fromkeys(
         snapshot for metric in campaign.observations
         if metric.store_id in (store_id, *controls)
@@ -1725,7 +1901,7 @@ def _store_incrementality_result(
         incremental_gross_margin=estimate.incremental_gross_margin,
         ad_spend=round(sum(metric.ad_spend
             for metric in _in_period(by_store.get(store_id, []), campaign, period="campaign")), 2),
-        control_store_ids=controls, pre_trend_status=pre_trend.status,
+        control_store_ids=controls, pre_trend_status=effective_pretrend_status,
         evidence_assessable=assessment.assessable, insufficiency_reason=assessment.insufficiency_reason,
         source_snapshot_ids=snapshots,
     )
@@ -1757,8 +1933,9 @@ def _estimate_incrementality(
     surface_revenue = round(sum(metric.revenue for metric in treatment_campaign), 2)
     surface_gross_margin = round(sum(metric.gross_margin for metric in treatment_campaign), 2)
 
-    if not matches:
-        # No control: report the before/after change (non-causal, L1).
+    evaluable_matches, _ = _partition_evaluable_matches(campaign, by_store, matches)
+    if not evaluable_matches:
+        # No evaluable control pair: report the before/after change (non-causal, L1).
         treatment_pre = _period_metrics(campaign, by_store, treatment_store_ids, "pre")
         rev_delta = _mean(_revenue_values(treatment_campaign)) - _mean(
             _revenue_values(treatment_pre)
@@ -1786,7 +1963,7 @@ def _estimate_incrementality(
     revenue_effects: list[float] = []
     gm_effects: list[float] = []
     treated_campaign_days: list[int] = []
-    for match in matches:
+    for match in evaluable_matches:
         t_pre = _period_metrics(campaign, by_store, [match.treatment_store_id], "pre")
         t_post = _period_metrics(campaign, by_store, [match.treatment_store_id], "campaign")
         c_pre = _period_metrics(campaign, by_store, [match.control_store_id], "pre")
@@ -1827,7 +2004,7 @@ def _estimate_incrementality(
             "formula": "pair_did_effect ~ 1",
             "weights": "treated_campaign_days",
             "pair_count": len(gm_effects),
-            "effective_control_count": len(matches),
+            "effective_control_count": len(evaluable_matches),
             "treated_campaign_days": sum(treated_campaign_days),
         },
     )

@@ -5630,6 +5630,29 @@
             ],
             "title": "Adliftjobid"
           },
+          "adliftReportId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportid"
+          },
+          "adliftReportVersion": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportversion"
+          },
           "budget": {
             "default": 0,
             "title": "Budget",
@@ -17073,6 +17096,62 @@
               }
             ],
             "title": "Actorroleid"
+          },
+          "adliftJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftjobid"
+          },
+          "adliftReportId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportid"
+          },
+          "adliftReportVersion": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportversion"
+          },
+          "campaignId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Campaignid"
+          },
+          "interventionId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interventionid"
           },
           "targetStatus": {
             "title": "Targetstatus",

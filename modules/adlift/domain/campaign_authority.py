@@ -40,6 +40,44 @@ def matches_digest(value: Any, expected: str) -> bool:
 
 
 _STORE_RESULT_KEYS = frozenset({"store_results", "campaign_period_start", "campaign_period_end"})
+_CONTEXTUAL_MATCHING_REPORT_KEYS = frozenset({
+    "matching_mode",
+    "matching_window",
+    "effective_control_count",
+    "control_candidates",
+    "matching_balance",
+    "placebo_test",
+    "uncertainty_reasons",
+})
+_CONTEXTUAL_MATCHED_CONTROL_KEYS = frozenset({
+    "revenue_distance",
+    "eligibility_status",
+    "match_reasons",
+    "uncertainty_reasons",
+    "feature_distances",
+})
+
+
+def _strip_contextual_matching(payload: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {key: value for key, value in payload.items() if key not in _CONTEXTUAL_MATCHING_REPORT_KEYS}
+    matched = cleaned.get("matched_controls")
+    if isinstance(matched, list):
+        cleaned["matched_controls"] = [
+            {k: v for k, v in item.items() if k not in _CONTEXTUAL_MATCHED_CONTROL_KEYS}
+            if isinstance(item, dict) else item
+            for item in matched
+        ]
+    return cleaned
+
+
+def is_pre_contextual_matching_report(report: IncrementalityReport) -> bool:
+    """True for pickled reports created before contextual matching fields existed."""
+    return "matching_window" not in report.__dict__
+
+
+def is_pre_contextual_matching_output(output: Any) -> bool:
+    """True for serialized report outputs written before contextual matching fields existed."""
+    return isinstance(output, dict) and not (_CONTEXTUAL_MATCHING_REPORT_KEYS & set(output))
 
 
 def is_pre_store_result_output(output: Any) -> bool:
@@ -55,12 +93,26 @@ def pre_store_result_content(report: IncrementalityReport) -> dict[str, Any] | N
     """
     if report.store_results or report.campaign_period_start or report.campaign_period_end:
         return None
-    return {key: value for key, value in report.to_dict().items() if key not in _STORE_RESULT_KEYS}
+    payload = report.to_dict()
+    if is_pre_contextual_matching_report(report):
+        payload = _strip_contextual_matching(payload)
+    return {key: value for key, value in payload.items() if key not in _STORE_RESULT_KEYS}
+
+
+def report_canonical_content(report: IncrementalityReport) -> dict[str, Any]:
+    """Return the exact serialized representation a report was originally digested with."""
+    payload = report.to_dict()
+    if is_pre_contextual_matching_report(report):
+        payload = _strip_contextual_matching(payload)
+        if not (report.store_results or report.campaign_period_start or report.campaign_period_end):
+            payload = {key: value for key, value in payload.items() if key not in _STORE_RESULT_KEYS}
+        return payload
+    older = pre_store_result_content(report)
+    return payload if older is None else older
 
 
 def report_matches_digest(report: IncrementalityReport, expected: str) -> bool:
-    content = pre_store_result_content(report)
-    return matches_digest(report.to_dict() if content is None else content, expected)
+    return matches_digest(report_canonical_content(report), expected)
 
 
 @dataclass(frozen=True)
