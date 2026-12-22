@@ -89,6 +89,8 @@ def _build_campaign(
             observations.append(_metric(store, day, control_pre, source_snapshots=snapshots))
         for day in CAMPAIGN_DAYS:
             observations.append(_metric(store, day, control_post, source_snapshots=snapshots))
+    from modules.adlift.domain.incrementality import StoreContext
+
     return AdCampaign(
         campaign_id=campaign_id,
         name="Acceptance Test Campaign",
@@ -102,6 +104,14 @@ def _build_campaign(
         observations=tuple(observations),
         channel="paid_search",
         campaign_intervention_id="ad-main",
+        store_contexts=tuple(
+            StoreContext(
+                store_id=sid,
+                event_status="clean",
+                context_as_of=date(2026, 8, 5),
+            )
+            for sid in dict.fromkeys((*treatment_stores, *control_stores))
+        ),
     )
 
 
@@ -210,6 +220,7 @@ def test_ac3_continue_stop_writes_immutable_rationale() -> None:
         "campaign_period_end": campaign.campaign_period_end.isoformat(),
         "ad_spend": campaign.ad_spend,
         "observations": [m.to_dict() for m in campaign.observations],
+        "store_contexts": [ctx.to_dict() for ctx in campaign.store_contexts],
     }
     response = client.post(
         "/adlift/incrementality-jobs",

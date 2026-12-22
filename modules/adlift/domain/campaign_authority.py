@@ -8,7 +8,10 @@ from hashlib import sha256
 from typing import Any
 
 from modules.adlift.domain.campaign import CampaignUnavailable
-from modules.adlift.domain.incrementality import IncrementalityReport
+from modules.adlift.domain.incrementality import (
+    CONTEXTUAL_MATCHING_REPORT_FIELDS,
+    IncrementalityReport,
+)
 from shared.audit.integrity import canonical_json
 
 
@@ -40,6 +43,12 @@ def matches_digest(value: Any, expected: str) -> bool:
 
 
 _STORE_RESULT_KEYS = frozenset({"store_results", "campaign_period_start", "campaign_period_end"})
+_CONTEXTUAL_MATCHING_REPORT_KEYS = frozenset(CONTEXTUAL_MATCHING_REPORT_FIELDS)
+
+
+def is_pre_contextual_matching_output(output: Any) -> bool:
+    """True for serialized report outputs written before contextual matching fields existed."""
+    return isinstance(output, dict) and not (_CONTEXTUAL_MATCHING_REPORT_KEYS & set(output))
 
 
 def is_pre_store_result_output(output: Any) -> bool:
@@ -58,9 +67,14 @@ def pre_store_result_content(report: IncrementalityReport) -> dict[str, Any] | N
     return {key: value for key, value in report.to_dict().items() if key not in _STORE_RESULT_KEYS}
 
 
+def report_canonical_content(report: IncrementalityReport) -> dict[str, Any]:
+    """Return the exact serialized representation a report was originally digested with."""
+    older = pre_store_result_content(report)
+    return report.to_dict() if older is None else older
+
+
 def report_matches_digest(report: IncrementalityReport, expected: str) -> bool:
-    content = pre_store_result_content(report)
-    return matches_digest(report.to_dict() if content is None else content, expected)
+    return matches_digest(report_canonical_content(report), expected)
 
 
 @dataclass(frozen=True)

@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { Badge } from "@oday-plus/ui";
 import { CAUSAL_MIN_EVIDENCE, dataStatusTone, meetsCausalThreshold } from "@oday-plus/domain-types";
 import {
+  adLiftClaimAllowed,
   BUILDER_STEPS,
   buildGrowthViewModel,
   checkGrowthConflicts,
@@ -17,9 +18,12 @@ import {
   GROWTH_ENTRY_CARDS,
   GROWTH_KIND_PRESETS,
   growthKindLabel,
+  asJudged,
   growthItemKind as itemKind,
+  isJudgeableInPlace,
   matchesGrowthStatusFilter as matchesStatusFilter,
   newIdempotencyKey,
+  outcomeBasis,
   outcomeLabel,
   submitGrowthForApproval,
   transitionGrowthAction,
@@ -28,6 +32,7 @@ import {
   type CloseoutGate,
   type ConflictCheck,
   type GrowthActionKind,
+  type GrowthAdLiftReadback,
   type GrowthApiData,
   type GrowthBuilderForm,
   type GrowthItem,
@@ -194,6 +199,9 @@ export function GrowthWorkspace({
   const priceRecId = readParam(searchParams.prec);
   const draftId = readParam(searchParams.draft);
   const builderParam = readParam(searchParams.builder);
+  const prefillCampaignId = readParam(searchParams.campaignId);
+  const prefillJobId = readParam(searchParams.adliftJobId);
+  const prefillInterventionId = readParam(searchParams.interventionId);
   const tabParam = readParam(searchParams.gtab);
   const kindFilter = readParam(searchParams.gkind);
   const statusFilter = readParam(searchParams.gstatus);
@@ -412,14 +420,25 @@ export function GrowthWorkspace({
             builderKind,
             vm.selectedSegment?.id ?? null,
             vm.selectedSegment?.storeId ?? null,
+            prefillCampaignId ?? null,
+            prefillJobId ?? null,
+            prefillInterventionId ?? null,
           ])}
           initialForm={
             vm.dataSource === "fixture"
-              ? GROWTH_KIND_PRESETS[builderKind]
+              ? {
+                  ...GROWTH_KIND_PRESETS[builderKind],
+                  ...(prefillCampaignId ? { campaignId: prefillCampaignId } : {}),
+                  ...(prefillJobId ? { adliftJobId: prefillJobId } : {}),
+                  ...(prefillInterventionId ? { interventionId: prefillInterventionId } : {}),
+                }
               : {
                   ...GROWTH_KIND_PRESETS[builderKind],
                   segmentId: vm.selectedSegment?.id ?? "",
                   store: vm.selectedSegment?.storeId ?? "",
+                  ...(prefillCampaignId ? { campaignId: prefillCampaignId } : {}),
+                  ...(prefillJobId ? { adliftJobId: prefillJobId } : {}),
+                  ...(prefillInterventionId ? { interventionId: prefillInterventionId } : {}),
                 }
           }
           closeHref={href({ builder: undefined, draft: undefined })}
@@ -788,18 +807,45 @@ function CampaignWorkbench({
                     <div className={g.metricK}>預估觸達</div>
                     <div className={g.metricV}>{segment ? storeCountLabel(segment.storeCount) : "—"}</div>
                   </div>
-                  <div>
-                    <div className={g.metricK}>預估增額營收</div>
-                    <div className={[g.metricV, g.metricVpos].join(" ")}>
-                      {forecastLiftLabel(recommendation?.expectedRevenueLift, item.sourceRecommendationId ? recommendationsFailure : undefined)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className={g.metricK}>毛利影響</div>
-                    <div className={g.metricV}>
-                      {forecastLiftLabel(recommendation?.expectedMarginLift, item.sourceRecommendationId ? recommendationsFailure : undefined)}
-                    </div>
-                  </div>
+                  {item.adlift || item.campaignId ? (
+                    <>
+                      <div>
+                        <div className={g.metricK}>
+                          {item.adlift?.status === "AVAILABLE" && !adLiftClaimAllowed(item.adlift)
+                            ? "觀測增量（不可宣稱因果）"
+                            : "增量營收（AdLift）"}
+                        </div>
+                        <div className={[g.metricV, adLiftClaimAllowed(item.adlift) ? g.metricVpos : ""].join(" ")}>
+                          {item.adlift?.status === "AVAILABLE" && typeof item.adlift.incrementalRevenue === "number"
+                            ? `NT$${item.adlift.incrementalRevenue.toLocaleString()}`
+                            : "尚未取得 AdLift 報表"}
+                        </div>
+                      </div>
+                      <div>
+                        <div className={g.metricK}>有效對照</div>
+                        <div className={g.metricV}>
+                          {item.adlift?.status === "AVAILABLE" && typeof item.adlift.effectiveControlCount === "number"
+                            ? `${item.adlift.effectiveControlCount} 店`
+                            : "—"}
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div>
+                        <div className={g.metricK}>預估增額營收</div>
+                        <div className={[g.metricV, g.metricVpos].join(" ")}>
+                          {forecastLiftLabel(recommendation?.expectedRevenueLift, item.sourceRecommendationId ? recommendationsFailure : undefined)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className={g.metricK}>毛利影響</div>
+                        <div className={g.metricV}>
+                          {forecastLiftLabel(recommendation?.expectedMarginLift, item.sourceRecommendationId ? recommendationsFailure : undefined)}
+                        </div>
+                      </div>
+                    </>
+                  )}
                   <div>
                     <div className={g.metricK}>預算</div>
                     <div className={g.metricV}>
@@ -807,6 +853,13 @@ function CampaignWorkbench({
                     </div>
                   </div>
                 </div>
+                {item.adlift || item.campaignId ? (
+                  <div className={g.sourceLine} data-testid="growth-card-adlift-ref">
+                    ↳ AdLift {item.adlift?.campaignId ?? item.campaignId}
+                    {item.adlift?.reportId ? ` · ${item.adlift.reportId} v${item.adlift.reportVersion ?? 1}` : ""}
+                    {item.adlift?.jobId ?? item.adliftJobId ? ` · job ${item.adlift?.jobId ?? item.adliftJobId}` : ""}
+                  </div>
+                ) : null}
                 {rowGate.outcome !== "PENDING" ? (
                   <div className={g.outcomeLine}>成效：{outcomeLabel[rowGate.outcome]}</div>
                 ) : null}
@@ -862,8 +915,15 @@ function GrowthActionDetail({
     setStatus(item.status);
   }, [item.id, item.status]);
 
+  const linkedCampaignId = item.campaignId ?? item.adlift?.campaignId ?? null;
+  const linkedJobId = item.adliftJobId ?? item.adlift?.jobId ?? null;
+  // List and detail show the same Growth-owned verdict, including a refusal.
+  const adlift = item.adlift ?? null;
+  const hasAdLiftLink = Boolean(linkedCampaignId || linkedJobId || adlift);
   const currentItem = { ...item, status };
-  const gate = closeoutGate(currentItem);
+  // A matured observation is judged in place; nothing waits on a separate step.
+  const judgeable = isJudgeableInPlace(currentItem);
+  const gate = closeoutGate(asJudged(currentItem));
   const stepIndex = STATUS_STEP[status] ?? 0;
   // 未評級不是最低一級：ADR-0004 D3 要求「沒有評估」與「評估後很弱」分開呈現，
   // 兩者的補救動作不同（前者要先做評估，後者要補強設計）。
@@ -953,10 +1013,29 @@ function GrowthActionDetail({
         <div className={g.detailRow}>
           <span className={g.detailRowK}>成效量測</span>
           <span className={g.detailRowV}>
-            {item.observedLift === null ? "觀察窗成熟後判定" : formatLift(item.observedLift)}
+            {adlift?.status === "AVAILABLE" ? (
+              !adLiftClaimAllowed(adlift)
+                ? `不可宣稱有效因果效果（${typeof adlift.incrementalRevenue === "number" ? `觀測增量 NT$${adlift.incrementalRevenue.toLocaleString()}` : "無有效對照"}）`
+                : `增量營收 NT$${(adlift.incrementalRevenue ?? 0).toLocaleString()} / 毛利 NT$${(adlift.incrementalGrossMargin ?? 0).toLocaleString()}`
+            ) : hasAdLiftLink ? (
+              "尚未取得 AdLift 報表"
+            ) : item.observedLift === null ? (
+              "觀察窗成熟後判定"
+            ) : (
+              formatLift(item.observedLift)
+            )}
           </span>
         </div>
       </div>
+
+      {hasAdLiftLink ? (
+        <AdLiftReportPanel
+          adlift={adlift}
+          fallbackCampaignId={linkedCampaignId}
+          fallbackJobId={linkedJobId}
+          fallbackInterventionId={item.interventionId ?? null}
+        />
+      ) : null}
 
       {item.sourceRecommendationId ? (
         <div className={g.sourceDetail}>↳ PriceOps 來源 {item.sourceRecommendationId}</div>
@@ -970,14 +1049,14 @@ function GrowthActionDetail({
           onStatusChange={setStatus}
         />
       ) : null}
-      {["APPROVED", "SCHEDULED", "RUNNING", "EXECUTED", "OBSERVING"].includes(status) ? (
+      {["APPROVED", "SCHEDULED", "RUNNING", "EXECUTED", "OBSERVING"].includes(status) && !judgeable ? (
         <LifecycleTransitionPanel
           activeRoleId={activeRoleId}
           item={currentItem}
           onStatusChange={setStatus}
         />
       ) : null}
-      {["OUTCOME_READY", "INEFFECTIVE", "CLOSED"].includes(status) ? (
+      {["OUTCOME_READY", "INEFFECTIVE", "CLOSED"].includes(status) || judgeable ? (
         <CloseoutPanel activeRoleId={activeRoleId} key={currentItem.id} item={currentItem} gate={gate} href={href} />
       ) : null}
 
@@ -1001,6 +1080,161 @@ function GrowthActionDetail({
         </div>
       </div>
     </aside>
+  );
+}
+
+const ADLIFT_ACCESS_LABELS: Record<string, string> = {
+  adlift_view_denied: "AdLift 報表／工作",
+  intervention_view_denied: "介入案件",
+};
+
+function AdLiftReportPanel({
+  adlift,
+  fallbackCampaignId,
+  fallbackJobId,
+  fallbackInterventionId,
+}: {
+  adlift: GrowthAdLiftReadback | null;
+  fallbackCampaignId: string | null;
+  fallbackJobId: string | null;
+  fallbackInterventionId: string | null;
+}) {
+  const campaignId = adlift?.campaignId ?? fallbackCampaignId;
+  const jobId = adlift?.jobId ?? fallbackJobId;
+  const interventionId = adlift?.interventionId ?? fallbackInterventionId;
+  const available = adlift?.status === "AVAILABLE";
+  const effectiveControls = adlift?.effectiveControlCount ?? null;
+  const uncertaintyReasons = adlift?.uncertaintyReasons ?? [];
+  const excludedOrDegraded = (adlift?.controlCandidates ?? []).filter(
+    (c) => c.status === "excluded" || c.status === "degraded_matched",
+  );
+  const maturityText =
+    adlift?.maturityStatus === "MATURE"
+      ? "已成熟"
+      : adlift?.maturityStatus === "IMMATURE"
+        ? "觀察中（未成熟）"
+        : "未記錄";
+  const evidenceText = adlift?.evidenceLevel ?? "INSUFFICIENT_EVIDENCE";
+  const credibilityText =
+    adLiftClaimAllowed(adlift)
+      ? `${evidenceText} · 可宣稱因果效果`
+      : `${evidenceText} · 不可宣稱因果效果`;
+
+  return (
+    <section data-testid="growth-adlift-report-panel" aria-label="AdLift 持久化報表與因果檢核">
+      <div className={g.auditHeading}>ADLIFT REPORT &amp; CAUSAL CHECK</div>
+      {adlift?.accessDeniedReasons?.length ? (
+        <div className={g.outcomeWarning} role="status" data-testid="growth-adlift-access-denied">
+          <p>
+            目前帳號無權讀取部分連結來源（{adlift.accessDeniedReasons
+              .map((reason) => ADLIFT_ACCESS_LABELS[reason] ?? reason)
+              .join("、")}），未顯示的內容不代表不存在。
+          </p>
+        </div>
+      ) : null}
+      {!available ? (
+        <div className={g.outcomeWarning} role="status" data-testid="growth-adlift-unavailable">
+          {adlift?.mismatchReasons?.length ? (
+            <p>
+              AdLift 綁定識別或版本不一致（{adlift.mismatchReasons.join(" / ")}），已拒絕拼湊或宣稱有效。
+            </p>
+          ) : (
+            <p>尚未取得已保存的 AdLift 報表／工作收據（campaign {campaignId ?? "—"} / job {jobId ?? "—"}），不使用示範效果代替實際結果。</p>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className={g.detailStack}>
+            <div className={g.detailRow}>
+              <span className={g.detailRowK}>Campaign / Report</span>
+              <span className={g.detailRowV}>
+                {campaignId ?? "—"} · {adlift.reportId ?? "—"} (v{adlift.reportVersion ?? 1})
+              </span>
+            </div>
+            {adlift.reportStage ? (
+              <div className={g.detailRow} data-testid="growth-adlift-stage">
+                <span className={g.detailRowK}>報表階段</span>
+                <span className={g.detailRowV}>
+                  {adlift.reportStage === "OUTCOME" ? "執行後正式結果" : "執行前就緒報表（非成效結果）"}
+                </span>
+              </div>
+            ) : null}
+            <div className={g.detailRow}>
+              <span className={g.detailRowK}>Job / Intervention</span>
+              <span className={g.detailRowV}>
+                {jobId ?? "—"} ({adlift.jobStatus ?? "—"}) / {interventionId ?? "—"}
+              </span>
+            </div>
+            <div className={g.detailRow} data-testid="growth-adlift-maturity">
+              <span className={g.detailRowK}>觀察成熟度</span>
+              <span className={g.detailRowV}>{maturityText}</span>
+            </div>
+            <div className={g.detailRow} data-testid="growth-adlift-credibility">
+              <span className={g.detailRowK}>因果可信度</span>
+              <span className={g.detailRowV}>{credibilityText}</span>
+            </div>
+            <div className={g.detailRow}>
+              <span className={g.detailRowK}>有效對照數</span>
+              <span className={g.detailRowV}>
+                {effectiveControls === null ? "未知" : `${effectiveControls} 店`}（{(adlift.controlStoreIds ?? []).join(", ") || "無"}）
+              </span>
+            </div>
+            <div className={g.detailRow}>
+              <span className={g.detailRowK}>前趨勢 / Placebo</span>
+              <span className={g.detailRowV}>
+                {adlift.preTrendStatus ?? "—"} / {adlift.placeboStatus ?? "—"}
+              </span>
+            </div>
+            {adlift.matchingBalance ? (
+              <div className={g.detailRow}>
+                <span className={g.detailRowK}>配對前後平衡</span>
+                <span className={g.detailRowV}>
+                  {adlift.matchingBalance.pre_revenue_gap_before ?? "—"} → {adlift.matchingBalance.pre_revenue_gap_after ?? "—"}
+                </span>
+              </div>
+            ) : null}
+            <div className={g.detailRow}>
+              <span className={g.detailRowK}>增量營收 / 毛利</span>
+              <span className={g.detailRowV}>
+                NT${(adlift.incrementalRevenue ?? 0).toLocaleString()} / NT${(adlift.incrementalGrossMargin ?? 0).toLocaleString()}
+              </span>
+            </div>
+            <div className={g.detailRow}>
+              <span className={g.detailRowK}>iROMI / 建議</span>
+              <span className={g.detailRowV}>
+                {adlift.iromi ?? "—"} / {adlift.recommendation ?? "—"}
+              </span>
+            </div>
+          </div>
+
+          {effectiveControls === 0 ? (
+            <div className={g.outcomeWarning} role="status">
+              <p>缺有效對照，不得宣稱有效因果效果。</p>
+            </div>
+          ) : null}
+          {uncertaintyReasons.length > 0 ? (
+            <div className={g.outcomeWarning} role="status">
+              <p>未知事件不確定性：{uncertaintyReasons.join(", ")}</p>
+            </div>
+          ) : null}
+          {excludedOrDegraded.length > 0 ? (
+            <div className={g.detailStack} data-testid="growth-adlift-candidates">
+              {excludedOrDegraded.map((c) => (
+                <div className={g.detailRow} key={c.store_id}>
+                  <span className={g.detailRowK}>
+                    {c.store_id}（{c.status === "excluded" ? "排除" : "降級"}）
+                  </span>
+                  <span className={g.detailRowV}>{(c.reasons ?? []).join(", ") || "—"}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </>
+      )}
+      <p className={g.actionNote} data-testid="growth-adlift-simulation-notice">
+        模擬資料（{adlift?.dataSource ?? "SIMULATED"}）· 未啟用自動 Bandit／RL · 不宣稱真實營運收益提升
+      </p>
+    </section>
   );
 }
 
@@ -1180,12 +1414,15 @@ function CloseoutPanel({
     setIsSubmitting(true);
     setApiError(null);
 
+    // A linked action's numbers belong to its saved AdLift report; the server
+    // reads them there, so the browser restates none of its own.
+    const linked = Boolean(item.adlift || item.campaignId || item.adliftJobId || item.interventionId);
     const request = {
       actionId: item.id,
       outcome: gate.outcome,
       requiredAction: gate.requiredAction,
-      observedLift: item.observedLift,
-      evidenceLevel: item.evidenceLevel,
+      observedLift: linked ? null : item.observedLift,
+      evidenceLevel: linked ? null : item.evidenceLevel,
       rationale: rationale.trim(),
     };
     const signature = JSON.stringify(request);
@@ -1274,6 +1511,7 @@ function GrowthOutcomeDialog({
   onSubmit: () => Promise<void>; onClose: () => void;
 }) {
   const panelRef = useModalDialogBehavior({ onClose, dismissible: !isSubmitting });
+  const { observedLift, evidenceLevel } = outcomeBasis(item);
   return (
     <div className={`${g.modalBackdrop} ${g.outcomeBackdrop}`} data-screen-label="Dialog Growth Outcome"
       data-testid="growth-outcome-modal" onMouseDown={(event) => { if (event.target === event.currentTarget && !isSubmitting) onClose(); }}>
@@ -1286,8 +1524,8 @@ function GrowthOutcomeDialog({
           <table className={g.outcomeMetrics} aria-label="活動成效指標">
             <thead><tr><th>指標</th><th>目標</th><th>實際</th><th>檢核</th></tr></thead>
             <tbody>
-              <tr><th scope="row">營收增量</th><td>{formatLift(item.targetLift)}</td><td>{formatLift(item.observedLift)}</td><td>{item.observedLift === null ? "待觀測" : item.observedLift >= item.targetLift ? "達標" : "未達標"}</td></tr>
-              <tr><th scope="row">證據等級</th><td>{CAUSAL_MIN_EVIDENCE}</td><td>{item.evidenceLevel ?? "未提供"}</td><td>{item.evidenceLevel && meetsCausalThreshold(item.evidenceLevel) ? "達標" : "不足"}</td></tr>
+              <tr><th scope="row">營收增量</th><td>{formatLift(item.targetLift)}</td><td>{formatLift(observedLift)}</td><td>{observedLift === null ? "待觀測" : observedLift >= item.targetLift ? "達標" : "未達標"}</td></tr>
+              <tr><th scope="row">證據等級</th><td>{CAUSAL_MIN_EVIDENCE}</td><td>{evidenceLevel ?? "未提供"}</td><td>{evidenceLevel && meetsCausalThreshold(evidenceLevel) ? "達標" : "不足"}</td></tr>
             </tbody>
           </table>
           <div className={gate.canClose ? g.outcomeSuccess : g.outcomeWarning}>
@@ -1413,6 +1651,11 @@ function GrowthBuilderModal({
     setApiError(null);
     const payload = {
       name: form.name, segmentId: form.segmentId, sourceRecommendationId: form.sourceRecommendationId,
+      ...(form.campaignId?.trim() ? { campaignId: form.campaignId.trim() } : {}),
+      ...(form.adliftJobId?.trim() ? { adliftJobId: form.adliftJobId.trim() } : {}),
+      ...(form.interventionId?.trim() ? { interventionId: form.interventionId.trim() } : {}),
+      ...(form.adliftReportId?.trim() ? { adliftReportId: form.adliftReportId.trim() } : {}),
+      ...(typeof form.adliftReportVersion === "number" ? { adliftReportVersion: form.adliftReportVersion } : {}),
       objective: form.objective, targetLift: parseFloat(form.targetLift) || 0, kind: form.kind,
       store: form.store, channel: form.channel, budget: parseInt(form.budget, 10) || 0,
       observationWindow: form.observationWindow, rationale: form.rationale, rollbackPlan: form.rollbackPlan,
@@ -1545,6 +1788,33 @@ function GrowthBuilderModal({
                   ))}
                 </select>
               </label>
+              <label>
+                AdLift Campaign ID（選填）
+                <input
+                  value={form.campaignId ?? ""}
+                  onChange={(e) => set({ campaignId: e.target.value })}
+                  name="campaignId"
+                  placeholder="例如 camp-spring-1"
+                />
+              </label>
+              <label>
+                AdLift Job ID（選填）
+                <input
+                  value={form.adliftJobId ?? ""}
+                  onChange={(e) => set({ adliftJobId: e.target.value })}
+                  name="adliftJobId"
+                  placeholder="例如 job-adlift-1"
+                />
+              </label>
+              <label>
+                Intervention ID（選填）
+                <input
+                  value={form.interventionId ?? ""}
+                  onChange={(e) => set({ interventionId: e.target.value })}
+                  name="interventionId"
+                  placeholder="例如 int-adlift-1"
+                />
+              </label>
             </div>
           ) : null}
 
@@ -1633,6 +1903,14 @@ function GrowthBuilderModal({
                 <dd>{form.targetLift}%</dd>
                 <dt>預算</dt>
                 <dd>NT${form.budget}</dd>
+                {form.campaignId?.trim() || form.adliftJobId?.trim() || form.interventionId?.trim() ? (
+                  <>
+                    <dt>AdLift 綁定</dt>
+                    <dd>
+                      {form.campaignId?.trim() || "—"} / {form.adliftJobId?.trim() || "—"} / {form.interventionId?.trim() || "—"}
+                    </dd>
+                  </>
+                ) : null}
               </dl>
               <p className={g.summaryNote}>
                 建立後 status = <strong>Draft</strong>。「建立並送核准」會建立 Govern 核准請求；
