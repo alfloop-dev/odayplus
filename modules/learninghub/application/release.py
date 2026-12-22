@@ -1003,6 +1003,12 @@ class LearningHubService:
                 model_card=rollback_card,
                 validation_run=rollback_validation,
             )
+            self._assert_backtest_gate(
+                model_version=rollback_version,
+                model_card=rollback_card,
+                validation_run=rollback_validation,
+                release_type=release_type,
+            )
         else:
             rollback_version = None
 

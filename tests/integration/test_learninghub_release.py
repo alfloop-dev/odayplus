@@ -3173,13 +3173,21 @@ def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
             "sql-error": "no_such_relation",
             "sql-after-remote-version": "no_such_relation|injected durable failure",
             "sql-after-remote-alias": "no_such_relation|injected durable failure",
-            "commit-failure": "injected commit failure",
+            "commit-failure": "duplicate key|FOREIGN KEY constraint failed",
         }[failure]
         remote_effects = {
             "remote-write", "sql-after-remote-version", "sql-after-remote-alias", "commit-failure",
         }
         remote_writes: list[str] = []
+        inner_completed = False
         write_tags = registry._write_model_version_tags
+
+        def assert_remote_mutated() -> None:
+            remote_mv = registry._require_model_version(name, version)
+            assert remote_mv.tags.get(registry._tag("dataset_snapshot_id")) == snapshot.dataset_snapshot_id
+            assert remote_mv.current_stage == "Staging"
+            assert registry.get_by_alias(model_name=name, alias=ModelAlias.SHADOW).version == version
+
         if failure == "artifact-lineage":
             replacement = replacement._replace(artifact_uri="s3://models/other-artifact")
         elif failure == "run-lineage":
@@ -3195,40 +3203,55 @@ def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
         elif failure in {"sql-after-remote-version", "sql-after-remote-alias"}:
             # MLflow already carries the new tags, stage and an extra alias when
             # the durable write fails; PostgreSQL then aborts the transaction.
+            assert before["version"].stage is ModelStage.PRODUCTION
             replacement = replacement._replace(
-                aliases=replacement.aliases | {ModelAlias.SHADOW}
+                stage=ModelStage.SHADOW,
+                aliases=replacement.aliases | {ModelAlias.SHADOW},
             )
             method = "save_model_version" if failure.endswith("version") else "set_alias"
             durable_write = getattr(repository, method)
 
             def fail_durable_once(*args, **kwargs):
                 monkeypatch.setattr(repository, method, durable_write)
-                assert registry.get_by_alias(model_name=name, alias=ModelAlias.SHADOW).version == version
+                assert_remote_mutated()
                 if engine is not None:
                     engine.execute("INSERT INTO no_such_relation VALUES (1)")
                 raise RuntimeError("injected durable failure")
 
             monkeypatch.setattr(repository, method, fail_durable_once)
         elif failure == "commit-failure":
-            from contextlib import contextmanager
+            # MLflow already carries the new tags, stage and an extra alias and
+            # register_model_version returns cleanly; the outer database COMMIT
+            # then fails on a deferred constraint violation.
+            assert before["version"].stage is ModelStage.PRODUCTION
+            replacement = replacement._replace(
+                stage=ModelStage.SHADOW,
+                aliases=replacement.aliases | {ModelAlias.SHADOW},
+            )
+            register_remote = registry.register_model_version
 
-            run_guard = repository.validation_run_guard
-            depth = [0]
+            def register_then_fail_commit(*args, **kwargs):
+                nonlocal inner_completed
+                result = register_remote(*args, **kwargs)
+                assert_remote_mutated()
+                inner_completed = True
+                if getattr(engine, "dialect", None) == "postgresql":
+                    engine.execute(
+                        "CREATE TEMP TABLE _test_commit_fail "
+                        "(k INT PRIMARY KEY DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP"
+                    )
+                    engine.execute("INSERT INTO _test_commit_fail VALUES (1), (1)")
+                else:
+                    engine.execute("PRAGMA defer_foreign_keys = ON")
+                    engine.execute("CREATE TEMP TABLE _test_commit_fail_p (id INT PRIMARY KEY)")
+                    engine.execute(
+                        "CREATE TEMP TABLE _test_commit_fail_c "
+                        "(pid INT REFERENCES _test_commit_fail_p(id))"
+                    )
+                    engine.execute("INSERT INTO _test_commit_fail_c VALUES (999)")
+                return result
 
-            @contextmanager
-            def fail_at_commit(*args, **kwargs):
-                depth[0] += 1
-                try:
-                    with run_guard(*args, **kwargs):
-                        yield
-                finally:
-                    depth[0] -= 1
-                if depth[0] == 0:
-                    # Everything inside is written, MLflow included; the root
-                    # transaction around it then fails to commit.
-                    raise RuntimeError(expected)
-
-            monkeypatch.setattr(repository, "validation_run_guard", fail_at_commit)
+            monkeypatch.setattr(registry, "register_model_version", register_then_fail_commit)
         else:
             save_card = repository.save_model_card
 
@@ -3252,6 +3275,8 @@ def test_failed_reregistration_keeps_the_registered_version_and_its_evidence(
 
         # Lineage and card refusals stop before MLflow; the rest leave remote
         # writes that are undone only after the transaction has ended.
+        if failure == "commit-failure":
+            assert inner_completed is True
         assert bool(remote_writes) is (failure in remote_effects)
         assert repository.get_validation_run(run.validation_run_id) is None
         assert _registered_state(repository, registry, client, headers, name, version) == before
@@ -3307,6 +3332,67 @@ def test_registration_api_refusal_keeps_model_artifact_detail_and_evidence(
         entry = after["evidence"]["versions"][0]
         assert entry["validation_run_id"] == created.json()["validation"]["validation_run_id"]
         assert entry["artifact_uri"] in {artifact["uri"] for artifact in entry["artifacts"]}
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "durable-sqlite",
+        pytest.param(
+            "postgresql",
+            marks=pytest.mark.skipif(
+                not os.environ.get("INTAKE_TEST_DATABASE_URL"),
+                reason="INTAKE_TEST_DATABASE_URL is not configured",
+            ),
+        ),
+    ],
+)
+def test_durable_artifact_store_restore_artifact_reverts_slots_and_created_at(
+    tmp_path, monkeypatch, backend: str,
+) -> None:
+    from shared.auth import Role
+    from tests.integration._authz import auth_headers
+
+    engine, repository, artifacts, name = _registry_backend(backend, tmp_path, monkeypatch)
+    try:
+        registry = MlflowRegistryAdapter(repository)
+        service = LearningHubService(
+            repository=repository, registry=registry, artifact_store=artifacts,
+            audit_log=InMemoryAuditLog(),
+        )
+        service.register_dataset_snapshot(_rows(), dataset_snapshot_id=f"{name}-restore-snap")
+        client = _release_api_client(repository, registry, artifact_store=artifacts)
+        headers = auth_headers(Role.MODEL_OWNER, subject="ml-owner")
+        created = client.post(
+            f"/learninghub/models/{name}/versions",
+            json=_registration_body(f"{name}-restore-snap"),
+            headers=headers,
+        )
+        assert created.status_code == 201
+        before = _registered_state(repository, registry, client, headers, name, "2.0.0")
+        existing_slot = f"{name}/2.0.0/model"
+        new_slot = f"{name}/2.0.0/other"
+        slot_before = artifacts.get_artifact(existing_slot)
+        assert slot_before is not None
+        assert artifacts.get_artifact(new_slot) is None
+
+        artifacts.put_artifact(
+            model_name=name, version="2.0.0", kind="model", data=b"overwritten-model"
+        )
+        artifacts.put_artifact(
+            model_name=name, version="2.0.0", kind="other", data=b"new-slot-bytes"
+        )
+        assert artifacts.get_artifact(existing_slot) != slot_before
+        assert artifacts.get_artifact(new_slot) is not None
+
+        artifacts.restore_artifact(existing_slot, slot_before)
+        artifacts.restore_artifact(new_slot, None)
+        assert artifacts.get_artifact(existing_slot) == slot_before
+        assert artifacts.get_artifact(new_slot) is None
+        assert _registered_state(repository, registry, client, headers, name, "2.0.0") == before
     finally:
         if engine is not None:
             engine.close()
@@ -3393,8 +3479,12 @@ def test_rollback_refuses_backtest_receipt_replaced_between_intent_and_first_sta
 
 
 @pytest.mark.parametrize("backend", _REGISTRY_BACKENDS)
+@pytest.mark.parametrize(
+    "defect",
+    ["failed", "wrong-snapshot", "wrong-code-version", "wrong-policy"],
+)
 def test_rollback_refuses_a_target_whose_latest_receipt_failed_before_intent(
-    tmp_path, monkeypatch, backend: str,
+    tmp_path, monkeypatch, backend: str, defect: str,
 ) -> None:
     from models.shared_ml import ValidationStatus
 
@@ -3419,32 +3509,49 @@ def test_rollback_refuses_a_target_whose_latest_receipt_failed_before_intent(
             service, version=current.version, rollback_target=target.version, model_name=name
         )
         # The target keeps its PASSED validation run and approved card, but its
-        # latest backtest receipt failed before anyone asked for the rollback.
+        # latest backtest receipt is invalid before anyone asks for the rollback.
         passed = repository.get_backtest_receipt(name, target.version)
-        failed = service.register_backtest_receipt(
+        overrides, expected_message = {
+            "failed": ({"status": ValidationStatus.FAILED}, "backtest gate failed"),
+            "wrong-snapshot": (
+                {"dataset_snapshot_id": "other-snapshot"},
+                "stale backtest receipt.*dataset snapshot",
+            ),
+            "wrong-code-version": (
+                {"code_version": "0" * 40},
+                "stale backtest receipt.*code version",
+            ),
+            "wrong-policy": (
+                {"decision_policy_version_id": "other-policy-v9"},
+                "stale backtest receipt.*decision policy",
+            ),
+        }[defect]
+        invalid = service.register_backtest_receipt(
             replace(
-                passed, receipt_id=f"bt-failed-{name}", status=ValidationStatus.FAILED,
+                passed,
+                receipt_id=f"bt-{defect}-{name}",
                 audit_event_id=None,
+                **overrides,
             )
         )
-        assert repository.get_backtest_receipt(name, target.version) == failed
+        assert repository.get_backtest_receipt(name, target.version) == invalid
         before = {v: repository.get_model_version(name, v) for v in (target.version, current.version)}
+        revision_before = repository.get_release_revision(name)
+        sagas_before = len(repository.list_release_sagas(name))
         runtime_before = _runtime_admission(registry, name)
         assert runtime_before["model_version"] == current.version
 
-        with pytest.raises(LearningHubError, match="compensated") as exc_info:
+        with pytest.raises(LearningHubError, match=expected_message):
             _request_release(
                 service, model_name=name, version=current.version,
                 release_type=ReleaseType.ROLLBACK, reason="return to previous production",
-                approval_id="rollback-failed-receipt", rollback_target=target.version,
+                approval_id=f"rollback-{defect}-receipt", rollback_target=target.version,
                 monitoring_window="immediate", success_criteria=("previous model serves",),
-                fail_criteria=("receipt failed",),
+                fail_criteria=("receipt invalid",),
             )
 
-        assert "backtest gate failed" in str(exc_info.value.__cause__)
-        saga = repository.list_release_sagas(name)[-1]
-        assert saga.state is ReleaseSagaState.COMPENSATED
-        assert repository.get_release_decision(saga.release_id) is None
+        assert repository.get_release_revision(name) == revision_before
+        assert len(repository.list_release_sagas(name)) == sagas_before
         assert {v: repository.get_model_version(name, v) for v in before} == before
         for alias, expected in (
             (ModelAlias.PRODUCTION, current.version),
