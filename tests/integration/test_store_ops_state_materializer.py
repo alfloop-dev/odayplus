@@ -16,7 +16,7 @@ import copy
 import hashlib
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -459,8 +459,12 @@ def test_projects_stores_four_lights_and_issues_without_fixture_ids(document_sto
         "staffing": None,
         "margin": None,
     }
-    assert stores_by_id["store-a"]["lightSources"]["staffing"] is None
-    assert stores_by_id["store-a"]["lightSources"]["margin"] is None
+    assert stores_by_id["store-a"]["lightSources"] == {
+        "demand": "forecastops.alerts",
+        "operations": "forecastops.alerts.equipment_downtime",
+        "staffing": "forecastops.alerts.cs_topic",
+        "margin": "forecastops.alerts.unit_cost",
+    }
     assert stores_by_id["store-a"]["riskScore"] is None
     assert stores_by_id["store-b"]["lights"]["demand"] == "yellow"
     assert stores_by_id["store-b"]["lights"]["operations"] is None
@@ -1270,15 +1274,43 @@ def test_current_forecast_owner_replaces_retained_alert_health_without_rewriting
     ]
     document_store.canonical_forecastops_repository.alerts = {"store-a": current}
     result = _service(document_store).snapshot()
-    expected = "yellow" if replacement == "yellow" else "green" if replacement == "green" else None
+    # Health follows observation time, not workflow: a closed (backfilled)
+    # newest alert is still the latest observation, so its color stays until
+    # a newer observation replaces it; it never falls back to an older one.
+    expected = {"yellow": "yellow", "green": "green", "closed": "red"}.get(replacement)
     assert result["stores"][0]["lights"]["demand"] == expected
-    assert result["healthAvailability"]["warningCount"] == (1 if expected == "yellow" else 0)
+    assert result["healthAvailability"]["warningCount"] == (1 if expected in {"yellow", "red"} else 0)
     assert result["healthAvailability"]["coveredCount"] == 0
     assert result["healthAvailability"]["complete"] is False
     assert result["issues"][0]["status"] == "new"
     if replacement == "yellow":
         assert result["stores"][0]["healthAvailability"]["lights"]["demand"]["recordIds"] == ["new-alert"]
     assert document_store.state() == before
+
+
+def test_closing_the_newest_alert_never_brings_back_an_older_green(
+    document_store: LivePostgresDocumentStore,
+) -> None:
+    """Health follows observation time; workflow closure only drops the work."""
+
+    older_green = _alert("alert-green-old", "store-a", "green", alert_reason_code="within_expected_band",
+                         opened_at=datetime(2026, 10, 1, 8, 0, tzinfo=UTC))
+    newer_red = _alert("alert-red-new", "store-a", "red", opened_at=datetime(2026, 10, 2, 8, 0, tzinfo=UTC))
+    _materialize(document_store, stores=[_store("store-a", "A")], alerts={"store-a": [older_green, newer_red]})
+    # ForecastOps backfill closes the newest alert with no new observation.
+    document_store.canonical_forecastops_repository.alerts = {
+        "store-a": [older_green, {**newer_red, "status": "closed", "disposition": "TRUE_POSITIVE"}],
+    }
+    closed = _service(document_store).snapshot()
+    assert closed["stores"][0]["lights"]["demand"] == "red"
+    assert closed["stores"][0]["healthAvailability"]["lights"]["demand"]["recordIds"] == ["alert-red-new"]
+    # A later recovery observation is what turns the light green again.
+    recovered = _alert("alert-green-new", "store-a", "green", alert_reason_code="within_expected_band",
+                       opened_at=datetime(2026, 10, 3, 8, 0, tzinfo=UTC))
+    document_store.canonical_forecastops_repository.alerts["store-a"].append(recovered)
+    after = _service(document_store).snapshot()
+    assert after["stores"][0]["lights"]["demand"] == "green"
+    assert after["stores"][0]["healthAvailability"]["lights"]["demand"]["recordIds"] == ["alert-green-new"]
 
 
 @pytest.mark.parametrize("failure", ["missing-port", "read-error", "foreign-tenant", "foreign-store", "missing-identity"])
@@ -1474,3 +1506,262 @@ def test_materialized_forecast_alert_uses_chinese_copy_without_raw_ids_or_policy
         for item in state["evidence"]:
             assert raw_token not in item["title"]
             assert raw_token not in item["summary"]
+
+
+def test_four_dimensions_route_independently_and_unknown_never_shows_green(
+    document_store: LivePostgresDocumentStore,
+) -> None:
+    from modules.forecastops.domain.forecasting import (
+        CustomerServiceTopicEvent,
+        UnitCostEvent,
+        default_forecast_alert_policy,
+        evaluate_cs_topic_events,
+        evaluate_equipment_downtime_events,
+        evaluate_unit_cost_events,
+    )
+    from shared.governance import InMemoryDecisionPolicyRepository
+
+    policy_repo = InMemoryDecisionPolicyRepository([default_forecast_alert_policy(TENANT_ID)])
+    t1 = datetime(2026, 10, 15, 8, 0, tzinfo=UTC)
+    t2 = datetime(2026, 10, 16, 8, 0, tzinfo=UTC)
+    # Date-only daily buckets are evidence once their business day has ended.
+    closed_t1 = (t1 - timedelta(days=1)).date()
+    closed_t2 = (t2 - timedelta(days=1)).date()
+    stores = [_store("store-4d", "四維整合測試店")]
+
+    cost_alert, cost_handoff = evaluate_unit_cost_events(
+        tenant_id=TENANT_ID,
+        store_id="store-4d",
+        events=[UnitCostEvent("uc-1", TENANT_ID, "store-4d", closed_t1, 1500.0, 100.0, 10.0, ("sim-uc-1",))],
+        as_of=t1,
+        policy_repository=policy_repo,
+    )
+    assert cost_handoff is not None
+    dispatched_cost_handoff = cost_handoff.execute(
+        actor="ops-lead",
+        intervention_id="INT-W28-COST-1",
+        now=t1,
+    )
+    assert dispatched_cost_handoff.status == "dispatched"
+    assert dispatched_cost_handoff.alert_id == cost_alert.alert_id
+    assert dispatched_cost_handoff.intervention_id == "INT-W28-COST-1"
+    cs_alert, _cs_handoff = evaluate_cs_topic_events(
+        tenant_id=TENANT_ID,
+        store_id="store-4d",
+        events=[CustomerServiceTopicEvent("cs-1", TENANT_ID, "store-4d", closed_t1, "refund", 7, 100, ("sim-cs-1",))],
+        as_of=t1,
+        policy_repository=policy_repo,
+    )
+    eq_unknown_alert, _eq_handoff = evaluate_equipment_downtime_events(
+        tenant_id=TENANT_ID,
+        store_id="store-4d",
+        events=[],
+        as_of=t1,
+        policy_repository=policy_repo,
+    )
+    rev_green = _alert(
+        "rev-green-t1",
+        "store-4d",
+        "green",
+        alert_reason_code="within_expected_band",
+        opened_at=t1,
+        evidence_json={"target_metric": "revenue", "operational_dimension": "revenue", "light_dimension": "demand"},
+    )
+    alerts = {
+        "store-4d": [
+            rev_green,
+            cost_alert.to_dict(),
+            cs_alert.to_dict(),
+            eq_unknown_alert.to_dict(),
+        ]
+    }
+
+    result = _materialize(document_store, stores=stores, alerts=alerts)
+    assert result.status == "written"
+    state = document_store.state()
+    store = state["stores"][0]
+    assert store["lights"] == {
+        "demand": "green",
+        "margin": "red",
+        "staffing": "yellow",
+        "operations": None,
+    }
+    assert store["healthAvailability"]["lights"]["operations"]["state"] == "unavailable"
+    assert store["healthAvailability"]["lights"]["operations"]["reasonCode"] == "MISSING_DATA"
+    assert store["healthAvailability"]["lights"]["margin"]["label"] == "費用單位量"
+    assert store["healthAvailability"]["lights"]["staffing"]["label"] == "客服主題"
+    assert store["healthAvailability"]["lights"]["demand"]["label"] == "營收"
+
+    # Only non-green, non-unknown actionable alerts create issues.
+    issues_by_id = {issue["id"]: issue for issue in state["issues"]}
+    assert set(issues_by_id) == {f"ISS-FC-{cost_alert.alert_id}", f"ISS-FC-{cs_alert.alert_id}"}
+    assert issues_by_id[f"ISS-FC-{cost_alert.alert_id}"]["sourceRef"]["lightDimension"] == "margin"
+    assert issues_by_id[f"ISS-FC-{cs_alert.alert_id}"]["sourceRef"]["lightDimension"] == "staffing"
+
+    # T2: Close the cost issue through the full lifecycle, recover cost to GREEN,
+    # and mark revenue as UNKNOWN (missing data). Re-materializing must NOT reopen
+    # or overwrite the closed cost issue, and must NOT keep revenue green.
+    svc = _service(document_store)
+    cost_issue_id = f"ISS-FC-{cost_alert.alert_id}"
+    for action, payload in (
+        ("triage", {"severity": "high"}),
+        ("assign", {"ownerRoleId": "opsLead", "ownerName": "營運主管"}),
+        ("actions", {"title": "檢視單位費用", "requiresApproval": False}),
+        ("field-report", {"summary": "已調整耗材與排程", "checklistStatus": "complete"}),
+        (
+            "outcome",
+            {
+                "outcome": "effective",
+                "impactSummary": "單位費用回到基準區間",
+                "evidenceSummary": "t2 模擬事件驗證恢復綠燈",
+                "closeIssue": True,
+            },
+        ),
+    ):
+        svc.transition_issue(
+            issue_id=cost_issue_id,
+            action_type=action,
+            payload=payload,
+            correlation_id=f"corr-w28-{action}",
+        )
+    assert svc.get_issue(cost_issue_id)["status"] == "closed"
+
+    cost_recovered, _ = evaluate_unit_cost_events(
+        tenant_id=TENANT_ID,
+        store_id="store-4d",
+        events=[UnitCostEvent("uc-2", TENANT_ID, "store-4d", closed_t2, 1000.0, 100.0, 10.0, ("sim-uc-2",))],
+        as_of=t2,
+        policy_repository=policy_repo,
+    )
+    rev_unknown = _alert(
+        "rev-unknown-t2",
+        "store-4d",
+        "unknown",
+        alert_reason_code="missing_data",
+        opened_at=t2,
+        evidence_json={
+            "target_metric": "revenue",
+            "operational_dimension": "revenue",
+            "light_dimension": "demand",
+            "observation_status": "unknown",
+            "unknown_reason": "missing_data",
+        },
+    )
+    # The StoreOps outcome is the one formal close: the source alert is not
+    # closed separately and stays in its own workflow status.
+    assert alerts["store-4d"][1]["status"] == "open"
+    alerts["store-4d"].extend([cost_recovered.to_dict(), rev_unknown])
+    remat = _materialize(document_store, stores=stores, alerts=alerts)
+    assert remat.status == "written"
+
+    after = document_store.state()
+    after_store = after["stores"][0]
+    assert after_store["lights"]["margin"] == "green"
+    assert after_store["lights"]["demand"] is None
+    assert after_store["healthAvailability"]["lights"]["demand"]["reasonCode"] == "MISSING_DATA"
+    after_issues = {issue["id"]: issue for issue in after["issues"]}
+    assert after_issues[cost_issue_id]["status"] == "closed"
+
+    # Task center read-back: the closed issue is the alert's single owner.
+    # The still-open cost alert is not projected as a second, open work item,
+    # and replaying the same materialization keeps exactly that one task.
+    from modules.opsboard.application.operator_live_repository import OperatorSectionAvailability
+    from modules.opsboard.application.operator_tasks import build_task_center_records
+
+    def owner_tasks(state: dict[str, Any]) -> list[dict[str, Any]]:
+        records = build_task_center_records({
+            "interventions": [], "candidates": [], "listings": [], "ingestion_runs": [],
+            "sitescore_decisions": [], "forecast_alerts": alerts["store-4d"],
+            "store_ops_issues": state["issues"],
+            "sections": {name: OperatorSectionAvailability("available", f"actual.{name}", 1) for name in (
+                "interventions", "forecastAlerts", "candidates", "listings", "ingestionRuns",
+                "storeOpsIssues", "siteScoreDecisions")},
+        })["records"]
+        return [row for row in records
+                if row["taskId"] in {f"forecastops.alert:{cost_alert.alert_id}", f"storeops.issue:{cost_issue_id}"}]
+
+    first = owner_tasks(after)
+    assert [(row["taskId"], row["completed"]) for row in first] == [(f"storeops.issue:{cost_issue_id}", True)]
+    replay = _materialize(document_store, stores=stores, alerts=alerts)
+    assert replay.status in {"written", "unchanged"}
+    replayed = document_store.state()
+    assert {issue["id"]: issue["status"] for issue in replayed["issues"]}[cost_issue_id] == "closed"
+    assert owner_tasks(replayed) == first
+    assert set(after_issues) == {cost_issue_id, f"ISS-FC-{cs_alert.alert_id}"}
+
+
+def test_same_store_cost_and_downtime_issues_stay_in_their_own_light_and_count_once(
+    document_store: LivePostgresDocumentStore,
+) -> None:
+    """Repro 3: one store triggers unit cost and equipment downtime together.
+
+    The margin light lists only the cost issue and the operations light only
+    the downtime issue; a store-wide issue with no dimension is neither mixed
+    into a light filter nor counted once per light.
+    """
+    from modules.forecastops.domain.forecasting import (
+        EquipmentDowntimeEvent,
+        UnitCostEvent,
+        default_forecast_alert_policy,
+        evaluate_equipment_downtime_events,
+        evaluate_unit_cost_events,
+    )
+    from shared.governance import InMemoryDecisionPolicyRepository
+
+    policy_repo = InMemoryDecisionPolicyRepository([default_forecast_alert_policy(TENANT_ID)])
+    as_of = datetime(2026, 10, 15, 8, 0, tzinfo=UTC)
+    closed_day = (as_of - timedelta(days=1)).date()
+    store_id = "store-cost-eq"
+    cost_alert, _ = evaluate_unit_cost_events(
+        tenant_id=TENANT_ID, store_id=store_id,
+        events=[UnitCostEvent("uc-ce", TENANT_ID, store_id, closed_day, 1500.0, 100.0, 10.0, ("sim-uc-ce",))],
+        as_of=as_of, policy_repository=policy_repo,
+    )
+    downtime_alert, _ = evaluate_equipment_downtime_events(
+        tenant_id=TENANT_ID, store_id=store_id,
+        events=[EquipmentDowntimeEvent(
+            "eq-ce", TENANT_ID, store_id, closed_day, "M-1", 250.0, 1000.0,
+            fault_code="E-502", source_snapshot_ids=("sim-eq-ce",),
+        )],
+        as_of=as_of, policy_repository=policy_repo,
+    )
+    assert cost_alert.alert_level.value == downtime_alert.alert_level.value == "red"
+    result = _materialize(
+        document_store,
+        stores=[_store(store_id, "成本停機同店")],
+        alerts={store_id: [cost_alert.to_dict(), downtime_alert.to_dict()]},
+    )
+    assert result.status == "written"
+    cost_issue_id = f"ISS-FC-{cost_alert.alert_id}"
+    downtime_issue_id = f"ISS-FC-{downtime_alert.alert_id}"
+
+    # A store-wide case (no dimension) recorded on the same store.
+    store_wide_id = "ISS-STORE-WIDE-CE"
+
+    def add_store_wide(state: dict[str, Any]) -> None:
+        template = next(issue for issue in state["issues"] if issue["id"] == cost_issue_id)
+        issue = copy.deepcopy(template)
+        issue.update(id=store_wide_id, title="整店多訊號案件", source="multiSignal", evidenceIds=[])
+        issue.pop("sourceRef", None)
+        state["issues"].append(issue)
+
+    DurableStoreOpsRepository(document_store).for_tenant(TENANT_ID).update_state(add_store_wide)
+
+    svc = _service(document_store)
+    snapshot = svc.snapshot()
+    assert {issue["id"] for issue in snapshot["issues"]} == {
+        cost_issue_id, downtime_issue_id, store_wide_id,
+    }
+    store = next(row for row in snapshot["stores"] if row["id"] == store_id)
+    assert store["lights"]["margin"] == "red"
+    assert store["lights"]["operations"] == "red"
+
+    margin = svc.snapshot(light="margin", light_status="red")
+    assert [issue["id"] for issue in margin["issues"]] == [cost_issue_id]
+    operations = svc.snapshot(light="operations", light_status="red")
+    assert [issue["id"] for issue in operations["issues"]] == [downtime_issue_id]
+
+    summary = {row["dimension"]: row for row in snapshot["fourLightSummary"]}
+    assert summary["margin"]["issueCounts"]["red"] == 1
+    assert summary["operations"]["issueCounts"]["red"] == 1
+    assert sum(sum(row["issueCounts"].values()) for row in summary.values()) == 2
