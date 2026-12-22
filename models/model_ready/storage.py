@@ -575,6 +575,17 @@ class GcsArtifactStore:
     ) -> list[ArtifactRecord]:
         return [record for record in self.list_artifacts(model_name) if record.version == version]
 
+    def restore_artifact(self, artifact_id: str, record: ArtifactRecord | None) -> None:
+        if record is None:
+            self._records.pop(artifact_id, None)
+            return
+        if (
+            record.artifact_id != artifact_id
+            or not self.verify_uri(record.uri, record.content_digest)
+        ):
+            raise ValueError(f"artifact {artifact_id!r} cannot be restored to {record.uri!r}")
+        self._records[artifact_id] = record
+
     def verify(self, artifact_id: str) -> bool:
         record = self.get_artifact(artifact_id)
         if record is None:

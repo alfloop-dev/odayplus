@@ -15,6 +15,7 @@ import pytest
 
 from infra.mlflow.runtime import MlflowServerSettings, MlflowServerSettingsError
 from models.shared_ml import (
+    ArtifactStore,
     MetricThreshold,
     ModelAlias,
     ModelCardApproval,
@@ -30,6 +31,7 @@ from modules.learninghub import (
     LearningHubConflictError,
     LearningHubError,
     LearningHubService,
+    MlflowRegistryAdapter,
     ReleaseSagaState,
     ReleaseType,
 )
@@ -863,6 +865,147 @@ def test_gcs_artifact_store_is_content_addressed_and_verifies_bytes() -> None:
     assert store.verify(first.artifact_id)
     assert store.verify_uri(first.uri, first.content_digest)
     assert store.open_artifact(first.artifact_id) == b"actual-trained-model"
+
+
+def test_gcs_artifact_store_restore_artifact_reverts_slots_without_deleting_blobs() -> None:
+    transport = FakeGcsTransport()
+    store = GcsArtifactStore("gs://oday-model-artifacts/production", transport)
+    assert isinstance(store, ArtifactStore)
+
+    first = store.put_artifact(
+        model_name="forecast_revenue_interval",
+        version="2026.07.24.1",
+        kind="model_card",
+        data=b'{"intended_use":"original"}',
+        content_type="application/json",
+    )
+    first_created_at = first.created_at
+    second = store.put_artifact(
+        model_name="forecast_revenue_interval",
+        version="2026.07.24.1",
+        kind="model_card",
+        data=b'{"intended_use":"replacement"}',
+        content_type="application/json",
+    )
+    extra = store.put_artifact(
+        model_name="forecast_revenue_interval",
+        version="2026.07.24.1",
+        kind="other",
+        data=b"extra-slot-bytes",
+    )
+    assert second.uri != first.uri
+    blobs_before = dict(transport.objects)
+    assert len(blobs_before) == 3
+
+    store.restore_artifact(first.artifact_id, first)
+    store.restore_artifact(extra.artifact_id, None)
+
+    restored = store.get_artifact(first.artifact_id)
+    assert restored == first
+    assert restored is not None and restored.created_at == first_created_at
+    assert store.open_artifact(first.artifact_id) == b'{"intended_use":"original"}'
+    assert store.verify(first.artifact_id)
+    assert store.get_artifact(extra.artifact_id) is None
+    assert set(transport.objects) == set(blobs_before)
+
+    with pytest.raises(ValueError, match="cannot be restored"):
+        store.restore_artifact(first.artifact_id, replace(first, artifact_id="wrong/id/model_card"))
+    assert store.get_artifact(first.artifact_id) == first
+
+    outside_prefix = replace(first, uri="gs://other-bucket/production/models/missing")
+    with pytest.raises(ValueError, match="cannot be restored"):
+        store.restore_artifact(first.artifact_id, outside_prefix)
+    assert store.get_artifact(first.artifact_id) == first
+
+    # Put a distinct current slot so failed restores prove the slot is untouched.
+    overwritten = store.put_artifact(
+        model_name="forecast_revenue_interval",
+        version="2026.07.24.1",
+        kind="model_card",
+        data=b'{"intended_use":"replacement"}',
+        content_type="application/json",
+    )
+    corrupted_key = ("oday-model-artifacts", first.uri.removeprefix("gs://oday-model-artifacts/"))
+    corrupted_bytes, corrupted_obj = transport.objects[corrupted_key]
+    transport.objects[corrupted_key] = (b"tampered-bytes", corrupted_obj)
+    with pytest.raises(ValueError, match="cannot be restored"):
+        store.restore_artifact(first.artifact_id, first)
+    assert store.get_artifact(first.artifact_id) == overwritten
+
+    transport.objects.pop(corrupted_key)
+    with pytest.raises(ValueError, match="cannot be restored"):
+        store.restore_artifact(first.artifact_id, first)
+    assert store.get_artifact(first.artifact_id) == overwritten
+
+    transport.objects[corrupted_key] = (corrupted_bytes, corrupted_obj)
+    store.restore_artifact(first.artifact_id, first)
+    assert store.get_artifact(first.artifact_id) == first
+
+
+@pytest.mark.parametrize("scenario", ["same-process-existing-slot", "fresh-process-no-slot"])
+def test_gcs_artifact_store_registration_failure_restores_or_clears_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    transport = FakeGcsTransport()
+    initial_store = GcsArtifactStore("gs://oday-model-artifacts/production", transport)
+    repository = InMemoryLearningHubRepository()
+    registry = MlflowRegistryAdapter(repository)
+    initial_service = LearningHubService(
+        repository=repository,
+        registry=registry,
+        artifact_store=initial_store,
+    )
+    registered = prepare_candidate(initial_service, "1.0.0")
+    slot_id = f"{registered.model_name}/1.0.0/model_card"
+    initial_slot = initial_store.get_artifact(slot_id)
+    assert initial_slot is not None
+    card_before = repository.get_model_card(registered.model_name, "1.0.0")
+    assert card_before is not None
+    validation = repository.get_validation_run(card_before.validation_run_id)
+    assert validation is not None
+    blobs_before = set(transport.objects)
+
+    if scenario == "same-process-existing-slot":
+        store = initial_store
+        service = initial_service
+        expected_slot = initial_slot
+    else:
+        store = GcsArtifactStore("gs://oday-model-artifacts/production", transport)
+        service = LearningHubService(
+            repository=repository,
+            registry=registry,
+            artifact_store=store,
+        )
+        assert store.get_artifact(slot_id) is None
+        expected_slot = None
+
+    transition = registry._transition_mlflow_stage
+
+    def fail_once(*args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(registry, "_transition_mlflow_stage", transition)
+        raise RuntimeError("mlflow stage transition failed")
+
+    monkeypatch.setattr(registry, "_transition_mlflow_stage", fail_once)
+
+    with pytest.raises(RuntimeError, match="mlflow stage transition failed"):
+        service.register_model_version(
+            model_version=registered,
+            model_card=replace(card_before, intended_use="rejected intended use"),
+            validation_run=validation,
+        )
+
+    actual_slot = store.get_artifact(slot_id)
+    assert actual_slot == expected_slot
+    if expected_slot is not None:
+        assert actual_slot is not None
+        assert actual_slot.created_at == initial_slot.created_at
+        payload = store.open_artifact(slot_id)
+        assert payload is not None
+        assert json.loads(payload)["intended_use"] == card_before.intended_use
+    assert repository.get_model_card(registered.model_name, "1.0.0") == card_before
+    assert blobs_before.issubset(set(transport.objects))
+    assert len(transport.objects) > len(blobs_before)
 
 
 def test_model_ready_inventory_reports_missing_realized_labels() -> None:
