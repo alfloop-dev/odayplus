@@ -1,0 +1,100 @@
+name: seed-dev-store-opening
+
+# Dev only: backfill SIMULATED opening dates for the synthetic merchant's stores
+# through the official StoreOpeningBackfillEngine, so the SiteScore/HeatZone
+# training views (which require core.stores.opened_on) can be inventoried and
+# trained on simulated history (owner decision 2026-12-01,
+# ODP-PRODUCTION-MODEL-REGISTRY-001). Push previews roll back. A manual
+# dispatch selects apply for the same Dev merchant.
+on:
+  push:
+    branches: [seed-dev-data-backfill]
+    paths:
+      - .github/workflows/seed-dev-store-opening.yml
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preview or apply the simulated store opening snapshot in Dev
+        type: choice
+        required: true
+        default: dry-run
+        options: [dry-run, apply]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  opening:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: dev
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      CLOUD_SQL_INSTANCE: ${{ vars.GCP_CLOUD_SQL_INSTANCE }}
+      DB_URL_SECRET: ${{ vars.ODAY_DATABASE_URL_SECRET }}
+      ODP_DATA_MONGO_URI: ${{ secrets.ODP_DATA_MONGO_URI }}
+      # A new content-addressed snapshot must be visible to the engine during
+      # validation. register-dry-run includes that registration in the rollback.
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'apply' && 'apply' || 'register-dry-run' }}
+      EXPECTED_STORE_COUNT: '360'
+      MERCHANT_SOURCE_ID: ODP-DEMO-SITESCORE-001
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Load the store opening engine from protected dev
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin refs/heads/dev
+          engine_commit=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          git checkout "$engine_commit" -- apps/data_platform/store_opening.py
+          echo "Store opening engine commit: $engine_commit"
+
+      - name: Authenticate to GCP (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install project env (root deps) + Mongo deps
+        env:
+          UV_PYTHON: '3.12'
+        run: |
+          set -euo pipefail
+          pip install uv
+          uv sync --frozen
+          uv pip install 'pymongo>=4.10,<5' dnspython
+
+      - name: Start Cloud SQL Auth Proxy
+        run: |
+          set -euo pipefail
+          curl -sSL -o cloud-sql-proxy \
+            https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/v2.14.1/cloud-sql-proxy.linux.amd64
+          chmod +x cloud-sql-proxy
+          ./cloud-sql-proxy --port 5432 "${CLOUD_SQL_INSTANCE}" &
+          echo "proxy_pid=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/5432) >/dev/null 2>&1; then
+              echo "Cloud SQL proxy is up"; break
+            fi
+            sleep 1
+          done
+
+      - name: Backfill simulated store opening dates
+        run: |
+          set -euo pipefail
+          RAW_DB_URL="$(gcloud secrets versions access latest \
+            --secret="${DB_URL_SECRET%%:*}" --project="${GCP_PROJECT}")"
+          echo "::add-mask::${RAW_DB_URL}"
+          export RAW_DB_URL
+          PYTHONPATH="${GITHUB_WORKSPACE}" UV_PYTHON=3.12 \
+            uv run --frozen python .github/scripts/seed_dev_store_opening_driver.py

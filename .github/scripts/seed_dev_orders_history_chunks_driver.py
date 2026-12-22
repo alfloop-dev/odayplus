@@ -60,13 +60,6 @@ def main() -> int:
         ODP_DATA_CLOUD_SQL_CONNECTOR_EVIDENCE="cloud-sql-auth-proxy-sidecar",
     )
 
-    import psycopg
-    import pymongo
-    from pymongo import UpdateOne
-
-    from apps.data_platform.contracts import SourceKind
-    from product_ops.data_platform.backfill import main as backfill_main
-    from product_ops.data_platform.seed_sample_mongo import coerce_dates
     from product_ops.data_platform.synthetic_source import (
         SyntheticConfig,
         SyntheticDataset,
@@ -81,6 +74,32 @@ def main() -> int:
             as_of=_midnight(gen_as_of), order_history_days=(gen_as_of - start).days
         )
     )
+    return load_order_chunks(dsn, target, dataset, start, end, chunk_days)
+
+
+def load_order_chunks(
+    dsn,
+    target,
+    dataset,
+    start: date,
+    end: date,
+    chunk_days: int,
+    allow_partial: bool = False,
+    partition_days: int | None = None,
+) -> int:
+    """Upsert ``dataset`` orders in [start, end) to Atlas, then load them through
+    consecutive real backfill runs of ``chunk_days``. Shared by the SiteScore
+    simulated-tenant seeding driver. ``allow_partial`` re-reads a partially
+    loaded chunk; only safe with data-plane code whose reconcile counts replayed
+    snapshots (dev after #1871)."""
+    import psycopg
+    import pymongo
+    from pymongo import UpdateOne
+
+    from apps.data_platform.contracts import SourceKind
+    from product_ops.data_platform.backfill import main as backfill_main
+    from product_ops.data_platform.seed_sample_mongo import coerce_dates
+
     docs = [
         coerce_dates(SourceKind.ORDERS, d)
         for d in dataset.documents(SourceKind.ORDERS)
@@ -132,19 +151,25 @@ def main() -> int:
             print(f"CHUNK {chunk}..{hi} already loaded ({have}); skip", flush=True)
             chunk = hi
             continue
-        if have != 0:
+        if have != 0 and not allow_partial:
             print(
                 f"RESULT: FAILED (chunk {chunk}..{hi} partially loaded: {have}/{expected})",
                 flush=True,
             )
             return 1
+        eff_partition = partition_days if partition_days is not None else (hi - chunk).days
+        max_parts = (
+            max(1, ((hi - chunk).days + eff_partition - 1) // eff_partition)
+            if partition_days is not None
+            else 1
+        )
         rc = backfill_main(
             [
                 "--kind", "orders",
                 "--start", _iso(chunk),
                 "--end", _iso(hi),
-                "--partition-days", str((hi - chunk).days),
-                "--max-partitions", "1",
+                "--partition-days", str(eff_partition),
+                "--max-partitions", str(max_parts),
             ]
         )
         got = dev_count(chunk, hi)

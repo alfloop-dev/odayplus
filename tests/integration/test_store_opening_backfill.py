@@ -467,9 +467,9 @@ def test_cli_runner_and_connector_facade(tmp_path: Path, monkeypatch: pytest.Mon
 # -----------------------------------------------------------------------------
 # PostgreSQL Real Schema Integration Tests
 # -----------------------------------------------------------------------------
-@pytest.mark.requires_live_env
-def test_postgresql_store_opening_backfill_and_lineage(intake_blank_db):
-    """Apply production DDL on disposable PG16 and prove authority/replay/conflict."""
+@pytest.fixture
+def opening_db(intake_blank_db):
+    """Install the production opening schema in disposable PostgreSQL."""
     migration_root = Path("infra/db/migrations")
     with intake_blank_db.connect(autocommit=True) as conn:
         canonical_ddl = (
@@ -519,6 +519,13 @@ def test_postgresql_store_opening_backfill_and_lineage(intake_blank_db):
                 (migration_root / "000010_store_opening_authority_lineage.sql").read_text()
             )
 
+    return intake_blank_db
+
+
+@pytest.mark.requires_live_env
+def test_postgresql_store_opening_backfill_and_lineage(opening_db):
+    """Prove authority, replay, and conflict on the production schema."""
+    with opening_db.connect(autocommit=True) as conn:
         cur = conn.cursor()
         tenant_id = uuid.uuid4()
         brand_id = uuid.uuid4()
@@ -711,7 +718,7 @@ def test_postgresql_store_opening_backfill_and_lineage(intake_blank_db):
                 "store_id": str(concurrent_store_id),
                 "opened_on": concurrent_dates[writer_index],
             }
-            with intake_blank_db.connect(autocommit=False) as writer_conn:
+            with opening_db.connect(autocommit=False) as writer_conn:
                 writer_engine = StoreOpeningBackfillEngine(
                     db_conn=writer_conn,
                     schema="data_plane",
@@ -771,3 +778,164 @@ def test_postgresql_store_opening_backfill_and_lineage(intake_blank_db):
         assert authority_rows[0][0] == winner_snapshot
         assert authority_rows[0][1] == winner_date
         assert canonical_rows[0][1] == authority_rows[0][2]
+
+
+@pytest.mark.requires_live_env
+def test_seed_opening_snapshot_is_immutable_across_expansion(opening_db, monkeypatch):
+    """Exercise the seed workflow entry point and its real database adapter."""
+    import runpy
+    import sys
+    from types import SimpleNamespace
+
+    from apps.data_platform.identifiers import store_id_for_place, tenant_id_for_merchant
+
+    main = runpy.run_path(".github/scripts/seed_dev_store_opening_driver.py")["main"]
+    merchant = "ODP-DEMO-SITESCORE-001"
+    places = [{"_id": f"{merchant}-001", "createdAt": "2026-03-10T00:00:00Z"}]
+
+    def find(query, projection):
+        assert query == {"merchantId": merchant}
+        assert projection == {"_id": 1, "createdAt": 1}
+        return list(places)
+
+    atlas = {"fongniao_prod": {"place": SimpleNamespace(find=find)}}
+    monkeypatch.setitem(sys.modules, "pymongo", SimpleNamespace(MongoClient=lambda *a, **kw: atlas))
+    monkeypatch.setitem(main.__globals__, "_proxy_dsn", lambda raw: opening_db.url())
+    monkeypatch.setenv("MERCHANT_SOURCE_ID", merchant)
+    monkeypatch.setenv("GCP_PROJECT", "odayplus-runtime-20260825")
+    monkeypatch.setenv("CLOUD_SQL_INSTANCE", "odayplus-runtime-20260825:asia-east1:simulated")
+    monkeypatch.setenv("RAW_DB_URL", "SIMULATED")
+    monkeypatch.setenv("ODP_DATA_MONGO_URI", "SIMULATED")
+    tenant = tenant_id_for_merchant(merchant)
+    brand = uuid.uuid4()
+    with opening_db.connect() as conn:
+        conn.execute("INSERT INTO core.tenants (tenant_id, tenant_name) VALUES (%s, 'Seed')", (tenant,))
+        conn.execute(
+            "INSERT INTO core.brands (tenant_id, brand_id, brand_code, brand_name) "
+            "VALUES (%s, %s, 'seed', 'Seed')", (tenant, brand),
+        )
+
+        def add_store(place):
+            conn.execute(
+                "INSERT INTO core.stores (store_id, tenant_id, brand_id, store_name) "
+                "VALUES (%s, %s, %s, 'Seed')", (store_id_for_place(place["_id"]), tenant, brand),
+            )
+
+        def snapshots():
+            return dict(conn.execute("SELECT source_snapshot_id, content_sha256 FROM intake.source_snapshots"))
+
+        add_store(places[0])
+        monkeypatch.setenv("EXPECTED_STORE_COUNT", "2")
+        monkeypatch.setenv("MODE", "register-dry-run")
+        with pytest.raises(ValueError, match="expected 2 simulated stores, found 1"):
+            main()
+        monkeypatch.setenv("EXPECTED_STORE_COUNT", "1")
+        assert main() == 0
+        assert not snapshots()
+        assert conn.execute("SELECT count(*) FROM intake.intakes").fetchone() == (0,)
+        assert conn.execute("SELECT opened_on FROM core.stores").fetchone() == (None,)
+
+        monkeypatch.setenv("MODE", "apply")
+        assert main() == 0
+        initial = snapshots()
+        assert len(initial) == 1
+
+        monkeypatch.setenv("EXPECTED_STORE_COUNT", "2")
+        places.append({"_id": f"{merchant}-002", "createdAt": "2026-07-15T00:00:00Z"})
+        with pytest.raises(ValueError, match="canonical tenant stores differ"):
+            main()
+        assert snapshots() == initial
+        add_store(places[1])
+        assert main() == 0
+        expanded = snapshots()
+        assert len(expanded) == len(set(expanded.values())) == 2
+        assert initial.items() <= expanded.items()
+        assert conn.execute(
+            "SELECT count(*) FROM intake.store_opening_authority_lineage WHERE source_snapshot_id = %s",
+            (next(iter(initial)),),
+        ).fetchone() == (1,)
+
+        places.reverse()
+        assert main() == 0
+        monkeypatch.setenv("MODE", "dry-run")
+        assert main() == 0
+        assert snapshots() == expanded
+        assert conn.execute("SELECT count(*) FROM intake.store_opening_authority_lineage").fetchone() == (3,)
+        assert conn.execute("SELECT opened_on FROM core.stores ORDER BY opened_on").fetchall() == [
+            (date(2026, 3, 10),), (date(2026, 7, 15),),
+        ]
+
+        monkeypatch.setenv("MODE", "apply")
+        places[0]["createdAt"] = "2026-09-09T00:00:00Z"
+        with pytest.raises(UnauthoritativeStoreOpeningError, match="Conflicting authoritative opened_on"):
+            main()
+        assert snapshots() == expanded
+        places[0]["createdAt"] = "2026-07-15T00:00:00Z"
+        conn.execute(
+            "UPDATE intake.source_snapshots SET content_sha256 = %s WHERE source_snapshot_id = %s",
+            ("a" * 64, next(iter(expanded.keys() - initial.keys()))),
+        )
+        with pytest.raises(ValueError, match="differs from the source records"):
+            main()
+
+        # Existing v1 lineage without its deterministic run must not be
+        # mistaken for a fresh installation.
+        legacy_id = uuid.uuid5(uuid.NAMESPACE_URL, f"odayplus/simulated-store-opening/{merchant}/v1")
+        conn.execute(
+            """INSERT INTO data_plane.canonical_lineage
+               SELECT %s, source_kind, source_id, content_sha256, run_id, tenant_id,
+                      canonical_table, canonical_id, projected_at
+               FROM data_plane.canonical_lineage LIMIT 1""", (legacy_id,),
+        )
+        with pytest.raises(ValueError, match="no matching ingestion run"):
+            main()
+
+
+@pytest.mark.parametrize("case", ["exact", "different_order", "missing_store", "no_update_privilege"])
+def test_seed_legacy_preview_requires_original_bytes_membership_and_privilege(case):
+    import hashlib
+    import runpy
+    from unittest.mock import Mock
+
+    from apps.data_platform.identifiers import tenant_id_for_merchant
+    from apps.data_platform.store_opening import STORE_OPENING_RUN_NAMESPACE
+
+    preview = runpy.run_path(".github/scripts/seed_dev_store_opening_driver.py")["_preview_pending_opening_run"]
+    merchant = "ODP-DEMO-SITESCORE-001"
+    tenant = tenant_id_for_merchant(merchant)
+    snapshot = uuid.uuid5(uuid.NAMESPACE_URL, f"odayplus/simulated-store-opening/{merchant}/v1")
+    run = uuid.uuid5(STORE_OPENING_RUN_NAMESPACE, f"{tenant}:{snapshot}")
+    source = [
+        {"store_id": str(uuid.UUID(int=n)), "opened_on": "2026-03-10", "tenant_id": str(tenant)}
+        for n in range(1, 361)
+    ]
+    original = [dict(row, snapshot_id=str(snapshot)) for row in source[:280]]
+    payload = json.dumps(original, sort_keys=True).encode()
+    run_row = Mock()
+    run_row.fetchone.return_value = ("fongniao_prod", "store_opening_authority", str(tenant), "SUCCEEDED", None)
+    members = [(row["store_id"],) for row in original]
+    binding = Mock()
+    binding.fetchone.return_value = (
+        f"simulated://seed-dev-data/store-opening/{merchant}/v1", hashlib.sha256(payload).hexdigest(), len(payload)
+    )
+    privilege = Mock()
+    privilege.fetchone.return_value = (case != "no_update_privilege",)
+    conn, engine = Mock(), Mock()
+    conn.execute.side_effect = [run_row, members, binding, privilege]
+    if case == "different_order":
+        source.reverse()
+        with pytest.raises(ValueError, match="registered snapshot bytes"):
+            preview(conn, engine, merchant, tenant, source)
+    elif case == "missing_store":
+        with pytest.raises(ValueError, match="incomplete legacy"):
+            preview(conn, engine, merchant, tenant, source[1:])
+    elif case == "no_update_privilege":
+        with pytest.raises(PermissionError, match="cannot complete"):
+            preview(conn, engine, merchant, tenant, source)
+    else:
+        run_id, batch = preview(conn, engine, merchant, tenant, source)
+        assert run_id == run
+        assert batch["records"] == original
+        engine.run_backfill.assert_called_once_with(**batch, dry_run=True)
+        return
+    engine.run_backfill.assert_not_called()
