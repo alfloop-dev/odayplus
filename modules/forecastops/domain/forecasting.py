@@ -705,6 +705,313 @@ class ForecastInput:
         )
 
 
+# Turning-point semantics (W31). The legacy ``turning_point_probability`` was a
+# heuristic -- ``bounded(abs(delta_ratio) * 0.8)`` over the input history,
+# computed before and independently of the forecast engine -- yet named like a
+# calibrated probability. It is now two separate outputs that each state what
+# they are: an uncalibrated heuristic index and a calibrated probability. A
+# value that was not observed is ``None`` with a reason, never ``0.0``.
+TURNING_POINT_HEURISTIC_INDEX = "heuristic_index"
+TURNING_POINT_CALIBRATED_PROBABILITY = "calibrated_probability"
+TURNING_POINT_CALIBRATED = "calibrated"
+TURNING_POINT_UNCALIBRATED = "uncalibrated"
+TURNING_POINT_EVENT_ID = "revenue_trajectory_reversal"
+TURNING_POINT_EVENT_VERSION = "revenue-trajectory-reversal-v1"
+TURNING_POINT_MIN_CHANGE_RATIO = 0.10
+TURNING_POINT_HEURISTIC_METHOD = "bounded(abs((latest - first) / max(first, 1.0)) * 0.8)"
+TURNING_POINT_AS_OF_SOURCE = "prediction_origin_time"
+TURNING_POINT_NO_OBSERVATIONS = "no_revenue_observations"
+TURNING_POINT_INSUFFICIENT_HISTORY = "insufficient_history_for_change"
+TURNING_POINT_NOT_APPLICABLE = "not_applicable_to_observed_window_output"
+TURNING_POINT_NO_CALIBRATED_MODEL = "no_calibrated_turning_point_model"
+TURNING_POINT_LEGACY_UNRECORDED = "legacy_output_without_turning_point_semantics"
+TURNING_POINT_HEURISTIC_LIMITATIONS = (
+    "heuristic index; not fitted or calibrated against matured event labels",
+    "no reliability evidence; must not be read as a probability",
+    "computed from input revenue history only; independent of the forecast engine",
+)
+TURNING_POINT_CALIBRATION_EVIDENCE_KEYS = (
+    "calibration_dataset_id",
+    "calibration_method",
+    "reliability_metric",
+    "reliability_value",
+    "label_matured_through",
+)
+
+
+def _matured_by(value: Any, as_of: datetime) -> bool:
+    """``value`` is a recorded, timezone-aware label maturity time at or before ``as_of``."""
+
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return False
+    return isinstance(value, datetime) and value.utcoffset() is not None and value <= as_of
+
+
+def turning_point_event_definition(horizon_days: int) -> dict[str, Any]:
+    """The event a turning-point output refers to, for one forecast horizon."""
+
+    return {
+        "event_id": TURNING_POINT_EVENT_ID,
+        "event_version": TURNING_POINT_EVENT_VERSION,
+        "target_metric": OperationalDimension.REVENUE.value,
+        "horizon_days": horizon_days,
+        "direction": "against_current_trajectory",
+        "min_change_ratio": TURNING_POINT_MIN_CHANGE_RATIO,
+        "description": (
+            "mean daily revenue over [prediction_origin_time, prediction_origin_time + "
+            "horizon_days) moves against the trajectory class at origin by at least "
+            "min_change_ratio of the trailing 7-day mean daily revenue"
+        ),
+    }
+
+
+@dataclass(frozen=True)
+class ForecastOutputBinding:
+    """The one output version that probabilities, bands, engine, model and data share."""
+
+    forecast_output_id: str
+    prediction_run_id: str
+    target_metric: str
+    horizon_days: int
+    engine_name: str
+    model_name: str
+    model_version: str
+    feature_version: str
+    training_dataset_snapshot_id: str | None
+    input_dataset_fingerprint: str
+    prediction_origin_time: datetime
+
+    @classmethod
+    def for_output(
+        cls,
+        *,
+        forecast_output_id: str,
+        prediction_run_id: str,
+        target_metric: str,
+        horizon_days: int,
+        engine_name: str,
+        model_name: str,
+        model_version: str,
+        feature_version: str,
+        model_metadata: Mapping[str, Any],
+        source_snapshot_ids: Iterable[str],
+        prediction_origin_time: datetime,
+    ) -> ForecastOutputBinding:
+        training_dataset = model_metadata.get("dataset_snapshot_id")
+        return cls(
+            forecast_output_id=forecast_output_id,
+            prediction_run_id=prediction_run_id,
+            target_metric=target_metric,
+            horizon_days=horizon_days,
+            engine_name=engine_name,
+            model_name=model_name,
+            model_version=model_version,
+            feature_version=feature_version,
+            training_dataset_snapshot_id=(
+                training_dataset if isinstance(training_dataset, str) and training_dataset else None
+            ),
+            input_dataset_fingerprint=_stable_id(
+                "forecast-input-dataset", *sorted(set(source_snapshot_ids))
+            ),
+            prediction_origin_time=_utc_datetime(prediction_origin_time),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "forecast_output_id": self.forecast_output_id,
+            "prediction_run_id": self.prediction_run_id,
+            "target_metric": self.target_metric,
+            "horizon_days": self.horizon_days,
+            "engine_name": self.engine_name,
+            "model_name": self.model_name,
+            "model_version": self.model_version,
+            "feature_version": self.feature_version,
+            "training_dataset_snapshot_id": self.training_dataset_snapshot_id,
+            "input_dataset_fingerprint": self.input_dataset_fingerprint,
+            "prediction_origin_time": self.prediction_origin_time.isoformat(),
+        }
+
+
+@dataclass(frozen=True)
+class TurningPointOutput:
+    """One turning-point output that states its own kind and calibration.
+
+    ``output_kind`` is either an uncalibrated heuristic index or a calibrated
+    probability; a heuristic can never claim calibration, and a probability
+    without calibration evidence cannot carry a value. ``value is None`` iff
+    ``unobserved_reason`` is set, so "not observed" never reads as zero.
+    """
+
+    output_kind: str
+    value: float | None
+    calibration_status: str
+    unobserved_reason: str | None
+    event_definition: dict[str, Any]
+    label_maturity_window_days: int
+    label_matures_at: datetime
+    denominator: dict[str, Any]
+    calibration_limitations: tuple[str, ...]
+    as_of: datetime
+    as_of_source: str
+    binding: ForecastOutputBinding
+    method: str | None = None
+    calibration_evidence: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.output_kind not in (
+            TURNING_POINT_HEURISTIC_INDEX,
+            TURNING_POINT_CALIBRATED_PROBABILITY,
+        ):
+            raise ForecastOpsError(f"unsupported turning point output kind {self.output_kind!r}")
+        if self.calibration_status not in (TURNING_POINT_CALIBRATED, TURNING_POINT_UNCALIBRATED):
+            raise ForecastOpsError(
+                f"unsupported turning point calibration status {self.calibration_status!r}"
+            )
+        if (self.value is None) == (self.unobserved_reason is None):
+            raise ForecastOpsError(
+                "turning point output needs a value or an unobserved_reason, not both or neither"
+            )
+        if self.value is not None and (
+            type(self.value) not in (int, float)
+            or not math.isfinite(self.value)
+            or not 0.0 <= self.value <= 1.0
+        ):
+            raise ForecastOpsError("turning point value must be a finite number in [0, 1]")
+        if (
+            self.output_kind == TURNING_POINT_HEURISTIC_INDEX
+            and self.calibration_status != TURNING_POINT_UNCALIBRATED
+        ):
+            raise ForecastOpsError("a heuristic turning point index cannot be calibrated")
+        if self.calibration_status == TURNING_POINT_CALIBRATED:
+            evidence = self.calibration_evidence or {}
+            if any(
+                evidence.get(key) in (None, "") for key in TURNING_POINT_CALIBRATION_EVIDENCE_KEYS
+            ) or not (
+                type(self.denominator.get("value")) is int and self.denominator["value"] > 0
+            ):
+                raise ForecastOpsError(
+                    "a calibrated turning point probability requires calibration evidence "
+                    "and a positive matured-label sample count"
+                )
+            if not _matured_by(evidence["label_matured_through"], self.as_of):
+                raise ForecastOpsError(
+                    "a calibrated turning point probability requires calibration labels whose "
+                    "maturity window closed by the prediction origin"
+                )
+        else:
+            if (
+                self.output_kind == TURNING_POINT_CALIBRATED_PROBABILITY
+                and self.value is not None
+            ):
+                raise ForecastOpsError(
+                    "an uncalibrated turning point output cannot be published as a probability"
+                )
+            if not self.calibration_limitations:
+                raise ForecastOpsError(
+                    "an uncalibrated turning point output must state its limitations"
+                )
+        if self.event_definition.get("event_version") != TURNING_POINT_EVENT_VERSION:
+            raise ForecastOpsError("turning point output has no supported event definition")
+        if (
+            self.label_maturity_window_days != self.event_definition.get("horizon_days")
+            or self.label_maturity_window_days != self.binding.horizon_days
+        ):
+            raise ForecastOpsError("turning point label window must equal the forecast horizon")
+        if self.as_of != self.binding.prediction_origin_time:
+            raise ForecastOpsError("turning point as_of must be the bound prediction origin")
+        if self.label_matures_at != self.as_of + timedelta(days=self.label_maturity_window_days):
+            raise ForecastOpsError("turning point label maturity must close the event window")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "output_kind": self.output_kind,
+            "value": self.value,
+            "calibration_status": self.calibration_status,
+            "unobserved_reason": self.unobserved_reason,
+            "method": self.method,
+            "event_definition": dict(self.event_definition),
+            "label_maturity_window_days": self.label_maturity_window_days,
+            "label_matures_at": self.label_matures_at.isoformat(),
+            "denominator": dict(self.denominator),
+            "calibration_limitations": list(self.calibration_limitations),
+            "calibration_evidence": (
+                dict(self.calibration_evidence) if self.calibration_evidence is not None else None
+            ),
+            "as_of": self.as_of.isoformat(),
+            "as_of_source": self.as_of_source,
+            "forecast_output_binding": self.binding.to_dict(),
+        }
+
+
+def build_turning_point_outputs(
+    binding: ForecastOutputBinding,
+    *,
+    observations: Sequence[StoreDayObservation] = (),
+    index_unobserved_reason: str | None = None,
+    calibrated_unobserved_reason: str = TURNING_POINT_NO_CALIBRATED_MODEL,
+) -> tuple[TurningPointOutput, TurningPointOutput]:
+    """The heuristic index and calibrated probability bound to one output.
+
+    No registered ForecastOps engine produces a calibrated turning-point model
+    today, so the calibrated probability is always unobserved with a reason.
+    """
+
+    as_of = binding.prediction_origin_time
+    window = binding.horizon_days
+    common: dict[str, Any] = {
+        "event_definition": turning_point_event_definition(window),
+        "label_maturity_window_days": window,
+        "label_matures_at": as_of + timedelta(days=window),
+        "as_of": as_of,
+        "as_of_source": TURNING_POINT_AS_OF_SOURCE,
+        "binding": binding,
+    }
+    index_value: float | None = None
+    denominator: dict[str, Any] = {
+        "kind": "first_observation_revenue",
+        "value": None,
+        "floor": 1.0,
+        "observation_count": len(observations),
+        "history_start": observations[0].business_date.isoformat() if observations else None,
+        "history_end": observations[-1].business_date.isoformat() if observations else None,
+    }
+    if index_unobserved_reason is None:
+        if not observations:
+            index_unobserved_reason = TURNING_POINT_NO_OBSERVATIONS
+        elif len(observations) < 2:
+            index_unobserved_reason = TURNING_POINT_INSUFFICIENT_HISTORY
+        else:
+            first = float(observations[0].actual_revenue)
+            latest = float(observations[-1].actual_revenue)
+            denominator["value"] = max(first, 1.0)
+            index_value = round(_bounded(abs((latest - first) / max(first, 1.0)) * 0.8), 4)
+    index = TurningPointOutput(
+        output_kind=TURNING_POINT_HEURISTIC_INDEX,
+        value=index_value,
+        calibration_status=TURNING_POINT_UNCALIBRATED,
+        unobserved_reason=None if index_value is not None else index_unobserved_reason,
+        denominator=denominator,
+        calibration_limitations=TURNING_POINT_HEURISTIC_LIMITATIONS,
+        method=TURNING_POINT_HEURISTIC_METHOD,
+        **common,
+    )
+    calibrated = TurningPointOutput(
+        output_kind=TURNING_POINT_CALIBRATED_PROBABILITY,
+        value=None,
+        calibration_status=TURNING_POINT_UNCALIBRATED,
+        unobserved_reason=calibrated_unobserved_reason,
+        denominator={"kind": "matured_label_sample_count", "value": None},
+        calibration_limitations=(
+            "no calibrated turning point model is bound to this engine/model version",
+        ),
+        **common,
+    )
+    return index, calibrated
+
+
 @dataclass(frozen=True)
 class ForecastOutput:
     forecast_output_id: str
@@ -721,7 +1028,8 @@ class ForecastOutput:
     w12: ForecastBand
     w24: ForecastBand
     trajectory_class: str
-    turning_point_probability: float
+    turning_point_index: TurningPointOutput
+    turning_point_calibrated_probability: TurningPointOutput
     sitescore_gap_ratio: float
     actual_revenue: float
     sitescore_baseline_p50: float | None
@@ -744,6 +1052,59 @@ class ForecastOutput:
     metric_value: float | None = None
     data_provenance: str | None = None
     calculation_details: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        binding = self.output_binding
+        for name, kind in (
+            ("turning_point_index", TURNING_POINT_HEURISTIC_INDEX),
+            ("turning_point_calibrated_probability", TURNING_POINT_CALIBRATED_PROBABILITY),
+        ):
+            output = getattr(self, name)
+            if not isinstance(output, TurningPointOutput) or output.output_kind != kind:
+                raise ForecastOpsError(f"{name} must be a {kind} turning point output")
+            if output.binding != binding:
+                raise ForecastOpsError(
+                    f"{name} is bound to a different forecast output version than its "
+                    "bands, engine, model and dataset"
+                )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Reload outputs persisted before the turning-point split.
+
+        Those pickles hold only the heuristic under ``turning_point_probability``
+        with no event, window, denominator or calibration record. The value is
+        dropped, not reinterpreted: both outputs reload as unobserved.
+        """
+
+        restored = dict(state)
+        if "turning_point_index" not in restored:
+            restored.pop("turning_point_probability", None)
+            restored.setdefault("model_metadata", {})
+            self.__dict__.update(restored)
+            index, calibrated = build_turning_point_outputs(
+                self.output_binding,
+                index_unobserved_reason=TURNING_POINT_LEGACY_UNRECORDED,
+                calibrated_unobserved_reason=TURNING_POINT_LEGACY_UNRECORDED,
+            )
+            restored["turning_point_index"] = index
+            restored["turning_point_calibrated_probability"] = calibrated
+        self.__dict__.update(restored)
+
+    @property
+    def output_binding(self) -> ForecastOutputBinding:
+        return ForecastOutputBinding.for_output(
+            forecast_output_id=self.forecast_output_id,
+            prediction_run_id=self.prediction_run_id,
+            target_metric=self.target_metric,
+            horizon_days=self.horizon_days,
+            engine_name=self.engine_name,
+            model_name=self.model_name,
+            model_version=self.model_version,
+            feature_version=self.feature_version,
+            model_metadata=self.model_metadata,
+            source_snapshot_ids=self.source_snapshot_ids,
+            prediction_origin_time=self.prediction_origin_time,
+        )
 
     def with_version(self, *, forecast_version: int, forecast_output_id: str) -> ForecastOutput:
         return ForecastOutput(
@@ -778,7 +1139,11 @@ class ForecastOutput:
             "w24": forecast_bands["w24"],
             "forecast_bands": forecast_bands,
             "trajectory_class": self.trajectory_class,
-            "turning_point_probability": self.turning_point_probability,
+            "turning_point_index": self.turning_point_index.to_dict(),
+            "turning_point_calibrated_probability": (
+                self.turning_point_calibrated_probability.to_dict()
+            ),
+            "output_binding": self.output_binding.to_dict(),
             "sitescore_gap_ratio": self.sitescore_gap_ratio,
             "actual_revenue": self.actual_revenue,
             "sitescore_baseline_p50": self.sitescore_baseline_p50,
@@ -1698,14 +2063,42 @@ def _forecast_one(
         }
         if agg.unknown_reason is not None:
             details["unknown_reason"] = agg.unknown_reason
-        return ForecastOutput(
-            forecast_output_id=forecast_output_identity(
-                prediction_run_id,
-                str(forecast_input.tenant_id),
-                forecast_input.store_id,
-                selected_horizon_weeks,
-                spec.dimension.value,
+        event_output_id = forecast_output_identity(
+            prediction_run_id,
+            str(forecast_input.tenant_id),
+            forecast_input.store_id,
+            selected_horizon_weeks,
+            spec.dimension.value,
+        )
+        event_model_version = f"operational-event-producer-{spec.dimension.value}-v1"
+        event_model_name = f"operational_dimension_{spec.dimension.value}"
+        event_model_metadata = {
+            "value_kind": OBSERVED_WINDOW_VALUE_KIND,
+            "producer_kind": "operational_event_rule",
+            "dimension": spec.dimension.value,
+            "model_trained": False,
+            "data_provenance": agg.provenance,
+            "source_event_count": len(agg.source_event_ids),
+        }
+        event_index, event_calibrated = build_turning_point_outputs(
+            ForecastOutputBinding.for_output(
+                forecast_output_id=event_output_id,
+                prediction_run_id=prediction_run_id,
+                target_metric=spec.dimension.value,
+                horizon_days=forecast_input.horizon_days,
+                engine_name="operational_event_producer",
+                model_name=event_model_name,
+                model_version=event_model_version,
+                feature_version=FORECASTOPS_FEATURE_VERSION,
+                model_metadata=event_model_metadata,
+                source_snapshot_ids=agg.source_snapshot_ids,
+                prediction_origin_time=origin,
             ),
+            index_unobserved_reason=TURNING_POINT_NOT_APPLICABLE,
+            calibrated_unobserved_reason=TURNING_POINT_NOT_APPLICABLE,
+        )
+        return ForecastOutput(
+            forecast_output_id=event_output_id,
             tenant_id=str(forecast_input.tenant_id),
             store_id=forecast_input.store_id,
             prediction_run_id=prediction_run_id,
@@ -1719,26 +2112,20 @@ def _forecast_one(
             w12=bands["w12"],
             w24=bands["w24"],
             trajectory_class="plateau",
-            turning_point_probability=0.0,
+            turning_point_index=event_index,
+            turning_point_calibrated_probability=event_calibrated,
             sitescore_gap_ratio=float(agg.metric_value) if agg.metric_value is not None else 0.0,
             actual_revenue=float(agg.numerator) if agg.numerator is not None else 0.0,
             sitescore_baseline_p50=agg.denominator,
-            model_version=f"operational-event-producer-{spec.dimension.value}-v1",
+            model_version=event_model_version,
             feature_version=FORECASTOPS_FEATURE_VERSION,
             policy_version=FOUR_LIGHT_POLICY_VERSION,
             prediction_origin_time=origin,
             scored_at=scored_at,
             source_snapshot_ids=tuple(agg.source_snapshot_ids),
             engine_name="operational_event_producer",
-            model_name=f"operational_dimension_{spec.dimension.value}",
-            model_metadata={
-                "value_kind": OBSERVED_WINDOW_VALUE_KIND,
-                "producer_kind": "operational_event_rule",
-                "dimension": spec.dimension.value,
-                "model_trained": False,
-                "data_provenance": agg.provenance,
-                "source_event_count": len(agg.source_event_ids),
-            },
+            model_name=event_model_name,
+            model_metadata=event_model_metadata,
             data_staleness_days=agg.staleness_days,
             data_quality_score=agg.data_quality_score,
             observation_count=agg.observation_count,
@@ -1759,7 +2146,6 @@ def _forecast_one(
         source_snapshot_ids: tuple[str, ...] = ()
         p50 = 0.0
         trajectory_class = "plateau"
-        turning_point_probability = 0.0
     else:
         latest = observations[-1]
         actual = latest.actual_revenue
@@ -1785,7 +2171,6 @@ def _forecast_one(
         first = observations[0].actual_revenue
         delta_ratio = (actual - first) / max(first, 1.0)
         trajectory_class = _trajectory_class(delta_ratio)
-        turning_point_probability = round(_bounded(abs(delta_ratio) * 0.8), 4)
 
     if engine is None:
         spread = _prediction_spread(observations)
@@ -1819,14 +2204,31 @@ def _forecast_one(
     metric_value = (
         gap_ratio if baseline is not None and baseline > 0 and observations else None
     )
-    return ForecastOutput(
-        forecast_output_id=forecast_output_identity(
-            prediction_run_id,
-            str(forecast_input.tenant_id),
-            forecast_input.store_id,
-            selected_horizon_weeks,
-            spec.dimension.value,
+    forecast_output_id = forecast_output_identity(
+        prediction_run_id,
+        str(forecast_input.tenant_id),
+        forecast_input.store_id,
+        selected_horizon_weeks,
+        spec.dimension.value,
+    )
+    turning_point_index, turning_point_calibrated_probability = build_turning_point_outputs(
+        ForecastOutputBinding.for_output(
+            forecast_output_id=forecast_output_id,
+            prediction_run_id=prediction_run_id,
+            target_metric=spec.dimension.value,
+            horizon_days=forecast_input.horizon_days,
+            engine_name=engine_name,
+            model_name=model_name,
+            model_version=model_version,
+            feature_version=FORECASTOPS_FEATURE_VERSION,
+            model_metadata=model_metadata,
+            source_snapshot_ids=source_snapshot_ids,
+            prediction_origin_time=origin,
         ),
+        observations=observations,
+    )
+    return ForecastOutput(
+        forecast_output_id=forecast_output_id,
         tenant_id=str(forecast_input.tenant_id),
         store_id=forecast_input.store_id,
         prediction_run_id=prediction_run_id,
@@ -1840,7 +2242,8 @@ def _forecast_one(
         w12=bands["w12"],
         w24=bands["w24"],
         trajectory_class=trajectory_class,
-        turning_point_probability=turning_point_probability,
+        turning_point_index=turning_point_index,
+        turning_point_calibrated_probability=turning_point_calibrated_probability,
         sitescore_gap_ratio=gap_ratio,
         actual_revenue=actual,
         sitescore_baseline_p50=baseline,

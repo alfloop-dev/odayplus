@@ -818,9 +818,12 @@ def test_equipment_downtime_staleness_override_matches_between_event_and_policy_
     from datetime import timedelta
 
     from modules.forecastops.domain.forecasting import (
+        TURNING_POINT_NOT_APPLICABLE,
         EquipmentDowntimeEvent,
         ForecastBand,
         ForecastOutput,
+        ForecastOutputBinding,
+        build_turning_point_outputs,
         evaluate_equipment_downtime_events,
         evaluate_forecast_alert_policy,
     )
@@ -843,6 +846,23 @@ def test_equipment_downtime_staleness_override_matches_between_event_and_policy_
         policy_repository=policy_repo,
     )
     band = ForecastBand(p10=0.25, p50=0.25, p90=0.25)
+    turning_index, turning_probability = build_turning_point_outputs(
+        ForecastOutputBinding.for_output(
+            forecast_output_id="out-eq-2d",
+            prediction_run_id="run-eq-2d",
+            target_metric="equipment_downtime",
+            horizon_days=28,
+            engine_name="baseline",
+            model_name="trailing_average",
+            model_version="operational-event-producer-equipment_downtime-v1",
+            feature_version="v1",
+            model_metadata={},
+            source_snapshot_ids=(),
+            prediction_origin_time=as_of,
+        ),
+        index_unobserved_reason=TURNING_POINT_NOT_APPLICABLE,
+        calibrated_unobserved_reason=TURNING_POINT_NOT_APPLICABLE,
+    )
     direct_output = ForecastOutput(
         forecast_output_id="out-eq-2d",
         tenant_id=TENANT_ID,
@@ -853,7 +873,8 @@ def test_equipment_downtime_staleness_override_matches_between_event_and_policy_
         p10=0.25, p50=0.25, p90=0.25,
         w4=band, w8=band, w12=band, w24=band,
         trajectory_class="plateau",
-        turning_point_probability=0.0,
+        turning_point_index=turning_index,
+        turning_point_calibrated_probability=turning_probability,
         sitescore_gap_ratio=0.25,
         actual_revenue=250.0,
         sitescore_baseline_p50=1000.0,

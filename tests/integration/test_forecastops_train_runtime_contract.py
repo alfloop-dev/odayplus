@@ -29,7 +29,15 @@ from modules.forecastops.domain import (
     FORECASTOPS_FEATURE_SCHEMA_ID,
     FORECASTOPS_MODEL_FEATURES,
     ForecastInput,
+    ForecastOpsError,
     StoreDayObservation,
+)
+from modules.forecastops.domain.forecasting import (
+    TURNING_POINT_HEURISTIC_INDEX,
+    TURNING_POINT_NO_CALIBRATED_MODEL,
+    TURNING_POINT_UNCALIBRATED,
+    _forecast_one,
+    build_turning_point_outputs,
 )
 from modules.forecastops.model_contract import FORECASTOPS_LABEL_NAME
 from modules.learninghub import LearningHubService
@@ -141,6 +149,50 @@ def test_forecast_training_artifact_loads_and_scores_through_runtime(
     assert engine.last_inference.binding.feature_schema_version == (FORECASTOPS_FEATURE_SCHEMA_ID)
     for band in result.bands.values():
         assert 0 <= band.p10 <= band.p50 <= band.p90
+
+    # The turning-point outputs of a registered-model forecast are bound to the
+    # same output version as its bands: engine, model, training dataset and the
+    # input snapshots. The registered estimator has no calibrated turning-point
+    # model, so only the uncalibrated heuristic index carries a value.
+    output = _forecast_one(
+        _live_forecast_input(),
+        prediction_origin_time=NOW,
+        scored_at=NOW,
+        prediction_run_id="forecast-run-turning-point-binding",
+        engine=engine,
+    )
+    binding = output.output_binding
+    assert binding.engine_name == output.engine_name == result.engine_name
+    assert binding.model_name == spec.model_name
+    assert binding.model_version == f"{spec.model_name}:2026.07.24-contract"
+    assert binding.training_dataset_snapshot_id == snapshot.dataset_snapshot_id
+    index = output.turning_point_index
+    probability = output.turning_point_calibrated_probability
+    assert index.binding == probability.binding == binding
+    assert index.output_kind == TURNING_POINT_HEURISTIC_INDEX
+    assert index.calibration_status == TURNING_POINT_UNCALIBRATED
+    assert index.value is not None and index.unobserved_reason is None
+    assert index.label_maturity_window_days == output.horizon_days
+    assert index.label_matures_at == NOW + timedelta(days=output.horizon_days)
+    assert index.denominator["observation_count"] == 35
+    assert probability.value is None
+    assert probability.unobserved_reason == TURNING_POINT_NO_CALIBRATED_MODEL
+    payload = output.to_dict()
+    assert "turning_point_probability" not in payload
+    assert payload["turning_point_index"]["forecast_output_binding"] == binding.to_dict()
+
+    # A turning point from another model version cannot be bound to these bands.
+    foreign_index, foreign_probability = build_turning_point_outputs(
+        replace(binding, model_version=f"{spec.model_name}:another-version"),
+        observations=_live_forecast_input().observations,
+    )
+    with pytest.raises(ForecastOpsError, match="different forecast output version"):
+        replace(output, turning_point_index=foreign_index)
+    with pytest.raises(ForecastOpsError, match="different forecast output version"):
+        replace(output, turning_point_calibrated_probability=foreign_probability)
+    # Nor can it survive a silent swap of the training dataset under the same output.
+    with pytest.raises(ForecastOpsError, match="different forecast output version"):
+        replace(output, model_metadata={**output.model_metadata, "dataset_snapshot_id": "other"})
 
 
 def test_forecast_runtime_fails_closed_before_inference_without_live_contract() -> None:
