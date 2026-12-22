@@ -841,15 +841,228 @@
   white-space: nowrap;
 }
 
-.listingPhotoPlaceholder {
+.listingPhotoSection {
   display: grid;
-  place-items: center;
-  height: 86px;
-  border: 1px dashed #c9d2e0;
+  gap: 8px;
+  min-width: 0;
+  border: 1px solid #d9e1ee;
   border-radius: 9px;
-  background: repeating-linear-gradient(45deg, #e8ecf3, #e8ecf3 8px, #eff2f8 8px, #eff2f8 16px);
-  color: #8a93a8;
+  background: #f8fafc;
+  padding: 10px 11px;
+}
+
+.listingPhotoCurrent {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.listingPhotoHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.listingPhotoTitle,
+.listingPhotoHistoryTitle {
+  margin: 0;
+  color: #3a4362;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.listingPhotoStatusBadge {
+  display: inline-block;
+  flex: 0 0 auto;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 1px 8px;
+}
+
+.listingPhotoStatusBadge[data-photo-status="HAS_PHOTO"] {
+  border-color: #a7f3d0;
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.listingPhotoStatusBadge[data-photo-status="NO_PHOTO"] {
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.listingPhotoStatusBadge[data-photo-status="REJECTED"] {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.listingPhotoStatusBadge[data-photo-status="INVALIDATED"] {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+}
+
+.listingPhotoStatusBadge[data-photo-status="UNAVAILABLE"] {
+  border-style: dashed;
+  border-color: #cbd5e1;
+  background: #f8fafc;
+  color: #64748b;
+}
+
+.listingPhotoStatusBadge[data-photo-status="MISMATCH"] {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.listingPhotoReason {
+  min-width: 0;
+  color: #334155;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.listingPhotoMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: #64748b;
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.listingPhotoVersionKind {
+  display: inline-block;
+  flex: 0 0 auto;
+  border: 1px solid #d6dce8;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #2e3a97;
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 5px;
+}
+
+.listingPhotoVersionIds {
+  min-width: 0;
+  color: #475569;
   font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
+  font-size: 9.5px;
+  overflow-wrap: anywhere;
+}
+
+.listingPhotoRefHint {
+  color: #64748b;
+  font-size: 9.5px;
+  line-height: 1.35;
+}
+
+.listingPhotoRefs {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.listingPhotoRefItem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #ffffff;
+  padding: 4px 6px;
+  font-size: 9.5px;
+  line-height: 1.35;
+}
+
+.listingPhotoUri {
+  min-width: 0;
+  color: #1e293b;
+  font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
+  font-size: 9.5px;
+  overflow-wrap: anywhere;
+}
+
+.listingPhotoDigest {
+  color: #64748b;
+  font-family: var(--operator-font-mono, "IBM Plex Mono", ui-monospace, monospace);
+  font-size: 9.5px;
+}
+
+.listingPhotoDisposition {
+  border-radius: 4px;
+  background: #eef2f8;
+  color: #45536b;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+}
+
+.listingPhotoMuted {
+  color: #64748b;
+  font-size: 10px;
+}
+
+.listingPhotoNotice {
+  min-width: 0;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #64748b;
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  padding: 6px 8px;
+}
+
+.listingPhotoHistorySection {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  border-top: 1px solid #e2e8f0;
+  padding-top: 8px;
+}
+
+.listingPhotoHistoryList {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.listingPhotoHistoryItem {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+  background: #ffffff;
+  padding: 6px 8px;
+}
+
+.listingPhotoHistoryHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: #64748b;
   font-size: 10px;
 }
 
