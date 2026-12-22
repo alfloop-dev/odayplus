@@ -711,6 +711,291 @@ class WorkerFailurePolicyAuthorityTests(unittest.TestCase):
         self.assertTrue(worker_failure_policy.should_pause_dispatch_for_failure_kind(res.get("kind")))
 
 
+class AgyGateQuotaRefusalTests(unittest.TestCase):
+    """agy's admission gate refuses a launch with one line and exit 75, before any model runs.
+
+    Observed 2026-12-22 on antigravity-20261222T143857Z-9dca3041, where it was
+    recorded as no progress. Cooldown, runtime state, logs and processes are all
+    isolated; the queue, adapter, poll, pause writer and admission code is real.
+    """
+
+    LINE = "Model quota exhausted for gemini group"
+    PAUSE_SECONDS = 900
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        antigravity = {
+            "cli": "agy",
+            "model_rotation": {
+                "enabled": True,
+                "primary_model": "gemini-pro-orchestrator",
+                "fallback_model": "claude-opus-5-5-high",
+            },
+            "model_policy": {
+                "standard_model": "gemini-pro-orchestrator",
+                "high_risk_model": "gemini-pro-orchestrator",
+            },
+        }
+        # The live shape: aliases of one provider/account, plus a second account.
+        self.config: dict[str, Any] = {
+            "paths": {
+                "activity_log": str(self.root / "activity.jsonl"),
+                "status_file": str(self.root / "ai-status.json"),
+            },
+            "schema": {
+                "tasks_path": "tasks", "task_id_field": "id", "assignee_field": "owner", "reviewer_field": "reviewer",
+            },
+            "ready_dispatcher": {"owned_statuses": ["todo", "in_progress"], "active_worker_statuses": ["running"]},
+            "worker_reassignment": {"enabled": False},
+            "provider_guardrails": {"quota_terminal_pause_seconds": self.PAUSE_SECONDS},
+            "providers": {
+                "antigravity": {"antigravity": dict(antigravity), "quota_group": "antigravity_main"},
+                "antigravity2": {"antigravity": dict(antigravity), "quota_group": "antigravity_secondary"},
+                "codex": {},
+            },
+            "agents": {
+                name: {
+                    "id": name, "display_name": name.capitalize(), "provider": provider,
+                    "adapter": "antigravity", "account_pool": pool,
+                }
+                for name, provider, pool in (
+                    ("antigravity", "antigravity", "antigravity_main"),
+                    ("antigravity3", "antigravity", "antigravity_main"),
+                    ("antigravity2", "antigravity2", "antigravity_secondary"),
+                )
+            },
+            "account_pools": {
+                "antigravity_main": {"enabled": True, "max_concurrent": 5},
+                "antigravity_secondary": {"enabled": True, "max_concurrent": 1},
+            },
+        }
+        self.state: dict[str, Any] = {"workers": {}, "queue": {"events": {}}}
+        self.tasks: dict[str, dict[str, Any]] = {}
+        self.runs = 0
+        self.clock = datetime(2026, 12, 22, 14, 39, tzinfo=UTC)
+        case = self
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return case.clock.astimezone(tz)
+
+        rotation = supervisor.model_rotation
+        for patcher in (
+            mock.patch.object(rotation, "_STATE_PATH", self.root / "cooldown.json"),
+            mock.patch.object(rotation, "_LEGACY_STATE_PATH", self.root / "legacy.json"),
+            mock.patch.object(rotation, "_now", side_effect=lambda now=None: now or self.clock),
+            mock.patch.object(supervisor, "datetime", Clock),
+            mock.patch.object(supervisor, "utc_now", side_effect=lambda: self.clock.isoformat().replace("+00:00", "Z")),
+            mock.patch.object(supervisor, "load_approval_state", return_value={}),
+            mock.patch.object(supervisor, "load_status", side_effect=lambda *_: {"tasks": list(self.tasks.values())}),
+            mock.patch.object(supervisor, "pid_is_alive", return_value=False),
+            mock.patch.object(supervisor, "scan_live_worker_pids_by_agent", return_value={}),
+            mock.patch.object(supervisor, "provider_auth_identity_hash", return_value=None),
+            mock.patch.object(supervisor, "provider_runtime_config_block_reason", return_value=None),
+            mock.patch.object(supervisor, "preserve_dead_worker_worktree"),
+            mock.patch.object(supervisor, "observe_worker_worktree_activity", return_value=False),
+            mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+            mock.patch.object(supervisor, "prepare_worker_workspace", return_value=(True, None)),
+            mock.patch.object(supervisor, "sync_dispatched_task_status"),
+            mock.patch.object(supervisor, "save_runtime_state"),
+            mock.patch.object(supervisor, "console_log"),
+            mock.patch("adapters.antigravity.configured_provider_binary", return_value="/usr/bin/agy"),
+            mock.patch("adapters.antigravity._auth_ready", return_value=True),
+            mock.patch("adapters.antigravity.delivery_workspace_root", return_value=self.root),
+            mock.patch("adapters.base.new_runtime_id", side_effect=self._next_run_id),
+            mock.patch("adapters.base.runtime_log_path", side_effect=lambda *_: self.root / f"run-{self.runs}.log"),
+            mock.patch("adapters.base.worker_runtime_paths", side_effect=self._runtime_paths),
+            mock.patch("adapters.base.spawn_background_process", side_effect=lambda *_, **kw: (mock.Mock(pid=999999), kw["log_path"])),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _next_run_id(self, *_: Any) -> str:
+        self.runs += 1
+        return f"run-{self.runs}"
+
+    def _runtime_paths(self, _config: Any, run_id: str) -> dict[str, Path]:
+        return {
+            "status_path": self.root / "status" / f"{run_id}.json",
+            "heartbeat_path": self.root / "heartbeats" / f"{run_id}.json",
+        }
+
+    def _dispatch(self, agent: str, task_id: str) -> dict[str, Any] | None:
+        """One queued wake through the real queue; the launched worker, or None if refused."""
+        previous = next((w for w in reversed(self.state["workers"].values()) if w["task_id"] == task_id), None)
+        task = self.tasks.setdefault(task_id, {
+            "id": task_id, "status": "in_progress", "owner": agent.capitalize(), "reviewer": "Codex", "depends_on": [],
+        })
+        if previous:
+            # Only the pause may refuse the relaunch, not a missing retry decision.
+            task["supervisor_retry"] = previous["run_id"]
+        event = {
+            "event_id": f"evt-{len(self.state['queue']['events']) + 1}", "task_id": task_id, "target_agent": agent,
+            "target_display_name": agent.capitalize(), "provider": self.config["agents"][agent]["provider"],
+            "reason": "owned_in_progress_dispatch", "message": "wake", "created_at": self.clock.isoformat(),
+        }
+        request = DeliveryRequest(
+            agent_id=agent, provider=event["provider"], delivery_mode="antigravity", task_id=task_id,
+            message="wake", reason=event["reason"], metadata={"task": dict(task)},
+        )
+        before = set(self.state["workers"])
+        with (
+            mock.patch.object(supervisor, "load_event_queue", return_value=[event]),
+            mock.patch.object(supervisor, "build_request", return_value=request),
+        ):
+            supervisor.process_queue(self.config, self.state, {})
+        launched = set(self.state["workers"]) - before
+        return self.state["workers"][launched.pop()] if launched else None
+
+    def _finish(self, worker: dict[str, Any], text: str, exit_code: int = 75) -> dict[str, Any]:
+        """Leave the receipts the runner and agy_session leave, then poll."""
+        Path(worker["log_path"]).write_text(text, encoding="utf-8")
+        marker = self._runtime_paths(None, worker["run_id"])["status_path"]
+        marker.parent.mkdir(exist_ok=True)
+        status = "completed" if exit_code == 0 else "failed"
+        marker.write_text(json.dumps({"status": status, "exit_code": exit_code, "signal": None}), encoding="utf-8")
+        Path(f"{marker}.agy.json").write_text(
+            json.dumps({"transport": "agy_stream_json", "status": status, "cli_exit_code": exit_code}), encoding="utf-8"
+        )
+        supervisor.poll_workers(self.config, self.state, provider_report={})
+        return self.state["workers"][worker["run_id"]]
+
+    def _cooldowns(self, provider: str = "antigravity") -> dict[str, Any]:
+        rotation = supervisor.model_rotation
+        entry = rotation._load().get(rotation.cooldown_scope(self.config, provider), {})
+        return {pool: entry.get(f"{pool}_until") for pool in rotation.POOLS}
+
+    def _failure_kind(self, worker: dict[str, Any]) -> str:
+        streaks = self.state["provider_guardrails"]["task_failure_streaks"]
+        return next(r["last_failure_kind"] for r in streaks.values() if r["failure_id"] == worker["run_id"])
+
+    @staticmethod
+    def _pool(worker: dict[str, Any]) -> str | None:
+        return supervisor.model_rotation.worker_dispatched_pool(worker)
+
+    def test_gate_refusals_pause_the_shared_account_until_expiry_across_polls(self) -> None:
+        until = "2026-12-22T14:54:00Z"
+        first = self._dispatch("antigravity", "T-1")
+        self.assertEqual(self._pool(first), "gemini")
+        self.assertEqual(self._finish(first, self.LINE + "\n")["status"], "failed")
+        self.assertEqual(self._failure_kind(first), "quota_terminal")
+        self.assertEqual(self._cooldowns(), {"gemini": until, "claude": None})
+
+        # An alias on the same account does not go back to the exhausted pool.
+        second = self._dispatch("antigravity3", "T-2")
+        self.assertEqual(self._pool(second), "claude")
+        self._finish(second, "Model quota exhausted for partner group\n")
+        self.assertEqual(self._failure_kind(second), "quota_terminal")
+        self.assertEqual(self._cooldowns(), {"gemini": until, "claude": until})
+        pause = supervisor.current_provider_dispatch_pause(self.state, "antigravity", self.config)
+        self.assertEqual((pause["pause_kind"], pause["blocked_until"]), ("quota_terminal", until))
+
+        for elapsed in (0, 1, 450, self.PAUSE_SECONDS - 1):
+            with self.subTest(elapsed=elapsed):
+                self.clock = datetime(2026, 12, 22, 14, 39, tzinfo=UTC) + timedelta(seconds=elapsed)
+                supervisor.poll_workers(self.config, self.state, provider_report={})
+                self.assertIsNone(self._dispatch("antigravity", "T-1"))
+                self.assertIsNone(self._dispatch("antigravity3", "T-2"))
+                self.assertEqual(self._cooldowns(), {"gemini": until, "claude": until})
+        self.assertEqual(self.runs, 2)
+
+        # The other account never noticed.
+        other = self._dispatch("antigravity2", "T-3")
+        self.assertEqual(self._pool(other), "gemini")
+        self.assertEqual(self._cooldowns("antigravity2"), {"gemini": None, "claude": None})
+
+        self.clock = datetime(2026, 12, 22, 14, 54, tzinfo=UTC)
+        supervisor.poll_workers(self.config, self.state, provider_report={})
+        recovered = self._dispatch("antigravity", "T-1")
+        self.assertEqual(self._pool(recovered), "gemini")
+
+    def test_partner_refusal_leaves_the_gemini_pool_and_its_workers_alone(self) -> None:
+        gemini = self._dispatch("antigravity", "T-1")
+        partner = self._dispatch("antigravity3", "T-2")
+        partner["metadata"][supervisor.model_rotation.WORKER_POOL_KEY] = "claude"
+        same_pool = self._dispatch("antigravity3", "T-3")
+        same_pool["metadata"][supervisor.model_rotation.WORKER_POOL_KEY] = "claude"
+        with (
+            mock.patch.object(worker_failure_policy, "worker_writers_are_alive", return_value=True),
+            mock.patch.object(worker_failure_policy, "terminate_worker_writers") as terminate,
+        ):
+            worker_failure_policy.fence_account_pool_workers(
+                self.config, self.state, partner, "Model quota exhausted for partner group")
+            self.assertEqual([call.args[0]["run_id"] for call in terminate.call_args_list], [same_pool["run_id"]])
+            self.assertNotIn("pending_fence", gemini)
+            terminate.reset_mock()
+            # The existing account banners still fence every sibling.
+            worker_failure_policy.fence_account_pool_workers(
+                self.config, self.state, partner, "Individual quota reached. Resets in 1h.")
+            self.assertEqual(terminate.call_count, 2)
+        worker_failure_policy.mark_provider_dispatch_paused(
+            self.config, self.state, "antigravity", "Model quota exhausted for partner group",
+            failure_kind="quota_terminal", worker=partner, worker_run_id=partner["run_id"])
+        self.assertIsNone(self._cooldowns()["gemini"])
+        self.assertIsNotNone(self._cooldowns()["claude"])
+        self.assertFalse(supervisor.provider_dispatch_paused(self.config, self.state, "antigravity"))
+
+    def test_family_names_the_pool_only_when_dispatch_recorded_none(self) -> None:
+        for family, recorded, cooled in (
+            ("gemini", None, "gemini"), ("partner", None, "claude"), ("partner", "claude", "claude"),
+        ):
+            with self.subTest(family=family, recorded=recorded):
+                supervisor.model_rotation._STATE_PATH.unlink(missing_ok=True)
+                worker = {"run_id": f"{family}-{recorded}", "provider": "antigravity", "agent_id": "antigravity",
+                          "antigravity_model_pool": recorded}
+                self.assertFalse(worker_failure_policy.mark_provider_dispatch_paused(
+                    self.config, self.state, "antigravity", f"Model quota exhausted for {family} group",
+                    failure_kind="quota_terminal", worker=worker, worker_run_id=worker["run_id"]))
+                self.assertEqual([pool for pool, until in self._cooldowns().items() if until], [cooled])
+
+    def test_unknown_group_pauses_the_provider_without_naming_a_pool(self) -> None:
+        sibling = self._dispatch("antigravity3", "T-2")
+        worker = self._dispatch("antigravity", "T-1")
+        with (
+            mock.patch.object(supervisor, "pid_is_alive", return_value=True),
+            mock.patch.object(worker_failure_policy, "terminate_worker_writers") as terminate,
+        ):
+            self.assertEqual(worker_failure_policy.fence_account_pool_workers(
+                self.config, self.state, worker, "Model quota exhausted for unknown group"), 0)
+            terminate.assert_not_called()
+        self.assertNotIn("pending_fence", sibling)
+        self._finish(worker, "Model quota exhausted for unknown group\n")
+        self.assertEqual(self._failure_kind(worker), "quota_terminal")
+        self.assertEqual(self._cooldowns(), {"gemini": None, "claude": None})
+        self.assertIsNone(self._dispatch("antigravity", "T-1"))
+        self.assertFalse(supervisor.provider_dispatch_paused(self.config, self.state, "antigravity2"))
+        self.clock += timedelta(seconds=self.PAUSE_SECONDS)
+        self.assertFalse(supervisor.provider_dispatch_paused(self.config, self.state, "antigravity"))
+
+    def test_quoted_or_foreign_line_never_pauses(self) -> None:
+        for label, text, exit_code in (
+            ("beside other output", f"running tests\n{self.LINE}\n", 1),
+            ("inside a sentence", f"AssertionError: expected {self.LINE}\n", 1),
+            ("extra words", f"{self.LINE}s today\n", 75),
+            ("other family", "Model quota exhausted for claude group\n", 75),
+            ("stream event", json.dumps({"event": "step_update", "step_update": {"text": self.LINE}}) + "\n", 1),
+            ("clean exit", self.LINE + "\n", 0),
+        ):
+            with self.subTest(label):
+                worker = self._dispatch("antigravity", f"T-{label.replace(' ', '-')}")
+                self._finish(worker, text, exit_code)
+                self.assertEqual(worker["status"], "failed")
+                self.assertNotEqual(self._failure_kind(worker), "quota_terminal")
+                self.assertEqual(self._cooldowns(), {"gemini": None, "claude": None})
+                self.assertFalse(supervisor.provider_dispatch_paused(self.config, self.state, "antigravity"))
+        log = self.root / "codex.log"
+        log.write_text(self.LINE + "\n", encoding="utf-8")
+        for provider in ("codex", "claude", "gemini", "pi"):
+            with self.subTest(provider=provider):
+                foreign = {"provider": provider, "log_path": str(log), "runner_status": "failed", "exit_code": 75}
+                self.assertIsNone(worker_failure_policy.detect_worker_failure(foreign))
+                self.assertEqual(
+                    worker_failure_policy.classify_worker_failure(self.config, foreign, self.LINE)["kind"], "terminal")
+
+
 class OwnerProviderPreferenceTests(unittest.TestCase):
     """The owner lane has to be able to prefer a provider, not just the idlest one.
 
