@@ -18,9 +18,9 @@ import math
 import threading
 from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, NoReturn, Protocol, TypeVar
+from typing import Any, NoReturn, Protocol, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import ValidationError
 
 from modules.forecastops.domain.forecasting import (
     LIGHT_DIMENSION_SPECS,
@@ -29,10 +29,14 @@ from modules.forecastops.domain.forecasting import (
     resolve_operational_dimension,
 )
 from modules.opsboard.domain.store_ops_reviews import (
+    RECORD_HISTORY_KEYS,
+    UPSTREAM_COMMAND_RESULT_WINDOWS,
     WORKFLOW_RECORD_TYPES,
     ActionSubmission,
     AssignSubmission,
     CameraPurposeSubmission,
+    CommandResultRecord,
+    CommandResultSubmission,
     EscalationSubmission,
     FieldReportSubmission,
     OutcomeReviewRecord,
@@ -41,8 +45,8 @@ from modules.opsboard.domain.store_ops_reviews import (
     ReplyReviewSubmission,
     TransferSubmission,
     TriageSubmission,
-    _ReviewRecord,
     record_contract,
+    record_hash_key,
 )
 from shared.audit.events import AuditEvent, InMemoryAuditLog
 
@@ -113,74 +117,8 @@ _PERMITTED_CAMERA_PURPOSE_KEYWORDS = (
 
 _SEVERITY_WEIGHT = {"critical": 4, "high": 3, "medium": 2, "low": 1}
 
-#: Store Ops actions executed by an upstream system (device controller or
-#: customer-service platform). Recording the action only requests the command;
-#: whether it ran is known only from a backfilled upstream result. The window
-#: is how long ODay waits for that result before the command reads ``timeout``.
-_UPSTREAM_COMMAND_RESULT_WINDOWS = {
-    "iotRestart": timedelta(minutes=15),
-    "remoteRestart": timedelta(minutes=15),
-    "customerCallback": timedelta(hours=24),
-}
 _COMMAND_REPORT_CLOCK_SKEW = timedelta(minutes=5)
 _TERMINAL_COMMAND_RESULTS = frozenset({"succeeded", "failed", "rejected"})
-_COMMAND_RESULT_AUDIT_ACTION = "issue.command-result"
-
-
-class CommandResultSubmission(BaseModel):
-    """An upstream reply for one requested Store Ops command.
-
-    ``timeout`` and ``unknown`` are non-terminal: a later upstream reply may
-    still settle the command. Only ``succeeded`` confirms execution.
-    """
-
-    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
-
-    commandId: str = Field(min_length=1)
-    resultStatus: Literal["succeeded", "failed", "rejected", "timeout", "unknown"]
-    reportedAt: str
-    upstreamReference: str | None = None
-    resultSummary: str | None = None
-    attachmentIds: list[str] = Field(default_factory=list)
-
-    @field_validator("reportedAt")
-    @classmethod
-    def validate_reported_at(cls, value: str) -> str:
-        if datetime.fromisoformat(value).utcoffset() is None:
-            raise ValueError("An upstream report time requires an offset")
-        return value
-
-
-class CommandResultAttachmentRef(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
-    id: str
-    contentSha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-
-
-class CommandResultRecord(_ReviewRecord):
-    """Persisted upstream reply, kept apart from the operator's command request."""
-
-    action: Literal["command-result"] = "command-result"
-    commandId: str
-    commandActionType: str
-    resultDeadlineAt: str
-    receivedAfterDeadline: bool
-    executionConfirmed: bool
-    attachments: list[CommandResultAttachmentRef]
-    submission: CommandResultSubmission
-    # The reply arrived through the operator API; no live device or
-    # customer-service connection is certified by this record.
-    resultChannel: Literal["operator_api_backfill"] = "operator_api_backfill"
-    upstreamConnection: Literal["not_verified"] = "not_verified"
-
-    @model_validator(mode="after")
-    def validate_execution_confirmation(self) -> CommandResultRecord:
-        if self.executionConfirmed != (self.submission.resultStatus == "succeeded"):
-            raise ValueError("Only a succeeded upstream result confirms execution")
-        if self.commandActionType not in _UPSTREAM_COMMAND_RESULT_WINDOWS:
-            raise ValueError("Only upstream commands accept results")
-        return self
 
 
 class _CommandResultReplay(Exception):
@@ -1561,7 +1499,6 @@ class StoreOpsService:
                         "executionConfirmed": submission.resultStatus == "succeeded",
                         "attachments": attachment_refs,
                     },
-                    hash_key="commandResultHash",
                 )
             return _clone(issue), _clone(audit), shared_audit
 
@@ -1604,7 +1541,7 @@ class StoreOpsService:
         audit: dict[str, Any], shared_audit: AuditEvent, *, record_type: Any,
         history_key: str, submission: Any, source_updated_at: str,
         actor_name: str, actor_role_id: str, correlation_id: str,
-        extra_fields: Mapping[str, Any] | None = None, hash_key: str = "reviewRecordHash",
+        extra_fields: Mapping[str, Any] | None = None,
     ) -> None:
         history = issue.get(history_key, [])
         if not isinstance(history, list):
@@ -1633,7 +1570,7 @@ class StoreOpsService:
         issue[history_key] = [*history, record]
         audit["metadata"].update({
             "workflowAuditId": audit["id"],
-            hash_key: _record_digest(record),
+            record_hash_key(history_key): _record_digest(record),
         })
 
     def record_camera_purpose(
@@ -2083,7 +2020,7 @@ def _find_issue(state: Mapping[str, Any], issue_id: str) -> MutableMapping[str, 
 
 def _validate_review_history(state: Mapping[str, Any], issue: Mapping[str, Any]) -> None:
     audits = {row["id"]: row for row in state["auditEvents"]}
-    for key in ("outcomeReviews", "replyReviews", "workflowRecords"):
+    for key in RECORD_HISTORY_KEYS:
         history = issue.get(key, [])
         if not isinstance(history, list):
             raise StoreOpsLiveDataUnavailable("Store Ops review history is invalid")
@@ -2092,41 +2029,27 @@ def _validate_review_history(state: Mapping[str, Any], issue: Mapping[str, Any])
             try:
                 record_type, action = record_contract(key, record)
                 record_type.model_validate(record)
-            except (ValueError, TypeError) as exc:
+                command = (
+                    _find_upstream_command(issue, record["commandId"])
+                    if key == "commandResults" else None
+                )
+            except (ValueError, TypeError, StoreOpsNotFound) as exc:
                 raise StoreOpsLiveDataUnavailable("Store Ops review record is invalid") from exc
             audit = audits.get(record["workflowAuditId"])
-            digest = _record_digest(record)
             if (
                 record["id"] in seen or record["id"] != record["workflowAuditId"]
                 or record["issueId"] != issue["id"] or record["storeId"] != issue["storeId"]
                 or audit is None or audit["targetId"] != issue["id"] or audit["action"] != action
-                or audit["metadata"].get("reviewRecordHash") != digest
+                or audit["metadata"].get(record_hash_key(key)) != _record_digest(record)
             ):
                 raise StoreOpsLiveDataUnavailable("Store Ops review source or audit binding is invalid")
+            if command is not None and (
+                record["commandActionType"] != command["submission"]["actionType"]
+                or audit["metadata"].get("commandId") != record["commandId"]
+                or audit["metadata"].get("resultStatus") != record["submission"]["resultStatus"]
+            ):
+                raise StoreOpsLiveDataUnavailable("Store Ops command result or audit binding is invalid")
             seen.add(record["id"])
-    command_results = issue.get("commandResults", [])
-    if not isinstance(command_results, list):
-        raise StoreOpsLiveDataUnavailable("Store Ops command result history is invalid")
-    seen = set()
-    for record in command_results:
-        try:
-            CommandResultRecord.model_validate(record)
-            command = _find_upstream_command(issue, record["commandId"])
-        except (ValueError, TypeError, StoreOpsNotFound) as exc:
-            raise StoreOpsLiveDataUnavailable("Store Ops command result record is invalid") from exc
-        audit = audits.get(record["workflowAuditId"])
-        if (
-            record["id"] in seen or record["id"] != record["workflowAuditId"]
-            or record["issueId"] != issue["id"] or record["storeId"] != issue["storeId"]
-            or record["commandActionType"] != command["submission"]["actionType"]
-            or audit is None or audit["targetId"] != issue["id"]
-            or audit["action"] != _COMMAND_RESULT_AUDIT_ACTION
-            or audit["metadata"].get("commandId") != record["commandId"]
-            or audit["metadata"].get("resultStatus") != record["submission"]["resultStatus"]
-            or audit["metadata"].get("commandResultHash") != _record_digest(record)
-        ):
-            raise StoreOpsLiveDataUnavailable("Store Ops command result or audit binding is invalid")
-        seen.add(record["id"])
 
 
 def _record_digest(record: Mapping[str, Any]) -> str:
@@ -2140,14 +2063,14 @@ def _find_upstream_command(issue: Mapping[str, Any], command_id: str) -> Mapping
         if (
             record.get("id") == command_id
             and record.get("action") == "actions"
-            and record["submission"].get("actionType") in _UPSTREAM_COMMAND_RESULT_WINDOWS
+            and record["submission"].get("actionType") in UPSTREAM_COMMAND_RESULT_WINDOWS
         ):
             return record
     raise StoreOpsNotFound(f"upstream command not found on issue {issue.get('id')}: {command_id}")
 
 
 def _command_deadline(command: Mapping[str, Any]) -> datetime:
-    return datetime.fromisoformat(command["recordedAt"]) + _UPSTREAM_COMMAND_RESULT_WINDOWS[
+    return datetime.fromisoformat(command["recordedAt"]) + UPSTREAM_COMMAND_RESULT_WINDOWS[
         command["submission"]["actionType"]
     ]
 
@@ -2164,7 +2087,7 @@ def _command_ledger(issue: Mapping[str, Any], *, now: datetime) -> list[dict[str
     for command in issue.get("workflowRecords", []):
         if (
             command.get("action") != "actions"
-            or command["submission"].get("actionType") not in _UPSTREAM_COMMAND_RESULT_WINDOWS
+            or command["submission"].get("actionType") not in UPSTREAM_COMMAND_RESULT_WINDOWS
         ):
             continue
         deadline = _command_deadline(command)

@@ -3566,7 +3566,7 @@ def test_w30_timeout_and_reject_never_report_success(case) -> None:
 
     # With no reply inside the reply window the command reads timeout, not done.
     case["monkeypatch"].setitem(
-        store_ops_module._UPSTREAM_COMMAND_RESULT_WINDOWS, "iotRestart", timedelta(0)
+        store_ops_module.UPSTREAM_COMMAND_RESULT_WINDOWS, "iotRestart", timedelta(0)
     )
     timed_out = client.get(f"{BASE}/store-ops/issues/{issue_id}/evidence", headers=case["headers"]).json()
     [ledger] = timed_out["commands"]
@@ -3604,3 +3604,82 @@ def test_w30_timeout_and_reject_never_report_success(case) -> None:
                               "reportedAt": datetime.now(UTC).isoformat()}, "w30-late-success")
     assert late_success.status_code == 409, late_success.text
     assert case["repo"].get_state()["issues"][0]["status"] == "inprogress"
+
+
+@pytest.mark.requires_live_env
+def test_w30_scoped_edit_cannot_rewrite_drop_or_forge_command_results(case) -> None:
+    """commandResults is append-only, principal-bound and audit-bound at the live scoped boundary."""
+    from datetime import UTC, datetime
+
+    from modules.opsboard.application.store_ops import StoreOpsConflict
+    from modules.opsboard.application.store_ops_scope import ScopedStoreOpsRepository, binding_hash
+
+    client = _store_ops_scoped._client(case["bundle"])
+    issue_id = case["issue"]
+    command_id = _w30_command(client, case, issue_id, "remoteRestart")
+    for key, status in (("w30-scope-unknown", "unknown"), ("w30-scope-rejected", "rejected")):
+        response = _w30_post(client, case, issue_id, "command-result",
+                             {"commandId": command_id, "resultStatus": status,
+                              "reportedAt": datetime.now(UTC).isoformat()}, key)
+        assert response.status_code == 200, response.text
+    baseline = deepcopy(case["repo"].get_state())
+    [issue] = [row for row in baseline["issues"] if row["id"] == issue_id]
+    assert [row["submission"]["resultStatus"] for row in issue["commandResults"]] == ["unknown", "rejected"]
+
+    def scoped_edit(mutate) -> None:
+        repository = ScopedStoreOpsRepository(
+            case["repo"], store_ids=frozenset({case["store"]}), subject_id=case["subject"],
+            scope_hash=binding_hash([case["tenant"], case["subject"], [case["store"]]]),
+            request_hash=binding_hash({"issueId": issue_id}), operation="store_ops.transition",
+        )
+        with case["bundle"].engine.transaction():
+            repository.update_state(
+                lambda state: mutate(next(row for row in state["issues"] if row["id"] == issue_id), state)
+            )
+
+    def drop_rejected(row, _state) -> None:
+        row["commandResults"] = row["commandResults"][:1]
+
+    def rewrite_rejected_as_success(row, _state) -> None:
+        row["commandResults"][1] = {
+            **row["commandResults"][1],
+            "executionConfirmed": True,
+            "submission": {**row["commandResults"][1]["submission"], "resultStatus": "succeeded"},
+        }
+
+    def forge_success(row, state) -> None:
+        # A new record whose actor is another principal, bound to a fresh audit row.
+        forged = deepcopy(row["commandResults"][0])
+        forged_id = f"AUD-OPS-{state['nextAuditOrdinal']:04d}"
+        forged.update({
+            "id": forged_id, "workflowAuditId": forged_id, "actorSubjectId": "someone-else",
+            "sourceIssueUpdatedAt": row["updatedAt"], "executionConfirmed": True,
+            "submission": {**forged["submission"], "resultStatus": "succeeded"},
+        })
+        state["auditEvents"].append({
+            "id": forged_id, "action": "issue.command-result", "targetId": issue_id,
+            "metadata": {"commandResultHash": binding_hash(forged)},
+        })
+        state["nextAuditOrdinal"] += 1
+        row["commandResults"].append(forged)
+
+    def forge_unbound(row, state) -> None:
+        # Correct principal, but no audit row carries the record's hash.
+        forged = deepcopy(row["commandResults"][0])
+        forged_id = f"AUD-OPS-{state['nextAuditOrdinal']:04d}"
+        forged.update({"id": forged_id, "workflowAuditId": forged_id, "sourceIssueUpdatedAt": row["updatedAt"]})
+        row["commandResults"].append(forged)
+
+    for mutate, message in (
+        (drop_rejected, "review history cannot be rewritten"),
+        (rewrite_rejected_as_success, "review history cannot be rewritten"),
+        (forge_success, "does not match its authorized source and audit"),
+        (forge_unbound, "does not match its authorized source and audit"),
+    ):
+        with pytest.raises(StoreOpsConflict, match=message):
+            scoped_edit(mutate)
+        assert case["repo"].get_state() == baseline, mutate.__name__
+
+    ledger = client.get(f"{BASE}/store-ops/issues/{issue_id}/evidence", headers=case["headers"]).json()
+    assert [row["status"] for row in ledger["commands"]] == ["rejected"]
+    assert ledger["commands"][0]["executionConfirmed"] is False

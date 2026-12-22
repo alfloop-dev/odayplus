@@ -14,7 +14,11 @@ from modules.opsboard.application.store_ops import (
     StoreOpsConflict,
     StoreOpsLiveDataUnavailable,
 )
-from modules.opsboard.domain.store_ops_reviews import record_contract
+from modules.opsboard.domain.store_ops_reviews import (
+    RECORD_HISTORY_KEYS,
+    record_contract,
+    record_hash_key,
+)
 
 _T = TypeVar("_T")
 
@@ -125,7 +129,7 @@ class ScopedStoreOpsRepository:
                 "Store Ops evidence references cannot change through a transition"
             )
         for key, row in incoming_issues.items():
-            for history_key in ("outcomeReviews", "replyReviews", "workflowRecords"):
+            for history_key in RECORD_HISTORY_KEYS:
                 previous = original_issues[key].get(history_key, [])
                 incoming = row.get(history_key, [])
                 if (
@@ -179,7 +183,7 @@ class ScopedStoreOpsRepository:
         new_audits_by_id = {row["id"]: row for row in new_audits}
         for key, issue in incoming_issues.items():
             original = original_issues[key]
-            for history_key in ("outcomeReviews", "replyReviews", "workflowRecords"):
+            for history_key in RECORD_HISTORY_KEYS:
                 for record in issue.get(history_key, [])[len(original.get(history_key, [])):]:
                     try:
                         record_type, action = record_contract(history_key, record)
@@ -195,7 +199,7 @@ class ScopedStoreOpsRepository:
                         or record["sourceIssueUpdatedAt"] != original["updatedAt"]
                         or record["evidenceIds"] != original.get("evidenceIds", [])
                         or audit is None or audit["action"] != action or audit["targetId"] != key
-                        or audit["metadata"].get("reviewRecordHash") != binding_hash(record)
+                        or audit["metadata"].get(record_hash_key(history_key)) != binding_hash(record)
                     ):
                         raise StoreOpsConflict("Store Ops review does not match its authorized source and audit")
         expected_ordinal = int(full.get("nextAuditOrdinal") or 1) + len(new_audits)
