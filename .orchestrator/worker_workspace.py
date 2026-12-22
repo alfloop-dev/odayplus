@@ -760,12 +760,31 @@ class _NewRegistration:
             _CREATIONS_IN_FLIGHT.discard(self.nonce)
 
     def release(self) -> str | None:
-        """Unlock the registration once its lease is recorded; why it is still locked."""
-        try:
-            if not self._locked_here():
+        """Unlock the registration once its lease is recorded; why it may still be locked.
+
+        Judged on Git's own lock file, reached through the checkout's link
+        files; one that cannot be read is no answer that it is unlocked.
+        """
+
+        def held() -> bool | None:
+            registration = _linked_registration(self.path)
+            if registration is None:
+                return False if not os.path.lexists(self.path) else None
+            try:
+                return (registration / "locked").read_text(encoding="utf-8").strip() == self.nonce
+            except FileNotFoundError:
+                return False
+            except (OSError, ValueError):
                 return None
-            _git_output(self.repo_root, "worktree", "unlock", str(self.path))
-            return None if self._locked_here() is False else f"{self.path} could not be unlocked"
+
+        try:
+            locked = held()
+            if locked:
+                _git_output(self.repo_root, "worktree", "unlock", str(self.path))
+                locked = held()
+            if locked is None:
+                return f"the lock of {self.path} cannot be read; it may still be locked"
+            return f"{self.path} could not be unlocked" if locked else None
         finally:
             _CREATIONS_IN_FLIGHT.discard(self.nonce)
 

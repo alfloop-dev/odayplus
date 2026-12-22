@@ -3526,7 +3526,11 @@ class SparseDriftRebuildTests(unittest.TestCase):
             (worktree / "theirs.txt").write_text("only copy\n", encoding="utf-8")
 
         def replaced() -> None:
-            self._git(self.checkout, "worktree", "remove", "--force", str(worktree))
+            # Still locked by its creation nonce: one --force is refused, so
+            # whoever replaces it insists.
+            with self.assertRaises(subprocess.CalledProcessError):
+                self._git(self.checkout, "worktree", "remove", "--force", str(worktree))
+            self._git(self.checkout, "worktree", "remove", "--force", "--force", str(worktree))
             same_branch()
 
         def plain_directory() -> None:
@@ -3707,7 +3711,9 @@ class SparseDriftRebuildTests(unittest.TestCase):
 
     def _registry(self, fails):
         """The registered worktrees as Git lists them, except the calls ``fails(n)`` names: those fail."""
-        real_records, calls = worker_workspace._git_worktree_records, []
+        # The supervisor's name is restored after every patch; the workspace
+        # module's may still hold the previous case's stand-in until its next sync.
+        real_records, calls = supervisor._git_worktree_records, []
 
         def records(repo_root):
             calls.append(repo_root)
