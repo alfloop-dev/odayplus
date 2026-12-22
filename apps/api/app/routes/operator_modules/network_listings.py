@@ -220,7 +220,7 @@ def approved_geocode_provider(
     unconfigured = (
         f"ODP-GEOCODER-UNCONFIGURED: {GEO_PROVIDER_ID} is not admitted; it needs "
         "ODP_EXTERNAL_PROVIDER_MODE=live, ODP_PRODUCTION_PROVIDER_IDS including it, an HTTPS "
-        f"{adapter.endpoint_env_var} and a usable ODP_GEOCODE_PROVIDER_API_KEY"
+        f"{adapter.endpoint_env_var} and a usable provider credential"
     )
 
     def lookup(address: str, correlation_id: str) -> dict[str, Any]:
