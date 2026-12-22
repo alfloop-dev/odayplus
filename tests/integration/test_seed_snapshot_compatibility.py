@@ -2264,7 +2264,7 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
         tenant_id: str = target_tenant_id,
         store_id: str = target_store_id,
         days: int = 180,
-        view_version: str = FORECASTOPS_FEATURE_SCHEMA_ID,
+        view_version: str = MODEL_SPECS["forecastops"].expected_view_version,
         dataset_version: str | None = None,
         start_day: date = date(2026, 1, 1),
     ) -> list[dict[str, object]]:
@@ -3207,13 +3207,14 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
             format_spec=format_spec,
             forecast_daily_rows=_fabricated_forecast_rows(store_id=str(uuid.uuid4()), days=28),
         )
-    with pytest.raises(readback.SimulatedDataValidationError, match="FORECAST_VIEW_VERSION_MISMATCH"):
-        readback.build_cross_module_simulated_reconciliation(
-            spec=spec,
-            manifest=manifest_1,
-            format_spec=format_spec,
-            forecast_daily_rows=_fabricated_forecast_rows(view_version="forecast-training-view-v1", days=28),
-        )
+    for legacy_view_version in ("forecast-training-view-v1", FORECASTOPS_FEATURE_SCHEMA_ID):
+        with pytest.raises(readback.SimulatedDataValidationError, match="FORECAST_VIEW_VERSION_MISMATCH"):
+            readback.build_cross_module_simulated_reconciliation(
+                spec=spec,
+                manifest=manifest_1,
+                format_spec=format_spec,
+                forecast_daily_rows=_fabricated_forecast_rows(view_version=legacy_view_version, days=28),
+            )
     with pytest.raises(readback.SimulatedDataValidationError, match="FORECAST_DATASET_VERSION_MISMATCH"):
         readback.build_cross_module_simulated_reconciliation(
             spec=spec,
@@ -3233,7 +3234,6 @@ def test_unified_simulated_cross_module_reconciliation_and_three_cohort_denomina
 def test_forecast_horizon_mid_series_historical_correction_excludes_affected_origins_and_keeps_healthy() -> None:
     from models.model_ready.contracts import DataBounds
     from models.model_ready.storage import LoadedModelReadyRows, ModelReadyDataError
-    from modules.forecastops.domain import FORECASTOPS_FEATURE_SCHEMA_ID
     from modules.learninghub import LearningHubService
     from modules.learninghub.domain.dataset_snapshot import (
         PointInTimeViolation,
@@ -3265,7 +3265,7 @@ def test_forecast_horizon_mid_series_historical_correction_excludes_affected_ori
             out.append(
                 {
                     "view_name": "forecast_training_view",
-                    "view_version": FORECASTOPS_FEATURE_SCHEMA_ID,
+                    "view_version": MODEL_SPECS["forecastops"].expected_view_version,
                     "entity_id": f"{tenant_id}:{store_id}:{business_date}",
                     "date": business_date,
                     "feature_snapshot_time": fst,
@@ -3280,6 +3280,9 @@ def test_forecast_horizon_mid_series_historical_correction_excludes_affected_ori
                     "revenue_lag_7": rev_lag_1 - 6_000.0,
                     "rolling_mean_7": rev_lag_1 - 3_000.0,
                     "rolling_mean_28": rev_lag_1 - 13_500.0,
+                    # Explicit simulated test-data measurements (not canonical DB measurements).
+                    "data_quality_score": 0.95,
+                    "confidence": 0.9,
                 }
             )
         return out
@@ -3470,6 +3473,32 @@ def test_forecast_horizon_mid_series_historical_correction_excludes_affected_ori
         prepare_model_rows(spec, immature_loaded)
 
 
+def _patch_prepare_with_simulated_confidence_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    confidence: float = 0.8,
+) -> None:
+    """Provide explicit simulated test-data confidence for positive PG snapshot tests.
+
+    Asserts the canonical PostgreSQL forecast-training-view-v3 still emits NULL
+    for unmeasured confidence and keeps views, storage, prepare_model_rows, and
+    simulated_history_readback.py unchanged.
+    """
+    from product_ops.modeling import release as modeling_release
+
+    real_prepare = modeling_release.prepare_model_rows
+
+    def _prepare_with_fixture(spec, loaded):
+        prepared = real_prepare(spec, loaded)
+        assert all(row.mapping["confidence"] is None for row in prepared)
+        return tuple(
+            replace(row, mapping={**row.mapping, "confidence": confidence})
+            for row in prepared
+        )
+
+    monkeypatch.setattr(modeling_release, "prepare_model_rows", _prepare_with_fixture)
+
+
 @pytest.mark.requires_live_env
 def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and_origin_rows(
     intake_blank_db,
@@ -3478,6 +3507,7 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
     from models.model_ready.contracts import DataBounds
     from models.model_ready.storage import PostgresModelReadySource
     from modules.learninghub import LearningHubService
+    from modules.learninghub.domain import DatasetQualityAdmissionError
     from product_ops.modeling.forecast_training import (
         HISTORICAL_CORRECTION_EXCLUSION_REASON,
         HISTORICAL_CORRECTION_OUTSIDE_HORIZON_REASON,
@@ -3597,7 +3627,23 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
             for row in after_exp.rows
         )
         snapshot_as_of = max(r["label_maturity_time"] for r in after_exp.rows)
-        prepared = prepare_model_rows(spec, replace(after_loaded, as_of_time=snapshot_as_of))
+        assert all(row["confidence"] is None for row in after_loaded.rows)
+        unmeasured_prepared = prepare_model_rows(spec, replace(after_loaded, as_of_time=snapshot_as_of))
+        assert len(unmeasured_prepared) == len(after_exp.rows)
+        assert all(row.mapping["confidence"] is None for row in unmeasured_prepared)
+        with pytest.raises(DatasetQualityAdmissionError, match="missing quality fields: confidence"):
+            LearningHubService().register_dataset_snapshot(
+                [row.mapping for row in unmeasured_prepared],
+                require_training_eligible=True,
+            )
+        # Explicit simulated test-data measurement for the positive admission check;
+        # canonical forecast-training-view-v3 intentionally outputs NULL confidence.
+        measured_after_loaded = replace(
+            after_loaded,
+            rows=tuple({**row, "confidence": 0.8} for row in after_loaded.rows),
+            as_of_time=snapshot_as_of,
+        )
+        prepared = prepare_model_rows(spec, measured_after_loaded)
         assert len(prepared) == len(after_exp.rows)
         snapshot = LearningHubService().register_dataset_snapshot(
             [row.mapping for row in prepared],
@@ -3644,9 +3690,14 @@ def test_postgresql_mid_series_historical_correction_preserves_healthy_store_and
         )
         assert windowed_healthy_expected > 0
         windowed_as_of = max(r["label_maturity_time"] for r in windowed_exp.rows)
-        windowed_prepared = prepare_model_rows(
-            spec, replace(windowed_loaded, as_of_time=windowed_as_of)
+        assert all(row["confidence"] is None for row in windowed_loaded.rows)
+        # Explicit simulated test-data measurement for the positive windowed check.
+        measured_windowed_loaded = replace(
+            windowed_loaded,
+            rows=tuple({**row, "confidence": 0.8} for row in windowed_loaded.rows),
+            as_of_time=windowed_as_of,
         )
+        windowed_prepared = prepare_model_rows(spec, measured_windowed_loaded)
         windowed_snapshot = LearningHubService().register_dataset_snapshot(
             [row.mapping for row in windowed_prepared],
             require_training_eligible=True,
@@ -3931,11 +3982,21 @@ def test_postgresql_forecast_historical_correction_exact_maturity_boundary_reach
 def test_postgresql_readback_cli_cross_module_snapshot_reuse_and_rerun_idempotency(
     intake_blank_db,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify full PG16 readback reuses persisted DatasetSnapshot ID, scores HeatZone, and separates cohorts."""
     import argparse
 
+    with intake_blank_db.connect() as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Readback CLI canonical migrations require PostGIS; bundled pgserver lacks it")
+
     readback = _load_readback_module()
+    # Explicit simulated test-data confidence for positive snapshot reuse and rerun
+    # idempotency; NULL confidence refusal is verified in companion PostgreSQL cases.
+    _patch_prepare_with_simulated_confidence_fixture(monkeypatch)
     args = argparse.Namespace(
         as_of="2026-12-02",
         stores=3,
@@ -3974,6 +4035,7 @@ def test_postgresql_readback_cli_cross_module_snapshot_reuse_and_rerun_idempoten
 def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
     intake_blank_db,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Codex2 Round-3 Finding #3 via real PG16 view/load (no parallel model-ready builder)."""
     import contextlib
@@ -3989,8 +4051,15 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
     from apps.data_platform.source import MongoSource
     from apps.data_platform.store import PsycopgCanonicalStore
     from models.model_ready.contracts import DataBounds
+    from modules.learninghub.domain import DatasetQualityAdmissionError
     from product_ops.data_platform import backfill
     from tests.site_economics_fixtures import synthetic_g2_format
+
+    with intake_blank_db.connect() as connection:
+        if not connection.execute(
+            "SELECT 1 FROM pg_available_extensions WHERE name = 'postgis'"
+        ).fetchone():
+            pytest.skip("Full canonical migrations require PostGIS; bundled pgserver lacks it")
 
     readback = _load_readback_module()
     scratch = tmp_path / "pg-r3-scratch"
@@ -4094,6 +4163,20 @@ def test_postgresql_snapshot_record_content_and_lag_tamper_rejected(
         datetime.combine(last_utc_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
         100_000,
     )
+    with pytest.raises(DatasetQualityAdmissionError, match="missing quality fields: confidence"):
+        readback._collect_readback_state(
+            params=params,
+            spec=spec,
+            model_spec=MODEL_SPECS["forecastops"],
+            bounds=bounds,
+            first_utc_day=first_utc_day,
+            last_utc_day=last_utc_day,
+            expected_orders=len(orders),
+            scenario_events=effective_events,
+            snapshot_db_path=scratch / "snap-unmeasured.sqlite3",
+            snapshot_run_id="pg-r3-unmeasured",
+        )
+    _patch_prepare_with_simulated_confidence_fixture(monkeypatch)
     capture: dict[str, object] = {}
     state = readback._collect_readback_state(
         params=params,
