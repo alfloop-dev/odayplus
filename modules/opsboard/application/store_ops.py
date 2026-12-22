@@ -9,16 +9,18 @@ restart when durable persistence is enabled.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
 import hashlib
 import json
 import math
 import threading
 from collections.abc import Callable, Iterable, Mapping, MutableMapping
-from datetime import UTC, datetime
-from typing import Any, NoReturn, Protocol, TypeVar
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal, NoReturn, Protocol, TypeVar
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from modules.forecastops.domain.forecasting import (
     LIGHT_DIMENSION_SPECS,
@@ -39,6 +41,7 @@ from modules.opsboard.domain.store_ops_reviews import (
     ReplyReviewSubmission,
     TransferSubmission,
     TriageSubmission,
+    _ReviewRecord,
     record_contract,
 )
 from shared.audit.events import AuditEvent, InMemoryAuditLog
@@ -109,6 +112,83 @@ _PERMITTED_CAMERA_PURPOSE_KEYWORDS = (
 )
 
 _SEVERITY_WEIGHT = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+#: Store Ops actions executed by an upstream system (device controller or
+#: customer-service platform). Recording the action only requests the command;
+#: whether it ran is known only from a backfilled upstream result. The window
+#: is how long ODay waits for that result before the command reads ``timeout``.
+_UPSTREAM_COMMAND_RESULT_WINDOWS = {
+    "iotRestart": timedelta(minutes=15),
+    "remoteRestart": timedelta(minutes=15),
+    "customerCallback": timedelta(hours=24),
+}
+_COMMAND_REPORT_CLOCK_SKEW = timedelta(minutes=5)
+_TERMINAL_COMMAND_RESULTS = frozenset({"succeeded", "failed", "rejected"})
+_COMMAND_RESULT_AUDIT_ACTION = "issue.command-result"
+
+
+class CommandResultSubmission(BaseModel):
+    """An upstream reply for one requested Store Ops command.
+
+    ``timeout`` and ``unknown`` are non-terminal: a later upstream reply may
+    still settle the command. Only ``succeeded`` confirms execution.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    commandId: str = Field(min_length=1)
+    resultStatus: Literal["succeeded", "failed", "rejected", "timeout", "unknown"]
+    reportedAt: str
+    upstreamReference: str | None = None
+    resultSummary: str | None = None
+    attachmentIds: list[str] = Field(default_factory=list)
+
+    @field_validator("reportedAt")
+    @classmethod
+    def validate_reported_at(cls, value: str) -> str:
+        if datetime.fromisoformat(value).utcoffset() is None:
+            raise ValueError("An upstream report time requires an offset")
+        return value
+
+
+class CommandResultAttachmentRef(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    id: str
+    contentSha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CommandResultRecord(_ReviewRecord):
+    """Persisted upstream reply, kept apart from the operator's command request."""
+
+    action: Literal["command-result"] = "command-result"
+    commandId: str
+    commandActionType: str
+    resultDeadlineAt: str
+    receivedAfterDeadline: bool
+    executionConfirmed: bool
+    attachments: list[CommandResultAttachmentRef]
+    submission: CommandResultSubmission
+    # The reply arrived through the operator API; no live device or
+    # customer-service connection is certified by this record.
+    resultChannel: Literal["operator_api_backfill"] = "operator_api_backfill"
+    upstreamConnection: Literal["not_verified"] = "not_verified"
+
+    @model_validator(mode="after")
+    def validate_execution_confirmation(self) -> CommandResultRecord:
+        if self.executionConfirmed != (self.submission.resultStatus == "succeeded"):
+            raise ValueError("Only a succeeded upstream result confirms execution")
+        if self.commandActionType not in _UPSTREAM_COMMAND_RESULT_WINDOWS:
+            raise ValueError("Only upstream commands accept results")
+        return self
+
+
+class _CommandResultReplay(Exception):
+    """An identical upstream reply was already recorded; nothing is written."""
+
+    def __init__(self, record: Mapping[str, Any]) -> None:
+        super().__init__(record.get("id"))
+        self.record = dict(record)
 
 
 class StoreOpsError(Exception):
@@ -1146,13 +1226,13 @@ class StoreOpsService:
 
     def get_issue(self, issue_id: str) -> dict[str, Any]:
         state = self._repository.get_state()
-        return _clone(_find_issue(state, issue_id))
+        return _issue_view(_find_issue(state, issue_id))
 
     def issue_evidence(self, issue_id: str) -> dict[str, Any]:
         state = self._repository.get_state()
         issue = _find_issue(state, issue_id)
         evidence = [item for item in state["evidence"] if item["id"] in issue["evidenceIds"]]
-        return {"issue": _clone(issue), "evidence": [
+        return {"issue": _issue_view(issue), "evidence": [
             _camera_metadata_only(item) if item.get("kind") == "camera" else _clone(item)
             for item in evidence
         ] if self._require_live_data or self._repository.is_live else _clone(evidence)}
@@ -1189,6 +1269,10 @@ class StoreOpsService:
             if att.get("issueId") == issue_id and att.get("id") == attachment_id:
                 if tenant_id and att.get("tenantId") and att.get("tenantId") != tenant_id:
                     raise StoreOpsNotFound(f"attachment not found for tenant: {attachment_id}")
+                if _attachment_content_integrity(att) == "mismatch":
+                    raise StoreOpsLiveDataUnavailable(
+                        f"attachment content does not match its recorded SHA-256: {attachment_id}"
+                    )
                 return mask_attachment(att, masking_profile=masking_profile, user_roles=user_roles)
         raise StoreOpsNotFound(f"attachment not found: {attachment_id}")
 
@@ -1209,12 +1293,24 @@ class StoreOpsService:
                 raise StoreOpsPolicyError("attachment filename is required")
 
             existing = [a for a in state.get("attachments", []) if a.get("issueId") == issue_id]
-            att_id = f"ATT-{issue_id.split('-')[-1]}-{len(existing) + 1:02d}"
+            taken_ids = {str(a.get("id")) for a in state.get("attachments", [])}
+            ordinal = len(existing) + 1
+            # A deleted attachment must not hand its id (and so its readback)
+            # to a later upload.
+            while f"ATT-{issue_id.split('-')[-1]}-{ordinal:02d}" in taken_ids:
+                ordinal += 1
+            att_id = f"ATT-{issue_id.split('-')[-1]}-{ordinal:02d}"
             file_type = str(payload.get("fileType", "application/octet-stream"))
             classification = str(payload.get("classification", "site_photo"))
             sensitivity = str(payload.get("sensitivityLevel", "controlled"))
             content_b64 = payload.get("contentBase64") or None
-            size_bytes = len(content_b64) if content_b64 else int(payload.get("sizeBytes", 1024))
+            content_sha256 = None
+            if content_b64:
+                content = _decode_attachment_content(content_b64)
+                size_bytes = len(content)
+                content_sha256 = hashlib.sha256(content).hexdigest()
+            else:
+                size_bytes = int(payload.get("sizeBytes", 1024))
 
             attachment_record = {
                 "id": att_id,
@@ -1229,6 +1325,7 @@ class StoreOpsService:
                 "uploadedAt": _now_iso(),
                 "storageUri": f"store-ops/attachments/{issue_id}/{att_id}-{filename}",
                 "contentBase64": content_b64,
+                "contentSha256": content_sha256,
             }
             if "attachments" not in state:
                 state["attachments"] = []
@@ -1247,6 +1344,8 @@ class StoreOpsService:
                     "classification": classification,
                     "sensitivityLevel": sensitivity,
                     "filename": filename,
+                    "sizeBytes": size_bytes,
+                    "contentSha256": content_sha256,
                 },
             )
             return attachment_record
@@ -1312,6 +1411,15 @@ class StoreOpsService:
                     break
             if found_idx == -1:
                 raise StoreOpsNotFound(f"attachment not found: {attachment_id}")
+            issue = _find_issue(state, issue_id)
+            if any(
+                ref.get("id") == attachment_id
+                for record in issue.get("commandResults", [])
+                for ref in record.get("attachments", [])
+            ):
+                raise StoreOpsConflict(
+                    f"attachment {attachment_id} is evidence of a recorded command result"
+                )
 
             attachments.pop(found_idx)
             _append_audit_event(
@@ -1354,6 +1462,7 @@ class StoreOpsService:
             source_updated_at = issue["updatedAt"]
             review_submission = None
             workflow_submission = None
+            command_result = None
 
             if normalized_action == "triage":
                 workflow_submission = self._apply_triage(issue, payload)
@@ -1371,24 +1480,44 @@ class StoreOpsService:
                 review_submission = self._apply_reply_review(issue, payload)
             elif normalized_action == "transfer":
                 workflow_submission = self._apply_transfer(issue, payload)
+            elif normalized_action == "command-result":
+                command_result = self._apply_command_result(state, issue, payload)
             else:
                 raise StoreOpsNotFound(f"unknown Store Ops action: {action_type}")
 
             issue["updatedAt"] = _now_iso()
+            audit_metadata: dict[str, Any] = {
+                "issueId": issue_id,
+                "previousStatus": previous_status,
+                "status": issue["status"],
+                "actionType": normalized_action,
+                "idempotencyKey": idempotency_key,
+            }
+            message = f"{issue_id} {normalized_action} moved {previous_status} -> {issue['status']}."
+            if command_result is not None:
+                submission, command, deadline, attachment_refs = command_result
+                audit_metadata.update({
+                    "commandId": submission.commandId,
+                    "commandActionType": command["submission"]["actionType"],
+                    "resultStatus": submission.resultStatus,
+                    "executionConfirmed": submission.resultStatus == "succeeded",
+                    "upstreamReference": submission.upstreamReference,
+                    "attachmentIds": [ref["id"] for ref in attachment_refs],
+                })
+                message = (
+                    f"{issue_id} upstream result for command {submission.commandId}: "
+                    f"{submission.resultStatus}"
+                    + ("" if submission.resultStatus == "succeeded" else " (execution not confirmed)")
+                    + f"; issue {previous_status} -> {issue['status']}."
+                )
             audit = _append_audit_event(
                 state,
                 action=f"issue.{normalized_action}",
                 actor_role_id=actor_role_id,
                 actor_name=actor_name,
                 category="workflow",
-                message=f"{issue_id} {normalized_action} moved {previous_status} -> {issue['status']}.",
-                metadata={
-                    "issueId": issue_id,
-                    "previousStatus": previous_status,
-                    "status": issue["status"],
-                    "actionType": normalized_action,
-                    "idempotencyKey": idempotency_key,
-                },
+                message=message,
+                metadata=audit_metadata,
             )
             shared_audit = AuditEvent(
                 event_type="operator.store_ops.issue_transition",
@@ -1414,19 +1543,56 @@ class StoreOpsService:
                     submission=workflow_submission, source_updated_at=source_updated_at,
                     actor_name=actor_name, actor_role_id=actor_role_id, correlation_id=correlation_id,
                 )
+            elif command_result is not None:
+                submission, command, deadline, attachment_refs = command_result
+                received_at = datetime.fromisoformat(issue["updatedAt"])
+                self._append_submission_record(
+                    state, issue, audit, shared_audit,
+                    record_type=CommandResultRecord, history_key="commandResults",
+                    submission=submission, source_updated_at=source_updated_at,
+                    actor_name=actor_name, actor_role_id=actor_role_id, correlation_id=correlation_id,
+                    extra_fields={
+                        "commandId": submission.commandId,
+                        "commandActionType": command["submission"]["actionType"],
+                        "resultDeadlineAt": deadline.isoformat(),
+                        "receivedAfterDeadline": received_at > deadline,
+                        "executionConfirmed": submission.resultStatus == "succeeded",
+                        "attachments": attachment_refs,
+                    },
+                    hash_key="commandResultHash",
+                )
             return _clone(issue), _clone(audit), shared_audit
 
-        issue, audit, shared_audit = self._update_state(mutate)
+        try:
+            issue, audit, shared_audit = self._update_state(mutate)
+        except _CommandResultReplay as replay:
+            # The same upstream reply was already backfilled: nothing is
+            # written and nothing is executed again.
+            state = self._repository.get_state()
+            issue = _find_issue(state, issue_id)
+            original_audit = next(
+                row for row in state["auditEvents"] if row["id"] == replay.record["workflowAuditId"]
+            )
+            result = self.snapshot()
+            result.update({
+                "issue": self.get_issue(issue_id),
+                "auditEvent": _clone(original_audit),
+                "commandResult": _clone(replay.record),
+                "idempotentReplay": True,
+            })
+            return result
         self._audit_log.record(shared_audit)
 
         result = self.snapshot()
         result.update(
             {
-                "issue": _clone(issue),
+                "issue": _issue_view(issue),
                 "auditEvent": _clone(audit),
                 "idempotentReplay": False,
             }
         )
+        if _normalize_action(action_type) == "command-result":
+            result["commandResult"] = _clone(issue["commandResults"][-1])
         if idempotency_key:
             self._repository.save_idempotency_result(idempotency_key, result)
         return result
@@ -1436,6 +1602,7 @@ class StoreOpsService:
         audit: dict[str, Any], shared_audit: AuditEvent, *, record_type: Any,
         history_key: str, submission: Any, source_updated_at: str,
         actor_name: str, actor_role_id: str, correlation_id: str,
+        extra_fields: Mapping[str, Any] | None = None, hash_key: str = "reviewRecordHash",
     ) -> None:
         history = issue.get(history_key, [])
         if not isinstance(history, list):
@@ -1457,16 +1624,14 @@ class StoreOpsService:
                 recordedAt=issue["updatedAt"], correlationId=correlation_id,
                 workflowAuditId=audit["id"], auditEventId=shared_audit.event_id,
                 sourceIssueUpdatedAt=source_updated_at, evidenceIds=evidence_ids,
-                submission=submission,
+                submission=submission, **dict(extra_fields or {}),
             ).model_dump(mode="json")
         except ValidationError as exc:
             raise StoreOpsLiveDataUnavailable("Store Ops review source is invalid") from exc
         issue[history_key] = [*history, record]
         audit["metadata"].update({
             "workflowAuditId": audit["id"],
-            "reviewRecordHash": hashlib.sha256(
-                json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-            ).hexdigest(),
+            hash_key: _record_digest(record),
         })
 
     def record_camera_purpose(
@@ -1657,6 +1822,61 @@ class StoreOpsService:
             issue["ownerName"] = target_owner
         return submission
 
+    def _apply_command_result(
+        self, state: Mapping[str, Any], issue: MutableMapping[str, Any], payload: Mapping[str, Any]
+    ) -> tuple[CommandResultSubmission, Mapping[str, Any], datetime, list[dict[str, str]]]:
+        """Backfill one upstream reply onto the command request it answers.
+
+        The command request (an ``actions`` workflow record) is never edited.
+        Only ``succeeded`` moves an in-progress issue to ``executed``; a
+        timeout, unknown, failed or rejected reply leaves the issue where it is.
+        """
+        submission = _review_submission(CommandResultSubmission, issue, payload)
+        command = _find_upstream_command(issue, submission.commandId)
+        if command["submission"].get("requiresApproval"):
+            raise StoreOpsConflict(
+                f"command {submission.commandId} awaits approval and was never released upstream"
+            )
+        requested_at = datetime.fromisoformat(command["recordedAt"])
+        reported_at = datetime.fromisoformat(submission.reportedAt)
+        if reported_at < requested_at:
+            raise StoreOpsPolicyError("an upstream result cannot be reported before its command")
+        if reported_at > datetime.now(UTC) + _COMMAND_REPORT_CLOCK_SKEW:
+            raise StoreOpsPolicyError("an upstream result cannot be reported in the future")
+        previous = [
+            record for record in issue.get("commandResults", [])
+            if record["commandId"] == submission.commandId
+        ]
+        for record in previous:
+            if record["submission"] == submission.model_dump(mode="json"):
+                raise _CommandResultReplay(record)
+        settled = [
+            record for record in previous
+            if record["submission"]["resultStatus"] in _TERMINAL_COMMAND_RESULTS
+        ]
+        if settled:
+            raise StoreOpsConflict(
+                f"command {submission.commandId} already settled as "
+                f"{settled[-1]['submission']['resultStatus']}"
+            )
+        attachment_refs: list[dict[str, str]] = []
+        for attachment_id in dict.fromkeys(submission.attachmentIds):
+            attachment = next(
+                (row for row in state.get("attachments", [])
+                 if row.get("issueId") == issue["id"] and row.get("id") == attachment_id),
+                None,
+            )
+            if attachment is None:
+                raise StoreOpsNotFound(f"attachment not found: {attachment_id}")
+            if _attachment_content_integrity(attachment) != "verified":
+                raise StoreOpsPolicyError(
+                    f"attachment {attachment_id} has no content that matches its SHA-256"
+                )
+            attachment_refs.append({"id": attachment_id, "contentSha256": attachment["contentSha256"]})
+        if submission.resultStatus == "succeeded" and issue["status"] == "inprogress":
+            issue["status"] = "executed"
+        return submission, command, _command_deadline(command), attachment_refs
+
     def _filter_issues(
         self,
         state: Mapping[str, Any],
@@ -1711,7 +1931,7 @@ class StoreOpsService:
                 ).lower()
                 if normalized_query not in haystack:
                     continue
-            filtered.append(_clone(issue))
+            filtered.append(_issue_view(issue))
 
         return sorted(
             filtered,
@@ -1768,6 +1988,7 @@ def _normalize_action(action_type: str) -> str:
         "fieldReport": "field-report",
         "cameraPurpose": "camera-purpose",
         "replyReview": "reply-review",
+        "commandResult": "command-result",
     }
     return aliases.get(normalized, normalized)
 
@@ -1787,6 +2008,7 @@ def mask_attachment(
     user_roles: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     item = _clone(dict(attachment))
+    item["contentIntegrity"] = _attachment_content_integrity(attachment)
     classification = str(item.get("classification", "general")).lower()
     sensitivity = str(item.get("sensitivityLevel", "controlled")).lower()
     is_controlled = (
@@ -1825,6 +2047,30 @@ def mask_attachment(
     return item
 
 
+def _decode_attachment_content(content_b64: Any) -> bytes:
+    if not isinstance(content_b64, str):
+        raise StoreOpsPolicyError("attachment content must be base64 text")
+    try:
+        return base64.b64decode(content_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise StoreOpsPolicyError("attachment content is not valid base64") from exc
+
+
+def _attachment_content_integrity(attachment: Mapping[str, Any]) -> str:
+    """``verified`` only when the held bytes still hash to the recorded SHA-256."""
+    content_b64 = attachment.get("contentBase64")
+    recorded = attachment.get("contentSha256")
+    if not content_b64:
+        return "no_content"
+    if not recorded:
+        return "unhashed"
+    try:
+        content = base64.b64decode(str(content_b64), validate=True)
+    except (binascii.Error, ValueError):
+        return "mismatch"
+    return "verified" if hashlib.sha256(content).hexdigest() == recorded else "mismatch"
+
+
 def _find_issue(state: Mapping[str, Any], issue_id: str) -> MutableMapping[str, Any]:
     for issue in state["issues"]:
         if issue["id"] == issue_id:
@@ -1847,9 +2093,7 @@ def _validate_review_history(state: Mapping[str, Any], issue: Mapping[str, Any])
             except (ValueError, TypeError) as exc:
                 raise StoreOpsLiveDataUnavailable("Store Ops review record is invalid") from exc
             audit = audits.get(record["workflowAuditId"])
-            digest = hashlib.sha256(
-                json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-            ).hexdigest()
+            digest = _record_digest(record)
             if (
                 record["id"] in seen or record["id"] != record["workflowAuditId"]
                 or record["issueId"] != issue["id"] or record["storeId"] != issue["storeId"]
@@ -1858,6 +2102,110 @@ def _validate_review_history(state: Mapping[str, Any], issue: Mapping[str, Any])
             ):
                 raise StoreOpsLiveDataUnavailable("Store Ops review source or audit binding is invalid")
             seen.add(record["id"])
+    command_results = issue.get("commandResults", [])
+    if not isinstance(command_results, list):
+        raise StoreOpsLiveDataUnavailable("Store Ops command result history is invalid")
+    seen = set()
+    for record in command_results:
+        try:
+            CommandResultRecord.model_validate(record)
+            command = _find_upstream_command(issue, record["commandId"])
+        except (ValueError, TypeError, StoreOpsNotFound) as exc:
+            raise StoreOpsLiveDataUnavailable("Store Ops command result record is invalid") from exc
+        audit = audits.get(record["workflowAuditId"])
+        if (
+            record["id"] in seen or record["id"] != record["workflowAuditId"]
+            or record["issueId"] != issue["id"] or record["storeId"] != issue["storeId"]
+            or record["commandActionType"] != command["submission"]["actionType"]
+            or audit is None or audit["targetId"] != issue["id"]
+            or audit["action"] != _COMMAND_RESULT_AUDIT_ACTION
+            or audit["metadata"].get("commandId") != record["commandId"]
+            or audit["metadata"].get("resultStatus") != record["submission"]["resultStatus"]
+            or audit["metadata"].get("commandResultHash") != _record_digest(record)
+        ):
+            raise StoreOpsLiveDataUnavailable("Store Ops command result or audit binding is invalid")
+        seen.add(record["id"])
+
+
+def _record_digest(record: Mapping[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def _find_upstream_command(issue: Mapping[str, Any], command_id: str) -> Mapping[str, Any]:
+    for record in issue.get("workflowRecords", []):
+        if (
+            record.get("id") == command_id
+            and record.get("action") == "actions"
+            and record["submission"].get("actionType") in _UPSTREAM_COMMAND_RESULT_WINDOWS
+        ):
+            return record
+    raise StoreOpsNotFound(f"upstream command not found on issue {issue.get('id')}: {command_id}")
+
+
+def _command_deadline(command: Mapping[str, Any]) -> datetime:
+    return datetime.fromisoformat(command["recordedAt"]) + _UPSTREAM_COMMAND_RESULT_WINDOWS[
+        command["submission"]["actionType"]
+    ]
+
+
+def _command_ledger(issue: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]]:
+    """Read-time view of every upstream command on an issue and its latest reply.
+
+    ``requested`` means ODay recorded the command and is still inside the reply
+    window; it is not an execution. With no reply after the window the command
+    reads ``timeout``. Only a ``succeeded`` reply sets ``executionConfirmed``.
+    """
+    ledger = []
+    results = issue.get("commandResults", [])
+    for command in issue.get("workflowRecords", []):
+        if (
+            command.get("action") != "actions"
+            or command["submission"].get("actionType") not in _UPSTREAM_COMMAND_RESULT_WINDOWS
+        ):
+            continue
+        deadline = _command_deadline(command)
+        replies = [record for record in results if record["commandId"] == command["id"]]
+        latest = replies[-1] if replies else None
+        if command["submission"].get("requiresApproval"):
+            status, timeout_source = "awaiting_approval", None
+        elif latest is not None:
+            status = latest["submission"]["resultStatus"]
+            timeout_source = "upstream_reported" if status == "timeout" else None
+        elif now > deadline:
+            status, timeout_source = "timeout", "reply_window_elapsed"
+        else:
+            status, timeout_source = "requested", None
+        ledger.append({
+            "commandId": command["id"],
+            "actionType": command["submission"]["actionType"],
+            "requestedAt": command["recordedAt"],
+            "resultDeadlineAt": deadline.isoformat(),
+            "status": status,
+            "executionConfirmed": status == "succeeded",
+            "timeoutSource": timeout_source,
+            "resultRecordIds": [record["id"] for record in replies],
+            "latestResult": None if latest is None else {
+                "id": latest["id"],
+                "resultStatus": latest["submission"]["resultStatus"],
+                "reportedAt": latest["submission"]["reportedAt"],
+                "recordedAt": latest["recordedAt"],
+                "upstreamReference": latest["submission"].get("upstreamReference"),
+                "receivedAfterDeadline": latest["receivedAfterDeadline"],
+                "attachments": _clone(latest["attachments"]),
+            },
+            "upstreamConnection": "not_verified",
+        })
+    return ledger
+
+
+def _issue_view(issue: Mapping[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+    view = _clone(issue)
+    ledger = _command_ledger(issue, now=now or datetime.now(UTC))
+    if ledger:
+        view["commands"] = ledger
+    return view
 
 
 def _find_camera_evidence(
