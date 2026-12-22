@@ -233,6 +233,15 @@ def test_sql_v2_worker_persists_four_independent_dimensions_and_reopens(
         forecasts = reloaded.history(case.tenant_id, "store-w28-pg")
         assert {row.target_metric for row in forecasts} == set(OPERATIONAL_DIMENSIONS)
         assert len({row.forecast_output_id for row in forecasts}) == 4
+        # Versions count per store and dimension, and every dimension of the
+        # same batch is current (the store group keeps a unique storage seq).
+        assert {row.target_metric: row.forecast_version for row in forecasts} == {
+            metric: 1 for metric in OPERATIONAL_DIMENSIONS
+        }
+        current = [row for row in reloaded.latest_forecasts(case.tenant_id) if row.store_id == "store-w28-pg"]
+        assert sorted(row.forecast_output_id for row in current) == sorted(
+            row.forecast_output_id for row in forecasts
+        )
         predictions = reloaded.get_predictions(case.tenant_id, "pred-run-forecast-" + case.job.job_id)
         assert len(predictions) == 4
         assert {row.target_name: row.unit for row in predictions} == {

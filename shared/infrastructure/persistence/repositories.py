@@ -607,16 +607,15 @@ class DurableForecastOpsRepository:
                     "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
                     (f"{collection}:{forecast.store_id}",),
                 )
-            # Versions count per store and dimension (the store lock above
-            # serializes both): another dimension's output in the same batch
-            # is not a newer version of this one.
-            version = sum(
-                1
-                for item in self._store.list_by_group(collection, forecast.store_id)
-                if item.target_metric == forecast.target_metric
-            ) + 1
+            # The store lock above serializes both counters. ``seq`` stays the
+            # store's storage sequence (unique per group); the forecast version
+            # counts per store and dimension, so another dimension's output in
+            # the same batch is not a newer version of this one.
+            stored = self._store.list_by_group(collection, forecast.store_id)
             versioned = forecast.with_version(
-                forecast_version=version,
+                forecast_version=sum(
+                    1 for item in stored if item.target_metric == forecast.target_metric
+                ) + 1,
                 forecast_output_id=forecast.forecast_output_id,
             )
             self._store.put(
@@ -624,7 +623,7 @@ class DurableForecastOpsRepository:
                 versioned.forecast_output_id,
                 versioned,
                 group_key=versioned.store_id,
-                seq=version,
+                seq=len(stored) + 1,
             )
             return versioned
 
