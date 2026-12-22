@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import json
 import math
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta, timezone
 from fractions import Fraction
 from typing import Any
@@ -29,6 +30,7 @@ from models.sitescore.opening_outcome import (
 )
 from models.sitescore.prediction_source import (
     build_sitescore_prediction_source_receipt,
+    verify_sitescore_prediction_source,
 )
 from product_ops.modeling.sitescore_outcome_benchmark import (
     run_benchmark_from_inventory,
@@ -298,6 +300,181 @@ def test_sitescore_model_card_generation():
     assert dict_card["metrics_summary"]["m6_coverage_ratio"] == 1.0
 
 
+@pytest.mark.parametrize(
+    ("evidence", "expected"),
+    [
+        ({"opened_on": "2026-09-15"}, 0),  # 89 days, even with a zero label
+        ({"opened_on": "2026-09-14"}, 0),  # age-only without complete 90d window
+        ({"store_age_days": 89}, 0),
+        ({"store_age_days": 90}, 0),  # store_age_days alone never proves 90d window
+        ({"opened_on": "2026-09-14", "store_age_days": 90}, 0),  # both age fields, still no window
+        ({"opened_on": "2026-09-14", "90d_days": 90}, 1),
+        ({"opened_on": "2026-09-14", "label_covered_days": 90}, 1),
+        ({"opened_on": "2026-09-14", "label_covered_days": 89}, 0),
+        ({"opened_on": "2026-09-14", "label_covered_days": 400}, 0),  # contradictory > observable age
+        ({"opened_on": "2026-09-14", "90d_days": 400}, 0),  # contradictory > observable age
+        ({"opened_on": "2026-09-14", "90d_days": 401}, 0),  # contradictory > observable age
+        ({"opened_on": "2026-09-14", "store_age_days": 400, "90d_days": 400}, 0),  # contradicts opened_on
+        ({"opened_on": "2026-09-15", "90d_days": 90}, 0),
+        ({"m6_days": 180, "m12_days": 365}, 0),  # windows without any store age
+        ({"opened_on": "2025-01-01", "m6_days": 180, "m6_covered": False}, 0),  # incomplete M6 cannot prove 90d
+        ({"m6_days": 180, "m6_covered": False}, 0),  # Round-2 Blocker 1b reproducer
+        ({"m12_days": 365, "m12_covered": False}, 0),  # incomplete M12 cannot prove 90d
+        ({"m6_days": 180, "m6_covered": False, "m12_days": 365}, 0),
+        ({"m6_days": 89, "store_age_days": 400}, 0),
+        ({"m12_days": 89, "opened_on": "2025-01-01"}, 0),
+        ({"90d_days": 89, "store_age_days": 400}, 0),
+        ({"90d_days": 90, "store_age_days": 400}, 1),
+        ({"90d_days": 90}, 0),  # a window is not a store age
+        ({"opened_on": "2026-09-14", "store_age_days": 400, "90d_days": 90}, 0),  # age contradicts opened_on
+        ({"opened_on": "2025-01-01", "store_age_days": 90, "90d_days": 90}, 0),  # smaller age cannot be reconciled
+        ({"opened_on": "2026-09-14", "store_age_days": 90, "90d_days": 90}, 1),
+        ({"90d_days": 400, "opened_on": "2026-09-15", "store_age_days": 400}, 0),
+        ({"90d_days": 400, "opened_on": "2026-12-14", "store_age_days": 400}, 0),
+        ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 90, "exclusion_reason": None}, 1),
+        ({"opened_on": "2026-09-14", "data_quality_score": 0.0, "label_horizon_days": 90, "exclusion_reason": None}, 0),
+        ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 90, "exclusion_reason": "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE"}, 0),
+        ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 400, "exclusion_reason": None}, 0),
+        ({"opened_on": "invalid", "store_age_days": 400, "90d_days": 90}, 0),
+        ({"opened_on": "   ", "store_age_days": 400, "90d_days": 90}, 0),
+        ({"opened_on": False, "store_age_days": 400, "90d_days": 90}, 0),
+        ({"opened_on": "", "store_age_days": 90}, 0),  # missing opened_on + store_age_days alone
+        ({"opened_on": "", "store_age_days": 90, "90d_days": 90}, 1),
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": "2026-12-13T00:00:00Z"}, 1),
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": "2026-12-13T00:00:01Z"}, 0),
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": "2026-12-18T00:00:00Z"}, 0),  # Day 95 at Day 90
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": "2026-12-12T23:59:59Z"}, 0),  # early contradiction
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": "2026-12-13T00:00:00"}, 0),  # naive timestamp
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": None}, 0),
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_maturity_time": "invalid"}, 0),
+        # Store age alone fixes the opening day as well, so the label cannot mature before its day 90.
+        ({"store_age_days": 90, "90d_days": 90, "label_maturity_time": "2026-12-12T23:59:59Z"}, 0),
+        ({"store_age_days": 90, "90d_days": 90, "label_maturity_time": "2026-12-13T00:00:00Z"}, 1),
+        ({"store_age_days": 100, "90d_days": 90, "label_maturity_time": "2026-12-02T23:59:59Z"}, 0),
+        ({"store_age_days": 100, "90d_days": 90, "label_maturity_time": "2026-12-03T00:00:00Z"}, 1),
+        ({"opened_on": "2026-09-04", "90d_days": 90, "label_maturity_time": "2026-12-02T23:59:59Z"}, 0),
+        ({"90d_days": float("inf"), "store_age_days": 400}, 0),
+        ({"90d_days": True, "store_age_days": 400}, 0),
+        ({"90d_days": "90", "store_age_days": 400}, 0),
+        ({"store_age_days": float("nan")}, 0),
+        ({}, 0),
+        # Each window alone contradicts a 90-day-old store.
+        ({"opened_on": "2026-09-14", "m6_days": 180}, 0),
+        ({"opened_on": "2026-09-14", "m12_days": 365}, 0),
+        ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 91}, 0),
+        # A valid window never hides another contradictory or invalid one.
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_covered_days": 91}, 0),
+        ({"opened_on": "2026-09-14", "90d_days": 90, "data_quality_score": 1.0, "label_horizon_days": 400}, 0),
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_horizon_days": 400}, 0),
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_horizon_days": 89}, 0),
+        ({"opened_on": "2026-09-14", "label_covered_days": 90, "m6_days": 180}, 0),
+        ({"opened_on": "2026-09-14", "label_covered_days": 90, "m12_days": 365}, 0),
+        ({"opened_on": "2026-09-14", "label_covered_days": 90, "m6_days": 89}, 0),
+        ({"opened_on": "2026-09-14", "label_covered_days": 90, "m12_days": float("nan")}, 0),
+        ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 90, "m6_days": 180}, 0),
+        ({"opened_on": "2026-09-14", "data_quality_score": 1.0, "label_horizon_days": 90, "m12_days": 365}, 0),
+        # Consistent windows stay mature.
+        ({"opened_on": "2026-09-14", "90d_days": 90, "label_covered_days": 90, "m6_days": 90, "m12_days": 90}, 1),
+        ({"opened_on": "2026-06-16", "m6_days": 180}, 1),
+        ({"opened_on": "2025-12-13", "m12_days": 365}, 1),
+        ({"opened_on": "2025-12-13", "label_covered_days": 90, "label_horizon_days": 90, "m6_days": 180, "m12_days": 365}, 1),
+        ({"store_age_days": 400, "90d_days": 90, "m6_days": 100, "m6_covered": False}, 1),
+        # A long window proves the first 90 days only when it observed every day the store lived in it;
+        # otherwise the missing days may fall inside them.
+        ({"store_age_days": 400, "m6_days": 179}, 0),
+        ({"store_age_days": 400, "m12_days": 364}, 0),
+        ({"store_age_days": 200, "m6_days": 120}, 0),
+        ({"store_age_days": 200, "m6_days": 179, "m12_days": 199}, 0),
+        ({"store_age_days": 400, "m6_days": 179, "m12_days": 365}, 1),
+        ({"store_age_days": 120, "m6_days": 120}, 1),
+        ({"store_age_days": 200, "m12_days": 200}, 1),
+        # A nominal horizon alone proves nothing without the view's completeness score.
+        ({"opened_on": "2025-12-13", "label_horizon_days": 90}, 0),
+    ],
+)
+def test_90d_maturity_uses_age_and_complete_window_before_all_aggregates(monkeypatch, evidence, expected):
+    observed = "2026-12-13T00:00:00Z"
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    records = [dict(
+        is_training_eligible=True, realized_90d_net_revenue=0, predicted_revenue=0,
+        p10=0, p90=0,
+        realized_180d_net_revenue=0, realized_365d_net_revenue=0, **evidence,
+    )]
+    result = run_benchmark_from_inventory(records=records, observed_at=observed)
+    assert (result.observed_count, result.eligible_count) == (1, 1)
+    assert result.mature_label_count == expected
+    assert result.matched_prediction_count == expected
+    assert result.interval_bounds_count == expected
+    assert result.in_p80_count == expected
+    assert sum(segment["record_count"] for segment in result.segment_metrics) == expected
+    if not expected:
+        assert (result.m6_coverage_ratio, result.m12_coverage_ratio) == (0.0, 0.0)
+        bound = result.m6_mature_count or result.m12_mature_count
+        assert (result.mature_population_digest == "UNAVAILABLE") is not bool(bound)
+        assert result.calibration_summary["measured_90d_mae"] is None
+    card = build_sitescore_opening_outcome_model_card(result)
+    receipt = json.loads(json.dumps(build_sitescore_gate2_receipt(result, model_card=card), allow_nan=False))
+    assert receipt["handback"]["outcome_backfill_contract"]["mature_count"] == expected
+    definition = receipt["handback"]["outcome_backfill_contract"]["maturity_definition"]
+    assert "observable_age_days >= 90" in definition
+    assert "contradictory windows exceeding observable period" in definition
+    verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=records)
+    assert verification.is_valid, verification.errors
+
+
+@pytest.mark.parametrize("observed", ["invalid", "", 0, False, [], {}])
+def test_90d_invalid_explicit_as_of_never_defaults_to_now(observed):
+    result = run_benchmark_from_inventory(records=[dict(
+        is_training_eligible=True, opened_on="2025-01-01", store_age_days=400, **{"90d_days": 90},
+        realized_90d_net_revenue=0, realized_180d_net_revenue=0, realized_365d_net_revenue=0,
+    )], observed_at=observed)
+    assert (result.mature_label_count, result.m6_mature_count, result.m12_mature_count) == (0, 0, 0)
+    assert not result.is_gate2_passed
+
+
+def test_90d_timezone_boundary_and_receipt_recomputation(monkeypatch):
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    records = [dict(
+        store_id="boundary", is_training_eligible=True, opened_on="2026-09-14T00:00:00+08:00",
+        store_age_days=90, **{"90d_days": 90}, realized_90d_net_revenue=0, predicted_revenue=0,
+    )]
+    for observed, expected in [
+        ("2026-12-13T00:00:00Z", 1),
+        ("2026-12-12T20:00:00-04:00", 1),
+        ("2026-12-13T08:00:00+08:00", 1),
+        (datetime(2026, 12, 13, 8, tzinfo=timezone(timedelta(hours=8))), 1),
+        ("2026-12-13T00:00:00+08:00", 0),
+    ]:
+        result = run_benchmark_from_inventory(records=records, observed_at=observed)
+        assert result.mature_label_count == expected
+        card = build_sitescore_opening_outcome_model_card(result)
+        receipt = build_sitescore_gate2_receipt(result, model_card=card)
+        verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=records)
+        assert verification.is_valid, verification.errors
+        # Contradictory 400/401-day windows at Day 90 must be rejected.
+        for bad_days in (400, 401):
+            contradictory = [dict(records[0], **{"90d_days": bad_days})]
+            contradictory_result = run_benchmark_from_inventory(records=contradictory, observed_at=observed)
+            assert contradictory_result.mature_label_count == 0
+            if expected:
+                verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=contradictory)
+                assert not verification.is_valid
+                assert any("mature_label_count" in error for error in verification.errors)
+        # Adding a consistent window bound keeps maturity while binding the new digest.
+        changed = [dict(records[0], label_covered_days=90)]
+        if expected:
+            changed_result = run_benchmark_from_inventory(records=changed, observed_at=observed)
+            assert changed_result.mature_label_count == expected
+            assert changed_result.mature_population_digest != result.mature_population_digest
+            verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=changed)
+            assert not verification.is_valid
+        changed = [dict(records[0], opened_on="2026-09-15")]
+        if expected:
+            verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=changed)
+            assert not verification.is_valid
+            assert any("mature_label_count" in error for error in verification.errors)
+
+
 def test_sitescore_opening_outcome_null_vs_zero_outcomes():
     # B1 regression test: PostgreSQL NULL realized_90d_net_revenue remains None and is excluded, while numeric 0.0 remains a mature label
     null_record = {
@@ -306,6 +483,7 @@ def test_sitescore_opening_outcome_null_vs_zero_outcomes():
         "target_format_code": "CONVENIENCE_STANDARD",
         "opened_on": "2025-01-01",
         "is_training_eligible": True,
+        "90d_days": 90,
         "realized_90d_net_revenue": None,
     }
     zero_record = {
@@ -314,6 +492,7 @@ def test_sitescore_opening_outcome_null_vs_zero_outcomes():
         "target_format_code": "CONVENIENCE_STANDARD",
         "opened_on": "2025-01-01",
         "is_training_eligible": True,
+        "90d_days": 90,
         "realized_90d_net_revenue": 0.0,
     }
     result_null = evaluate_sitescore_opening_outcome_benchmark([null_record], provenance="pg16_query")
@@ -356,6 +535,7 @@ def test_sitescore_opening_outcome_age_alone_never_satisfies_coverage():
         include_bounds=True,
     )
     for r in records:
+        r["opened_on"] = None
         r["store_age_days"] = 500
 
     result = evaluate_sitescore_opening_outcome_benchmark(records, provenance="authenticated_governed_records")
@@ -384,6 +564,804 @@ def test_cli_inventory_runner_and_evidence_doc(tmp_path):
     assert "Gate 2 Receipt: SiteScore Opening Outcome Calibration Benchmark" in content
     assert "REJECTED_GOVERNED_DISABLED" in content
     assert "NO_SOURCE_INVENTORY" in content
+
+
+def _project_inventory_query(sql: str, rows: list[dict[str, Any]]) -> tuple[list[str], list[tuple[Any, ...]]]:
+    """Evaluate only the query's select list: unselected or NULL-filled columns never reach the caller."""
+    select_list = sql.removeprefix("SELECT ").split(" FROM model_ready.candidate_site_view c")[0].split(", ")
+    names = [item.rsplit(" AS ", 1)[-1].split(".")[-1].strip('"') for item in select_list]
+    return names, [
+        tuple(None if item.startswith("NULL::") else row.get(name) for item, name in zip(select_list, names, strict=True))
+        for row in rows
+    ]
+
+
+def _install_fake_inventory(monkeypatch, rows: list[dict[str, Any]], *, has_predictions_table: bool) -> list[str]:
+    """Serve candidate_site_view rows by column name; returns the list of executed statements."""
+    from types import SimpleNamespace
+
+    import psycopg
+
+    executed: list[str] = []
+
+    class FakeCursor:
+        def execute(self, sql: str) -> None:
+            executed.append(sql)
+            if "to_regclass" in sql:
+                names, self._rows = ["to_regclass"], [("sitescore_predictions" if has_predictions_table else None,)]
+            else:
+                names, self._rows = _project_inventory_query(sql, rows)
+            self.description = [SimpleNamespace(name=name) for name in names]
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return self._rows
+
+        def fetchone(self) -> tuple[Any, ...]:
+            return self._rows[0]
+
+        def __enter__(self) -> FakeCursor:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(psycopg, "connect", lambda _: nullcontext(SimpleNamespace(cursor=FakeCursor)))
+    return executed
+
+
+def _handback_rows(result: SiteScoreOpeningOutcomeBenchmarkResult, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rows a data owner gets by running the handback's own query."""
+    names, values = _project_inventory_query(result.handback_payload["discovery_inventory_query"], rows)
+    return [dict(zip(names, value, strict=True)) for value in values]
+
+
+_MATRIX_OBSERVED = "2026-12-13T00:00:00Z"
+
+
+def _view_row(store_id: str = "store-0", **evidence: Any) -> dict[str, Any]:
+    """One complete zero-revenue candidate_site_view row, 365 days old, with backfilled horizons."""
+    return {
+        "entity_id": f"tenant-001:{store_id}", "store_id": store_id, "target_format_code": "STANDARD",
+        "opened_on": "2025-12-13", "is_training_eligible": True, "label_maturity_time": "2026-03-13T00:00:00Z",
+        "label_horizon_days": 90, "data_quality_score": 1.0, "exclusion_reason": None,
+        "realized_90d_net_revenue": 0.0, "realized_180d_net_revenue": 0.0, "realized_365d_net_revenue": 0.0,
+        "label_covered_days": 90, "m6_days": 180, "m12_days": 365, **evidence,
+    }
+
+
+def _day90_row(**evidence: Any) -> dict[str, Any]:
+    """A store exactly 90 days old: only the 90d horizon can be mature."""
+    return _view_row(**{
+        "opened_on": "2026-09-14", "label_maturity_time": "2026-12-13T00:00:00Z", "90d_days": 90,
+        "label_covered_days": None, "m6_days": None, "m12_days": None, **evidence,
+    })
+
+
+def _with_prediction(row: dict[str, Any], horizon: str, value: float, **overrides: Any) -> dict[str, Any]:
+    """The row the predictions LEFT JOIN returns for one horizon of one store."""
+    return {
+        **row, "prediction_as_of": row["opened_on"], "model_version": "candidate-site-view-v2",
+        "horizon_code": horizon, "predicted_revenue": value, "p10": value * 0.5, "p50": value, "p90": value * 1.5,
+        "dataset_snapshot_id": "sitescore-snapshot-v1", "artifact_lineage_id": "sitescore-artifact-v1", **overrides,
+    }
+
+
+def _prediction_source(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    keys = ("entity_id", "store_id", "opened_on", "target_format_code", "horizon_code", "predicted_revenue", "p10", "p50", "p90")
+    return build_sitescore_prediction_source_receipt(
+        [{key: row[key] for key in keys} for row in rows], dataset_snapshot_id="sitescore-snapshot-v1",
+        model_version="candidate-site-view-v2", artifact_lineage_id="sitescore-artifact-v1", observed_at=_MATRIX_OBSERVED,
+    )
+
+
+def _population(result: SiteScoreOpeningOutcomeBenchmarkResult) -> dict[str, Any]:
+    calibration = result.calibration_summary
+    return {
+        "observed": result.observed_count,
+        "mature": (result.mature_label_count, result.m6_mature_count, result.m12_mature_count),
+        "matched": tuple(calibration[key] for key in (
+            "matched_prediction_count", "m6_matched_prediction_count", "m12_matched_prediction_count")),
+        "mae": tuple(calibration[f"measured_{key}_mae"] for key in ("90d", "m6", "m12")),
+        "status": result.status,
+        "digests": (result.mature_population_digest, result.population_aggregate_digest),
+    }
+
+
+def _assert_entry_points_agree(
+    monkeypatch, rows: list[dict[str, Any]], *, prediction_receipt: dict[str, Any] | None = None,
+    has_predictions_table: bool = False,
+) -> tuple[dict[str, Any], SiteScoreOpeningOutcomeBenchmarkResult]:
+    """Run direct rows, the PG cursor and the handback recomputation, each in both row orders."""
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    populations, receipts, manifests = [], [], []
+    for ordered in (rows, rows[::-1]):
+        direct = run_benchmark_from_inventory(records=ordered, observed_at=_MATRIX_OBSERVED)
+        _install_fake_inventory(monkeypatch, ordered, has_predictions_table=has_predictions_table)
+        from_pg = run_benchmark_from_inventory(
+            db_url="postgresql://mock", prediction_receipt=prediction_receipt, observed_at=_MATRIX_OBSERVED,
+        )
+        assert from_pg.provenance == "pg16_query", from_pg.db_error
+        manifest = json.loads(json.dumps(_handback_rows(from_pg, ordered)))
+        recomputed = run_benchmark_from_inventory(records=manifest, observed_at=_MATRIX_OBSERVED)
+        populations += [_population(result) for result in (direct, from_pg, recomputed)]
+        receipts += [_json_receipt(direct), _json_receipt(from_pg, prediction_receipt)]
+        manifests.append(manifest)
+    assert all(population == populations[0] for population in populations), populations
+    for receipt, card in receipts:
+        for manifest in manifests:
+            verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=manifest)
+            assert verification.errors == ()
+            assert verification.is_valid
+    return populations[0], from_pg
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        # A. Store age: at least one verifiable age, and two ages must agree.
+        pytest.param(_day90_row(), (1, 0, 0), id="A-exact-90-days-from-opened-on"),
+        pytest.param(_day90_row(store_age_days=90), (1, 0, 0), id="A-both-ages-agree"),
+        pytest.param(_day90_row(opened_on=None, store_age_days=90), (1, 0, 0), id="A-store-age-only"),
+        pytest.param(
+            _day90_row(opened_on=None, store_age_days=90, label_maturity_time="2026-12-12T23:59:59Z"),
+            (0, 0, 0), id="A-store-age-only-label-before-day-90"),
+        pytest.param(_day90_row(store_age_days=400), (0, 0, 0), id="A-store-age-exceeds-opening-date"),
+        pytest.param(_day90_row(store_age_days=91), (0, 0, 0), id="A-store-age-one-day-over"),
+        pytest.param(
+            _day90_row(opened_on="2026-08-05", store_age_days=100, label_maturity_time="2026-11-03T00:00:00Z"),
+            (0, 0, 0), id="A-store-age-below-opening-date"),
+        pytest.param(_day90_row(opened_on=None), (0, 0, 0), id="A-window-without-any-age"),
+        pytest.param(_view_row(opened_on=None), (0, 1, 1), id="A-longer-windows-are-not-a-90d-age"),
+        # B. Coverage flags: false is evidence, NULL is missing.
+        pytest.param(_view_row(), (1, 1, 1), id="B-flags-missing"),
+        pytest.param(_view_row(**{"90d_covered": True, "m6_covered": True, "m12_covered": True}), (1, 1, 1), id="B-flags-true"),
+        pytest.param(_view_row(**{"90d_covered": False, "m6_covered": False, "m12_covered": False}), (0, 0, 0), id="B-flags-false"),
+        pytest.param(_view_row(**{"90d_covered": False}), (0, 1, 1), id="B-only-90d-false"),
+        pytest.param(_view_row(m6_covered=False), (1, 0, 1), id="B-only-m6-false"),
+        pytest.param(_view_row(m12_covered=False), (1, 1, 0), id="B-only-m12-false"),
+        # Cases fixed in earlier rounds.
+        pytest.param(_day90_row(**{"90d_days": 400}), (0, 0, 0), id="kept-window-too-long"),
+        pytest.param(_day90_row(**{"90d_days": 89}), (0, 0, 0), id="kept-window-too-short"),
+        pytest.param(_day90_row(label_covered_days=91), (0, 0, 0), id="kept-mixed-contradictory-windows"),
+        pytest.param(_day90_row(label_maturity_time="2026-12-18T00:00:00Z"), (0, 0, 0), id="kept-label-matures-day-95"),
+        pytest.param(_day90_row(label_maturity_time="2026-12-13T08:00:00+08:00"), (1, 0, 0), id="kept-equivalent-timezone"),
+        pytest.param(_view_row(label_covered_days=89), (0, 1, 1), id="kept-independent-m6-m12-denominators"),
+    ],
+)
+def test_entry_points_agree_on_maturity(monkeypatch, row, expected):
+    population, result = _assert_entry_points_agree(monkeypatch, [row])
+    assert population["mature"] == expected
+    assert population["observed"] == 1
+    assert result.status == "GOVERNED_DISABLED"
+
+
+def test_entry_points_count_each_store_once_and_match_predictions_by_horizon(monkeypatch):
+    # C. One store, a 90d prediction of 1 and an M6 prediction of 999, 90d revenue 0.
+    store = _view_row()
+    rows = [_with_prediction(store, "90d", 1.0), _with_prediction(store, "M6", 999.0)]
+    for receipt in (_prediction_source(rows), None):
+        population, result = _assert_entry_points_agree(
+            monkeypatch, rows, prediction_receipt=receipt, has_predictions_table=True)
+        assert population["observed"] == 1
+        assert population["mature"] == (1, 1, 1)
+        assert population["matched"] == (1, 1, 0)
+        assert population["mae"] == (1.0, 999.0, None)
+        assert result.prediction_source_verified is (receipt is not None)
+
+    # An M6-only prediction is not a 90d prediction.
+    population, _ = _assert_entry_points_agree(monkeypatch, rows[1:], has_predictions_table=True)
+    assert (population["matched"], population["mae"]) == ((0, 1, 0), (None, 999.0, None))
+
+    # Several stores and all three horizons, with different errors per horizon.
+    many = [
+        _with_prediction(_view_row(f"store-{index}"), horizon, value + index)
+        for index in range(3) for horizon, value in (("M12", 300.0), ("90d", 10.0), ("M6", 200.0))
+    ]
+    population, _ = _assert_entry_points_agree(
+        monkeypatch, many, prediction_receipt=_prediction_source(many), has_predictions_table=True)
+    assert (population["observed"], population["mature"], population["matched"]) == (3, (3, 3, 3), (3, 3, 3))
+    assert population["mae"] == (11.0, 201.0, 301.0)
+
+
+def test_conflicting_predictions_for_one_horizon_are_never_picked_by_row_order(monkeypatch):
+    store = _view_row()
+    rows = [_with_prediction(store, "90d", 1.0), _with_prediction(store, "90d", 7.0), _with_prediction(store, "M6", 5.0)]
+    population, _ = _assert_entry_points_agree(monkeypatch, rows, has_predictions_table=True)
+    assert (population["observed"], population["mature"]) == (1, (1, 1, 1))
+    assert (population["matched"], population["mae"]) == ((0, 1, 0), (None, 5.0, None))
+
+
+def _pg_prediction_source_verified(monkeypatch, rows: list[dict[str, Any]]) -> bool:
+    """Whether the PostgreSQL entry point accepts the predictions joined to these rows, in either row order."""
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    verified = set()
+    for ordered in (rows, rows[::-1]):
+        _install_fake_inventory(monkeypatch, ordered, has_predictions_table=True)
+        result = run_benchmark_from_inventory(
+            db_url="postgresql://mock", prediction_receipt=_prediction_source(rows), observed_at=_MATRIX_OBSERVED,
+        )
+        assert result.provenance == "pg16_query", result.db_error
+        verified.add(result.prediction_source_verified)
+    assert len(verified) == 1
+    return verified.pop()
+
+
+def _three_horizon_rows(store: dict[str, Any], prediction_90d: float) -> list[dict[str, Any]]:
+    return [
+        _with_prediction(store, horizon, value)
+        for horizon, value in (("90d", prediction_90d), ("M6", prediction_90d * 3 + 7), ("M12", prediction_90d * 5 + 11))
+    ]
+
+
+@pytest.mark.parametrize("store_count", [2, 5])
+def test_substitution_checks_count_each_store_outcome_once(monkeypatch, store_count):
+    # Every store's M6 revenue is exactly twice its 90d revenue. Two stores are too few to call that a
+    # substitution however many horizon rows the predictions join returns; five are enough in either shape.
+    stores = [
+        _view_row(f"store-{index}", realized_90d_net_revenue=100.0 + index, realized_180d_net_revenue=2 * (100.0 + index))
+        for index in range(store_count)
+    ]
+    expected_verified = store_count < 5
+    for rows in (
+        [row for index, store in enumerate(stores) for row in _three_horizon_rows(store, 50.0 + index)],
+        [_with_prediction(store, "90d", 50.0 + index) for index, store in enumerate(stores)],
+    ):
+        assert _pg_prediction_source_verified(monkeypatch, rows) is expected_verified
+
+        verification = verify_sitescore_prediction_source(
+            rows, prediction_receipt=_prediction_source(rows), provenance="pg16_query")
+        multiplier_errors = [err for err in verification.errors if "fixed multiplier" in err]
+        assert bool(multiplier_errors) is not expected_verified
+        assert all(f"all {store_count} M6 outcomes" in err for err in multiplier_errors)
+
+
+@pytest.mark.parametrize("store_count", [2, 5])
+def test_y_pred_equals_y_true_counts_90d_predictions_per_store(monkeypatch, store_count):
+    # 90d predictions equal to the 90d label: longer-horizon predictions neither hide five such stores
+    # nor turn two stores into six matching rows.
+    stores = [_view_row(f"store-{index}", realized_90d_net_revenue=100.0 + index) for index in range(store_count)]
+    expected_verified = store_count < 5
+    for rows in (
+        [row for index, store in enumerate(stores) for row in _three_horizon_rows(store, 100.0 + index)],
+        [_with_prediction(store, "90d", 100.0 + index) for index, store in enumerate(stores)],
+    ):
+        assert _pg_prediction_source_verified(monkeypatch, rows) is expected_verified
+
+        verification = verify_sitescore_prediction_source(
+            rows, prediction_receipt=_prediction_source(rows), provenance="pg16_query")
+        substitution_errors = [err for err in verification.errors if "y_pred=y_true" in err]
+        assert bool(substitution_errors) is not expected_verified
+        assert all(f"all {store_count} predictions" in err for err in substitution_errors)
+
+
+@pytest.mark.parametrize("flags", [
+    {},
+    {"90d_covered": True, "m6_covered": True, "m12_covered": True},
+    {"90d_covered": True, "m6_covered": True, "m12_covered": True, "store_age_days": 365},
+])
+def test_six_complete_zero_revenue_rows_verify_with_and_without_a_prediction_source(monkeypatch, flags):
+    # D. Runner and verifier read the same rows the same way.
+    stores = [_view_row(f"store-{index}", **flags) for index in range(6)]
+    rows = [_with_prediction(store, "90d", 10.0 + index) for index, store in enumerate(stores)]
+    population, result = _assert_entry_points_agree(
+        monkeypatch, rows, prediction_receipt=_prediction_source(rows), has_predictions_table=True)
+    assert population["mature"] == (6, 6, 6)
+    assert result.prediction_source_verified
+    assert result.reason_code == "MATURE_LABELS_BELOW_THRESHOLD"
+
+    population, result = _assert_entry_points_agree(monkeypatch, stores)
+    assert population["mature"] == (6, 6, 6)
+    assert not result.prediction_source_verified
+    assert (result.status, result.reason_code) == ("GOVERNED_DISABLED", "MISSING_GOVERNED_LINEAGE")
+
+
+def test_inventory_db_rows_apply_same_fixed_90d_maturity(monkeypatch):
+    def _row(store_id: str, opened_on: str, revenue: float, matured: str, quality: float = 1.0, reason: str | None = None):
+        return {
+            "entity_id": store_id, "store_id": store_id, "target_format_code": "STANDARD", "opened_on": opened_on,
+            "is_training_eligible": True, "realized_90d_net_revenue": revenue, "label_maturity_time": matured,
+            "label_horizon_days": 90, "data_quality_score": quality, "exclusion_reason": reason,
+        }
+
+    view_rows = [
+        # Opened Day -89 -> rejected at Day 90
+        _row("young", "2026-09-15", 0.0, "2026-12-14T00:00:00Z"),
+        # Opened Day -90, label available Day 95 -> rejected at Day 90, admitted at Day 95
+        _row("day95", "2026-09-14", 100.0, "2026-12-18T00:00:00Z"),
+        # Incomplete 90d window -> rejected even at Day 95
+        _row("incomplete", "2026-09-14", 0.0, "2026-12-13T00:00:00Z", quality=0.0),
+        _row("excl-incomplete", "2026-09-14", 0.0, "2026-12-13T00:00:00Z", reason="LABEL_90D_PARTITION_COVERAGE_INCOMPLETE"),
+        # Complete window, legitimate zero revenue, matured Day 90 -> admitted at Day 90
+        _row("mature-zero", "2026-09-14", 0.0, "2026-12-13T00:00:00Z"),
+    ]
+    executed_queries = _install_fake_inventory(monkeypatch, view_rows, has_predictions_table=False)
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 18, 12, tzinfo=UTC))
+
+    day90 = run_benchmark_from_inventory(
+        db_url="postgresql://mock", observed_at="2026-12-13T00:00:00Z",
+    )
+    assert day90.provenance == "pg16_query"
+    assert day90.observed_count == 5
+    # Source eligibility is preserved (all 5 canonical rows have is_training_eligible=True);
+    # only mature-zero satisfies the Day-90 cutoff and complete-window contract.
+    assert day90.eligible_count == 5
+    assert day90.mature_label_count == 1
+    assert day90.observed_at == "2026-12-13T00:00:00Z"
+    assert day90.realized_revenue_sum == 0
+
+    handback_sql_rows = _handback_rows(day90, view_rows)
+    day90_from_handback = run_benchmark_from_inventory(
+        records=handback_sql_rows, observed_at="2026-12-13T00:00:00Z",
+    )
+    assert (
+        day90_from_handback.observed_count,
+        day90_from_handback.eligible_count,
+        day90_from_handback.mature_label_count,
+        day90_from_handback.realized_revenue_sum,
+        day90_from_handback.mature_population_digest,
+        day90_from_handback.population_aggregate_digest,
+    ) == (
+        day90.observed_count,
+        day90.eligible_count,
+        day90.mature_label_count,
+        day90.realized_revenue_sum,
+        day90.mature_population_digest,
+        day90.population_aggregate_digest,
+    )
+    hb_card_90 = build_sitescore_opening_outcome_model_card(day90_from_handback)
+    hb_receipt_90 = json.loads(json.dumps(build_sitescore_gate2_receipt(day90_from_handback, model_card=hb_card_90), allow_nan=False))
+    hb_verif_90 = verify_sitescore_gate2_receipt(
+        hb_receipt_90, model_card_artifact=hb_card_90, dataset_manifest=handback_sql_rows,
+    )
+    assert hb_verif_90.is_valid, hb_verif_90.errors
+    pg_card_90 = build_sitescore_opening_outcome_model_card(day90)
+    pg_receipt_90 = json.loads(json.dumps(build_sitescore_gate2_receipt(day90, model_card=pg_card_90), allow_nan=False))
+    pg_verif_90 = verify_sitescore_gate2_receipt(
+        pg_receipt_90, model_card_artifact=pg_card_90, dataset_manifest=handback_sql_rows,
+    )
+    # Without a prediction receipt the disabled verdict recomputes cleanly and stays disabled.
+    assert pg_verif_90.errors == ()
+    assert (day90.status, day90.reason_code) == ("GOVERNED_DISABLED", "MISSING_GOVERNED_LINEAGE")
+
+    assert executed_queries[-1] == day90.handback_payload["discovery_inventory_query"]
+
+    day95 = run_benchmark_from_inventory(
+        db_url="postgresql://mock", observed_at="2026-12-18T00:00:00Z",
+    )
+    day95_tz = run_benchmark_from_inventory(
+        db_url="postgresql://mock", observed_at="2026-12-18T08:00:00+08:00",
+    )
+    assert day95.provenance == "pg16_query"
+    assert day95.eligible_count == 5
+    # At Day 95 (2026-12-18), young (opened 2026-09-15, matured 2026-12-14),
+    # day95 (matured 2026-12-18), and mature-zero are all mature; incomplete & excl-incomplete remain excluded.
+    assert day95.mature_label_count == 3
+    assert day95.realized_revenue_sum == 100.0
+    assert day95_tz.mature_label_count == 3
+    assert day95_tz.mature_population_digest == day95.mature_population_digest
+
+    day95_from_handback = run_benchmark_from_inventory(
+        records=handback_sql_rows, observed_at="2026-12-18T00:00:00Z",
+    )
+    assert day95_from_handback.mature_population_digest == day95.mature_population_digest
+    hb_card_95 = build_sitescore_opening_outcome_model_card(day95_from_handback)
+    hb_receipt_95 = json.loads(json.dumps(build_sitescore_gate2_receipt(day95_from_handback, model_card=hb_card_95), allow_nan=False))
+    hb_verif_95 = verify_sitescore_gate2_receipt(
+        hb_receipt_95, model_card_artifact=hb_card_95, dataset_manifest=handback_sql_rows,
+    )
+    assert hb_verif_95.is_valid, hb_verif_95.errors
+    for mutation in (
+        {"data_quality_score": 0.5},
+        {"label_horizon_days": 89},
+        {"exclusion_reason": "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE"},
+        {"label_maturity_time": "2026-12-19T00:00:00Z"},
+    ):
+        tampered = [dict(r) for r in handback_sql_rows]
+        tampered[4].update(mutation)
+        tampered_verif = verify_sitescore_gate2_receipt(
+            hb_receipt_95, model_card_artifact=hb_card_95, dataset_manifest=tampered,
+        )
+        assert not tampered_verif.is_valid, mutation
+
+
+def test_inventory_with_predictions_table_reconciles_with_its_handback_query(monkeypatch):
+    from tests.models.test_sitescore_prediction_source import _generate_valid_prediction_records
+
+    observed = "2026-12-13T00:00:00Z"
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    predictions = _generate_valid_prediction_records(3)
+    source = build_sitescore_prediction_source_receipt(
+        predictions, dataset_snapshot_id="sitescore-snapshot-2026-07-31-v1", model_version="candidate-site-view-v2",
+        artifact_lineage_id="sitescore-artifact-sha256-v1", observed_at=observed,
+    )
+    view_rows = [
+        {
+            **{key: value for key, value in record.items() if not key.startswith(("realized_m", "predicted_m"))},
+            "label_maturity_time": datetime(2025, 4, 1, tzinfo=UTC), "label_horizon_days": 90,
+            "data_quality_score": 1.0, "exclusion_reason": None, "label_covered_days": 90,
+            "m6_days": 180, "m12_days": 365,
+            "realized_90d_net_revenue": 0 if index == 0 else record["realized_90d_net_revenue"],
+            "realized_180d_net_revenue": 0, "realized_365d_net_revenue": 0,
+        }
+        for index, record in enumerate(predictions)
+    ]
+    for has_table, matched in ((True, 3), (False, 0)):
+        executed = _install_fake_inventory(monkeypatch, view_rows, has_predictions_table=has_table)
+        prediction_receipt = source if has_table else None
+        result = run_benchmark_from_inventory(
+            db_url="postgresql://mock", prediction_receipt=prediction_receipt, observed_at=observed,
+        )
+        assert result.provenance == "pg16_query"
+        assert (result.mature_label_count, result.m6_mature_count, result.m12_mature_count) == (3, 3, 3)
+        assert (result.matched_prediction_count, result.interval_bounds_count) == (matched, matched)
+        assert result.prediction_source_verified is has_table
+
+        handback = result.handback_payload
+        assert handback["discovery_inventory_query"] == executed[-1]
+        assert handback["outcome_backfill_contract"]["discovery_inventory_query"] == executed[-1]
+        manifest = _handback_rows(result, view_rows)
+        receipt, card = _json_receipt(result, prediction_receipt)
+        verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=manifest)
+        assert verification.errors == ()
+        assert result.status == "GOVERNED_DISABLED"
+
+        # A manifest read through a different query is not the receipt's population.
+        for lost in ("realized_180d_net_revenue", "m12_days", "label_covered_days"):
+            dropped = [{**row, lost: None} for row in manifest]
+            assert any(
+                "authoritative dataset manifest" in e
+                for e in verify_sitescore_gate2_receipt(
+                    receipt, model_card_artifact=card, dataset_manifest=dropped,
+                ).errors
+            ), lost
+
+        for query in ("SELECT 1;", None):
+            forged = copy.deepcopy(receipt)
+            for container in (forged["handback"], forged["benchmark_summary"]["handback_payload"]):
+                container["discovery_inventory_query"] = query
+                container["outcome_backfill_contract"]["discovery_inventory_query"] = query
+            forged = _rebind_receipt_hashes(forged, card)
+            assert any(
+                "discovery_inventory_query" in e
+                for e in verify_sitescore_gate2_receipt(
+                    forged, model_card_artifact=card, dataset_manifest=manifest,
+                ).errors
+            )
+
+
+@pytest.mark.requires_live_env
+def test_inventory_and_handback_query_run_against_the_real_postgresql_view(intake_blank_db, monkeypatch):
+    """The canonical query runs on the deployed view and, unchanged, picks up backfilled columns."""
+    from tests.integration.test_model_ready_geo_views import (
+        MODEL_READY_SQL,
+        _install_minimal_authoritative_schema,
+        _rows_as_dicts,
+        _seed_point_in_time_history,
+    )
+
+    observed = "2026-12-13T00:00:00Z"
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+
+    def _run(connection, prediction_receipt=None):
+        result = run_benchmark_from_inventory(
+            db_url=intake_blank_db.url(), prediction_receipt=prediction_receipt, observed_at=observed,
+        )
+        assert result.provenance == "pg16_query", result.db_error
+        manifest = _rows_as_dicts(connection, result.handback_payload["discovery_inventory_query"])
+        receipt, card = _json_receipt(result, prediction_receipt)
+        errors = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=manifest).errors
+        return result, manifest, errors
+
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        _, target_a, _, target_c, _ = _seed_point_in_time_history(connection)
+        connection.execute(MODEL_READY_SQL)
+
+        deployed, manifest, errors = _run(connection)
+        assert errors == ()
+        eligible = {str(row["store_id"]) for row in manifest if row["is_training_eligible"]}
+        assert {str(target_a), str(target_c)} <= eligible
+        assert deployed.mature_label_count == len(eligible)  # target_c is a legitimate zero-revenue label
+        assert (deployed.m6_mature_count, deployed.m12_mature_count) == (0, 0)
+
+        connection.execute(
+            """
+            ALTER VIEW model_ready.candidate_site_view RENAME TO candidate_site_view_deployed;
+            CREATE VIEW model_ready.candidate_site_view AS
+                SELECT deployed.*, 0::numeric AS realized_180d_net_revenue, 0::numeric AS realized_365d_net_revenue,
+                       90 AS label_covered_days, 180 AS m6_days, 365 AS m12_days
+                FROM model_ready.candidate_site_view_deployed deployed;
+            """
+        )
+        backfilled, _, errors = _run(connection)
+        assert errors == ()
+        assert backfilled.discovery_inventory_query == deployed.discovery_inventory_query
+        assert (backfilled.mature_label_count, backfilled.m6_mature_count, backfilled.m12_mature_count) == (
+            (len(eligible),) * 3
+        )
+
+        connection.execute(
+            """
+            CREATE TABLE model_ready.sitescore_predictions AS
+                SELECT entity_id, store_id, opened_on AS prediction_as_of, 'candidate-site-view-v2'::text AS model_version,
+                       '90d'::text AS horizon_code, 10::double precision AS predicted_revenue, 0::double precision AS p10,
+                       20::double precision AS p90, 10::double precision AS p50,
+                       'sitescore-snapshot-v1'::text AS dataset_snapshot_id, 'sitescore-artifact-v1'::text AS artifact_lineage_id
+                FROM model_ready.candidate_site_view;
+            """
+        )
+        predicted, manifest, errors = _run(connection)
+        assert errors == ()
+        assert (predicted.matched_prediction_count, predicted.interval_bounds_count) == ((len(eligible),) * 2)
+        assert not predicted.prediction_source_verified  # table rows alone are not an authority
+
+        source = build_sitescore_prediction_source_receipt(
+            [
+                {**{k: r[k] for k in ("entity_id", "target_format_code", "predicted_revenue", "p10", "p90", "p50")},
+                 "store_id": str(r["store_id"]), "opened_on": str(r["opened_on"])}
+                for r in manifest
+            ],
+            dataset_snapshot_id="sitescore-snapshot-v1", model_version="candidate-site-view-v2",
+            artifact_lineage_id="sitescore-artifact-v1", observed_at=observed,
+        )
+        verified, _, errors = _run(connection, source)
+        assert errors == ()
+        assert verified.prediction_source_verified
+
+
+@pytest.mark.requires_live_env
+def test_entry_points_agree_on_the_real_postgresql_view(intake_blank_db, monkeypatch):
+    """Cases A to D on the deployed view: the database query, its rows and its handback agree."""
+    from tests.integration.test_model_ready_geo_views import (
+        MODEL_READY_SQL,
+        _install_minimal_authoritative_schema,
+        _rows_as_dicts,
+        _seed_point_in_time_history,
+    )
+
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    age = "(DATE '2026-12-13' - deployed.opened_on)"
+    windows = {"90d_days": "90", "m6_days": "180", "m12_days": "365"}
+    revenue = {"realized_180d_net_revenue": "0::numeric", "realized_365d_net_revenue": "0::numeric"}
+
+    def _flags(value: str) -> dict[str, str]:
+        return {"90d_covered": value, "m6_covered": value, "m12_covered": value}
+
+    with intake_blank_db.connect() as connection:
+        _install_minimal_authoritative_schema(connection)
+        _seed_point_in_time_history(connection)
+        connection.execute(MODEL_READY_SQL)
+        connection.execute("ALTER VIEW model_ready.candidate_site_view RENAME TO candidate_site_view_deployed")
+
+        def _backfill(columns: dict[str, str], view_overrides: str = "{}") -> None:
+            """Add backfilled columns to the deployed view, optionally replacing some of its own values."""
+            added = "".join(f', {sql} AS "{name}"' for name, sql in columns.items())
+            connection.execute("DROP VIEW IF EXISTS model_ready.candidate_site_view")
+            connection.execute(
+                f"""
+                CREATE VIEW model_ready.candidate_site_view AS
+                SELECT deployed.*{added}
+                FROM model_ready.candidate_site_view_deployed source
+                CROSS JOIN LATERAL jsonb_populate_record(
+                    NULL::model_ready.candidate_site_view_deployed, to_jsonb(source) || '{view_overrides}'::jsonb
+                ) deployed
+                """
+            )
+
+        def _check(prediction_receipt: dict[str, Any] | None = None):
+            result = run_benchmark_from_inventory(
+                db_url=intake_blank_db.url(), prediction_receipt=prediction_receipt, observed_at=_MATRIX_OBSERVED,
+            )
+            assert result.provenance == "pg16_query", result.db_error
+            rows = _rows_as_dicts(connection, result.handback_payload["discovery_inventory_query"])
+            handback = json.loads(json.dumps(rows, default=str))
+            receipt, card = _json_receipt(result, prediction_receipt)
+            for ordered in (rows, rows[::-1], handback, handback[::-1]):
+                direct = run_benchmark_from_inventory(records=ordered, observed_at=_MATRIX_OBSERVED)
+                assert _population(direct) == _population(result)
+                verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=ordered)
+                assert verification.errors == ()
+            assert result.status == "GOVERNED_DISABLED"
+            return result, rows, _population(result)
+
+        _backfill({})
+        _, rows, population = _check()
+        eligible = sum(1 for row in rows if row["is_training_eligible"])
+        assert eligible >= 2
+        assert population["mature"] == (eligible, 0, 0)
+
+        everyone, nobody = (eligible,) * 3, (0, 0, 0)
+        # A. Store age.
+        for store_age, expected in ((age, everyone), (f"{age} + 1", (0, eligible, eligible)), (f"{age} - 1", (0, eligible, eligible))):
+            _backfill({**windows, **revenue, "store_age_days": store_age})
+            assert _check()[2]["mature"] == expected, store_age
+        _backfill({"90d_days": "90"}, '{"opened_on": null}')
+        assert _check()[2]["mature"] == nobody
+        # B. Coverage flags.
+        for value, expected in (("NULL::boolean", everyone), ("true", everyone), ("false", nobody)):
+            _backfill({**windows, **revenue, **_flags(value)})
+            assert _check()[2]["mature"] == expected, value
+        # Windows against a store exactly 90 days old: none may exceed its age.
+        day90 = '{"opened_on": "2026-09-14", "label_maturity_time": "2026-12-13T00:00:00+00:00"}'
+        for columns, expected in (
+            ({"90d_days": "90"}, (eligible, 0, 0)),
+            ({"90d_days": "90", "store_age_days": age}, (eligible, 0, 0)),
+            ({"90d_days": "90", "store_age_days": "400"}, nobody),  # the reported age contradicts opened_on
+            ({"90d_days": "90", "m6_days": "180"}, nobody),
+            ({"90d_days": "90", "m12_days": "365"}, nobody),
+            ({"label_covered_days": "400"}, nobody),
+        ):
+            _backfill({**revenue, **columns}, day90)
+            assert _check()[2]["mature"] == expected, columns
+        # A partial long window may miss days inside the first 90, so it proves no 90d label. The view's
+        # completeness score is cleared so only the long windows can prove the 90d window.
+        for columns, expected in (
+            ({"m6_days": "179"}, (0, 0, eligible)),
+            ({"m6_days": "179", "m12_days": "365"}, (eligible, 0, eligible)),
+        ):
+            _backfill({**revenue, **columns}, '{"data_quality_score": null}')
+            assert _check()[2]["mature"] == expected, columns
+        # D. Without a predictions table the disabled verdict recomputes without errors.
+        _backfill({**windows, **revenue})
+        result, _, _ = _check()
+        assert result.reason_code == "MISSING_GOVERNED_LINEAGE"
+
+        # C. One prediction per horizon and store.
+        connection.execute(
+            """
+            CREATE TABLE model_ready.sitescore_predictions AS
+                SELECT entity_id, store_id, opened_on AS prediction_as_of, 'candidate-site-view-v2'::text AS model_version,
+                       horizon.code AS horizon_code, horizon.value AS predicted_revenue, 0::double precision AS p10,
+                       horizon.value * 2 AS p90, horizon.value AS p50,
+                       'sitescore-snapshot-v1'::text AS dataset_snapshot_id, 'sitescore-artifact-v1'::text AS artifact_lineage_id
+                FROM model_ready.candidate_site_view
+                CROSS JOIN (VALUES ('90d'::text, 1::double precision), ('M6', 999), ('M12', 5)) AS horizon (code, value);
+            """
+        )
+        result, rows, population = _check()
+        stores = len({str(row["store_id"]) for row in rows})
+        assert len(rows) == 3 * stores
+        assert (population["observed"], population["mature"], population["matched"]) == (stores, everyone, everyone)
+        assert population["mae"][1:] == (999.0, 5.0)
+        assert not result.prediction_source_verified
+        # D. The same rows with an authoritative prediction receipt.
+        verified, _, with_source = _check(_prediction_source([
+            {**row, "store_id": str(row["store_id"]), "opened_on": str(row["opened_on"])} for row in rows
+        ]))
+        assert verified.prediction_source_verified
+        assert with_source == population
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), "90", 90.5, True])
+@pytest.mark.parametrize("field", ["label_covered_days", "label_horizon_days", "m6_days", "m12_days", "data_quality_score"])
+def test_inventory_normalization_keeps_invalid_evidence_visible(monkeypatch, field, bad):
+    row = {
+        "store_id": "s", "is_training_eligible": True, "opened_on": "2026-09-14", "realized_90d_net_revenue": 0,
+        "label_maturity_time": "2026-12-13T00:00:00Z", "label_covered_days": 90, "label_horizon_days": 90,
+        "data_quality_score": 1.0,
+    }
+    for evidence, expected in ((row, 1), ({**row, field: bad}, 0)):
+        _install_fake_inventory(monkeypatch, [evidence], has_predictions_table=False)
+        from_pg = run_benchmark_from_inventory(db_url="postgresql://mock", observed_at="2026-12-13T00:00:00Z")
+        from_rows = run_benchmark_from_inventory(records=[evidence], observed_at="2026-12-13T00:00:00Z")
+        assert (from_pg.mature_label_count, from_rows.mature_label_count) == (expected, expected)
+
+
+def test_90d_day95_label_maturity_cutoff_timezone_and_receipt_recomputation(monkeypatch):
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 18, 12, tzinfo=UTC))
+    base_record = {
+        "store_id": "day95-store",
+        "is_training_eligible": True,
+        "opened_on": "2026-09-14",
+        "90d_days": 90,
+        "label_covered_days": 90,
+        "label_maturity_time": "2026-12-18T00:00:00Z",
+        "realized_90d_net_revenue": 0.0,
+        "predicted_revenue": 0.0,
+        "p10": 0.0,
+        "p90": 0.0,
+    }
+    # At Day 90 and 1s before Day 95 cutoff -> rejected
+    for early in ("2026-12-13T00:00:00Z", "2026-12-17T23:59:59Z"):
+        early_res = run_benchmark_from_inventory(records=[base_record], observed_at=early)
+        assert early_res.mature_label_count == 0
+        assert early_res.mature_population_digest == "UNAVAILABLE"
+
+    # At exact Day 95 across equivalent timezones -> admitted with identical digests
+    digests = set()
+    agg_digests = set()
+    for obs, mat_ts in [
+        ("2026-12-18T00:00:00Z", "2026-12-18T00:00:00Z"),
+        ("2026-12-18T08:00:00+08:00", "2026-12-18T08:00:00+08:00"),
+        ("2026-12-17T20:00:00-04:00", "2026-12-17T20:00:00-04:00"),
+    ]:
+        recs = [dict(base_record, label_maturity_time=mat_ts)]
+        res = run_benchmark_from_inventory(records=recs, observed_at=obs)
+        assert res.mature_label_count == 1
+        digests.add(res.mature_population_digest)
+        agg_digests.add(res.population_aggregate_digest)
+        card = build_sitescore_opening_outcome_model_card(res)
+        receipt = json.loads(json.dumps(build_sitescore_gate2_receipt(res, model_card=card), allow_nan=False))
+        verif = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=recs)
+        assert verif.is_valid, verif.errors
+
+        # Mutating label_maturity_time or label_covered_days in manifest breaks verification
+        mutated_mat = [dict(recs[0], label_maturity_time="2026-12-18T00:00:01Z")]
+        assert not verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=mutated_mat).is_valid
+        mutated_cov = [dict(recs[0], label_covered_days=91)]
+        assert not verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=mutated_cov).is_valid
+
+        # Rolling receipt observed_at back to Day 90 with rebound hashes must fail recomputation
+        rolled = copy.deepcopy(receipt)
+        rolled["observed_at"] = "2026-12-13T00:00:00Z"
+        rolled["benchmark_summary"]["observed_at"] = "2026-12-13T00:00:00Z"
+        rolled_card = copy.deepcopy(card.to_dict())
+        rolled_card["created_at"] = "2026-12-13T00:00:00+00:00"
+        rolled = _rebind_receipt_hashes(rolled, rolled_card)
+        rolled_verif = verify_sitescore_gate2_receipt(rolled, model_card_artifact=rolled_card, dataset_manifest=recs)
+        assert not rolled_verif.is_valid
+        assert any("mature_label_count" in e for e in rolled_verif.errors)
+
+    assert len(digests) == 1
+    assert len(agg_digests) == 1
+
+
+def test_inventory_sql_contract_matches_model_ready_views_sql():
+    import re
+    from pathlib import Path
+
+    from models.sitescore.opening_outcome import build_discovery_inventory_sql
+
+    sql_path = Path(__file__).resolve().parents[2] / "product_ops/modeling/sql/model_ready_views.sql"
+    sql_text = sql_path.read_text(encoding="utf-8")
+    start = sql_text.index("CREATE OR REPLACE VIEW model_ready.candidate_site_view AS")
+    end = sql_text.index("COMMENT ON VIEW model_ready.candidate_site_view IS", start)
+    view_sql = sql_text[start:end]
+    select_start = view_sql.rfind("\nSELECT\n")
+    select_body = view_sql[select_start:view_sql.rfind("\nFROM materialized;")]
+    canonical_cols = set(re.findall(r"\bAS\s+([a-z_][a-z0-9_]*)\s*(?:,|$)", select_body))
+    for bare_col in ("tenant_id", "store_id", "target_format_code", "opened_on", "feature_cutoff_time",
+                     "feature_snapshot_time", "label_maturity_time", "realized_90d_net_revenue",
+                     "label_transaction_count", "latitude", "longitude", "geocode_confidence",
+                     "h3_index", "prior_90d_cell_net_revenue", "prior_90d_cell_transaction_count",
+                     "prior_90d_cell_store_count", "label_run_ids", "source_snapshot_ids"):
+        if re.search(rf"^\s*{bare_col}\s*(?:,|$)", select_body, re.M):
+            canonical_cols.add(bare_col)
+
+    for has_predictions_table in (False, True):
+        query = build_discovery_inventory_sql(has_predictions_table=has_predictions_table)
+        assert "CURRENT_DATE" not in query
+        assert ("model_ready.sitescore_predictions" in query) is has_predictions_table
+        for required_col in ("label_maturity_time", "label_horizon_days", "data_quality_score", "exclusion_reason"):
+            assert f"c.{required_col}" in query
+        # Backfill columns are absent from the view today, so they must not be referenced directly.
+        for backfill_col in ("realized_180d_net_revenue", "realized_365d_net_revenue", "m6_days", "m12_days"):
+            assert f" AS {backfill_col}" in query
+        referenced_cols = set(re.findall(r"\bc\.([a-z_][a-z0-9_]*)\b", query))
+        assert referenced_cols.issubset(canonical_cols), referenced_cols - canonical_cols
+
+
+def test_inventory_cli_preserves_explicit_observation_date(tmp_path, monkeypatch):
+    from product_ops.modeling.sitescore_outcome_benchmark import main
+
+    for key in ("ODAY_DATABASE_URL", "ODP_DATABASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    observed = "2026-12-13T00:00:00Z"
+    receipt_path = tmp_path / "receipt.json"
+    card_path = tmp_path / "card.json"
+    assert main([
+        "--observed-at", observed, "--output-receipt", str(receipt_path),
+        "--output-model-card", str(card_path), "--output-evidence", str(tmp_path / "evidence.md"),
+    ]) == 0
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["observed_at"] == observed
+    assert receipt["benchmark_summary"]["observed_at"] == observed
+    assert receipt["is_governed_disabled"] is True
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    verification = verify_sitescore_gate2_receipt(
+        receipt, model_card_artifact=json.loads(card_path.read_text()), dataset_manifest=[],
+    )
+    assert verification.is_valid, verification.errors
 
 
 def test_sitescore_opening_outcome_db_unreachable_fails_closed():
@@ -1182,6 +2160,17 @@ def test_sitescore_committed_evidence_files_round_trip_verification_b2(monkeypat
     assert receipt["artifact_hashes"]["model_card_hash"] == mc_hash
     assert receipt["integrity"]["model_card_hash"] == mc_hash
 
+    from pathlib import Path
+    handback_path = Path(__file__).resolve().parents[2] / "docs/evidence/models/sitescore/human-data-gate/DATA_HANDBACK.json"
+    handback = json.loads(handback_path.read_text(encoding="utf-8"))
+    assert handback["current_status"]["handback_hash"] == receipt["artifact_hashes"]["handback_hash"]
+    assert handback["current_status"]["model_card_hash"] == mc_hash
+    assert handback["current_status"]["reason_code"] == receipt["handback"]["reason_code"]
+    assert handback["discovery_contract"]["maturity_definition"] == receipt["handback"]["outcome_backfill_contract"]["maturity_definition"]
+    assert receipt["observed_at"] == "2026-08-31T16:06:05.300715Z"  # no new data observation
+    assert receipt["provenance"] == "no_source"
+    assert receipt["is_governed_disabled"] is True
+
     _freeze_verifier_clock(monkeypatch, _committed_receipt_observed_at(receipt) + timedelta(days=1))
     verif = verify_sitescore_gate2_receipt(receipt, model_card_artifact=model_card)
     assert list(verif.errors) == []
@@ -1399,7 +2388,7 @@ def test_sitescore_verifier_rejects_rebound_synthetic_segment_metrics_b3():
             "opened_on": "2024-01-01",
             "is_training_eligible": True,
             "realized_90d_net_revenue": 100000.0,
-            "store_age_days": 200,
+            "90d_days": 90,
             "predicted_revenue": 105000.0,
             "p10": 80000.0,
             "p90": 120000.0,
@@ -1817,7 +2806,7 @@ def test_sitescore_gate2_receipt_verifier_re_review_58be4d4e_probes_b1_b2_b3():
             "realized_90d_net_revenue": 100.0,
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": 110.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -1831,7 +2820,7 @@ def test_sitescore_gate2_receipt_verifier_re_review_58be4d4e_probes_b1_b2_b3():
             "realized_90d_net_revenue": 200.0,
             "realized_180d_net_revenue": 400.0,
             "realized_365d_net_revenue": 800.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": 190.0,
             "p10": 160.0,
             "p90": 240.0,
@@ -1948,7 +2937,7 @@ def test_sitescore_gate2_receipt_verifier_re_review_e94db743_probes_b1_b2_b3_b4(
             "realized_90d_net_revenue": 100.0,
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": 110.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -1962,7 +2951,7 @@ def test_sitescore_gate2_receipt_verifier_re_review_e94db743_probes_b1_b2_b3_b4(
             "realized_90d_net_revenue": 300.0,
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": None,
         },
     ]
@@ -2078,7 +3067,7 @@ def test_sitescore_gate2_receipt_verifier_re_review_97043588_probes_b1_b2_b3():
             "realized_90d_net_revenue": 100.0,
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": 110.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -2092,7 +3081,7 @@ def test_sitescore_gate2_receipt_verifier_re_review_97043588_probes_b1_b2_b3():
             "realized_90d_net_revenue": 300.0,
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": None,
         },
     ]
@@ -2205,7 +3194,7 @@ def test_sitescore_gate2_receipt_verifier_re_review_d20d7483_probes_b1_b2_b3():
             "realized_90d_net_revenue": 100.0,
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": 100.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -2219,7 +3208,7 @@ def test_sitescore_gate2_receipt_verifier_re_review_d20d7483_probes_b1_b2_b3():
             "realized_90d_net_revenue": 300.0,
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": None,
         },
     ]
@@ -2415,7 +3404,7 @@ def test_sitescore_verifier_rejects_rebound_aggregate_forgery_against_unchanged_
             "realized_90d_net_revenue": 100.0,
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": 100.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -2429,7 +3418,7 @@ def test_sitescore_verifier_rejects_rebound_aggregate_forgery_against_unchanged_
             "realized_90d_net_revenue": 300.0,
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": None,
         },
     ]
@@ -2495,7 +3484,7 @@ def test_sitescore_verifier_rejects_rebound_m6_coverage_forgery_against_unchange
             "realized_90d_net_revenue": 100.0,
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 400.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": 100.0,
             "p10": 80.0,
             "p90": 120.0,
@@ -2509,7 +3498,7 @@ def test_sitescore_verifier_rejects_rebound_m6_coverage_forgery_against_unchange
             "realized_90d_net_revenue": 300.0,
             "realized_180d_net_revenue": 600.0,
             "realized_365d_net_revenue": 1200.0,
-            "store_age_days": 400,
+            "90d_days": 90,
             "predicted_revenue": 300.0,
             "p10": 240.0,
             "p90": 360.0,
@@ -2565,19 +3554,64 @@ def test_inventory_horizon_maturity_respects_all_known_age_bounds():
         result = run_benchmark_from_inventory(records=[dict(row, store_age_days=age)])
         assert (result.m6_mature_count, result.m12_mature_count) == (m6, m12)
 
-    result = run_benchmark_from_inventory(records=[
+    batch_records = [
         dict(row, store_age_days=400, m6_days=179, m12_days=364),
-        dict(row, store_age_days=120, predicted_m6_revenue=10, predicted_m12_revenue=10),
+        dict(row, store_age_days=120, m6_days=120, m12_days=120, predicted_m6_revenue=10, predicted_m12_revenue=10),
         dict(row, store_age_days=365, m6_days=None, m12_days=None,
              realized_180d_net_revenue=0, realized_365d_net_revenue=0),
         dict(row, realized_180d_net_revenue=None, realized_365d_net_revenue=None),
-    ])
-    receipt = build_sitescore_gate2_receipt(result)
+    ]
+    result = run_benchmark_from_inventory(records=batch_records)
+    # Only the 120-day store whose windows observed its whole life is 90d mature: the 400-day store's
+    # partial windows (179 of 180, 364 of 365 days) may miss days inside its first 90, and the last
+    # row reports windows but no store age.
+    assert result.mature_label_count == 1
+    card = build_sitescore_opening_outcome_model_card(result)
+    receipt = build_sitescore_gate2_receipt(result, model_card=card)
     assert receipt["is_governed_disabled"]
     for horizon in ("m6", "m12"):
         assert receipt["benchmark_summary"][f"{horizon}_mature_count"] == 1
         assert result.calibration_summary[f"{horizon}_prediction_coverage_ratio"] == 0
-        assert result.segment_metrics[0]["metrics"][f"{horizon}_coverage"] == 0.25
+        assert result.segment_metrics[0]["metrics"][f"{horizon}_coverage"] == 0.0
+    verif = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=batch_records)
+    assert verif.is_valid, verif.errors
+
+
+def test_legacy_m6_m12_age_only_zero_revenue_preserves_denominators_without_admitting_90d(monkeypatch):
+    _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, tzinfo=UTC))
+    records: list[dict[str, Any]] = [{
+        "store_id": "legacy-age-only",
+        "is_training_eligible": True,
+        "store_age_days": 365,
+        "m6_days": None,
+        "m12_days": None,
+        "realized_90d_net_revenue": 10,
+        "realized_180d_net_revenue": 0,
+        "realized_365d_net_revenue": 0,
+    }]
+    result = run_benchmark_from_inventory(records=records, observed_at="2026-12-13T00:00:00Z")
+    assert result.observed_count == 1
+    assert result.eligible_count == 1
+    assert result.mature_label_count == 0
+    assert (result.m6_mature_count, result.m12_mature_count) == (1, 1)
+    assert (result.m6_coverage_ratio, result.m12_coverage_ratio) == (0.0, 0.0)
+    # The M6/M12 denominators come from this row, so the receipt must bind it although 90d is empty.
+    assert result.mature_population_digest != "UNAVAILABLE"
+
+    receipt, card = _json_receipt(result)
+    same, _ = _json_receipt(run_benchmark_from_inventory(records=records, observed_at="2026-12-13T00:00:00Z"))
+    assert same == receipt
+    verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=records)
+    assert verification.is_valid, verification.errors
+    for mutation in ({"store_id": "another-store"}, {"store_age_days": 366}):
+        swapped = [dict(records[0], **mutation)]
+        swapped_result = run_benchmark_from_inventory(records=swapped, observed_at="2026-12-13T00:00:00Z")
+        assert (swapped_result.m6_mature_count, swapped_result.m12_mature_count) == (1, 1)
+        verification = verify_sitescore_gate2_receipt(receipt, model_card_artifact=card, dataset_manifest=swapped)
+        assert not verification.is_valid, mutation
+        assert any("mature_population_digest" in error for error in verification.errors), verification.errors
+    # Like any other population digest, it cannot be accepted without its source rows.
+    assert not verify_sitescore_gate2_receipt(receipt, model_card_artifact=card).is_valid
 
 
 def test_inventory_receipt_binds_age_evidence_even_when_maturity_is_unchanged():
@@ -2587,13 +3621,13 @@ def test_inventory_receipt_binds_age_evidence_even_when_maturity_is_unchanged():
     )
     cases = [
         (365, {"m12_days": 366}, (1, 1)),
-        (120, {"m6_days": 120, "m12_days": 120}, (0, 0)),
+        (120, {"m6_days": 110, "m12_days": 110}, (0, 0)),
         (120, {"m6_days": 181}, (0, 0)),
         (120, {"m12_days": 366}, (0, 0)),
         (365, {"store_age_days": 366}, (1, 1)),
     ]
     for age, mutation, expected in cases:
-        records = [dict(row, store_age_days=age)]
+        records = [dict(row, store_age_days=age, m6_days=min(age, 180), m12_days=min(age, 365))]
         result = run_benchmark_from_inventory(records=records)
         model_card = build_sitescore_opening_outcome_model_card(result)
         receipt = build_sitescore_gate2_receipt(result, model_card=model_card)
@@ -2664,17 +3698,17 @@ def test_opening_date_caps_reported_age_at_observation():
 def test_timezone_aware_observed_at_uses_utc_date_across_day_boundary(monkeypatch):
     _freeze_verifier_clock(monkeypatch, datetime(2026, 12, 13, 12, 0, tzinfo=UTC))
 
+    # M6/M12 maturity here is governed purely by opened_on vs observed_at.
     base_row = dict(
         is_training_eligible=True,
-        m6_days=180,
-        m12_days=365,
+        **{"90d_days": 90},
         realized_90d_net_revenue=10,
         realized_180d_net_revenue=20,
         realized_365d_net_revenue=30,
     )
     records = [
-        dict(base_row, store_id="store-a", opened_on="2026-06-16", store_age_days=180),
-        dict(base_row, store_id="store-b", opened_on="2025-12-13", store_age_days=365),
+        dict(base_row, store_id="store-a", opened_on="2026-06-16"),
+        dict(base_row, store_id="store-b", opened_on="2025-12-13"),
     ]
 
     utc_2026_12_13_variants = [
@@ -2747,10 +3781,6 @@ def test_timezone_aware_observed_at_uses_utc_date_across_day_boundary(monkeypatc
             dict(base_row, store_id="store-a", opened_on=m6_open),
             dict(base_row, store_id="store-b", opened_on=m12_open),
         ]
-        # Exclude reported age/window fields so maturity is governed purely by opened_on vs observed_at.
-        for rec in pos_records:
-            rec.pop("m6_days")
-            rec.pop("m12_days")
         res_dec13 = evaluate_sitescore_opening_outcome_benchmark(
             pos_records, observed_at="2026-12-13T00:00:00Z",
         )
@@ -2785,9 +3815,6 @@ def test_timezone_aware_observed_at_uses_utc_date_across_day_boundary(monkeypatc
             dict(base_row, store_id="store-a", opened_on=m6_open),
             dict(base_row, store_id="store-b", opened_on=m12_open),
         ]
-        for rec in neg_records:
-            rec.pop("m6_days")
-            rec.pop("m12_days")
         res_dec12 = evaluate_sitescore_opening_outcome_benchmark(
             neg_records, observed_at="2026-12-12T16:00:00Z",
         )
@@ -2961,8 +3988,8 @@ def test_mixed_population_receipt_precision_and_threshold_verification(monkeypat
         realized_365d_net_revenue=30,
     )
     records = [
-        dict(base_row, store_id="s-120", store_age_days=120),
-        dict(base_row, store_id="s-180", store_age_days=180),
+        dict(base_row, store_id="s-120", store_age_days=120, m6_days=120, m12_days=120),
+        dict(base_row, store_id="s-180", store_age_days=180, m12_days=180),
         dict(base_row, store_id="s-365", store_age_days=365),
     ]
     result = run_benchmark_from_inventory(records=records)
@@ -3105,7 +4132,7 @@ def test_horizon_prediction_coverage_and_mae_align_across_evaluator_handback_and
             include_outcomes=True,
         )
         if with_immature_first:
-            recs[0]["store_age_days"] = 120
+            recs[0].update(store_age_days=120, m6_days=120, m12_days=120)
             recs[0]["opened_on"] = immature_open_date
             recs[0]["prediction_as_of"] = immature_open_date
         return recs
@@ -3412,8 +4439,8 @@ def test_monetary_aggregate_precision_and_receipt_roundtrip(monkeypatch):
             "store_id": str(i),
             "is_training_eligible": True,
             "store_age_days": 120 if i == 0 else 365,
-            "m6_days": 180,
-            "m12_days": 365,
+            "m6_days": 120 if i == 0 else 180,
+            "m12_days": 120 if i == 0 else 365,
             "realized_90d_net_revenue": 100.15 if i == 5 else 100.00,
             "realized_180d_net_revenue": 200.0,
             "realized_365d_net_revenue": 300.0,
@@ -3590,8 +4617,8 @@ def test_mixed_population_manifest_sum_recomputation_and_tamper_rejection(monkey
             "store_id": str(i),
             "is_training_eligible": True,
             "store_age_days": 120 if i == 0 else 365,
-            "m6_days": 180,
-            "m12_days": 365,
+            "m6_days": 120 if i == 0 else 180,
+            "m12_days": 120 if i == 0 else 365,
             "realized_90d_net_revenue": (12.50 if i == 99 else 10.00) if i < 100 else (22.50 if i == 199 else 20.00),
             "realized_180d_net_revenue": 200,
             "realized_365d_net_revenue": 300,
@@ -3628,8 +4655,8 @@ def test_mixed_population_manifest_sum_recomputation_and_tamper_rejection(monkey
             "store_id": str(i),
             "is_training_eligible": True,
             "store_age_days": 120 if i == 0 else 365,
-            "m6_days": 180,
-            "m12_days": 365,
+            "m6_days": 120 if i == 0 else 180,
+            "m12_days": 120 if i == 0 else 365,
             "realized_90d_net_revenue": (100.15 if i == 5 else 100.00) if i < 6 else (200.15 if i == 11 else 200.00),
             "realized_180d_net_revenue": 200,
             "realized_365d_net_revenue": 300,
@@ -3732,8 +4759,8 @@ def test_exact_90d_mae_zero_denominator_and_segment_mae_receipt_verification(mon
             "store_id": "0",
             "is_training_eligible": True,
             "store_age_days": 120,
-            "m6_days": 180,
-            "m12_days": 365,
+            "m6_days": 120,
+            "m12_days": 120,
             "realized_90d_net_revenue": 0,
             "realized_180d_net_revenue": 20,
             "realized_365d_net_revenue": 30,
@@ -3798,7 +4825,7 @@ def test_exact_90d_mae_zero_denominator_and_segment_mae_receipt_verification(mon
         rec["p50"] = pred
         rec["p10"] = 9000
         rec["p90"] = 13000
-    active_records[0]["store_age_days"] = 120
+    active_records[0].update(store_age_days=120, m6_days=120, m12_days=120)
     active_records[0]["opened_on"] = immature_open_date
     active_records[0]["prediction_as_of"] = immature_open_date
 
@@ -3917,7 +4944,7 @@ def test_exact_90d_mae_zero_denominator_and_segment_mae_receipt_verification(mon
         rec["p50"] = 1000.0
         rec["p10"] = 0.0
         rec["p90"] = 1500.0
-    zero_nonzero_records[0]["store_age_days"] = 120
+    zero_nonzero_records[0].update(store_age_days=120, m6_days=120, m12_days=120)
     zero_nonzero_records[0]["opened_on"] = immature_open_date
     zero_nonzero_records[0]["prediction_as_of"] = immature_open_date
 
@@ -4028,7 +5055,7 @@ def test_no_manifest_threshold_verdict_matches_manifest(monkeypatch, horizon, pr
         "artifact_lineage_id": "sitescore-artifact-sha256-v1",
     }
     records = _generate_valid_prediction_records(200, **lineage, include_outcomes=True)
-    records[0].update(store_age_days=120, opened_on=young, prediction_as_of=young)
+    records[0].update(store_age_days=120, m6_days=120, m12_days=120, opened_on=young, prediction_as_of=young)
     for index, record in enumerate(records):
         record.update(realized_90d_net_revenue=100, predicted_revenue=95, p50=95, p10=90, p90=110)
         if horizon == "90d":
@@ -4161,7 +5188,7 @@ def test_no_manifest_receipt_without_usable_exact_evidence_is_refused(monkeypatc
 def test_manifest_verification_accepts_receipts_without_exact_evidence_but_rejects_drifted_ones():
     records = [
         dict(
-            store_id=str(index), target_format_code="A", is_training_eligible=True, store_age_days=365,
+            store_id=str(index), target_format_code="A", is_training_eligible=True, store_age_days=365, **{"90d_days": 90},
             realized_90d_net_revenue=10, realized_180d_net_revenue=20, realized_365d_net_revenue=30, predicted_revenue=11,
         )
         for index in range(3)
@@ -4209,7 +5236,7 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
             rec["m6_days"] = 200
             rec["m12_days"] = 380
             if idx < 2:
-                rec["store_age_days"] = 120
+                rec.update(store_age_days=120, m6_days=120, m12_days=120)
                 rec["opened_on"] = immature_date
                 rec["prediction_as_of"] = immature_date
         return recs
@@ -4363,6 +5390,7 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
         recs = _make_200_records()
         for idx, rec in enumerate(recs):
             rec.pop("store_age_days", None)
+            rec["m6_days"], rec["m12_days"] = (200, 380) if idx <= 138 else (120, 120)
             if idx <= 138:
                 rec["opened_on"] = "2025-01-01"
                 rec["prediction_as_of"] = "2025-01-01"
@@ -4372,7 +5400,9 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
                 rec.pop("predicted_m6_revenue", None)
                 rec.pop("predicted_m12_revenue", None)
         if omit_idx139_opened:
+            # Without any known opening date, the reported store age is the only age evidence.
             recs[139].pop("opened_on", None)
+            recs[139].update(m6_days=200, m12_days=380, store_age_days=380)
         return recs
 
     source_opened_full = _make_source_opened_on_200_records()
@@ -4406,6 +5436,15 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     assert receipt_f_missing["gate_status"] == "PASSED"
     assert verif_f_missing.is_valid is True, verif_f_missing.errors
     assert verif_f_missing.reason_code == "RECEIPT_VALIDATED"
+
+    # With neither an opening date nor a store age, observation windows no longer make the 200th label mature.
+    ageless = copy.deepcopy(caller_truly_missing)
+    ageless[139].pop("store_age_days")
+    res_f_ageless, _, verif_f_ageless = _run_and_verify(ageless, ageless)
+    assert res_f_ageless.mature_label_count == 199
+    assert (res_f_ageless.m6_mature_count, res_f_ageless.m12_mature_count) == (140, 140)
+    assert res_f_ageless.reason_code == "MATURE_LABELS_BELOW_THRESHOLD"
+    assert verif_f_ageless.is_valid is True, verif_f_ageless.errors
 
     unverified_missing_opened = evaluate_sitescore_opening_outcome_benchmark(
         [
@@ -4512,7 +5551,7 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
         )
         return res, receipt_rt, verif
 
-    # H1: Missing opened_on on 2 mature records with store_age_days=365 and prediction_as_of=2025-01-01.
+    # H1: Missing opened_on on 2 mature records with store_age_days=380 and prediction_as_of=2025-01-01.
     # Receipt records serialize missing opened_on as "", which must preserve 200 mature count and stay GOVERNED_DISABLED.
     missing_opened_orig = _generate_valid_prediction_records(
         200,
@@ -4523,12 +5562,12 @@ def test_governed_binding_ignores_unverified_caller_horizon_predictions_on_shrun
     )
     for idx, rec in enumerate(missing_opened_orig):
         rec["horizon_code"] = "90d"
-        rec["store_age_days"] = 365
         if idx >= 139:
             rec.pop("predicted_m6_revenue", None)
             rec.pop("predicted_m12_revenue", None)
         if idx in (198, 199):
             rec.pop("opened_on", None)
+            rec["store_age_days"] = 380  # the only age these rows report, consistent with m12_days
 
     pred_receipt_h1 = build_sitescore_prediction_source_receipt(
         missing_opened_orig,

@@ -1045,6 +1045,111 @@ describe("production workspace data contracts", () => {
       const issue: Issue = { ...ISSUE_FIXTURES[0], id: "SYNTHETIC-CONFIDENCE-CONTROL" };
       expect(getTrendPoints(issue, [missing, measured]).map((point) => point.value)).toEqual([null, 80]);
     });
+
+    it("preserves four-dimension metadata, keeps unknown slots unavailable, and classifies non-revenue forecastOps issues separately", async () => {
+      const store = {
+        ...canonicalStoreOpsPayload.stores[0],
+        lights: { demand: "green", operations: "yellow", staffing: null, margin: "red" },
+        riskScore: null,
+        healthAvailability: {
+          state: "degraded",
+          complete: false,
+          lights: {
+            demand: { ...slot(), dimension: "revenue", label: "營收", unit: "TWD", window: "7d_trailing" },
+            operations: { ...slot(), dimension: "equipment_downtime", label: "設備停機", unit: "ratio", window: "rolling_24h" },
+            staffing: { state: "unavailable", source: "forecastops.alerts.cs_topic", reasonCode: "MISSING_DATA", dimension: "cs_topic", label: "客服主題", unit: "ratio", window: "rolling_7d" },
+            margin: { ...slot(), dimension: "unit_cost", label: "費用單位量", unit: "TWD/unit", window: "rolling_7d" },
+          },
+          riskScore: missingSlot(),
+        },
+      };
+      const normalized = normalizeStoreOpsApiHealth({
+        ...canonicalStoreOpsPayload,
+        stores: [store],
+        issues: [{
+          ...canonicalStoreOpsPayload.issues[0],
+          source: "forecastOps",
+          sourceRef: { kind: "forecastops.alert", id: "cost-1", alertLevel: "red", dimension: "unit_cost", lightDimension: "margin" },
+        }],
+      }) as Record<string, any>;
+      expect(normalized.stores[0].lights).toEqual({ demand: "green", operations: "yellow", staffing: null, margin: "red" });
+      expect(normalized.stores[0].healthAvailability.lights.staffing).toMatchObject({
+        state: "unavailable",
+        reasonCode: "MISSING_DATA",
+        dimension: "cs_topic",
+        label: "客服主題",
+      });
+
+      mockCanonical(normalized);
+      render(<DesignStoreOpsWorkspace onOpenWorkflow={vi.fn()} />);
+      const detail = await screen.findByLabelText("LIVE-ISSUE-1 detail");
+      const strip = detail.querySelector('[class*="storeStrip"]')!;
+      expect(strip).toHaveTextContent("營收 綠燈");
+      expect(strip).toHaveTextContent("設備停機 黃燈");
+      expect(strip).toHaveTextContent("客服主題 資料不可用");
+      expect(strip).toHaveTextContent("費用單位量 紅燈");
+      const overview = screen.getByRole("region", { name: "全店四燈摘要" });
+      expect(within(overview).getByLabelText("成本異常 100%")).toBeInTheDocument();
+      expect(within(overview).getByLabelText("營收偏離 0%")).toBeInTheDocument();
+    });
+
+    it("keeps quick filters strictly isolated when four operational dimensions coexist on one store", async () => {
+      const store = {
+        ...canonicalStoreOpsPayload.stores[0],
+        lights: { demand: "red", operations: "red", staffing: "yellow", margin: "red" },
+        riskScore: null,
+        healthAvailability: {
+          state: "degraded",
+          complete: false,
+          lights: {
+            demand: { ...slot(), dimension: "revenue", label: "營收", unit: "TWD", window: "7d_trailing" },
+            operations: { ...slot(), dimension: "equipment_downtime", label: "設備停機", unit: "ratio", window: "rolling_24h" },
+            staffing: { ...slot(), dimension: "cs_topic", label: "客服主題", unit: "ratio", window: "rolling_7d" },
+            margin: { ...slot(), dimension: "unit_cost", label: "費用單位量", unit: "TWD/unit", window: "rolling_7d" },
+          },
+          riskScore: missingSlot(),
+        },
+      };
+      const baseIssue = canonicalStoreOpsPayload.issues[0];
+      const payload = normalizeStoreOpsApiHealth({
+        ...canonicalStoreOpsPayload,
+        stores: [store],
+        issues: [
+          { ...baseIssue, id: "ISS-FC-rev", title: "營收偏離告警", source: "forecastOps", sourceRef: { kind: "forecastops.alert", id: "rev", alertLevel: "red", dimension: "revenue", lightDimension: "demand" } },
+          { ...baseIssue, id: "ISS-FC-cost", title: "費用單位量告警", source: "forecastOps", sourceRef: { kind: "forecastops.alert", id: "cost", alertLevel: "red", dimension: "unit_cost", lightDimension: "margin" } },
+          { ...baseIssue, id: "ISS-FC-cs", title: "客服主題告警", source: "forecastOps", sourceRef: { kind: "forecastops.alert", id: "cs", alertLevel: "yellow", dimension: "cs_topic", lightDimension: "staffing" } },
+          { ...baseIssue, id: "ISS-FC-eq", title: "設備停機告警", source: "forecastOps", sourceRef: { kind: "forecastops.alert", id: "eq", alertLevel: "red", dimension: "equipment_downtime", lightDimension: "operations" } },
+        ],
+      }) as Record<string, any>;
+
+      mockCanonical(payload);
+      render(<DesignStoreOpsWorkspace onOpenWorkflow={vi.fn()} />);
+      await screen.findByLabelText("ISS-FC-rev detail");
+      const overview = screen.getByRole("region", { name: "全店四燈摘要" });
+      expect(within(overview).getByLabelText("設備／維修 25%")).toBeInTheDocument();
+      expect(within(overview).getByLabelText("客服／評語 25%")).toBeInTheDocument();
+      expect(within(overview).getByLabelText("營收偏離 25%")).toBeInTheDocument();
+      expect(within(overview).getByLabelText("成本異常 25%")).toBeInTheDocument();
+
+      const filterCases: Array<[string, string, string[]]> = [
+        ["成本異常", "費用單位量告警", ["營收偏離告警", "客服主題告警", "設備停機告警"]],
+        ["營收偏離", "營收偏離告警", ["費用單位量告警", "客服主題告警", "設備停機告警"]],
+        ["客服聲量", "客服主題告警", ["營收偏離告警", "費用單位量告警", "設備停機告警"]],
+        ["設備風險", "設備停機告警", ["營收偏離告警", "費用單位量告警", "客服主題告警"]],
+      ];
+      for (const [label, expected, excluded] of filterCases) {
+        const currentOverview = await screen.findByRole("region", { name: "全店四燈摘要" });
+        fireEvent.click(within(currentOverview).getByRole("button", { name: label }));
+        await waitFor(() => {
+          const currentQueue = screen.getByRole("complementary", { name: "門市 Issue queue" });
+          expect(within(currentQueue).getByText(`目前篩選：${label}`)).toBeInTheDocument();
+          expect(within(currentQueue).getByText(expected)).toBeInTheDocument();
+          for (const other of excluded) {
+            expect(within(currentQueue).queryByText(other)).not.toBeInTheDocument();
+          }
+        });
+      }
+    });
   });
 
 });
