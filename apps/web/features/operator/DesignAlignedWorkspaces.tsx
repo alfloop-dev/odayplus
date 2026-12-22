@@ -81,6 +81,8 @@ type StoreOpsApiState = {
   auditEvents: AuditEvent[];
   fourLightSummary: StoreOpsLightSummary[];
   healthAvailability?: StoreOpsHealthAvailability;
+  /** Server-derived upstream command view per issue id; kept beside the issue rows. */
+  commandLedger?: unknown;
   count: number;
   source?: string;
 };
@@ -189,6 +191,71 @@ export function inspectStoreOpsApiPayload(
     return "empty";
   }
   return "ready";
+}
+
+type StoreOpsCommandStatus = "requested" | "awaiting_approval" | "succeeded" | "failed" | "rejected" | "timeout" | "unknown";
+type StoreOpsCommandEntry = {
+  commandId: string;
+  actionType: string;
+  requestedAt: string;
+  resultDeadlineAt: string;
+  status: StoreOpsCommandStatus;
+  executionConfirmed: boolean;
+  timeoutSource: "reply_window_elapsed" | "upstream_reported" | null;
+  latestResult: { reportedAt: string; upstreamReference: string | null; receivedAfterDeadline: boolean; attachments: { id: string; contentSha256: string }[] } | null;
+};
+
+/** Server-derived command view; only an upstream ``succeeded`` reply confirms execution. */
+const STORE_OPS_COMMAND_STATUS_LABELS: Record<StoreOpsCommandStatus, string> = {
+  requested: "已發出命令，等待上游回覆（尚未確認執行）",
+  awaiting_approval: "待核准，尚未送往上游",
+  succeeded: "上游回報執行成功",
+  failed: "上游回報執行失敗",
+  rejected: "上游拒絕執行",
+  timeout: "逾時未獲回覆（未確認執行）",
+  unknown: "上游結果未知（未確認執行）",
+};
+
+const STORE_OPS_COMMAND_ACTION_LABELS: Record<string, string> = {
+  iotRestart: "IoT 重啟",
+  remoteRestart: "遠端重啟",
+  customerCallback: "客服回電",
+};
+
+function storeOpsCommandEntries(ledger: unknown, issueId: string): StoreOpsCommandEntry[] | null {
+  if (ledger === undefined) return [];
+  if (!ledger || typeof ledger !== "object" || Array.isArray(ledger)) return null;
+  if (!Object.hasOwn(ledger, issueId)) return [];
+  const commands: unknown = (ledger as Record<string, unknown>)[issueId];
+  if (!Array.isArray(commands)) return null;
+  const valid = commands.every((entry) => !!entry && typeof entry === "object"
+    && typeof entry.commandId === "string" && typeof entry.actionType === "string"
+    && typeof entry.status === "string" && Object.hasOwn(STORE_OPS_COMMAND_STATUS_LABELS, entry.status)
+    && entry.executionConfirmed === (entry.status === "succeeded"));
+  return valid ? commands as StoreOpsCommandEntry[] : null;
+}
+
+function StoreOpsCommandLedger({ issueId, ledger }: { issueId: string; ledger: unknown }) {
+  const entries = storeOpsCommandEntries(ledger, issueId);
+  if (entries === null) return <div className={styles.nextStep} data-testid="store-ops-command-ledger" role="status">命令與上游結果資料無法核對，未顯示執行狀態。</div>;
+  if (entries.length === 0) return null;
+  return (
+    <div className={styles.nextStep} data-testid="store-ops-command-ledger">
+      <strong>命令與上游結果</strong>
+      <ul>
+        {entries.map((entry) => (
+          <li data-command-status={entry.status} data-execution-confirmed={entry.executionConfirmed} key={entry.commandId}>
+            {STORE_OPS_COMMAND_ACTION_LABELS[entry.actionType] ?? entry.actionType}：{STORE_OPS_COMMAND_STATUS_LABELS[entry.status]}
+            {entry.status === "timeout" && entry.timeoutSource === "reply_window_elapsed" ? `（回覆期限 ${entry.resultDeadlineAt} 已過）` : null}
+            {entry.latestResult?.receivedAfterDeadline ? "（逾期後才收到回覆）" : null}
+            {entry.latestResult?.upstreamReference ? `；上游參考 ${entry.latestResult.upstreamReference}` : null}
+            {entry.latestResult?.attachments.length ? `；附件 ${entry.latestResult.attachments.map((ref) => `${ref.id}（SHA-256 ${ref.contentSha256.slice(0, 12)}…）`).join("、")}` : null}
+          </li>
+        ))}
+      </ul>
+      <small>結果經營運 API 回填；外部 IoT／客服系統的實際串接未在此驗證。</small>
+    </div>
+  );
 }
 
 function hasStoreOpsRenderData(payload: unknown): payload is StoreOpsApiState {
@@ -1515,6 +1582,7 @@ export function DesignStoreOpsWorkspace({
                 ? "查看下方保存政策建議，確認後再依既有流程建立處置。"
                 : "此告警尚無可核對的保存建議。"
               : getAiRecommendation(issue)}</div>
+            {!fixturePresentation ? <StoreOpsCommandLedger issueId={issue.id} ledger={apiState?.commandLedger} /> : null}
           </section>
 
           <section className={styles.storeStrip}>

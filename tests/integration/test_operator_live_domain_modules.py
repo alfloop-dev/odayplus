@@ -3403,7 +3403,8 @@ def _w30_command(client: TestClient, case: dict[str, Any], issue_id: str, action
         assert response.json()["issue"]["status"] == status
     command = response.json()["issue"]["workflowRecords"][-1]
     assert command["action"] == "actions" and command["executionStatus"] == "not_executed"
-    [ledger] = response.json()["issue"]["commands"]
+    assert "commands" not in response.json()["issue"]
+    [ledger] = response.json()["commandLedger"][issue_id]
     assert ledger["commandId"] == command["id"] and ledger["status"] == "requested"
     assert ledger["executionConfirmed"] is False and ledger["upstreamConnection"] == "not_verified"
     return command["id"]
@@ -3452,8 +3453,8 @@ def test_w30_simulated_event_command_results_backfill_replay_and_scope(case) -> 
     assert unknown.status_code == 200, unknown.text
     body = unknown.json()
     assert body["issue"]["status"] == "inprogress"
-    assert body["issue"]["commands"][0]["status"] == "unknown"
-    assert body["issue"]["commands"][0]["executionConfirmed"] is False
+    assert body["commandLedger"][issue_id][0]["status"] == "unknown"
+    assert body["commandLedger"][issue_id][0]["executionConfirmed"] is False
     assert body["commandResult"]["executionConfirmed"] is False
     assert body["commandResult"]["resultChannel"] == "operator_api_backfill"
     assert body["auditEvent"]["action"] == "issue.command-result"
@@ -3484,7 +3485,7 @@ def test_w30_simulated_event_command_results_backfill_replay_and_scope(case) -> 
                            "upstreamReference": "SIM-IOT-REPLY-1", "attachmentIds": [attachment["id"]]},
                           "w30-succeeded")
     assert succeeded.status_code == 200, succeeded.text
-    ledger = succeeded.json()["issue"]["commands"][0]
+    ledger = succeeded.json()["commandLedger"][issue_id][0]
     assert succeeded.json()["issue"]["status"] == "executed"
     assert ledger["status"] == "succeeded" and ledger["executionConfirmed"] is True
     assert ledger["latestResult"]["attachments"] == [{"id": attachment["id"], "contentSha256": digest}]
@@ -3512,9 +3513,10 @@ def test_w30_simulated_event_command_results_backfill_replay_and_scope(case) -> 
 
     # The full sequence replays from the persisted audit trail after a restart.
     restarted = _store_ops_scoped._client(case["bundle"])
-    reread = restarted.get(f"{BASE}/store-ops/issues/{issue_id}", headers=case["headers"])
+    reread = restarted.get(f"{BASE}/store-ops/issues/{issue_id}/evidence", headers=case["headers"])
     assert reread.status_code == 200, reread.text
-    assert reread.json()["issue"]["commands"] == succeeded.json()["issue"]["commands"]
+    assert reread.json()["commands"] == succeeded.json()["commandLedger"][issue_id]
+    assert reread.json()["issue"]["commandResults"] == succeeded.json()["issue"]["commandResults"]
     state = case["repo"].get_state()
     trail = [row for row in state["auditEvents"] if row["targetId"] == issue_id]
     assert [row["action"] for row in trail] == [
@@ -3559,17 +3561,17 @@ def test_w30_timeout_and_reject_never_report_success(case) -> None:
     client = _store_ops_scoped._client(case["bundle"])
     issue_id = case["issue"]
     command_id = _w30_command(client, case, issue_id, "iotRestart")
-    pending = client.get(f"{BASE}/store-ops/issues/{issue_id}", headers=case["headers"]).json()["issue"]
-    assert pending["commands"][0]["status"] == "requested"
+    pending = client.get(f"{BASE}/store-ops/issues", headers=case["headers"]).json()
+    assert pending["commandLedger"][issue_id][0]["status"] == "requested"
 
     # With no reply inside the reply window the command reads timeout, not done.
     case["monkeypatch"].setitem(
         store_ops_module._UPSTREAM_COMMAND_RESULT_WINDOWS, "iotRestart", timedelta(0)
     )
-    timed_out = client.get(f"{BASE}/store-ops/issues/{issue_id}", headers=case["headers"]).json()["issue"]
+    timed_out = client.get(f"{BASE}/store-ops/issues/{issue_id}/evidence", headers=case["headers"]).json()
     [ledger] = timed_out["commands"]
     assert ledger["status"] == "timeout" and ledger["timeoutSource"] == "reply_window_elapsed"
-    assert ledger["executionConfirmed"] is False and timed_out["status"] == "inprogress"
+    assert ledger["executionConfirmed"] is False and timed_out["issue"]["status"] == "inprogress"
 
     # A command may not be answered before it was requested or from the future.
     early = _w30_post(client, case, issue_id, "command-result",
@@ -3592,8 +3594,8 @@ def test_w30_timeout_and_reject_never_report_success(case) -> None:
     assert rejected.status_code == 200, rejected.text
     body = rejected.json()
     assert body["issue"]["status"] == "inprogress"
-    assert body["issue"]["commands"][0]["status"] == "rejected"
-    assert body["issue"]["commands"][0]["executionConfirmed"] is False
+    assert body["commandLedger"][issue_id][0]["status"] == "rejected"
+    assert body["commandLedger"][issue_id][0]["executionConfirmed"] is False
     assert body["commandResult"]["receivedAfterDeadline"] is True
     assert body["auditEvent"]["metadata"]["executionConfirmed"] is False
     assert "execution not confirmed" in body["auditEvent"]["message"]

@@ -1207,6 +1207,8 @@ class StoreOpsService:
                 for item in state["evidence"]
             ] if self._require_live_data or self._repository.is_live else state["evidence"],
             "auditEvents": _sorted_audit_events(state),
+            # Read-time view kept beside, never inside, the persisted issue rows.
+            "commandLedger": _command_ledgers(state["issues"]),
             "fourLightSummary": _four_light_summary(stores=stores, issues=state["issues"]),
             "count": len(issues),
             "filters": {
@@ -1226,13 +1228,13 @@ class StoreOpsService:
 
     def get_issue(self, issue_id: str) -> dict[str, Any]:
         state = self._repository.get_state()
-        return _issue_view(_find_issue(state, issue_id))
+        return _clone(_find_issue(state, issue_id))
 
     def issue_evidence(self, issue_id: str) -> dict[str, Any]:
         state = self._repository.get_state()
         issue = _find_issue(state, issue_id)
         evidence = [item for item in state["evidence"] if item["id"] in issue["evidenceIds"]]
-        return {"issue": _issue_view(issue), "evidence": [
+        return {"issue": _clone(issue), "commands": _command_ledger(issue, now=datetime.now(UTC)), "evidence": [
             _camera_metadata_only(item) if item.get("kind") == "camera" else _clone(item)
             for item in evidence
         ] if self._require_live_data or self._repository.is_live else _clone(evidence)}
@@ -1586,7 +1588,7 @@ class StoreOpsService:
         result = self.snapshot()
         result.update(
             {
-                "issue": _issue_view(issue),
+                "issue": _clone(issue),
                 "auditEvent": _clone(audit),
                 "idempotentReplay": False,
             }
@@ -1931,7 +1933,7 @@ class StoreOpsService:
                 ).lower()
                 if normalized_query not in haystack:
                     continue
-            filtered.append(_issue_view(issue))
+            filtered.append(_clone(issue))
 
         return sorted(
             filtered,
@@ -2200,12 +2202,11 @@ def _command_ledger(issue: Mapping[str, Any], *, now: datetime) -> list[dict[str
     return ledger
 
 
-def _issue_view(issue: Mapping[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
-    view = _clone(issue)
-    ledger = _command_ledger(issue, now=now or datetime.now(UTC))
-    if ledger:
-        view["commands"] = ledger
-    return view
+def _command_ledgers(issues: Iterable[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Command ledgers keyed by issue id, for the issues that have upstream commands."""
+    now = datetime.now(UTC)
+    ledgers = {str(issue["id"]): _command_ledger(issue, now=now) for issue in issues}
+    return {issue_id: ledger for issue_id, ledger in ledgers.items() if ledger}
 
 
 def _find_camera_evidence(
