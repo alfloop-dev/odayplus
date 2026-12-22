@@ -24,6 +24,7 @@ from modules.forecastops.domain.forecasting import (
     prediction_identity,
     resolve_operational_dimension,
 )
+from modules.forecastops.domain.root_cause import CAUSE_CATEGORIES, RootCauseAssessment
 from modules.opsboard.application.store_ops import StoreOpsLiveDataUnavailable
 from shared.domain.models import ForecastOutput as CanonicalForecastOutput
 from shared.domain.models import Prediction, PredictionRun
@@ -353,12 +354,15 @@ def _saved_recommendation(handoff: Any, alert: Alert, output: ForecastOutput) ->
 
 def current_issue_forecast(
     *, issue: dict[str, Any], tenant_id: str, repository: Any, engine: Any,
+    root_cause: Any = None,
 ) -> dict[str, Any]:
     """Called inside the existing route transaction, after current issue ABAC.
 
     A missing optional forecast leaves the authorized issue workflow usable.
     SQL failures raise through the transaction so an aborted PG transaction is
     rolled back before the route emits its established safe 503 envelope.
+    ``root_cause`` is the diagnostic reader's Stage C judgement of this issue;
+    it is shown only when its judged identity is this exact recorded Forecast.
     """
     source = issue.get("sourceRef")
     if (
@@ -368,10 +372,63 @@ def current_issue_forecast(
         or issue.get("id") != "ISS-FC-" + source["id"]
     ):
         return _unavailable(issue.get("id"), issue.get("storeId"))
-    return recorded_alert_forecast(
+    result = recorded_alert_forecast(
         alert_id=source["id"], store_id=issue["storeId"], tenant_id=tenant_id,
         repository=repository, engine=engine, issue_id=issue["id"],
     )
+    if root_cause is not None and result["status"] == "recorded":
+        result["data"]["rootCause"] = _root_cause(
+            root_cause, tenant_id=tenant_id, store_id=issue["storeId"], issue_id=issue["id"],
+            data=result["data"],
+        )
+    return result
+
+
+_ROOT_CAUSE_UNPRODUCED = {"state": "unavailable", "reason": "ROOT_CAUSE_CANDIDATE_UNPRODUCED",
+                          "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None}
+
+
+def _root_cause(
+    assessment: Any, *, tenant_id: str, store_id: str, issue_id: str, data: dict[str, Any],
+) -> dict[str, Any]:
+    """Display one Stage C assessment of exactly the Forecast in ``data``.
+
+    No judgement is re-derived or ranked here: each family keeps its state,
+    rule reason, calculation, cited recorded sources and limitations. A
+    judgement of another tenant, store, issue, alert, output or origin is
+    never shown; the reserved candidate stays unproduced instead.
+    """
+    if (
+        type(assessment) is not RootCauseAssessment
+        or (assessment.tenant_id, assessment.store_id, assessment.issue_id,
+            assessment.alert_id, assessment.forecast_output_id)
+        != (tenant_id, store_id, issue_id, data["alertId"], data["forecastOutputId"])
+        or assessment.prediction_origin_time != datetime.fromisoformat(data["predictionOriginTime"])
+        or tuple(row.category for row in assessment.judgements) != CAUSE_CATEGORIES
+    ):
+        return {**_ROOT_CAUSE_UNPRODUCED, "reason": "ROOT_CAUSE_SOURCE_MISMATCH"}
+    return {
+        "state": "assessed", "reason": None,
+        "assessmentId": assessment.assessment_id, "methodId": assessment.method_id,
+        "methodVersion": assessment.method_version, "parameterSha256": assessment.parameter_sha256,
+        "evidenceId": assessment.evidence_id, "sourceSha256": assessment.source_sha256,
+        "predictionOriginTime": assessment.prediction_origin_time.isoformat(),
+        "observationWindow": {"start": assessment.window_start.isoformat(),
+                              "end": assessment.window_end.isoformat()},
+        # Rules over recorded evidence: no causal effect size, no validated accuracy.
+        "causalEffectEstimated": False, "accuracyValidated": False,
+        "judgements": [{
+            "category": row.category, "state": row.state, "reasonCode": row.reason_code,
+            "rationale": row.rationale, "calculation": dict(row.calculation),
+            "evidence": [{
+                "role": ref.role, "sourceKind": ref.source_kind, "sourceId": ref.source_id,
+                "sourceVersion": ref.source_version, "recordedAt": ref.recorded_at.isoformat(),
+                "observedStart": ref.observed_start.isoformat(),
+                "observedEnd": ref.observed_end.isoformat(),
+            } for ref in row.evidence],
+            "limitations": list(row.limitations),
+        } for row in assessment.judgements],
+    }
 
 
 def _unavailable(issue_id: Any, store_id: Any) -> dict[str, Any]:
@@ -562,8 +619,7 @@ def recorded_alert_forecast(
         "qualityAtRun": _quality_at_run(alert, output, run),
         "alertAtRun": _saved_alert_evidence(alert),
         "recommendationAtAlert": _saved_recommendation(handoff, alert, output),
-        "rootCause": {"state": "unavailable", "reason": "ROOT_CAUSE_CANDIDATE_UNPRODUCED",
-                      "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None},
+        "rootCause": dict(_ROOT_CAUSE_UNPRODUCED),
         "modelBinding": binding,
         "producerBinding": producer_binding,
         "policy": {"id": alert.policy_id, "version": alert.policy_version,

@@ -733,3 +733,67 @@ def test_method_refuses_another_configuration_and_unowned_family_signals(diagnos
                                      ORIGIN, "recorded")
     with pytest.raises(ValueError, match="after the prediction origin"):
         replace(value, signals=(replace(value.signals[0], recorded_at=ORIGIN + DAY),))
+
+
+def _issue(case):
+    state, _ = case.state.read_versioned_state()
+    return next(row for row in state["issues"] if row["id"] == case.issue_id)
+
+
+def test_store_ops_forecast_read_shows_traceable_judgements_of_its_own_forecast(diagnostic):
+    from modules.opsboard.application.store_ops_forecast import current_issue_forecast
+
+    case, _, _ = diagnostic
+    event = _DIMENSION_EVENTS["equipment_downtime"][1]["support"]((ORIGIN - 2 * DAY).date())
+    _produce(case, "equipment_downtime", [event])
+    assessment = _assess(diagnostic)
+    plain = current_issue_forecast(issue=_issue(case), tenant_id=TENANT,
+                                   repository=case.forecasts, engine=case.engine)
+    assert plain["data"]["rootCause"]["reason"] == "ROOT_CAUSE_CANDIDATE_UNPRODUCED"
+    shown = current_issue_forecast(issue=_issue(case), tenant_id=TENANT, repository=case.forecasts,
+                                   engine=case.engine, root_cause=assessment)
+    assert {key: value for key, value in shown["data"].items() if key != "rootCause"} == {
+        key: value for key, value in plain["data"].items() if key != "rootCause"}
+    root = shown["data"]["rootCause"]
+    assert (root["state"], root["reason"]) == ("assessed", None)
+    assert root["assessmentId"] == assessment.assessment_id
+    assert (root["methodId"], root["methodVersion"]) == (assessment.method_id, "stage-c-v1")
+    assert root["evidenceId"] == assessment.evidence_id and root["sourceSha256"] == assessment.source_sha256
+    assert root["causalEffectEstimated"] is False and root["accuracyValidated"] is False
+    assert [row["category"] for row in root["judgements"]] == list(CAUSE_CATEGORIES)
+    for shown_row, judged in zip(root["judgements"], assessment.judgements, strict=True):
+        assert (shown_row["state"], shown_row["reasonCode"], shown_row["rationale"]) == (
+            judged.state, judged.reason_code, judged.rationale)
+        assert shown_row["limitations"] == list(judged.limitations)
+        if judged.state != "unknown":
+            assert any(ref["role"] in ("supporting", "contradicting") and ref["sourceId"]
+                       and ref["sourceVersion"] and ref["recordedAt"] for ref in shown_row["evidence"])
+    equipment = next(row for row in root["judgements"] if row["category"] == "Equipment Availability")
+    assert equipment["state"] == "supported"
+    source = next(ref for ref in equipment["evidence"] if ref["role"] == "source_event")
+    assert (source["sourceId"], source["sourceVersion"]) == ("sim-eq", "sim-eq-snap")
+    assert (source["observedStart"], source["observedEnd"]) == (
+        event.started_at.isoformat(), event.ended_at.isoformat())
+    assert equipment["calculation"]["metric_value"] > 0.2
+    seasonality = next(row for row in root["judgements"] if row["category"] == "Seasonality")
+    assert (seasonality["state"], seasonality["evidence"]) == ("unknown", [])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("tenant_id", "other-tenant"), ("store_id", "other-store"), ("issue_id", "ISS-FC-other"),
+    ("alert_id", "other-alert"), ("forecast_output_id", "other-output"),
+    ("prediction_origin_time", ORIGIN - DAY),
+])
+def test_store_ops_forecast_read_never_shows_another_forecasts_judgement(diagnostic, field, value):
+    from modules.opsboard.application.store_ops_forecast import current_issue_forecast
+
+    case, _, _ = diagnostic
+    foreign = replace(_assess(diagnostic), **{field: value})
+    shown = current_issue_forecast(issue=_issue(case), tenant_id=TENANT, repository=case.forecasts,
+                                   engine=case.engine, root_cause=foreign)
+    assert shown["data"]["rootCause"] == {
+        "state": "unavailable", "reason": "ROOT_CAUSE_SOURCE_MISMATCH",
+        "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None}
+    untyped = current_issue_forecast(issue=_issue(case), tenant_id=TENANT, repository=case.forecasts,
+                                     engine=case.engine, root_cause=_assess(diagnostic).to_dict())
+    assert untyped["data"]["rootCause"]["reason"] == "ROOT_CAUSE_SOURCE_MISMATCH"

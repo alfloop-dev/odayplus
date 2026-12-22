@@ -401,10 +401,20 @@ class RootCauseAssessment:
     window_start: datetime
     window_end: datetime
     judgements: tuple[CauseJudgement, ...]
+    # Exact identity of the judged evidence, copied from the envelope, so a
+    # consumer can check the judgement belongs to the Forecast it shows.
+    tenant_id: str
+    store_id: str
+    issue_id: str
+    alert_id: str
+    forecast_output_id: str
 
     def __post_init__(self) -> None:
         if tuple(row.category for row in self.judgements) != CAUSE_CATEGORIES:
             raise ValueError("Assessment must judge every cause family exactly once")
+        if not all(_text(value) for value in (
+                self.tenant_id, self.store_id, self.issue_id, self.alert_id, self.forecast_output_id)):
+            raise ValueError("Assessment requires the judged evidence identity")
 
     @property
     def assessment_id(self) -> str:
@@ -416,6 +426,8 @@ class RootCauseAssessment:
     def to_dict(self) -> dict[str, object]:
         return {
             "assessment_id": self.assessment_id, "method_id": self.method_id,
+            "tenant_id": self.tenant_id, "store_id": self.store_id, "issue_id": self.issue_id,
+            "alert_id": self.alert_id, "forecast_output_id": self.forecast_output_id,
             "method_version": self.method_version, "parameter_sha256": self.parameter_sha256,
             "evidence_id": self.evidence_id, "source_sha256": self.source_sha256,
             "prediction_origin_time": self.prediction_origin_time.isoformat(),
@@ -498,7 +510,9 @@ class TraceableEvidenceRootCauseMethod:
             source_sha256=evidence.source_sha256,
             prediction_origin_time=evidence.prediction_origin_time,
             window_start=evidence.window_start, window_end=evidence.window_end,
-            judgements=judgements,
+            judgements=judgements, tenant_id=evidence.tenant_id, store_id=evidence.store_id,
+            issue_id=evidence.issue_id, alert_id=evidence.alert_id,
+            forecast_output_id=evidence.forecast_output_id,
         )
 
     def _judge(self, category: str, evidence: DiagnosticEvidenceEnvelope) -> CauseJudgement:
