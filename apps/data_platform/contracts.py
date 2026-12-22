@@ -153,6 +153,7 @@ class RunSummary:
     processed_count: int
     resumed_from: str | None
     final_cursor: str | None
+    partition_complete: bool
     reconciliation: ReconciliationResult
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -169,6 +170,7 @@ class RunSummary:
             "processed_count": self.processed_count,
             "resumed_from": self.resumed_from,
             "final_cursor": self.final_cursor,
+            "partition_complete": self.partition_complete,
             "status": self.status,
             "started_at": self.started_at.isoformat(),
             "finished_at": self.finished_at.isoformat(),

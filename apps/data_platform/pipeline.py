@@ -150,6 +150,7 @@ class DataPlaneRunner:
                 processed_count=processed,
                 resumed_from=resumed_from,
                 final_cursor=final_cursor,
+                partition_complete=partition_complete,
                 reconciliation=reconciliation,
                 started_at=started_at,
                 finished_at=finished_at,

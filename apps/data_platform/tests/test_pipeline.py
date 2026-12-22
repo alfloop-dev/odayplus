@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -290,6 +291,58 @@ def test_partition_at_exact_limit_is_proven_complete_by_one_row_probe() -> None:
     assert summary.processed_count == 2
     assert source.requested_limits == [3]
     assert store.completed[0][1]["partition_complete"] is True
+
+
+@pytest.mark.parametrize(
+    ("limit", "malformed", "empty", "strict", "expected_rc"),
+    [
+        (2, False, False, True, 0),   # exact bound, but source exhausted
+        (1, False, False, True, 1),   # reconciled prefix is not a full read
+        (2, True, False, True, 1),    # all rows accounted for, one quarantined
+        (2, False, True, True, 1),    # no evidence of a populated partition
+        (1, False, False, False, 0),  # ordinary bounded reads remain resumable
+        (2, True, False, False, 0),   # ordinary reads allow accounted quarantine
+    ],
+)
+def test_backfill_cli_full_read_receipt(
+    monkeypatch, capsys, limit, malformed, empty, strict, expected_rc,
+):
+    from product_ops.data_platform import backfill
+
+    config = _config()
+    store = FakeCanonicalStore()
+    docs = [] if empty else [_merchant(1), _merchant(2, malformed=malformed)]
+    runner = DataPlaneRunner(
+        config, source=FakeSource(docs), raw_loader=FakeRawLoader(), canonical_store=store,
+    )
+    monkeypatch.setattr(DataPlaneRunner, "from_env", lambda: runner)
+    monkeypatch.setattr(DataPlaneConfig, "from_env", lambda: config)
+    if strict:
+        store.checkpoints[(SourceKind.MERCHANT, "2026-07-23__2026-07-24")] = "0002"
+    args = [
+        "--kind", "merchant", "--start", "2026-07-23", "--end", "2026-07-24",
+        "--max-records", str(limit),
+    ]
+    assert backfill.main(args + (["--require-clean-full-read"] if strict else [])) == expected_rc
+    line = capsys.readouterr().out.strip()
+    assert line.startswith(backfill.BACKFILL_RECEIPT_PREFIX)
+    receipt = json.loads(line.removeprefix(backfill.BACKFILL_RECEIPT_PREFIX))
+    [run] = receipt["runs"]
+    assert run["resumed_from"] is None
+    assert run["partition_complete"] is (empty or limit >= len(docs))
+    assert run["partition_complete"] == store.completed[0][1]["partition_complete"]
+    assert run["reconciliation"]["reconciled"]
+    assert (receipt["status"] == "SUCCEEDED") == (expected_rc == 0)
+
+
+def test_clean_full_read_rejects_empty_window_before_connecting() -> None:
+    from product_ops.data_platform import backfill
+
+    with pytest.raises(ValueError, match="nonempty time range"):
+        backfill.main([
+            "--kind", "orders", "--start", "2026-10-14", "--end", "2026-10-14",
+            "--require-clean-full-read",
+        ])
 
 
 def test_retry_resumes_after_last_durable_checkpoint() -> None:

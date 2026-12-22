@@ -10,7 +10,8 @@ Per run:
      (same generator and as_of as the daily feed) and INSERT ONLY orders whose
      _id is absent in the sample Atlas ``fongniao_prod`` ($setOnInsert): orders
      already in the source are never rewritten;
-  2. run the REAL data-plane backfill over the window in one partition;
+  2. reread the whole partition with the real backfill; reject an empty,
+     truncated or quarantined read even if store-day coverage already exists;
   3. report per-day store coverage before and after.
 
 Env: RAW_DB_URL, CLOUD_SQL_INSTANCE, ODP_DATA_MONGO_URI, TARGET_TENANT,
@@ -90,9 +91,7 @@ def main() -> int:
             "--end", _iso(last + timedelta(days=1)),
             "--partition-days", str(len(days)),
             "--max-partitions", "1",
-            # This explicit gap repair must reconcile the whole window. The
-            # failed run can already have checkpointed the last document.
-            "--no-resume",
+            "--require-clean-full-read",
         ]
     )
     print(f"BACKFILL orders {first}..{last} rc={rc}", flush=True)
@@ -102,7 +101,11 @@ def main() -> int:
     print("AFTER", {d.isoformat(): len(ids) for d, ids in after.items()}, flush=True)
     missing = {day: stores.difference(after.get(day, ())) for day, stores in expected_stores.items()}
     if rc != 0 or any(missing.values()):
-        print("RESULT: FAILED", {d.isoformat(): len(ids) for d, ids in missing.items() if ids}, flush=True)
+        print(
+            f"RESULT: FAILED backfill_rc={rc} missing_store_counts=",
+            {d.isoformat(): len(ids) for d, ids in missing.items() if ids},
+            flush=True,
+        )
         return 1
     print("RESULT: OK", flush=True)
     return 0

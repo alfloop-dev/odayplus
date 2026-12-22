@@ -80,6 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-records", type=int)
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument(
+        "--require-clean-full-read",
+        action="store_true",
+        help="Ignore checkpoints and fail unless each partition is nonempty, exhausted and quarantine-free",
+    )
+    parser.add_argument(
         "--allow-trade",
         action="store_true",
         help="Explicitly permit bounded trade reads; never removes date/read limits",
@@ -96,6 +101,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         partition_days=args.partition_days,
         max_partitions=args.max_partitions,
     )
+    if args.require_clean_full_read and not windows:
+        raise ValueError("A clean full read requires a nonempty time range")
     kinds = sorted(
         {SourceKind(value) for value in args.kind},
         key=_LOAD_ORDER.__getitem__,
@@ -111,6 +118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = DataPlaneConfig.from_env()
     runner = DataPlaneRunner.from_env()
     results: list[dict[str, object]] = []
+    accepted = True
     for kind in kinds:
         policy_limit = read_limit_for(kind, config.max_records_per_run)
         limit = min(args.max_records or policy_limit, policy_limit)
@@ -118,12 +126,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary = runner.run_partition(
                 kind,
                 window,
-                resume=not args.no_resume,
+                resume=not (args.no_resume or args.require_clean_full_read),
                 limit=limit,
             )
             results.append(summary.as_dict())
+            if args.require_clean_full_read and (
+                not summary.partition_complete
+                or summary.processed_count == 0
+                or summary.reconciliation.quarantined_count != 0
+            ):
+                accepted = False
     payload = {
-        "status": "SUCCEEDED",
+        "status": "SUCCEEDED" if accepted else "CLEAN_FULL_READ_FAILED",
         "source_database": "fongniao_prod",
         "load_order": [value.value for value in kinds],
         "runs": results,
@@ -138,7 +152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         flush=True,
     )
-    return 0
+    return 0 if accepted else 1
 
 
 if __name__ == "__main__":  # pragma: no cover
