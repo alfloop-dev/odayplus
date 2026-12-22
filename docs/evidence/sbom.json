@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:sha256-c29f75aa58fc9045a80b325f4b555988",
+  "serialNumber": "urn:uuid:sha256-3144f5e42fff61aa3fa14ea1b4191ccf",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-12T14:14:14.295893+00:00",
+    "timestamp": "2026-12-22T20:44:16.662238+00:00",
     "tools": [
       {
         "vendor": "ODay Plus",
@@ -16,21 +16,21 @@
       "name": "oday-plus",
       "version": "0.1.0",
       "type": "application",
-      "purl": "pkg:generic/alfloop-dev/odayplus@e013c4e105d7dcb4603a4fb7ff72a12c7ac77a2b",
-      "bom-ref": "pkg:generic/alfloop-dev/odayplus@e013c4e105d7dcb4603a4fb7ff72a12c7ac77a2b"
+      "purl": "pkg:generic/alfloop-dev/odayplus@907dd9559fd1249f858b1a950b72c5fa19caf9dd",
+      "bom-ref": "pkg:generic/alfloop-dev/odayplus@907dd9559fd1249f858b1a950b72c5fa19caf9dd"
     },
     "properties": [
       {
         "name": "git-sha",
-        "value": "e013c4e105d7dcb4603a4fb7ff72a12c7ac77a2b"
+        "value": "907dd9559fd1249f858b1a950b72c5fa19caf9dd"
       },
       {
         "name": "sbom-hash",
-        "value": "c29f75aa58fc9045a80b325f4b5559884dddac1a8e325a49b5ebe989933f9345"
+        "value": "3144f5e42fff61aa3fa14ea1b4191ccf4176ad465305985d30a974dc62ef95b9"
       },
       {
         "name": "sbom-content-digest",
-        "value": "sha256:d91b5b89c8ccec491763daa0a9589053cc79d1f68b94321a295770efadc22f53"
+        "value": "sha256:077df6fa155cdd0e2a452484f9c6ea916eb43074bc19fab0b256acdf3246b7c0"
       },
       {
         "name": "container-base-images",
@@ -14811,10 +14811,10 @@
     },
     {
       "name": "pypdf",
-      "version": "6.21.4",
+      "version": "7.4.2",
       "type": "library",
-      "purl": "pkg:pypi/pypdf@6.21.4",
-      "bom-ref": "pkg:pypi/pypdf@6.21.4",
+      "purl": "pkg:pypi/pypdf@7.4.2",
+      "bom-ref": "pkg:pypi/pypdf@7.4.2",
       "scope": "optional",
       "licenses": [
         {
@@ -14826,11 +14826,11 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "c8817e3f888d47a087872ded69812c1ef30cacb871d6e053e0c00bbaf0bc2163"
+          "content": "f1051628b0743fbbb547b7d2a2cfac8a66dafd038605502b8a0f5fd815ce9f59"
         },
         {
           "alg": "SHA256",
-          "content": "33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c"
+          "content": "50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7"
         }
       ],
       "supplier": {
@@ -16526,10 +16526,10 @@
     },
     {
       "name": "sqlparse",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "type": "library",
-      "purl": "pkg:pypi/sqlparse@0.6.0",
-      "bom-ref": "pkg:pypi/sqlparse@0.6.0",
+      "purl": "pkg:pypi/sqlparse@0.6.1",
+      "bom-ref": "pkg:pypi/sqlparse@0.6.1",
       "scope": "required",
       "licenses": [
         {
@@ -16541,11 +16541,11 @@
       "hashes": [
         {
           "alg": "SHA256",
-          "content": "113c35c75365ab9cc9c7231d68c6428fb11c085fc8e9eb1ad659b7ddbf6cd2b9"
+          "content": "ca722573f848ff2d30e40ea30f53a104b7dea7635ea9285891263eb2c58fb6e7"
         },
         {
           "alg": "SHA256",
-          "content": "b861c0288ce2fa56209a9a6412d2e066ac664b3873b89c26c9d8415e8e32996f"
+          "content": "3be5a72d04c873d690d7c6dedd33d6fae2ef82759881ceec02fc2efd0cba564f"
         }
       ],
       "supplier": {
@@ -18674,7 +18674,7 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:generic/alfloop-dev/odayplus@e013c4e105d7dcb4603a4fb7ff72a12c7ac77a2b",
+      "ref": "pkg:generic/alfloop-dev/odayplus@907dd9559fd1249f858b1a950b72c5fa19caf9dd",
       "dependsOn": [
         "pkg:npm/@deck.gl/core@9.3.7",
         "pkg:npm/@deck.gl/layers@9.3.7",
@@ -18720,7 +18720,7 @@
         "pkg:pypi/pymoo@0.6.2",
         "pkg:pypi/pynacl@1.6.2",
         "pkg:pypi/pyomo@6.10.1",
-        "pkg:pypi/pypdf@6.21.4",
+        "pkg:pypi/pypdf@7.4.2",
         "pkg:pypi/pytest-xdist@3.8.0",
         "pkg:pypi/pytest@9.1.1",
         "pkg:pypi/pyyaml@6.0.3",
@@ -21581,7 +21581,7 @@
         "pkg:pypi/python-multipart@0.0.34",
         "pkg:pypi/pyyaml@6.0.3",
         "pkg:pypi/requests@2.34.2",
-        "pkg:pypi/sqlparse@0.6.0",
+        "pkg:pypi/sqlparse@0.6.1",
         "pkg:pypi/starlette@1.3.1",
         "pkg:pypi/typing-extensions@4.15.0",
         "pkg:pypi/uvicorn@0.50.2"
