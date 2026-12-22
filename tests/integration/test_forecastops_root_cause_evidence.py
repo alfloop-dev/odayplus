@@ -26,6 +26,7 @@ from shared.auth import DataClassification, Principal, Role, Scope
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
 from shared.infrastructure.persistence.repositories import DurableStoreRepository
+from tests.integration._forecast_output_fixtures import rebound_output
 from tests.integration.test_store_ops_current_forecast import (
     ORIGIN,
     STORE,
@@ -141,7 +142,7 @@ def test_actual_retained_PIT_and_source_contradictions_are_unavailable(diagnosti
         case.forecasts.save_prediction_run(TENANT, replace(run, feature_snapshot_time=ORIGIN + timedelta(seconds=1)))
     elif change == "missing_snapshot_reference":
         case.documents.put(case.forecasts._collection(case.forecasts._FORECASTS, TENANT),
-                           case.output.forecast_output_id, replace(case.output, source_snapshot_ids=()),
+                           case.output.forecast_output_id, rebound_output(case.output, source_snapshot_ids=()),
                            group_key=STORE, seq=case.output.forecast_version)
     else:
         case.forecasts.save_alert(replace(case.alert, policy_version_id="unrelated-policy"))

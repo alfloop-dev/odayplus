@@ -49,6 +49,7 @@ from shared.infrastructure.persistence.repositories import (
     DurableStoreRepository,
     DurableTenantRepository,
 )
+from tests.integration._forecast_output_fixtures import rebound_output
 from tests.integration._learninghub_fixtures import prepare_candidate
 from tests.integration._model_publish_flag_fixture import enable_model_publish
 
@@ -226,7 +227,7 @@ def test_one_canonical_counterpart_mismatch_blocks_every_observation(case, mutat
         elif mutation == "dataset":
             metadata["dataset_snapshot_id"] = "foreign-dataset"
         metadata["model_metadata"] = nested
-        changed = replace(output, model_metadata=metadata,
+        changed = rebound_output(output, model_metadata=metadata,
             scored_at=(case["release"].executed_at - timedelta(seconds=1)) if mutation == "outside_period" else output.scored_at)
         # Deliberate legacy-corrupt storage for reader negatives; normal Forecast
         # save_forecast refuses replacing an already recorded output.

@@ -818,8 +818,8 @@ def test_equipment_downtime_staleness_override_matches_between_event_and_policy_
     from datetime import timedelta
 
     from modules.forecastops.domain.forecasting import (
-        EquipmentDowntimeEvent,
         TURNING_POINT_NOT_APPLICABLE,
+        EquipmentDowntimeEvent,
         ForecastBand,
         ForecastOutput,
         ForecastOutputBinding,
