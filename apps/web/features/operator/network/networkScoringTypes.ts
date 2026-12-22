@@ -387,6 +387,9 @@ export type ScoreExecutionContext = {
   originalJobId: string;
   predecessorJobId: string;
   activeExecutionRequest?: ScoreExecutionReceipt | null;
+  /** Failed request the server will never retry because its sources were
+   * re-released. Not covered by the context guard: check the receipt first. */
+  supersededExecutionRequest?: unknown;
 };
 
 export type ScoreExecutionReceipt = {

@@ -517,3 +517,135 @@ it("replays the same actor and unchanged create intent after a lost response usi
   expect((writes[0][1]!.headers as Record<string, string>)["X-Correlation-Id"]).toBe((writes[1][1]!.headers as Record<string, string>)["X-Correlation-Id"]);
   expect(screen.getByTestId("sitescore-card-second")).toBeVisible();
 });
+
+describe("failed request whose sources were confirmed re-released", () => {
+  const failed = { ...queued, created: false, status: "FAILED", actualVersion: 4, jobVersion: 5,
+    lastError: { code: "recorded-failure", retryable: false } };
+  const rereleased = { ...context, activeExecutionRequest: null, supersededExecutionRequest: failed };
+  const newRequest = { ...queued, executionRequestId: "request-v3", jobId: "job-v3" };
+  const notice = /來源已換版/;
+  /** The page restores the failed request; `next` is what every later context read reports. */
+  function mount(next: () => unknown, subject: () => string = () => sessionActorA) {
+    let restored = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return json(sessionReadback(subject()));
+      if (url.includes("/first/execution-context")) return json({ ...context, candidateSiteId: "first", reportId: "report-first" });
+      if (url.includes("execution-context")) {
+        if (restored) return json(next());
+        restored = true;
+        return json({ ...context, activeExecutionRequest: failed });
+      }
+      if (url.endsWith("/first/score")) return json(acceptedCommand(init, "create",
+        { ...newRequest, candidateSiteId: "first", baseReportId: "report-first" }), 202);
+      if (url.endsWith("/second/score")) return json(acceptedCommand(init, "create", newRequest), 202);
+      if (url.endsWith("/request-v2/retry")) return json(acceptedCommand(init, "retry", { ...queued, actualVersion: 5, jobVersion: 6 }), 202);
+      return url.includes("network-scoring") ? json(scoring) : url.includes("network-listings") ? json(network) : json({}, 403);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const view = render(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+    const posts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
+    return { fetchMock, posts, view };
+  }
+  async function confirmRetry() {
+    await screen.findByText(/評分工作 FAILED/);
+    fireEvent.change(screen.getByLabelText("重新評分原因 second"), { target: { value: "Recorded reason" } });
+    fireEvent.click(screen.getByText("重試這次評分工作"));
+  }
+
+  it("drops the dead retry and its old error, says the sources changed and posts nothing by itself", async () => {
+    let next: unknown = { ...context, activeExecutionRequest: { ...failed, actualVersion: 9 } };
+    const { posts } = mount(() => next);
+    await confirmRetry();
+    await screen.findByText(/重試資格或工作版本未確認/);
+    next = rereleased;
+    fireEvent.click(screen.getByText("重試這次評分工作"));
+    await screen.findByText(notice);
+    expect(screen.queryByText(/重試資格或工作版本未確認/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("sitescore-execution-status")).not.toBeInTheDocument();
+    expect(screen.queryByText("重試這次評分工作")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("sitescore-rescore-second")).toBeEnabled());
+    expect(posts()).toHaveLength(0);
+    expect(screen.getByTestId("sitescore-card-second")).toBeVisible();
+  });
+
+  it("submits one new score from the newest context only after the user confirms again", async () => {
+    let next: unknown = rereleased;
+    const { posts } = mount(() => next);
+    await confirmRetry();
+    await screen.findByText(notice);
+    expect(posts()).toHaveLength(0);
+    next = { ...rereleased, jobVersion: 11 };
+    await waitFor(() => expect(screen.getByTestId("sitescore-rescore-second")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("sitescore-rescore-second"));
+    await screen.findByText(/評分工作 QUEUED/);
+    expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    expect(posts()).toHaveLength(1);
+    expect(String(posts()[0][0])).toMatch(/\/candidates\/second\/score$/);
+    expect(JSON.parse(posts()[0][1]!.body as string)).toEqual({ expectedReportId: "report-second", expectedReportVersion: 1,
+      expectedJobVersion: 11, reason: "Recorded reason", expectedActorSubjectId: sessionActorA, expectedTenantId: contextTenant });
+  });
+
+  it.each([
+    ["absent", { ...context, activeExecutionRequest: null }],
+    ["null", { ...rereleased, supersededExecutionRequest: null }],
+    ["another request", { ...rereleased, supersededExecutionRequest: { ...failed, executionRequestId: "request-other" } }],
+    ["another candidate", { ...rereleased, supersededExecutionRequest: { ...failed, candidateSiteId: "first" } }],
+    ["malformed", { ...rereleased, supersededExecutionRequest: { executionRequestId: "request-v2" } }],
+    ["contradicted by an active request", { ...rereleased, activeExecutionRequest: { ...failed, actualVersion: 9 } }],
+  ])("keeps the held retry when the superseded request is %s", async (_label, next) => {
+    const { posts } = mount(() => next);
+    await confirmRetry();
+    await screen.findByText(/重試資格或工作版本未確認/);
+    expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    expect(screen.getByTestId("sitescore-execution-status")).toHaveTextContent("FAILED");
+    expect(screen.getByText("重試這次評分工作")).toBeVisible();
+    expect(posts()).toHaveLength(0);
+  });
+
+  it("still retries the same request while its sources are unchanged", async () => {
+    const { posts } = mount(() => ({ ...context, activeExecutionRequest: failed, supersededExecutionRequest: null }));
+    await confirmRetry();
+    await screen.findByText(/評分工作 QUEUED/);
+    expect(posts().map(([url]) => String(url).split("/").slice(-2).join("/"))).toEqual(["request-v2/retry"]);
+  });
+
+  it("carries neither the retry nor the notice to another candidate", async () => {
+    const { posts, view } = mount(() => rereleased);
+    await confirmRetry();
+    await screen.findByText(notice);
+    nav.search = "ws=network&tab=sitescore&candidate=first";
+    view.rerender(<NetworkFindAreasWorkspace activeRoleId="expansion-manager" />);
+    await screen.findByTestId("sitescore-rescore-first");
+    await waitFor(() => expect(screen.queryByText(notice)).not.toBeInTheDocument());
+    expect(screen.queryByTestId("sitescore-execution-status")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("重新評分原因 first"), { target: { value: "First reason" } });
+    fireEvent.click(screen.getByTestId("sitescore-rescore-first"));
+    await screen.findByText(/first · 評分工作 QUEUED/);
+    expect(posts()).toHaveLength(1);
+    expect(JSON.parse(posts()[0][1]!.body as string)).toMatchObject({ expectedReportId: "report-first", expectedJobVersion: 8, reason: "First reason" });
+  });
+
+  it("does not let another account confirm the submission the first account was shown", async () => {
+    let subject = sessionActorA;
+    const { posts } = mount(() => rereleased, () => subject);
+    await confirmRetry();
+    await screen.findByText(notice);
+    subject = sessionActorB;
+    await waitFor(() => expect(screen.getByTestId("sitescore-rescore-second")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("sitescore-rescore-second"));
+    await screen.findByText(/登入身分.*重新載入/);
+    expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    expect(posts()).toHaveLength(0);
+  });
+
+  it("starts from a clean state after the console account changes", async () => {
+    const { posts, view } = mount(() => rereleased);
+    await confirmRetry();
+    await screen.findByText(notice);
+    view.rerender(<NetworkFindAreasWorkspace activeRoleId="executive" />);
+    await waitFor(() => expect(screen.queryByText(notice)).not.toBeInTheDocument());
+    expect(screen.queryByTestId("sitescore-execution-status")).not.toBeInTheDocument();
+    expect(posts()).toHaveLength(0);
+  });
+});
