@@ -766,8 +766,8 @@
         {
           "name": "TURNING_POINT_PROBABILITY",
           "status": "satisfied",
-          "evidence": "modules/forecastops/domain/forecasting.py::ForecastOutput.turning_point_probability",
-          "note": "ForecastOutput carries turning_point_probability per ODP-FR-FCT-004.",
+          "evidence": "modules/forecastops/domain/forecasting.py::ForecastOutput.turning_point_calibrated_probability",
+          "note": "ForecastOutput carries the turning point per ODP-FR-FCT-004 as two outputs bound to one output version: turning_point_index (uncalibrated heuristic) and turning_point_calibrated_probability, which stays null with a reason until a calibrated turning-point model exists (validity evidence: W26).",
           "disposition": {
             "state": "VERIFIED"
           }

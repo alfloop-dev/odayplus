@@ -172,6 +172,24 @@ export type ForecastBand = {
   [key: string]: unknown;
 };
 
+/** One turning-point output; `value === null` means unobserved, never zero. */
+export type ForecastTurningPointOutput = {
+  output_kind: "heuristic_index" | "calibrated_probability";
+  value: number | null;
+  calibration_status: "calibrated" | "uncalibrated";
+  unobserved_reason: string | null;
+  method: string | null;
+  event_definition: Record<string, unknown>;
+  label_maturity_window_days: number;
+  label_matures_at: string;
+  denominator: Record<string, unknown>;
+  calibration_limitations: string[];
+  calibration_evidence: Record<string, unknown> | null;
+  as_of: string;
+  as_of_source: string;
+  forecast_output_binding: Record<string, unknown>;
+};
+
 export type ForecastOutputSummary = {
   forecast_output_id: string;
   forecast_version: number;
@@ -185,7 +203,9 @@ export type ForecastOutputSummary = {
   w12: ForecastBand;
   w24: ForecastBand;
   trajectory_class: string;
-  turning_point_probability: number;
+  turning_point_index: ForecastTurningPointOutput;
+  turning_point_calibrated_probability: ForecastTurningPointOutput;
+  output_binding: Record<string, unknown>;
   sitescore_gap_ratio: number;
   actual_revenue: number;
   sitescore_baseline_p50?: number | null;

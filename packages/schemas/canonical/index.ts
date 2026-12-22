@@ -344,7 +344,11 @@ export interface ForecastOutput {
   p50: number;
   p90: number;
   trajectory_class: 'ramping' | 'growing' | 'plateau' | 'declining';
-  turning_point_probability: number;
+  /** Uncalibrated heuristic index; never a probability. `null` = unobserved. */
+  turning_point_heuristic_index: number | null;
+  /** Set only by a calibrated turning-point model. `null` = unobserved. */
+  turning_point_calibrated_probability: number | null;
+  turning_point_calibration_status: 'calibrated' | 'uncalibrated';
   sitescore_gap_ratio: number;
 }
 

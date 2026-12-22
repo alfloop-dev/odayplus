@@ -267,7 +267,13 @@ class ForecastOpsService:
                     p50=f.p50,
                     p90=f.p90,
                     trajectory_class=f.trajectory_class,
-                    turning_point_probability=f.turning_point_probability,
+                    turning_point_heuristic_index=f.turning_point_index.value,
+                    turning_point_calibrated_probability=(
+                        f.turning_point_calibrated_probability.value
+                    ),
+                    turning_point_calibration_status=(
+                        f.turning_point_calibrated_probability.calibration_status
+                    ),
                     sitescore_gap_ratio=f.sitescore_gap_ratio,
                 )
                 self.repository.save_canonical_forecast(tenant_id, canonical_forecast)

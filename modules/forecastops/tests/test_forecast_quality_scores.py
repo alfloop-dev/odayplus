@@ -10,7 +10,11 @@ from modules.forecastops import (
     default_forecast_alert_policy,
 )
 from modules.forecastops.application.production_model import _feature_row
-from modules.forecastops.domain.forecasting import ForecastOutput
+from modules.forecastops.domain.forecasting import (
+    ForecastOutput,
+    ForecastOutputBinding,
+    build_turning_point_outputs,
+)
 from shared.governance import InMemoryDecisionPolicyRepository
 
 NOW = datetime(2026, 7, 24, 12, 0, tzinfo=UTC)
@@ -94,6 +98,21 @@ def test_store_day_observation_from_mapping_measured_quality_is_bounded() -> Non
 
 def test_forecast_output_defaults_quality_score_to_none() -> None:
     band = ForecastBand(p10=90.0, p50=100.0, p90=110.0)
+    turning_index, turning_probability = build_turning_point_outputs(
+        ForecastOutputBinding.for_output(
+            forecast_output_id="out-1",
+            prediction_run_id="run-1",
+            target_metric="revenue",
+            horizon_days=28,
+            engine_name="baseline",
+            model_name="trailing_average",
+            model_version="v1",
+            feature_version="v1",
+            model_metadata={},
+            source_snapshot_ids=(),
+            prediction_origin_time=NOW,
+        ),
+    )
     output = ForecastOutput(
         forecast_output_id="out-1",
         tenant_id=TENANT_ID,
@@ -109,7 +128,8 @@ def test_forecast_output_defaults_quality_score_to_none() -> None:
         w12=band,
         w24=band,
         trajectory_class="plateau",
-        turning_point_probability=0.0,
+        turning_point_index=turning_index,
+        turning_point_calibrated_probability=turning_probability,
         sitescore_gap_ratio=0.0,
         actual_revenue=100.0,
         sitescore_baseline_p50=100.0,
