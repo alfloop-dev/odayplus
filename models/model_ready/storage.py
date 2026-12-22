@@ -310,7 +310,14 @@ class PostgresModelReadySource:
             raise ModelReadyDataError(
                 f"{spec.key}: model-ready relation is not trainable; {reason}"
             )
-        columns = ", ".join(spec.required_columns)
+        selected_columns = list(spec.required_columns)
+        if (
+            spec.prior_feature_maturity_column
+            and spec.prior_feature_maturity_column in inventory.available_columns
+            and spec.prior_feature_maturity_column not in selected_columns
+        ):
+            selected_columns.append(spec.prior_feature_maturity_column)
+        columns = ", ".join(selected_columns)
         sql = (
             f"SELECT {columns} FROM {spec.relation} "
             f"WHERE is_training_eligible = true "
@@ -344,8 +351,19 @@ class PostgresModelReadySource:
                 raise ModelReadyDataError(
                     f"{spec.key}: loaded row is not training eligible"
                 )
+            if (
+                spec.prior_feature_maturity_column
+                and spec.prior_feature_maturity_column in row
+                and row[spec.prior_feature_maturity_column] is None
+            ):
+                raise ModelReadyDataError(
+                    f"{spec.key}: loaded row is missing {spec.prior_feature_maturity_column}"
+                )
         import hashlib
 
+        # The fingerprint binds the declared model-ready contract columns. The
+        # optional prior-feature maturity guard is projected and NULL-checked
+        # above; the installed view version/SQL digest already binds its source.
         query_fingerprint = hashlib.sha256(
             (
                 f"{spec.relation}|{','.join(spec.required_columns)}|"
