@@ -540,7 +540,11 @@ const evidenceSnapshot = () => ({ kind: "SNAPSHOT" as const, recorded_at: "2026-
   source_snapshot_id: id(71), intake_id: id(1), source_id: "synthetic-source", content_sha256: "a".repeat(64), media_type: "application/json",
   byte_length: 4, captured_at: "2026-10-15T08:00:00Z", observed_at: "2026-10-15T08:00:00Z", stored_at: "2026-10-15T08:00:00Z",
   capture_method: "MANUAL_ENTRY" as const, version: 1, retention_class: "STANDARD", purge_after: null, legal_hold: false,
-  object_generation: "9223372036854775798", residency_mode: "TW_ONLY" as const } });
+  object_generation: "9223372036854775798", residency_mode: "TW_ONLY" as const }, freshness: { verdict: "FRESH" as const, reason_code: "WITHIN_MAX_AGE" as const,
+  rule_version: "native-source-freshness-v1" as const, basis: "observed_at" as const, basis_at: "2026-10-15T08:00:00Z" as string | null,
+  stale_after: "2026-10-15T09:00:00Z" as string | null, policy_version: "hourly-v1" as string | null, max_age_seconds: 3600 as number | null,
+  source_policy_version: 4 as number | null } });
+const undecided = { verdict: "UNKNOWN", stale_after: null, policy_version: null, max_age_seconds: null };
 const evidenceParser = () => ({ kind: "PARSER_RUN" as const, recorded_at: "2026-10-15T08:00:00Z", metadata: {
   parser_run_id: id(72), intake_id: id(1), source_snapshot_id: id(71), parser_release_id: id(73), source_id: "synthetic-source",
   status: "PARTIAL" as const, version: 3, created_at: "2026-10-15T08:00:00Z", started_at: null, completed_at: null,
@@ -665,6 +669,39 @@ describe("native saved snapshot and parser lifecycle read transport", () => {
     { parsed_payload: { secret: "PRIVATE_BODY" } }, { validation_errors: ["PRIVATE_DETAIL"] },
   ])("refuses unproven, malformed or body-bearing parser metadata: %j", async (change) => {
     const page = { ...evidenceProjection(), items: [{ ...evidenceParser(), metadata: { ...evidenceParser().metadata, ...change } }] };
+    const { value, signal } = context(json({ ...evidenceParent(), processing_evidence: page }));
+    await expect(readCanonicalIntakeCase(value, id(1), signal)).rejects.toMatchObject({ code: "CANONICAL_RESPONSE_INVALID" });
+  });
+
+  const withFreshness = (freshness: unknown) => ({ ...evidenceParent(), processing_evidence: { ...evidenceProjection(),
+    items: [{ ...evidenceSnapshot(), freshness }] } });
+  it.each([
+    {}, { verdict: "STALE", reason_code: "MAX_AGE_EXCEEDED" },
+    { ...undecided, reason_code: "SOURCE_FRESHNESS_POLICY_UNDEFINED" }, { ...undecided, reason_code: "SOURCE_FRESHNESS_POLICY_INVALID" },
+    { ...undecided, reason_code: "SOURCE_FRESHNESS_POLICY_UNAVAILABLE", source_policy_version: null },
+    { ...undecided, reason_code: "SNAPSHOT_OBSERVATION_TIME_INVALID", basis_at: null, source_policy_version: null },
+    { ...undecided, reason_code: "SNAPSHOT_OBSERVATION_TIME_IN_FUTURE", source_policy_version: null },
+  ])("passes the server freshness verdict through unchanged: %j", async (change) => {
+    const freshness = { ...evidenceSnapshot().freshness, ...change };
+    const { value, signal } = context(json(withFreshness(freshness)), json(caseSummary()));
+    const item = (await readCanonicalIntakeCase(value, id(1), signal)).intake.processing_evidence!.items[0];
+    expect(item).toMatchObject({ kind: "SNAPSHOT", freshness });
+  });
+
+  it.each([
+    undefined, null, "FRESH", ...[{ verdict: "RECENT" }, { verdict: ["FRESH"] }, { verdict: "STALE" }, { reason_code: "MAX_AGE_EXCEEDED" },
+      { verdict: "UNKNOWN" }, { ...undecided, reason_code: "WITHIN_MAX_AGE" }, { basis: "captured_at" }, { basis_at: null },
+      { basis_at: "2026-10-15T07:00:00Z" }, { stale_after: null }, { stale_after: "2026-10-15T09:00:00" }, { policy_version: null },
+      { policy_version: " " }, { max_age_seconds: null }, { max_age_seconds: 0 }, { source_policy_version: null },
+      { rule_version: "fixed-24h" }, { client_age: 1 }].map((change) => ({ ...evidenceSnapshot().freshness, ...change })),
+  ])("refuses a missing, contradictory or foreign freshness verdict: %j", async (freshness) => {
+    const { value, signal, fetchImpl } = context(json(withFreshness(freshness)));
+    await expect(readCanonicalIntakeCase(value, id(1), signal)).rejects.toMatchObject({ code: "CANONICAL_RESPONSE_INVALID" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a freshness verdict on a parser run", async () => {
+    const page = { ...evidenceProjection(), items: [{ ...evidenceParser(), freshness: evidenceSnapshot().freshness }] };
     const { value, signal } = context(json({ ...evidenceParent(), processing_evidence: page }));
     await expect(readCanonicalIntakeCase(value, id(1), signal)).rejects.toMatchObject({ code: "CANONICAL_RESPONSE_INVALID" });
   });

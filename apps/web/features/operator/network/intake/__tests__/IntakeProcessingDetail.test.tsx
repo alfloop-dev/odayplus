@@ -1824,7 +1824,9 @@ function nativeEvidence(n = 1, marker = "application/x-synthetic-first"): Canoni
       source_snapshot_id: nativeId(700 + n), intake_id: parent.intake_id, source_id: "synthetic-source", content_sha256: "a".repeat(64),
       media_type: marker, byte_length: 4, captured_at: "2026-10-15T08:00:00Z", observed_at: "2026-10-15T08:00:00Z",
       stored_at: "2026-10-15T08:00:00Z", capture_method: "MANUAL_ENTRY", version: 1, retention_class: "STANDARD", purge_after: null,
-      legal_hold: false, object_generation: null, residency_mode: "TW_ONLY" } }] };
+      legal_hold: false, object_generation: null, residency_mode: "TW_ONLY" }, freshness: { verdict: "UNKNOWN", reason_code: "SOURCE_FRESHNESS_POLICY_UNDEFINED",
+      rule_version: "native-source-freshness-v1", basis: "observed_at", basis_at: "2026-10-15T08:00:00Z", stale_after: null,
+      policy_version: null, max_age_seconds: null, source_policy_version: 1 } }] };
   return parent;
 }
 function nativeParserEvidencePage(parent: CanonicalIntakeDetail, marker = "synthetic-next-parser"): CanonicalIntakeEvidencePage {
@@ -1911,6 +1913,85 @@ describe("native saved evidence inside the original source section", () => {
     expect(await screen.findByRole("alert")).toBeInTheDocument();
     expect(screen.queryByText("application/x-synthetic-first")).toBeNull();
     expect(screen.queryByText("目前沒有已保存的快照或解析紀錄。")).toBeNull();
+  });
+});
+
+describe("snapshot freshness shows the API verdict and nothing else", () => {
+  type Freshness = Extract<CanonicalIntakeEvidencePage["items"][number], { kind: "SNAPSHOT" }>["freshness"];
+  const observed = "2026-10-15T08:00:00Z";
+  const decided = (verdict: "FRESH" | "STALE", policy_version: string, max_age_seconds: number, stale_after: string): Freshness => ({
+    verdict, reason_code: verdict === "FRESH" ? "WITHIN_MAX_AGE" : "MAX_AGE_EXCEEDED", rule_version: "native-source-freshness-v1",
+    basis: "observed_at", basis_at: observed, stale_after, policy_version, max_age_seconds, source_policy_version: 4 });
+  const unknown = (reason_code: Freshness["reason_code"], change: Partial<Freshness> = {}): Freshness => ({ verdict: "UNKNOWN",
+    reason_code, rule_version: "native-source-freshness-v1", basis: "observed_at", basis_at: observed, stale_after: null,
+    policy_version: null, max_age_seconds: null, source_policy_version: 4, ...change });
+  const judged = (freshness: Freshness, n = 1, readAt = "2026-10-15T10:00:00Z") => {
+    const parent = nativeEvidence(n), page = parent.processing_evidence!, item = page.items[0]!;
+    if (item.kind !== "SNAPSHOT") throw new Error("Expected snapshot fixture");
+    item.freshness = freshness; page.observed_at = readAt;
+    return parent;
+  };
+  const shown = () => screen.getByTestId("snapshot-freshness");
+  const detail = (canonical: CanonicalIntakeDetail, readContext: CanonicalIntakeReadContext) => <IntakeProcessingDetail
+    canonical={canonical} matchCase={null} intakeId={canonical.intake_id} detailHref={`/intake/${canonical.intake_id}`}
+    readContext={readContext} onClose={vi.fn()} onRefresh={vi.fn()}>{null}</IntakeProcessingDetail>;
+
+  // The same observation read two hours later: each source's own cadence decides.
+  it.each([
+    [decided("STALE", "hourly-v1", 3600, "2026-10-15T09:00:00Z"), "已過期 STALE", "已超過來源政策的有效時間", ["2026-10-15T09:00:00Z", "hourly-v1"]],
+    [decided("FRESH", "weekly-v2", 604800, "2026-10-22T08:00:00Z"), "未過期 FRESH", "仍在來源政策的有效時間內", ["2026-10-22T08:00:00Z", "weekly-v2"]],
+    [unknown("SOURCE_FRESHNESS_POLICY_UNDEFINED"), "無法判定 UNKNOWN", "來源尚未設定新鮮度政策", []],
+    [unknown("SOURCE_FRESHNESS_POLICY_INVALID"), "無法判定 UNKNOWN", "來源的新鮮度政策內容無效", []],
+    [unknown("SOURCE_FRESHNESS_POLICY_UNAVAILABLE", { source_policy_version: null }), "無法判定 UNKNOWN", "無法讀取來源的新鮮度政策", []],
+    [unknown("SNAPSHOT_OBSERVATION_TIME_INVALID", { basis_at: null, source_policy_version: null }), "無法判定 UNKNOWN", "快照的觀察時間無效", []],
+    [unknown("SNAPSHOT_OBSERVATION_TIME_IN_FUTURE", { source_policy_version: null }), "無法判定 UNKNOWN", "快照的觀察時間晚於讀取時間", []],
+  ] as const)("shows verdict, basis and policy version in the processing detail: %j", (freshness, label, reason, facts) => {
+    render(detail(judged(freshness), nativeContext()));
+    expect(shown()).toHaveTextContent(label);
+    expect(shown()).toHaveTextContent(reason);
+    for (const fact of ["2026-10-15T10:00:00Z", "native-source-freshness-v1", ...facts]) expect(shown()).toHaveTextContent(fact);
+    expect(within(shown()).getByText("時間依據（觀察時間）").parentElement).toHaveTextContent(freshness.basis_at ?? "UNAVAILABLE");
+    expect(within(shown()).getByText("新鮮度政策版本").parentElement).toHaveTextContent(freshness.policy_version ?? "UNAVAILABLE");
+    expect(within(shown()).getByText("有效至").parentElement).toHaveTextContent(freshness.stale_after ?? "UNAVAILABLE");
+  });
+
+  it("never turns a saved verdict stale from the browser clock", () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2036-01-01T00:00:00Z") });
+    try {
+      render(<EvidencePanel canonical={judged(decided("FRESH", "hourly-v1", 3600, "2026-10-15T09:00:00Z"), 1, observed)} context={nativeContext()} />);
+      expect(shown()).toHaveTextContent("未過期 FRESH");
+      expect(within(shown()).getByText("判定時間").parentElement).toHaveTextContent(observed);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("replaces the verdict on reload and on an account change without keeping the earlier one", () => {
+    const context = nativeContext();
+    const { rerender } = render(detail(judged(decided("FRESH", "weekly-v2", 604800, "2026-10-22T08:00:00Z")), context));
+    expect(shown()).toHaveTextContent("weekly-v2");
+    rerender(detail(judged(decided("STALE", "hourly-v3", 3600, "2026-10-15T09:00:00Z")), context));
+    expect(shown()).toHaveTextContent("已過期 STALE");
+    expect(shown()).toHaveTextContent("hourly-v3");
+    expect(shown()).not.toHaveTextContent(/FRESH|weekly-v2/);
+    rerender(detail(judged(unknown("SOURCE_FRESHNESS_POLICY_UNDEFINED"), 2), { ...nativeContext(), contextKey: "current-actor-B" }));
+    expect(shown()).toHaveTextContent("無法判定 UNKNOWN");
+    expect(shown()).not.toHaveTextContent(/STALE|hourly-v3/);
+  });
+
+  it("gives an older and a newer snapshot their own verdict and none to a parser run", async () => {
+    const parent = judged(decided("STALE", "hourly-v1", 3600, "2026-10-15T09:00:00Z")), page = parent.processing_evidence!;
+    const old = page.items[0]!;
+    if (old.kind !== "SNAPSHOT") throw new Error("Expected snapshot fixture");
+    page.items.push({ ...old, metadata: { ...old.metadata, source_snapshot_id: nativeId(799), version: 2 },
+      freshness: decided("FRESH", "hourly-v1", 3600, "2026-10-15T11:00:00Z") });
+    const context = nativeContext(vi.fn<typeof fetch>().mockResolvedValue(nativeJson(nativeParserEvidencePage(parent))));
+    render(<EvidencePanel canonical={parent} context={context} />);
+    const verdict = (id: string) => within(screen.getByText(id).closest("article")!).getByTestId("snapshot-freshness");
+    expect(verdict(nativeId(701))).toHaveTextContent("已過期 STALE");
+    expect(verdict(nativeId(799))).toHaveTextContent("未過期 FRESH");
+    fireEvent.click(screen.getByRole("button", { name: "較後的快照與解析紀錄" }));
+    expect(screen.queryByTestId("snapshot-freshness")).toBeNull();
+    expect(await screen.findByText("synthetic-next-parser")).toBeInTheDocument();
+    expect(screen.queryByTestId("snapshot-freshness")).toBeNull();
   });
 });
 
