@@ -210,8 +210,17 @@ class ScopedDiagnosticEvidenceReader:
             recorded_at=scored_at,
         ) for name in (
             "actualRevenue", "siteScoreBaselineP50", "siteScoreGapRatio",
-            "trajectoryClass", "turningPointProbability", "dataQualityScore", "dataStalenessDays",
+            "trajectoryClass", "dataQualityScore", "dataStalenessDays",
         ))
+        # Each turning-point output is recorded with its own calibration status
+        # and unobserved reason, so the heuristic index never reads as a
+        # probability and an unobserved value never reads as zero.
+        facts += tuple(RecordedDiagnosticFact(
+            name=f"{output}.{key}", value=data[output][key],
+            source_kind="recorded_forecast_result", source_id=data["forecastOutputId"],
+            source_version=str(data["forecastVersion"]), recorded_at=scored_at,
+        ) for output in ("turningPointIndex", "turningPointCalibratedProbability")
+            for key in ("value", "calibrationStatus", "unobservedReason"))
         facts += tuple(RecordedDiagnosticFact(
             name=f"forecast.w{row['horizonWeeks']}.{quantile}", value=row[quantile],
             source_kind="recorded_forecast_result", source_id=data["forecastOutputId"],

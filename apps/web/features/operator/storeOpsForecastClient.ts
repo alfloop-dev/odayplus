@@ -158,6 +158,34 @@ export type RecordedProducerBinding = {
   sourceEventIds: string[];
   calculationDetails?: Record<string, unknown>;
 };
+/**
+ * One turning-point output. A heuristic index is always uncalibrated and is
+ * never a probability; a calibrated probability carries a value only when
+ * calibrated. `value === null` means not observed (see `unobservedReason`),
+ * never zero. `binding` names the one output version it belongs to.
+ */
+export type TurningPointOutput = {
+  outputKind: "heuristic_index" | "calibrated_probability";
+  value: number | null;
+  calibrationStatus: "calibrated" | "uncalibrated";
+  unobservedReason: string | null;
+  method: string | null;
+  eventDefinition: {
+    eventId: string; eventVersion: string; horizonDays: number; direction: string;
+    minChangeRatio: number; description: string;
+  };
+  labelMaturityWindowDays: number; labelMaturesAt: string;
+  denominator: { kind: string; value: number | null; observationCount: number | null };
+  calibrationLimitations: string[];
+  /** Present only for a calibrated output; its labels matured at or before `asOf`. */
+  calibrationEvidence: { datasetId: string; method: string; reliabilityMetric: string;
+    reliabilityValue: number; labelMaturedThrough: string } | null;
+  asOf: string; asOfSource: string;
+  binding: {
+    forecastOutputId: string; predictionRunId: string; engineName: string; modelName: string;
+    modelVersion: string; trainingDatasetSnapshotId: string | null; inputDatasetFingerprint: string;
+  };
+};
 /** The real span an event-rule value was observed over; never a forecast horizon. */
 export type ObservationWindow = { window: string; start: string | null; end: string | null };
 export type RecordedForecast = {
@@ -166,7 +194,8 @@ export type RecordedForecast = {
   /** "observed_window" values carry no P10/P50/P90 horizons: `bands` is empty. */
   valueKind?: "forecast" | "observed_window"; observationWindow?: ObservationWindow | null;
   bands: ForecastBand[]; actualRevenue: number; siteScoreBaselineP50: number | null;
-  siteScoreGapRatio: number; trajectoryClass: string; turningPointProbability: number;
+  siteScoreGapRatio: number; trajectoryClass: string;
+  turningPointIndex: TurningPointOutput; turningPointCalibratedProbability: TurningPointOutput;
   metricValue?: number | null; metricNumerator?: number | null; metricDenominator?: number | null;
   sourceEventIds?: string[]; dataProvenance?: string | null; modelTrained?: boolean;
   calculationDetails?: Record<string, unknown>;
@@ -227,6 +256,73 @@ function isEventProducerBinding(value: unknown): value is RecordedProducerBindin
     && Array.isArray(value.sourceEventIds) && value.sourceEventIds.length > 0
     && value.sourceEventIds.every(text)
     && (value.calculationDetails === undefined || object(value.calculationDetails));
+}
+
+const sameTime = (left: string, right: string) => Date.parse(left) === Date.parse(right);
+const turningPointBindingKeys = [
+  "forecastOutputId", "predictionRunId", "engineName", "modelName", "modelVersion",
+  "trainingDatasetSnapshotId", "inputDatasetFingerprint",
+] as const;
+
+function isTurningPoint(
+  value: unknown, kind: TurningPointOutput["outputKind"], forecast: Record<string, unknown>,
+): value is TurningPointOutput {
+  if (!object(value) || value.outputKind !== kind) return false;
+  const calibrated = value.calibrationStatus === "calibrated";
+  if (!calibrated && value.calibrationStatus !== "uncalibrated") return false;
+  // A heuristic can never claim calibration; an uncalibrated output can never be a probability.
+  if (kind === "heuristic_index" && calibrated) return false;
+  if (kind === "calibrated_probability" && !calibrated && value.value !== null) return false;
+  // Unobserved is null with a reason, never 0.
+  if (value.value === null ? !text(value.unobservedReason) : value.unobservedReason !== null) return false;
+  if (value.value !== null && !(finite(value.value) && value.value >= 0 && value.value <= 1)) return false;
+  if (!nullableText(value.method)) return false;
+  const event = value.eventDefinition;
+  const denominator = value.denominator;
+  const binding = value.binding;
+  if (!object(event) || !["eventId", "eventVersion", "direction", "description"].every(key => text(event[key]))
+    || !finite(event.minChangeRatio) || event.horizonDays !== value.labelMaturityWindowDays) return false;
+  if (!finite(value.labelMaturityWindowDays) || !Number.isInteger(value.labelMaturityWindowDays)
+    || value.labelMaturityWindowDays <= 0) return false;
+  if (!awareTime(value.asOf) || !awareTime(value.labelMaturesAt) || !text(value.asOfSource)
+    || !text(forecast.predictionOriginTime) || !sameTime(value.asOf, forecast.predictionOriginTime)
+    || Date.parse(value.labelMaturesAt) - Date.parse(value.asOf) !== value.labelMaturityWindowDays * 86_400_000) return false;
+  if (!object(denominator) || !text(denominator.kind) || !nullableFinite(denominator.value)
+    || !nullableFinite(denominator.observationCount)) return false;
+  if (!Array.isArray(value.calibrationLimitations) || !value.calibrationLimitations.every(text)
+    || (!calibrated && value.calibrationLimitations.length === 0)) return false;
+  // The name alone is no evidence: calibrated needs matured labels and a recorded reliability.
+  const evidence = value.calibrationEvidence;
+  if (!calibrated ? evidence !== null : !object(evidence)
+    || !["datasetId", "method", "reliabilityMetric"].every(key => text(evidence[key]))
+    || !finite(evidence.reliabilityValue) || !awareTime(evidence.labelMaturedThrough)
+    || Date.parse(evidence.labelMaturedThrough) > Date.parse(value.asOf)
+    || !finite(denominator.value) || denominator.value <= 0) return false;
+  // Bound to this exact output version: same output, run, engine, model and data.
+  return object(binding)
+    && ["forecastOutputId", "predictionRunId", "engineName", "modelName", "modelVersion", "inputDatasetFingerprint"]
+      .every(key => text(binding[key]))
+    && nullableText(binding.trainingDatasetSnapshotId)
+    && binding.forecastOutputId === forecast.forecastOutputId
+    && binding.predictionRunId === forecast.predictionRunId;
+}
+
+function turningPointsBound(value: Record<string, unknown>): boolean {
+  const index = value.turningPointIndex;
+  const probability = value.turningPointCalibratedProbability;
+  if (!isTurningPoint(index, "heuristic_index", value)
+    || !isTurningPoint(probability, "calibrated_probability", value)) return false;
+  if (!turningPointBindingKeys.every(key => index.binding[key] === probability.binding[key])) return false;
+  const model = value.modelBinding;
+  if (isModelBinding(model)) {
+    return index.binding.modelVersion === model.model_id && index.binding.modelName === model.model_name
+      && index.binding.engineName === model.model_engine
+      && index.binding.trainingDatasetSnapshotId === model.dataset_snapshot_id;
+  }
+  const producer = value.producerBinding;
+  return isEventProducerBinding(producer)
+    && index.binding.modelVersion === producer.producerVersion
+    && index.binding.modelName === producer.producerName && index.binding.engineName === producer.engine;
 }
 
 function isObservationWindow(value: unknown, window: string): value is ObservationWindow {
@@ -367,7 +463,8 @@ function isRecordedForecast(value: unknown): value is RecordedForecast {
   const policy = value.policy;
   return ["alertId", "forecastOutputId", "predictionRunId", "trajectoryClass", "featureVersion"].every(key => text(value[key]))
     && finite(value.forecastVersion) && Number.isInteger(value.forecastVersion) && value.forecastVersion > 0
-    && ["actualRevenue", "siteScoreGapRatio", "turningPointProbability"].every(key => finite(value[key]))
+    && ["actualRevenue", "siteScoreGapRatio"].every(key => finite(value[key]))
+    && turningPointsBound(value)
     && nullableFinite(value.siteScoreBaselineP50) && nullableFinite(value.dataQualityScore)
     && (value.dataStalenessDays === null || finite(value.dataStalenessDays)
       && Number.isInteger(value.dataStalenessDays) && value.dataStalenessDays >= 0)
@@ -699,11 +796,18 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     ])];
     return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
   }
+  const turningIndex = forecast.turningPointIndex;
+  const turningProbability = forecast.turningPointCalibratedProbability;
   const rows: (string | number | null)[][] = [[
     "store_id", "horizon_weeks", "p10", "p50", "p90", "actual_revenue", "sitescore_baseline_p50",
     "forecast_output_id", "prediction_run_id", "model_id", "model_version", "feature_version",
     "policy_version_id", "prediction_origin_time", "scored_at", "source_snapshot_ids",
-    "trajectory_class", "sitescore_gap_ratio", "turning_point_probability", "data_quality_score", "data_staleness_days",
+    "trajectory_class", "sitescore_gap_ratio",
+    "turning_point_heuristic_index", "turning_point_heuristic_index_calibration_status",
+    "turning_point_heuristic_index_unobserved_reason", "turning_point_calibrated_probability",
+    "turning_point_calibration_status", "turning_point_calibrated_probability_unobserved_reason",
+    "turning_point_event_version", "turning_point_label_matures_at",
+    "data_quality_score", "data_staleness_days",
     "model_name", "model_stage", "model_engine", "artifact_sha256", "dataset_snapshot_id", "feature_schema_version", "label_version", "registry_version",
     "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
     "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run", "threshold_alert_level_at_run", "alert_reason_code",
@@ -714,7 +818,11 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
     forecast.forecastOutputId, forecast.predictionRunId, model?.model_id ?? null, model?.model_version ?? null,
     forecast.featureVersion, forecast.policy.versionId, forecast.predictionOriginTime, forecast.scoredAt,
     forecast.sourceSnapshotIds.join(";"),
-    forecast.trajectoryClass, forecast.siteScoreGapRatio, forecast.turningPointProbability, forecast.dataQualityScore, forecast.dataStalenessDays,
+    forecast.trajectoryClass, forecast.siteScoreGapRatio,
+    turningIndex.value, turningIndex.calibrationStatus, turningIndex.unobservedReason,
+    turningProbability.value, turningProbability.calibrationStatus, turningProbability.unobservedReason,
+    turningIndex.eventDefinition.eventVersion, turningIndex.labelMaturesAt,
+    forecast.dataQualityScore, forecast.dataStalenessDays,
     model?.model_name ?? null, model?.model_stage ?? null, model?.model_engine ?? null,
     model?.artifact_sha256 ?? null, model?.dataset_snapshot_id ?? null, model?.feature_schema_version ?? null,
     model?.label_version ?? null, model?.registry_version ?? null,
