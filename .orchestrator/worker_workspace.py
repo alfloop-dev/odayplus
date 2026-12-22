@@ -4,6 +4,7 @@ from __future__ import annotations
 # ruff: noqa: F401,F821,I001
 
 import contextlib
+import contextvars
 import glob
 import hashlib
 import os
@@ -656,6 +657,11 @@ _CREATION_NONCE = re.compile(r"orchestrator-creating-(?P<pid>[0-9]+)-[0-9a-f]{32
 #: Nonces of this process's creations whose lease is neither recorded nor abandoned yet.
 _CREATIONS_IN_FLIGHT: set[str] = set()
 
+#: The registrations of the lease ``prepare_worker_workspace`` is making, which releases them.
+_LEASE_REGISTRATIONS: contextvars.ContextVar[list[_NewRegistration] | None] = contextvars.ContextVar(
+    "_LEASE_REGISTRATIONS", default=None
+)
+
 
 def _record_at(records: list[dict[str, str]], path: Path) -> dict[str, str] | None:
     """Git's one record of a checkout at ``path``, or None."""
@@ -843,10 +849,13 @@ def _create_worker_worktree(
     a refusal, an error, a supervisor stop -- removes the registration only
     while it still carries that nonce, and a stop is raised again.  A caller
     passing ``registered`` receives the registration still locked and
-    releases it once it has recorded the lease (or discards it); otherwise it
-    is released here.  ``expected_head`` pins an existing branch to that
-    exact commit.
+    releases it once it has recorded the lease (or discards it), as does
+    ``prepare_worker_workspace`` for every creation made while it leases
+    (``_LEASE_REGISTRATIONS``); otherwise it is released here.
+    ``expected_head`` pins an existing branch to that exact commit.
     """
+    if registered is None:
+        registered = _LEASE_REGISTRATIONS.get()
     path.parent.mkdir(parents=True, exist_ok=True)
     plan = _plan_worker_worktree_creation(
         repo_root,
@@ -1014,9 +1023,13 @@ def _abandoned_creations(
     ``_abandoned_creation_refusal`` finds it provably abandoned, and only
     while the branch still holds the full commit read when this judgment
     began.  Any other is kept and refuses the dispatch with its reason; an
-    unreadable registry refuses rather than counting as none.  ``reclaim``
+    unreadable registry refuses rather than counting as none.  Only a
+    checkout directory holding Git's link file can be such a creation, so
+    with none at the task's path there is nothing to judge.  ``reclaim``
     False only answers, as the read-only question must.
     """
+    if not os.path.lexists(target.worktree_path / ".git"):
+        return None, frozenset()
     records = _known_worktree_records(target.repo_root)
     if records is None:
         return "abandoned_creation_refused: the registered worktrees cannot be read", frozenset()
@@ -4317,16 +4330,20 @@ def prepare_worker_workspace(
             current.clear()
             current.update(before)
 
+    lease = _LEASE_REGISTRATIONS.set(registered)
     try:
-        leased, message = _lease_worker_workspace(
-            config,
-            state,
-            request,
-            queue_event_id=queue_event_id,
-            target_agent=target_agent,
-            base_cache=base_cache,
-            registered=registered,
-        )
+        try:
+            leased, message = _lease_worker_workspace(
+                config,
+                state,
+                request,
+                queue_event_id=queue_event_id,
+                target_agent=target_agent,
+                base_cache=base_cache,
+                registered=registered,
+            )
+        finally:
+            _LEASE_REGISTRATIONS.reset(lease)
         stuck = next((error for error in [mine.release() for mine in registered] if error), None)
         if stuck:
             _abandon()
@@ -4736,7 +4753,6 @@ def _lease_worker_workspace(
             worktree_path,
             branch,
             creation_sha,
-            registered=registered,
             **({"protected_paths": protected_paths} if protected_paths else {}),
             **({"frozen_base": frozen_base} if frozen_base is not None else {}),
         )
