@@ -160,7 +160,7 @@ PRESERVED_GAPS: dict[tuple[str, str], tuple[str, str]] = {
     ("ODP-FR-SITE-001", "BRAND_TRANSFER"): ("satisfied", "BLOCKED_BY_EVIDENCE"),
     ("ODP-FR-SITE-001", "FORMAT_CONVERSION"): ("satisfied", "BLOCKED_BY_EVIDENCE"),
     ("ODP-FR-NET-002", "LEASE"): ("satisfied", "BLOCKED_BY_EVIDENCE"),
-    ("ODP-FR-FCT-004", "ROOT_CAUSE_CANDIDATE"): ("absent", "DECIDED"),
+    ("ODP-FR-FCT-004", "ROOT_CAUSE_CANDIDATE"): ("absent", "IMPLEMENTATION_READY"),
     ("ODP-FR-NET-002", "SEQUENCING"): ("absent", "DECIDED"),
 }
 
