@@ -773,30 +773,27 @@ class _NewRegistration:
     def release(self) -> str | None:
         """Unlock the registration once its lease is recorded; why the lease must not stand.
 
-        Only the registration Git still records at ``path`` with this nonce,
-        reached through the checkout's own link files (``identity_refusal``),
-        is the checkout this lease hands out.  Another lock reason, no lock,
-        nothing at the path or anything unreadable proves nothing of the
-        kind and is never unlocked: the caller withdraws the lease instead.
-        Once unlocked, the same registration must be read back at ``path``,
-        with no lock.  A discarded attempt has nothing left to release.
+        Only the checkout whose own link files lead to the registration Git
+        locked with this nonce (``_links_here``; the registration names this
+        very path back) is the checkout this lease hands out.  Another lock
+        reason, no lock, nothing at the path or anything unreadable proves
+        nothing of the kind and is never unlocked: the caller withdraws the
+        lease instead.  Once unlocked, the same registration must be read
+        back from the path, with no lock file.  Judged on Git's own files, so
+        no registry query is added.  A discarded attempt has nothing left to
+        release.
         """
+        gone = f"{self.path} is no longer the registration this lease created"
         try:
             if self.settled:
                 return None
-            refusal = self.identity_refusal()
-            if refusal:
-                return f"{self.path} is no longer the registration this lease created: {refusal}"
             registration = _linked_registration(self.path)
+            if registration is None or not self._links_here():
+                return f"{gone}: its link files do not lead to the registration locked with this attempt's nonce"
             _git_output(self.repo_root, "worktree", "unlock", str(self.path))
-            records = _known_worktree_records(self.repo_root)
-            record = _record_at(records, self.path) if records is not None else None
-            if record is None or registration is None or _linked_registration(self.path) != registration:
-                return (
-                    f"{self.path} is no longer the registration this lease created: "
-                    "it cannot be read back once unlocked"
-                )
-            if "locked" in record:
+            if _linked_registration(self.path) != registration:
+                return f"{gone}: it cannot be read back once unlocked"
+            if os.path.lexists(registration / "locked"):
                 return f"{self.path} could not be unlocked"
             self.settled = True
             return None
