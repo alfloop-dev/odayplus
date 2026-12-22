@@ -4345,6 +4345,9 @@ class SparseDriftRebuildTests(unittest.TestCase):
         rules = (worktree / "pkg" / ".gitignore").read_bytes()
         (worktree / "pkg" / ".gitignore").unlink()
         (worktree / "pkg" / ".gitignore").write_bytes(rules)
+        # As in ``_drift``: an index written within the file's own timestamp
+        # tick leaves it racily clean, which no lstat can prove.
+        time.sleep(0.05)
         self._git(worktree, "update-index", "--really-refresh")
 
         cases = {
