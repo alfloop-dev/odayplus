@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -4881,6 +4883,178 @@ class SparseDriftRebuildTests(unittest.TestCase):
                     self.assertEqual(self._locks(), {str(home): "kept by a person"} if lock else {})
                 else:
                     self.assertFalse(os.path.lexists(home))
+
+
+    # --- round 8: one registration identity, one verdict, links proven first ---
+
+    def _swap_before_the_unlock(self, home: Path):
+        """Right before whatever unlocks the lease's registration, a person's takes its path and its name.
+
+        Git names a registration after its checkout's directory, so the one
+        swapped in reuses the very registration directory name.
+        """
+        swapped: list[str] = []
+        real_run, real_unlink = subprocess.run, os.unlink
+
+        def swap() -> None:
+            if swapped:
+                return
+            admin = self._out(home, "rev-parse", "--path-format=absolute", "--git-dir")
+            swapped.append(admin)
+            real_run(
+                ["git", "worktree", "remove", "--force", "--force", str(home)],
+                cwd=self.checkout, check=True, capture_output=True,
+            )
+            real_run(
+                ["git", "worktree", "add", "--lock", "--reason", "kept by a person", "-b", "their/LINE", str(home), self.base],
+                cwd=self.checkout, check=True, capture_output=True,
+            )
+            (home / "theirs.txt").write_text("only copy\n", encoding="utf-8")
+            self.assertEqual(self._out(home, "rev-parse", "--path-format=absolute", "--git-dir"), admin)
+
+        def run(args, *a, **kw):
+            if isinstance(args, (list, tuple)) and list(args)[:3] == ["git", "worktree", "unlock"]:
+                swap()
+            return real_run(args, *a, **kw)
+
+        def unlink(path, *a, **kw):
+            if os.path.basename(os.fsdecode(path)) == "locked":
+                swap()
+            return real_unlink(path, *a, **kw)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch("subprocess.run", side_effect=run))
+        stack.enter_context(mock.patch("os.unlink", side_effect=unlink))
+        return stack, swapped
+
+    def test_release_never_unlocks_or_hands_out_a_registration_swapped_in_under_its_name(self) -> None:
+        for kind in ("first creation", "rebuild"):
+            with self.subTest(kind):
+                self.setUp()
+                home = Path(self.tmp.name) / "worktrees" / "pantheon" / self.TASK.lower()
+                if kind == "rebuild":
+                    self._drift(self._pushed_task_checkout())
+                patches, swapped = self._swap_before_the_unlock(home)
+                with patches:
+                    _asked, ok, message = self._lease(ask=False)
+                self.assertTrue(swapped, "the swap ran right before the unlock")
+                self.assertFalse(ok, message)
+                self.assertNotIn(self.TASK, (self.state.get("worker_worktrees") or {}).get("leases") or {})
+                # The person's registration keeps its lock, its branch and its files.
+                self.assertEqual(self._locks(), {str(home): "kept by a person"})
+                self.assertEqual(self._registrations("their/LINE"), [str(home)])
+                self.assertEqual((home / "theirs.txt").read_text(encoding="utf-8"), "only copy\n")
+
+    @contextlib.contextmanager
+    def _proc_view(self, hidden: dict[int, tuple[str, int]]):
+        """``/proc`` as on a host where every process can be read, except each ``hidden`` pid's one entry.
+
+        That entry fails with the given errno.  Any other entry the real host
+        refuses (another user's process) reads as a process that has exited.
+        """
+        pattern = re.compile(r"/proc/([0-9]+)/(cwd|cmdline|status)")
+        real_readlink, real_bytes, real_text = os.readlink, Path.read_bytes, Path.read_text
+
+        def judged(real, path, *a, **kw):
+            match = pattern.fullmatch(os.fsdecode(path))
+            if match is None:
+                return real(path, *a, **kw)
+            pid, entry = int(match[1]), match[2]
+            if pid in hidden and hidden[pid][0] == entry:
+                code = hidden[pid][1]
+                raise OSError(code, os.strerror(code), os.fsdecode(path))
+            try:
+                return real(path, *a, **kw)
+            except OSError as error:
+                if error.errno in {errno.ENOENT, errno.ESRCH}:
+                    raise
+                raise FileNotFoundError(errno.ENOENT, "exited", os.fsdecode(path)) from None
+
+        with (
+            mock.patch("os.readlink", side_effect=lambda path, *a, **kw: judged(real_readlink, path, *a, **kw)),
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=lambda path, *a, **kw: judged(real_bytes, path, *a, **kw)),
+            mock.patch.object(Path, "read_text", autospec=True, side_effect=lambda path, *a, **kw: judged(real_text, path, *a, **kw)),
+        ):
+            yield
+
+    def test_abandoned_creation_whose_use_cannot_be_read_is_kept_by_the_question_and_the_lease(self) -> None:
+        for name, (entry, code, named) in {
+            "its working directory is refused (EACCES)": ("cwd", errno.EACCES, False),
+            "its working directory is refused (EPERM)": ("cwd", errno.EPERM, False),
+            "its command line is refused (EACCES)": ("cmdline", errno.EACCES, True),
+        }.items():
+            with self.subTest(name):
+                self.setUp()
+                home = self._abandoned_creation(f"orchestrator-creating-{self._dead_pid()}-{'b2' * 16}")
+                argv = [sys.executable, "-c", "import time; time.sleep(60)", *([str(home)] if named else [])]
+                process = subprocess.Popen(argv, cwd=self.tmp.name if named else home)
+                self.addCleanup(process.wait)
+                self.addCleanup(process.kill)
+                locked = self._locks()
+                with self._proc_view({process.pid: (entry, code)}):
+                    asked, ok, message = self._lease()
+                self.assertIn("abandoned_creation_kept", asked or "")
+                self.assertFalse(ok)
+                self.assertIn("abandoned_creation_kept", message or "")
+                self.assertEqual(self._locks(), locked, "nothing reclaimed while its use is unknown")
+                self.assertTrue(os.path.lexists(home / ".git"))
+                self.assertNotIn(self.TASK, (self.state.get("worker_worktrees") or {}).get("leases") or {})
+        with self.subTest("every process readable and the one inside it exited"):
+            self.setUp()
+            home = self._abandoned_creation(f"orchestrator-creating-{self._dead_pid()}-{'b3' * 16}")
+            process = subprocess.Popen([sys.executable, "-c", "pass"], cwd=home)
+            process.wait()
+            with self._proc_view({}):
+                self._assert_one_lease_next_round(self.TASK, self.BRANCH, {})
+
+    @contextlib.contextmanager
+    def _git_runs(self):
+        """Every process started meanwhile: its arguments and the directory it started in."""
+        ran: list[tuple[list[str], str]] = []
+        real_init = subprocess.Popen.__init__
+
+        def init(process, args, *a, **kw):
+            listed = [os.fsdecode(arg) for arg in args] if isinstance(args, (list, tuple)) else [os.fsdecode(args)]
+            ran.append((listed, os.fsdecode(kw.get("cwd") or os.getcwd())))
+            return real_init(process, args, *a, **kw)
+
+        with mock.patch.object(subprocess.Popen, "__init__", init):
+            yield ran
+
+    def test_no_git_runs_in_a_checkout_left_aside_before_its_link_is_proven(self) -> None:
+        plants = {
+            "a hard-linked link file": lambda link, secret: os.link(secret, link),
+            "a link file that is a symlink": lambda link, secret: link.symlink_to(secret),
+        }
+        for name, plant in plants.items():
+            for entry in ("question", "lease"):
+                with self.subTest(name, entry=entry):
+                    self.setUp()
+                    worktree = self._pushed_task_checkout()
+                    self._drift(worktree)
+                    admin = self._out(worktree, "rev-parse", "--path-format=absolute", "--git-dir")
+                    # Protected content that happens to read as a link into this very repository.
+                    secret = Path(self.tmp.name) / "protected-body.txt"
+                    secret.write_text(f"gitdir: {admin}\n", encoding="utf-8")
+                    aside = worktree.with_name(f"{worktree.name}.retained_20261222T000000000000Z")
+                    aside.mkdir()
+                    plant(aside / ".git", secret)
+                    with self._git_runs() as ran, self._recorded_opens() as opened:
+                        asked, ok, message = self._lease(ask=entry == "question", take=entry == "lease")
+                    inside = [
+                        args for args, cwd in ran
+                        if Path(cwd) == aside or any(arg == str(aside) or arg.startswith(f"{aside}/") for arg in args)
+                    ]
+                    self.assertEqual(inside, [], "Git never starts in, or on, an unproven checkout")
+                    self.assertNotIn(str(aside / ".git"), opened)
+                    self.assertNotIn(str(secret), opened)
+                    refused = asked if entry == "question" else message
+                    self.assertIn(aside.name, refused or "")
+                    if entry == "lease":
+                        self.assertFalse(ok)
+                    self.assertEqual(self._registrations(self.BRANCH), [str(worktree)])
+                    self.assertIn(self.EXPANDING_PATTERN, self._sparse_file(worktree).read_text(encoding="utf-8").split())
+                    self.assertNotIn("worker_worktree_rebuilt", [event.get("type") for event in self.logs])
 
 
 if __name__ == "__main__":
