@@ -8,7 +8,7 @@ import { OPERATOR_ROLE_IDS, type OperatorRoleId, type Severity } from "./types";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import { formatIssueDialogSubtitle } from "./storeOpsViewModel";
 import styles from "./storeOpsWorkflows.module.css";
-import { latestWorkflowRecord, confirmsWorkflowRecord, workflowActionForDialog, hasExplicitWorkflowOffset, type WorkflowRecord } from "./storeOpsWorkflowRecords";
+import { latestWorkflowRecord, confirmsWorkflowRecord, workflowActionForDialog, hasExplicitWorkflowOffset, isUpstreamCommandAction, type WorkflowRecord } from "./storeOpsWorkflowRecords";
 import { latestOutcomeReview, latestReplyReview, confirmsSavedReview, type ReviewHistory, type StoredReviewSource } from "./storeOpsPersistedReviews";
 import type {
   StoreOpsActionPayload,
@@ -639,6 +639,7 @@ function ActionForm({ issue, onClose }: WorkflowFormProps) {
             { label: "IoT restart", value: "iotRestart" },
             { label: "Approval request", value: "approvalRequest" },
             { label: "Remote restart", value: "remoteRestart" },
+            { label: "Refund", value: "refund" },
           ]}
           value={actionType}
         />
@@ -660,6 +661,9 @@ function ActionForm({ issue, onClose }: WorkflowFormProps) {
           }}
           value={remoteRestartAuditNote}
         /> : null}
+        {isUpstreamCommandAction(actionType) ? <p className={`${styles.notice} ${styles.fullWidth}`} data-testid="store-ops-upstream-command-notice" role="note">
+          送出只記錄命令申請，不代表已執行。執行結果以上游回覆回填為準；逾時、結果未知或被拒都不算成功。
+        </p> : null}
       </div>
       <details className={styles.advanced}>
         <summary>處置標題與執行說明</summary>

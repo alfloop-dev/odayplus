@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -113,7 +113,7 @@ class AssignSubmission(_Submission):
 
 
 class ActionSubmission(_Submission):
-    actionType: Literal["staffBriefing", "cleaningCheck", "customerCallback", "iotRestart", "approvalRequest", "remoteRestart"] | None = None
+    actionType: Literal["staffBriefing", "cleaningCheck", "customerCallback", "iotRestart", "approvalRequest", "remoteRestart", "refund"] | None = None
     title: str | None = None
     instructions: str | None = None
     checklistItems: list[str] | None = None
@@ -209,6 +209,73 @@ class CameraPurposeRecord(_ReviewRecord):
     submission: CameraPurposeSubmission
 
 
+#: Store Ops actions executed by an upstream system (device controller,
+#: customer-service platform or payment refund channel). Recording the action
+#: only requests the command; whether it ran is known only from a backfilled
+#: upstream result. The window is how long ODay waits for that result before
+#: the command reads ``timeout``.
+UPSTREAM_COMMAND_RESULT_WINDOWS = {
+    "iotRestart": timedelta(minutes=15),
+    "remoteRestart": timedelta(minutes=15),
+    "customerCallback": timedelta(hours=24),
+    "refund": timedelta(hours=24),
+}
+
+
+class CommandResultSubmission(_Submission):
+    """An upstream reply for one requested Store Ops command.
+
+    ``timeout`` and ``unknown`` are non-terminal: a later upstream reply may
+    still settle the command. Only ``succeeded`` confirms execution.
+    """
+
+    commandId: str = Field(min_length=1)
+    resultStatus: Literal["succeeded", "failed", "rejected", "timeout", "unknown"]
+    reportedAt: str
+    upstreamReference: str | None = None
+    resultSummary: str | None = None
+    attachmentIds: list[str] = Field(default_factory=list)
+
+    @field_validator("reportedAt")
+    @classmethod
+    def validate_reported_at(cls, value: str) -> str:
+        if datetime.fromisoformat(value).utcoffset() is None:
+            raise ValueError("An upstream report time requires an offset")
+        return value
+
+
+class CommandResultAttachmentRef(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    id: str
+    contentSha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CommandResultRecord(_ReviewRecord):
+    """Persisted upstream reply, kept apart from the operator's command request."""
+
+    action: Literal["command-result"] = "command-result"
+    commandId: str
+    commandActionType: str
+    resultDeadlineAt: str
+    receivedAfterDeadline: bool
+    executionConfirmed: bool
+    attachments: list[CommandResultAttachmentRef]
+    submission: CommandResultSubmission
+    # The reply arrived through the operator API; no live device or
+    # customer-service connection is certified by this record.
+    resultChannel: Literal["operator_api_backfill"] = "operator_api_backfill"
+    upstreamConnection: Literal["not_verified"] = "not_verified"
+
+    @model_validator(mode="after")
+    def validate_execution_confirmation(self) -> Self:
+        if self.executionConfirmed != (self.submission.resultStatus == "succeeded"):
+            raise ValueError("Only a succeeded upstream result confirms execution")
+        if self.commandActionType not in UPSTREAM_COMMAND_RESULT_WINDOWS:
+            raise ValueError("Only upstream commands accept results")
+        return self
+
+
 WORKFLOW_RECORD_TYPES = {
     "triage": TriageRecord,
     "assign": AssignRecord,
@@ -220,6 +287,10 @@ WORKFLOW_RECORD_TYPES = {
 }
 
 
+#: Every persisted, append-only, audit-bound Store Ops history on an issue.
+RECORD_HISTORY_KEYS = ("outcomeReviews", "replyReviews", "workflowRecords", "commandResults")
+
+
 def record_contract(history_key: str, record: dict) -> tuple[type[_ReviewRecord], str]:
     if not isinstance(record, dict):
         raise ValueError("Store Ops persisted record must be an object")
@@ -227,9 +298,18 @@ def record_contract(history_key: str, record: dict) -> tuple[type[_ReviewRecord]
         return OutcomeReviewRecord, "issue.outcome"
     if history_key == "replyReviews":
         return ReplyReviewRecord, "issue.reply-review"
+    if history_key == "commandResults":
+        return CommandResultRecord, "issue.command-result"
     action = record.get("action")
     if history_key != "workflowRecords" or action not in WORKFLOW_RECORD_TYPES:
         raise ValueError("Unknown Store Ops persisted workflow record")
     return WORKFLOW_RECORD_TYPES[action], (
         "evidence.camera_purpose.recorded" if action == "camera-purpose" else "issue." + action
     )
+
+
+def record_hash_key(history_key: str) -> str:
+    """Audit metadata key that carries the SHA-256 of a persisted record."""
+    if history_key not in RECORD_HISTORY_KEYS:
+        raise ValueError("Unknown Store Ops persisted history")
+    return "commandResultHash" if history_key == "commandResults" else "reviewRecordHash"
