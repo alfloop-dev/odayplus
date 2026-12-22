@@ -246,3 +246,47 @@ def test_fct004_amendment_passes_the_checker_and_refuses_shortcuts() -> None:
     assert any(
         "decision_date" in p for p in member_failures(lambda d: d.update(decision_date="2026-12-10"))
     )
+
+
+def test_stage_c_is_one_versioned_evidence_method_not_a_heuristic_field_producer() -> None:
+    """W15 Stage C judges families on read from retained evidence; it saves nothing.
+
+    The judgement lives only in the versioned method over the diagnostic
+    envelope. ForecastOutput/Alert/WorkOrder still carry no produced cause, the
+    envelope itself still has no candidate, and the families without an
+    admitted source owner (Seasonality, Competitor) cannot be fed a signal.
+    """
+    import inspect
+
+    from modules.forecastops.application import root_cause_evidence
+    from modules.forecastops.domain import root_cause
+
+    method = root_cause.STAGE_C_METHOD
+    assert isinstance(method, root_cause.TraceableEvidenceRootCauseMethod)
+    configuration = method.configuration()
+    assert (configuration.method_id, configuration.method_version) == (
+        "forecast-root-cause-traceable-evidence", "stage-c-v1")
+    assert configuration.parameter_sha256 == method.parameter_sha256
+    assert configuration.evaluation_dataset_id.startswith("unvalidated:")
+    assert configuration.feature_schema_version == root_cause.EVIDENCE_SCHEMA
+    owned = set(root_cause._FAMILY_SOURCES)
+    assert set(root_cause.CAUSE_CATEGORIES) - owned == {"Seasonality", "Competitor"}
+    # No second judgement path, repository or shadow evaluator next to it.
+    methods = [name for name, value in vars(root_cause).items()
+               if inspect.isclass(value) and hasattr(value, "analyze") and name != "VersionedRootCauseMethod"]
+    assert methods == ["TraceableEvidenceRootCauseMethod"]
+    reader_source = inspect.getsource(root_cause_evidence)
+    assert "save" not in inspect.getsource(root_cause_evidence.ScopedDiagnosticEvidenceReader.assess_current)
+    assert "Repository(" not in reader_source
+    assert "causal_effect_estimated" in inspect.getsource(root_cause.RootCauseAssessment.to_dict)
+
+    # Product surfaces are not wired yet: the Store Ops projection still says
+    # unproduced, so the governance member honestly stays absent / RESERVED.
+    from modules.opsboard.application import store_ops_forecast
+
+    assert "ROOT_CAUSE_CANDIDATE_UNPRODUCED" in inspect.getsource(store_ops_forecast)
+    manifest = json.loads(
+        (REPO_ROOT / "delivery_toolchain/governance/set_valued_requirements.json").read_text(encoding="utf-8"))
+    fct004 = next(r for r in manifest["requirements"] if r["id"] == "ODP-FR-FCT-004")
+    member = next(m for m in fct004["members"] if m["name"] == "ROOT_CAUSE_CANDIDATE")
+    assert member["status"] == "absent"

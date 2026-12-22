@@ -66,6 +66,9 @@ def _time(value: str) -> datetime:
     return result
 
 
+_ENDED_WITHOUT_EXECUTION = frozenset({"REJECTED", "INELIGIBLE", "STOPPED", "ROLLED_BACK", "CLOSED"})
+
+
 def _aware_or_none(value: object) -> datetime | None:
     if isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None:
         return value
@@ -354,6 +357,11 @@ class ScopedDiagnosticEvidenceReader:
                     if stops:
                         end = min(stops)
                     reading, recorded = "executed", executed
+                elif any(getattr(row.to_status, "value", None) in _ENDED_WITHOUT_EXECUTION
+                         and _aware_or_none(row.at) is not None and row.at <= origin
+                         for row in case.history):
+                    # Rejected/withdrawn before the origin: never pending there.
+                    start = end = None
                 else:
                     start, end, reading, recorded = case.planned_start, case.planned_end, "unexecuted", created
                 if (_aware_or_none(start) is not None and _aware_or_none(end) is not None

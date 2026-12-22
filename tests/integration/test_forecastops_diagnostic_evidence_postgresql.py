@@ -146,3 +146,59 @@ def test_two_PG_initially_absent_writers_audit_only_actual_committed_insert_winn
         "SELECT COUNT(*) AS count FROM durable_documents WHERE collection = ? AND doc_id = ?",
         (left.evidence._collection(value_left.tenant_id), value_left.evidence_id),
     )["count"] == 1
+
+
+def test_two_PG_owners_reproduce_the_same_stage_c_judgement_from_actual_sources(owners):
+    """Simulated outage and promotion on real PG owners; judgement on read only."""
+    from dataclasses import replace
+
+    from modules.forecastops.domain.forecasting import EquipmentDowntimeEvent
+    from modules.intervention.domain.lifecycle import (
+        ExecutionRecord,
+        Intervention,
+        InterventionKind,
+        InterventionStatus,
+        ObservationWindow,
+        ObservationWindowSpec,
+    )
+
+    _, (first, _second), readers, actors, (value, _) = owners
+    tenant, store = value.tenant_id, value.store_id
+    day = timedelta(days=1)
+    ForecastOpsService(
+        repository=first.forecastops_repository, runtime_mode="poc",
+        policy_repository=InMemoryDecisionPolicyRepository([default_forecast_alert_policy(tenant)]),
+    ).forecast([ForecastInput(
+        store_id=store, tenant_id=tenant, target_metric="equipment_downtime",
+        prediction_origin_time=ORIGIN, operational_events=(EquipmentDowntimeEvent(
+            "engineering-PG-outage", tenant, store, (ORIGIN - day).date(), "M-PG", 250.0, 1000.0,
+            started_at=ORIGIN - day + timedelta(hours=8),
+            ended_at=ORIGIN - day + timedelta(hours=12, minutes=10),
+            fault_code="E-PG", source_snapshot_ids=("engineering-PG-outage-snap",),
+            data_quality_score=1.0),),
+    )], prediction_run_id="engineering-PG-outage-run-" + str(uuid4()), scored_at=ORIGIN)
+    promotion = "intervention-" + str(uuid4())
+    first.intervention_repository.save(Intervention(
+        intervention_id=promotion, store_id=store, kind=InterventionKind.PROMOTION,
+        status=InterventionStatus.OBSERVING, trigger_ref="engineering-PG", expected_outcome="engineering",
+        planned_start=ORIGIN - 3 * day, planned_end=ORIGIN + day, window_spec=ObservationWindowSpec(7, 7),
+        created_by="engineering", created_at=ORIGIN - 5 * day,
+        execution=ExecutionRecord("engineering-PG-exec", "engineering", ORIGIN - 3 * day, "executed", "cid"),
+        observation_window=ObservationWindow(ORIGIN - 3 * day, 7, 7),
+    ))
+    issue_id = value.issue_id
+    assessments = tuple(reader.assess_current(principal=actor, issue_id=issue_id,
+                                              correlation_id="engineering-PG-stage-c")
+                        for reader, actor in zip(readers, actors, strict=True))
+    assert assessments[0] == assessments[1]
+    judged = {row.category: row for row in assessments[0].judgements}
+    assert judged["Equipment Availability"].state == "supported"
+    assert any(row.source_id == "engineering-PG-outage" and row.observed_start == ORIGIN - day
+               + timedelta(hours=8) for row in judged["Equipment Availability"].evidence)
+    assert judged["Promotion"].state == "supported"
+    cited = next(row for row in judged["Promotion"].evidence if row.role == "supporting")
+    assert (cited.source_id, cited.source_version) == (promotion, "engineering-PG-exec")
+    assert judged["Seasonality"].state == judged["Competitor"].state == "unknown"
+    retained = readers[0].capture(principal=actors[0], issue_id=issue_id, correlation_id="engineering-PG-capture")
+    assert readers[1].assess_retained(principal=replace(actors[1]), evidence_id=retained.evidence_id,
+                                      correlation_id="engineering-PG-retained") == assessments[0]
