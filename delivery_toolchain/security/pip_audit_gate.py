@@ -158,6 +158,16 @@ ACCEPTED_RISKS: tuple[AcceptedRisk, ...] = (
             "2026-12-22-lightgbm-cve-2026-92786-risk-acceptance.md"
         ),
     ),
+    AcceptedRisk(
+        package="pillow",
+        version="13.0.0",
+        vulnerability_ids=frozenset({"CVE-2026-137940", "GHSA-rr9w-vmjp-9cg9"}),
+        expires_on=date(2027, 1, 5),
+        decision_record=(
+            "docs/evidence/human-decisions/ODP-HUMAN-DECISION-RECORDS-001/"
+            "2026-12-22-pillow-cve-2026-137940-risk-acceptance.md"
+        ),
+    ),
 )
 
 

@@ -418,7 +418,7 @@ def test_pip_audit_gate_exposes_no_suppression_surface() -> None:
 
     The one sanctioned exception is the ``ACCEPTED_RISKS`` constant, which holds
     only owner decisions with an expiry date; its contents are pinned by
-    ``test_pip_audit_accepted_risks_hold_only_the_owner_decided_lightgbm_entry``.
+    ``test_pip_audit_accepted_risks_hold_only_the_two_owner_decided_entries``.
     """
     for removed in ("load_recorded_waivers", "VulnerabilityWaiver", "DEFAULT_WAIVERS_PATH"):
         assert not hasattr(pip_audit_gate, removed), (
@@ -835,13 +835,18 @@ def test_npm_audit_retries_a_transient_registry_error(monkeypatch) -> None:
 
 # --- Owner-decided accepted risk (DEV-FIX-B2D6F6D61EF9C61D) ---
 #
-# The owner accepted lightgbm 4.7.0 / CVE-2026-92786 (GHSA-fhjh-xqqj-cjf5) until
-# 2027-01-05 Asia/Taipei. Only that exact finding, before expiry, and only on its
-# own, may pass.
+# The owner accepted lightgbm 4.7.0 / CVE-2026-92786 (GHSA-fhjh-xqqj-cjf5) and,
+# in a second decision, pillow 13.0.0 / CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9),
+# both until 2027-01-05 Asia/Taipei. Only those exact findings, before expiry,
+# and only without any other finding beside them, may pass.
 
 LIGHTGBM_DECISION_RECORD = (
     "docs/evidence/human-decisions/ODP-HUMAN-DECISION-RECORDS-001/"
     "2026-12-22-lightgbm-cve-2026-92786-risk-acceptance.md"
+)
+PILLOW_DECISION_RECORD = (
+    "docs/evidence/human-decisions/ODP-HUMAN-DECISION-RECORDS-001/"
+    "2026-12-22-pillow-cve-2026-137940-risk-acceptance.md"
 )
 BEFORE_EXPIRY = date(2026, 12, 22)
 LAST_ACCEPTED_DAY = date(2027, 1, 5)
@@ -868,6 +873,34 @@ def _lightgbm_entry(
     }
 
 
+def _pillow_entry(
+    name: str = "pillow",
+    version: str = "13.0.0",
+    vuln_id: str = "CVE-2026-137940",
+    aliases: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "version": version,
+        "vulns": [
+            {
+                "id": vuln_id,
+                "fix_versions": [],
+                "aliases": ["GHSA-rr9w-vmjp-9cg9"] if aliases is None else aliases,
+                "description": "ImageMath integer division crash on crafted TIFF",
+            }
+        ],
+    }
+
+
+def _other_finding_entry() -> dict[str, Any]:
+    return {
+        "name": "requests",
+        "version": "2.0.0",
+        "vulns": [{"id": "CVE-2026-00002", "aliases": ["GHSA-zzzz-yyyy-xxxx"]}],
+    }
+
+
 def _report(*entries: dict[str, Any]) -> pip_audit_gate.AuditOutcome:
     payload = json.dumps(
         {
@@ -878,36 +911,58 @@ def _report(*entries: dict[str, Any]) -> pip_audit_gate.AuditOutcome:
     return pip_audit_gate.classify_pip_audit_output(payload, "")
 
 
-def test_pip_audit_accepted_risks_hold_only_the_owner_decided_lightgbm_entry() -> None:
-    assert len(pip_audit_gate.ACCEPTED_RISKS) == 1
-    (risk,) = pip_audit_gate.ACCEPTED_RISKS
-    assert risk.package == "lightgbm"
-    assert risk.version == "4.7.0"
-    assert risk.vulnerability_ids == frozenset({"CVE-2026-92786", "GHSA-fhjh-xqqj-cjf5"})
-    assert risk.expires_on == LAST_ACCEPTED_DAY
-    assert risk.decision_record == LIGHTGBM_DECISION_RECORD
-    assert (ROOT / risk.decision_record).is_file()
+def test_pip_audit_accepted_risks_hold_only_the_two_owner_decided_entries() -> None:
+    assert len(pip_audit_gate.ACCEPTED_RISKS) == 2
+    lightgbm, pillow = pip_audit_gate.ACCEPTED_RISKS
+
+    assert lightgbm.package == "lightgbm"
+    assert lightgbm.version == "4.7.0"
+    assert lightgbm.vulnerability_ids == frozenset({"CVE-2026-92786", "GHSA-fhjh-xqqj-cjf5"})
+    assert lightgbm.expires_on == LAST_ACCEPTED_DAY
+    assert lightgbm.decision_record == LIGHTGBM_DECISION_RECORD
+
+    assert pillow.package == "pillow"
+    assert pillow.version == "13.0.0"
+    assert pillow.vulnerability_ids == frozenset({"CVE-2026-137940", "GHSA-rr9w-vmjp-9cg9"})
+    assert pillow.expires_on == LAST_ACCEPTED_DAY
+    assert pillow.decision_record == PILLOW_DECISION_RECORD
+
+    for risk in pip_audit_gate.ACCEPTED_RISKS:
+        assert (ROOT / risk.decision_record).is_file()
 
 
-def test_pip_audit_decision_record_states_scope_expiry_and_limits() -> None:
-    record = (ROOT / LIGHTGBM_DECISION_RECORD).read_text(encoding="utf-8")
+@pytest.mark.parametrize(
+    ("record_path", "specific"),
+    [
+        (
+            LIGHTGBM_DECISION_RECORD,
+            ("lightgbm", "4.7.0", "CVE-2026-92786", "GHSA-fhjh-xqqj-cjf5", "load_model_artifact"),
+        ),
+        (
+            PILLOW_DECISION_RECORD,
+            ("pillow", "13.0.0", "CVE-2026-137940", "GHSA-rr9w-vmjp-9cg9", "ImageMath"),
+        ),
+    ],
+    ids=["lightgbm", "pillow"],
+)
+def test_pip_audit_decision_record_states_scope_expiry_and_limits(
+    record_path: str, specific: tuple[str, ...]
+) -> None:
+    record = (ROOT / record_path).read_text(encoding="utf-8")
     for required in (
         "蔡尚志",
         "2026-12-22",
-        "lightgbm",
-        "4.7.0",
-        "CVE-2026-92786",
-        "GHSA-fhjh-xqqj-cjf5",
         "2027-01-05",
-        "load_model_artifact",
+        "已知缺口",
+        "到期處理",
+        "不得自行延長",
         "非數位簽署",
         "不構成正式環境 GO",
+        *specific,
     ):
         assert required in record, required
-    readme = (ROOT / LIGHTGBM_DECISION_RECORD).parent.joinpath("README.md").read_text(
-        encoding="utf-8"
-    )
-    assert Path(LIGHTGBM_DECISION_RECORD).name in readme
+    readme = (ROOT / record_path).parent.joinpath("README.md").read_text(encoding="utf-8")
+    assert Path(record_path).name in readme
 
 
 @pytest.mark.parametrize("today", [BEFORE_EXPIRY, LAST_ACCEPTED_DAY])
@@ -979,21 +1034,140 @@ def test_pip_audit_blocks_findings_outside_the_accepted_scope(entry: dict[str, A
 
 
 def test_pip_audit_accepted_finding_does_not_let_another_finding_through() -> None:
-    outcome = _report(
-        _lightgbm_entry(),
-        {
-            "name": "pillow",
-            "version": "13.0.0",
-            "vulns": [{"id": "CVE-2026-137940", "aliases": ["GHSA-rr9w-vmjp-9cg9"]}],
-        },
-    )
+    outcome = _report(_lightgbm_entry(), _other_finding_entry())
     code, verdict = pip_audit_gate.evaluate(outcome, today=BEFORE_EXPIRY)
     assert code == pip_audit_gate.EXIT_VULNERABLE
     assert "VULNERABILITIES FOUND" in verdict
-    assert "pillow 13.0.0 (CVE-2026-137940)" in verdict
+    assert "requests 2.0.0 (CVE-2026-00002)" in verdict
     assert "An accepted risk does not let other findings through" in verdict
     assert "lightgbm 4.7.0 (CVE-2026-92786) accepted until 2027-01-05" in verdict
     assert "PASS" not in verdict
+
+
+# --- pillow 13.0.0 / CVE-2026-137940: same match, expiry and failure rules ---
+
+
+@pytest.mark.parametrize("today", [BEFORE_EXPIRY, LAST_ACCEPTED_DAY])
+def test_pip_audit_passes_the_accepted_pillow_finding_and_says_so(today: date) -> None:
+    code, verdict = pip_audit_gate.evaluate(_report(_pillow_entry()), today=today)
+    assert code == pip_audit_gate.EXIT_OK
+    assert "PASS WITH ACCEPTED RISK" in verdict
+    assert "pillow 13.0.0 (CVE-2026-137940) accepted until 2027-01-05 (Asia/Taipei)" in verdict
+    assert PILLOW_DECISION_RECORD in verdict
+    assert LIGHTGBM_DECISION_RECORD not in verdict
+
+
+def test_pip_audit_passes_both_accepted_findings_together_and_lists_each() -> None:
+    code, verdict = pip_audit_gate.evaluate(
+        _report(_lightgbm_entry(), _pillow_entry()), today=BEFORE_EXPIRY
+    )
+    assert code == pip_audit_gate.EXIT_OK
+    assert "PASS WITH ACCEPTED RISK" in verdict
+    assert "3 dependencies audited" in verdict
+    assert "lightgbm 4.7.0 (CVE-2026-92786) accepted until 2027-01-05" in verdict
+    assert "pillow 13.0.0 (CVE-2026-137940) accepted until 2027-01-05" in verdict
+    assert LIGHTGBM_DECISION_RECORD in verdict
+    assert PILLOW_DECISION_RECORD in verdict
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        _pillow_entry(vuln_id="GHSA-rr9w-vmjp-9cg9", aliases=["CVE-2026-137940"]),
+        _pillow_entry(name="Pillow"),
+        _pillow_entry(name="PILLOW", vuln_id="PYSEC-2026-8888", aliases=["CVE-2026-137940"]),
+    ],
+    ids=["ghsa-primary-id", "pep503-case", "matched-by-alias"],
+)
+def test_pip_audit_matches_the_accepted_pillow_finding_by_id_or_alias(
+    entry: dict[str, Any],
+) -> None:
+    code, verdict = pip_audit_gate.evaluate(_report(entry), today=BEFORE_EXPIRY)
+    assert code == pip_audit_gate.EXIT_OK
+    assert "PASS WITH ACCEPTED RISK" in verdict
+
+
+def test_pip_audit_blocks_the_accepted_pillow_finding_after_expiry() -> None:
+    code, verdict = pip_audit_gate.evaluate(_report(_pillow_entry()), today=DAY_AFTER_EXPIRY)
+    assert code == pip_audit_gate.EXIT_VULNERABLE
+    assert "pillow 13.0.0 (CVE-2026-137940)" in verdict
+    assert "risk acceptance expired after 2027-01-05" in verdict
+    assert "PASS" not in verdict
+
+
+def test_pip_audit_blocks_both_accepted_findings_after_expiry() -> None:
+    code, verdict = pip_audit_gate.evaluate(
+        _report(_lightgbm_entry(), _pillow_entry()), today=DAY_AFTER_EXPIRY
+    )
+    assert code == pip_audit_gate.EXIT_VULNERABLE
+    assert verdict.count("risk acceptance expired after 2027-01-05") == 2
+    assert "PASS" not in verdict
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        _pillow_entry(version="13.0.1"),
+        _pillow_entry(version="12.2.0"),
+        _pillow_entry(version="13.0"),
+        _pillow_entry(vuln_id="CVE-2026-00003", aliases=[]),
+        _pillow_entry(vuln_id="PYSEC-2026-0003", aliases=["GHSA-aaaa-bbbb-dddd"]),
+        _pillow_entry(name="pillow-heif"),
+        _pillow_entry(name="pillow-simd"),
+        _pillow_entry(name="matplotlib", version="13.0.0"),
+        _lightgbm_entry(vuln_id="CVE-2026-137940", aliases=["GHSA-rr9w-vmjp-9cg9"]),
+        _pillow_entry(vuln_id="CVE-2026-92786", aliases=["GHSA-fhjh-xqqj-cjf5"]),
+    ],
+    ids=[
+        "newer-version",
+        "older-version",
+        "non-exact-version",
+        "other-cve",
+        "other-advisory-and-alias",
+        "other-package-heif",
+        "other-package-simd",
+        "same-cve-other-package",
+        "pillow-cve-on-lightgbm",
+        "lightgbm-cve-on-pillow",
+    ],
+)
+def test_pip_audit_blocks_pillow_findings_outside_the_accepted_scope(
+    entry: dict[str, Any],
+) -> None:
+    code, verdict = pip_audit_gate.evaluate(_report(entry), today=BEFORE_EXPIRY)
+    assert code == pip_audit_gate.EXIT_VULNERABLE
+    assert "VULNERABILITIES FOUND" in verdict
+    assert "PASS" not in verdict
+    assert "accepted until" not in verdict
+
+
+def test_pip_audit_both_accepted_findings_do_not_let_a_third_through() -> None:
+    outcome = _report(_lightgbm_entry(), _pillow_entry(), _other_finding_entry())
+    code, verdict = pip_audit_gate.evaluate(outcome, today=BEFORE_EXPIRY)
+    assert code == pip_audit_gate.EXIT_VULNERABLE
+    assert "requests 2.0.0 (CVE-2026-00002)" in verdict
+    assert "An accepted risk does not let other findings through" in verdict
+    assert "lightgbm 4.7.0 (CVE-2026-92786) accepted until 2027-01-05" in verdict
+    assert "pillow 13.0.0 (CVE-2026-137940) accepted until 2027-01-05" in verdict
+    assert "PASS" not in verdict
+
+
+def test_pip_audit_accepted_pillow_finding_does_not_pass_an_incomplete_report() -> None:
+    payload = json.dumps(
+        {
+            "dependencies": [
+                _pillow_entry(),
+                {"name": "oday-plus", "skip_reason": "editable install"},
+            ],
+            "fixes": [],
+        }
+    )
+    outcome = pip_audit_gate.classify_pip_audit_output(payload, "")
+    assert not outcome.has_report
+    code, verdict = pip_audit_gate.evaluate(outcome, today=BEFORE_EXPIRY)
+    assert code == pip_audit_gate.EXIT_AUDIT_UNAVAILABLE
+    assert "AUDIT UNAVAILABLE" in verdict
+    assert "accepted until" not in verdict
 
 
 def test_pip_audit_accepted_finding_does_not_pass_an_incomplete_report() -> None:
@@ -1034,9 +1208,7 @@ def test_pip_audit_defaults_the_expiry_date_to_today_in_taipei(monkeypatch) -> N
     assert code == pip_audit_gate.EXIT_OK
 
 
-def test_pip_audit_cli_prints_the_accepted_risk_on_stdout_when_passing(
-    monkeypatch, capsys
-) -> None:
+def test_pip_audit_cli_prints_the_accepted_risk_on_stdout_when_passing(monkeypatch, capsys) -> None:
     outcome = _report(_lightgbm_entry())
     monkeypatch.setattr(pip_audit_gate, "audit_with_retry", lambda **_: outcome)
     monkeypatch.setattr(pip_audit_gate, "taipei_today", lambda: BEFORE_EXPIRY)
