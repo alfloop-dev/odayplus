@@ -739,6 +739,17 @@ TURNING_POINT_CALIBRATION_EVIDENCE_KEYS = (
 )
 
 
+def _matured_by(value: Any, as_of: datetime) -> bool:
+    """``value`` is a recorded, timezone-aware label maturity time at or before ``as_of``."""
+
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return False
+    return isinstance(value, datetime) and value.utcoffset() is not None and value <= as_of
+
+
 def turning_point_event_definition(horizon_days: int) -> dict[str, Any]:
     """The event a turning-point output refers to, for one forecast horizon."""
 
@@ -884,6 +895,11 @@ class TurningPointOutput:
                 raise ForecastOpsError(
                     "a calibrated turning point probability requires calibration evidence "
                     "and a positive matured-label sample count"
+                )
+            if not _matured_by(evidence["label_matured_through"], self.as_of):
+                raise ForecastOpsError(
+                    "a calibrated turning point probability requires calibration labels whose "
+                    "maturity window closed by the prediction origin"
                 )
         else:
             if (

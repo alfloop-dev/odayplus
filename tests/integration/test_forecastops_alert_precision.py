@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -513,4 +513,19 @@ def test_uncalibrated_turning_point_output_is_never_labelled_a_probability() -> 
         },
     )
     assert calibrated.to_dict()["calibration_status"] == TURNING_POINT_CALIBRATED
+    # Labels whose maturity window is still open at the origin (or whose
+    # maturity time is not a recorded aware time) calibrate nothing.
+    for matured_through in (
+        (PREDICTION_TIME + timedelta(seconds=1)).isoformat(),
+        "2026-05-01T00:00:00",
+        "not-a-time",
+    ):
+        with pytest.raises(ForecastOpsError, match="maturity window closed"):
+            replace(
+                calibrated,
+                calibration_evidence={
+                    **calibrated.calibration_evidence,
+                    "label_matured_through": matured_through,
+                },
+            )
     assert index.to_dict()["output_kind"] == TURNING_POINT_HEURISTIC_INDEX

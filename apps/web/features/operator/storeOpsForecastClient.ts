@@ -177,6 +177,9 @@ export type TurningPointOutput = {
   labelMaturityWindowDays: number; labelMaturesAt: string;
   denominator: { kind: string; value: number | null; observationCount: number | null };
   calibrationLimitations: string[];
+  /** Present only for a calibrated output; its labels matured at or before `asOf`. */
+  calibrationEvidence: { datasetId: string; method: string; reliabilityMetric: string;
+    reliabilityValue: number; labelMaturedThrough: string } | null;
   asOf: string; asOfSource: string;
   binding: {
     forecastOutputId: string; predictionRunId: string; engineName: string; modelName: string;
@@ -288,6 +291,13 @@ function isTurningPoint(
     || !nullableFinite(denominator.observationCount)) return false;
   if (!Array.isArray(value.calibrationLimitations) || !value.calibrationLimitations.every(text)
     || (!calibrated && value.calibrationLimitations.length === 0)) return false;
+  // The name alone is no evidence: calibrated needs matured labels and a recorded reliability.
+  const evidence = value.calibrationEvidence;
+  if (!calibrated ? evidence !== null : !object(evidence)
+    || !["datasetId", "method", "reliabilityMetric"].every(key => text(evidence[key]))
+    || !finite(evidence.reliabilityValue) || !awareTime(evidence.labelMaturedThrough)
+    || Date.parse(evidence.labelMaturedThrough) > Date.parse(value.asOf)
+    || !finite(denominator.value) || denominator.value <= 0) return false;
   // Bound to this exact output version: same output, run, engine, model and data.
   return object(binding)
     && ["forecastOutputId", "predictionRunId", "engineName", "modelName", "modelVersion", "inputDatasetFingerprint"]

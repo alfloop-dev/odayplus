@@ -248,6 +248,7 @@ def _turning_points_bound(output: ForecastOutput) -> bool:
 
 def _turning_point_public(item: TurningPointOutput) -> dict[str, Any]:
     event = item.event_definition
+    evidence = item.calibration_evidence
     return {
         "outputKind": item.output_kind,
         "value": item.value,
@@ -267,6 +268,13 @@ def _turning_point_public(item: TurningPointOutput) -> dict[str, Any]:
             "observationCount": item.denominator.get("observation_count"),
         },
         "calibrationLimitations": list(item.calibration_limitations),
+        "calibrationEvidence": None if evidence is None else {
+            "datasetId": evidence.get("calibration_dataset_id"),
+            "method": evidence.get("calibration_method"),
+            "reliabilityMetric": evidence.get("reliability_metric"),
+            "reliabilityValue": evidence.get("reliability_value"),
+            "labelMaturedThrough": evidence.get("label_matured_through"),
+        },
         "asOf": item.as_of.isoformat(), "asOfSource": item.as_of_source,
         "binding": {
             "forecastOutputId": item.binding.forecast_output_id,

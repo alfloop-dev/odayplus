@@ -31,7 +31,7 @@ function turningPoint(
     denominator: outputKind === "heuristic_index"
       ? { kind: "first_observation_revenue", value: 100, observationCount: 28 }
       : { kind: "matured_label_sample_count", value: null, observationCount: null },
-    calibrationLimitations: ["fixture limitation"],
+    calibrationLimitations: ["fixture limitation"], calibrationEvidence: null,
     asOf: data.predictionOriginTime, asOfSource: "prediction_origin_time",
     binding: {
       forecastOutputId: data.forecastOutputId, predictionRunId: data.predictionRunId,
@@ -40,6 +40,17 @@ function turningPoint(
       trainingDatasetSnapshotId: model?.dataset_snapshot_id ?? null, inputDatasetFingerprint: "forecast-input-dataset-owned",
     },
   };
+}
+
+/** A calibrated probability whose labels matured by the fixture's origin. */
+function calibrateTurningPoint(data: RecordedForecast): TurningPointOutput {
+  const output = turningPoint(data, "calibrated_probability", 0.3, null);
+  output.calibrationStatus = "calibrated"; output.calibrationLimitations = [];
+  output.denominator.value = 240;
+  output.calibrationEvidence = { datasetId: "dataset-tp-calibration", method: "isotonic", reliabilityMetric: "brier",
+    reliabilityValue: 0.18, labelMaturedThrough: data.predictionOriginTime };
+  data.turningPointCalibratedProbability = output;
+  return output;
 }
 
 function bindTurningPoints<T extends RecordedForecast>(data: T, index: number | null = 0.2): T {
@@ -173,6 +184,17 @@ describe("Store Ops actual Forecast consumer", () => {
     }],
     ["turning point as_of from another time", value => {
       value.forecast.data.turningPointIndex.asOf = "2026-10-14T00:00:00+00:00";
+    }],
+    ["calibrated turning point named without calibration evidence", value => {
+      calibrateTurningPoint(value.forecast.data).calibrationEvidence = null;
+    }],
+    ["calibrated turning point whose labels had not matured by the origin", value => {
+      const data = value.forecast.data;
+      calibrateTurningPoint(data).calibrationEvidence!.labelMaturedThrough =
+        new Date(Date.parse(data.predictionOriginTime) + 1000).toISOString();
+    }],
+    ["calibrated turning point without a matured-label denominator", value => {
+      calibrateTurningPoint(value.forecast.data).denominator.value = null;
     }],
   ];
   it.each(malformed)("rejects %s without synthesizing another horizon or source", (_name, mutate) => {
@@ -321,6 +343,16 @@ describe("Store Ops actual Forecast consumer", () => {
     render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
     expect(await screen.findByTestId("forecast-turning-point")).toHaveTextContent(
       "轉折啟發式指標：未觀測（insufficient_history_for_change）");
+  });
+
+  it("labels a calibrated turning point as a probability only with matured evidence", async () => {
+    const value = envelope(); calibrateTurningPoint(value.forecast.data);
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    const turning = await screen.findByTestId("forecast-turning-point");
+    expect(turning).toHaveTextContent("轉折校準機率：30%（已校準機率）");
+    expect(turning).toHaveTextContent("轉折啟發式指標：0.2（未校準啟發式指標，不是機率）");
   });
 
   it("nullable baseline stays unavailable and never becomes a fabricated zero", () => {
