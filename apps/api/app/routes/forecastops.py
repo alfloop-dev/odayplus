@@ -873,7 +873,14 @@ else:
                 "p50": forecast.p50,
                 "p90": forecast.p90,
                 "trajectory_class": forecast.trajectory_class,
-                "turning_point_probability": forecast.turning_point_probability,
+                # A heuristic index is never calibrated; a probability is
+                # present only when calibrated. ``None`` means unobserved.
+                "turning_point_heuristic_index": forecast.turning_point_heuristic_index,
+                "turning_point_heuristic_index_calibration_status": "uncalibrated",
+                "turning_point_calibrated_probability": (
+                    forecast.turning_point_calibrated_probability
+                ),
+                "turning_point_calibration_status": forecast.turning_point_calibration_status,
                 "sitescore_gap_ratio": forecast.sitescore_gap_ratio,
             }
 

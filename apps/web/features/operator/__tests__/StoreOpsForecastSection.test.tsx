@@ -5,15 +5,63 @@ import { StoreOpsForecastSection } from "../StoreOpsForecastSection";
 import {
   observedCalculation, operationalDimensionSpec, parseCurrentForecast, readCurrentForecast, ROOT_CAUSE_CATEGORIES,
   ROOT_CAUSE_EVIDENCE_ROLES, visibleForecastCsv, type ForecastBand, type ForecastReadGuardFactory, type RecordedForecast,
+  type TurningPointOutput,
 } from "../storeOpsForecastClient";
 
 const STORE = "store-owned";
 const ISSUE = "ISS-FC-alert-owned";
 const HORIZONS: ForecastBand["horizonWeeks"][] = [4, 8, 12, 24];
 
+// Turning-point outputs bound to the fixture's own output version, recomputed
+// after a fixture changes its run, model or producer identity.
+function turningPoint(
+  data: RecordedForecast, outputKind: TurningPointOutput["outputKind"], value: number | null,
+  unobservedReason: string | null,
+): TurningPointOutput {
+  const model = data.modelBinding; const producer = data.producerBinding ?? null;
+  return {
+    outputKind, value, calibrationStatus: "uncalibrated", unobservedReason,
+    method: outputKind === "heuristic_index" ? "bounded(abs((latest - first) / max(first, 1.0)) * 0.8)" : null,
+    eventDefinition: {
+      eventId: "revenue_trajectory_reversal", eventVersion: "revenue-trajectory-reversal-v1", horizonDays: 28,
+      direction: "against_current_trajectory", minChangeRatio: 0.1, description: "fixture event definition",
+    },
+    labelMaturityWindowDays: 28,
+    labelMaturesAt: new Date(Date.parse(data.predictionOriginTime) + 28 * 86_400_000).toISOString(),
+    denominator: outputKind === "heuristic_index"
+      ? { kind: "first_observation_revenue", value: 100, observationCount: 28 }
+      : { kind: "matured_label_sample_count", value: null, observationCount: null },
+    calibrationLimitations: ["fixture limitation"], calibrationEvidence: null,
+    asOf: data.predictionOriginTime, asOfSource: "prediction_origin_time",
+    binding: {
+      forecastOutputId: data.forecastOutputId, predictionRunId: data.predictionRunId,
+      engineName: model?.model_engine ?? producer?.engine ?? "", modelName: model?.model_name ?? producer?.producerName ?? "",
+      modelVersion: model?.model_id ?? producer?.producerVersion ?? "",
+      trainingDatasetSnapshotId: model?.dataset_snapshot_id ?? null, inputDatasetFingerprint: "forecast-input-dataset-owned",
+    },
+  };
+}
+
+/** A calibrated probability whose labels matured by the fixture's origin. */
+function calibrateTurningPoint(data: RecordedForecast): TurningPointOutput {
+  const output = turningPoint(data, "calibrated_probability", 0.3, null);
+  output.calibrationStatus = "calibrated"; output.calibrationLimitations = [];
+  output.denominator.value = 240;
+  output.calibrationEvidence = { datasetId: "dataset-tp-calibration", method: "isotonic", reliabilityMetric: "brier",
+    reliabilityValue: 0.18, labelMaturedThrough: data.predictionOriginTime };
+  data.turningPointCalibratedProbability = output;
+  return output;
+}
+
+function bindTurningPoints<T extends RecordedForecast>(data: T, index: number | null = 0.2): T {
+  data.turningPointIndex = turningPoint(data, "heuristic_index", index, index === null ? "insufficient_history_for_change" : null);
+  data.turningPointCalibratedProbability = turningPoint(data, "calibrated_probability", null, "no_calibrated_turning_point_model");
+  return data;
+}
+
 // Isolated wire fixture for consumer controls. No model was run or approved.
 function forecast(): RecordedForecast {
-  return {
+  return bindTurningPoints({
     alertId: "alert-owned", forecastOutputId: "forecast-owned", predictionRunId: "run-owned",
     forecastVersion: 3, targetMetric: "revenue",
     bands: HORIZONS.map(weeks => ({
@@ -21,7 +69,7 @@ function forecast(): RecordedForecast {
       p10: weeks * 10, p50: weeks * 10 + 5, p90: weeks * 10 + 10,
     })),
     actualRevenue: 0, siteScoreBaselineP50: 100, siteScoreGapRatio: -1,
-    trajectoryClass: "declining", turningPointProbability: 0.2,
+    trajectoryClass: "declining",
     predictionOriginTime: "2026-10-15T00:00:00+00:00", scoredAt: "2026-10-15T00:01:00+00:00",
     featureVersion: "features-owned", sourceSnapshotIds: ["pos-owned"],
     dataQualityScore: null, dataStalenessDays: null,
@@ -33,7 +81,7 @@ function forecast(): RecordedForecast {
       model_approved_by: null, model_approved_at: null, binding_resolved_at: "2026-10-15T00:00:00+00:00",
     },
     policy: { id: "policy-owned", version: "policy-v1", versionId: "policy-tenant-version" },
-  };
+  } as unknown as RecordedForecast);
 }
 
 function envelope() {
@@ -77,6 +125,10 @@ describe("Store Ops actual Forecast consumer", () => {
     expect(within(table).getByText("45")).toBeVisible();
     expect(screen.getByText(/實際營收：0；SiteScore P50 基準：100/)).toBeVisible();
     expect(screen.getByText(/資料品質：未提供；來源距預測日：未提供/)).toBeVisible();
+    const turning = screen.getByTestId("forecast-turning-point");
+    expect(turning).toHaveTextContent("轉折啟發式指標：0.2（未校準啟發式指標，不是機率）");
+    expect(turning).toHaveTextContent("轉折校準機率：未提供（未校準；no_calibrated_turning_point_model）");
+    expect(turning).not.toHaveTextContent("20%");
     expect(screen.getByRole("img", { name: /四個預測週期/ })).toBeVisible();
     fireEvent.click(screen.getByText("版本與來源"));
     expect(screen.getByText("run-owned")).toBeVisible();
@@ -106,6 +158,44 @@ describe("Store Ops actual Forecast consumer", () => {
     ["missing model identity", value => { value.forecast.data.modelBinding!.model_id = ""; }],
     ["missing artifact evidence", value => { value.forecast.data.modelBinding!.artifact_sha256 = "invalid"; }],
     ["missing source", value => { value.forecast.data.sourceSnapshotIds = []; }],
+    ["uncalibrated turning point published as a probability", value => {
+      const probability = value.forecast.data.turningPointCalibratedProbability;
+      probability.value = 0.4; probability.unobservedReason = null;
+    }],
+    ["heuristic turning point index claiming calibration", value => {
+      value.forecast.data.turningPointIndex.calibrationStatus = "calibrated";
+    }],
+    ["unobserved turning point index filled with zero", value => {
+      const index = value.forecast.data.turningPointIndex;
+      index.value = 0; index.unobservedReason = "insufficient_history_for_change";
+    }],
+    ["turning point index without value or reason", value => {
+      value.forecast.data.turningPointIndex.value = null;
+    }],
+    ["turning point bound to another run", value => {
+      value.forecast.data.turningPointIndex.binding.predictionRunId = "run-other";
+    }],
+    ["turning point bound to another model version", value => {
+      value.forecast.data.turningPointCalibratedProbability.binding.modelVersion = "model-other";
+      value.forecast.data.turningPointIndex.binding.modelVersion = "model-other";
+    }],
+    ["turning point outputs bound to different datasets", value => {
+      value.forecast.data.turningPointCalibratedProbability.binding.inputDatasetFingerprint = "forecast-input-dataset-other";
+    }],
+    ["turning point as_of from another time", value => {
+      value.forecast.data.turningPointIndex.asOf = "2026-10-14T00:00:00+00:00";
+    }],
+    ["calibrated turning point named without calibration evidence", value => {
+      calibrateTurningPoint(value.forecast.data).calibrationEvidence = null;
+    }],
+    ["calibrated turning point whose labels had not matured by the origin", value => {
+      const data = value.forecast.data;
+      calibrateTurningPoint(data).calibrationEvidence!.labelMaturedThrough =
+        new Date(Date.parse(data.predictionOriginTime) + 1000).toISOString();
+    }],
+    ["calibrated turning point without a matured-label denominator", value => {
+      calibrateTurningPoint(value.forecast.data).denominator.value = null;
+    }],
   ];
   it.each(malformed)("rejects %s without synthesizing another horizon or source", (_name, mutate) => {
     const value = envelope(); mutate(value);
@@ -169,7 +259,7 @@ describe("Store Ops actual Forecast consumer", () => {
     vi.spyOn(stale, "json").mockReturnValue(pending.promise);
     const newer = envelope(); newer.issue.id = "ISS-FC-alert-new"; newer.issue.sourceRef.id = "alert-new";
     newer.forecast.issueId = newer.issue.id; newer.forecast.data.alertId = "alert-new";
-    newer.forecast.data.predictionRunId = "run-new";
+    newer.forecast.data.predictionRunId = "run-new"; bindTurningPoints(newer.forecast.data);
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(stale).mockResolvedValue(reply(newer));
     vi.stubGlobal("fetch", fetcher); const owner = ownerLease();
     const view = render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
@@ -194,6 +284,7 @@ describe("Store Ops actual Forecast consumer", () => {
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /匯出目前顯示/ })).not.toBeInTheDocument();
     const current = envelope(); current.forecast.data.predictionRunId = "run-current-owner";
+    bindTurningPoints(current.forecast.data);
     await act(async () => { next.resolve(reply(current)); });
     await screen.findByRole("table"); fireEvent.click(screen.getByText("版本與來源"));
     expect(screen.getByText("run-current-owner")).toBeVisible();
@@ -231,6 +322,37 @@ describe("Store Ops actual Forecast consumer", () => {
     expect(rows[1]).toContain('"\'@untrusted-source"');
     expect(csv).not.toContain("artifact_uri");
     expect(csv).not.toContain("daily");
+  });
+
+  it("keeps an unobserved turning point index null with its reason in view and CSV", async () => {
+    const value = envelope(); bindTurningPoints(value.forecast.data, null);
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    if (parsed.state !== "ready") throw new Error("Expected unobserved turning point to parse");
+    expect(parsed.forecast.turningPointIndex.value).toBeNull();
+    const cells = visibleForecastCsv(parsed.forecast, STORE).replace(/^\uFEFF/, "").trimEnd().split("\r\n")
+      .map(line => line.slice(1, -1).split('","'));
+    const row = Object.fromEntries(cells[0].map((key, index) => [key, cells[1][index]]));
+    expect(cells[0]).not.toContain("turning_point_probability");
+    expect(row.turning_point_heuristic_index).toBe("");
+    expect(row.turning_point_heuristic_index_calibration_status).toBe("uncalibrated");
+    expect(row.turning_point_heuristic_index_unobserved_reason).toBe("insufficient_history_for_change");
+    expect(row.turning_point_calibrated_probability).toBe("");
+    expect(row.turning_point_calibration_status).toBe("uncalibrated");
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    expect(await screen.findByTestId("forecast-turning-point")).toHaveTextContent(
+      "轉折啟發式指標：未觀測（insufficient_history_for_change）");
+  });
+
+  it("labels a calibrated turning point as a probability only with matured evidence", async () => {
+    const value = envelope(); calibrateTurningPoint(value.forecast.data);
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    const turning = await screen.findByTestId("forecast-turning-point");
+    expect(turning).toHaveTextContent("轉折校準機率：30%（已校準機率）");
+    expect(turning).toHaveTextContent("轉折啟發式指標：0.2（未校準啟發式指標，不是機率）");
   });
 
   it("nullable baseline stays unavailable and never becomes a fabricated zero", () => {
@@ -571,6 +693,7 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
       dataProvenance: "SIMULATED",
       sourceEventIds: [`sim-${metric}-1`],
     };
+    bindTurningPoints(data, null);
     data.dimension = {
       key: metric, lightDimension: light, label, unit,
       metricKind: metric === "unit_cost" ? "deviation" : "ratio", metricValueUnit: "ratio",
@@ -707,6 +830,7 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     data.valueKind = "observed_window";
     data.observationWindow = { window: "rolling_24h", start: "2026-10-13T05:00:00+00:00", end: "2026-10-14T05:00:00+00:00" };
     data.bands = [];
+    bindTurningPoints(data, null);
     const valid = { ...envelope(), forecast: { ...envelope().forecast, data: { ...data } } };
     expect(parseCurrentForecast(valid, ISSUE, STORE).state).toBe("ready");
     patch(data);
@@ -748,6 +872,7 @@ describe("W28 observed window raw source events (detail view and CSV share one r
     data.observationWindow = { window: "rolling_24h", start: "2026-10-13T05:00:00+00:00", end: "2026-10-14T05:00:00+00:00" };
     data.bands = [];
     data.calculationDetails = details;
+    bindTurningPoints(data, null);
     return { ...envelope(), forecast: { ...envelope().forecast, data } };
   }
   const recordedDetails = {

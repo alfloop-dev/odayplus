@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +14,16 @@ from modules.forecastops import (
     InMemoryForecastOpsRepository,
     StoreDayObservation,
     default_forecast_alert_policy,
+)
+from modules.forecastops.domain.forecasting import (
+    TURNING_POINT_CALIBRATED,
+    TURNING_POINT_HEURISTIC_INDEX,
+    TURNING_POINT_INSUFFICIENT_HISTORY,
+    TURNING_POINT_NO_CALIBRATED_MODEL,
+    TURNING_POINT_UNCALIBRATED,
+    ForecastOpsError,
+    ForecastOutputBinding,
+    build_turning_point_outputs,
 )
 from shared.governance import InMemoryDecisionPolicyRepository
 from tests.integration._authz import FORECASTOPS_HEADERS
@@ -360,3 +371,161 @@ def test_feedback_alert_store_binding_precedes_any_state_change() -> None:
     assert "store_id" in response.json()["detail"]
     assert repo.get_alert(TENANT_ID, alert.alert_id) == alert
     assert repo.list_feedbacks(TENANT_ID) == []
+
+
+def test_turning_point_zero_and_unobserved_stay_distinct_through_canonical_and_api() -> None:
+    """W31: a flat history measures a heuristic index of 0; one day measures nothing.
+
+    The unobserved case is ``None`` with a reason in the domain output, the
+    canonical record and both API reads; it is never filled with ``0``.
+    """
+
+    repository = InMemoryForecastOpsRepository()
+    service = ForecastOpsService(repository=repository, policy_repository=_policy_repository())
+    flat = tuple(
+        StoreDayObservation(
+            store_id="store-tp-flat",
+            business_date=date(2026, 5, 25 + d),
+            actual_revenue=60_000.0,
+            site_score_baseline_p50=100_000.0,
+        )
+        for d in range(7)
+    )
+    single = (
+        StoreDayObservation(
+            store_id="store-tp-single",
+            business_date=date(2026, 5, 31),
+            actual_revenue=60_000.0,
+            site_score_baseline_p50=100_000.0,
+        ),
+    )
+    result = service.forecast(
+        [
+            ForecastInput(
+                tenant_id=TENANT_ID,
+                store_id=store_id,
+                observations=observations,
+                prediction_origin_time=PREDICTION_TIME,
+            )
+            for store_id, observations in (("store-tp-flat", flat), ("store-tp-single", single))
+        ],
+        scored_at=PREDICTION_TIME,
+    )
+    by_store = {forecast.store_id: forecast for forecast in result.forecasts}
+
+    measured = by_store["store-tp-flat"].turning_point_index
+    assert measured.value == 0.0
+    assert measured.unobserved_reason is None
+    assert measured.denominator["observation_count"] == 7
+    unobserved = by_store["store-tp-single"].turning_point_index
+    assert unobserved.value is None
+    assert unobserved.unobserved_reason == TURNING_POINT_INSUFFICIENT_HISTORY
+    for forecast in result.forecasts:
+        assert forecast.turning_point_index.calibration_status == TURNING_POINT_UNCALIBRATED
+        assert forecast.turning_point_calibrated_probability.value is None
+        assert (
+            forecast.turning_point_calibrated_probability.unobserved_reason
+            == TURNING_POINT_NO_CALIBRATED_MODEL
+        )
+
+    flat_id = by_store["store-tp-flat"].forecast_output_id
+    single_id = by_store["store-tp-single"].forecast_output_id
+    assert repository.get_canonical_forecast(TENANT_ID, flat_id).turning_point_heuristic_index == 0.0
+    canonical_single = repository.get_canonical_forecast(TENANT_ID, single_id)
+    assert canonical_single.turning_point_heuristic_index is None
+    assert canonical_single.turning_point_calibrated_probability is None
+    assert canonical_single.turning_point_calibration_status == TURNING_POINT_UNCALIBRATED
+
+    client = TestClient(_app(repository), headers=FORECASTOPS_HEADERS)
+    single_body = client.get(f"/forecastops/forecast-outputs/{single_id}").json()
+    assert "turning_point_probability" not in single_body
+    assert single_body["turning_point_heuristic_index"] is None
+    assert single_body["turning_point_heuristic_index_calibration_status"] == "uncalibrated"
+    assert single_body["turning_point_calibrated_probability"] is None
+    assert single_body["turning_point_calibration_status"] == "uncalibrated"
+    flat_body = client.get(f"/forecastops/forecast-outputs/{flat_id}").json()
+    assert flat_body["turning_point_heuristic_index"] == 0.0
+
+    items = {
+        item["store_id"]: item for item in client.get("/forecastops/forecasts").json()["items"]
+    }
+    listed = items["store-tp-single"]
+    assert "turning_point_probability" not in listed
+    assert listed["turning_point_index"]["value"] is None
+    assert listed["turning_point_index"]["unobserved_reason"] == TURNING_POINT_INSUFFICIENT_HISTORY
+    assert listed["turning_point_index"]["forecast_output_binding"] == listed["output_binding"]
+    assert items["store-tp-flat"]["turning_point_index"]["value"] == 0.0
+
+
+def _turning_point_binding() -> ForecastOutputBinding:
+    return ForecastOutputBinding.for_output(
+        forecast_output_id="forecast-output-tp",
+        prediction_run_id="run-tp",
+        target_metric="revenue",
+        horizon_days=28,
+        engine_name="baseline",
+        model_name="trailing_average",
+        model_version="forecastops-baseline-v1",
+        feature_version="v1",
+        model_metadata={},
+        source_snapshot_ids=("pos-tp",),
+        prediction_origin_time=PREDICTION_TIME,
+    )
+
+
+def test_uncalibrated_turning_point_output_is_never_labelled_a_probability() -> None:
+    """W31: only a calibrated output with calibration evidence may carry a probability."""
+
+    index, probability = build_turning_point_outputs(_turning_point_binding())
+    # An uncalibrated output cannot be published as a probability.
+    with pytest.raises(ForecastOpsError, match="cannot be published as a probability"):
+        replace(probability, value=0.3, unobserved_reason=None)
+    # A heuristic index can never claim calibration.
+    with pytest.raises(ForecastOpsError, match="cannot be calibrated"):
+        replace(index, calibration_status=TURNING_POINT_CALIBRATED)
+    # Claiming calibration without evidence and a matured-label denominator fails.
+    with pytest.raises(ForecastOpsError, match="requires calibration evidence"):
+        replace(
+            probability,
+            value=0.3,
+            unobserved_reason=None,
+            calibration_status=TURNING_POINT_CALIBRATED,
+        )
+    # Unobserved is ``None`` with a reason: a zero with a reason, or no value
+    # without a reason, is rejected.
+    with pytest.raises(ForecastOpsError, match="value or an unobserved_reason"):
+        replace(probability, value=0.0)
+    with pytest.raises(ForecastOpsError, match="value or an unobserved_reason"):
+        replace(index, value=None, unobserved_reason=None)
+
+    calibrated = replace(
+        probability,
+        value=0.3,
+        unobserved_reason=None,
+        calibration_status=TURNING_POINT_CALIBRATED,
+        denominator={"kind": "matured_label_sample_count", "value": 240},
+        calibration_evidence={
+            "calibration_dataset_id": "dataset-tp-calibration",
+            "calibration_method": "isotonic",
+            "reliability_metric": "brier",
+            "reliability_value": 0.18,
+            "label_matured_through": "2026-05-01T00:00:00+00:00",
+        },
+    )
+    assert calibrated.to_dict()["calibration_status"] == TURNING_POINT_CALIBRATED
+    # Labels whose maturity window is still open at the origin (or whose
+    # maturity time is not a recorded aware time) calibrate nothing.
+    for matured_through in (
+        (PREDICTION_TIME + timedelta(seconds=1)).isoformat(),
+        "2026-05-01T00:00:00",
+        "not-a-time",
+    ):
+        with pytest.raises(ForecastOpsError, match="maturity window closed"):
+            replace(
+                calibrated,
+                calibration_evidence={
+                    **calibrated.calibration_evidence,
+                    "label_matured_through": matured_through,
+                },
+            )
+    assert index.to_dict()["output_kind"] == TURNING_POINT_HEURISTIC_INDEX
