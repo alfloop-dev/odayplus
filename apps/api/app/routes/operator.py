@@ -963,6 +963,11 @@ def create_operator_router(
                 "decide_intake",
                 "retry_intake",
                 "promote_intake",
+                "adopt_geocode",
+                # The search's own HTTP lookup runs between proxy calls, outside
+                # the tenant lock; only these short writes are transactional.
+                "record_geocode_search",
+                "record_geocode_search_rejection",
             },
         )
         from modules.listing.application.candidate_score_context import CandidateScoreContextReader

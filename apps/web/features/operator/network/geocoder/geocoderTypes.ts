@@ -111,6 +111,11 @@ export type GeocodeProvenanceRecord = {
   adoptedAt: string;
   adoptedBy: string;
   actorRoleId: string;
+  /** Admin levels the provider stated, and the server's comparison of them with
+   * the searched address. Absent on receipts saved before the check existed. */
+  adminCity?: string;
+  adminDistrict?: string;
+  adminCheck?: "matched" | "mismatch" | "unverified";
   flags: GeocodeQualityFlag[];
   requirement: ReviewRequirement;
   reviewReason: string | null;

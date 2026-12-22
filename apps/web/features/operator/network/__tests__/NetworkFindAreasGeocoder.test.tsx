@@ -658,6 +658,7 @@ describe("Find Areas geocoder wiring (W11 / UX-SCR-EXP-001)", () => {
         empty: compareSet.length === 0,
       },
       compareSet,
+      commandPermissions: { execute: true },
     });
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -706,6 +707,60 @@ describe("Find Areas geocoder wiring (W11 / UX-SCR-EXP-001)", () => {
       expect(table).toHaveTextContent("CS-1002");
     });
     expect(comparePosts).toHaveLength(1);
+  });
+
+  it.each([
+    { account: "Role.EXECUTIVE, no sitescore EXECUTE", commandPermissions: { execute: false }, posts: 0 },
+    { account: "unverified permission", commandPermissions: undefined, posts: 0 },
+    { account: "sitescore EXECUTE", commandPermissions: { execute: true }, posts: 1 },
+  ])("applies a Compare deep link only for an account that may execute: $account", async ({ commandPermissions, posts }) => {
+    // The same console persona for all three: a persona is not a grant.
+    navigation.search = "ws=network&tab=compare&site_ids=CS-1001,CS-1002";
+    let compareSet = ["CS-1004"];
+    const comparePosts: string[][] = [];
+    const scoring = () => ({
+      source: "api",
+      candidates: ["CS-1001", "CS-1002", "CS-1004"].map((id) => ({
+        id, listingId: `L-${id}`, heatZoneId: "HZ-01", title: id, zoneLabel: "Area", address: id,
+        modelVersion: "", datasetSnapshotId: "", stage: "scored", scored: true, score: 80, recommendation: "GO",
+        inCompare: compareSet.includes(id),
+        gate: { state: "ready", passed: true, missing: [], otherMissing: [], checks: [], okCount: 1, totalCount: 1, blockNote: "" },
+      })),
+      scorecards: [],
+      compare: {
+        columns: compareSet.map((id, index) => ({
+          id, title: id, priority: `P${index + 1}`, recommendation: "GO", score: 80, isBest: index === 0,
+        })),
+        metrics: [],
+        recommendation: null,
+        empty: false,
+      },
+      compareSet,
+      commandPermissions,
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/operator/network-scoring/compare")) {
+        compareSet = JSON.parse(String(init?.body)).candidateIds;
+        comparePosts.push(compareSet);
+        return Response.json({ compareSet });
+      }
+      if (url.includes("/api/v1/operator/network-scoring")) return Response.json(scoring());
+      return Response.json({}, { status: 404 });
+    });
+    renderFindAreas("expansion-manager", fetchMock as unknown as typeof fetch);
+
+    const shown = posts ? "CS-1001" : "CS-1004";
+    await waitFor(() => expect(screen.getByTestId("network-compare-table")).toHaveTextContent(shown));
+    if (posts) {
+      expect(screen.queryByTestId("network-compare-read-only")).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByTestId("network-compare-read-only")).toHaveTextContent("CS-1001、CS-1002");
+    }
+    expect(comparePosts).toHaveLength(posts);
+    // The link's context survives: nothing navigated away from it.
+    expect(navigation.search).toContain("site_ids=CS-1001,CS-1002");
+    expect(navigation.push).not.toHaveBeenCalled();
   });
 
   it("switches views from the lens rail so the map stays flush with both side rails", () => {

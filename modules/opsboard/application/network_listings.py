@@ -34,8 +34,10 @@ import copy
 import hashlib
 import json
 import math
+import re
+import unicodedata
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -277,6 +279,7 @@ _GEOCODE_ADOPT_ROLES = frozenset({
     "executive",
     "data_owner",
 })
+_GEOCODE_ADDRESS_PREFIX_RE = re.compile(r"^(?:\d{3,6}|台灣|中華民國|[\s,])+")
 _GEOCODE_LOW_CONFIDENCE_THRESHOLD = 0.7
 _GEOCODE_MIN_QUERY_LENGTH = 4
 _GEOCODE_MIN_REVIEW_REASON_LENGTH = 10
@@ -286,6 +289,39 @@ def _normalize_geocode_address(raw: str) -> str:
     from modules.external_data.geo.pipeline import normalize_address
 
     return normalize_address(raw or "").normalized_address
+
+
+def _geocode_admin_levels(row: Mapping[str, Any]) -> tuple[str, str]:
+    """City and district the provider itself stated for one result.
+
+    Falls back to the provider's own formatted address, never to the address
+    that was searched: that would make an unstated level look like a match.
+    """
+    from modules.external_data.geo.pipeline import normalize_address
+
+    def text(*names: str) -> str:
+        value = next((row[n] for n in names if isinstance(row.get(n), str) and row[n].strip()), "")
+        return unicodedata.normalize("NFKC", value).replace("臺", "台").strip()
+
+    # Postal code and country are not part of the city name.
+    stated = normalize_address(_GEOCODE_ADDRESS_PREFIX_RE.sub("", text("formatted_address")))
+    return text("city", "admin_city") or stated.city, text("district", "admin_district") or stated.district
+
+
+def _geocode_admin_check(address: str, city: str, district: str) -> str:
+    """Compare admin levels by the ingestion pipeline's own rule.
+
+    ``unverified`` means no level could be compared. As in the pipeline that is
+    not a mismatch, but it is recorded instead of being reported as a match.
+    """
+    from modules.external_data.geo.pipeline import GeocodeCandidate, GeoPipeline, normalize_address
+
+    searched = normalize_address(address)
+    result = GeocodeCandidate(0.0, 0.0, "", 0.0, "", admin_city=city, admin_district=district)
+    if not GeoPipeline._admin_matches(searched, result):
+        return "mismatch"
+    compared = (searched.city and city) or (searched.district and district)
+    return "matched" if compared else "unverified"
 
 
 def _geocode_result_key(
@@ -1512,15 +1548,7 @@ class NetworkListingService:
                     return str(row.get("id") or kind)
         return None
 
-    def search_geocode(
-        self,
-        *,
-        address: str,
-        actor_role_id: str,
-        actor_name: str | None,
-        correlation_id: str | None,
-        geocode_provider: Callable[[str, str], dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
+    def _geocode_search_actor(self, actor_role_id: str, actor_name: str | None) -> str:
         if actor_role_id not in _GEOCODE_SEARCH_ROLES:
             raise PermissionError(f"role {actor_role_id!r} is not allowed to search addresses")
         if not isinstance(actor_name, str) or not actor_name.strip():
@@ -1531,36 +1559,60 @@ class NetworkListingService:
                 uuid.UUID(self._tenant_id or "")
             except ValueError as exc:
                 raise NetworkListingPolicyError("CANONICAL_ACTOR_TENANT_REQUIRED") from exc
+        return actor_name
 
+    def admit_geocode_search(
+        self, *, address: str, actor_role_id: str, actor_name: str | None
+    ) -> dict[str, Any]:
+        """Decide, without writing, whether this address may buy a lookup."""
+        self._geocode_search_actor(actor_role_id, actor_name)
         trimmed = (address or "").strip()
         if len(trimmed) < _GEOCODE_MIN_QUERY_LENGTH:
             raise NetworkListingPolicyError(
                 f"GEOCODE_QUERY_INVALID: address must be at least {_GEOCODE_MIN_QUERY_LENGTH} characters"
             )
-
         # #1418: a billable lookup is only for an address the tenant has not
         # already saved. Decide that from canonical state, never from a change
         # kind or previous address the caller sends.
-        normalized = _normalize_geocode_address(trimmed)
-        saved_record_id = self._saved_geocoded_address_record(normalized)
-        if saved_record_id is not None:
-            raise NetworkListingPolicyError(
-                "GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS: address is unchanged after "
-                f"normalization; {saved_record_id} already saves its coordinates (#1418)"
-            )
+        return {
+            "address": trimmed,
+            "savedRecordId": self._saved_geocoded_address_record(_normalize_geocode_address(trimmed)),
+        }
 
-        if geocode_provider is None:
-            raise NetworkListingGeocodeUnavailable(
-                "ODP-GEOCODER-UNCONFIGURED: no approved geocode provider is configured"
-            )
+    @_atomic_intake_submission
+    def record_geocode_search_rejection(
+        self,
+        *,
+        address: str,
+        reason: str,
+        actor_role_id: str,
+        actor_name: str | None,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Record a search that was refused or failed and so issued nothing."""
+        return self._audit(
+            action="geocode.search_rejected",
+            target_id=correlation_id,
+            actor_role_id=actor_role_id,
+            actor_name=self._geocode_search_actor(actor_role_id, actor_name),
+            correlation_id=correlation_id,
+            metadata={"addressRaw": address, "reason": reason, "tenantId": self._tenant_id},
+        )
 
-        corr_id = (correlation_id or "").strip() or f"corr-geocode-{uuid.uuid4().hex[:12]}"
-        raw_payload = geocode_provider(trimmed, corr_id)
-        if not isinstance(raw_payload, dict):
-            raise NetworkListingGeocodeUnavailable(
-                "ODP-GEOCODER-MALFORMED: provider returned an invalid payload"
-            )
-
+    @_atomic_intake_submission
+    def record_geocode_search(
+        self,
+        *,
+        address: str,
+        raw_payload: dict[str, Any],
+        actor_role_id: str,
+        actor_name: str | None,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Issue the admissible rows of one completed lookup and audit it."""
+        actor_name = self._geocode_search_actor(actor_role_id, actor_name)
+        trimmed = address
+        corr_id = correlation_id
         raw_rows: list[Any]
         if isinstance(raw_payload.get("results"), list):
             raw_rows = raw_payload["results"]
@@ -1605,6 +1657,9 @@ class NetworkListingService:
                 row.get("provider_request_id") or row.get("request_id") or fallback_request_id
             ).strip()
             row_copy["observed_at"] = str(row.get("observed_at") or fallback_observed_at).strip()
+            # The console assesses the same admin levels adoption will check.
+            admin_city, admin_district = _geocode_admin_levels(row)
+            row_copy["admin_city"], row_copy["admin_district"] = admin_city, admin_district
             valid_rows.append(row_copy)
             # Adoption only accepts results this service issued, and reads their
             # quality facts from here instead of trusting the browser's copy.
@@ -1630,6 +1685,9 @@ class NetworkListingService:
                         else None
                     ),
                     "observedAt": row_copy["observed_at"],
+                    "adminCity": admin_city,
+                    "adminDistrict": admin_district,
+                    "formattedAddress": str(row.get("formatted_address") or "").strip(),
                     "searchCorrelationId": corr_id,
                 },
                 actor_subject_id=actor_name,
@@ -1819,7 +1877,15 @@ class NetworkListingService:
         if not precision:
             raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: geocode precision is required")
 
-        from modules.external_data.geo.pipeline import coordinates_in_market
+        from modules.external_data.geo.pipeline import coordinates_in_market, normalize_address
+
+        # Results issued before admin levels were kept have none to compare.
+        admin_city = str(issued.get("adminCity") or "")
+        admin_district = str(issued.get("adminDistrict") or "")
+        admin_check = _geocode_admin_check(trimmed_address, admin_city, admin_district)
+        if admin_check == "mismatch" and "admin_mismatch" not in norm_flags:
+            norm_flags = [*norm_flags, "admin_mismatch"]
+        searched_admin = normalize_address(trimmed_address)
 
         needs_review = (
             action == "low_confidence_override"
@@ -1841,7 +1907,8 @@ class NetworkListingService:
             self._load_candidates()
 
         visible_tenant = self._tenant_id or "tenant-a"
-        formatted_address = str(selected.get("formattedAddress") or trimmed_address).strip()
+        # The provider's own text from the issued result, not the browser's copy.
+        formatted_address = str(issued.get("formattedAddress") or trimmed_address).strip()
         observed_at = issued["observedAt"]
         h3_res_9 = _derive_h3_res_9(latitude, longitude, selected.get("h3Index"))
         manual_override = action == "low_confidence_override" or needs_review
@@ -1886,8 +1953,8 @@ class NetworkListingService:
                 address_id=address_id,
                 raw_address=trimmed_address,
                 normalized_address=normalized_addr,
-                city=getattr(prev_addr, "city", "") if prev_addr else "",
-                district=getattr(prev_addr, "district", "") if prev_addr else "",
+                city=admin_city or searched_admin.city,
+                district=admin_district or searched_admin.district,
                 village=getattr(prev_addr, "village", "") if prev_addr else "",
                 road=getattr(prev_addr, "road", "") if prev_addr else "",
                 latitude=latitude,
@@ -1915,6 +1982,9 @@ class NetworkListingService:
                 "action": action,
                 "addressRaw": trimmed_address,
                 "formattedAddress": formatted_address,
+                "adminCity": admin_city,
+                "adminDistrict": admin_district,
+                "adminCheck": admin_check,
                 "provider": provider,
                 "providerRequestId": provider_request_id,
                 "precision": precision,
@@ -1985,6 +2055,8 @@ class NetworkListingService:
                 address_id=address_id,
                 raw_address=trimmed_address,
                 normalized_address=normalized_addr,
+                city=admin_city or searched_admin.city,
+                district=admin_district or searched_admin.district,
                 latitude=latitude,
                 longitude=longitude,
                 geocode_precision=precision,
@@ -2024,6 +2096,9 @@ class NetworkListingService:
                 "action": action,
                 "addressRaw": trimmed_address,
                 "formattedAddress": formatted_address,
+                "adminCity": admin_city,
+                "adminDistrict": admin_district,
+                "adminCheck": admin_check,
                 "provider": provider,
                 "providerRequestId": provider_request_id,
                 "precision": precision,
@@ -3820,6 +3895,56 @@ class NetworkListingService:
                 "summary": "Reasoned review is available after scoring gate." if candidate_created else "No candidate review packet yet.",
             },
         ]
+
+
+def search_geocode(
+    service: Any,
+    *,
+    address: str,
+    actor_role_id: str,
+    actor_name: str | None,
+    correlation_id: str | None,
+    geocode_provider: Callable[[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Admit, look up, then record one address search.
+
+    ``service`` is a ``NetworkListingService`` or the tenant proxy of the live
+    resolver. The proxy locks the tenant for each method call, so the billable
+    HTTP lookup sits between two calls: no tenant lock or database transaction
+    is held while the provider answers.
+    """
+    actor = {"actor_role_id": actor_role_id, "actor_name": actor_name}
+    admitted = service.admit_geocode_search(address=address, **actor)
+    trimmed = admitted["address"]
+    corr_id = (correlation_id or "").strip() or f"corr-geocode-{uuid.uuid4().hex[:12]}"
+
+    def reject(error: RuntimeError) -> RuntimeError:
+        service.record_geocode_search_rejection(
+            address=trimmed, reason=str(error), correlation_id=corr_id, **actor
+        )
+        return error
+
+    if admitted["savedRecordId"] is not None:
+        raise reject(NetworkListingPolicyError(
+            "GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS: address is unchanged after "
+            f"normalization; {admitted['savedRecordId']} already saves its coordinates (#1418)"
+        ))
+    if geocode_provider is None:
+        raise reject(NetworkListingGeocodeUnavailable(
+            "ODP-GEOCODER-UNCONFIGURED: no approved geocode provider is configured"
+        ))
+    try:
+        raw_payload = geocode_provider(trimmed, corr_id)
+    except NetworkListingGeocodeUnavailable as exc:
+        reject(exc)
+        raise
+    if not isinstance(raw_payload, dict):
+        raise reject(NetworkListingGeocodeUnavailable(
+            "ODP-GEOCODER-MALFORMED: provider returned an invalid payload"
+        ))
+    return service.record_geocode_search(
+        address=trimmed, raw_payload=raw_payload, correlation_id=corr_id, **actor
+    )
 
 
 __all__ = [

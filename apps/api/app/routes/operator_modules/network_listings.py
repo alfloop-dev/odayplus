@@ -43,6 +43,9 @@ from modules.opsboard.application.network_listings import (
     NetworkListingService,
     NetworkListingVersionUnavailable,
 )
+from modules.opsboard.application.network_listings import (
+    search_geocode as run_geocode_search,
+)
 from modules.opsboard.application.network_read_scope import (
     project_intake_record,
     project_listing_snapshot,
@@ -241,7 +244,7 @@ def approved_geocode_provider(
             correlation_id=correlation_id,
         )
         try:
-            candidate, _payload = provider.lookup_with_payload(normalize_address(address))
+            candidate, payload = provider.lookup_with_payload(normalize_address(address))
         except adapter.config_error as exc:
             raise NetworkListingGeocodeUnavailable(unconfigured) from exc
         except adapter.provider_error as exc:
@@ -252,6 +255,10 @@ def approved_geocode_provider(
         rows: list[dict[str, Any]] = []
         if candidate is not None and "malformed_provider_response" not in candidate.quality_flags:
             observed = candidate.provider_observed_at
+            # The candidate fills an unstated admin level from the searched
+            # address; read what the provider actually said instead.
+            nested = payload.get("result")
+            stated = nested if isinstance(nested, Mapping) else payload
             rows.append({
                 "latitude": candidate.latitude,
                 "longitude": candidate.longitude,
@@ -260,6 +267,9 @@ def approved_geocode_provider(
                 "provider_id": candidate.provider,
                 "provider_request_id": candidate.provider_request_id,
                 "observed_at": observed.isoformat() if observed is not None else None,
+                "admin_city": stated.get("city") or stated.get("admin_city"),
+                "admin_district": stated.get("district") or stated.get("admin_district"),
+                "formatted_address": stated.get("formatted_address"),
             })
         return {"results": rows, "upstream": GEO_PROVIDER_ID}
 
@@ -1210,7 +1220,8 @@ def create_network_listings_sub_router(
                     )
                 else:
                     raise
-            return active_service(request).search_geocode(
+            return run_geocode_search(
+                active_service(request),
                 address=body.address,
                 actor_role_id=actor_role_id,
                 actor_name=actor_name,

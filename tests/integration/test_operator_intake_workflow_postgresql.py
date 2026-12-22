@@ -781,3 +781,45 @@ def test_stale_worker_cannot_publish_after_job_fence_changes(bridge_database, mo
         assert detail["stage"] == "SUBMITTED" and detail["lastObservedAt"] is None
     finally:
         bundle.engine.close()
+
+
+def test_geocode_search_and_adoption_persist_through_the_live_listing_resolver(
+    bridge_database, monkeypatch,
+):
+    from apps.api.app.routes.operator_modules import network_listings as network_routes
+
+    address = "新北市新莊區興德路100號"
+    row = {
+        "latitude": 25.036, "longitude": 121.45, "confidence": 0.96, "precision": "rooftop",
+        "provider_id": "geocode.primary_api", "provider_request_id": "synthetic-geocode-1",
+        "admin_city": "新北市", "admin_district": "新莊區",
+    }
+    monkeypatch.setattr(
+        network_routes, "approved_geocode_provider", lambda: lambda *_: {"results": [row]},
+    )
+    bundle = _bundle(bridge_database, monkeypatch)
+    try:
+        client = _client(bundle)
+        searched = client.post(f"{BASE}/geocode/search", json={"address": address},
+                               headers=_headers(key="synthetic-geocode-search"))
+        assert searched.status_code == 200, searched.text
+        adopted = client.post(f"{BASE}/geocode/adopt", json={
+            "action": "candidate_selected", "addressRaw": address, "heatZoneId": "HZ-SYNTHETIC",
+            "riskSummary": "audited", "selected": {
+                "latitude": row["latitude"], "longitude": row["longitude"],
+                "precision": row["precision"], "provider": row["provider_id"],
+                "providerRequestId": row["provider_request_id"],
+            },
+        }, headers=_headers(key="synthetic-geocode-adopt"))
+        assert adopted.status_code == 200, adopted.text
+        # A second composition on the same database reads only durable state.
+        snapshot = _client(bundle).get(BASE, headers=_headers()).json()
+        assert [event["action"] for event in snapshot["auditEvents"]] == [
+            "geocode.adopt", "geocode.search",
+        ]
+        [saved] = snapshot["candidates"]
+        assert saved["id"] == adopted.json()["candidate"]["id"]
+        assert saved["geocodeProvenance"]["providerRequestId"] == row["provider_request_id"]
+        assert saved["geocodeProvenance"]["adminCheck"] == "matched"
+    finally:
+        bundle.engine.close()

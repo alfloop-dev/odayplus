@@ -18,6 +18,7 @@ from modules.opsboard.application.network_listings import (
     NetworkListingGeocodeUnavailable,
     NetworkListingPolicyError,
     NetworkListingService,
+    search_geocode,
 )
 from shared.auth import Principal, Role, Scope
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
@@ -76,7 +77,8 @@ def _adopt(
 
 def _issue_result(svc: NetworkListingService, selected: dict[str, Any]) -> None:
     """Run the real search so ``selected`` is a result the service issued."""
-    svc.search_geocode(
+    search_geocode(
+        svc,
         address="新北市新莊區興德路100號",
         actor_role_id="expansion_user",
         actor_name=ACTOR_A,
@@ -119,7 +121,8 @@ def test_search_geocode_enforces_1418_billing_guard_and_filters_invalid_rows(tmp
 
     # Unconfigured provider raises 503-equivalent without fabricating coordinates.
     with pytest.raises(NetworkListingGeocodeUnavailable):
-        svc.search_geocode(
+        search_geocode(
+        svc,
             address="新北市新莊區興德路100號",
             actor_role_id="expansion_user",
             actor_name=ACTOR_A,
@@ -128,7 +131,8 @@ def test_search_geocode_enforces_1418_billing_guard_and_filters_invalid_rows(tmp
         )
 
     # Create triggers provider and drops invalid/untrusted rows.
-    res = svc.search_geocode(
+    res = search_geocode(
+        svc,
         address="新北市新莊區興德路100號",
         actor_role_id="expansion_user",
         actor_name=ACTOR_A,
@@ -144,7 +148,8 @@ def test_search_geocode_enforces_1418_billing_guard_and_filters_invalid_rows(tmp
 
     # Unauthorized role denied before calling provider.
     with pytest.raises(PermissionError):
-        svc.search_geocode(
+        search_geocode(
+        svc,
             address="新北市新莊區興德路200號",
             actor_role_id="operations_manager",
             actor_name=ACTOR_A,
@@ -519,7 +524,8 @@ def test_search_billing_guard_compares_canonical_saved_address(tmp_path: Path) -
     # The caller cannot claim a create (or omit the old address) to buy a
     # lookup for an address the tenant already saved.
     with pytest.raises(NetworkListingPolicyError, match="GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS"):
-        svc.search_geocode(
+        search_geocode(
+        svc,
             address="新北市新莊區興德路100號",
             actor_role_id="expansion_user",
             actor_name=ACTOR_A,
@@ -530,14 +536,16 @@ def test_search_billing_guard_compares_canonical_saved_address(tmp_path: Path) -
 
     # A genuinely new address is billable; another tenant's saved address is
     # not this tenant's canonical state.
-    svc.search_geocode(
+    search_geocode(
+        svc,
         address="新北市新莊區興德路200號",
         actor_role_id="expansion_user",
         actor_name=ACTOR_A,
         correlation_id="corr-new",
         geocode_provider=provider,
     )
-    _make_durable_service(db_path, TENANT_B).search_geocode(
+    search_geocode(
+        _make_durable_service(db_path, TENANT_B),
         address="新北市新莊區興德路100號",
         actor_role_id="expansion_user",
         actor_name=ACTOR_B,
@@ -736,3 +744,319 @@ def test_product_geocode_wiring_keeps_the_emgi_consumer_boundary() -> None:
         text = (root / path).read_text(encoding="utf-8")
         for pattern in policy["forbidden_direct_reference_patterns"]:
             assert pattern not in text, f"{path} references {pattern}"
+
+
+# --- Live mount: durable search/adopt through listing_resolver ---
+
+GEOCODE_ADDRESS = "新北市新莊區興德路100號"
+LIVE_BASE = "/api/v1/operator/network-listings"
+
+
+def _provider_row(**changes: Any) -> dict[str, Any]:
+    return {
+        "latitude": 25.036,
+        "longitude": 121.45,
+        "confidence": 0.96,
+        "precision": "rooftop",
+        "provider_id": "geocode.primary_api",
+        "provider_request_id": "req-live-mount",
+        "observed_at": "2026-12-21T00:00:00Z",
+        **changes,
+    }
+
+
+def _live_client(db_path: Path, monkeypatch: pytest.MonkeyPatch, provider: Any) -> TestClient:
+    """The real live router composition and its own ``listing_resolver``."""
+    import apps.api.app.routes.operator_modules.network_listings as network_routes
+    from apps.api.app.routes.operator import create_operator_router
+    from shared.infrastructure.persistence.repositories import DurableDecisionStore
+
+    monkeypatch.setattr(network_routes, "approved_geocode_provider", lambda: provider)
+    store = SqliteDocumentStore(SqliteEngine(db_path))
+    app = FastAPI()
+    app.include_router(
+        create_operator_router(
+            document_store=store,
+            require_live_data=True,
+            allow_test_reset=True,
+            listing_repository_for_tenant=lambda tenant: DurableListingRepository(
+                TenantScopedDocumentStore(store, tenant)
+            ),
+            sitescore_decision_repository_for_tenant=lambda tenant: DurableDecisionStore(
+                TenantScopedDocumentStore(store, tenant)
+            ),
+        ),
+        prefix="/api/v1",
+    )
+    return TestClient(app)
+
+
+def _live_headers(key: str | None = None, *, tenant: str = TENANT_A) -> dict[str, str]:
+    headers = {
+        "x-subject-id": ACTOR_A,
+        "x-roles": "expansion_user,site_reviewer",
+        "x-operator-role": "expansion-manager",
+        "x-tenant-id": tenant,
+        "x-correlation-id": f"corr-{key or 'read'}",
+    }
+    return {**headers, "Idempotency-Key": key} if key else headers
+
+
+def _live_adopt_body(**changes: Any) -> dict[str, Any]:
+    return {
+        "action": "candidate_selected",
+        "addressRaw": GEOCODE_ADDRESS,
+        "heatZoneId": "HZ-01",
+        "selected": _clean_selected(req_id="req-live-mount"),
+        "riskSummary": "audited",
+        **changes,
+    }
+
+
+def _geocode_audits(client: TestClient, *, tenant: str = TENANT_A) -> list[dict[str, Any]]:
+    response = client.get(LIVE_BASE, headers=_live_headers(tenant=tenant))
+    assert response.status_code == 200, response.text
+    return [
+        event for event in response.json()["auditEvents"] if event["action"].startswith("geocode.")
+    ]
+
+
+def test_live_mount_search_and_adopt_audits_survive_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "live-mount.db"
+
+    def provider(_address: str, _corr: str) -> dict[str, Any]:
+        return {"results": [_provider_row()]}
+
+    client = _live_client(db_path, monkeypatch, provider)
+    searched = client.post(
+        f"{LIVE_BASE}/geocode/search",
+        json={"address": GEOCODE_ADDRESS},
+        headers=_live_headers("live-search"),
+    )
+    assert searched.status_code == 200, searched.text
+
+    adopting = _live_client(db_path, monkeypatch, provider)
+    adopted = adopting.post(
+        f"{LIVE_BASE}/geocode/adopt", json=_live_adopt_body(), headers=_live_headers("live-adopt")
+    )
+    assert adopted.status_code == 200, adopted.text
+    rejected = adopting.post(
+        f"{LIVE_BASE}/geocode/adopt",
+        json=_live_adopt_body(
+            action="search_rejected",
+            addressRaw="新北市新莊區興德路999號",
+            selected=None,
+            reviewReason="新開發區尚未編定門牌，改由人工地段核對。",
+            reviewAcknowledged=True,
+        ),
+        headers=_live_headers("live-reject"),
+    )
+    assert rejected.status_code == 200, rejected.text
+
+    reopened = _live_client(db_path, monkeypatch, provider)
+    assert [event["action"] for event in _geocode_audits(reopened)] == [
+        "geocode.search_rejected",
+        "geocode.adopt",
+        "geocode.search",
+    ]
+    assert _geocode_audits(reopened, tenant=TENANT_B) == []
+    candidates = reopened.get(LIVE_BASE, headers=_live_headers()).json()["candidates"]
+    [saved] = [row for row in candidates if row["id"] == adopted.json()["candidate"]["id"]]
+    assert (saved["latitude"], saved["longitude"]) == (25.036, 121.45)
+
+    # A replay reads the receipt back; it neither duplicates the candidate nor the audit.
+    replayed = reopened.post(
+        f"{LIVE_BASE}/geocode/adopt", json=_live_adopt_body(), headers=_live_headers("live-adopt")
+    )
+    assert replayed.json()["replayed"] is True
+    assert len(_geocode_audits(reopened)) == 3
+
+
+def test_live_mount_looks_up_outside_the_tenant_lock_and_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_path = tmp_path / "live-lock.db"
+    other_writes: list[int] = []
+
+    def provider(_address: str, _corr: str) -> dict[str, Any]:
+        # While the provider answers, another request of the same tenant must
+        # be able to take the tenant lock and commit its own write.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            response = pool.submit(
+                client.post,
+                f"{LIVE_BASE}/geocode/adopt",
+                json=_live_adopt_body(
+                    action="search_rejected",
+                    addressRaw="新北市新莊區興德路999號",
+                    selected=None,
+                    reviewReason="新開發區尚未編定門牌，改由人工地段核對。",
+                    reviewAcknowledged=True,
+                ),
+                headers=_live_headers("live-concurrent"),
+            ).result(timeout=20)
+        other_writes.append(response.status_code)
+        return {"results": [_provider_row()]}
+
+    client = _live_client(db_path, monkeypatch, provider)
+    searched = client.post(
+        f"{LIVE_BASE}/geocode/search",
+        json={"address": GEOCODE_ADDRESS},
+        headers=_live_headers("live-search"),
+    )
+    assert searched.status_code == 200, searched.text
+    assert other_writes == [200]
+    assert [event["action"] for event in _geocode_audits(client)] == [
+        "geocode.search",
+        "geocode.search_rejected",
+    ]
+
+
+def test_live_mount_records_failed_and_refused_searches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "live-rejected.db"
+
+    def failing(_address: str, _corr: str) -> dict[str, Any]:
+        raise NetworkListingGeocodeUnavailable("ODP-GEOCODER-UNAVAILABLE: synthetic refusal")
+
+    client = _live_client(db_path, monkeypatch, failing)
+    failed = client.post(
+        f"{LIVE_BASE}/geocode/search",
+        json={"address": GEOCODE_ADDRESS},
+        headers=_live_headers("live-failed"),
+    )
+    assert failed.status_code == 503
+    [event] = _geocode_audits(_live_client(db_path, monkeypatch, failing))
+    assert event["action"] == "geocode.search_rejected"
+    assert event["metadata"]["reason"] == "ODP-GEOCODER-UNAVAILABLE: synthetic refusal"
+
+    # Nothing was issued, so nothing can be adopted.
+    adopted = client.post(
+        f"{LIVE_BASE}/geocode/adopt", json=_live_adopt_body(), headers=_live_headers("live-none")
+    )
+    assert adopted.status_code == 422
+    assert "not issued by a geocode search" in adopted.json()["detail"]
+
+
+def test_live_mount_failed_adoption_save_rolls_back_every_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shared.infrastructure.persistence.operator_domains import (
+        DurableOperatorDomainStateRepository,
+    )
+
+    db_path = tmp_path / "live-rollback.db"
+    client = _live_client(db_path, monkeypatch, lambda *_: {"results": [_provider_row()]})
+    client.post(
+        f"{LIVE_BASE}/geocode/search",
+        json={"address": GEOCODE_ADDRESS},
+        headers=_live_headers("live-search"),
+    )
+    with monkeypatch.context() as patch:
+        def refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("synthetic aggregate failure")
+
+        patch.setattr(DurableOperatorDomainStateRepository, "save", refuse)
+        failed = client.post(
+            f"{LIVE_BASE}/geocode/adopt", json=_live_adopt_body(), headers=_live_headers("live-adopt")
+        )
+    assert failed.status_code == 503
+    snapshot = client.get(LIVE_BASE, headers=_live_headers()).json()
+    assert not [row for row in snapshot["candidates"] if row["id"].startswith("CS-GEO-")]
+    assert [event["action"] for event in _geocode_audits(client)] == ["geocode.search"]
+
+
+# --- Server-side admin level check ---
+
+
+@pytest.mark.parametrize(
+    ("stated", "check"),
+    [
+        # Cross-city and cross-district coordinates, high confidence, rooftop.
+        ({"admin_city": "桃園市", "admin_district": "桃園區"}, "mismatch"),
+        ({"city": "新北市", "district": "板橋區"}, "mismatch"),
+        # No admin fields, but the provider's own address names another place.
+        ({"formatted_address": "330桃園市桃園區興德路100號"}, "mismatch"),
+        ({"admin_city": "新北市", "admin_district": "新莊區"}, "matched"),
+        ({"formatted_address": "242台灣新北市新莊區興德路100號"}, "matched"),
+        # Nothing stated: not a mismatch (the ingestion pipeline's rule), and
+        # never reported as a match either.
+        ({}, "unverified"),
+    ],
+)
+def test_adoption_checks_admin_levels_on_the_server(
+    tmp_path: Path, stated: dict[str, str], check: str
+) -> None:
+    from apps.api.app.routes.operator_modules.network_listings import approved_geocode_provider
+
+    row = {key: value for key, value in _provider_row().items() if key != "observed_at"}
+    # Through the real provider adapter, whose candidate fills an unstated
+    # admin level from the searched address.
+    provider = approved_geocode_provider(
+        env=_LIVE_ENV,
+        client=_RecordingGeocodeClient({
+            "result": {**row, **stated}, "request_id": "req-1", "observed_at": "2026-12-21T00:00:00Z",
+        }),
+    )
+    db_path = tmp_path / "admin.db"
+    searched = search_geocode(
+        _make_durable_service(db_path, TENANT_A),
+        address=GEOCODE_ADDRESS,
+        actor_role_id="expansion_user",
+        actor_name=ACTOR_A,
+        correlation_id="corr-admin",
+        geocode_provider=provider,
+    )
+    svc = _make_durable_service(db_path, TENANT_A)
+    if check == "mismatch":
+        # The browser claims a clean result; the server still demands review.
+        with pytest.raises(NetworkListingPolicyError, match="GEOCODE_REVIEW_REQUIRED"):
+            _adopt(svc, _clean_selected())
+        assert svc.snapshot(tenant_id=TENANT_A)["candidates"] == []
+        adopted = svc.adopt_geocode(
+            action="low_confidence_override",
+            address_raw=GEOCODE_ADDRESS,
+            heat_zone_id="HZ-01",
+            selected=_clean_selected(),
+            review_reason="已與地政資料人工核對為同一地點。",
+            review_acknowledged=True,
+            risk_summary="admin mismatch reviewed",
+            actor_role_id="expansion_user",
+            actor_name=ACTOR_A,
+            idempotency_key="idem-reviewed",
+            correlation_id="corr-reviewed",
+        )
+    else:
+        adopted = _adopt(svc, _clean_selected())
+    receipt = adopted["geocodeReceipt"]
+    assert receipt["adminCheck"] == check
+    assert ("admin_mismatch" in receipt["flags"]) is (check == "mismatch")
+    assert receipt["manualOverride"] is (check == "mismatch")
+    # The console assesses exactly the levels the server compared.
+    [result] = searched["results"]
+    assert (receipt["adminCity"], receipt["adminDistrict"]) == (
+        result["admin_city"], result["admin_district"],
+    )
+    reloaded = _make_durable_service(db_path, TENANT_A)
+    [saved] = reloaded.snapshot(tenant_id=TENANT_A)["candidates"]
+    assert saved["geocodeProvenance"]["adminCheck"] == check
+
+
+def test_adoption_saves_the_providers_address_not_the_browsers(tmp_path: Path) -> None:
+    svc = _make_durable_service(tmp_path / "formatted.db", TENANT_A)
+    search_geocode(
+        svc,
+        address=GEOCODE_ADDRESS,
+        actor_role_id="expansion_user",
+        actor_name=ACTOR_A,
+        correlation_id="corr-formatted",
+        geocode_provider=lambda *_: {"results": [_provider_row(
+            provider_request_id="req-1", formatted_address="新北市新莊區興德路100號1樓",
+        )]},
+    )
+    adopted = _adopt(svc, {**_clean_selected(), "formattedAddress": "台北市信義區松仁路1號"})
+    assert adopted["candidate"]["address"] == "新北市新莊區興德路100號1樓"

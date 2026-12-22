@@ -1969,10 +1969,16 @@ export function NetworkFindAreasWorkspace({
   // apply them once per context through the same compare selection write.
   const compareSiteIdsKey = activeTab === 4 ? marketIntelligenceState.siteIds.join(",") : "";
   const compareSelectionSyncRef = useRef<string | null>(null);
-  const currentCompareSetKey = scoringSnapshot?.compareSet?.join(",") ?? null;
+  // A retained snapshot of the previous account proves nothing about this one.
+  const currentCompareSetKey = scoringNavigationGeneration === navigationContext.current.generation
+    ? scoringSnapshot?.compareSet?.join(",") ?? null : null;
+  const compareSelectionDiffers = Boolean(compareSiteIdsKey)
+    && currentCompareSetKey !== null && currentCompareSetKey !== compareSiteIdsKey;
+  // Only the server's answer for the signed-in principal allows the write; the
+  // URL keeps its candidates either way.
+  const canExecuteScoring = scoringSnapshot?.commandPermissions?.execute === true;
   useEffect(() => {
-    if (!compareSiteIdsKey || currentCompareSetKey === null) return;
-    if (currentCompareSetKey === compareSiteIdsKey) return;
+    if (!compareSelectionDiffers || !canExecuteScoring) return;
     const attempt = `${navigationContextKey}|${compareSiteIdsKey}`;
     if (compareSelectionSyncRef.current === attempt) return;
     compareSelectionSyncRef.current = attempt;
@@ -1983,7 +1989,7 @@ export function NetworkFindAreasWorkspace({
       `r4-006-compare-set-${compareSiteIdsKey}`,
     );
     // postScoringAction is a render-scoped helper; the keys above decide when to run.
-  }, [compareSiteIdsKey, currentCompareSetKey, navigationContextKey]);
+  }, [canExecuteScoring, compareSelectionDiffers, compareSiteIdsKey, navigationContextKey]);
 
   async function reloadRebalanceSnapshot() {
     const generation = navigationContext.current.generation;
@@ -3042,10 +3048,18 @@ export function NetworkFindAreasWorkspace({
             selectionError={workflowSelectionError}
           />
         ) : activeTab === 4 ? (
-          <ComparePanel
-            compare={scoringSnapshot?.compare ?? null}
-            fallback={fixturesAllowed ? viewModel.compare : { columns: [], metrics: [] }}
-          />
+          <>
+            {compareSelectionDiffers && !canExecuteScoring ? (
+              <div className={styles.emptyState} data-testid="network-compare-read-only" role="status">
+                唯讀：目前帳號沒有評分執行權限，連結指定的候選點（{compareSiteIdsKey.split(",").join("、")}）未套用到比較清單。
+                下方為已保存的比較結果；連結內容已保留，可交由具權限的同仁開啟。
+              </div>
+            ) : null}
+            <ComparePanel
+              compare={scoringSnapshot?.compare ?? null}
+              fallback={fixturesAllowed ? viewModel.compare : { columns: [], metrics: [] }}
+            />
+          </>
         ) : activeTab === 5 ? (
           <ReviewPanel
             key={reviewIntentEpoch}
