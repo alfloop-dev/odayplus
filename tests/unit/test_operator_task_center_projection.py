@@ -73,8 +73,12 @@ def test_retained_terminal_states_and_actual_creators_are_independent_of_active_
     assert by_id["candidate:candidate-a"]["createdBy"] == "subject-a"
     assert by_id["candidate:candidate-a"]["updatedAt"] is None
     assert by_id["listing:listing-a"]["createdBy"] is None
-    assert by_id["forecastops.alert:alert-closed"]["createdBy"] is None
-    assert by_id["forecastops.alert:alert-closed"]["target"]["entityId"] == "actual-derived-issue"
+    # The materialized Store Ops issue is the alert's one disposition owner:
+    # the alert is not projected as a second work item beside it.
+    assert "forecastops.alert:alert-closed" not in by_id
+    issue_task = by_id["storeops.issue:actual-derived-issue"]
+    assert issue_task["completed"] is True
+    assert issue_task["target"]["entityId"] == "actual-derived-issue"
     assert projection["coverage"]["complete"] is False
     assert projection["coverage"]["retentionComplete"] is False
     assert raw == before
@@ -93,9 +97,28 @@ def test_green_in_band_forecast_alert_is_not_a_task():
     raw["forecast_alerts"].append({"alert_id": "alert-green", "status": "open", "store_id": "store-a",
                                    "alert_level": "green", "opened_at": STAMP,
                                    "alert_reason_code": "within_expected_band"})
+    raw["forecast_alerts"].append({"alert_id": "alert-unmapped", "status": "open", "store_id": "store-a",
+                                   "alert_level": "red", "opened_at": STAMP,
+                                   "alert_reason_code": "below_p10_three_days"})
     task_ids = {row["taskId"] for row in build_task_center_records(raw)["records"]}
-    assert "forecastops.alert:alert-closed" in task_ids
+    # An actionable alert without a materialized issue is still work.
+    assert "forecastops.alert:alert-unmapped" in task_ids
     assert "forecastops.alert:alert-green" not in task_ids
+
+
+def test_open_alert_owned_by_closed_issue_projects_one_closed_task():
+    """StoreOps outcome closes only the issue; the still-open alert adds no task."""
+    raw = sources()
+    raw["forecast_alerts"] = [{"alert_id": "alert-closed", "status": "open", "store_id": "store-a",
+                               "alert_level": "red", "opened_at": STAMP,
+                               "alert_reason_code": "below_p10_three_days"}]
+    records = build_task_center_records(raw)["records"]
+    owners = [row for row in records
+              if row["taskId"] in {"forecastops.alert:alert-closed", "storeops.issue:actual-derived-issue"}]
+    assert [row["taskId"] for row in owners] == ["storeops.issue:actual-derived-issue"]
+    assert owners[0]["completed"] is True
+    # Replaying the same sources yields the same single closed owner.
+    assert build_task_center_records(deepcopy(raw))["records"] == records
 
 
 def test_actual_store_candidate_parent_and_resource_grants_are_all_required():

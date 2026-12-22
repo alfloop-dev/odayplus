@@ -12,7 +12,8 @@ the HTTP boundary. They compose through apps.api.app.routes.operator.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -35,11 +36,15 @@ from modules.listing.application.intake_workflow_bootstrap import IntakeWorkflow
 from modules.listing.domain.intake_states import AssignmentState
 from modules.opsboard.application.network_listings import (
     NetworkListingConflict,
+    NetworkListingGeocodeUnavailable,
     NetworkListingNotFound,
     NetworkListingPolicyError,
     NetworkListingPreconditionRequired,
     NetworkListingService,
     NetworkListingVersionUnavailable,
+)
+from modules.opsboard.application.network_listings import (
+    search_geocode as run_geocode_search,
 )
 from modules.opsboard.application.network_read_scope import (
     project_intake_record,
@@ -180,6 +185,126 @@ class IntakePromotePayload(RiskDisclosurePayload):
     """Promotion carries no extra fields beyond the risk disclosure."""
 
 
+class GeocodeSearchPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    address: str
+    # Accepted for contract compatibility only. The #1418 billing guard reads
+    # the tenant's canonical saved addresses and never trusts these values.
+    addressChangeKind: Literal["create", "modify", "unchanged"] = "create"
+    previousAddress: str | None = None
+    heatZoneId: str | None = None
+
+
+def approved_geocode_provider(
+    *,
+    env: Mapping[str, str] | None = None,
+    client: Any | None = None,
+) -> Callable[[str, str], dict[str, Any]]:
+    """Adapt the admitted ``geocode.primary_api`` source for address search.
+
+    Product code never imports the frozen provider packages. The persistence
+    factory's single composition point supplies the original provider types,
+    and the Listing Geo owner's ``admitted_provider()`` applies the original
+    live validation (mode, allowlist, licence, credential, HTTPS endpoint).
+    Fixture replay is never offered for adoption. Any refusal or upstream
+    failure raises ``NetworkListingGeocodeUnavailable`` so nothing is saved.
+    """
+    from types import SimpleNamespace
+
+    from modules.external_data.geo.pipeline import normalize_address
+    from modules.listing.application.native_intake_retrieval_policy import (
+        GEO_PROVIDER_ID,
+        NativeIntakeGeoUnadmitted,
+    )
+    from modules.listing.application.pipeline import NativeIntakeGeoOwner
+    from shared.infrastructure.persistence.factory import native_intake_geo_provider
+
+    adapter = native_intake_geo_provider()
+    unconfigured = (
+        f"ODP-GEOCODER-UNCONFIGURED: {GEO_PROVIDER_ID} is not admitted; it needs "
+        "ODP_EXTERNAL_PROVIDER_MODE=live, ODP_PRODUCTION_PROVIDER_IDS including it, an HTTPS "
+        f"{adapter.endpoint_env_var} and a usable provider credential"
+    )
+
+    def lookup(address: str, correlation_id: str) -> dict[str, Any]:
+        source_env = os.environ if env is None else env
+        # The owner only reads its injected adapter and env for admission.
+        owner = NativeIntakeGeoOwner(
+            SimpleNamespace(engine=None, queue=None, geo_provider=adapter), env=source_env,
+        )
+        try:
+            endpoint, _licence_end = owner.admitted_provider()
+        except NativeIntakeGeoUnadmitted as exc:
+            raise NetworkListingGeocodeUnavailable(f"{unconfigured} ({exc})") from exc
+        provider = adapter.provider_type(
+            client=client if client is not None else adapter.client_type(endpoint),
+            env=source_env,
+            mode=adapter.live_mode,
+            retry_budget=0,
+            correlation_id=correlation_id,
+        )
+        try:
+            candidate, payload = provider.lookup_with_payload(normalize_address(address))
+        except adapter.config_error as exc:
+            raise NetworkListingGeocodeUnavailable(unconfigured) from exc
+        except adapter.provider_error as exc:
+            code = getattr(exc, "code", None) or "provider_error"
+            raise NetworkListingGeocodeUnavailable(
+                f"ODP-GEOCODER-UNAVAILABLE: {GEO_PROVIDER_ID} refused or failed ({code})"
+            ) from exc
+        rows: list[dict[str, Any]] = []
+        if candidate is not None and "malformed_provider_response" not in candidate.quality_flags:
+            observed = candidate.provider_observed_at
+            # The candidate fills an unstated admin level from the searched
+            # address; read what the provider actually said instead.
+            nested = payload.get("result")
+            stated = nested if isinstance(nested, Mapping) else payload
+            rows.append({
+                "latitude": candidate.latitude,
+                "longitude": candidate.longitude,
+                "precision": candidate.precision,
+                "confidence": candidate.confidence,
+                "provider_id": candidate.provider,
+                "provider_request_id": candidate.provider_request_id,
+                "observed_at": observed.isoformat() if observed is not None else None,
+                "admin_city": stated.get("city") or stated.get("admin_city"),
+                "admin_district": stated.get("district") or stated.get("admin_district"),
+                "formatted_address": stated.get("formatted_address"),
+            })
+        return {"results": rows, "upstream": GEO_PROVIDER_ID}
+
+    lookup.approved_provider_id = GEO_PROVIDER_ID  # type: ignore[attr-defined]
+    return lookup
+
+
+class GeocodeSelectedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    latitude: float
+    longitude: float
+    precision: str
+    confidence: float | None = None
+    provider: str
+    providerRequestId: str
+    formattedAddress: str = ""
+    observedAt: str | None = None
+    h3Index: str | None = None
+
+
+class GeocodeAdoptPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["candidate_selected", "low_confidence_override", "search_rejected"]
+    addressRaw: str
+    heatZoneId: str | None = None
+    candidateId: str | None = None
+    selected: GeocodeSelectedPayload | None = None
+    flags: list[str] = Field(default_factory=list)
+    requirement: Literal["auto_selectable", "explicit_review_required"] = "auto_selectable"
+    reviewReason: str | None = None
+    reviewAcknowledged: bool = False
+    riskSummary: str = ""
+    expectedVersion: int | None = Field(default=None, ge=1)
+
+
 class NetworkListingReadResponse(BaseModel):
     """The recorded hard-rule verdict; other authorized listing fields survive."""
 
@@ -220,6 +345,7 @@ def create_network_listings_sub_router(
     audit_log: InMemoryAuditLog | None = None,
     service_resolver: Callable[[Request], Any] | None = None,
     heat_zone_reader: Callable[[Request], dict[str, Any]] | None = None,
+    geocode_provider: Callable[[str, str], dict[str, Any]] | None = None,
     allow_reset: bool = True,
 ) -> APIRouter:
     router = APIRouter(prefix="/network-listings")
@@ -1052,6 +1178,102 @@ def create_network_listings_sub_router(
             if "listing" in result:
                 result["listing"] = mask_listing(principal, result["listing"])
             if "candidate" in result:
+                result["candidate"] = mask_listing(principal, result["candidate"])
+            return result
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except NetworkListingNotFound as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except (NetworkListingConflict, AssistedIntakePersistenceConflict) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except NetworkListingPolicyError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post(
+        "/geocode/search",
+        dependencies=[Depends(require_view_permission_fn)],
+    )
+    def search_geocode(
+        request: Request,
+        body: GeocodeSearchPayload,
+        x_correlation_id: str | None = Header(default=None, alias="X-Correlation-Id"),
+    ) -> dict[str, Any]:
+        try:
+            principal = get_principal(request)
+            try:
+                actor = operator_actor(principal)
+                actor_name = actor.subject_id
+                actor_role_id = actor.role_id
+            except PermissionError:
+                if (
+                    principal.authenticated
+                    and principal.subject_id.strip()
+                    and principal.tenant_id
+                    and principal.tenant_id.strip()
+                    and principal.has_role(Role.AUDITOR, Role.COMPLIANCE_OFFICER)
+                ):
+                    actor_name = principal.subject_id
+                    actor_role_id = (
+                        Role.AUDITOR.value
+                        if principal.has_role(Role.AUDITOR)
+                        else Role.COMPLIANCE_OFFICER.value
+                    )
+                else:
+                    raise
+            return run_geocode_search(
+                active_service(request),
+                address=body.address,
+                actor_role_id=actor_role_id,
+                actor_name=actor_name,
+                correlation_id=x_correlation_id,
+                geocode_provider=geocode_provider,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except NetworkListingGeocodeUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except NetworkListingPolicyError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post(
+        "/geocode/adopt",
+        dependencies=[Depends(require_write_permission_fn)],
+    )
+    def adopt_geocode(
+        request: Request,
+        body: GeocodeAdoptPayload,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        x_correlation_id: str | None = Header(default=None, alias="X-Correlation-Id"),
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> dict[str, Any]:
+        try:
+            principal = get_principal(request)
+            actor = operator_actor(principal)
+            expected_version = body.expectedVersion
+            if expected_version is None and if_match is not None:
+                cleaned_match = if_match.strip().strip('"').lstrip("W/").strip('"')
+                if cleaned_match.isdigit():
+                    expected_version = int(cleaned_match)
+            result = active_service(request).adopt_geocode(
+                action=body.action,
+                address_raw=body.addressRaw,
+                heat_zone_id=body.heatZoneId,
+                candidate_id=body.candidateId,
+                selected=body.selected.model_dump() if body.selected is not None else None,
+                flags=list(body.flags),
+                requirement=body.requirement,
+                review_reason=body.reviewReason,
+                review_acknowledged=body.reviewAcknowledged,
+                risk_summary=body.riskSummary,
+                actor_role_id=actor.role_id,
+                actor_name=actor.subject_id,
+                idempotency_key=idempotency_key,
+                correlation_id=x_correlation_id,
+                expected_version=expected_version,
+            )
+            if isinstance(result.get("listing"), dict):
+                result["listing"] = mask_listing(principal, result["listing"])
+            if isinstance(result.get("candidate"), dict):
                 result["candidate"] = mask_listing(principal, result["candidate"])
             return result
         except PermissionError as exc:

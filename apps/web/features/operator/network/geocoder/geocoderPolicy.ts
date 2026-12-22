@@ -16,11 +16,25 @@
 
 import type {
   CandidateAssessment,
+  GeocodeAddressChangeKind,
   GeocodeCandidate,
   GeocodePrecision,
   GeocodeQualityFlag,
   ReviewRequirement,
 } from "./geocoderTypes";
+
+/** Provider identifiers that cannot attest to a real geocoded coordinate. */
+const UNTRUSTED_PROVIDERS: ReadonlySet<string> = new Set([
+  "",
+  "unknown",
+  "unconfigured",
+  "mock",
+  "fixture",
+  "local",
+  "fallback",
+  "estimated",
+  "unresolved",
+]);
 
 /** Mirrors `candidate.confidence < 0.7` in GeoPipeline.geocode_record. */
 export const LOW_CONFIDENCE_THRESHOLD = 0.7;
@@ -175,6 +189,44 @@ export function validateQuery(query: string): { ok: true; value: string } | { ok
     return { ok: false, message: `地址過短（至少 ${MIN_QUERY_LENGTH} 個字）— 請輸入含縣市與路名的完整地址。` };
   }
   return { ok: true, value: trimmed };
+}
+
+/** True only when the provider label represents an approved non-placeholder source. */
+export function isTrustedGeocodeProvider(provider: string | null | undefined): boolean {
+  return !UNTRUSTED_PROVIDERS.has((provider ?? "").trim().toLowerCase());
+}
+
+/**
+ * #1418 billing guard: a billable geocoder call is permitted ONLY when an
+ * address is newly created or genuinely modified after normalization.
+ */
+export function evaluateBillableGeocodeTrigger(input: {
+  query: string;
+  addressChangeKind?: GeocodeAddressChangeKind;
+  previousAddress?: string | null;
+}):
+  | { allowed: true }
+  | { allowed: false; code: "ODP-GEOCODER-UNCHANGED-ADDRESS"; message: string } {
+  const changeKind = input.addressChangeKind;
+  if (changeKind === "unchanged") {
+    return {
+      allowed: false,
+      code: "ODP-GEOCODER-UNCHANGED-ADDRESS",
+      message: "地址未變更，依 #1418 規範不會重複呼叫計費定位服務。",
+    };
+  }
+  if (input.previousAddress && input.previousAddress.trim()) {
+    const currentNormalized = normalizeAddress(input.query).normalized;
+    const previousNormalized = normalizeAddress(input.previousAddress).normalized;
+    if (currentNormalized === previousNormalized) {
+      return {
+        allowed: false,
+        code: "ODP-GEOCODER-UNCHANGED-ADDRESS",
+        message: "地址正規化後未變更，依 #1418 規範不會重複呼叫計費定位服務。",
+      };
+    }
+  }
+  return { allowed: true };
 }
 
 /**

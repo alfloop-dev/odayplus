@@ -34,8 +34,10 @@ import copy
 import hashlib
 import json
 import math
+import re
+import unicodedata
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -237,6 +239,113 @@ class NetworkListingPreconditionRequired(NetworkListingPolicyError):
 
 class NetworkListingVersionUnavailable(NetworkListingPolicyError):
     """The resource producer has not published an authoritative version."""
+
+
+class NetworkListingGeocodeUnavailable(RuntimeError):
+    """Raised when no approved geocode provider is configured."""
+
+
+_UNTRUSTED_GEOCODE_PROVIDERS = frozenset({
+    "",
+    "unknown",
+    "unconfigured",
+    "mock",
+    "fixture",
+    "local",
+    "fallback",
+    "estimated",
+    "unresolved",
+})
+_GEOCODE_PRECISE_TIERS = frozenset({"rooftop", "street", "interpolated"})
+_GEOCODE_SEARCH_ROLES = frozenset({
+    "expansionManager",
+    "expansion-manager",
+    "expansion_user",
+    "auditPm",
+    "pm-audit",
+    "auditor",
+    "compliance_officer",
+    "siteReviewer",
+    "site_reviewer",
+    "executive",
+    "data_owner",
+})
+_GEOCODE_ADOPT_ROLES = frozenset({
+    "expansionManager",
+    "expansion-manager",
+    "expansion_user",
+    "siteReviewer",
+    "site_reviewer",
+    "executive",
+    "data_owner",
+})
+_GEOCODE_ADDRESS_PREFIX_RE = re.compile(r"^(?:\d{3,6}|台灣|中華民國|[\s,])+")
+_GEOCODE_LOW_CONFIDENCE_THRESHOLD = 0.7
+_GEOCODE_MIN_QUERY_LENGTH = 4
+_GEOCODE_MIN_REVIEW_REASON_LENGTH = 10
+
+
+def _normalize_geocode_address(raw: str) -> str:
+    from modules.external_data.geo.pipeline import normalize_address
+
+    return normalize_address(raw or "").normalized_address
+
+
+def _geocode_admin_levels(row: Mapping[str, Any]) -> tuple[str, str]:
+    """City and district the provider itself stated for one result.
+
+    Falls back to the provider's own formatted address, never to the address
+    that was searched: that would make an unstated level look like a match.
+    """
+    from modules.external_data.geo.pipeline import normalize_address
+
+    def text(*names: str) -> str:
+        value = next((row[n] for n in names if isinstance(row.get(n), str) and row[n].strip()), "")
+        return unicodedata.normalize("NFKC", value).replace("臺", "台").strip()
+
+    # Postal code and country are not part of the city name.
+    stated = normalize_address(_GEOCODE_ADDRESS_PREFIX_RE.sub("", text("formatted_address")))
+    return text("city", "admin_city") or stated.city, text("district", "admin_district") or stated.district
+
+
+def _geocode_admin_check(address: str, city: str, district: str) -> str:
+    """Compare admin levels by the ingestion pipeline's own rule.
+
+    ``unverified`` means no level could be compared. As in the pipeline that is
+    not a mismatch, but it is recorded instead of being reported as a match.
+    """
+    from modules.external_data.geo.pipeline import GeocodeCandidate, GeoPipeline, normalize_address
+
+    searched = normalize_address(address)
+    result = GeocodeCandidate(0.0, 0.0, "", 0.0, "", admin_city=city, admin_district=district)
+    if not GeoPipeline._admin_matches(searched, result):
+        return "mismatch"
+    compared = (searched.city and city) or (searched.district and district)
+    return "matched" if compared else "unverified"
+
+
+def _geocode_result_key(
+    *, tenant_id: str, address: str, provider: str, provider_request_id: str,
+    latitude: float, longitude: float,
+) -> str:
+    """Identity of one search result issued to one tenant for one address."""
+    encoded = json.dumps(
+        [tenant_id, _normalize_geocode_address(address), provider, provider_request_id,
+         latitude, longitude],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _derive_h3_res_9(latitude: float, longitude: float, fallback: str | None = None) -> str:
+    try:
+        import h3
+
+        return str(h3.latlng_to_cell(latitude, longitude, 9))
+    except Exception:
+        if isinstance(fallback, str) and fallback.strip():
+            return fallback.strip()
+        return ""
 
 
 def _require_acknowledged_risk(
@@ -972,8 +1081,17 @@ class NetworkListingService:
             "latitude": cand.address.latitude,
             "longitude": cand.address.longitude,
             "geocodeConfidence": cand.address.geocode_confidence,
+            "geocodePrecision": cand.address.geocode_precision,
+            "geocodeVersion": getattr(cand.address, "revision", 1),
             "h3Index": cand.address.h3_res_9 or None,
         })
+        provenance = meta.get("geocodeProvenance") if isinstance(meta, dict) else None
+        if (
+            cand.address.latitude is not None
+            and cand.address.longitude is not None
+            and isinstance(provenance, dict)
+        ):
+            res["geocodeProvenance"] = _copy(provenance)
         return res
 
     def _dict_to_candidate(self, d: dict[str, Any]) -> Any:
@@ -1136,6 +1254,8 @@ class NetworkListingService:
                     "missingData": candidate.get("missingData"),
                     "reviewId": candidate.get("reviewId"),
                 }
+                if isinstance(candidate.get("geocodeProvenance"), dict):
+                    meta["geocodeProvenance"] = _copy(candidate["geocodeProvenance"])
                 self._save_candidate_metadata(candidate_id, meta)
 
     def _load_intakes(self) -> None:
@@ -1395,6 +1515,735 @@ class NetworkListingService:
             ),
             "correlationId": correlation_id,
             "expansionSteps": self._expansion_steps(selected_id=listing["heatZoneId"]),
+        }
+        self._save_write(write, result)
+        return result
+
+    def _saved_geocoded_address_record(self, normalized_address: str) -> str | None:
+        """Return the canonical record that already saves this address's coordinates."""
+        if not self._seed_fixtures:
+            self._load_listings()
+            self._load_candidates()
+        visible_tenant = self._tenant_id or "tenant-a"
+        for kind in ("candidates", "listings"):
+            for row in self._state[kind]:
+                if row.get("tenantId", visible_tenant) != visible_tenant:
+                    continue
+                lat, lng = row.get("latitude"), row.get("longitude")
+                if not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for v in (lat, lng)
+                ):
+                    continue
+                provenance = row.get("geocodeProvenance")
+                saved = [row.get("address")]
+                if isinstance(provenance, dict):
+                    saved.append(provenance.get("addressRaw"))
+                if any(
+                    isinstance(value, str)
+                    and value.strip()
+                    and _normalize_geocode_address(value) == normalized_address
+                    for value in saved
+                ):
+                    return str(row.get("id") or kind)
+        return None
+
+    def _geocode_search_actor(self, actor_role_id: str, actor_name: str | None) -> str:
+        if actor_role_id not in _GEOCODE_SEARCH_ROLES:
+            raise PermissionError(f"role {actor_role_id!r} is not allowed to search addresses")
+        if not isinstance(actor_name, str) or not actor_name.strip():
+            raise NetworkListingPolicyError("AUTHENTICATED_ACTOR_REQUIRED")
+        if not self._seed_fixtures:
+            try:
+                actor_name = str(uuid.UUID(actor_name))
+                uuid.UUID(self._tenant_id or "")
+            except ValueError as exc:
+                raise NetworkListingPolicyError("CANONICAL_ACTOR_TENANT_REQUIRED") from exc
+        return actor_name
+
+    def admit_geocode_search(
+        self, *, address: str, actor_role_id: str, actor_name: str | None
+    ) -> dict[str, Any]:
+        """Decide, without writing, whether this address may buy a lookup."""
+        self._geocode_search_actor(actor_role_id, actor_name)
+        trimmed = (address or "").strip()
+        if len(trimmed) < _GEOCODE_MIN_QUERY_LENGTH:
+            raise NetworkListingPolicyError(
+                f"GEOCODE_QUERY_INVALID: address must be at least {_GEOCODE_MIN_QUERY_LENGTH} characters"
+            )
+        # #1418: a billable lookup is only for an address the tenant has not
+        # already saved. Decide that from canonical state, never from a change
+        # kind or previous address the caller sends.
+        return {
+            "address": trimmed,
+            "savedRecordId": self._saved_geocoded_address_record(_normalize_geocode_address(trimmed)),
+        }
+
+    @_atomic_intake_submission
+    def record_geocode_search_rejection(
+        self,
+        *,
+        address: str,
+        reason: str,
+        actor_role_id: str,
+        actor_name: str | None,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Record a search that was refused or failed and so issued nothing."""
+        return self._audit(
+            action="geocode.search_rejected",
+            target_id=correlation_id,
+            actor_role_id=actor_role_id,
+            actor_name=self._geocode_search_actor(actor_role_id, actor_name),
+            correlation_id=correlation_id,
+            metadata={"addressRaw": address, "reason": reason, "tenantId": self._tenant_id},
+        )
+
+    @_atomic_intake_submission
+    def record_geocode_search(
+        self,
+        *,
+        address: str,
+        raw_payload: dict[str, Any],
+        actor_role_id: str,
+        actor_name: str | None,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        """Issue the admissible rows of one completed lookup and audit it."""
+        actor_name = self._geocode_search_actor(actor_role_id, actor_name)
+        trimmed = address
+        corr_id = correlation_id
+        raw_rows: list[Any]
+        if isinstance(raw_payload.get("results"), list):
+            raw_rows = raw_payload["results"]
+        elif isinstance(raw_payload.get("result"), dict):
+            raw_rows = [raw_payload["result"]]
+        else:
+            raw_rows = []
+
+        fallback_request_id = str(raw_payload.get("request_id") or corr_id).strip()
+        fallback_observed_at = str(raw_payload.get("observed_at") or _now()).strip()
+        fallback_provider = str(raw_payload.get("upstream") or "").strip()
+
+        valid_rows: list[dict[str, Any]] = []
+        rejected_count = 0
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                rejected_count += 1
+                continue
+            lat = row.get("latitude") if "latitude" in row else row.get("lat")
+            lng = row.get("longitude") if "longitude" in row else (row.get("lng") if "lng" in row else row.get("lon"))
+            if (
+                not isinstance(lat, (int, float))
+                or isinstance(lat, bool)
+                or not isinstance(lng, (int, float))
+                or isinstance(lng, bool)
+                or not math.isfinite(lat)
+                or not math.isfinite(lng)
+                or not (-90.0 <= float(lat) <= 90.0)
+                or not (-180.0 <= float(lng) <= 180.0)
+            ):
+                rejected_count += 1
+                continue
+            provider_id = str(row.get("provider_id") or row.get("provider") or fallback_provider).strip()
+            if provider_id.lower() in _UNTRUSTED_GEOCODE_PROVIDERS:
+                rejected_count += 1
+                continue
+            row_copy = _copy(row)
+            row_copy["latitude"] = float(lat)
+            row_copy["longitude"] = float(lng)
+            row_copy["provider_id"] = provider_id
+            row_copy["provider_request_id"] = str(
+                row.get("provider_request_id") or row.get("request_id") or fallback_request_id
+            ).strip()
+            row_copy["observed_at"] = str(row.get("observed_at") or fallback_observed_at).strip()
+            # The console assesses the same admin levels adoption will check.
+            admin_city, admin_district = _geocode_admin_levels(row)
+            row_copy["admin_city"], row_copy["admin_district"] = admin_city, admin_district
+            valid_rows.append(row_copy)
+            # Adoption only accepts results this service issued, and reads their
+            # quality facts from here instead of trusting the browser's copy.
+            row_confidence = row.get("confidence")
+            issued_key = _geocode_result_key(
+                tenant_id=self._tenant_id or "tenant-a",
+                address=trimmed,
+                provider=provider_id,
+                provider_request_id=row_copy["provider_request_id"],
+                latitude=row_copy["latitude"],
+                longitude=row_copy["longitude"],
+            )
+            self._save_idempotency(
+                "geocode_search_result",
+                issued_key,
+                {
+                    "precision": str(row.get("precision") or row.get("geocode_precision") or "").strip(),
+                    "confidence": (
+                        float(row_confidence)
+                        if isinstance(row_confidence, (int, float))
+                        and not isinstance(row_confidence, bool)
+                        and math.isfinite(row_confidence)
+                        else None
+                    ),
+                    "observedAt": row_copy["observed_at"],
+                    "adminCity": admin_city,
+                    "adminDistrict": admin_district,
+                    "formattedAddress": str(row.get("formatted_address") or "").strip(),
+                    "searchCorrelationId": corr_id,
+                },
+                actor_subject_id=actor_name,
+                request_sha256=issued_key,
+            )
+
+        self._audit(
+            action="geocode.search",
+            target_id=corr_id,
+            actor_role_id=actor_role_id,
+            actor_name=actor_name,
+            correlation_id=corr_id,
+            metadata={
+                "addressRaw": trimmed,
+                "billingGuard": "address_not_saved",
+                "resultCount": len(valid_rows),
+                "rejectedRowCount": rejected_count,
+                "tenantId": self._tenant_id,
+            },
+        )
+        return {
+            "results": valid_rows,
+            "rejectedRowCount": rejected_count,
+            "request_id": fallback_request_id,
+            "observed_at": fallback_observed_at,
+            "correlationId": corr_id,
+        }
+
+    @_atomic_intake_submission
+    def adopt_geocode(
+        self,
+        *,
+        action: str,
+        address_raw: str,
+        heat_zone_id: str | None = None,
+        candidate_id: str | None = None,
+        selected: dict[str, Any] | None = None,
+        flags: list[str] | None = None,
+        requirement: str = "auto_selectable",
+        review_reason: str | None = None,
+        review_acknowledged: bool = False,
+        risk_summary: str = "",
+        actor_role_id: str,
+        actor_name: str | None,
+        idempotency_key: str | None,
+        correlation_id: str | None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        if actor_role_id not in _GEOCODE_ADOPT_ROLES:
+            raise PermissionError(f"role {actor_role_id!r} is not allowed to adopt geocode coordinates")
+        actor_name = self._require_actor(actor_name, actor_role_id)
+
+        if action not in {"candidate_selected", "low_confidence_override", "search_rejected"}:
+            raise NetworkListingPolicyError(f"INVALID_GEOCODE_ACTION: {action!r}")
+
+        trimmed_address = (address_raw or "").strip()
+        if not trimmed_address:
+            raise NetworkListingPolicyError("GEOCODE_ADDRESS_REQUIRED")
+
+        norm_flags = [str(f).strip() for f in (flags or []) if str(f).strip()]
+        trimmed_reason = (review_reason or "").strip()
+        trimmed_risk = (risk_summary or "").strip()
+        trimmed_zone = (heat_zone_id or "").strip() or None
+        trimmed_candidate_id = (candidate_id or "").strip() or None
+
+        # The fingerprint names the adoption, not the attempt: a browser retry
+        # rebuilds its audit timestamps, and the service never stores the
+        # caller's observedAt (it reads the issued search result instead).
+        fingerprint = {
+            "action": action,
+            "addressRaw": trimmed_address,
+            "heatZoneId": trimmed_zone,
+            "candidateId": trimmed_candidate_id,
+            "selected": (
+                {key: value for key, value in selected.items() if key != "observedAt"}
+                if isinstance(selected, dict)
+                else selected
+            ),
+            "flags": norm_flags,
+            "requirement": requirement,
+            "reviewReason": trimmed_reason or None,
+            "reviewAcknowledged": bool(review_acknowledged),
+            "riskSummary": trimmed_risk,
+            "expectedVersion": expected_version,
+        }
+        write = self._prepare_write(
+            "adopt_geocode", idempotency_key, actor_name, fingerprint, correlation_id
+        )
+        if write.replayed_response is not None:
+            return {**write.replayed_response, "replayed": True}
+
+        occurred_at = _now()
+        corr_id = (correlation_id or "").strip() or f"corr-geocode-{uuid.uuid4().hex[:12]}"
+
+        if action == "search_rejected":
+            if selected is not None:
+                raise NetworkListingPolicyError("GEOCODE_REJECTION_CANNOT_CARRY_COORDINATES")
+            if len(trimmed_reason) < _GEOCODE_MIN_REVIEW_REASON_LENGTH:
+                raise NetworkListingPolicyError(
+                    f"GEOCODE_REVIEW_REQUIRED: rejection reason must be at least {_GEOCODE_MIN_REVIEW_REASON_LENGTH} characters"
+                )
+            receipt = {
+                "action": "search_rejected",
+                "addressRaw": trimmed_address,
+                "formattedAddress": "",
+                "provider": "",
+                "providerRequestId": "",
+                "precision": "",
+                "confidence": None,
+                "observedAt": occurred_at,
+                "adoptedAt": occurred_at,
+                "adoptedBy": actor_name,
+                "actorRoleId": actor_role_id,
+                "flags": norm_flags,
+                "requirement": "explicit_review_required",
+                "reviewReason": trimmed_reason,
+                "reviewAcknowledged": True,
+                "riskSummary": trimmed_risk,
+                "correlationId": corr_id,
+                "version": 0,
+                "manualOverride": False,
+            }
+            audit = self._audit(
+                action="geocode.search_rejected",
+                target_id=trimmed_candidate_id or trimmed_zone or corr_id,
+                actor_role_id=actor_role_id,
+                actor_name=actor_name,
+                correlation_id=corr_id,
+                metadata={"addressRaw": trimmed_address, "reason": trimmed_reason},
+            )
+            result = {
+                "status": "rejected",
+                "created": False,
+                "candidate": None,
+                "listing": None,
+                "geocodeReceipt": receipt,
+                "version": 0,
+                "auditEvent": audit,
+                "correlationId": corr_id,
+                "replayed": False,
+            }
+            self._save_write(write, result)
+            return result
+
+        # Validate selected candidate source & coordinates (fail closed).
+        if not isinstance(selected, dict):
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: selected candidate payload is required")
+        lat = selected.get("latitude")
+        lng = selected.get("longitude")
+        if (
+            not isinstance(lat, (int, float))
+            or isinstance(lat, bool)
+            or not isinstance(lng, (int, float))
+            or isinstance(lng, bool)
+            or not math.isfinite(lat)
+            or not math.isfinite(lng)
+            or not (-90.0 <= float(lat) <= 90.0)
+            or not (-180.0 <= float(lng) <= 180.0)
+        ):
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: finite latitude and longitude are required")
+        latitude = float(lat)
+        longitude = float(lng)
+
+        provider = str(selected.get("provider") or "").strip()
+        provider_request_id = str(selected.get("providerRequestId") or "").strip()
+        if not provider or provider.lower() in _UNTRUSTED_GEOCODE_PROVIDERS:
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: trusted geocode provider is required")
+        if not provider_request_id:
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: providerRequestId is required")
+        issued = self._idempotency_cache.get((
+            "geocode_search_result",
+            _geocode_result_key(
+                tenant_id=self._tenant_id or "tenant-a",
+                address=trimmed_address,
+                provider=provider,
+                provider_request_id=provider_request_id,
+                latitude=latitude,
+                longitude=longitude,
+            ),
+        ))
+        if issued is None:
+            raise NetworkListingPolicyError(
+                "GEOCODE_SOURCE_REQUIRED: coordinates were not issued by a geocode search for this address"
+            )
+        precision = issued["precision"]
+        confidence: float | None = issued["confidence"]
+        if not precision:
+            raise NetworkListingPolicyError("GEOCODE_SOURCE_REQUIRED: geocode precision is required")
+
+        from modules.external_data.geo.pipeline import coordinates_in_market, normalize_address
+
+        # Results issued before admin levels were kept have none to compare.
+        admin_city = str(issued.get("adminCity") or "")
+        admin_district = str(issued.get("adminDistrict") or "")
+        admin_check = _geocode_admin_check(trimmed_address, admin_city, admin_district)
+        if admin_check == "mismatch" and "admin_mismatch" not in norm_flags:
+            norm_flags = [*norm_flags, "admin_mismatch"]
+        searched_admin = normalize_address(trimmed_address)
+
+        needs_review = (
+            action == "low_confidence_override"
+            or requirement == "explicit_review_required"
+            or bool(norm_flags)
+            or confidence is None
+            or confidence < _GEOCODE_LOW_CONFIDENCE_THRESHOLD
+            or precision.lower() not in _GEOCODE_PRECISE_TIERS
+            or not coordinates_in_market(latitude, longitude)
+        )
+        if needs_review:
+            if not review_acknowledged or len(trimmed_reason) < _GEOCODE_MIN_REVIEW_REASON_LENGTH or not trimmed_risk:
+                raise NetworkListingPolicyError(
+                    "GEOCODE_REVIEW_REQUIRED: explicit acknowledgement, risk summary, and review reason (>=10 chars) are required"
+                )
+
+        if not self._seed_fixtures:
+            self._load_listings()
+            self._load_candidates()
+
+        visible_tenant = self._tenant_id or "tenant-a"
+        # The provider's own text from the issued result, not the browser's copy.
+        formatted_address = str(issued.get("formattedAddress") or trimmed_address).strip()
+        observed_at = issued["observedAt"]
+        h3_res_9 = _derive_h3_res_9(latitude, longitude, selected.get("h3Index"))
+        manual_override = action == "low_confidence_override" or needs_review
+
+        from modules.listing.domain.models import (
+            CandidateSiteDraft,
+            ListingDedupKey,
+            ListingPipelineStatus,
+        )
+        from shared.domain.models import AddressLocation, CandidateSite, Listing
+
+        existing_candidate: dict[str, Any] | None = None
+        if trimmed_candidate_id is not None:
+            for item in self._state["candidates"]:
+                if item.get("id") == trimmed_candidate_id and (
+                    self._tenant_id is None
+                    or item.get("tenantId") == visible_tenant
+                    or any(
+                        lst.get("id") == item.get("listingId") and lst.get("tenantId") == visible_tenant
+                        for lst in self._state["listings"]
+                    )
+                ):
+                    existing_candidate = item
+                    break
+            if existing_candidate is None:
+                raise NetworkListingNotFound(f"candidate {trimmed_candidate_id} not found")
+            current_version = int(existing_candidate.get("geocodeVersion") or 1)
+            if expected_version is not None and current_version != expected_version:
+                raise NetworkListingConflict(
+                    f"GEOCODE_VERSION_CONFLICT: expected version {expected_version}, got {current_version}"
+                )
+            next_version = current_version + 1
+            created = False
+            target_candidate_id = trimmed_candidate_id
+            target_listing_id = str(existing_candidate.get("listingId") or "")
+            target_zone_id = trimmed_zone or str(existing_candidate.get("heatZoneId") or "")
+            existing_listing = self._listing(target_listing_id)
+            address_id = str(existing_listing.get("addressId") or f"ADDR-{target_listing_id}")
+            prev_addr = self._repo_address(address_id)
+            normalized_addr = _normalize_geocode_address(formatted_address)
+            addr_obj = AddressLocation(
+                address_id=address_id,
+                raw_address=trimmed_address,
+                normalized_address=normalized_addr,
+                city=admin_city or searched_admin.city,
+                district=admin_district or searched_admin.district,
+                village=getattr(prev_addr, "village", "") if prev_addr else "",
+                road=getattr(prev_addr, "road", "") if prev_addr else "",
+                latitude=latitude,
+                longitude=longitude,
+                geocode_precision=precision,
+                geocode_confidence=confidence,
+                h3_res_8=getattr(prev_addr, "h3_res_8", "") if prev_addr else "",
+                h3_res_9=h3_res_9,
+                h3_res_10=getattr(prev_addr, "h3_res_10", "") if prev_addr else "",
+                manual_override_flag=manual_override,
+                tenant_id=visible_tenant,
+                revision=next_version,
+            )
+            listing_dict = {
+                **existing_listing,
+                "address": formatted_address,
+                "latitude": latitude,
+                "longitude": longitude,
+                "geocodeConfidence": confidence,
+                "geocodePrecision": precision,
+                "h3Index": h3_res_9 or None,
+                "tenantId": visible_tenant,
+            }
+            provenance = {
+                "action": action,
+                "addressRaw": trimmed_address,
+                "formattedAddress": formatted_address,
+                "adminCity": admin_city,
+                "adminDistrict": admin_district,
+                "adminCheck": admin_check,
+                "provider": provider,
+                "providerRequestId": provider_request_id,
+                "precision": precision,
+                "confidence": confidence,
+                "observedAt": observed_at,
+                "adoptedAt": occurred_at,
+                "adoptedBy": actor_name,
+                "actorRoleId": actor_role_id,
+                "flags": norm_flags,
+                "requirement": "explicit_review_required" if needs_review else "auto_selectable",
+                "reviewReason": trimmed_reason if needs_review else None,
+                "reviewAcknowledged": bool(review_acknowledged),
+                "riskSummary": trimmed_risk,
+                "correlationId": corr_id,
+                "version": next_version,
+                "manualOverride": manual_override,
+            }
+            candidate_dict = {
+                **existing_candidate,
+                "address": formatted_address,
+                "heatZoneId": target_zone_id,
+                "latitude": latitude,
+                "longitude": longitude,
+                "geocodeConfidence": confidence,
+                "geocodePrecision": precision,
+                "geocodeVersion": next_version,
+                "h3Index": h3_res_9 or None,
+                "geocodeProvenance": provenance,
+            }
+            if self._listing_repository is not None:
+                lst_obj, _, key_obj = self._dict_to_listing(listing_dict)
+                key_obj = ListingDedupKey(
+                    source_id=lst_obj.source_id,
+                    source_listing_id=lst_obj.source_listing_id,
+                    normalized_address=addr_obj.normalized_address,
+                    rent_amount=lst_obj.rent_amount,
+                    area_ping=lst_obj.area_ping,
+                )
+                self._listing_repository.save_listing(lst_obj, addr_obj, key_obj)
+                previous = self._listing_repository.get_candidate(target_candidate_id)
+                if previous is not None:
+                    cand_obj = replace(previous, address=addr_obj, heat_zone_id=target_zone_id)
+                else:
+                    cand_obj = replace(self._dict_to_candidate(candidate_dict), address=addr_obj)
+                self._listing_repository.save_candidate(cand_obj)
+                self._save_listing_metadata(target_listing_id, {"tenantId": visible_tenant, "heatZoneId": target_zone_id})
+                self._save_candidate_metadata(target_candidate_id, {"geocodeProvenance": provenance})
+            for idx, row in enumerate(self._state["listings"]):
+                if row.get("id") == target_listing_id:
+                    self._state["listings"][idx] = listing_dict
+                    break
+            for idx, row in enumerate(self._state["candidates"]):
+                if row.get("id") == target_candidate_id:
+                    self._state["candidates"][idx] = candidate_dict
+                    break
+        else:
+            if not trimmed_zone:
+                raise NetworkListingPolicyError("GEOCODE_HEAT_ZONE_REQUIRED: heatZoneId is required to create a candidate")
+            created = True
+            next_version = 1
+            suffix = uuid.uuid4().hex[:10]
+            target_listing_id = f"L-GEO-{suffix}"
+            target_candidate_id = f"CS-GEO-{suffix}"
+            address_id = f"ADDR-GEO-{suffix}"
+            target_zone_id = trimmed_zone
+            normalized_addr = _normalize_geocode_address(formatted_address)
+            addr_obj = AddressLocation(
+                address_id=address_id,
+                raw_address=trimmed_address,
+                normalized_address=normalized_addr,
+                city=admin_city or searched_admin.city,
+                district=admin_district or searched_admin.district,
+                latitude=latitude,
+                longitude=longitude,
+                geocode_precision=precision,
+                geocode_confidence=confidence,
+                h3_res_9=h3_res_9,
+                manual_override_flag=manual_override,
+                tenant_id=visible_tenant,
+                revision=next_version,
+            )
+            listing_dict = {
+                "id": target_listing_id,
+                "addressId": address_id,
+                "tenantId": visible_tenant,
+                "sourceId": provider,
+                "sourceListingId": provider_request_id,
+                "heatZoneId": target_zone_id,
+                "address": formatted_address,
+                "status": "candidate",
+                "rentPerMonth": 0.0,
+                "areaPing": 0.0,
+                "floor": "",
+                "frontageMeters": None,
+                "listingConfidence": None,
+                "listingConfidenceProvenance": None,
+                "geocodeConfidence": confidence,
+                "geocodePrecision": precision,
+                "latitude": latitude,
+                "longitude": longitude,
+                "h3Index": h3_res_9 or None,
+                "hardRuleFailures": None,
+                "candidateId": target_candidate_id,
+                "convertedAt": occurred_at,
+                "sourceEvidence": [f"EV-{target_listing_id}-geocode"],
+                "firstSeenAt": observed_at,
+            }
+            provenance = {
+                "action": action,
+                "addressRaw": trimmed_address,
+                "formattedAddress": formatted_address,
+                "adminCity": admin_city,
+                "adminDistrict": admin_district,
+                "adminCheck": admin_check,
+                "provider": provider,
+                "providerRequestId": provider_request_id,
+                "precision": precision,
+                "confidence": confidence,
+                "observedAt": observed_at,
+                "adoptedAt": occurred_at,
+                "adoptedBy": actor_name,
+                "actorRoleId": actor_role_id,
+                "flags": norm_flags,
+                "requirement": "explicit_review_required" if needs_review else "auto_selectable",
+                "reviewReason": trimmed_reason if needs_review else None,
+                "reviewAcknowledged": bool(review_acknowledged),
+                "riskSummary": trimmed_risk,
+                "correlationId": corr_id,
+                "version": next_version,
+                "manualOverride": manual_override,
+            }
+            unmeasured_flags = ["HARD_RULE_UNMEASURED", "RENT_UNMEASURED", "AREA_UNMEASURED"]
+            candidate_dict = {
+                "id": target_candidate_id,
+                "tenantId": visible_tenant,
+                "listingId": target_listing_id,
+                "heatZoneId": target_zone_id,
+                "title": formatted_address,
+                "address": formatted_address,
+                "status": "missingdata",
+                "score": None,
+                "recommendation": None,
+                "modelVersion": None,
+                "datasetSnapshotId": None,
+                "reviewId": None,
+                "missingData": list(unmeasured_flags),
+                "feasibilityFlags": list(unmeasured_flags),
+                "latitude": latitude,
+                "longitude": longitude,
+                "geocodeConfidence": confidence,
+                "geocodePrecision": precision,
+                "geocodeVersion": next_version,
+                "h3Index": h3_res_9 or None,
+                "geocodeProvenance": provenance,
+            }
+            if self._listing_repository is not None:
+                lst_obj = Listing(
+                    listing_id=target_listing_id,
+                    source_listing_id=provider_request_id,
+                    source_id=provider,
+                    address_id=address_id,
+                    listing_status="candidate",
+                    rent_amount=0.0,
+                    area_ping=0.0,
+                    floor="",
+                    frontage_m=0.0,
+                    confidence=None,
+                    snapshot_id="",
+                    tenant_id=visible_tenant,
+                )
+                key_obj = ListingDedupKey(
+                    source_id=provider,
+                    source_listing_id=provider_request_id,
+                    normalized_address=normalized_addr,
+                    rent_amount=0.0,
+                    area_ping=0.0,
+                )
+                self._listing_repository.save_listing(lst_obj, addr_obj, key_obj)
+                cand_site = CandidateSite(
+                    candidate_site_id=target_candidate_id,
+                    listing_id=target_listing_id,
+                    address_id=address_id,
+                    target_format_code="",
+                    site_status="missingdata",
+                )
+                cand_obj = CandidateSiteDraft(
+                    listing=lst_obj,
+                    address=addr_obj,
+                    candidate_site=cand_site,
+                    feasibility_flags=tuple(unmeasured_flags),
+                    heat_zone_id=target_zone_id,
+                    listing_source=provider,
+                    status=ListingPipelineStatus.CANDIDATE,
+                    score=None,
+                    recommendation=None,
+                    model_version=None,
+                    dataset_snapshot_id=None,
+                    review_id=None,
+                )
+                self._listing_repository.save_candidate(cand_obj)
+                self._save_listing_metadata(
+                    target_listing_id,
+                    {
+                        "tenantId": visible_tenant,
+                        "status": "candidate",
+                        "heatZoneId": target_zone_id,
+                        "frontageMeters": None,
+                        "hardRuleFailures": None,
+                        "candidateId": target_candidate_id,
+                        "convertedAt": occurred_at,
+                        "sourceEvidence": [f"EV-{target_listing_id}-geocode"],
+                        "firstSeenAt": observed_at,
+                    },
+                    initialize_scope=True,
+                )
+                self._save_candidate_metadata(
+                    target_candidate_id,
+                    {
+                        "title": formatted_address,
+                        "score": None,
+                        "recommendation": None,
+                        "modelVersion": None,
+                        "datasetSnapshotId": None,
+                        "missingData": list(unmeasured_flags),
+                        "reviewId": None,
+                        "geocodeProvenance": provenance,
+                    },
+                )
+            self._state["listings"].append(listing_dict)
+            self._state["candidates"].append(candidate_dict)
+
+        audit = self._audit(
+            action="geocode.adopt",
+            target_id=target_candidate_id,
+            actor_role_id=actor_role_id,
+            actor_name=actor_name,
+            correlation_id=corr_id,
+            metadata={
+                "listingId": target_listing_id,
+                "heatZoneId": target_zone_id,
+                "provider": provider,
+                "providerRequestId": provider_request_id,
+                "precision": precision,
+                "confidence": confidence,
+                "version": next_version,
+                "created": created,
+                "manualOverride": manual_override,
+            },
+        )
+        result = {
+            "status": "adopted",
+            "created": created,
+            "candidate": _copy(candidate_dict),
+            "listing": _copy(listing_dict),
+            "geocodeReceipt": _copy(provenance),
+            "version": next_version,
+            "auditEvent": audit,
+            "correlationId": corr_id,
+            "replayed": False,
         }
         self._save_write(write, result)
         return result
@@ -3046,6 +3895,56 @@ class NetworkListingService:
                 "summary": "Reasoned review is available after scoring gate." if candidate_created else "No candidate review packet yet.",
             },
         ]
+
+
+def search_geocode(
+    service: Any,
+    *,
+    address: str,
+    actor_role_id: str,
+    actor_name: str | None,
+    correlation_id: str | None,
+    geocode_provider: Callable[[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Admit, look up, then record one address search.
+
+    ``service`` is a ``NetworkListingService`` or the tenant proxy of the live
+    resolver. The proxy locks the tenant for each method call, so the billable
+    HTTP lookup sits between two calls: no tenant lock or database transaction
+    is held while the provider answers.
+    """
+    actor = {"actor_role_id": actor_role_id, "actor_name": actor_name}
+    admitted = service.admit_geocode_search(address=address, **actor)
+    trimmed = admitted["address"]
+    corr_id = (correlation_id or "").strip() or f"corr-geocode-{uuid.uuid4().hex[:12]}"
+
+    def reject(error: RuntimeError) -> RuntimeError:
+        service.record_geocode_search_rejection(
+            address=trimmed, reason=str(error), correlation_id=corr_id, **actor
+        )
+        return error
+
+    if admitted["savedRecordId"] is not None:
+        raise reject(NetworkListingPolicyError(
+            "GEOCODE_BILLING_GUARD_UNCHANGED_ADDRESS: address is unchanged after "
+            f"normalization; {admitted['savedRecordId']} already saves its coordinates (#1418)"
+        ))
+    if geocode_provider is None:
+        raise reject(NetworkListingGeocodeUnavailable(
+            "ODP-GEOCODER-UNCONFIGURED: no approved geocode provider is configured"
+        ))
+    try:
+        raw_payload = geocode_provider(trimmed, corr_id)
+    except NetworkListingGeocodeUnavailable as exc:
+        reject(exc)
+        raise
+    if not isinstance(raw_payload, dict):
+        raise reject(NetworkListingGeocodeUnavailable(
+            "ODP-GEOCODER-MALFORMED: provider returned an invalid payload"
+        ))
+    return service.record_geocode_search(
+        address=trimmed, raw_payload=raw_payload, correlation_id=corr_id, **actor
+    )
 
 
 __all__ = [

@@ -128,3 +128,28 @@ def test_the_retrofit_version_carries_evaluable_thresholds() -> None:
             f'"op": "<=", "value": {value}}}'
         )
         assert fragment in retrofit
+
+
+def test_operational_dimensions_use_an_ordered_expand_only_revision() -> None:
+    import ast
+
+    path = Path("infra/db/migrations/versions/0034_forecast_operational_dimensions.py")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    versions = {
+        node.target.id: ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    assert versions == {"revision": "0034", "down_revision": "0033"}
+    assert "000040_forecast_operational_dimensions.sql" in path.read_text(encoding="utf-8")
+    sql = Path("infra/db/migrations/000040_forecast_operational_dimensions.sql").read_text(encoding="utf-8")
+    assert "CREATE OR REPLACE FUNCTION workflow.seed_forecast_alert_policy(p_tenant_id UUID)" in sql
+    assert "SELECT workflow.seed_forecast_alert_policy(t.tenant_id) FROM core.tenants t;" in sql
+    assert "CREATE TRIGGER" not in sql
+    assert "CREATE TABLE" not in sql
+    assert "UPDATE workflow.decision_policies SET effective_to = v_boundary" in sql
+    assert "four-light-policy-v2" in sql
+    # Migration data must not silently replace historical thresholds or erase
+    # policies referenced by already-saved alerts/decisions.
+    assert "SET parameters" not in sql
+    assert "DELETE FROM" not in sql

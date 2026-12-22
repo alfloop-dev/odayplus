@@ -146,3 +146,136 @@ def test_two_PG_initially_absent_writers_audit_only_actual_committed_insert_winn
         "SELECT COUNT(*) AS count FROM durable_documents WHERE collection = ? AND doc_id = ?",
         (left.evidence._collection(value_left.tenant_id), value_left.evidence_id),
     )["count"] == 1
+
+
+def _simulate_outage_and_promotion(first, value):
+    """A recorded equipment outage and an executed promotion before the origin."""
+    from modules.forecastops.domain.forecasting import EquipmentDowntimeEvent
+    from modules.intervention.domain.lifecycle import (
+        ExecutionRecord,
+        Intervention,
+        InterventionKind,
+        InterventionStatus,
+        ObservationWindow,
+        ObservationWindowSpec,
+    )
+
+    tenant, store = value.tenant_id, value.store_id
+    day = timedelta(days=1)
+    ForecastOpsService(
+        repository=first.forecastops_repository, runtime_mode="poc",
+        policy_repository=InMemoryDecisionPolicyRepository([default_forecast_alert_policy(tenant)]),
+    ).forecast([ForecastInput(
+        store_id=store, tenant_id=tenant, target_metric="equipment_downtime",
+        prediction_origin_time=ORIGIN, operational_events=(EquipmentDowntimeEvent(
+            "engineering-PG-outage", tenant, store, (ORIGIN - day).date(), "M-PG", 250.0, 1000.0,
+            started_at=ORIGIN - day + timedelta(hours=8),
+            ended_at=ORIGIN - day + timedelta(hours=12, minutes=10),
+            fault_code="E-PG", source_snapshot_ids=("engineering-PG-outage-snap",),
+            data_quality_score=1.0),),
+    )], prediction_run_id="engineering-PG-outage-run-" + str(uuid4()), scored_at=ORIGIN)
+    promotion = "intervention-" + str(uuid4())
+    first.intervention_repository.save(Intervention(
+        intervention_id=promotion, store_id=store, kind=InterventionKind.PROMOTION,
+        status=InterventionStatus.OBSERVING, trigger_ref="engineering-PG", expected_outcome="engineering",
+        planned_start=ORIGIN - 3 * day, planned_end=ORIGIN + day, window_spec=ObservationWindowSpec(7, 7),
+        created_by="engineering", created_at=ORIGIN - 5 * day,
+        execution=ExecutionRecord("engineering-PG-exec", "engineering", ORIGIN - 3 * day, "executed", "cid"),
+        observation_window=ObservationWindow(ORIGIN - 3 * day, 7, 7),
+    ))
+    return promotion
+
+
+def test_two_PG_owners_reproduce_the_same_stage_c_judgement_from_actual_sources(owners):
+    """Simulated outage and promotion on real PG owners; judgement on read only."""
+    from dataclasses import replace
+
+    _, (first, _second), readers, actors, (value, _) = owners
+    promotion = _simulate_outage_and_promotion(first, value)
+    day = timedelta(days=1)
+    issue_id = value.issue_id
+    assessments = tuple(reader.assess_current(principal=actor, issue_id=issue_id,
+                                              correlation_id="engineering-PG-stage-c")
+                        for reader, actor in zip(readers, actors, strict=True))
+    assert assessments[0] == assessments[1]
+    judged = {row.category: row for row in assessments[0].judgements}
+    assert judged["Equipment Availability"].state == "supported"
+    assert any(row.source_id == "engineering-PG-outage" and row.observed_start == ORIGIN - day
+               + timedelta(hours=8) for row in judged["Equipment Availability"].evidence)
+    assert judged["Promotion"].state == "supported"
+    cited = next(row for row in judged["Promotion"].evidence if row.role == "supporting")
+    assert (cited.source_id, cited.source_version) == (promotion, "engineering-PG-exec")
+    assert judged["Seasonality"].state == judged["Competitor"].state == "unknown"
+    retained = readers[0].capture(principal=actors[0], issue_id=issue_id, correlation_id="engineering-PG-capture")
+    assert readers[1].assess_retained(principal=replace(actors[1]), evidence_id=retained.evidence_id,
+                                      correlation_id="engineering-PG-retained") == assessments[0]
+
+
+def test_store_ops_evidence_route_shows_the_readers_PG_stage_c_judgement(owners, monkeypatch):
+    """Signed HTTP through the original Store Ops route and factory reader on PG."""
+    from fastapi import FastAPI, Request
+    from fastapi.testclient import TestClient
+
+    from apps.api.app.routes.operator_modules.store_ops import create_operator_store_ops_router
+    from apps.api.oday_api.security import dependencies
+    from modules.opsboard.auth import AuthBoundaryConfig, AuthenticationBoundary
+    from shared.api.errors import install_error_handlers
+    from tests.security.test_feature_flag_admin_authorization import ISSUER, SIGNING_KEY, _headers
+
+    _, (first, _second), readers, actors, (value, _) = owners
+    promotion = _simulate_outage_and_promotion(first, value)
+    tenant, store = value.tenant_id, value.store_id
+    brand = first.store_repository.get_store(store).brand_id
+    boundary = AuthenticationBoundary(AuthBoundaryConfig(
+        issuer=ISSUER, audiences=frozenset({"unit-feature-api"}),
+        signing_keys={SIGNING_KEY.kid: SIGNING_KEY}, principal_mappings={
+            name: {"roles": ["operations_manager"], "scope": {
+                "tenant_id": tenant, "store_ids": [store], "brand_ids": [brand_id],
+                "region_ids": ["north"], "modules": ["operator_console"], "clearance": "confidential",
+            }} for name, brand_id in (("engineering-PG-ops", brand), ("engineering-PG-other-brand", str(uuid4())))
+        },
+    ), audit_log=first.audit_log)
+    monkeypatch.setattr(dependencies, "default_boundary", lambda: boundary)
+    app = FastAPI()
+    install_error_handlers(app)
+
+    @app.middleware("http")
+    async def correlation(request: Request, call_next):
+        request.state.correlation_id = request.headers.get("x-correlation-id", "engineering-PG-cid")
+        return await call_next(request)
+
+    app.include_router(create_operator_store_ops_router(
+        repository=first.store_ops_repository, store_repository=first.store_repository,
+        forecastops_repository=first.forecastops_repository,
+        diagnostic_evidence_reader_factory=first.diagnostic_evidence_reader,
+        audit_log=first.audit_log, require_live_data=True,
+    ), prefix="/api/v1")
+    url = f"/api/v1/operator/store-ops/issues/{value.issue_id}/evidence"
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(url, headers=_headers("engineering-PG-ops", correlation_id="engineering-PG-route"))
+        denied = client.get(url, headers=_headers("engineering-PG-other-brand",
+                                                  correlation_id="engineering-PG-route-denied"))
+    assert response.status_code == 200, response.text
+    forecast = response.json()["forecast"]
+    assert forecast["status"] == "recorded"
+    root = forecast["data"]["rootCause"]
+    direct = readers[1].assess_current(principal=actors[1], issue_id=value.issue_id,
+                                       correlation_id="engineering-PG-direct")
+    assert (root["state"], root["assessmentId"], root["sourceSha256"]) == (
+        "assessed", direct.assessment_id, direct.source_sha256)
+    assert root["causalEffectEstimated"] is False and root["accuracyValidated"] is False
+    shown = {row["category"]: row for row in root["judgements"]}
+    assert [row["category"] for row in root["judgements"]] == [row.category for row in direct.judgements]
+    assert {category: row["state"] for category, row in shown.items()} == {
+        row.category: row.state for row in direct.judgements}
+    assert any(ref["sourceId"] == "engineering-PG-outage" and ref["recordedAt"]
+               for ref in shown["Equipment Availability"]["evidence"])
+    assert any((ref["role"], ref["sourceId"], ref["sourceVersion"]) == (
+        "supporting", promotion, "engineering-PG-exec") for ref in shown["Promotion"]["evidence"])
+    assert shown["Seasonality"]["state"] == "unknown" and shown["Seasonality"]["evidence"] == []
+    # Judged on read only: the route retains no diagnostic evidence.
+    assert first.engine.query_one(
+        "SELECT COUNT(*) AS count FROM durable_documents WHERE collection = ?",
+        (first.diagnostic_evidence_repository._collection(tenant),),
+    )["count"] == 0
+    assert denied.status_code == 404 and value.forecast_output_id not in denied.text

@@ -1006,8 +1006,13 @@ Supports all three creation entry points:
 export type CreateActionPayload = {
   actorName?: string | null;
   actorRoleId?: string | null;
+  adliftJobId?: string | null;
+  adliftReportId?: string | null;
+  adliftReportVersion?: number | null;
   budget?: number;
+  campaignId?: string | null;
   channel?: string;
+  interventionId?: string | null;
   kind?: string;
   name: string;
   objective: string;
@@ -1416,6 +1421,42 @@ export type FranchiseeReportRequest = {
   category: string;
   message: string;
   storeId?: string | null;
+};
+
+/** GeocodeAdoptPayload */
+export type GeocodeAdoptPayload = {
+  action: "candidate_selected" | "low_confidence_override" | "search_rejected";
+  addressRaw: string;
+  candidateId?: string | null;
+  expectedVersion?: number | null;
+  flags?: string[];
+  heatZoneId?: string | null;
+  requirement?: "auto_selectable" | "explicit_review_required";
+  reviewAcknowledged?: boolean;
+  reviewReason?: string | null;
+  riskSummary?: string;
+  selected?: GeocodeSelectedPayload | null;
+};
+
+/** GeocodeSearchPayload */
+export type GeocodeSearchPayload = {
+  address: string;
+  addressChangeKind?: "create" | "modify" | "unchanged";
+  heatZoneId?: string | null;
+  previousAddress?: string | null;
+};
+
+/** GeocodeSelectedPayload */
+export type GeocodeSelectedPayload = {
+  confidence?: number | null;
+  formattedAddress?: string;
+  h3Index?: string | null;
+  latitude: number;
+  longitude: number;
+  observedAt?: string | null;
+  precision: string;
+  provider: string;
+  providerRequestId: string;
 };
 
 /** HTTPValidationError */
@@ -3107,6 +3148,11 @@ export type TotalCountAccuracy = "EXACT" | "ESTIMATED";
 export type TransitionActionPayload = {
   actorName?: string | null;
   actorRoleId?: string | null;
+  adliftJobId?: string | null;
+  adliftReportId?: string | null;
+  adliftReportVersion?: number | null;
+  campaignId?: string | null;
+  interventionId?: string | null;
   targetStatus: string;
 };
 
@@ -3573,6 +3619,8 @@ export const API_PATHS = {
   "/api/v1/operator/issues/{issue_id}/{action_type}": ["POST"],
   "/api/v1/operator/network-listings": ["GET"],
   "/api/v1/operator/network-listings/": ["GET"],
+  "/api/v1/operator/network-listings/geocode/adopt": ["POST"],
+  "/api/v1/operator/network-listings/geocode/search": ["POST"],
   "/api/v1/operator/network-listings/intake": ["GET"],
   "/api/v1/operator/network-listings/intake/submit": ["POST"],
   "/api/v1/operator/network-listings/intake/{intake_id}": ["GET"],

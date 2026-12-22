@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -8,6 +9,11 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, s
 from pydantic import BaseModel, ConfigDict, Field
 
 from apps.api.oday_api.runtime_mode import live_data_required
+from modules.forecastops.application.root_cause_evidence import ScopedDiagnosticEvidenceReader
+from modules.forecastops.domain.root_cause import (
+    DiagnosticEvidenceDenied,
+    DiagnosticEvidenceUnavailable,
+)
 from modules.opsboard.application.store_ops import (
     DurableStoreOpsRepository,
     StoreOpsConcurrentWriteConflict,
@@ -18,7 +24,7 @@ from modules.opsboard.application.store_ops import (
     StoreOpsService,
 )
 from modules.opsboard.application.store_ops_audit_delivery import StoreOpsAuditDelivery
-from modules.opsboard.application.store_ops_forecast import current_issue_forecast
+from modules.opsboard.application.store_ops_forecast import current_issue_forecast, with_root_cause
 from modules.opsboard.application.store_ops_native_summary import native_store_summary
 from modules.opsboard.application.store_ops_scope import ScopedStoreOpsRepository, binding_hash
 from modules.opsboard.domain.r4_dtos import AttachmentUploadRequest
@@ -72,6 +78,7 @@ def create_operator_store_ops_router(
     store_repository: Any = None,
     machine_repository: Any = None,
     forecastops_repository: Any = None,
+    diagnostic_evidence_reader_factory: Callable[[], ScopedDiagnosticEvidenceReader] | None = None,
     delivery_job_queue: Any = None,
     audit_log: InMemoryAuditLog | None = None,
     require_live_data: bool | None = None,
@@ -259,6 +266,26 @@ def create_operator_store_ops_router(
                                 metadata={**event["metadata"], "workflowAuditId": event["id"]},
                             )
                         )
+            if (
+                operation == "store_ops.issue_evidence" and isinstance(result, dict)
+                and diagnostic_evidence_reader_factory is not None
+                and result["forecast"].get("status") == "recorded"
+            ):
+                # Stage C judgement in the reader's own transaction, after this
+                # authorized read committed: a reader SQL failure cannot abort
+                # the Store Ops transaction. The reader re-checks current scope;
+                # the projection shows only a judgement of this exact Forecast.
+                assessment = None
+                try:
+                    reader = diagnostic_evidence_reader_factory()
+                    if type(reader) is ScopedDiagnosticEvidenceReader and reader.engine is engine:
+                        assessment = reader.assess_current(
+                            principal=principal, issue_id=result["forecast"]["issueId"],
+                            correlation_id=request.state.correlation_id,
+                        )
+                except (DiagnosticEvidenceDenied, DiagnosticEvidenceUnavailable):
+                    assessment = None
+                result["forecast"] = with_root_cause(result["forecast"], assessment, tenant_id=tenant_id)
             if delivery is not None:
                 # Delivery metadata belongs to response envelopes, not raw
                 # issue or attachment dictionaries returned by the service.

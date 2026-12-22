@@ -2,7 +2,7 @@
 
 import { recordedMapFreshness } from "./heatZoneRecordedEvidence";
 
-import { useMemo, useState } from "react";
+import { useMemo, type ReactNode } from "react";
 import dynamic from "next/dynamic";
 import type { OperatorRoleId } from "../navigation";
 import type { Candidate, Listing, OperatorHeatZone } from "../types";
@@ -19,7 +19,14 @@ import {
   operatorListingToMapListing,
 } from "./heatZoneMapAdapters";
 import { GeocoderSearchPanel } from "./geocoder";
-import type { GeocodeAuditEvent } from "./geocoder";
+import type {
+  CandidateAssessment,
+  GeocodeAuditEvent,
+  GeocodeCandidate,
+  GeocodeProvenanceRecord,
+  GeocoderApiError,
+  searchAddress,
+} from "./geocoder";
 import { canSearchAddress, canSelectGeocodeCandidate } from "./geocoder/geocoderPermissions";
 import type {
   CandidateSite as MapCandidateSite,
@@ -55,6 +62,16 @@ const FIND_AREAS_MAP_LAYERS = "h3,listings,candidates,freshness";
 
 const ZONE_NAME_SUFFIX = /(生活圈|商圈|住宅圈|學區|副都心)$/;
 
+export type PersistedGeocodeCandidateView = {
+  candidateId: string;
+  heatZoneId: string;
+  address: string;
+  latitude: number;
+  longitude: number;
+  version: number;
+  provenance: GeocodeProvenanceRecord;
+};
+
 export type FindAreasPanelProps = {
   activeRoleId: OperatorRoleId;
   fixturesAllowed: boolean;
@@ -75,6 +92,27 @@ export type FindAreasPanelProps = {
   onOpenSurvey?: (targetId: string) => void;
   onOpenListingSearch?: () => void;
   onOpenAreaPlanning?: () => void;
+  geocoderSearchImpl?: typeof searchAddress;
+  geocoderConfigured?: boolean;
+  geocodeSubmitting?: boolean;
+  geocodePersistError?: GeocoderApiError | null;
+  /** Identity of the adoption already saved in this context; disables a repeat confirm. */
+  geocodeAdoptedIdentity?: string | null;
+  persistedGeocodeCandidates?: ReadonlyArray<PersistedGeocodeCandidateView>;
+  persistedRejectionReceipt?: GeocodeProvenanceRecord | null;
+  selectedCandidateId?: string | null;
+  onAdoptGeocode?: (selection: {
+    candidate: GeocodeCandidate;
+    assessment: CandidateAssessment;
+    audit: GeocodeAuditEvent;
+  }) => void;
+  onRejectGeocode?: (audit: GeocodeAuditEvent) => void;
+  onCancelGeocodeSelection?: () => void;
+  onSelectCandidate?: (candidateId: string) => void;
+  onOpenCandidateWorkflow?: (candidateId: string, tab: "candidates" | "compare") => void;
+  activeFindAreasView?: "map" | "market-intelligence";
+  onChangeFindAreasView?: (view: "map" | "market-intelligence") => void;
+  marketIntelligenceSlot?: ReactNode;
 };
 
 export function FindAreasPanel({
@@ -96,6 +134,22 @@ export function FindAreasPanel({
   onToggleTracked,
   selectedZone,
   viewModel,
+  geocoderSearchImpl,
+  geocoderConfigured,
+  geocodeSubmitting = false,
+  geocodePersistError = null,
+  geocodeAdoptedIdentity = null,
+  persistedGeocodeCandidates = [],
+  persistedRejectionReceipt = null,
+  selectedCandidateId = null,
+  onAdoptGeocode,
+  onRejectGeocode,
+  onCancelGeocodeSelection,
+  onSelectCandidate,
+  onOpenCandidateWorkflow,
+  activeFindAreasView = "map",
+  onChangeFindAreasView,
+  marketIntelligenceSlot,
 }: FindAreasPanelProps) {
   const fixtureMap = fixturesAllowed && !heatZones.some((zone) => zone.recordedMap);
   const mapZones = useMemo<MapHeatZone[]>(
@@ -127,12 +181,18 @@ export function FindAreasPanel({
   );
   const selectedMapZoneId = selectedZone?.id ?? heatZones[0]?.id ?? "";
   const lensName = viewModel.lenses.find((lens) => lens.id === effectiveLens)?.label ?? effectiveLens;
-  // The accepted geocode is held here as a receipt rather than written through:
-  // the production geocoder endpoint is not yet wired (see
-  // docs/design/ODAY_PLUS_UNOWNED_CAPABILITY_SCOPE_DECISION_2026-08-03.md
-  // §5, UX-SCR-EXP-001), so this surface shows what WOULD be persisted, with
-  // its audit fields, instead of silently dropping the operator's decision.
-  const [geocodeReceipt, setGeocodeReceipt] = useState<GeocodeAuditEvent | null>(null);
+
+  const activePersistedGeocode = useMemo(() => {
+    if (selectedCandidateId) {
+      const exact = persistedGeocodeCandidates.find((item) => item.candidateId === selectedCandidateId);
+      if (exact) return exact;
+    }
+    if (selectedZone) {
+      const inZone = persistedGeocodeCandidates.find((item) => item.heatZoneId === selectedZone.id);
+      if (inZone) return inZone;
+    }
+    return persistedGeocodeCandidates[0] ?? null;
+  }, [persistedGeocodeCandidates, selectedCandidateId, selectedZone]);
 
   return (
     <div className={styles.panel} data-screen-label="Network 找區域" data-testid="network-panel-find-areas" role="tabpanel">
@@ -156,6 +216,38 @@ export function FindAreasPanel({
             ))}
           </div>
         </section>
+        {onChangeFindAreasView ? (
+          <section className={styles.card} aria-labelledby="find-areas-view-title">
+            <h3 className={styles.cardKicker} id="find-areas-view-title">
+              檢視
+            </h3>
+            <div
+              aria-label="找區域檢視切換"
+              className={styles.lensList}
+              data-testid="network-find-areas-view-toggle"
+              role="group"
+            >
+              <button
+                aria-pressed={activeFindAreasView === "map"}
+                className={styles.lensButton}
+                data-testid="find-areas-view-map"
+                onClick={() => onChangeFindAreasView("map")}
+                type="button"
+              >
+                地圖／熱區
+              </button>
+              <button
+                aria-pressed={activeFindAreasView === "market-intelligence"}
+                className={styles.lensButton}
+                data-testid="find-areas-view-market-intelligence"
+                onClick={() => onChangeFindAreasView("market-intelligence")}
+                type="button"
+              >
+                市場資料
+              </button>
+            </div>
+          </section>
+        ) : null}
         <section className={`${styles.card} ${styles.legend}`} aria-labelledby="find-areas-legend-title">
           <h3 className={styles.cardKicker} id="find-areas-legend-title">
             圖例
@@ -194,25 +286,32 @@ export function FindAreasPanel({
       </div>
 
       <div className={styles.center}>
-        <div className={styles.mapFrame} data-testid="find-areas-map-frame">
-          {!fixturesAllowed && heatZones.some((zone) => !zone.recordedMap || zone.recordedMap.geometry === null || zone.recordedMap.centroid === null) ? (
-            <p data-testid="find-areas-map-geometry-unavailable" role="status">
-              地圖 geometry 尚未可用；列表仍可用於審查。
-            </p>
-          ) : null}
-          <HeatZoneMap
-            caption={`HeatZone Lens：${lensName}`}
-            candidates={mapCandidates}
-            dataSource={fixtureMap ? "fixture" : "api"}
-            freshness={mapFreshness}
-            layerQuery={FIND_AREAS_MAP_LAYERS}
-            lensScores={lensScores}
-            listings={mapListings}
-            productionMode={!fixturesAllowed}
-            selectedZoneId={selectedMapZoneId}
-            zones={mapZones}
-          />
-        </div>
+        {activeFindAreasView === "market-intelligence" && marketIntelligenceSlot ? (
+          <div data-testid="find-areas-market-intelligence-slot">
+            {marketIntelligenceSlot}
+          </div>
+        ) : (
+          <div className={styles.mapFrame} data-testid="find-areas-map-frame">
+            {!fixturesAllowed && heatZones.some((zone) => !zone.recordedMap || zone.recordedMap.geometry === null || zone.recordedMap.centroid === null) ? (
+              <p data-testid="find-areas-map-geometry-unavailable" role="status">
+                地圖 geometry 尚未可用；列表仍可用於審查。
+              </p>
+            ) : null}
+            <HeatZoneMap
+              caption={`HeatZone Lens：${lensName}`}
+              candidates={mapCandidates}
+              dataSource={fixtureMap ? "fixture" : "api"}
+              freshness={mapFreshness}
+              layerQuery={FIND_AREAS_MAP_LAYERS}
+              lensScores={lensScores}
+              listings={mapListings}
+              productionMode={!fixturesAllowed}
+              selectedCandidateId={selectedCandidateId}
+              selectedZoneId={selectedMapZoneId}
+              zones={mapZones}
+            />
+          </div>
+        )}
 
         <section className={styles.tray} aria-labelledby="find-areas-tray-title">
           <div className={styles.trayHeading}>
@@ -249,19 +348,53 @@ export function FindAreasPanel({
         </section>
 
         {/*
-          Address search is not in the Package 10 Find Areas layout; it was added
-          later (UX-SCR-EXP-001). It sits under the tray as one more card in the
-          same column so it never pushes the map or the zone detail around.
+          Address search is backed by the canonical NetworkListings geocode
+          search & adoption endpoints (UX-SCR-EXP-001 / W11). Receipts are
+          rendered strictly from server-persisted candidate provenance or
+          audited rejection receipts — never from local-only React state.
         */}
         <div className={styles.geocoder}>
           <GeocoderSearchPanel
             actorRoleId={activeRoleId}
             canSearch={canSearchAddress(activeRoleId)}
             canSelect={canSelectGeocodeCandidate(activeRoleId)}
-            onAudit={setGeocodeReceipt}
-            onSelect={() => undefined}
+            configuredOverride={geocoderConfigured}
+            onAudit={(event) => {
+              if (event.action === "search_rejected") {
+                onRejectGeocode?.(event);
+              }
+            }}
+            onCancelSelection={onCancelGeocodeSelection}
+            onSelect={(selection) => {
+              onAdoptGeocode?.(selection);
+            }}
+            persistError={geocodePersistError}
+            adoptedIdentity={geocodeAdoptedIdentity}
+            persistedAddress={activePersistedGeocode?.address ?? null}
+            searchImpl={geocoderSearchImpl}
+            submitting={geocodeSubmitting}
           />
-          {geocodeReceipt ? <GeocodeReceipt receipt={geocodeReceipt} /> : null}
+          {activePersistedGeocode ? (
+            <PersistedGeocodeReceipt
+              record={activePersistedGeocode}
+              onFocusMap={onSelectCandidate ? () => onSelectCandidate(activePersistedGeocode.candidateId) : undefined}
+              onOpenCandidates={
+                onOpenCandidateWorkflow
+                  ? () => onOpenCandidateWorkflow(activePersistedGeocode.candidateId, "candidates")
+                  : undefined
+              }
+              onOpenCompare={
+                onOpenCandidateWorkflow
+                  ? () => onOpenCandidateWorkflow(activePersistedGeocode.candidateId, "compare")
+                  : undefined
+              }
+              onOpenMarketIntelligence={
+                onChangeFindAreasView ? () => onChangeFindAreasView("market-intelligence") : undefined
+              }
+            />
+          ) : persistedRejectionReceipt ? (
+            <PersistedRejectionReceipt receipt={persistedRejectionReceipt} />
+          ) : null}
         </div>
       </div>
 
@@ -362,29 +495,74 @@ export function FindAreasPanel({
   );
 }
 
-function GeocodeReceipt({ receipt }: { receipt: GeocodeAuditEvent }) {
+function PersistedGeocodeReceipt({
+  record,
+  onFocusMap,
+  onOpenCandidates,
+  onOpenCompare,
+  onOpenMarketIntelligence,
+}: {
+  record: PersistedGeocodeCandidateView;
+  onFocusMap?: () => void;
+  onOpenCandidates?: () => void;
+  onOpenCompare?: () => void;
+  onOpenMarketIntelligence?: () => void;
+}) {
+  const { provenance } = record;
   return (
     <div className={styles.geocodeReceipt} data-testid="find-areas-geocode-receipt" role="status">
       <strong>
-        {receipt.action === "low_confidence_override"
-          ? "已採用（人工覆核）"
-          : receipt.action === "candidate_selected"
-            ? "已採用"
-            : "已記錄為無法定位"}
+        {provenance.manualOverride || provenance.action === "low_confidence_override"
+          ? "已保存（人工覆核）"
+          : "已保存"}
       </strong>
+      <span>候選點 {record.candidateId} · v{record.version}</span>
+      <span>{record.address || provenance.addressRaw}</span>
+      <span>
+        {record.latitude.toFixed(6)}, {record.longitude.toFixed(6)} ·
+        精度 {provenance.precision || "未提供"} · 來源 {provenance.provider || "未提供"}
+      </span>
+      {provenance.flags.length > 0 ? <span>品質旗標 {provenance.flags.join("、")}</span> : null}
+      {provenance.reviewReason ? <span>覆核理由 {provenance.reviewReason}</span> : null}
+      <span>
+        操作者 {provenance.actorRoleId} · {provenance.adoptedAt}
+        {provenance.correlationId ? ` · correlation_id ${provenance.correlationId}` : ""}
+      </span>
+      <div>
+        {onFocusMap ? (
+          <button className={styles.secondaryAction} onClick={onFocusMap} type="button">
+            在地圖標記
+          </button>
+        ) : null}
+        {onOpenCandidates ? (
+          <button className={styles.secondaryAction} onClick={onOpenCandidates} type="button">
+            查看候選點
+          </button>
+        ) : null}
+        {onOpenCompare ? (
+          <button className={styles.secondaryAction} onClick={onOpenCompare} type="button">
+            加入比較
+          </button>
+        ) : null}
+        {onOpenMarketIntelligence ? (
+          <button className={styles.secondaryAction} onClick={onOpenMarketIntelligence} type="button">
+            查看市場資料
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function PersistedRejectionReceipt({ receipt }: { receipt: GeocodeProvenanceRecord }) {
+  return (
+    <div className={styles.geocodeReceipt} data-testid="find-areas-geocode-receipt" role="status">
+      <strong>已記錄為無法定位</strong>
       <span>{receipt.addressRaw}</span>
-      {receipt.selected ? (
-        <span>
-          {receipt.selected.latitude.toFixed(6)}, {receipt.selected.longitude.toFixed(6)} ·
-          精度 {receipt.selected.precision || "未提供"} · 來源 {receipt.selected.provider || "未提供"}
-        </span>
-      ) : (
-        <span>未取得座標；後續流程不會有推估位置。</span>
-      )}
-      {receipt.flags.length > 0 ? <span>品質旗標 {receipt.flags.join("、")}</span> : null}
+      <span>未取得座標；後續流程不會有推估位置。</span>
       {receipt.reviewReason ? <span>覆核理由 {receipt.reviewReason}</span> : null}
       <span>
-        操作者 {receipt.actorRoleId} · {receipt.occurredAt}
+        操作者 {receipt.actorRoleId} · {receipt.adoptedAt}
         {receipt.correlationId ? ` · correlation_id ${receipt.correlationId}` : ""}
       </span>
     </div>
