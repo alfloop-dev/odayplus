@@ -10,7 +10,8 @@
  *   6. Submit-for-approval flow on a DRAFT action (approval panel)
  *   7. Ineffective / inconclusive actions are blocked from direct closeout
  *   8. Effective action can be closed — audit log is emitted
- *   9. Observing action shows PENDING outcome — close button disabled
+ *   9. Matured observing action is judged in place — no measured outcome,
+ *      close button disabled (the immature guard is a GrowthWorkspace unit test)
  *
  * Assumes: Next.js dev server running at BASE_URL (default http://localhost:3000).
  * The workspace renders from embedded fixtures when the API is unreachable, so
@@ -495,10 +496,15 @@ test("Effective Growth Action can be closed and emits console audit log", async 
 });
 
 // ---------------------------------------------------------------------------
-// 9. Observing action stays in the lifecycle panel until its window matures
+// 9. Matured observing action is judged in place, never closed without a result
 // ---------------------------------------------------------------------------
+// growth-7004's server-recorded window (2026-07-05 ~ 2026-07-19) has matured, so
+// the server already accepts its judgement from OBSERVING. The workspace offers
+// that judgement instead of a disabled lifecycle step, but with no measured lift
+// the gate stays PENDING and the action cannot be closed. The immature case is
+// covered by GrowthWorkspace.test.tsx ("keeps an immature OBSERVING action ...").
 
-test("Observing Growth Action cannot enter closeout before its window matures", async ({
+test("Matured observing Growth Action is judged in place but cannot close without a measured outcome", async ({
   page,
 }, testInfo) => {
   await page.goto("/operator?ws=growth&item=growth-7004");
@@ -507,13 +513,20 @@ test("Observing Growth Action cannot enter closeout before its window matures", 
   await expect(detailPanel).toContainText("都會晚餐加點推薦活動");
   await expect(detailPanel).toContainText("觀察中");
 
-  const transitionPanel = page.getByTestId("growth-transition-panel");
+  await expect(page.getByTestId("growth-transition-panel")).toHaveCount(0);
+  const closeoutPanel = page.getByTestId("growth-closeout-panel");
   await expect(
-    transitionPanel.getByTestId("growth-transition-action"),
-  ).toBeDisabled();
-  await expect(page.getByTestId("growth-closeout-panel")).toHaveCount(0);
-  await renderGrowthState(page, testInfo, "observation-not-mature", "Growth 營收成長", [
-    transitionPanel.getByTestId("growth-transition-action"),
+    closeoutPanel.getByTestId("growth-closeout-gate"),
+  ).toHaveAttribute("data-can-close", "false");
+  await expect(
+    closeoutPanel.getByTestId("growth-required-action"),
+  ).toContainText("需先：延長觀察");
+  await closeoutPanel.getByTestId("growth-outcome-open").click();
+  await page.getByLabel("判斷理由（寫入 Decision Log）").fill("合成覆核：觀察窗已到期但尚無成效量測，不得結案。");
+  await expect(closeoutPanel.getByTestId("growth-close-button")).toBeDisabled();
+  await renderGrowthState(page, testInfo, "observation-matured-unmeasured", "Dialog Growth Outcome", [
+    page.getByLabel("判斷理由（寫入 Decision Log）"), closeoutPanel.getByTestId("growth-close-button"),
+    page.getByRole("button", { name: "關閉活動成效判斷" }),
   ]);
-  await expect(page.getByTestId("growth-closeout-panel")).toHaveCount(0);
+  await expect(closeoutPanel.getByTestId("growth-close-button")).toBeDisabled();
 });

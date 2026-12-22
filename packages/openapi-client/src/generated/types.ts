@@ -1006,8 +1006,13 @@ Supports all three creation entry points:
 export type CreateActionPayload = {
   actorName?: string | null;
   actorRoleId?: string | null;
+  adliftJobId?: string | null;
+  adliftReportId?: string | null;
+  adliftReportVersion?: number | null;
   budget?: number;
+  campaignId?: string | null;
   channel?: string;
+  interventionId?: string | null;
   kind?: string;
   name: string;
   objective: string;
@@ -3143,6 +3148,11 @@ export type TotalCountAccuracy = "EXACT" | "ESTIMATED";
 export type TransitionActionPayload = {
   actorName?: string | null;
   actorRoleId?: string | null;
+  adliftJobId?: string | null;
+  adliftReportId?: string | null;
+  adliftReportVersion?: number | null;
+  campaignId?: string | null;
+  interventionId?: string | null;
   targetStatus: string;
 };
 

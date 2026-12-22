@@ -5683,15 +5683,71 @@
             ],
             "title": "Actorroleid"
           },
+          "adliftJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftjobid"
+          },
+          "adliftReportId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportid"
+          },
+          "adliftReportVersion": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportversion"
+          },
           "budget": {
             "default": 0,
             "title": "Budget",
             "type": "number"
           },
+          "campaignId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Campaignid"
+          },
           "channel": {
             "default": "LINE 推播",
             "title": "Channel",
             "type": "string"
+          },
+          "interventionId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interventionid"
           },
           "kind": {
             "default": "offpeak",
@@ -17393,6 +17449,62 @@
               }
             ],
             "title": "Actorroleid"
+          },
+          "adliftJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftjobid"
+          },
+          "adliftReportId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportid"
+          },
+          "adliftReportVersion": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adliftreportversion"
+          },
+          "campaignId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Campaignid"
+          },
+          "interventionId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interventionid"
           },
           "targetStatus": {
             "title": "Targetstatus",
