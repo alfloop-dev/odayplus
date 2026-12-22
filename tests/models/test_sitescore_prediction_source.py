@@ -60,6 +60,22 @@ def _generate_valid_prediction_records(
     return records
 
 
+def _as_view_rows(records: list[dict]) -> list[dict]:
+    """The same stores as candidate_site_view exposes them: view column names and 90-day label evidence."""
+    return [
+        {
+            **record,
+            "realized_180d_net_revenue": record["realized_m6_net_revenue"],
+            "realized_365d_net_revenue": record["realized_m12_net_revenue"],
+            "label_maturity_time": "2024-04-01T00:00:00Z",
+            "label_horizon_days": 90,
+            "data_quality_score": 1.0,
+            "exclusion_reason": None,
+        }
+        for record in records
+    ]
+
+
 def test_verify_sitescore_prediction_source_passes_valid_records():
     records = _generate_valid_prediction_records(220)
     receipt = build_sitescore_prediction_source_receipt(
@@ -425,6 +441,7 @@ def test_sitescore_prediction_source_general_no_receipt_plausible_hex_bypass_fai
 def test_sitescore_outcome_benchmark_pg16_query_path_with_receipt_active(monkeypatch):
     # PG-path mutation test: run_benchmark_from_inventory under pg16_query with a valid receipt achieves ACTIVE
     from product_ops.modeling.sitescore_outcome_benchmark import run_benchmark_from_inventory
+    from tests.models.test_sitescore_opening_outcome import _install_fake_inventory
 
     records = _generate_valid_prediction_records(220, include_outcomes=True)
     for r in records:
@@ -437,45 +454,7 @@ def test_sitescore_outcome_benchmark_pg16_query_path_with_receipt_active(monkeyp
         artifact_lineage_id="sitescore-artifact-sha256-v1",
     )
 
-    db_rows = []
-    for r in records:
-        db_rows.append((
-            r["entity_id"],
-            r["store_id"],
-            r["target_format_code"],
-            r["opened_on"],
-            r["is_training_eligible"],
-            r["realized_90d_net_revenue"],
-            r["realized_m6_net_revenue"],
-            r["realized_m12_net_revenue"],
-            380,
-            r["prediction_as_of"],
-            r["model_version"],
-            r.get("horizon_code", "90d"),
-            r["predicted_revenue"],
-            r["p10"],
-            r["p90"],
-            r["p50"],
-            r["dataset_snapshot_id"],
-            r["artifact_lineage_id"],
-        ))
-
-    class MockCursor:
-        def execute(self, query):
-            pass
-        def fetchall(self):
-            return db_rows
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
-
-    class MockConn:
-        def cursor(self):
-            return MockCursor()
-
-    import psycopg
-    monkeypatch.setattr(psycopg, "connect", lambda url: MockConn())
+    _install_fake_inventory(monkeypatch, _as_view_rows(records), has_predictions_table=True)
 
     res = run_benchmark_from_inventory(db_url="postgresql://localhost:5432/test_db", prediction_receipt=receipt)
     assert res.provenance == "pg16_query"
@@ -489,50 +468,13 @@ def test_sitescore_outcome_benchmark_pg16_query_path_with_receipt_active(monkeyp
 def test_sitescore_outcome_benchmark_pg16_query_path_without_receipt_governed_disabled(monkeypatch):
     # PG-path mutation test: run_benchmark_from_inventory under pg16_query WITHOUT a receipt stays GOVERNED_DISABLED
     from product_ops.modeling.sitescore_outcome_benchmark import run_benchmark_from_inventory
+    from tests.models.test_sitescore_opening_outcome import _install_fake_inventory
 
     records = _generate_valid_prediction_records(220, include_outcomes=True)
     for r in records:
         r["opened_on"] = "2024-01-01"
         r["prediction_as_of"] = "2024-01-01"
-    db_rows = []
-    for r in records:
-        db_rows.append((
-            r["entity_id"],
-            r["store_id"],
-            r["target_format_code"],
-            r["opened_on"],
-            r["is_training_eligible"],
-            r["realized_90d_net_revenue"],
-            r["realized_m6_net_revenue"],
-            r["realized_m12_net_revenue"],
-            380,
-            r["prediction_as_of"],
-            r["model_version"],
-            r.get("horizon_code", "90d"),
-            r["predicted_revenue"],
-            r["p10"],
-            r["p90"],
-            r["p50"],
-            r["dataset_snapshot_id"],
-            r["artifact_lineage_id"],
-        ))
-
-    class MockCursor:
-        def execute(self, query):
-            pass
-        def fetchall(self):
-            return db_rows
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
-
-    class MockConn:
-        def cursor(self):
-            return MockCursor()
-
-    import psycopg
-    monkeypatch.setattr(psycopg, "connect", lambda url: MockConn())
+    _install_fake_inventory(monkeypatch, _as_view_rows(records), has_predictions_table=True)
 
     res = run_benchmark_from_inventory(db_url="postgresql://localhost:5432/test_db", prediction_receipt=None)
     assert res.provenance == "pg16_query"

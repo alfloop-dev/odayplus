@@ -167,9 +167,17 @@ def pytest_addopts_reporting_errors(workflow: dict[str, Any]) -> list[str]:
 
 PRODUCT_UNIT_COMMAND = (
     'uv run pytest -m "not requires_live_env and not performance" --ignore=tests/tooling'
-    " --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py tests modules apps shared models -n auto"
+    " --ignore=tests/security --ignore=tests/e2e/test_acceptance_coverage.py"
+    " --ignore=tests/e2e/test_live_business_journeys.py"
+    " --ignore=tests/e2e/test_live_journey_evidence_coverage.py"
+    " tests modules apps shared models -n auto"
 )
 RECEIPT_UNIT_FILE = "tests/e2e/test_acceptance_coverage.py"
+LIVE_JOURNEY_UNIT_FILES = (
+    "tests/e2e/test_live_business_journeys.py",
+    "tests/e2e/test_live_journey_evidence_coverage.py",
+)
+ORCHESTRATOR_E2E_UNIT_FILES = (RECEIPT_UNIT_FILE, *LIVE_JOURNEY_UNIT_FILES)
 SECURITY_UNIT_FILE = "tests/security/test_security_unit.py"
 # The required product-security lane runs `make security`; this is the one
 # pytest line of that existing Makefile recipe, matched verbatim (no marker
@@ -191,6 +199,7 @@ SYNTHETIC_SELECTION_TREE = (
     "tests/tooling/test_tooling_unit.py",
     "infra/test_infra_unit.py",
     RECEIPT_UNIT_FILE,
+    *LIVE_JOURNEY_UNIT_FILES,
     "tests/e2e/test_other_e2e_unit.py",
     SECURITY_UNIT_FILE,
     "tests/unit/test_product_unit.py",
@@ -419,18 +428,71 @@ def test_delivery_tooling_keeps_a_required_unconditional_owner(ci_workflow: dict
 def test_receipt_unit_file_has_one_owner_in_tooling_and_mixed_scope(
     ci_workflow: dict[str, Any], tmp_path: Path,
 ) -> None:
-    """The unconditional tooling lane owns the receipt unit file; product never repeats it."""
+    """The unconditional tooling lane owns the receipt & journey unit files; product never repeats them."""
     selected = receipt_unit_lane_owners(ci_workflow["jobs"], tmp_path)
-    # Tooling-only scope runs just the orchestrator lane, which must select it.
-    assert RECEIPT_UNIT_FILE in selected["orchestrator"]
+    # Tooling-only scope runs just the orchestrator lane, which must select them once.
+    for path in ORCHESTRATOR_E2E_UNIT_FILES:
+        assert path in selected["orchestrator"]
+        assert path not in selected["product-lint-unit"]
     assert "tests/e2e/test_other_e2e_unit.py" not in selected["orchestrator"]
     # Mixed scope runs both lanes; every selected file still has one owner.
-    assert RECEIPT_UNIT_FILE not in selected["product-lint-unit"]
     assert "tests/e2e/test_other_e2e_unit.py" in selected["product-lint-unit"]
     assert not any(path.startswith("tests/tooling/") for path in selected["product-lint-unit"])
     assert not set(selected["orchestrator"]) & set(selected["product-lint-unit"])
     assert set(selected["orchestrator"]) | set(selected["product-lint-unit"]) | set(
         selected["product-security"]) == set(SYNTHETIC_SELECTION_TREE)
+
+
+@pytest.mark.parametrize(
+    ("paths", "expected_scope", "product_runs"),
+    [
+        pytest.param(
+            ["delivery_toolchain/e2e/live_business_journeys.py", *LIVE_JOURNEY_UNIT_FILES],
+            "development_tooling",
+            False,
+            id="tooling-only",
+        ),
+        pytest.param(
+            ["modules/opsboard/application/governance.py"],
+            "product_or_mixed",
+            True,
+            id="product-only",
+        ),
+        pytest.param(
+            ["delivery_toolchain/e2e/live_business_journeys.py", "modules/opsboard/application/governance.py"],
+            "product_or_mixed",
+            True,
+            id="mixed",
+        ),
+    ],
+)
+def test_live_journey_suites_run_once_and_block_required_check_in_every_scope(
+    ci_workflow: dict[str, Any],
+    tmp_path: Path,
+    paths: list[str],
+    expected_scope: str,
+    product_runs: bool,
+) -> None:
+    jobs = ci_workflow["jobs"]
+    assert classify_paths(paths, load_manifest())["scope"] == expected_scope
+    selected = receipt_unit_lane_owners(jobs, tmp_path)
+    shards = {
+        shard: synthetic_collected_files(tmp_path, argv)
+        for shard, argv in orchestrator_shard_argvs(jobs).items()
+    }
+    product_condition = str(jobs["product-lint-unit"].get("if", ""))
+    assert (expected_scope != "development_tooling") is product_runs
+    assert "needs.change-scope.outputs.scope != 'development_tooling'" in product_condition
+    for target in LIVE_JOURNEY_UNIT_FILES:
+        owners = [shard for shard, files in shards.items() if target in files]
+        assert len(owners) == 1, (target, owners)
+        assert target in selected["orchestrator"]
+        assert target not in selected["product-lint-unit"]
+    assert jobs[ORCHESTRATOR_SHARD_JOB].get("if") is None
+    assert jobs[ORCHESTRATOR_CHECK].get("if") == "always()"
+    assert ORCHESTRATOR_SHARD_JOB in jobs[ORCHESTRATOR_CHECK]["needs"]
+    policy = json.loads((ROOT / ".github/branch-protection/policy.json").read_text())
+    assert ORCHESTRATOR_CHECK in policy["required_status_checks"]
 
 
 def test_security_files_have_one_required_owner_and_no_omission(
@@ -458,18 +520,33 @@ def test_security_files_have_one_required_owner_and_no_omission(
     assert "product" in policy["required_status_checks"]
 
 
-@pytest.mark.parametrize("damage", ["tooling-omits", "product-repeats"])
+@pytest.mark.parametrize(
+    ("damage", "target"),
+    [
+        ("tooling-omits", RECEIPT_UNIT_FILE),
+        ("product-repeats", RECEIPT_UNIT_FILE),
+        ("tooling-omits", LIVE_JOURNEY_UNIT_FILES[0]),
+        ("product-repeats", LIVE_JOURNEY_UNIT_FILES[0]),
+        ("tooling-omits", LIVE_JOURNEY_UNIT_FILES[1]),
+        ("product-repeats", LIVE_JOURNEY_UNIT_FILES[1]),
+    ],
+)
 def test_receipt_unit_selection_rejects_omission_or_duplicate_run(
-    ci_workflow: dict[str, Any], tmp_path: Path, damage: str,
+    ci_workflow: dict[str, Any], tmp_path: Path, damage: str, target: str,
 ) -> None:
     workflow = deepcopy(ci_workflow)
     jobs = workflow["jobs"]
     if damage == "tooling-omits":
         for entry in jobs[ORCHESTRATOR_SHARD_JOB]["strategy"]["matrix"]["include"]:
-            entry["tests"] = entry["tests"].replace(" " + RECEIPT_UNIT_FILE, "")
+            entry["tests"] = " ".join(tok for tok in entry["tests"].split() if tok != target)
+        jobs[ORCHESTRATOR_SHARD_JOB]["strategy"]["matrix"]["include"] = [
+            entry
+            for entry in jobs[ORCHESTRATOR_SHARD_JOB]["strategy"]["matrix"]["include"]
+            if entry["tests"].strip()
+        ]
     else:
         step, = [step for step in jobs["product-lint-unit"]["steps"] if step.get("name") == "Test product code"]
-        step["run"] = step["run"].replace(" --ignore=" + RECEIPT_UNIT_FILE, "")
+        step["run"] = step["run"].replace(" --ignore=" + target, "")
     with pytest.raises(AssertionError):
         test_receipt_unit_file_has_one_owner_in_tooling_and_mixed_scope(workflow, tmp_path)
 

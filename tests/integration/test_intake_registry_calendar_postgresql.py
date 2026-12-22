@@ -210,12 +210,28 @@ def test_expand_migration_preserves_registry_rows_and_rejects_unknown_kind(intak
             conn.execute("SELECT version_num FROM public.oday_plus_alembic_version").fetchone()[0]
             == migration_head
         )
-        assert (
-            conn.execute(
+        after = {
+            row[0]["policy_version_id"]: row[0]
+            for row in conn.execute(
                 "SELECT row_to_json(p) FROM workflow.decision_policies p ORDER BY policy_version_id"
             ).fetchall()
-            == before
-        )
+        }
+        # The registry expand leaves every row as it was. The only governed
+        # change on the way to head is 0034 versioning the bootstrap
+        # four-light policy: v1 is closed at v2's effective_from and v2 added.
+        added = {
+            version_id
+            for version_id in after
+            if version_id.startswith("four-light-policy-v2:")
+        }
+        assert set(after) == {row[0]["policy_version_id"] for row in before} | added
+        for (row,) in before:
+            expected = dict(row)
+            if row["policy_version_id"].startswith("four-light-policy-v1:"):
+                successor = after["four-light-policy-v2:" + row["tenant_id"]]
+                assert row["effective_to"] is None
+                expected["effective_to"] = successor["effective_from"]
+            assert after[row["policy_version_id"]] == expected
         _insert_policy(conn, _workflow_row())
         _insert_policy(conn, _calendar_row())
         _insert_policy(conn, _audit_retention_row())

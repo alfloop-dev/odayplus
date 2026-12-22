@@ -160,3 +160,19 @@ def test_sitescore_scoring_requires_execute_permission() -> None:
         ).status_code
         == 403
     )
+
+
+def test_command_permissions_match_the_compare_write_guard() -> None:
+    client = _client()
+    # An executive may hold the same console persona, which grants nothing.
+    for roles, allowed in (("executive", False), ("site_reviewer,expansion_user", True)):
+        headers = {**SCORING_HEADERS, "x-roles": roles}
+        read = client.get("/api/v1/operator/network-scoring", headers=headers)
+        assert read.status_code == 200, read.text
+        assert read.json()["commandPermissions"] == {"execute": allowed}
+        write = client.post(
+            "/api/v1/operator/network-scoring/compare",
+            json={"candidateIds": ["CS-1001", "CS-1002"]},
+            headers=headers,
+        )
+        assert write.status_code == (200 if allowed else 403), write.text

@@ -4916,7 +4916,11 @@ def test_receipt_keeps_the_served_identifiers_and_job_readback() -> None:
         spec = fixtures.bj.JOURNEYS_BY_ID[journey_id]
         saved = receipt["journeys"][journey_id]["write_readbacks"]
         assert {name: set(row) for name, row in saved.items()} == {
-            step.name: set(step.response_bindings) for step in spec.writes
+            # The governance export keeps its whole contracted reply instead of dotted bindings.
+            step.name: {"package", "export", "correlation_id"}
+            if step.name == "export_evidence_package"
+            else set(step.response_bindings)
+            for step in spec.writes
         }
     growth = receipt["journeys"]["growth"]
     assert growth["write_readbacks"]["price_action"]["correlation_id"] == (
@@ -6214,7 +6218,7 @@ def test_runner_authorizations_are_what_the_product_records() -> None:
                 # expansion_user adds the listing grants some single roles lack.
                 roles = ",".join([*sorted(spec.actor_roles[step.actor]), "expansion_user"])
                 path, recorded = _recorded_decisions(
-                    client, log, step, variables, roles, spec.operator_role
+                    client, log, step, variables, roles, spec.operator_role_for(step.actor)
                 )
                 expected = bj.expected_authorization(step, action)
                 assert ("allow", *expected) in recorded, (spec.journey_id, step.name, action, recorded)
@@ -6223,7 +6227,7 @@ def test_runner_authorizations_are_what_the_product_records() -> None:
         if "approver" in spec.granted_actors:
             assert spec.readback.path == spec.read.path
             assert spec.readback.authorization == spec.read.authorization
-    assert len(seen) == 6 + 2 + 9  # reads, extra reads, writes
+    assert len(seen) == 6 + 10 + 10  # reads, extra reads, writes
 
 
 def test_policy_probe_authorization_is_what_the_product_records() -> None:
@@ -6348,8 +6352,15 @@ _WRITES = [
 def test_write_authorized_for_something_else_is_not_audited(
     journey_id: str, step: Any, change: dict[str, Any]
 ) -> None:
+    # Skip the cross-tenant 404 refusal probe on the same export route so the
+    # test exercises the actual export write's authorization audit decision.
+    when = (
+        (lambda web: any(e.get("event_type") == "audit.evidence_export.v1" for e in web.audit))
+        if (journey_id, step.name) == ("governance", "export_evidence_package")
+        else None
+    )
     web = _MisnamedDecisionWeb(
-        step.method, _route(journey_id, step), fixtures.ACTORS[journey_id][step.actor], change
+        step.method, _route(journey_id, step), fixtures.ACTORS[journey_id][step.actor], change, when
     )
     receipt, _, _ = fixtures.run(web)
     assert web.changed == 1
@@ -7532,6 +7543,12 @@ _WRITE_REPLIES = [
     ("operations", "/api/v1/operator/store-ops/issues/", "idempotentReplay", "write:transition"),
     ("growth", "/api/v1/priceops/plans/", "idempotent_replay", "write:price_action"),
     ("governance", "/api/v1/operator/governance/decisions", "idempotentReplay", "write:decision"),
+    (
+        "governance",
+        "/api/v1/operator/governance/evidence-package",
+        "idempotentReplay",
+        "write:export_evidence_package",
+    ),
     ("franchise", "/api/v1/operator/shell/franchisee/reports", "idempotentReplay", "write:report"),
 ]
 
@@ -7785,7 +7802,8 @@ def test_issue_without_a_history_yet_is_admitted(key: str) -> None:
     [("operations", "issue.workflowRecords"), ("operations", "issue.outcomeReviews"),
      ("operations", "issue.replyReviews"), ("expansion", "approvals"),
      ("expansion", "status_history"), ("governance", "decisions"),
-     ("governance", "auditRows"), ("intake", "auditEvents")],
+     ("governance", "auditRows"),
+     ("intake", "auditEvents")],
 )
 @pytest.mark.parametrize("row", [None, "broken"])
 def test_receipt_with_an_unreadable_prior_history_is_refused(
@@ -7987,6 +8005,20 @@ def test_resealed_expansion_submitted_approvals_must_be_clean_and_distinct(fault
             "/api/v1/operator/governance/snapshot",
             lambda p: bool(p["auditRows"]),
             lambda p: p["auditRows"].append(None),
+        ),
+        (
+            "governance",
+            "GET",
+            "/api/v1/audit/evidence/exports",
+            lambda p: bool(p["exports"]),
+            lambda p: p["exports"].append(None),
+        ),
+        (
+            "governance",
+            "GET",
+            "/api/v1/operator/governance/evidence-packages",
+            lambda p: bool(p["items"]),
+            lambda p: p["items"].append(None),
         ),
         (
             "intake",
@@ -8816,6 +8848,27 @@ def test_simulated_seven_role_invitation_verification_cannot_claim_full_acceptan
     assert receipt["summary"]["full_acceptance_eligible"] is False
     for jid in fixtures.bj.JOURNEY_IDS:
         row = receipt["journeys"][jid]
+        if jid == "governance":
+            assert fixtures.blockers(receipt, jid) == {
+                "preflight:simulated_isolation": "release",
+                "preflight:simulated_tenant": "scope-authorization",
+                "actor:exporter_invitation_provenance": "business-role",
+                "actor:exporter_store_scope": "scope-authorization",
+                "actor:foreign_exporter_invitation_provenance": "business-role",
+                "actor:foreign_exporter_store_scope": "scope-authorization",
+                "preflight:business_invitation": "business-role",
+                "preflight:business_store_scope": "scope-authorization",
+            }
+            for slot in ("primary", "denied"):
+                assert row["actor"]["invitation_provenance"][slot]["status"] == "VERIFIED"
+                assert row["actor"]["invitation_provenance"][slot]["evidence_class"] == "SIMULATED"
+            for slot in ("exporter", "foreign_exporter"):
+                assert row["actor"]["invitation_provenance"][slot]["status"] == "FAILED"
+                assert (
+                    "disallowed_business_role"
+                    in row["actor"]["invitation_provenance"][slot]["failures"]
+                )
+            continue
         assert fixtures.blockers(receipt, jid) == {
             "preflight:simulated_isolation": "release",
             "preflight:simulated_tenant": "scope-authorization",
@@ -8843,3 +8896,1359 @@ def test_simulated_seven_role_invitation_verification_cannot_claim_full_acceptan
     forged_report = fixtures.gate_report(forged)
     assert forged_report["full_acceptance"]["status"] == "BLOCKED"
     assert forged_report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+def test_decision_only_governance_receipt_is_rejected_by_gate() -> None:
+    receipt, _, _ = fixtures.run()
+    gov = receipt["journeys"]["governance"]
+    gov["actor"]["subjects"].pop("exporter")
+    gov["actor"]["account_ids"].pop("exporter")
+    gov["actor"]["verified_business_roles"].pop("exporter")
+    gov["actor"]["verified_grants"].pop("exporter")
+    gov["scope"]["actors"].pop("exporter")
+    gov["scope"]["account_ids"].pop("exporter")
+    gov["scope"]["records"].pop("evidence_decision_id")
+    gov["scope"]["foreign_records"].pop("evidence_decision_id")
+    gov["scope"]["authorized_actions"].pop("export_evidence_package")
+    gov["scope"]["authorized_outcomes"].pop("governance_export")
+    gov["captured"].pop("evidence_export_id")
+    gov["captured"].pop("evidence_export_audit_event_id")
+    gov["captured"].pop("evidence_export_artifact_sha256")
+    gov["captured"].pop("evidence_export_record_hash")
+    gov["captured"].pop("exporter_read")
+    gov["captured"].pop("exporter_readback")
+    gov["correlation_ids"].pop("export_evidence_package")
+    gov["write_readbacks"].pop("export_evidence_package")
+    gov["audit_refs"] = [ref for ref in gov["audit_refs"] if ref["write"] == "decision"]
+    gov["negative_probes"].pop("decision_role_export_denied")
+    gov["negative_probes"].pop("cross_tenant_export_denied")
+    fixtures.reseal(receipt)
+    assert fixtures.failing_checks(receipt) == {"business_journey:governance"}
+    report = fixtures.gate_report(receipt)
+    assert report["full_acceptance"]["status"] == "BLOCKED"
+    assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "evidence_export_id",
+        "evidence_export_audit_event_id",
+        "evidence_export_source_digest",
+        "evidence_export_bundle_checksum",
+        "evidence_export_artifact_sha256",
+        "evidence_export_record_hash",
+        "exporter_read",
+        "exporter_readback",
+        "export_decision_id",
+        "export_reason",
+        "export_classification",
+        "export_masked",
+        "export_id",
+        "export_audit_ref",
+        "export_audit_sha256",
+        "decision_role_export_denied",
+        "cross_tenant_export_denied",
+        "governance_export_outcome",
+        "decision_refusal_proof_missing",
+        "decision_refusal_outcome_allow",
+        "decision_refusal_export_audit_nonzero",
+        "decision_refusal_authz_event_reused",
+        "decision_refusal_ledger_match_nonzero",
+        "decision_refusal_ledger_digest_changed",
+        "decision_refusal_ledger_status_403",
+        "decision_refusal_canonical_foreign_audit_missing",
+        "decision_refusal_legacy_foreign_audit_missing",
+        "decision_refusal_canonical_foreign_audit_export_nonzero",
+        "decision_refusal_legacy_foreign_audit_export_nonzero",
+        "decision_refusal_canonical_foreign_audit_allow_nonzero",
+        "decision_refusal_canonical_foreign_audit_status_403",
+        "decision_refusal_legacy_foreign_audit_status_500",
+        "decision_refusal_canonical_foreign_audit_wrong_corr",
+        "decision_refusal_legacy_foreign_audit_wrong_corr",
+        "decision_refusal_canonical_foreign_audit_wrong_tenant",
+        "decision_refusal_exporter_exports_status_403",
+        "decision_refusal_operator_packages_status_403",
+        "cross_refusal_proof_missing",
+        "cross_refusal_decision_id_altered",
+        "cross_refusal_export_audit_nonzero",
+        "cross_refusal_correlation_reused",
+        "cross_refusal_home_ledger_match_nonzero",
+        "cross_refusal_foreign_ledger_match_nonzero",
+        "cross_refusal_foreign_ledger_digest_changed",
+        "cross_refusal_foreign_audit_export_nonzero",
+        "cross_refusal_foreign_audit_status_403",
+        "cross_refusal_foreign_exports_status_403",
+        "cross_refusal_foreign_operator_packages_status_403",
+        "cross_refusal_status_422",
+        "cross_refusal_version_mismatch",
+        "cross_refusal_period_outside_foreign",
+        "cross_refusal_has_doc_sha256_true",
+        "foreign_exporter_read_period_missing",
+        "exporter_readback_home_ledger_count_mismatch",
+        "exporter_readback_foreign_ledger_digest_changed",
+        "operator_packages_status_403",
+        "operator_packages_reason_tampered",
+        "after_exports_foreign_tenant_id",
+        "after_exports_foreign_tenantId",
+        "after_op_packages_foreign_tenant_id",
+        "after_op_packages_foreign_tenantId",
+        "before_and_after_exports_foreign_tenant_id",
+        "before_and_after_op_packages_foreign_tenantId",
+        "foreign_exports_home_tenant_id",
+        "foreign_op_packages_home_tenantId",
+        "exporter_read_coverage_missing",
+        "exporter_read_coverage_complete_false",
+        "exporter_read_coverage_confidential",
+        "exporter_read_coverage_restricted",
+        "exporter_read_coverage_candidate_restricted",
+        "exporter_read_coverage_axes_nonempty",
+        "exporter_read_coverage_missing_subkey",
+        "foreign_exporter_read_coverage_missing",
+        "foreign_exporter_read_coverage_complete_false",
+        "decision_refusal_canonical_coverage_missing",
+        "decision_refusal_canonical_covers_classifications_false",
+        "decision_refusal_canonical_covers_candidates_false",
+        "decision_refusal_canonical_confidential_complete_true",
+        "decision_refusal_legacy_coverage_missing",
+        "decision_refusal_legacy_coverage_complete_false",
+        "cross_refusal_home_coverage_missing",
+        "cross_refusal_home_coverage_complete_false",
+        "cross_refusal_foreign_coverage_missing",
+        "cross_refusal_foreign_coverage_complete_false",
+        "exporter_readback_home_coverage_missing",
+        "exporter_readback_home_coverage_complete_false",
+        "exporter_readback_foreign_coverage_missing",
+        "operator_packages_audit_event_id_missing",
+        "operator_packages_audit_event_id_mismatch",
+        "export_audit_event_id_mismatch",
+        "exporter_readback_foreign_coverage_complete_false",
+        "decision_refusal_exporter_exports_missing",
+        "decision_refusal_operator_packages_missing",
+        "cross_refusal_exporter_exports_missing",
+        "cross_refusal_operator_packages_missing",
+        "cross_refusal_foreign_exports_missing",
+        "cross_refusal_foreign_operator_packages_missing",
+        "decision_refusal_exporter_exports_none",
+        "cross_refusal_foreign_operator_packages_none",
+        "decision_refusal_exporter_exports_count_mismatch",
+        "cross_refusal_foreign_exports_count_mismatch",
+        "cross_refusal_exporter_exports_foreign_decision",
+        "cross_refusal_operator_packages_foreign_decision",
+        "operator_packages_source_digest_missing",
+        "operator_packages_source_digest_mismatch",
+        "operator_packages_bundle_checksum_mismatch",
+        "exporter_readback_foreign_exports_missing",
+        "exporter_readback_foreign_exports_none",
+        "exporter_readback_foreign_exports_status_403",
+        "exporter_readback_foreign_exports_count_mismatch",
+        "exporter_readback_foreign_operator_packages_missing",
+        "exporter_readback_foreign_operator_packages_none",
+        "exporter_readback_foreign_operator_packages_status_403",
+        "exporter_readback_foreign_operator_packages_count_mismatch",
+        "export_audit_source_digest_mismatch",
+        "export_audit_bundle_checksum_mismatch",
+        "export_audit_source_digest_missing",
+        "export_audit_bundle_checksum_missing",
+        "foreign_exports_correlation_reused",
+        "foreign_operator_packages_correlation_reused",
+        "readback_operator_packages_correlation_reused",
+    ],
+)
+def test_resealed_governance_export_evidence_tampering_is_blocked(fault: str) -> None:
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    gov = receipt["journeys"]["governance"]
+    if fault in {
+        "evidence_export_id",
+        "evidence_export_audit_event_id",
+        "evidence_export_source_digest",
+        "evidence_export_bundle_checksum",
+        "evidence_export_artifact_sha256",
+        "evidence_export_record_hash",
+        "exporter_read",
+        "exporter_readback",
+    }:
+        gov["captured"].pop(fault)
+    elif fault == "export_decision_id":
+        gov["captured"]["exporter_readback"]["exports"][0]["decision_id"] = "other-decision"
+    elif fault == "export_reason":
+        gov["captured"]["exporter_readback"]["exports"][0]["reason"] = "tampered"
+    elif fault == "export_classification":
+        gov["captured"]["exporter_readback"]["exports"][0]["classification"] = "public"
+    elif fault == "export_masked":
+        gov["captured"]["exporter_readback"]["exports"][0]["masked"] = False
+    elif fault == "export_id":
+        gov["captured"]["exporter_readback"]["exports"][0]["export_id"] = "EVD-OTHER"
+    elif fault == "export_audit_ref":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["entity"] = "audit-evidence/unrelated"
+    elif fault == "export_audit_sha256":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["artifact_sha256"] = "0" * 64
+    elif fault == "export_audit_source_digest_mismatch":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["source_digest"] = "0" * 64
+    elif fault == "export_audit_bundle_checksum_mismatch":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["bundle_checksum"] = "0" * 64
+    elif fault == "export_audit_source_digest_missing":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref.pop("source_digest", None)
+    elif fault == "export_audit_bundle_checksum_missing":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref.pop("bundle_checksum", None)
+    elif fault == "foreign_exports_correlation_reused":
+        gov["captured"]["exporter_readback"]["foreign_exports_correlation_id"] = gov[
+            "captured"
+        ]["foreign_exporter_read"]["correlation_id"]
+    elif fault == "foreign_operator_packages_correlation_reused":
+        gov["captured"]["exporter_readback"][
+            "foreign_operator_packages_correlation_id"
+        ] = gov["captured"]["foreign_exporter_read"]["operator_packages_correlation_id"]
+    elif fault == "readback_operator_packages_correlation_reused":
+        gov["captured"]["exporter_readback"]["operator_packages_correlation_id"] = gov[
+            "captured"
+        ]["exporter_read"]["operator_packages_correlation_id"]
+    elif fault == "decision_role_export_denied":
+        gov["negative_probes"]["decision_role_export_denied"] = False
+    elif fault == "cross_tenant_export_denied":
+        gov["negative_probes"]["cross_tenant_export_denied"] = False
+    elif fault == "decision_refusal_proof_missing":
+        gov["captured"].pop("decision_role_export_denied")
+    elif fault == "decision_refusal_outcome_allow":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["authorization_outcome"] = "allow"
+    elif fault == "decision_refusal_export_audit_nonzero":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["export_audit_event_count"] = 1
+    elif fault == "decision_refusal_authz_event_reused":
+        reused = gov["actor"]["verified_grants"]["exporter"]["event_id"]
+        gov["captured"]["decision_role_export_denied"]["canonical"]["authorization_event_id"] = reused
+    elif fault == "decision_refusal_ledger_match_nonzero":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["correlation_match_count"] = 1
+    elif fault == "decision_refusal_ledger_digest_changed":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["ledger"]["tenant_retained_digest"] = "0" * 64
+    elif fault == "decision_refusal_ledger_status_403":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["status"] = 403
+    elif fault == "decision_refusal_canonical_foreign_audit_missing":
+        gov["captured"]["decision_role_export_denied"]["canonical"].pop("foreign_audit")
+    elif fault == "decision_refusal_legacy_foreign_audit_missing":
+        gov["captured"]["decision_role_export_denied"]["legacy"].pop("foreign_audit")
+    elif fault == "decision_refusal_canonical_foreign_audit_export_nonzero":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["export_audit_event_count"] = 1
+    elif fault == "decision_refusal_legacy_foreign_audit_export_nonzero":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["foreign_audit"]["export_audit_event_count"] = 1
+    elif fault == "decision_refusal_canonical_foreign_audit_allow_nonzero":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["foreign_allow_event_count"] = 1
+    elif fault == "decision_refusal_canonical_foreign_audit_status_403":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["status"] = 403
+    elif fault == "decision_refusal_legacy_foreign_audit_status_500":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["foreign_audit"]["status"] = 500
+    elif fault == "decision_refusal_canonical_foreign_audit_wrong_corr":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["correlation_id"] = "corr-wrong"
+    elif fault == "decision_refusal_legacy_foreign_audit_wrong_corr":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["foreign_audit"]["correlation_id"] = "corr-wrong"
+    elif fault == "decision_refusal_canonical_foreign_audit_wrong_tenant":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["foreign_audit"]["tenant_id"] = gov["scope"]["tenant_id"]
+    elif fault == "decision_refusal_exporter_exports_status_403":
+        gov["captured"]["decision_role_export_denied"]["exporter_exports_status"] = 403
+    elif fault == "decision_refusal_operator_packages_status_403":
+        gov["captured"]["decision_role_export_denied"]["exporter_operator_packages_status"] = 403
+    elif fault == "cross_refusal_proof_missing":
+        gov["captured"].pop("cross_tenant_export_denied")
+    elif fault == "cross_refusal_decision_id_altered":
+        gov["captured"]["cross_tenant_export_denied"]["decision_id"] = "sitescore-decision-7001"
+    elif fault == "cross_refusal_export_audit_nonzero":
+        gov["captured"]["cross_tenant_export_denied"]["export_audit_event_count"] = 1
+    elif fault == "cross_refusal_correlation_reused":
+        reused_corr = gov["correlation_ids"]["export_evidence_package"]
+        gov["correlation_ids"]["cross_tenant_export_denied"] = reused_corr
+        gov["captured"]["cross_tenant_export_denied"]["correlation_id"] = reused_corr
+    elif fault == "cross_refusal_home_ledger_match_nonzero":
+        gov["captured"]["cross_tenant_export_denied"]["home_ledger"]["correlation_match_count"] = 1
+    elif fault == "cross_refusal_foreign_ledger_match_nonzero":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_ledger"]["correlation_match_count"] = 1
+    elif fault == "cross_refusal_foreign_ledger_digest_changed":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_ledger"]["tenant_retained_digest"] = "0" * 64
+    elif fault == "cross_refusal_foreign_audit_export_nonzero":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_audit"]["export_audit_event_count"] = 1
+    elif fault == "cross_refusal_foreign_audit_status_403":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_audit"]["status"] = 403
+    elif fault == "cross_refusal_foreign_exports_status_403":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_exports_status"] = 403
+    elif fault == "cross_refusal_foreign_operator_packages_status_403":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages_status"] = 403
+    elif fault == "cross_refusal_status_422":
+        gov["captured"]["cross_tenant_export_denied"]["status"] = 422
+    elif fault == "cross_refusal_version_mismatch":
+        gov["captured"]["cross_tenant_export_denied"]["expected_decision_version"] = 999
+    elif fault == "cross_refusal_period_outside_foreign":
+        gov["captured"]["cross_tenant_export_denied"]["date_from"] = "2026-07-01T00:00:00+00:00"
+        gov["captured"]["cross_tenant_export_denied"]["date_to"] = "2026-07-02T00:00:00+00:00"
+    elif fault == "cross_refusal_has_doc_sha256_true":
+        gov["captured"]["cross_tenant_export_denied"]["has_expected_document_sha256"] = True
+    elif fault == "foreign_exporter_read_period_missing":
+        gov["captured"]["foreign_exporter_read"].pop("period_start")
+    elif fault == "exporter_readback_home_ledger_count_mismatch":
+        gov["captured"]["exporter_readback"]["home_ledger"]["tenant_retained_count"] = 99
+    elif fault == "exporter_readback_foreign_ledger_digest_changed":
+        gov["captured"]["exporter_readback"]["foreign_ledger"]["tenant_retained_digest"] = "0" * 64
+    elif fault == "operator_packages_status_403":
+        gov["captured"]["exporter_readback"]["operator_packages_status"] = 403
+    elif fault == "operator_packages_reason_tampered":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["reason"] = "tampered"
+    elif fault == "operator_packages_audit_event_id_missing":
+        gov["captured"]["exporter_readback"]["operator_packages"][0].pop("auditEventId", None)
+    elif fault == "operator_packages_audit_event_id_mismatch":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["auditEventId"] = (
+            "evt-other-export"
+        )
+    elif fault == "export_audit_event_id_mismatch":
+        ref = next(r for r in gov["audit_refs"] if r["write"] == "export_evidence_package")
+        ref["event_id"] = "evt-other-export"
+    elif fault == "after_exports_foreign_tenant_id":
+        gov["captured"]["exporter_readback"]["exports"][0]["tenant_id"] = fixtures.FOREIGN_TENANT
+    elif fault == "after_exports_foreign_tenantId":
+        gov["captured"]["exporter_readback"]["exports"][0]["tenantId"] = fixtures.FOREIGN_TENANT
+    elif fault == "after_op_packages_foreign_tenant_id":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["tenant_id"] = fixtures.FOREIGN_TENANT
+    elif fault == "after_op_packages_foreign_tenantId":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["tenantId"] = fixtures.FOREIGN_TENANT
+    elif fault == "before_and_after_exports_foreign_tenant_id":
+        prior = {
+            "export_id": "evd-prior-foreign-tenant",
+            "decision_id": "sitescore-decision-prior-0001",
+            "tenant_id": fixtures.FOREIGN_TENANT,
+        }
+        gov["captured"]["exporter_read"]["exports"].insert(0, deepcopy(prior))
+        gov["captured"]["exporter_read"]["count"] = len(gov["captured"]["exporter_read"]["exports"])
+        gov["captured"]["exporter_readback"]["exports"].insert(0, deepcopy(prior))
+        gov["captured"]["exporter_readback"]["count"] = len(
+            gov["captured"]["exporter_readback"]["exports"]
+        )
+        gov["captured"]["decision_role_export_denied"]["exporter_exports"].insert(0, deepcopy(prior))
+        gov["captured"]["decision_role_export_denied"]["exporter_exports_count"] = len(
+            gov["captured"]["decision_role_export_denied"]["exporter_exports"]
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_exports"].insert(0, deepcopy(prior))
+        gov["captured"]["cross_tenant_export_denied"]["exporter_exports_count"] = len(
+            gov["captured"]["cross_tenant_export_denied"]["exporter_exports"]
+        )
+    elif fault == "before_and_after_op_packages_foreign_tenantId":
+        prior = {
+            "id": "evd-prior-foreign-op",
+            "decisionId": "sitescore-decision-prior-0001",
+            "tenantId": fixtures.FOREIGN_TENANT,
+        }
+        gov["captured"]["exporter_read"]["operator_packages"].insert(0, deepcopy(prior))
+        gov["captured"]["exporter_read"]["operator_packages_count"] = len(
+            gov["captured"]["exporter_read"]["operator_packages"]
+        )
+        gov["captured"]["exporter_readback"]["operator_packages"].insert(0, deepcopy(prior))
+        gov["captured"]["exporter_readback"]["operator_packages_count"] = len(
+            gov["captured"]["exporter_readback"]["operator_packages"]
+        )
+        gov["captured"]["decision_role_export_denied"]["exporter_operator_packages"].insert(
+            0, deepcopy(prior)
+        )
+        gov["captured"]["decision_role_export_denied"]["exporter_operator_packages_count"] = len(
+            gov["captured"]["decision_role_export_denied"]["exporter_operator_packages"]
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages"].insert(
+            0, deepcopy(prior)
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages_count"] = len(
+            gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages"]
+        )
+    elif fault == "foreign_exports_home_tenant_id":
+        prior = {
+            "export_id": "evd-foreign-carrying-home-tenant",
+            "decision_id": "sitescore-decision-foreign-prior",
+            "tenant_id": fixtures.TENANT,
+        }
+        gov["captured"]["foreign_exporter_read"]["exports"].append(deepcopy(prior))
+        gov["captured"]["foreign_exporter_read"]["count"] = len(
+            gov["captured"]["foreign_exporter_read"]["exports"]
+        )
+        gov["captured"]["cross_tenant_export_denied"]["foreign_exports"].append(deepcopy(prior))
+        gov["captured"]["cross_tenant_export_denied"]["foreign_exports_count"] = len(
+            gov["captured"]["cross_tenant_export_denied"]["foreign_exports"]
+        )
+    elif fault == "foreign_op_packages_home_tenantId":
+        prior = {
+            "id": "evd-foreign-op-carrying-home-tenant",
+            "decisionId": "sitescore-decision-foreign-prior",
+            "tenantId": fixtures.TENANT,
+        }
+        gov["captured"]["foreign_exporter_read"]["operator_packages"].append(deepcopy(prior))
+        gov["captured"]["foreign_exporter_read"]["operator_packages_count"] = len(
+            gov["captured"]["foreign_exporter_read"]["operator_packages"]
+        )
+        gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages"].append(
+            deepcopy(prior)
+        )
+        gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages_count"] = len(
+            gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages"]
+        )
+    elif fault == "exporter_read_coverage_missing":
+        gov["captured"]["exporter_read"].pop("observer_coverage")
+    elif fault == "exporter_read_coverage_complete_false":
+        gov["captured"]["exporter_read"]["observer_coverage"]["complete"] = False
+    elif fault == "exporter_read_coverage_confidential":
+        gov["captured"]["exporter_read"]["observer_coverage"]["effective_classification"] = "CONFIDENTIAL"
+    elif fault == "exporter_read_coverage_restricted":
+        gov["captured"]["exporter_read"]["observer_coverage"]["effective_classification"] = "RESTRICTED"
+    elif fault == "exporter_read_coverage_candidate_restricted":
+        gov["captured"]["exporter_read"]["observer_coverage"]["candidate_scope"] = "restricted"
+    elif fault == "exporter_read_coverage_axes_nonempty":
+        gov["captured"]["exporter_read"]["observer_coverage"]["restricted_candidate_axes"] = ["store_ids"]
+    elif fault == "exporter_read_coverage_missing_subkey":
+        gov["captured"]["exporter_read"]["observer_coverage"].pop("covers_all_candidates")
+    elif fault == "foreign_exporter_read_coverage_missing":
+        gov["captured"]["foreign_exporter_read"].pop("observer_coverage")
+    elif fault == "foreign_exporter_read_coverage_complete_false":
+        gov["captured"]["foreign_exporter_read"]["observer_coverage"]["complete"] = False
+    elif fault == "decision_refusal_canonical_coverage_missing":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"].pop("observer_coverage")
+    elif fault == "decision_refusal_canonical_covers_classifications_false":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["observer_coverage"][
+            "covers_all_classifications"
+        ] = False
+    elif fault == "decision_refusal_canonical_covers_candidates_false":
+        gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["observer_coverage"][
+            "covers_all_candidates"
+        ] = False
+    elif fault == "decision_refusal_canonical_confidential_complete_true":
+        cov = gov["captured"]["decision_role_export_denied"]["canonical"]["ledger"]["observer_coverage"]
+        cov["effective_classification"] = "CONFIDENTIAL"
+        cov["complete"] = True
+    elif fault == "decision_refusal_legacy_coverage_missing":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["ledger"].pop("observer_coverage")
+    elif fault == "decision_refusal_legacy_coverage_complete_false":
+        gov["captured"]["decision_role_export_denied"]["legacy"]["ledger"]["observer_coverage"][
+            "complete"
+        ] = False
+    elif fault == "cross_refusal_home_coverage_missing":
+        gov["captured"]["cross_tenant_export_denied"]["home_ledger"].pop("observer_coverage")
+    elif fault == "cross_refusal_home_coverage_complete_false":
+        gov["captured"]["cross_tenant_export_denied"]["home_ledger"]["observer_coverage"][
+            "complete"
+        ] = False
+    elif fault == "cross_refusal_foreign_coverage_missing":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_ledger"].pop("observer_coverage")
+    elif fault == "cross_refusal_foreign_coverage_complete_false":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_ledger"]["observer_coverage"][
+            "complete"
+        ] = False
+    elif fault == "exporter_readback_home_coverage_missing":
+        gov["captured"]["exporter_readback"]["home_ledger"].pop("observer_coverage")
+    elif fault == "exporter_readback_home_coverage_complete_false":
+        gov["captured"]["exporter_readback"]["home_ledger"]["observer_coverage"]["complete"] = False
+    elif fault == "exporter_readback_foreign_coverage_missing":
+        gov["captured"]["exporter_readback"]["foreign_ledger"].pop("observer_coverage")
+    elif fault == "exporter_readback_foreign_coverage_complete_false":
+        gov["captured"]["exporter_readback"]["foreign_ledger"]["observer_coverage"]["complete"] = False
+    elif fault == "decision_refusal_exporter_exports_missing":
+        gov["captured"]["decision_role_export_denied"].pop("exporter_exports")
+    elif fault == "decision_refusal_operator_packages_missing":
+        gov["captured"]["decision_role_export_denied"].pop("exporter_operator_packages")
+    elif fault == "cross_refusal_exporter_exports_missing":
+        gov["captured"]["cross_tenant_export_denied"].pop("exporter_exports")
+    elif fault == "cross_refusal_operator_packages_missing":
+        gov["captured"]["cross_tenant_export_denied"].pop("exporter_operator_packages")
+    elif fault == "cross_refusal_foreign_exports_missing":
+        gov["captured"]["cross_tenant_export_denied"].pop("foreign_exports")
+    elif fault == "cross_refusal_foreign_operator_packages_missing":
+        gov["captured"]["cross_tenant_export_denied"].pop("foreign_operator_packages")
+    elif fault == "decision_refusal_exporter_exports_none":
+        gov["captured"]["decision_role_export_denied"]["exporter_exports"] = None
+    elif fault == "cross_refusal_foreign_operator_packages_none":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_operator_packages"] = None
+    elif fault == "decision_refusal_exporter_exports_count_mismatch":
+        gov["captured"]["decision_role_export_denied"]["exporter_exports_count"] = 99
+    elif fault == "cross_refusal_foreign_exports_count_mismatch":
+        gov["captured"]["cross_tenant_export_denied"]["foreign_exports_count"] = 99
+    elif fault == "operator_packages_source_digest_missing":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["sourceDigest"] = None
+    elif fault == "operator_packages_source_digest_mismatch":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["sourceDigest"] = "e" * 64
+    elif fault == "operator_packages_bundle_checksum_mismatch":
+        gov["captured"]["exporter_readback"]["operator_packages"][0]["bundleChecksum"] = "f" * 64
+    elif fault == "exporter_readback_foreign_exports_missing":
+        gov["captured"]["exporter_readback"].pop("foreign_exports")
+    elif fault == "exporter_readback_foreign_exports_none":
+        gov["captured"]["exporter_readback"]["foreign_exports"] = None
+    elif fault == "exporter_readback_foreign_exports_status_403":
+        gov["captured"]["exporter_readback"]["foreign_exports_status"] = 403
+    elif fault == "exporter_readback_foreign_exports_count_mismatch":
+        gov["captured"]["exporter_readback"]["foreign_exports_count"] = 99
+    elif fault == "exporter_readback_foreign_operator_packages_missing":
+        gov["captured"]["exporter_readback"].pop("foreign_operator_packages")
+    elif fault == "exporter_readback_foreign_operator_packages_none":
+        gov["captured"]["exporter_readback"]["foreign_operator_packages"] = None
+    elif fault == "exporter_readback_foreign_operator_packages_status_403":
+        gov["captured"]["exporter_readback"]["foreign_operator_packages_status"] = 403
+    elif fault == "exporter_readback_foreign_operator_packages_count_mismatch":
+        gov["captured"]["exporter_readback"]["foreign_operator_packages_count"] = 99
+    elif fault == "cross_refusal_exporter_exports_foreign_decision":
+        foreign_id = gov["scope"]["foreign_records"]["evidence_decision_id"]
+        gov["captured"]["cross_tenant_export_denied"]["exporter_exports"].append(
+            {
+                "export_id": "evd-foreign-leak",
+                "decision_id": foreign_id,
+                "reason": "Leaked foreign decision",
+                "generated_at": "2026-06-01T09:00:00+00:00",
+                "period_start": "2026-05-01T00:00:00+00:00",
+                "period_end": "2026-05-31T23:59:59+00:00",
+                "retain_until": "2031-06-01T09:00:00+00:00",
+                "legal_hold": False,
+                "purged_at": None,
+                "delivery_status": "pending",
+                "external_acknowledged": False,
+                "download_ready": False,
+            }
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_exports_count"] = 1
+    elif fault == "cross_refusal_operator_packages_foreign_decision":
+        foreign_id = gov["scope"]["foreign_records"]["evidence_decision_id"]
+        gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages"].append(
+            {
+                "id": "evd-foreign-op-leak",
+                "decisionId": foreign_id,
+                "reason": "Leaked foreign decision",
+                "t": "2026-06-01T09:00:00+00:00",
+                "range": "2026-05-01T00:00:00+00:00 – 2026-05-31T23:59:59+00:00",
+                "retainUntil": "2031-06-01T09:00:00+00:00",
+                "legalHold": False,
+                "purgedAt": None,
+                "deliveryStatus": "pending",
+                "externalAcknowledged": False,
+                "downloadReady": False,
+            }
+        )
+        gov["captured"]["cross_tenant_export_denied"]["exporter_operator_packages_count"] = 1
+    else:
+        gov["scope"]["authorized_outcomes"]["governance_export"]["format"] = "pdf"
+    _resealed_refusal(receipt, "governance")
+
+
+def test_governance_preserves_existing_evidence_export_history_and_refuses_replacement() -> None:
+    exporter_id = fixtures.account_id("governance.auditor")
+    prior = {
+        "_requested_by": exporter_id,
+        "export_id": "evd-export-prior-0001",
+        "decision_id": "sitescore-decision-prior-0001",
+        "reason": "Prior canonical retained export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+    web = fixtures.BusinessWeb()
+    web.evidence_exports = [deepcopy(prior)]
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+    gov = receipt["journeys"]["governance"]
+    after_exports = gov["captured"]["exporter_readback"]["exports"]
+    assert len(after_exports) == 2
+    assert after_exports[0]["export_id"] == prior["export_id"]
+    assert after_exports[1]["export_id"] == gov["captured"]["evidence_export_id"]
+    assert after_exports[1]["export_id"] != prior["export_id"]
+
+    # Replacing or dropping prior history fails both runner and gate.
+    class DropPriorHistoryWeb(fixtures.BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> fixtures.Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "POST"
+                and path == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                self.evidence_exports = [self.evidence_exports[-1]]
+            return resp
+
+    bad_web = DropPriorHistoryWeb()
+    bad_web.evidence_exports = [deepcopy(prior)]
+    bad_receipt, _, _ = fixtures.run(bad_web)
+    _assert_only_journey_fails(bad_receipt, "governance", "readback:exporter_evidence_exports")
+
+
+def test_governance_receipt_accepts_delivered_new_and_prior_rows_and_rejects_illegal_transitions() -> None:
+    exporter_id = fixtures.account_id("governance.auditor")
+    prior = {
+        "_requested_by": exporter_id,
+        "export_id": "evd-export-prior-delivery",
+        "decision_id": "sitescore-decision-prior-0002",
+        "reason": "Prior pending export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+    web = fixtures.BusinessWeb()
+    web.evidence_exports = [deepcopy(prior)]
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+
+    # Valid transition: prior row pending -> delivered AND new export delivered.
+    gov = receipt["journeys"]["governance"]
+    for row in gov["captured"]["exporter_readback"]["exports"]:
+        row["delivery_status"] = "delivered"
+        row["external_acknowledged"] = True
+        row["download_ready"] = True
+    for row in gov["captured"]["exporter_readback"]["operator_packages"]:
+        row["deliveryStatus"] = "delivered"
+        row["externalAcknowledged"] = True
+        row["downloadReady"] = True
+    fixtures.reseal(receipt)
+    _assert_full(receipt)
+
+    # Illegal: mutate reason during pending -> delivered on prior canonical row.
+    bad_reason = deepcopy(receipt)
+    bad_reason["journeys"]["governance"]["captured"]["exporter_readback"]["exports"][0][
+        "reason"
+    ] = "tampered"
+    _resealed_refusal(bad_reason, "governance")
+
+    # Illegal: inconsistent delivered state on operator row (downloadReady=False).
+    bad_op_state = deepcopy(receipt)
+    bad_op_state["journeys"]["governance"]["captured"]["exporter_readback"]["operator_packages"][
+        -1
+    ]["downloadReady"] = False
+    _resealed_refusal(bad_op_state, "governance")
+
+    # Illegal: revert delivered -> pending on prior row.
+    bad_revert = deepcopy(receipt)
+    before_row = bad_revert["journeys"]["governance"]["captured"]["exporter_read"]["exports"][0]
+    before_row["delivery_status"] = "delivered"
+    before_row["external_acknowledged"] = True
+    before_row["download_ready"] = True
+    after_row = bad_revert["journeys"]["governance"]["captured"]["exporter_readback"]["exports"][0]
+    after_row["delivery_status"] = "pending"
+    after_row["external_acknowledged"] = False
+    after_row["download_ready"] = False
+    _resealed_refusal(bad_revert, "governance")
+
+    # Illegal: delivering a purged or legal-held prior row.
+    for flag_key, flag_val in (("purged_at", "2026-06-02T00:00:00+00:00"), ("legal_hold", True)):
+        bad_flag = deepcopy(receipt)
+        bad_flag["journeys"]["governance"]["captured"]["exporter_read"]["exports"][0][
+            flag_key
+        ] = flag_val
+        bad_flag["journeys"]["governance"]["captured"]["exporter_readback"]["exports"][0][
+            flag_key
+        ] = flag_val
+        _resealed_refusal(bad_flag, "governance")
+
+
+def test_governance_receipt_enforces_sequential_canonical_and_operator_delivery_order() -> None:
+    exporter_id = fixtures.account_id("governance.auditor")
+    foreign_exporter_id = fixtures.account_id("foreign.auditor")
+    prior = {
+        "_requested_by": exporter_id,
+        "export_id": "evd-export-prior-seq-home",
+        "decision_id": "sitescore-decision-prior-seq-home",
+        "reason": "Prior home export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+    foreign_prior = {
+        **deepcopy(prior),
+        "_requested_by": foreign_exporter_id,
+        "_tenant_id": fixtures.FOREIGN_TENANT,
+        "export_id": "evd-export-prior-seq-foreign",
+        "decision_id": "sitescore-decision-prior-seq-foreign",
+        "reason": "Prior foreign export",
+    }
+    web = fixtures.BusinessWeb()
+    web.evidence_exports = [deepcopy(prior), deepcopy(foreign_prior)]
+    receipt, _, _ = fixtures.run(web)
+    _assert_full(receipt)
+
+    # Positive: preflight canonical pending -> operator delivered -> all subsequent reads delivered,
+    # and new export canonical readback pending -> operator readback delivered.
+    def _set_canonical(row: dict[str, Any], status: str) -> None:
+        delivered = status == "delivered"
+        row.update(
+            delivery_status=status,
+            external_acknowledged=delivered,
+            download_ready=delivered,
+        )
+
+    def _set_operator(row: dict[str, Any], status: str) -> None:
+        delivered = status == "delivered"
+        row.update(
+            deliveryStatus=status,
+            externalAcknowledged=delivered,
+            downloadReady=delivered,
+        )
+
+    def _home_stages(cap: dict[str, Any]) -> list[tuple[dict[str, Any], bool]]:
+        return [
+            (cap["exporter_read"]["exports"][0], False),
+            (cap["exporter_read"]["operator_packages"][0], True),
+            (cap["decision_role_export_denied"]["exporter_exports"][0], False),
+            (cap["decision_role_export_denied"]["exporter_operator_packages"][0], True),
+            (cap["cross_tenant_export_denied"]["exporter_exports"][0], False),
+            (cap["cross_tenant_export_denied"]["exporter_operator_packages"][0], True),
+            (cap["exporter_readback"]["exports"][0], False),
+            (cap["exporter_readback"]["operator_packages"][0], True),
+        ]
+
+    def _apply_home_states(cap: dict[str, Any], states: list[str]) -> None:
+        for (row, is_op), state in zip(_home_stages(cap), states, strict=True):
+            (_set_operator if is_op else _set_canonical)(row, state)
+
+    def _apply_foreign_states(cap: dict[str, Any], states: list[str]) -> None:
+        tail = "delivered" if "delivered" in states else "pending"
+        expanded = [*states, tail, tail] if len(states) == 4 else states
+        stages = [
+            (cap["foreign_exporter_read"]["exports"][0], False),
+            (cap["foreign_exporter_read"]["operator_packages"][0], True),
+            (cap["cross_tenant_export_denied"]["foreign_exports"][0], False),
+            (cap["cross_tenant_export_denied"]["foreign_operator_packages"][0], True),
+            (cap["exporter_readback"]["foreign_exports"][0], False),
+            (cap["exporter_readback"]["foreign_operator_packages"][0], True),
+        ]
+        for (row, is_op), state in zip(stages, expanded, strict=True):
+            (_set_operator if is_op else _set_canonical)(row, state)
+
+    valid_prog = deepcopy(receipt)
+    cap = valid_prog["journeys"]["governance"]["captured"]
+    _apply_home_states(
+        cap,
+        [
+            "pending",
+            "delivered",
+            "delivered",
+            "delivered",
+            "delivered",
+            "delivered",
+            "delivered",
+            "delivered",
+        ],
+    )
+    _set_operator(cap["exporter_readback"]["operator_packages"][-1], "delivered")
+    fixtures.reseal(valid_prog)
+    _assert_full(valid_prog)
+
+    # Positive: valid mid-probe completion for both home (H3->H4) and foreign (F2->F3, F3->F4).
+    for home_states, foreign_states in (
+        (
+            [
+                "pending",
+                "pending",
+                "pending",
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+            ],
+            ["pending", "pending", "delivered", "delivered"],
+        ),
+        (
+            [
+                "pending",
+                "pending",
+                "pending",
+                "pending",
+                "pending",
+                "delivered",
+                "delivered",
+                "delivered",
+            ],
+            ["pending", "pending", "pending", "delivered"],
+        ),
+    ):
+        valid_mid = deepcopy(receipt)
+        cm = valid_mid["journeys"]["governance"]["captured"]
+        _apply_home_states(cm, home_states)
+        _apply_foreign_states(cm, foreign_states)
+        _set_operator(cm["exporter_readback"]["operator_packages"][-1], "delivered")
+        fixtures.reseal(valid_mid)
+        _assert_full(valid_mid)
+
+    # 0. Exact Codex counterexample (constant count): H1,H2,H3 pending -> H4 delivered ->
+    # H5 pending -> H6,H7,H8 delivered. Must attribute ONLY to cross-tenant refusal probe.
+    bad_codex = deepcopy(receipt)
+    _apply_home_states(
+        bad_codex["journeys"]["governance"]["captured"],
+        [
+            "pending",
+            "pending",
+            "pending",
+            "delivered",
+            "pending",
+            "delivered",
+            "delivered",
+            "delivered",
+        ],
+    )
+    codex_problems = fixtures.bj.journey_receipt_problems(
+        fixtures.bj.JOURNEYS_BY_ID["governance"], bad_codex["journeys"]["governance"]
+    )
+    assert codex_problems == ["cross-tenant export refusal audit/source proof missing or invalid"]
+    _resealed_refusal(bad_codex, "governance")
+
+    # 0b. All other intermediate home regressions (constant count) with exact single attribution.
+    for bad_states, expected_problem in (
+        (
+            ["pending", "delivered", "pending", "delivered", "delivered", "delivered", "delivered", "delivered"],
+            "decision role export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["pending", "pending", "delivered", "pending", "delivered", "delivered", "delivered", "delivered"],
+            "decision role export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["pending", "pending", "pending", "pending", "delivered", "pending", "delivered", "delivered"],
+            "cross-tenant export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["pending", "pending", "pending", "pending", "pending", "delivered", "pending", "delivered"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
+        (
+            ["delivered", "pending", "delivered", "delivered", "delivered", "delivered", "delivered", "delivered"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
+    ):
+        bad_mid = deepcopy(receipt)
+        _apply_home_states(bad_mid["journeys"]["governance"]["captured"], bad_states)
+        mid_problems = fixtures.bj.journey_receipt_problems(
+            fixtures.bj.JOURNEYS_BY_ID["governance"], bad_mid["journeys"]["governance"]
+        )
+        assert mid_problems == [expected_problem], (bad_states, mid_problems)
+        _resealed_refusal(bad_mid, "governance")
+
+    # 0c. Intermediate foreign regressions (constant count) with exact single attribution.
+    for bad_foreign_states, expected_problem in (
+        (
+            ["pending", "delivered", "pending", "delivered"],
+            "cross-tenant export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["pending", "pending", "delivered", "pending"],
+            "cross-tenant export refusal audit/source proof missing or invalid",
+        ),
+        (
+            ["delivered", "pending", "delivered", "delivered"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
+        (
+            ["pending", "pending", "pending", "delivered", "pending", "delivered"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
+        (
+            ["pending", "pending", "pending", "pending", "delivered", "pending"],
+            "exporter's own canonical evidence exports readback missing or different",
+        ),
+    ):
+        bad_fmid = deepcopy(receipt)
+        _apply_foreign_states(bad_fmid["journeys"]["governance"]["captured"], bad_foreign_states)
+        fmid_problems = fixtures.bj.journey_receipt_problems(
+            fixtures.bj.JOURNEYS_BY_ID["governance"], bad_fmid["journeys"]["governance"]
+        )
+        assert fmid_problems == [expected_problem], (bad_foreign_states, fmid_problems)
+        _resealed_refusal(bad_fmid, "governance")
+
+    # 0d. Missing or null intermediate segments when prior rows are present.
+    for cap_key, field in (
+        ("decision_role_export_denied", "exporter_exports"),
+        ("decision_role_export_denied", "exporter_operator_packages"),
+        ("cross_tenant_export_denied", "exporter_exports"),
+        ("cross_tenant_export_denied", "exporter_operator_packages"),
+        ("cross_tenant_export_denied", "foreign_exports"),
+        ("cross_tenant_export_denied", "foreign_operator_packages"),
+    ):
+        bad_missing = deepcopy(receipt)
+        bad_missing["journeys"]["governance"]["captured"][cap_key].pop(field)
+        _resealed_refusal(bad_missing, "governance")
+
+    # 0e. Intermediate misbinding / cross-tenant leakage / count mismatch.
+    bad_reason = deepcopy(receipt)
+    bad_reason["journeys"]["governance"]["captured"]["decision_role_export_denied"][
+        "exporter_exports"
+    ][0]["reason"] = "tampered-mid-probe"
+    _resealed_refusal(bad_reason, "governance")
+
+    bad_foreign_reason = deepcopy(receipt)
+    bad_foreign_reason["journeys"]["governance"]["captured"]["cross_tenant_export_denied"][
+        "foreign_exports"
+    ][0]["export_id"] = "evd-foreign-replaced"
+    _resealed_refusal(bad_foreign_reason, "governance")
+
+    bad_home_tenant = deepcopy(receipt)
+    bad_home_tenant["journeys"]["governance"]["captured"]["decision_role_export_denied"][
+        "exporter_exports"
+    ][0]["tenant_id"] = fixtures.FOREIGN_TENANT
+    _resealed_refusal(bad_home_tenant, "governance")
+
+    bad_foreign_tenant = deepcopy(receipt)
+    bad_foreign_tenant["journeys"]["governance"]["captured"]["cross_tenant_export_denied"][
+        "foreign_operator_packages"
+    ][0]["tenantId"] = fixtures.TENANT
+    _resealed_refusal(bad_foreign_tenant, "governance")
+
+    bad_mid_count = deepcopy(receipt)
+    bad_mid_count["journeys"]["governance"]["captured"]["cross_tenant_export_denied"][
+        "exporter_operator_packages_count"
+    ] = 99
+    _resealed_refusal(bad_mid_count, "governance")
+
+    # 1. New export delivered in canonical readback -> pending in operator readback.
+    bad_new = deepcopy(receipt)
+    c1 = bad_new["journeys"]["governance"]["captured"]
+    c1["exporter_readback"]["exports"][-1].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c1["exporter_readback"]["operator_packages"][-1].update(
+        deliveryStatus="pending", externalAcknowledged=False, downloadReady=False
+    )
+    _resealed_refusal(bad_new, "governance")
+
+    # 2. Prior export pending at preflight -> delivered in readback canonical -> pending in operator.
+    bad_prior_rb = deepcopy(receipt)
+    c2 = bad_prior_rb["journeys"]["governance"]["captured"]
+    c2["exporter_readback"]["exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c2["exporter_readback"]["operator_packages"][0].update(
+        deliveryStatus="pending", externalAcknowledged=False, downloadReady=False
+    )
+    _resealed_refusal(bad_prior_rb, "governance")
+
+    # 3. Prior export delivered in preflight canonical -> pending in preflight operator.
+    bad_prior_pre = deepcopy(receipt)
+    c3 = bad_prior_pre["journeys"]["governance"]["captured"]
+    c3["exporter_read"]["exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c3["exporter_read"]["operator_packages"][0].update(
+        deliveryStatus="pending", externalAcknowledged=False, downloadReady=False
+    )
+    c3["exporter_readback"]["exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c3["exporter_readback"]["operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    _resealed_refusal(bad_prior_pre, "governance")
+
+    # 4. Prior export delivered in preflight operator -> pending in readback canonical.
+    bad_cross_stage = deepcopy(receipt)
+    c4 = bad_cross_stage["journeys"]["governance"]["captured"]
+    c4["exporter_read"]["operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    c4["decision_role_export_denied"]["exporter_exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c4["decision_role_export_denied"]["exporter_operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    c4["cross_tenant_export_denied"]["exporter_exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c4["cross_tenant_export_denied"]["exporter_operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    c4["exporter_readback"]["exports"][0].update(
+        delivery_status="pending", external_acknowledged=False, download_ready=False
+    )
+    c4["exporter_readback"]["operator_packages"][0].update(
+        deliveryStatus="delivered", externalAcknowledged=True, downloadReady=True
+    )
+    _resealed_refusal(bad_cross_stage, "governance")
+
+    # 5. Foreign prior export delivered in preflight canonical -> pending in preflight operator.
+    bad_foreign = deepcopy(receipt)
+    c5 = bad_foreign["journeys"]["governance"]["captured"]
+    c5["foreign_exporter_read"]["exports"][0].update(
+        delivery_status="delivered", external_acknowledged=True, download_ready=True
+    )
+    c5["foreign_exporter_read"]["operator_packages"][0].update(
+        deliveryStatus="pending", externalAcknowledged=False, downloadReady=False
+    )
+    _resealed_refusal(bad_foreign, "governance")
+
+    # 6. Operator readback row with wrong auditEventId.
+    bad_audit_id = deepcopy(receipt)
+    bad_audit_id["journeys"]["governance"]["captured"]["exporter_readback"]["operator_packages"][
+        -1
+    ]["auditEventId"] = "evt-wrong-audit-id"
+    _resealed_refusal(bad_audit_id, "governance")
+
+
+def test_governance_gate_bidirectional_decision_isolation_and_unapproved_fields() -> None:
+    """Round-14/15: formal gate enforces bidirectional decision isolation, export_id disjointness, and value types."""
+    receipt, _, _ = fixtures.run()
+    _assert_full(receipt)
+    gov_scope = receipt["journeys"]["governance"]["scope"]
+    home_dec = gov_scope["records"]["evidence_decision_id"]
+    foreign_dec = gov_scope["foreign_records"]["evidence_decision_id"]
+    home_exporter_acct = gov_scope["account_ids"]["exporter"]
+    foreign_exporter_acct = gov_scope["account_ids"]["foreign_exporter"]
+
+    def _canon_row(export_id: str, dec_id: str) -> dict[str, Any]:
+        return {
+            "export_id": export_id,
+            "decision_id": dec_id,
+            "reason": "Cross-tenant decision test",
+            "generated_at": "2026-06-01T09:00:00+00:00",
+            "period_start": "2026-05-01T00:00:00+00:00",
+            "period_end": "2026-05-31T23:59:59+00:00",
+            "classification": "confidential",
+            "masked": True,
+            "retain_until": "2031-06-01T09:00:00+00:00",
+            "legal_hold": False,
+            "purged_at": None,
+            "delivery_status": "pending",
+            "external_acknowledged": False,
+            "download_ready": False,
+        }
+
+    def _op_row(
+        export_id: str,
+        dec_id: str,
+        entity_ref: str | None = None,
+        *,
+        program_label: Any = None,
+        decision_version: Any = 1,
+        source_digest: Any = "c" * 64,
+        artifact_sha256: Any = "d" * 64,
+        by: str = home_exporter_acct,
+    ) -> dict[str, Any]:
+        return {
+            "id": export_id,
+            "range": "2026-05-01T00:00:00+00:00 – 2026-05-31T23:59:59+00:00",
+            "mod": "SiteScore",
+            "fmt": "json",
+            "t": "2026-06-01T09:00:00+00:00",
+            "by": by,
+            "module": "SiteScore",
+            "entityRef": dec_id if entity_ref is None else entity_ref,
+            "decisionId": dec_id,
+            "decisionVersion": decision_version,
+            "sections": ["decision_log", "audit"],
+            "reason": "Cross-tenant decision test",
+            "programLabel": program_label,
+            "auditEventId": f"evt-{export_id}",
+            "correlationId": f"corr-{export_id}",
+            "sourceDigest": source_digest,
+            "artifactSha256": artifact_sha256,
+            "bundleChecksum": "a" * 64,
+            "recordHash": "b" * 64,
+            "classification": "confidential",
+            "retentionPolicy": fixtures.bj.OPERATOR_EXPORT_RETENTION_CLASS,
+            "retainUntil": "2031-06-01T09:00:00+00:00",
+            "legalHold": False,
+            "purgedAt": None,
+            "deliveryStatus": "pending",
+            "externalAcknowledged": False,
+            "downloadReady": False,
+        }
+
+    def _prepend_home(cap: dict[str, Any], canon: dict[str, Any], op: dict[str, Any]) -> None:
+        for container, c_key, o_key, c_cnt, o_cnt in (
+            (cap["exporter_read"], "exports", "operator_packages", "count", "operator_packages_count"),
+            (
+                cap["decision_role_export_denied"],
+                "exporter_exports",
+                "exporter_operator_packages",
+                "exporter_exports_count",
+                "exporter_operator_packages_count",
+            ),
+            (
+                cap["cross_tenant_export_denied"],
+                "exporter_exports",
+                "exporter_operator_packages",
+                "exporter_exports_count",
+                "exporter_operator_packages_count",
+            ),
+            (cap["exporter_readback"], "exports", "operator_packages", "count", "operator_packages_count"),
+        ):
+            container[c_key].insert(0, deepcopy(canon))
+            container[c_cnt] = len(container[c_key])
+            container[o_key].insert(0, deepcopy(op))
+            container[o_cnt] = len(container[o_key])
+
+    def _prepend_foreign(cap: dict[str, Any], canon: dict[str, Any], op: dict[str, Any]) -> None:
+        for container, c_key, o_key, c_cnt, o_cnt in (
+            (
+                cap["foreign_exporter_read"],
+                "exports",
+                "operator_packages",
+                "count",
+                "operator_packages_count",
+            ),
+            (
+                cap["cross_tenant_export_denied"],
+                "foreign_exports",
+                "foreign_operator_packages",
+                "foreign_exports_count",
+                "foreign_operator_packages_count",
+            ),
+            (
+                cap["exporter_readback"],
+                "foreign_exports",
+                "foreign_operator_packages",
+                "foreign_exports_count",
+                "foreign_operator_packages_count",
+            ),
+        ):
+            container[c_key].insert(0, deepcopy(canon))
+            container[c_cnt] = len(container[c_key])
+            container[o_key].insert(0, deepcopy(op))
+            container[o_cnt] = len(container[o_key])
+
+    # 1. Foreign history containing home decision (both canonical & operator consistent across all stages).
+    for mode, op_dec, op_ent in (
+        ("match", home_dec, home_dec),
+        ("op_dec_only", home_dec, "unrelated-ref"),
+        ("op_ent_only", "unrelated-dec", home_dec),
+    ):
+        bad = deepcopy(receipt)
+        eid = f"evd-fh-{mode}"
+        _prepend_foreign(
+            bad["journeys"]["governance"]["captured"],
+            _canon_row(eid, home_dec),
+            _op_row(eid, op_dec, op_ent, by=foreign_exporter_acct),
+        )
+        _resealed_refusal(bad, "governance")
+
+    # 2. Home history containing foreign decision (both canonical & operator consistent across all stages).
+    for mode, op_dec, op_ent in (
+        ("match", foreign_dec, foreign_dec),
+        ("op_dec_only", foreign_dec, "unrelated-ref"),
+        ("op_ent_only", "unrelated-dec", foreign_dec),
+    ):
+        bad = deepcopy(receipt)
+        eid = f"evd-hf-{mode}"
+        _prepend_home(
+            bad["journeys"]["governance"]["captured"],
+            _canon_row(eid, foreign_dec),
+            _op_row(eid, op_dec, op_ent),
+        )
+        _resealed_refusal(bad, "governance")
+
+    # 3. Positive canonical and operator readback rows carrying extra unapproved keys.
+    bad_extra_canon = deepcopy(receipt)
+    bad_extra_canon["journeys"]["governance"]["captured"]["exporter_readback"]["exports"][-1][
+        "internal_extra_field"
+    ] = "unapproved"
+    _resealed_refusal(bad_extra_canon, "governance")
+
+    bad_extra_op = deepcopy(receipt)
+    bad_extra_op["journeys"]["governance"]["captured"]["exporter_readback"]["operator_packages"][
+        -1
+    ]["internal_extra_field"] = "unapproved"
+    _resealed_refusal(bad_extra_op, "governance")
+
+    # 4. Round-15 Finding 1: stable prior row with object programLabel, missing/mismatched entityRef,
+    #    and positive readback row with missing/mismatched entityRef.
+    bad_label = deepcopy(receipt)
+    _prepend_home(
+        bad_label["journeys"]["governance"]["captured"],
+        _canon_row("evd-r15-obj-label", "sitescore-decision-prior-r15"),
+        _op_row(
+            "evd-r15-obj-label",
+            "sitescore-decision-prior-r15",
+            program_label={"nested": "not-a-string"},
+        ),
+    )
+    _resealed_refusal(bad_label, "governance")
+
+    bad_prior_ent_missing = deepcopy(receipt)
+    op_missing = _op_row("evd-r15-ent-miss", "sitescore-decision-prior-r15")
+    op_missing.pop("entityRef", None)
+    _prepend_home(
+        bad_prior_ent_missing["journeys"]["governance"]["captured"],
+        _canon_row("evd-r15-ent-miss", "sitescore-decision-prior-r15"),
+        op_missing,
+    )
+    _resealed_refusal(bad_prior_ent_missing, "governance")
+
+    bad_prior_ent_mismatch = deepcopy(receipt)
+    _prepend_home(
+        bad_prior_ent_mismatch["journeys"]["governance"]["captured"],
+        _canon_row("evd-r15-ent-mis", "sitescore-decision-prior-r15"),
+        _op_row("evd-r15-ent-mis", "sitescore-decision-prior-r15", "sitescore-decision-other"),
+    )
+    _resealed_refusal(bad_prior_ent_mismatch, "governance")
+
+    bad_rb_ent_missing = deepcopy(receipt)
+    bad_rb_ent_missing["journeys"]["governance"]["captured"]["exporter_readback"][
+        "operator_packages"
+    ][-1].pop("entityRef", None)
+    _resealed_refusal(bad_rb_ent_missing, "governance")
+
+    bad_rb_ent_mismatch = deepcopy(receipt)
+    bad_rb_ent_mismatch["journeys"]["governance"]["captured"]["exporter_readback"][
+        "operator_packages"
+    ][-1]["entityRef"] = "sitescore-decision-wrong-ref"
+    _resealed_refusal(bad_rb_ent_mismatch, "governance")
+
+    # Positive control: legal nullable fields on stable prior row accepted by gate.
+    good_nullables = deepcopy(receipt)
+    _prepend_home(
+        good_nullables["journeys"]["governance"]["captured"],
+        _canon_row("evd-r15-nullables", "sitescore-decision-prior-r15"),
+        _op_row(
+            "evd-r15-nullables",
+            "sitescore-decision-prior-r15",
+            program_label=None,
+            decision_version=None,
+            source_digest=None,
+            artifact_sha256=None,
+        ),
+    )
+    assert (
+        fixtures.bj.journey_receipt_problems(
+            fixtures.bj.JOURNEYS_BY_ID["governance"], good_nullables["journeys"]["governance"]
+        )
+        == []
+    )
+
+    # 5. Round-15 Finding 2: two tenants share the same export_id for an unrelated decision,
+    #    with BOTH canonical and operator formats identical and stable across ALL stages.
+    shared_dec = "sitescore-decision-unrelated-shared"
+    shared_eid = "evd-shared-cross-tenant-id"
+    bad_shared = deepcopy(receipt)
+    _prepend_home(
+        bad_shared["journeys"]["governance"]["captured"],
+        _canon_row(shared_eid, shared_dec),
+        _op_row(shared_eid, shared_dec),
+    )
+    _prepend_foreign(
+        bad_shared["journeys"]["governance"]["captured"],
+        _canon_row(shared_eid, shared_dec),
+        _op_row(shared_eid, shared_dec, by=foreign_exporter_acct),
+    )
+    _resealed_refusal(bad_shared, "governance")
+
+    # Positive control: distinct export_ids across home and foreign pass the gate.
+    good_distinct = deepcopy(receipt)
+    _prepend_home(
+        good_distinct["journeys"]["governance"]["captured"],
+        _canon_row("evd-home-distinct-id", shared_dec),
+        _op_row("evd-home-distinct-id", shared_dec),
+    )
+    _prepend_foreign(
+        good_distinct["journeys"]["governance"]["captured"],
+        _canon_row("evd-foreign-distinct-id", shared_dec),
+        _op_row("evd-foreign-distinct-id", shared_dec, by=foreign_exporter_acct),
+    )
+    assert (
+        fixtures.bj.journey_receipt_problems(
+            fixtures.bj.JOURNEYS_BY_ID["governance"], good_distinct["journeys"]["governance"]
+        )
+        == []
+    )
+
+    # 6. Round-17 Finding 3: stably misplaced 'by' on prior operator history rows rejected on both tenants.
+    bad_home_actor = deepcopy(receipt)
+    _prepend_home(
+        bad_home_actor["journeys"]["governance"]["captured"],
+        _canon_row("evd-r18-home-bad-by", shared_dec),
+        _op_row("evd-r18-home-bad-by", shared_dec, by=foreign_exporter_acct),
+    )
+    _resealed_refusal(bad_home_actor, "governance")
+
+    bad_foreign_actor = deepcopy(receipt)
+    _prepend_foreign(
+        bad_foreign_actor["journeys"]["governance"]["captured"],
+        _canon_row("evd-r18-foreign-bad-by", shared_dec),
+        _op_row("evd-r18-foreign-bad-by", shared_dec, by=home_exporter_acct),
+    )
+    _resealed_refusal(bad_foreign_actor, "governance")
+
+    # 7. Round-18 Finding 2: new operator readback row programLabel must match authorized outcome or null.
+    bad_unexpected_label = deepcopy(receipt)
+    assert "program_label" not in bad_unexpected_label["journeys"]["governance"]["scope"][
+        "authorized_outcomes"
+    ]["governance_export"]
+    bad_unexpected_label["journeys"]["governance"]["captured"]["exporter_readback"][
+        "operator_packages"
+    ][-1]["programLabel"] = "unexpected-label"
+    _resealed_refusal(bad_unexpected_label, "governance")
+
+    for bad_spec_label in (None, "wrong-label"):
+        bad_specified_label = deepcopy(receipt)
+        bad_specified_label["journeys"]["governance"]["scope"]["authorized_outcomes"][
+            "governance_export"
+        ]["program_label"] = "Q4-Board-Pack"
+        bad_specified_label["journeys"]["governance"]["captured"]["exporter_readback"][
+            "operator_packages"
+        ][-1]["programLabel"] = bad_spec_label
+        _resealed_refusal(bad_specified_label, "governance")
+
+    # 8. Round-18 Finding 3: all 7 operator history recorded correlation_id and count fields enforced.
+    op_slots = [
+        ("exporter_read", "operator_packages_correlation_id", "operator_packages_count"),
+        ("foreign_exporter_read", "operator_packages_correlation_id", "operator_packages_count"),
+        (
+            "decision_role_export_denied",
+            "exporter_operator_packages_correlation_id",
+            "exporter_operator_packages_count",
+        ),
+        (
+            "cross_tenant_export_denied",
+            "exporter_operator_packages_correlation_id",
+            "exporter_operator_packages_count",
+        ),
+        (
+            "cross_tenant_export_denied",
+            "foreign_operator_packages_correlation_id",
+            "foreign_operator_packages_count",
+        ),
+        ("exporter_readback", "operator_packages_correlation_id", "operator_packages_count"),
+        (
+            "exporter_readback",
+            "foreign_operator_packages_correlation_id",
+            "foreign_operator_packages_count",
+        ),
+    ]
+    for cap_key, corr_key, count_key in op_slots:
+        reused_corr = (
+            receipt["journeys"]["governance"]["captured"]["foreign_exporter_read"]["correlation_id"]
+            if cap_key != "foreign_exporter_read"
+            else receipt["journeys"]["governance"]["captured"]["exporter_read"]["correlation_id"]
+        )
+        for bad_corr in (None, "", "   ", " padded-corr ", reused_corr):
+            bad_c = deepcopy(receipt)
+            if bad_corr is None:
+                bad_c["journeys"]["governance"]["captured"][cap_key].pop(corr_key, None)
+            else:
+                bad_c["journeys"]["governance"]["captured"][cap_key][corr_key] = bad_corr
+            _resealed_refusal(bad_c, "governance")
+        for bad_count in (True, -1, 99, "1", None):
+            bad_n = deepcopy(receipt)
+            if bad_count is None:
+                bad_n["journeys"]["governance"]["captured"][cap_key].pop(count_key, None)
+            else:
+                bad_n["journeys"]["governance"]["captured"][cap_key][count_key] = bad_count
+            _resealed_refusal(bad_n, "governance")

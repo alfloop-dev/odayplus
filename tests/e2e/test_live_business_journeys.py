@@ -22,7 +22,7 @@ import sys
 import urllib.parse
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_DNS, UUID, uuid4, uuid5
@@ -57,6 +57,25 @@ def _load(name: str, path: Path) -> Any:
 
 
 bj = _load("live_business_journeys_under_test", RUNNER)
+
+
+#: Everything the receipt may only hold once the persisted histories and the audit event
+#: have confirmed the export.
+EXPORT_CAPTURE_KEYS = (
+    "evidence_export_id",
+    "evidence_export_audit_event_id",
+    "evidence_export_source_digest",
+    "evidence_export_bundle_checksum",
+    "evidence_export_artifact_sha256",
+    "evidence_export_record_hash",
+    "exporter_readback",
+)
+
+
+def _assert_no_unconfirmed_export_saved(entry: dict[str, Any]) -> None:
+    assert "export_evidence_package" not in entry["write_readbacks"]
+    assert not set(EXPORT_CAPTURE_KEYS) & set(entry["captured"])
+    assert not [ref for ref in entry["audit_refs"] if ref["write"] == "export_evidence_package"]
 
 
 # ---------------------------------------------------------------------------
@@ -104,6 +123,11 @@ ACCOUNTS: dict[str, frozenset[str]] = {
     "expansion.analyst": frozenset({"marketing_manager"}),
     # governance
     "governance.lead": frozenset({"operations_manager"}),
+    "governance.auditor": frozenset({"auditor", "site_reviewer"}),
+    "governance.compliance": frozenset({"compliance_officer", "site_reviewer"}),
+    "foreign.auditor": frozenset({"auditor", "site_reviewer"}),
+    "governance.bare_auditor": frozenset({"auditor"}),
+    "governance.bare_compliance": frozenset({"compliance_officer"}),
     "growth.marketer": frozenset({"marketing_manager"}),
     # franchise
     "franchisee.owner": frozenset({"franchisee"}),
@@ -112,6 +136,15 @@ ACCOUNTS: dict[str, frozenset[str]] = {
     "intake.manager": frozenset({"site_reviewer", "expansion_user"}),
     "pricing.analyst": frozenset({"pricing_manager"}),
 }
+
+ACCOUNT_TENANTS: dict[str, str] = {
+    "foreign.auditor": FOREIGN_TENANT,
+}
+
+
+def tenant_of(username: str) -> str:
+    return ACCOUNT_TENANTS.get(username, TENANT)
+
 
 #: journey -> slot -> account (the scope authorizes exactly these).
 ACTORS: dict[str, dict[str, str]] = {
@@ -126,7 +159,12 @@ ACTORS: dict[str, dict[str, str]] = {
         "approver": "network.approver",
         "denied": "expansion.analyst",
     },
-    "governance": {"primary": "governance.lead", "denied": "growth.marketer"},
+    "governance": {
+        "primary": "governance.lead",
+        "exporter": "governance.auditor",
+        "foreign_exporter": "foreign.auditor",
+        "denied": "growth.marketer",
+    },
     "franchise": {"primary": "franchisee.owner", "denied": "ops.regional"},
     "intake": {"primary": "intake.manager", "denied": "pricing.analyst"},
 }
@@ -134,6 +172,16 @@ ACTORS: dict[str, dict[str, str]] = {
 
 def account_id(username: str) -> str:
     return str(uuid5(NAMESPACE_DNS, username))
+
+
+def uuid4_like(name: str) -> str:
+    """A repeatable UUID that carries the version and variant bits of ``uuid4()``."""
+    return str(UUID(bytes=uuid5(NAMESPACE_DNS, name).bytes, version=4))
+
+
+def export_uuid(kind: str, sequence: int) -> str:
+    """Stable UUIDs in the form the formal retained export issues (``str(uuid4())``)."""
+    return uuid4_like(f"offline-evidence-{kind}-{sequence:04d}")
 
 
 def password_for(username: str) -> str:
@@ -221,7 +269,13 @@ GUARDS: tuple[tuple[str, str, str, str], ...] = (
     ("GET", r".*/operator/network-rebalance", "view", "listing"),
     ("POST", r".*/operator/network-rebalance/stores/[^/]+/netplan/solve", "update", "listing"),
     ("GET", r".*/operator/governance/snapshot", "view", "operator_console"),
+    ("GET", r".*/operator/governance/evidence-packages", "view", "operator_console"),
     ("POST", r".*/operator/governance/decisions", "approve", "intervention"),
+    ("POST", r".*/operator/governance/evidence-package", "export", "audit"),
+    ("GET", r".*/audit/evidence/exports", "view", "audit"),
+    ("GET", r".*/audit/evidence/sources", "export", "audit"),
+    ("GET", r".*/audit/evidence/ledger", "export", "audit"),
+    ("POST", r".*/audit/evidence/export", "export", "audit"),
     ("GET", r".*/operator/shell/franchisee", "view", "franchisee_portal"),
     ("POST", r".*/operator/shell/franchisee/reports", "create", "franchisee_portal"),
     ("GET", r".*/operator/network-listings(?:/intake/[^/]+)?", "view", "listing"),
@@ -386,7 +440,27 @@ class BusinessWeb:
             ],
             "decisions": [],
             "auditRows": [],
+            "evidencePackages": [],
         }
+        self.evidence_source = {
+            "decision_id": "sitescore-decision-7001",
+            "decision_version": 3,
+            "candidate_id": "cand-7001",
+            "decided_at": "2026-07-02T12:00:00+00:00",
+            "period_start": "2026-06-15T00:00:00+00:00",
+            "period_end": "2026-07-02T12:00:00+00:00",
+            "source_digest": "a" * 64,
+        }
+        self.foreign_evidence_source = {
+            "decision_id": "sitescore-decision-foreign-9001",
+            "decision_version": 2,
+            "candidate_id": "cand-foreign-9001",
+            "decided_at": "2026-07-02T12:00:00+00:00",
+            "period_start": "2026-06-15T00:00:00+00:00",
+            "period_end": "2026-07-02T12:00:00+00:00",
+            "source_digest": "f" * 64,
+        }
+        self.evidence_exports: list[dict[str, Any]] = []
         self.store = {
             "store": {"id": "ST-0412"},
             "meta": {
@@ -544,10 +618,12 @@ class BusinessWeb:
         action: str = "",
         resource: str = "",
         reason: str = "",
+        outcome: str = "accepted",
         metadata: dict[str, Any] | None = None,
+        event_id: str | None = None,
     ) -> str:
         self._event += 1
-        event_id = f"evt-{self._event:04d}"
+        event_id = event_id or f"evt-{self._event:04d}"
         if journey not in self.drop_audit and journey not in self.write_response_audit_only:
             event_metadata: dict[str, Any] = {"tenant_id": TENANT}
             if reason:
@@ -561,7 +637,7 @@ class BusinessWeb:
                     "actor": account_id(ctx.actor),
                     "action": action,
                     "resource": resource,
-                    "outcome": "accepted",
+                    "outcome": outcome,
                     "correlation_id": ctx.headers.get("x-correlation-id"),
                     "job_id": job_id,
                     "metadata": event_metadata,
@@ -616,7 +692,12 @@ class BusinessWeb:
                 {"platform_admin"} if actor in self.admins else set()
             )
             return Resp(
-                200, {"account_id": account_id(actor), "tenant_id": TENANT, "roles": sorted(roles)}
+                200,
+                {
+                    "account_id": account_id(actor),
+                    "tenant_id": tenant_of(actor),
+                    "roles": sorted(roles),
+                },
             )
         if bare == "/api/v1/operator/users":
             return Resp(200, {"users": []}) if actor in self.admins else Resp(403, {})
@@ -626,6 +707,7 @@ class BusinessWeb:
             if verb == method and match:
                 ctx = Ctx(actor, ACCOUNTS[actor], method, bare, query, body, headers, match)
                 result = handler(ctx)
+                actor_tenant = tenant_of(actor)
                 if result.status < 400 and bare != "/api/v1/audit/events":
                     self._event += 1
                     action, resource = guard_of(method, bare)
@@ -640,8 +722,51 @@ class BusinessWeb:
                             "resource": resource,
                             "correlation_id": headers.get("x-correlation-id"),
                             "metadata": {
-                                "tenant_id": TENANT,
+                                "tenant_id": actor_tenant,
                                 "reason": f"role permits {action} on {resource}",
+                            },
+                        }
+                    )
+                elif (
+                    method == "POST"
+                    and bare in {"/api/v1/audit/evidence/export", "/api/v1/operator/governance/evidence-package"}
+                    and result.status == 403
+                ):
+                    self._event += 1
+                    self.audit.append(
+                        {
+                            "event_id": f"authz-{self._event}",
+                            "event_type": "security.authorization",
+                            "outcome": "deny",
+                            "actor": account_id(actor),
+                            "action": "export",
+                            "resource": "audit",
+                            "correlation_id": headers.get("x-correlation-id"),
+                            "metadata": {
+                                "tenant_id": actor_tenant,
+                                "reason": "role does not permit export on audit",
+                            },
+                        }
+                    )
+                elif (
+                    method == "POST"
+                    and bare in {"/api/v1/audit/evidence/export", "/api/v1/operator/governance/evidence-package"}
+                    and result.status == 404
+                    and ctx.roles & {"auditor", "compliance_officer"}
+                ):
+                    self._event += 1
+                    self.audit.append(
+                        {
+                            "event_id": f"authz-{self._event}",
+                            "event_type": "security.authorization",
+                            "outcome": "allow",
+                            "actor": account_id(actor),
+                            "action": "export",
+                            "resource": "audit",
+                            "correlation_id": headers.get("x-correlation-id"),
+                            "metadata": {
+                                "tenant_id": actor_tenant,
+                                "reason": "role permits export on audit",
                             },
                         }
                     )
@@ -655,7 +780,18 @@ class BusinessWeb:
 
         def audit_events(ctx: Ctx) -> Resp:
             wanted = ctx.query.get("correlation_id")
-            return Resp(200, {"events": [e for e in self.audit if e["correlation_id"] == wanted]})
+            actor_tenant = tenant_of(ctx.actor)
+            return Resp(
+                200,
+                {
+                    "events": [
+                        e
+                        for e in self.audit
+                        if e["correlation_id"] == wanted
+                        and e.get("metadata", {}).get("tenant_id", TENANT) == actor_tenant
+                    ]
+                },
+            )
 
         self.route("GET", f"{v1}/audit/events", audit_events)
 
@@ -1140,8 +1276,95 @@ class BusinessWeb:
         self.route("POST", rf"{v1}/netplan/scenarios/([^/]+)/(solve|submit|decide)", scenario_step)
 
         # governance ---------------------------------------------------------
+        def _gov_operator_role_allowed(ctx: Ctx) -> str | None:
+            from apps.api.oday_api.security.dependencies import _OPERATOR_ROLE_BY_PLATFORM_ROLE
+            from shared.auth import Role
+
+            allowed: set[str] = set()
+            for role_name in ctx.roles:
+                try:
+                    allowed.update(_OPERATOR_ROLE_BY_PLATFORM_ROLE.get(Role(role_name), ()))
+                except ValueError:
+                    continue
+            if not allowed:
+                return None
+            requested = ctx.headers.get("x-operator-role", "").strip()
+            if requested:
+                return requested if requested in allowed else None
+            return sorted(allowed)[0]
+
         def snapshot(ctx: Ctx) -> Resp:
             return Resp(200, self.governance)
+
+        def _has_canonical_source_access(roles: frozenset[str]) -> bool:
+            return bool(roles & {"site_reviewer", "expansion_user", "executive"})
+
+        def _project_operator_package_row(row: dict[str, Any]) -> dict[str, Any]:
+            export_id = row["export_id"]
+            audit_event_id = (
+                row["_audit_event_id"] if "_audit_event_id" in row else f"evt-{export_id}"
+            )
+            correlation_id = (
+                row["_correlation_id"] if "_correlation_id" in row else f"corr-{export_id}"
+            )
+            bundle_checksum = (
+                row["_bundle_checksum"]
+                if "_bundle_checksum" in row
+                else hashlib.sha256(f"bundle:{export_id}".encode()).hexdigest()
+            )
+            record_hash = (
+                row["_record_hash"]
+                if "_record_hash" in row
+                else hashlib.sha256(f"record:{export_id}".encode()).hexdigest()
+            )
+            return {
+                "id": export_id,
+                "range": f"{row['period_start']} – {row['period_end']}",
+                "mod": "SiteScore",
+                "fmt": "json",
+                "t": row["generated_at"],
+                "by": row.get("_requested_by"),
+                "module": "SiteScore",
+                "entityRef": row["decision_id"],
+                "decisionId": row["decision_id"],
+                "decisionVersion": row.get("_decision_version", self.evidence_source["decision_version"]),
+                "sections": list(row.get("_sections", ["decision_log", "audit"])),
+                "reason": row["reason"],
+                "programLabel": row.get("_program_label"),
+                "auditEventId": audit_event_id,
+                "correlationId": correlation_id,
+                "sourceDigest": row.get("_source_digest"),
+                "artifactSha256": row.get("_artifact_sha256"),
+                "bundleChecksum": bundle_checksum,
+                "recordHash": record_hash,
+                "classification": row["classification"],
+                "retentionPolicy": bj.OPERATOR_EXPORT_RETENTION_CLASS,
+                "retainUntil": row["retain_until"],
+                "legalHold": row["legal_hold"],
+                "purgedAt": row["purged_at"],
+                "deliveryStatus": row["delivery_status"],
+                "externalAcknowledged": row["external_acknowledged"],
+                "downloadReady": row["download_ready"],
+            }
+
+        def list_evidence_packages(ctx: Ctx) -> Resp:
+            if _gov_operator_role_allowed(ctx) is None:
+                return Resp(403, {"error": {"code": "FORBIDDEN"}})
+            actor_tenant = tenant_of(ctx.actor)
+            items = [
+                _project_operator_package_row(row)
+                for row in self.evidence_exports
+                if row.get("_requested_by") == account_id(ctx.actor)
+                and row.get("_tenant_id", TENANT) == actor_tenant
+            ]
+            return Resp(
+                200,
+                {
+                    "items": items,
+                    "count": len(items),
+                    "correlation_id": ctx.headers.get("x-correlation-id"),
+                },
+            )
 
         def decision(ctx: Ctx) -> Resp:
             if ctx.body.get("action") not in {"approve", "return", "reject"}:
@@ -1194,8 +1417,339 @@ class BusinessWeb:
                 },
             )
 
+        def _record_retained_export(
+            ctx: Ctx,
+            *,
+            decision_id: str,
+            decision_version: int,
+            sections: list[str],
+            reason: str,
+            from_time: str,
+            to_time: str,
+            program_label: str | None = None,
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            sequence = len(self.evidence_exports) + 1
+            export_id = export_uuid("export", sequence)
+            artifact_sha = hashlib.sha256(
+                json.dumps(
+                    {
+                        "decision_id": decision_id,
+                        "sections": sections,
+                        "reason": reason,
+                    },
+                    sort_keys=True,
+                ).encode()
+            ).hexdigest()
+            record_hash = hashlib.sha256(f"{export_id}:{artifact_sha}".encode()).hexdigest()
+            bundle_checksum = hashlib.sha256(f"bundle:{record_hash}".encode()).hexdigest()
+            corr = ctx.headers.get("x-correlation-id")
+            audit_journey = (
+                "governance" if "governance" in self.drop_audit else "governance_export"
+            )
+            audit_event_id = self.event(
+                ctx,
+                "audit.evidence_export.v1",
+                audit_journey,
+                action="export",
+                resource=f"audit-evidence/{export_id}",
+                reason=reason,
+                outcome="success",
+                event_id=export_uuid("audit", sequence),
+                metadata={
+                    "tenant_id": tenant_of(ctx.actor),
+                    "purpose": reason,
+                    "decision_id": decision_id,
+                    "candidate_id": self.evidence_source["candidate_id"],
+                    "selected_sections": list(sections),
+                    "program_label": program_label,
+                    "classification": "CONFIDENTIAL",
+                    "masking_profile": "masked",
+                    "artifact_sha256": artifact_sha,
+                    "source_digest": self.evidence_source["source_digest"],
+                    "bundle_checksum": bundle_checksum,
+                    "external_acknowledged": False,
+                },
+            )
+            row = {
+                "_requested_by": account_id(ctx.actor),
+                "_tenant_id": tenant_of(ctx.actor),
+                "_correlation_id": corr,
+                "_audit_event_id": audit_event_id,
+                "_record_hash": record_hash,
+                "_artifact_sha256": artifact_sha,
+                "_bundle_checksum": bundle_checksum,
+                "_source_digest": self.evidence_source["source_digest"],
+                "_decision_version": decision_version,
+                "_sections": list(sections),
+                "_program_label": program_label,
+                "export_id": export_id,
+                "decision_id": decision_id,
+                "reason": reason,
+                "generated_at": "2026-10-08T07:00:00+00:00",
+                "period_start": from_time,
+                "period_end": to_time,
+                "classification": "confidential",
+                "masked": True,
+                "retain_until": "2031-10-08T07:00:00+00:00",
+                "legal_hold": False,
+                "purged_at": None,
+                "delivery_status": "pending",
+                "external_acknowledged": False,
+                "download_ready": False,
+            }
+            if (
+                "governance" not in self.non_durable
+                and "governance_export" not in self.non_durable
+            ):
+                self.evidence_exports.append(row)
+            export_meta = {
+                "export_id": export_id,
+                "record_hash": record_hash,
+                "artifact_sha256": artifact_sha,
+                "artifact_bytes": 1024,
+                "artifact_media_type": "application/json",
+                "delivery_status": "pending",
+                "external_acknowledged": False,
+                "download_ready": False,
+                "receipt_id": export_uuid("receipt", sequence),
+                "replayed": False,
+                "correlation_id": corr,
+            }
+            return row, export_meta
+
+        def export_evidence_package(ctx: Ctx) -> Resp:
+            # Formal operator Governance export backed by GeneralSiteScoreRetainedExport.
+            selected_role = _gov_operator_role_allowed(ctx)
+            if selected_role is None:
+                return Resp(403, {"error": {"code": "FORBIDDEN"}})
+            refused = self.denied(ctx, "governance_export", {"auditor", "compliance_officer"})
+            if refused:
+                return refused
+            if ctx.body.get("modules") != ["SiteScore"]:
+                return Resp(503, {"detail": "CANONICAL_EVIDENCE_EXPORT_REQUIRED"})
+            if not _has_canonical_source_access(ctx.roles):
+                return Resp(403, {"detail": "CANONICAL_EVIDENCE_SCOPE_DENIED"})
+            if set(ctx.body) - bj.OPERATOR_EVIDENCE_EXPORT_FIELDS:
+                return Resp(422, {"detail": "unexpected fields forbidden"})
+            if not ctx.headers.get("idempotency-key", "").strip():
+                return Resp(422, {"detail": "Idempotency-Key required"})
+            problems = bj._governance_export_body_problems(ctx.body)
+            if problems:
+                fmt = str(ctx.body.get("format") or "").strip().lower()
+                if fmt in {"pdf", "csv"}:
+                    return Resp(503, {"detail": "CANONICAL_EVIDENCE_INPUT_REQUIRED:unimplemented_artifact_format"})
+                return Resp(422, {"detail": "; ".join(problems)})
+            normalized = bj.governance_export_outcome(ctx.body)
+            if normalized["decision_id"] != self.evidence_source["decision_id"]:
+                return Resp(404, {"detail": "retained evidence source not available"})
+            if normalized["expected_decision_version"] != self.evidence_source["decision_version"]:
+                return Resp(503, {"detail": "CANONICAL_EVIDENCE_VERSION_CHANGED"})
+            row, export_meta = _record_retained_export(
+                ctx,
+                decision_id=normalized["decision_id"],
+                decision_version=normalized["expected_decision_version"],
+                sections=normalized["sections"],
+                reason=normalized["reason"],
+                from_time=normalized["from_time"],
+                to_time=normalized["to_time"],
+                program_label=normalized.get("program_label"),
+            )
+            pkg = {
+                "id": export_meta["export_id"],
+                "file": f"{export_meta['export_id']}.json",
+                "size": f"{export_meta['artifact_bytes']} B",
+                "range": f"{row['period_start']} – {row['period_end']}",
+                "scope": {
+                    "dateFrom": row["period_start"],
+                    "dateTo": row["period_end"],
+                    "modules": ["SiteScore"],
+                    "contents": list(normalized["sections"]),
+                },
+                "format": "json",
+                "actor": row["_requested_by"],
+                "role": selected_role,
+                "correlationId": export_meta["correlation_id"],
+                "retentionPolicy": bj.OPERATOR_EXPORT_RETENTION_CLASS,
+                "generatedAt": row["generated_at"],
+                "decisionId": row["decision_id"],
+                "decisionVersion": row["_decision_version"],
+                "sections": list(normalized["sections"]),
+                "reason": row["reason"],
+                "programLabel": row["_program_label"],
+                "auditEventId": row["_audit_event_id"],
+                "sourceDigest": row["_source_digest"],
+                "bundleChecksum": row["_bundle_checksum"],
+                "recordHash": row["_record_hash"],
+                "artifactSha256": row["_artifact_sha256"],
+                "artifactBytes": export_meta["artifact_bytes"],
+                "artifactMediaType": export_meta["artifact_media_type"],
+                "retainUntil": row["retain_until"],
+                "classification": row["classification"],
+                "deliveryStatus": export_meta["delivery_status"],
+                "externalAcknowledged": export_meta["external_acknowledged"],
+                "downloadReady": export_meta["download_ready"],
+                "receiptId": export_meta["receipt_id"],
+            }
+            return Resp(
+                200,
+                {
+                    "package": pkg,
+                    "export": {k: v for k, v in export_meta.items() if k != "correlation_id"},
+                    "correlation_id": export_meta["correlation_id"],
+                },
+            )
+
+        def list_canonical_evidence_exports(ctx: Ctx) -> Resp:
+            from shared.auth import Action, Principal, Role, Scope, rbac_allows
+
+            actor_tenant = tenant_of(ctx.actor)
+            parsed_roles = frozenset(
+                Role(name) for name in ctx.roles if name in Role._value2member_map_
+            )
+            principal = Principal(
+                subject_id=account_id(ctx.actor),
+                roles=parsed_roles,
+                scope=Scope(tenant_id=actor_tenant),
+            )
+            if not rbac_allows(principal, "audit", Action.VIEW):
+                return Resp(403, {"detail": "CANONICAL_EVIDENCE_SCOPE_DENIED"})
+            if (
+                ctx.roles & {"auditor", "compliance_officer"}
+                and not _has_canonical_source_access(ctx.roles)
+            ):
+                return Resp(404, {"detail": "CANONICAL_EVIDENCE_SCOPE_DENIED"})
+            rows = [
+                {k: deepcopy(v) for k, v in row.items() if not k.startswith("_")}
+                for row in self.evidence_exports
+                if row.get("_requested_by") == account_id(ctx.actor)
+                and row.get("_tenant_id", TENANT) == actor_tenant
+            ]
+            return Resp(200, {"exports": rows})
+
+        def list_canonical_evidence_sources(ctx: Ctx) -> Resp:
+            refused = self.denied(ctx, "governance_export", {"auditor", "compliance_officer"})
+            if refused:
+                return refused
+            if not _has_canonical_source_access(ctx.roles):
+                return Resp(404, {"detail": "CANONICAL_EVIDENCE_SCOPE_DENIED"})
+            actor_tenant = tenant_of(ctx.actor)
+            src = (
+                self.foreign_evidence_source
+                if actor_tenant == FOREIGN_TENANT
+                else self.evidence_source
+            )
+            return Resp(
+                200,
+                {
+                    "sources": [deepcopy(src)],
+                    "supported_modules": ["SiteScore"],
+                    "supported_sections": ["decision_log", "audit"],
+                    "limits": "recorded_decision_audit_with_optional_partial_chain",
+                },
+            )
+
+        def canonical_evidence_ledger(ctx: Ctx) -> Resp:
+            refused = self.denied(ctx, "governance_export", {"auditor", "compliance_officer"})
+            if refused:
+                return refused
+            raw_corr = ctx.query.get("correlation_id")
+            normalized_corr: str | None = None
+            if raw_corr is not None:
+                if not raw_corr.strip():
+                    return Resp(422, {"detail": "Actual correlation_id required"})
+                normalized_corr = raw_corr.strip()
+            actor_tenant = tenant_of(ctx.actor)
+            tenant_rows = [
+                row
+                for row in self.evidence_exports
+                if row.get("_tenant_id", TENANT) == actor_tenant
+                or (
+                    actor_tenant == FOREIGN_TENANT
+                    and row.get("decision_id") == self.foreign_evidence_source["decision_id"]
+                )
+            ]
+            digest = hashlib.sha256(
+                json.dumps(
+                    [
+                        {
+                            "record_hash": row.get("_record_hash"),
+                            "correlation_id": row.get("_correlation_id"),
+                            "owned_by_caller": row.get("_requested_by") == account_id(ctx.actor),
+                        }
+                        for row in tenant_rows
+                    ],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            matched = (
+                [row for row in tenant_rows if row.get("_correlation_id") == normalized_corr]
+                if normalized_corr is not None
+                else []
+            )
+            return Resp(
+                200,
+                {
+                    "tenant_id": actor_tenant,
+                    "correlation_id": normalized_corr,
+                    "tenant_retained_count": len(tenant_rows),
+                    "tenant_retained_digest": digest,
+                    "correlation_match_count": len(matched) if normalized_corr is not None else None,
+                    "correlation_export_ids": (
+                        [
+                            row["export_id"]
+                            for row in matched
+                            if row.get("_requested_by") == account_id(ctx.actor)
+                        ]
+                        if normalized_corr is not None
+                        else []
+                    ),
+                    "observer_coverage": {
+                        "effective_classification": "HIGHLY_RESTRICTED",
+                        "required_classification": "HIGHLY_RESTRICTED",
+                        "covers_all_classifications": True,
+                        "candidate_scope": "tenant_wide",
+                        "restricted_candidate_axes": [],
+                        "covers_all_candidates": True,
+                        "complete": True,
+                    },
+                },
+            )
+
+        def export_canonical_evidence(ctx: Ctx) -> Resp:
+            refused = self.denied(ctx, "governance_export", {"auditor", "compliance_officer"})
+            if refused:
+                return refused
+            if not ctx.headers.get("idempotency-key", "").strip():
+                return Resp(422, {"detail": "Idempotency-Key required"})
+            if set(ctx.body) - bj.CANONICAL_EVIDENCE_EXPORT_FIELDS:
+                return Resp(422, {"detail": "extra fields forbidden"})
+            if not _has_canonical_source_access(ctx.roles):
+                return Resp(404, {"detail": "retained evidence source not available"})
+            if ctx.body.get("decision_id") != self.evidence_source["decision_id"]:
+                return Resp(404, {"detail": "retained evidence source not available"})
+            if ctx.body.get("expected_decision_version") != self.evidence_source["decision_version"]:
+                return Resp(503, {"detail": "CANONICAL_EVIDENCE_VERSION_CHANGED"})
+            _row, export_meta = _record_retained_export(
+                ctx,
+                decision_id=ctx.body["decision_id"],
+                decision_version=ctx.body["expected_decision_version"],
+                sections=list(ctx.body["sections"]),
+                reason=ctx.body["reason"],
+                from_time=ctx.body["from_time"],
+                to_time=ctx.body["to_time"],
+                program_label=ctx.body.get("program_label"),
+            )
+            return Resp(201, export_meta)
+
         self.route("GET", rf"{v1}/operator/governance/snapshot", snapshot)
+        self.route("GET", rf"{v1}/operator/governance/evidence-packages", list_evidence_packages)
         self.route("POST", rf"{v1}/operator/governance/decisions", decision)
+        self.route("POST", rf"{v1}/operator/governance/evidence-package", export_evidence_package)
+        self.route("GET", rf"{v1}/audit/evidence/exports", list_canonical_evidence_exports)
+        self.route("GET", rf"{v1}/audit/evidence/sources", list_canonical_evidence_sources)
+        self.route("GET", rf"{v1}/audit/evidence/ledger", canonical_evidence_ledger)
+        self.route("POST", rf"{v1}/audit/evidence/export", export_canonical_evidence)
 
         # franchise ----------------------------------------------------------
         def own_store(ctx: Ctx) -> Resp:
@@ -1504,7 +2058,12 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
             {"scenario_id": "NP-SCN-99"},
         ),
         "governance": base(
-            "governance", {"approval_id": "GOV-APR-4001"}, {"approval_id": "GOV-APR-9904"}
+            "governance",
+            {"approval_id": "GOV-APR-4001", "evidence_decision_id": "sitescore-decision-7001"},
+            {
+                "approval_id": "GOV-APR-9904",
+                "evidence_decision_id": "sitescore-decision-foreign-9001",
+            },
         ),
         "franchise": base("franchise", {"store_id": "ST-0412"}, {"store_id": "ST-0999"}),
         "intake": base("intake", {"intake_id": "LI-6001"}, {"intake_id": "LI-9906"}),
@@ -1588,7 +2147,20 @@ def journey_scopes() -> dict[str, dict[str, Any]]:
         "decision": {
             "action": "approve",
             "body": {"action": "approve", "reason": "Within approved band"},
-        }
+        },
+        "export_evidence_package": {
+            "action": "export",
+            "body": {
+                "dateFrom": "2026-06-01T00:00:00+00:00",
+                "dateTo": "2026-07-03T23:59:59+00:00",
+                "modules": ["SiteScore"],
+                "contents": ["Decision Log", "Audit Trail"],
+                "format": "json",
+                "decisionId": "sitescore-decision-7001",
+                "expectedDecisionVersion": 3,
+                "reason": "Offline canonical governance audit export",
+            },
+        },
     }
     scopes["governance"]["approval_ref"] = "GOV-CAB-2026-77"
     scopes["franchise"]["writes"] = {
@@ -3950,67 +4522,3034 @@ def test_real_netplan_decide_producer_is_root_approval_and_reads_same_record(
             engine.close()
 
 
-@pytest.mark.parametrize("action,reason", [("approve", "Offline scoped approval"), ("return", "Offline scoped return justification"), ("reject", "Offline scoped reject justification")])
-def test_runner_matches_actual_governance_http_decision_audit(action: str, reason: str) -> None:
-    from fastapi import FastAPI
+def _build_offline_canonical_governance_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    foreign_distinct_period_and_version: bool = False,
+) -> dict[str, Any]:
+    """Build real offline canonical SQLite + LocalWORM Governance & Audit Export app."""
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi import Depends, FastAPI, Request
     from fastapi.testclient import TestClient
 
+    from apps.api.app.routes.audit import create_audit_router
     from apps.api.app.routes.operator_modules.governance import create_governance_sub_router
-    from apps.api.oday_api.security.dependencies import require_operator_permission
+    from apps.api.oday_api.security.dependencies import (
+        build_engine,
+        require_operator_permission,
+        require_permission,
+    )
+    from modules.listing.domain.models import CandidateSiteDraft, ListingDedupKey
     from modules.opsboard.application.governance import GovernanceService
-    from shared.auth import Action
+    from modules.opsboard.application.network_listings import NetworkListingService
+    from modules.opsboard.application.network_reviews import NetworkReviewService
+    from modules.opsboard.audit.application.evidence_general_admission import (
+        GeneralSiteScoreEvidenceAdmission,
+    )
+    from modules.opsboard.audit.application.evidence_general_retention import (
+        GeneralSiteScoreRetainedExport,
+    )
+    from modules.opsboard.audit.application.sitescore_evidence import (
+        SiteScoreCanonicalEvidenceResolver,
+        SiteScoreEvidenceUnavailable,
+    )
+    from modules.opsboard.audit.evidence_store import DurableEvidenceBundleStore
+    from modules.opsboard.auth import (
+        AuthBoundaryConfig,
+        AuthenticationBoundary,
+        SigningKey,
+        encode_compact_jwt,
+    )
+    from shared.audit.durable_delivery import DurableAuditDelivery
+    from shared.audit.retained_delivery import RetainedEvidenceDelivery
+    from shared.audit.worm import LocalAppendOnlyWormSink
+    from shared.auth import Action, Principal
+    from shared.domain.models import AddressLocation, CandidateSite, Listing
+    from shared.infrastructure.persistence.audit_log import DurableAuditLog
+    from shared.infrastructure.persistence.command_receipts import (
+        TenantScopedCommandReceiptStore,
+    )
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.job_queue import DurableJobQueue
+    from shared.infrastructure.persistence.operator_domains import TenantScopedDocumentStore
+    from shared.infrastructure.persistence.operator_network_listings import (
+        DurableAssistedIntakeRepository,
+    )
+    from shared.infrastructure.persistence.repositories import (
+        DurableApprovalRepository,
+        DurableAVMRepository,
+        DurableDecisionStore,
+        DurableListingRepository,
+        DurableNetPlanRepository,
+        DurablePriceOpsRepository,
+        DurableSiteScoreRepository,
+    )
+    from shared.workflow.sitescore import DecisionAction, SiteScoreDecisionWorkflow
+    from tests.unit.test_network_canonical_review_projection import report
 
-    service = GovernanceService()  # OFFLINE in-memory producer and durable read
-    original = service.snapshot()["approvals"][0]
+    monkeypatch.setenv("ODP_REQUIRE_LIVE_DATA", "true")
+    engine = SqliteEngine(tmp_path / "canonical-governance.sqlite")
+    sink = LocalAppendOnlyWormSink(tmp_path / "canonical-governance-worm")
+    doc_store = SqliteDocumentStore(engine)
+    audit = DurableAuditLog(engine, worm_sink=sink)
+    evidence_store = DurableEvidenceBundleStore(engine, worm_sink=sink)
+    queue = DurableJobQueue(engine)
+
+    def _seed_tenant_canonical_decision(
+        tenant_id: str,
+        suffix: str,
+        *,
+        shift_days: int = 0,
+        extra_revision_round: bool = False,
+    ) -> dict[str, Any]:
+        tenant_store = TenantScopedDocumentStore(doc_store, tenant_id)
+        scores = DurableSiteScoreRepository(tenant_store)
+        decisions = DurableDecisionStore(tenant_store)
+        approvals = DurableApprovalRepository(tenant_store)
+        listings = DurableListingRepository(tenant_store)
+        intake = DurableAssistedIntakeRepository(tenant_store)
+        avm_repo = DurableAVMRepository(tenant_store)
+        netplan_repo = DurableNetPlanRepository(tenant_store)
+        priceops_repo = DurablePriceOpsRepository(tenant_store)
+        workflow = SiteScoreDecisionWorkflow(
+            store=decisions, audit_log=audit, approval_store=approvals
+        )
+        listing_rec = Listing(
+            listing_id=f"off-listing-{suffix}",
+            address_id=f"off-addr-{suffix}",
+            tenant_id=tenant_id,
+        )
+        address_rec = AddressLocation(
+            address_id=f"off-addr-{suffix}",
+            raw_address=f"offline canonical address {suffix}",
+            tenant_id=tenant_id,
+        )
+        listings.save_listing(
+            listing_rec,
+            address_rec,
+            ListingDedupKey(
+                f"offline-src-{suffix}",
+                f"offline-prop-{suffix}",
+                f"offline canonical address {suffix}",
+                0,
+                0,
+            ),
+        )
+        sample_report = report(
+            candidate_id=f"offline-cand-{suffix}",
+            sitescore_run_id=f"offline-run-{suffix}",
+            target_format_code="offline-format",
+            model_version="offline-sitescore-v3",
+            feature_version="offline-feature-v3",
+            source_snapshot_ids=(f"offline-snapshot-{suffix}",),
+            heat_zone_id=f"offline-zone-{suffix}",
+        )
+        candidate = CandidateSite(
+            candidate_site_id=sample_report.candidate_site_id,
+            listing_id=listing_rec.listing_id,
+            address_id=address_rec.address_id,
+            site_status="scored",
+        )
+        listings.save_candidate(
+            CandidateSiteDraft(listing=listing_rec, address=address_rec, candidate_site=candidate)
+        )
+        candidate_svc = NetworkListingService(
+            listing_repository=listings,
+            intake_repository=intake,
+            seed_fixtures=False,
+            tenant_id=tenant_id,
+        )
+        candidate_svc._review_decision_repository = decisions
+        review_owner = NetworkReviewService(
+            seed_fixtures=False,
+            require_canonical=True,
+            decision_repository=decisions,
+            sitescore_repository=scores,
+            decision_workflow=workflow,
+            candidate_workflow_service=candidate_svc,
+            audit_delivery_factory=lambda tenant: DurableAuditDelivery(engine, tenant, queue, sink),
+        )
+        frozen = scores.save_report(sample_report)
+        from shared.audit import events as _audit_events_mod
+        from shared.workflow import sitescore as _wf_mod
+
+        class _ShiftedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                base = datetime.now(tz) if tz is not None else datetime.now(UTC)
+                return base + timedelta(days=shift_days)
+
+        with monkeypatch.context() as clock_patch:
+            if shift_days:
+                clock_patch.setattr(_wf_mod, "datetime", _ShiftedDateTime)
+                clock_patch.setattr(_audit_events_mod, "datetime", _ShiftedDateTime)
+            opened = workflow.open_decision(
+                frozen,
+                created_by=f"offline-maker-{suffix}",
+                tenant_id=tenant_id,
+                correlation_id=f"offline-open-cid-{suffix}",
+                verified_creator=True,
+            )
+            workflow.submit_for_review(
+                opened.decision_id,
+                submitted_by=f"offline-maker-{suffix}",
+                correlation_id=f"offline-submit-cid-{suffix}",
+                submission_summary=f"Offline canonical review submission {suffix}",
+                verified_submitter=True,
+            )
+            if extra_revision_round:
+                workflow.decide(
+                    opened.decision_id,
+                    action=DecisionAction.REQUEST_REVISION,
+                    actor=f"offline-reviewer-{suffix}",
+                    reason=f"Offline revision round {suffix}",
+                    correlation_id=f"offline-revise-cid-{suffix}",
+                    network_action="RETURN",
+                    required_data=("offline-supporting-evidence",),
+                    actor_role_id="siteReviewer",
+                )
+                workflow.submit_for_review(
+                    opened.decision_id,
+                    submitted_by=f"offline-maker-{suffix}",
+                    correlation_id=f"offline-resubmit-cid-{suffix}",
+                    submission_summary=f"Offline resubmission {suffix}",
+                    verified_submitter=True,
+                )
+            outcome = workflow.decide(
+                opened.decision_id,
+                action=DecisionAction.REJECT,
+                actor=f"offline-reviewer-{suffix}",
+                reason=f"Offline canonical decision for audit evidence export proof {suffix}",
+                correlation_id=f"offline-decide-cid-{suffix}",
+                network_action="REJECT",
+                actor_role_id="siteReviewer",
+            )
+        source = SiteScoreCanonicalEvidenceResolver(
+            decisions=decisions,
+            reports=scores,
+            approvals=approvals,
+            audit_log=audit,
+            review_owner=review_owner,
+        )
+        delivery = RetainedEvidenceDelivery(
+            engine=engine,
+            tenant_id=tenant_id,
+            queue=queue,
+            evidence_store=evidence_store,
+            audit_log=audit,
+        )
+        receipts = TenantScopedCommandReceiptStore(
+            queue, "sitescore-general-export", transaction_factory=engine.transaction
+        )
+        export_service = GeneralSiteScoreRetainedExport(
+            GeneralSiteScoreEvidenceAdmission(source), delivery, receipts
+        )
+        return {
+            "decisions": decisions,
+            "approvals": approvals,
+            "avm_repo": avm_repo,
+            "netplan_repo": netplan_repo,
+            "priceops_repo": priceops_repo,
+            "decision": outcome.decision,
+            "delivery": delivery,
+            "export_service": export_service,
+        }
+
+    home_ctx = _seed_tenant_canonical_decision(TENANT, "7001")
+    foreign_ctx = _seed_tenant_canonical_decision(
+        FOREIGN_TENANT,
+        "9001",
+        shift_days=-30 if foreign_distinct_period_and_version else 0,
+        extra_revision_round=foreign_distinct_period_and_version,
+    )
+    delivery = home_ctx["delivery"]
+    # Create one pending local governance approval for the decision step.
+    pending_approval = {
+        "id": "GOV-APR-4001",
+        "module": "Store Ops",
+        "title": "Pending canonical governance approval",
+        "status": "pending",
+        "entityRef": "ISS-1",
+    }
+    gov_service = GovernanceService(
+        initial_state={
+            "approvals": [pending_approval],
+            "decisions": [],
+            "auditRows": [],
+            "statusBoard": [],
+            "evidencePackages": [],
+        },
+        seed_fixtures=False,
+        sitescore_decision_repository=home_ctx["decisions"],
+        sitescore_approval_repository=home_ctx["approvals"],
+        avm_repository=home_ctx["avm_repo"],
+        netplan_repository=home_ctx["netplan_repo"],
+        priceops_repository=home_ctx["priceops_repo"],
+        tenant_id=TENANT,
+        require_canonical=True,
+        canonical_evidence_export_provider=lambda: home_ctx["export_service"],
+    )
+    foreign_gov_service = GovernanceService(
+        initial_state={
+            "approvals": [],
+            "decisions": [],
+            "auditRows": [],
+            "statusBoard": [],
+            "evidencePackages": [],
+        },
+        seed_fixtures=False,
+        sitescore_decision_repository=foreign_ctx["decisions"],
+        sitescore_approval_repository=foreign_ctx["approvals"],
+        avm_repository=foreign_ctx["avm_repo"],
+        netplan_repository=foreign_ctx["netplan_repo"],
+        priceops_repository=foreign_ctx["priceops_repo"],
+        tenant_id=FOREIGN_TENANT,
+        require_canonical=True,
+        canonical_evidence_export_provider=lambda: foreign_ctx["export_service"],
+    )
+    gov_services = {
+        TENANT: gov_service,
+        FOREIGN_TENANT: foreign_gov_service,
+    }
+
+    def _gov_service_for_request(request: Request) -> GovernanceService:
+        principal = getattr(request.state, "operator_principal", None)
+        tenant = getattr(principal, "tenant_id", TENANT)
+        selected = gov_services.get(tenant)
+        if selected is None:
+            raise SiteScoreEvidenceUnavailable("CANONICAL_EVIDENCE_INPUT_REQUIRED:unknown_tenant")
+        return selected
+    export_services = {
+        TENANT: home_ctx["export_service"],
+        FOREIGN_TENANT: foreign_ctx["export_service"],
+    }
+
+    def _service_for_tenant(tenant: str) -> GeneralSiteScoreRetainedExport:
+        selected = export_services.get(tenant)
+        if selected is None:
+            raise SiteScoreEvidenceUnavailable("CANONICAL_EVIDENCE_INPUT_REQUIRED:unknown_tenant")
+        return selected
+
+    key = SigningKey(kid="offline-gov", algorithm="HS256", secret=b"offline-canonical-gov-test-key")
+    principal_mappings = {
+        account_id(name): {"roles": sorted(roles), "scope": {"tenant_id": TENANT}}
+        for name, roles in ACCOUNTS.items()
+    }
+    for exp_name in ("governance.auditor", "governance.compliance"):
+        if account_id(exp_name) in principal_mappings:
+            principal_mappings[account_id(exp_name)]["scope"]["clearance"] = "HIGHLY_RESTRICTED"
+    principal_mappings[account_id("foreign.auditor")] = {
+        "roles": ["auditor", "site_reviewer"],
+        "scope": {"tenant_id": FOREIGN_TENANT, "clearance": "HIGHLY_RESTRICTED"},
+    }
+    boundary = AuthenticationBoundary(
+        AuthBoundaryConfig(
+            issuer="https://offline-gov.invalid",
+            audiences=frozenset({"offline-gov-api"}),
+            signing_keys={key.kid: key},
+            principal_mappings=principal_mappings,
+        )
+    )
+    now = datetime.now(UTC)
+
+    def token_for(actor: str) -> str:
+        return encode_compact_jwt(
+            {
+                "sub": account_id(actor),
+                "iss": "https://offline-gov.invalid",
+                "aud": "offline-gov-api",
+                "iat": now.timestamp(),
+                "exp": (now + timedelta(minutes=10)).timestamp(),
+            },
+            key,
+        )
+
     app = FastAPI()
 
     @app.middleware("http")
-    async def offline_correlation(request: Any, call_next: Any) -> Any:
+    async def offline_correlation(request: Request, call_next: Any) -> Any:
         request.state.correlation_id = request.headers.get("x-correlation-id", "offline")
         return await call_next(request)
 
-    app.include_router(create_governance_sub_router(
-        service,
-        require_view_permission_fn=require_operator_permission(),
-        require_decision_permission_fn=require_operator_permission("intervention", Action.APPROVE),
-    ), prefix="/api/v1/operator")
-    client = TestClient(app, headers={
-        "x-subject-id": account_id("governance.lead"), "x-roles": "operations_manager",
-        "x-tenant-id": TENANT, "x-operator-role": "ops-lead",
-    })
+    authz_engine = build_engine(audit_log=audit)
+    app.include_router(
+        create_audit_router(
+            audit_log=audit,
+            evidence_store=evidence_store,
+            boundary=boundary,
+            canonical_service_for_tenant=_service_for_tenant,
+        ),
+        prefix="/api/v1",
+    )
 
-    class RealGovernanceWeb(BusinessWeb):
+    audit_view_principal = Depends(
+        require_permission("audit", Action.VIEW, engine=authz_engine, boundary=boundary)
+    )
+
+    @app.get("/api/v1/audit/events")
+    def list_audit_events(
+        correlation_id: str | None = None,
+        principal: Principal = audit_view_principal,
+    ) -> dict[str, Any]:
+        return {
+            "events": [
+                event.to_dict()
+                for event in audit.list_events(
+                    tenant_id=principal.tenant_id, correlation_id=correlation_id
+                )
+            ]
+        }
+
+    app.include_router(
+        create_governance_sub_router(
+            gov_service,
+            require_view_permission_fn=require_operator_permission(
+                boundary=boundary, engine=authz_engine
+            ),
+            require_decision_permission_fn=require_operator_permission(
+                "intervention", Action.APPROVE, boundary=boundary, engine=authz_engine
+            ),
+            require_export_permission_fn=require_operator_permission(
+                "audit", Action.EXPORT, boundary=boundary, engine=authz_engine
+            ),
+            service_resolver=_gov_service_for_request,
+            read_service_resolver=_gov_service_for_request,
+        ),
+        prefix="/api/v1/operator",
+    )
+    return {
+        "app": app,
+        "client": TestClient(app, raise_server_exceptions=False),
+        "engine": engine,
+        "gov_service": gov_service,
+        "delivery": delivery,
+        "foreign_delivery": foreign_ctx["delivery"],
+        "foreign_export_service": foreign_ctx["export_service"],
+        "audit": audit,
+        "evidence_store": evidence_store,
+        "queue": queue,
+        "sink": sink,
+        "decision": home_ctx["decision"],
+        "foreign_decision": foreign_ctx["decision"],
+        "pending_approval": pending_approval,
+        "token_for": token_for,
+        "boundary": boundary,
+    }
+
+
+@pytest.mark.parametrize(
+    "action,reason",
+    [
+        ("approve", "Offline scoped approval"),
+        ("return", "Offline scoped return justification"),
+        ("reject", "Offline scoped reject justification"),
+    ],
+)
+@pytest.mark.parametrize(
+    "exporter_account",
+    ["governance.auditor", "governance.compliance"],
+)
+def test_runner_matches_actual_canonical_governance_decision_and_audit_export(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    reason: str,
+    exporter_account: str,
+) -> None:
+    from datetime import UTC, timedelta, timezone
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        client = env_parts["client"]
+        gov_service = env_parts["gov_service"]
+        delivery = env_parts["delivery"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        pending_approval = env_parts["pending_approval"]
+        token_for = env_parts["token_for"]
+        decided_at = decision_obj.history[-1].at
+        tz_plus8 = timezone(timedelta(hours=8))
+        from_time = (decided_at - timedelta(days=2)).astimezone(tz_plus8).isoformat()
+        to_time = (decided_at + timedelta(days=2)).astimezone(tz_plus8).isoformat()
+        expected_from_utc = (decided_at - timedelta(days=2)).astimezone(UTC).isoformat()
+        expected_to_utc = (decided_at + timedelta(days=2)).astimezone(UTC).isoformat()
+
+        # Both tenants' canonical SiteScore decisions are persisted and readable by their own exporters.
+        home_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+        )
+        foreign_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+        )
+        assert home_sources.status_code == 200
+        assert foreign_sources.status_code == 200
+        home_ids = {row["decision_id"] for row in home_sources.json()["sources"]}
+        foreign_ids = {row["decision_id"] for row in foreign_sources.json()["sources"]}
+        assert home_ids == {decision_obj.decision_id}
+        assert foreign_ids == {foreign_decision_obj.decision_id}
+        assert decision_obj.decision_id != foreign_decision_obj.decision_id
+
+        class RealCanonicalGovernanceWeb(BusinessWeb):
+            def __init__(self) -> None:
+                super().__init__()
+                self.governance = gov_service.snapshot()
+                self.decision_legacy_export_status: int | None = None
+                self.decision_canonical_export_status: int | None = None
+                self.foreign_canonical_export_status: int | None = None
+
+            def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+                bare = urllib.parse.urlsplit(path).path
+                if (
+                    bare.startswith("/api/v1/operator/governance/")
+                    or bare.startswith("/api/v1/audit/evidence/")
+                    or bare == "/api/v1/audit/events"
+                ):
+                    headers = {
+                        str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+                    }
+                    cookie = headers.get("cookie", "")
+                    actor = (
+                        cookie.split("odp_session=sess-", 1)[1]
+                        if "odp_session=sess-" in cookie
+                        else ""
+                    )
+                    if actor:
+                        req_headers = {
+                            "authorization": f"Bearer {token_for(actor)}",
+                            "x-correlation-id": headers.get("x-correlation-id", "offline"),
+                        }
+                        if headers.get("x-operator-role"):
+                            req_headers["x-operator-role"] = headers["x-operator-role"]
+                        if headers.get("idempotency-key"):
+                            req_headers["idempotency-key"] = headers["idempotency-key"]
+                        real = client.request(
+                            method,
+                            path,
+                            json=kwargs.get("body") if method == "POST" else None,
+                            headers=req_headers,
+                        )
+                        if (
+                            method == "POST"
+                            and bare.endswith("/operator/governance/evidence-package")
+                            and actor == "governance.lead"
+                        ):
+                            self.decision_legacy_export_status = real.status_code
+                        if (
+                            method == "POST"
+                            and bare == "/api/v1/audit/evidence/export"
+                            and actor == "governance.lead"
+                        ):
+                            self.decision_canonical_export_status = real.status_code
+                        if (
+                            method == "POST"
+                            and bare == "/api/v1/operator/governance/evidence-package"
+                            and actor == exporter_account
+                            and (kwargs.get("body") or {}).get("decisionId")
+                            == foreign_decision_obj.decision_id
+                        ):
+                            self.foreign_canonical_export_status = real.status_code
+                        try:
+                            resp_payload = real.json()
+                        except Exception:
+                            resp_payload = {"detail": real.text}
+                        return Resp(real.status_code, resp_payload)
+                return super().request(method, path, **kwargs)
+
+        scope = scope_document()
+        entry = scope["journeys"]["governance"]
+        entry["actors"]["exporter"] = exporter_account
+        entry["account_ids"]["exporter"] = account_id(exporter_account)
+        entry["records"]["approval_id"] = pending_approval["id"]
+        entry["records"]["evidence_decision_id"] = decision_obj.decision_id
+        entry["foreign_records"]["evidence_decision_id"] = foreign_decision_obj.decision_id
+        entry["writes"]["decision"] = {
+            "action": action,
+            "body": {"action": action, "reason": reason},
+        }
+        entry["writes"]["export_evidence_package"] = {
+            "action": "export",
+            "body": {
+                "dateFrom": from_time,
+                "dateTo": to_time,
+                "modules": ["SiteScore"],
+                "contents": ["Decision Log", "Audit Trail"],
+                "format": "json",
+                "decisionId": decision_obj.decision_id,
+                "expectedDecisionVersion": decision_obj.version,
+                "reason": "Offline canonical governance audit export",
+            },
+        }
+        env = credential_env()
+        exp_prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+        env[f"{exp_prefix}_USERNAME"] = exporter_account
+        env[f"{exp_prefix}_PASSWORD"] = password_for(exporter_account)
+        web = RealCanonicalGovernanceWeb()
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        result = receipt["journeys"]["governance"]
+        assert web.decision_legacy_export_status == 403
+        assert web.decision_canonical_export_status == 403
+        assert web.foreign_canonical_export_status == 404
+        assert result["status"] == "PASSED", result["first_failure"]
+        assert result["negative_probes"]["decision_role_export_denied"] is True
+        assert result["negative_probes"]["cross_tenant_export_denied"] is True
+        refusal_corrs = {
+            key: result["correlation_ids"][key]
+            for key in (
+                "decision_role_export_denied_canonical",
+                "decision_role_export_denied_legacy",
+                "cross_tenant_export_denied",
+            )
+        }
+        assert len(set(refusal_corrs.values())) == 3
+        home_events = delivery.audit_log.list_events(tenant_id=TENANT)
+        foreign_events = delivery.audit_log.list_events(tenant_id=FOREIGN_TENANT)
+        for key, corr in refusal_corrs.items():
+            matched = [e for e in home_events if e.correlation_id == corr]
+            assert not any(e.event_type == "audit.evidence_export.v1" for e in matched), (key, matched)
+            expected_outcome = "allow" if key == "cross_tenant_export_denied" else "deny"
+            expected_actor = (
+                entry["account_ids"]["exporter"]
+                if key == "cross_tenant_export_denied"
+                else entry["account_ids"]["primary"]
+            )
+            assert any(
+                e.event_type == "security.authorization"
+                and e.outcome == expected_outcome
+                and e.actor == expected_actor
+                and e.action == "export"
+                and e.resource == "audit"
+                for e in matched
+            ), (key, matched)
+        assert not any(e.event_type == "audit.evidence_export.v1" for e in foreign_events)
+        foreign_exports = client.get(
+            "/api/v1/audit/evidence/exports",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+        )
+        assert foreign_exports.status_code == 200
+        assert foreign_exports.json()["exports"] == []
+        all_retained = list(delivery.evidence_store.list_all())
+        assert len(all_retained) == 1
+        actual = gov_service.snapshot()
+        row = next(
+            item for item in actual["decisions"] if item["id"] == result["captured"]["decision_id"]
+        )
+        assert row["actor"] == entry["account_ids"]["primary"]
+        assert row["approvalId"] == pending_approval["id"]
+        assert (
+            row["finalDecision"]
+            == {"approve": "Approved", "return": "Returned", "reject": "Rejected"}[action]
+        )
+        assert row["reason"] == reason
+        assert any(
+            item["id"] == result["captured"]["governance_audit_id"] for item in actual["auditRows"]
+        )
+        export_id = result["captured"]["evidence_export_id"]
+        retained = delivery.evidence_store.get(export_id)
+        assert retained is not None
+        assert retained.requested_by == entry["account_ids"]["exporter"]
+        assert retained.program_id == decision_obj.decision_id
+        assert retained.period_start.isoformat() == expected_from_utc
+        assert retained.period_end.isoformat() == expected_to_utc
+        op_packages = client.get(
+            "/api/v1/operator/governance/evidence-packages",
+            headers={"authorization": f"Bearer {token_for(exporter_account)}"},
+        )
+        assert op_packages.status_code == 200
+        assert len(op_packages.json()["items"]) == 1
+        assert op_packages.json()["items"][0]["id"] == export_id
+        assert op_packages.json()["items"][0]["range"] == f"{expected_from_utc} – {expected_to_utc}"
+        export_audit = delivery.audit_log.get_event(retained.audit_event_id, tenant_id=TENANT)
+        assert export_audit is not None
+        assert export_audit.event_type == "audit.evidence_export.v1"
+        assert export_audit.actor == entry["account_ids"]["exporter"]
+        assert export_audit.resource == f"audit-evidence/{export_id}"
+        assert any(
+            ref["write"] == "export_evidence_package"
+            and ref["event_id"] == retained.audit_event_id
+            and ref["decision_id"] == decision_obj.decision_id
+            for ref in result["audit_refs"]
+        )
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], result) == []
+    finally:
+        env_parts["engine"].close()
+
+
+def test_reproduce_1891_governance_export_403_and_canonical_503_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, timedelta, timezone
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        client = env_parts["client"]
+        gov_service = env_parts["gov_service"]
+        evidence_store = env_parts["evidence_store"]
+        audit = env_parts["audit"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        token_for = env_parts["token_for"]
+        before_snap = gov_service.snapshot()
+        before_exports = list(evidence_store.list_all())
+        before_audit_count = len(audit.list_events(tenant_id=TENANT))
+        decided_at = decision_obj.history[-1].at
+        foreign_decided_at = foreign_decision_obj.history[-1].at
+        tz_plus8 = timezone(timedelta(hours=8))
+        operator_body = {
+            "dateFrom": (decided_at - timedelta(days=1)).astimezone(tz_plus8).isoformat(),
+            "dateTo": (decided_at + timedelta(days=1)).astimezone(tz_plus8).isoformat(),
+            "modules": ["SiteScore"],
+            "contents": ["Decision Log", "Audit Trail"],
+            "format": "json",
+            "decisionId": decision_obj.decision_id,
+            "expectedDecisionVersion": decision_obj.version,
+            "reason": "Offline refusal reproduction",
+        }
+        foreign_operator_body = {
+            "dateFrom": (foreign_decided_at - timedelta(days=1)).astimezone(UTC).isoformat(),
+            "dateTo": (foreign_decided_at + timedelta(days=1)).astimezone(UTC).isoformat(),
+            "modules": ["SiteScore"],
+            "contents": ["decision_log", "audit"],
+            "format": "json",
+            "decisionId": foreign_decision_obj.decision_id,
+            "expectedDecisionVersion": foreign_decision_obj.version,
+            "reason": "Offline cross-tenant refusal reproduction",
+        }
+        canonical_body = {
+            "decision_id": decision_obj.decision_id,
+            "expected_decision_version": decision_obj.version,
+            "sections": ["decision_log", "audit"],
+            "reason": "Offline refusal reproduction",
+            "from_time": (decided_at - timedelta(days=1)).astimezone(UTC).isoformat(),
+            "to_time": (decided_at + timedelta(days=1)).astimezone(UTC).isoformat(),
+            "format": "json",
+        }
+        foreign_canonical_body = {
+            "decision_id": foreign_decision_obj.decision_id,
+            "expected_decision_version": foreign_decision_obj.version,
+            "sections": ["decision_log", "audit"],
+            "reason": "Offline cross-tenant refusal reproduction",
+            "from_time": (foreign_decided_at - timedelta(days=1)).astimezone(UTC).isoformat(),
+            "to_time": (foreign_decided_at + timedelta(days=1)).astimezone(UTC).isoformat(),
+            "format": "json",
+        }
+        unsupported_legacy_body = dict(bj.UNSUPPORTED_LEGACY_GOVERNANCE_EXPORT_BODY)
+
+        # Confirm the foreign-tenant decision is real and readable by its own exporter.
+        foreign_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+        )
+        assert foreign_sources.status_code == 200
+        assert {row["decision_id"] for row in foreign_sources.json()["sources"]} == {
+            foreign_decision_obj.decision_id
+        }
+
+        # 1. Decision roles get 403 on BOTH formal operator and direct audit export routes.
+        for actor, op_role in (("governance.lead", "ops-lead"), ("network.planner", "ops-lead")):
+            headers = {
+                "authorization": f"Bearer {token_for(actor)}",
+                "x-operator-role": op_role,
+                "x-correlation-id": f"corr-denied-operator-{actor}",
+                "idempotency-key": f"idem-denied-operator-{actor}",
+            }
+            operator_resp = client.post(
+                "/api/v1/operator/governance/evidence-package", json=operator_body, headers=headers
+            )
+            canonical_resp = client.post(
+                "/api/v1/audit/evidence/export", json=canonical_body, headers=headers
+            )
+            assert operator_resp.status_code == 403, (
+                actor,
+                operator_resp.status_code,
+                operator_resp.text,
+            )
+            assert canonical_resp.status_code == 403, (
+                actor,
+                canonical_resp.status_code,
+                canonical_resp.text,
+            )
+
+        # 2. Authorized auditor STILL gets 503 on unsupported legacy PDF/Govern payload.
+        auditor_legacy = client.post(
+            "/api/v1/operator/governance/evidence-package",
+            json=unsupported_legacy_body,
+            headers={
+                "authorization": f"Bearer {token_for('governance.auditor')}",
+                "x-operator-role": "pm-audit",
+                "x-correlation-id": "corr-auditor-legacy-503",
+                "idempotency-key": "idem-auditor-legacy-503",
+            },
+        )
+        assert auditor_legacy.status_code == 503
+        assert "CANONICAL_EVIDENCE_EXPORT_REQUIRED" in auditor_legacy.text
+
+        # 3. Bare auditor / compliance_officer (missing sitescore:VIEW) are denied on BOTH routes.
+        for bare_actor in ("governance.bare_auditor", "governance.bare_compliance"):
+            bare_headers = {
+                "authorization": f"Bearer {token_for(bare_actor)}",
+                "x-correlation-id": f"corr-bare-{bare_actor}",
+                "idempotency-key": f"idem-bare-{bare_actor}",
+            }
+            bare_op_resp = client.post(
+                "/api/v1/operator/governance/evidence-package",
+                json=operator_body,
+                headers=bare_headers,
+            )
+            bare_audit_resp = client.post(
+                "/api/v1/audit/evidence/export",
+                json=canonical_body,
+                headers=bare_headers,
+            )
+            bare_ledger_resp = client.get(
+                "/api/v1/audit/evidence/ledger",
+                headers=bare_headers,
+            )
+            assert bare_op_resp.status_code in {403, 404}, (
+                bare_actor,
+                bare_op_resp.status_code,
+                bare_op_resp.text,
+            )
+            assert bare_audit_resp.status_code == 404, (
+                bare_actor,
+                bare_audit_resp.status_code,
+                bare_audit_resp.text,
+            )
+            assert bare_ledger_resp.status_code == 404, (
+                bare_actor,
+                bare_ledger_resp.status_code,
+                bare_ledger_resp.text,
+            )
+
+        # 4. Authorized home-tenant auditor is denied (404) on the real persisted foreign decision on BOTH routes.
+        cross_op_resp = client.post(
+            "/api/v1/operator/governance/evidence-package",
+            json=foreign_operator_body,
+            headers={
+                "authorization": f"Bearer {token_for('governance.auditor')}",
+                "x-correlation-id": "corr-home-auditor-foreign-op-404",
+                "idempotency-key": "idem-home-auditor-foreign-op-404",
+            },
+        )
+        cross_resp = client.post(
+            "/api/v1/audit/evidence/export",
+            json=foreign_canonical_body,
+            headers={
+                "authorization": f"Bearer {token_for('governance.auditor')}",
+                "x-correlation-id": "corr-home-auditor-foreign-404",
+                "idempotency-key": "idem-home-auditor-foreign-404",
+            },
+        )
+        assert cross_op_resp.status_code == 404, (cross_op_resp.status_code, cross_op_resp.text)
+        assert cross_resp.status_code == 404, (cross_resp.status_code, cross_resp.text)
+
+        # Zero side effects across all refusal probes in both tenants.
+        assert gov_service.snapshot()["evidencePackages"] == before_snap["evidencePackages"]
+        assert gov_service.snapshot()["auditRows"] == before_snap["auditRows"]
+        assert list(evidence_store.list_all()) == before_exports
+        for tenant in (TENANT, FOREIGN_TENANT):
+            export_events = [
+                e
+                for e in audit.list_events(tenant_id=tenant)
+                if e.event_type == "audit.evidence_export.v1"
+            ]
+            assert export_events == [], (tenant, export_events)
+        assert len(audit.list_events(tenant_id=TENANT)) >= before_audit_count
+
+        # 5. Direct /api/v1/audit/evidence/export regression remains valid (HTTP 201)
+        # alongside formal POST /api/v1/operator/governance/evidence-package (HTTP 200).
+        op_ok = client.post(
+            "/api/v1/operator/governance/evidence-package",
+            json=operator_body,
+            headers={
+                "authorization": f"Bearer {token_for('governance.auditor')}",
+                "x-correlation-id": "corr-auditor-op-ok",
+                "idempotency-key": "idem-auditor-op-ok",
+            },
+        )
+        assert op_ok.status_code == 200, op_ok.text
+        audit_ok = client.post(
+            "/api/v1/audit/evidence/export",
+            json=canonical_body,
+            headers={
+                "authorization": f"Bearer {token_for('governance.compliance')}",
+                "x-correlation-id": "corr-compliance-audit-ok",
+                "idempotency-key": "idem-compliance-audit-ok",
+            },
+        )
+        assert audit_ok.status_code == 201, audit_ok.text
+        assert audit_ok.json()["export_id"] != op_ok.json()["export"]["export_id"]
+    finally:
+        env_parts["engine"].close()
+
+
+def _make_canonical_real_web(
+    env_parts: dict[str, Any],
+    *,
+    action: str = "approve",
+    reason: str = "Offline scoped approval",
+    exporter_account: str = "governance.auditor",
+    extra_hook: Callable[[str, str, dict[str, Any], dict[str, str], Any], Any] | None = None,
+) -> tuple[Any, dict[str, Any], dict[str, str]]:
+    from datetime import UTC, timedelta
+
+    client = env_parts["client"]
+    gov_service = env_parts["gov_service"]
+    decision_obj = env_parts["decision"]
+    foreign_decision_obj = env_parts["foreign_decision"]
+    pending_approval = env_parts["pending_approval"]
+    token_for = env_parts["token_for"]
+    decided_at = decision_obj.history[-1].at
+    from_time = (decided_at - timedelta(days=2)).astimezone(UTC).isoformat()
+    to_time = (decided_at + timedelta(days=2)).astimezone(UTC).isoformat()
+
+    class RealCanonicalWeb(BusinessWeb):
         def __init__(self) -> None:
             super().__init__()
-            self.governance = service.snapshot()
+            self.governance = gov_service.snapshot()
 
         def request(self, method: str, path: str, **kwargs: Any) -> Resp:
-            response = super().request(method, path, **kwargs)
-            if method == "POST" and path.endswith("/governance/decisions") and response.status == 200:
-                written = client.post(path, json=kwargs["body"], headers={
-                    "x-correlation-id": kwargs["headers"]["x-correlation-id"],
-                    "idempotency-key": kwargs["headers"]["idempotency-key"],
-                })
-                assert written.status_code == 200, written.text
-                self.governance = client.get("/api/v1/operator/governance/snapshot").json()
-                return Resp(written.status_code, written.json())
-            return response
+            bare = urllib.parse.urlsplit(path).path
+            if (
+                bare.startswith("/api/v1/operator/governance/")
+                or bare.startswith("/api/v1/audit/evidence/")
+                or bare == "/api/v1/audit/events"
+            ):
+                headers = {
+                    str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+                }
+                cookie = headers.get("cookie", "")
+                actor = (
+                    cookie.split("odp_session=sess-", 1)[1]
+                    if "odp_session=sess-" in cookie
+                    else ""
+                )
+                if actor:
+                    req_headers = {
+                        "authorization": f"Bearer {token_for(actor)}",
+                        "x-correlation-id": headers.get("x-correlation-id", "offline"),
+                    }
+                    if headers.get("x-operator-role"):
+                        req_headers["x-operator-role"] = headers["x-operator-role"]
+                    if headers.get("idempotency-key"):
+                        req_headers["idempotency-key"] = headers["idempotency-key"]
+                    real = client.request(
+                        method,
+                        path,
+                        json=kwargs.get("body") if method == "POST" else None,
+                        headers=req_headers,
+                    )
+                    if extra_hook is not None:
+                        override = extra_hook(method, path, kwargs.get("body") or {}, req_headers, real)
+                        if override is not None:
+                            return override
+                    try:
+                        resp_payload = real.json()
+                    except Exception:
+                        resp_payload = {"detail": real.text}
+                    return Resp(real.status_code, resp_payload)
+            return super().request(method, path, **kwargs)
 
     scope = scope_document()
     entry = scope["journeys"]["governance"]
-    entry["records"]["approval_id"] = original["id"]
+    entry["actors"]["exporter"] = exporter_account
+    entry["account_ids"]["exporter"] = account_id(exporter_account)
+    entry["actors"]["foreign_exporter"] = "foreign.auditor"
+    entry["account_ids"]["foreign_exporter"] = account_id("foreign.auditor")
+    entry["records"]["approval_id"] = pending_approval["id"]
+    entry["records"]["evidence_decision_id"] = decision_obj.decision_id
+    entry["foreign_records"]["evidence_decision_id"] = foreign_decision_obj.decision_id
     entry["writes"]["decision"] = {"action": action, "body": {"action": action, "reason": reason}}
-    receipt, _, _ = run(web=RealGovernanceWeb(), scope=scope, selection=["governance"])
-    result = receipt["journeys"]["governance"]
-    assert result["status"] == "PASSED"
-    actual = service.snapshot()
-    row = next(item for item in actual["decisions"] if item["id"] == result["captured"]["decision_id"])
-    assert row["actor"] == entry["account_ids"]["primary"]
-    assert row["approvalId"] == original["id"]
-    assert row["finalDecision"] == {"approve": "Approved", "return": "Returned", "reject": "Rejected"}[action]
-    assert row["reason"] == reason
-    assert any(item["id"] == result["captured"]["governance_audit_id"] for item in actual["auditRows"])
-    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], result) == []
+    entry["writes"]["export_evidence_package"] = {
+        "action": "export",
+        "body": {
+            "dateFrom": from_time,
+            "dateTo": to_time,
+            "modules": ["SiteScore"],
+            "contents": ["Decision Log", "Audit Trail"],
+            "format": "json",
+            "decisionId": decision_obj.decision_id,
+            "expectedDecisionVersion": decision_obj.version,
+            "reason": "Offline canonical governance audit export",
+        },
+    }
+    env = credential_env()
+    exp_prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+    env[f"{exp_prefix}_USERNAME"] = exporter_account
+    env[f"{exp_prefix}_PASSWORD"] = password_for(exporter_account)
+    return RealCanonicalWeb(), scope, env
+
+
+def _persist_raw_retained_export(
+    evidence_store: Any,
+    *,
+    export_id: str,
+    decision_id: str,
+    tenant_id: str,
+    requested_by: str,
+    correlation_id: str,
+    audit_event_id: str = "",
+) -> Any:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.audit.integrity import sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    now = datetime.now(UTC)
+    checksum = sha256_hex({"export_id": export_id, "tenant_id": tenant_id})
+    return evidence_store.save(
+        RetainedEvidence(
+            export_id=export_id,
+            program_id=decision_id,
+            purpose="injected canonical offline retained side effect",
+            requested_by=requested_by,
+            audit_event_id=audit_event_id,
+            bundle_checksum=checksum,
+            data_classification="confidential",
+            sensitive=False,
+            export_scope="decision_log",
+            retention_class="confidential_5y",
+            retain_until=now + timedelta(days=365),
+            generated_at=now,
+            period_start=now - timedelta(days=1),
+            period_end=now,
+            correlation_id=correlation_id,
+            bundle={
+                "identity_boundary": {"tenant_id": tenant_id, "subject_id": requested_by},
+                "bundle_checksum": checksum,
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "probe,corr_mode",
+    [
+        ("canonical_403", "same_corr"),
+        ("canonical_403", "unrelated_corr"),
+        ("legacy_403", "same_corr"),
+        ("cross_404", "same_corr"),
+    ],
+)
+def test_canonical_offline_invisible_retained_export_fails_refusal_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: str,
+    corr_mode: str,
+) -> None:
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        decision_obj = env_parts["decision"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        injected = False
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected
+            bare = urllib.parse.urlsplit(path).path
+            should_inject = (
+                (
+                    probe == "canonical_403"
+                    and method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "legacy_403"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "cross_404"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 404
+                    and body.get("decisionId") == env_parts["foreign_decision"].decision_id
+                )
+            )
+            if should_inject and not injected:
+                injected = True
+                corr = (
+                    headers["x-correlation-id"]
+                    if corr_mode == "same_corr"
+                    else "corr-invisible-unrelated"
+                )
+                _persist_raw_retained_export(
+                    evidence_store,
+                    export_id=f"evd-invisible-{probe}-{corr_mode}",
+                    decision_id=decision_obj.decision_id,
+                    tenant_id=TENANT,
+                    requested_by=account_id("governance.lead"),
+                    correlation_id=corr,
+                )
+                # Confirm the injected retained export is genuinely invisible to history().
+                for actor in ("governance.lead", "governance.auditor"):
+                    hist = client.get(
+                        "/api/v1/audit/evidence/exports",
+                        headers={"authorization": f"Bearer {token_for(actor)}"},
+                    )
+                    if hist.status_code == 200:
+                        assert hist.json()["exports"] == []
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (probe, corr_mode, entry["first_failure"])
+        if probe == "cross_404":
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    "side_effect",
+    [
+        "foreign_retained_same_corr",
+        "foreign_retained_unrelated_corr",
+        "foreign_export_audit_event",
+    ],
+)
+def test_canonical_offline_foreign_tenant_side_effect_fails_cross_tenant_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side_effect: str,
+) -> None:
+    from shared.audit import AuditEvent
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        audit = env_parts["audit"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        injected = False
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected
+            bare = urllib.parse.urlsplit(path).path
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and real.status_code == 404
+                and body.get("decisionId") == foreign_decision_obj.decision_id
+                and not injected
+            ):
+                injected = True
+                cross_corr = headers["x-correlation-id"]
+                if side_effect in {"foreign_retained_same_corr", "foreign_retained_unrelated_corr"}:
+                    _persist_raw_retained_export(
+                        evidence_store,
+                        export_id=f"evd-foreign-{side_effect}",
+                        decision_id=foreign_decision_obj.decision_id,
+                        tenant_id=FOREIGN_TENANT,
+                        requested_by=account_id("foreign.auditor"),
+                        correlation_id=(
+                            cross_corr
+                            if side_effect == "foreign_retained_same_corr"
+                            else "corr-foreign-unrelated"
+                        ),
+                    )
+                else:
+                    audit.record(
+                        AuditEvent(
+                            event_type="audit.evidence_export.v1",
+                            actor=account_id("foreign.auditor"),
+                            action="export",
+                            resource="audit-evidence/evd-foreign-audit-only",
+                            outcome="success",
+                            correlation_id=cross_corr,
+                            metadata={"tenant_id": FOREIGN_TENANT},
+                        )
+                    )
+                # Home-tenant auditor sees neither the foreign export nor foreign audit event.
+                home_hist = client.get(
+                    "/api/v1/audit/evidence/exports",
+                    headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+                )
+                assert home_hist.status_code == 200 and home_hist.json()["exports"] == []
+                home_audit = client.get(
+                    "/api/v1/audit/events",
+                    params={"correlation_id": cross_corr},
+                    headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+                )
+                assert not any(
+                    ev["event_type"] == "audit.evidence_export.v1"
+                    for ev in home_audit.json()["events"]
+                )
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (side_effect, entry["first_failure"])
+        assert blockers(receipt, "governance") == {
+            "negative:cross_tenant_export_denied": "tenant-isolation"
+        }
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    "probe,fault",
+    [
+        ("decision_role", "exporter_exports_403"),
+        ("decision_role", "exporter_exports_500"),
+        ("decision_role", "exporter_exports_missing_key"),
+        ("decision_role", "operator_packages_403"),
+        ("decision_role", "operator_packages_500"),
+        ("decision_role", "operator_packages_missing_key"),
+        ("decision_role", "home_ledger_403"),
+        ("decision_role", "home_ledger_500"),
+        ("decision_role", "foreign_audit_403"),
+        ("decision_role", "foreign_audit_500"),
+        ("decision_role", "foreign_audit_missing_key"),
+        ("decision_role", "foreign_audit_wrong_corr"),
+        ("decision_role", "foreign_audit_missing_event_type"),
+        ("decision_role", "foreign_audit_blank_event_type"),
+        ("cross_tenant", "exporter_exports_403"),
+        ("cross_tenant", "operator_packages_403"),
+        ("cross_tenant", "foreign_operator_packages_403"),
+        ("cross_tenant", "home_ledger_403"),
+        ("cross_tenant", "foreign_ledger_403"),
+        ("cross_tenant", "foreign_ledger_500"),
+        ("cross_tenant", "foreign_audit_403"),
+        ("cross_tenant", "foreign_audit_missing_event_type"),
+        ("cross_tenant", "foreign_audit_missing_outcome"),
+        ("cross_tenant", "foreign_exports_403"),
+        ("cross_tenant", "foreign_sources_500"),
+    ],
+)
+def test_canonical_offline_unreadable_history_ledger_or_foreign_evidence_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: str,
+    fault: str,
+) -> None:
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        token_for = env_parts["token_for"]
+        foreign_auth = f"Bearer {token_for('foreign.auditor')}"
+        home_auth = f"Bearer {token_for('governance.auditor')}"
+        after_decision = False
+        after_cross = False
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal after_decision, after_cross
+            bare = urllib.parse.urlsplit(path).path
+            auth = headers.get("authorization", "")
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and real.status_code == 403
+            ):
+                after_decision = True
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and real.status_code == 404
+                and body.get("decisionId") == env_parts["foreign_decision"].decision_id
+            ):
+                after_cross = True
+            active = (probe == "decision_role" and after_decision and not after_cross) or (
+                probe == "cross_tenant" and after_cross
+            )
+            if not active or method != "GET":
+                return None
+            if fault == "exporter_exports_403" and bare == "/api/v1/audit/evidence/exports" and auth == home_auth:
+                return Resp(403, {"detail": "forbidden"})
+            if fault == "exporter_exports_500" and bare == "/api/v1/audit/evidence/exports" and auth == home_auth:
+                return Resp(500, {"detail": "unavailable"})
+            if fault == "exporter_exports_missing_key" and bare == "/api/v1/audit/evidence/exports" and auth == home_auth:
+                return Resp(200, {})
+            if fault == "operator_packages_403" and bare == "/api/v1/operator/governance/evidence-packages" and auth == home_auth:
+                return Resp(403, {"detail": "forbidden"})
+            if fault == "operator_packages_500" and bare == "/api/v1/operator/governance/evidence-packages" and auth == home_auth:
+                return Resp(500, {"detail": "unavailable"})
+            if fault == "operator_packages_missing_key" and bare == "/api/v1/operator/governance/evidence-packages" and auth == home_auth:
+                return Resp(200, {})
+            if fault == "foreign_operator_packages_403" and bare == "/api/v1/operator/governance/evidence-packages" and auth == foreign_auth:
+                return Resp(403, {"detail": "forbidden"})
+            if fault == "home_ledger_403" and bare == "/api/v1/audit/evidence/ledger" and auth == home_auth:
+                return Resp(403, {"detail": "forbidden"})
+            if fault == "home_ledger_500" and bare == "/api/v1/audit/evidence/ledger" and auth == home_auth:
+                return Resp(500, {"detail": "unavailable"})
+            if fault == "foreign_ledger_403" and bare == "/api/v1/audit/evidence/ledger" and auth == foreign_auth:
+                return Resp(403, {"detail": "forbidden"})
+            if fault == "foreign_ledger_500" and bare == "/api/v1/audit/evidence/ledger" and auth == foreign_auth:
+                return Resp(500, {"detail": "unavailable"})
+            if fault == "foreign_audit_403" and bare == "/api/v1/audit/events" and auth == foreign_auth:
+                return Resp(403, {"detail": "forbidden"})
+            if fault == "foreign_audit_500" and bare == "/api/v1/audit/events" and auth == foreign_auth:
+                return Resp(500, {"detail": "unavailable"})
+            if fault == "foreign_audit_missing_key" and bare == "/api/v1/audit/events" and auth == foreign_auth:
+                return Resp(200, {})
+            if fault == "foreign_audit_wrong_corr" and bare == "/api/v1/audit/events" and auth == foreign_auth:
+                return Resp(
+                    200,
+                    {
+                        "events": [
+                            {
+                                "event_id": "evt-wrong-corr",
+                                "event_type": "audit.evidence_export.v1",
+                                "actor": account_id("foreign.auditor"),
+                                "action": "export",
+                                "resource": "audit-evidence/evd-wrong-corr",
+                                "outcome": "success",
+                                "correlation_id": "corr-mismatched-foreign",
+                                "metadata": {"tenant_id": FOREIGN_TENANT},
+                            }
+                        ]
+                    },
+                )
+            if (
+                fault
+                in {
+                    "foreign_audit_missing_event_type",
+                    "foreign_audit_blank_event_type",
+                    "foreign_audit_missing_outcome",
+                }
+                and bare == "/api/v1/audit/events"
+                and auth == foreign_auth
+            ):
+                queried_corr = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get(
+                    "correlation_id", [""]
+                )[0]
+                bad_event: dict[str, Any] = {
+                    "event_id": "evt-malformed-foreign",
+                    "actor": account_id("foreign.auditor"),
+                    "action": "export",
+                    "resource": "audit-evidence/evd-malformed-foreign",
+                    "outcome": "success",
+                    "correlation_id": queried_corr,
+                    "metadata": {"tenant_id": FOREIGN_TENANT},
+                }
+                if fault == "foreign_audit_blank_event_type":
+                    bad_event["event_type"] = "   "
+                elif fault == "foreign_audit_missing_outcome":
+                    bad_event["event_type"] = "audit.evidence_export.v1"
+                    bad_event.pop("outcome")
+                return Resp(200, {"events": [bad_event]})
+            if fault == "foreign_exports_403" and bare == "/api/v1/audit/evidence/exports" and auth == foreign_auth:
+                return Resp(403, {"detail": "forbidden"})
+            if fault == "foreign_sources_500" and bare == "/api/v1/audit/evidence/sources" and auth == foreign_auth:
+                return Resp(500, {"detail": "unavailable"})
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (probe, fault, entry["first_failure"])
+        if probe == "decision_role":
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+            if fault in {
+                "foreign_audit_missing_event_type",
+                "foreign_audit_blank_event_type",
+            }:
+                for kind in ("canonical", "legacy"):
+                    fa = entry["captured"]["decision_role_export_denied"][kind]["foreign_audit"]
+                    assert fa["export_audit_event_count"] is None
+                    assert fa["foreign_allow_event_count"] is None
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+            if fault in {
+                "foreign_audit_missing_event_type",
+                "foreign_audit_missing_outcome",
+            }:
+                fa = entry["captured"]["cross_tenant_export_denied"]["foreign_audit"]
+                assert fa["export_audit_event_count"] is None
+                assert fa["foreign_allow_event_count"] is None
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize("observer_slot", ["exporter", "foreign_exporter"])
+@pytest.mark.parametrize(
+    "scope_override",
+    [
+        {"clearance": "CONFIDENTIAL"},
+        {"clearance": "RESTRICTED"},
+        {"store_ids": ["not-this-candidate"]},
+        {"brand_ids": ["not-this-brand"]},
+        {"region_ids": ["not-this-region"]},
+        {"assigned_area_ids": ["not-this-area"]},
+        {"heat_zone_ids": ["not-this-zone"]},
+    ],
+)
+def test_canonical_offline_baseline_insufficient_observer_coverage_blocks_before_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    observer_slot: str,
+    scope_override: dict[str, Any],
+) -> None:
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        boundary = env_parts["boundary"]
+        target_actor = "governance.auditor" if observer_slot == "exporter" else "foreign.auditor"
+        target_tenant = TENANT if observer_slot == "exporter" else FOREIGN_TENANT
+        boundary._config.principal_mappings[account_id(target_actor)]["scope"] = {
+            "tenant_id": target_tenant,
+            "clearance": "HIGHLY_RESTRICTED",
+            **scope_override,
+        }
+        web, scope, env = _make_canonical_real_web(env_parts)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "BLOCKED", (observer_slot, scope_override, entry["first_failure"])
+        assert blockers(receipt, "governance") == {
+            "read:governance_history": "scope-authorization"
+        }
+        assert entry["requests"]["business_writes"] == 0
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    "probe,observer_side",
+    [
+        ("canonical_403", "home"),
+        ("legacy_403", "home"),
+        ("cross_404", "home"),
+        ("cross_404", "foreign"),
+    ],
+)
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "confidential_hidden_restricted",
+        "candidate_restricted_hidden",
+        "missing_observer_coverage",
+        "full_observer_detects_restricted",
+    ],
+)
+def test_canonical_offline_restricted_or_candidate_hidden_export_on_refusal_never_false_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: str,
+    observer_side: str,
+    mode: str,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.audit.integrity import sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        boundary = env_parts["boundary"]
+        decision_obj = (
+            env_parts["decision"] if observer_side == "home" else env_parts["foreign_decision"]
+        )
+        target_tenant = TENANT if observer_side == "home" else FOREIGN_TENANT
+        observer_actor = "governance.auditor" if observer_side == "home" else "foreign.auditor"
+        observer_auth = f"Bearer {token_for(observer_actor)}"
+        injected = False
+        downgraded = False
+        refusal_corr = ""
+        export_id = f"evd-cov-{probe}-{observer_side}-{mode}"
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected, downgraded, refusal_corr
+            bare = urllib.parse.urlsplit(path).path
+            is_target_refusal = (
+                (
+                    probe == "canonical_403"
+                    and method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "legacy_403"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "cross_404"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 404
+                    and body.get("decisionId") == env_parts["foreign_decision"].decision_id
+                )
+            )
+            if is_target_refusal and not injected:
+                injected = True
+                refusal_corr = headers["x-correlation-id"]
+                if mode != "missing_observer_coverage":
+                    now = datetime.now(UTC)
+                    is_restricted = mode in {
+                        "confidential_hidden_restricted",
+                        "full_observer_detects_restricted",
+                    }
+                    checksum = sha256_hex({"export_id": export_id, "corr": refusal_corr})
+                    evidence_store.save(
+                        RetainedEvidence(
+                            export_id=export_id,
+                            program_id=decision_obj.decision_id,
+                            purpose="injected hidden same-tenant retained export",
+                            requested_by="other.privileged.subject",
+                            audit_event_id="",
+                            bundle_checksum=checksum,
+                            data_classification="restricted" if is_restricted else "confidential",
+                            sensitive=is_restricted,
+                            export_scope="decision_log",
+                            retention_class="confidential_5y",
+                            retain_until=now + timedelta(days=365),
+                            generated_at=now,
+                            period_start=now - timedelta(days=1),
+                            period_end=now,
+                            correlation_id=refusal_corr,
+                            bundle={
+                                "identity_boundary": {
+                                    "tenant_id": target_tenant,
+                                    "subject_id": "other.privileged.subject",
+                                },
+                                "bundle_checksum": checksum,
+                            },
+                        )
+                    )
+                    # Requester history and successful export audit remain zero.
+                    hist = client.get(
+                        "/api/v1/audit/evidence/exports",
+                        headers={"authorization": observer_auth},
+                    )
+                    assert hist.status_code == 200 and hist.json()["exports"] == []
+                    aud = client.get(
+                        "/api/v1/audit/events",
+                        params={"correlation_id": refusal_corr},
+                        headers={"authorization": observer_auth},
+                    )
+                    assert aud.status_code == 200
+                    assert not any(
+                        ev["event_type"] == "audit.evidence_export.v1"
+                        for ev in aud.json()["events"]
+                    )
+                if mode == "full_observer_detects_restricted":
+                    ledger = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": refusal_corr},
+                        headers={"authorization": observer_auth},
+                    )
+                    assert ledger.status_code == 200
+                    assert ledger.json()["observer_coverage"]["complete"] is True
+                    assert ledger.json()["correlation_match_count"] == 1
+                    assert ledger.json()["correlation_export_ids"] == []
+                return None
+
+            if (
+                injected
+                and not downgraded
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/ledger"
+                and headers.get("authorization") == observer_auth
+                and urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get(
+                    "correlation_id", [""]
+                )[0]
+                == refusal_corr
+            ):
+                downgraded = True
+                if mode == "missing_observer_coverage":
+                    stripped = dict(real.json())
+                    stripped.pop("observer_coverage", None)
+                    return Resp(200, stripped)
+                if mode == "confidential_hidden_restricted":
+                    mapping = boundary._config.principal_mappings[account_id(observer_actor)]
+                    prev_scope = dict(mapping["scope"])
+                    mapping["scope"] = {"tenant_id": target_tenant, "clearance": "CONFIDENTIAL"}
+                    try:
+                        resp = client.get(path, headers={"authorization": observer_auth})
+                    finally:
+                        mapping["scope"] = prev_scope
+                    assert resp.status_code == 200
+                    assert resp.json()["correlation_match_count"] == 0
+                    assert resp.json()["observer_coverage"]["complete"] is False
+                    return Resp(resp.status_code, resp.json())
+                if mode == "candidate_restricted_hidden":
+                    mapping = boundary._config.principal_mappings[account_id(observer_actor)]
+                    prev_scope = dict(mapping["scope"])
+                    mapping["scope"] = {
+                        "tenant_id": target_tenant,
+                        "clearance": "HIGHLY_RESTRICTED",
+                        "store_ids": ["not-this-candidate"],
+                    }
+                    try:
+                        resp = client.get(path, headers={"authorization": observer_auth})
+                    finally:
+                        mapping["scope"] = prev_scope
+                    assert resp.status_code == 200
+                    assert resp.json()["correlation_match_count"] == 0
+                    assert resp.json()["observer_coverage"]["complete"] is False
+                    assert resp.json()["observer_coverage"]["candidate_scope"] == "restricted"
+                    assert resp.json()["observer_coverage"]["restricted_candidate_axes"] == [
+                        "store_ids"
+                    ]
+                    return Resp(resp.status_code, resp.json())
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        if mode != "full_observer_detects_restricted":
+            assert downgraded is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (probe, observer_side, mode, entry["first_failure"])
+        if probe == "cross_404":
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+            assert entry["negative_probes"]["cross_tenant_export_denied"] is False
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+            assert entry["negative_probes"]["decision_role_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+    finally:
+        env_parts["engine"].close()
+
+
+def test_ledger_observer_coverage_helper_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps.api.app.routes import audit as audit_routes
+    from modules.opsboard.audit.application import evidence_general_read as egr
+
+    # Runner must not carry duplicated ledger coverage constants.
+    assert not hasattr(bj, "REQUIRED_FULL_LEDGER_CLASSIFICATION")
+    assert not hasattr(bj, "LEDGER_OBSERVER_COVERAGE_KEYS")
+    # HTTP route validator must bind to the exact single owner in evidence_general_read.
+    assert (
+        audit_routes.ledger_observer_coverage_contract_problems
+        is egr.ledger_observer_coverage_contract_problems
+    )
+    valid = {
+        "effective_classification": "HIGHLY_RESTRICTED",
+        "required_classification": "HIGHLY_RESTRICTED",
+        "covers_all_classifications": True,
+        "candidate_scope": "tenant_wide",
+        "restricted_candidate_axes": [],
+        "covers_all_candidates": True,
+        "complete": True,
+    }
+    cases = [
+        valid,
+        None,
+        {},
+        {k: v for k, v in valid.items() if k != "covers_all_candidates"},
+        {**valid, "extra": True},
+        {**valid, "effective_classification": "CONFIDENTIAL"},
+        {**valid, "effective_classification": "RESTRICTED"},
+        {**valid, "required_classification": "CONFIDENTIAL"},
+        {**valid, "covers_all_classifications": False},
+        {**valid, "covers_all_classifications": 1},
+        {**valid, "candidate_scope": "restricted"},
+        {**valid, "restricted_candidate_axes": ["store_ids"]},
+        {**valid, "covers_all_candidates": False},
+        {**valid, "covers_all_candidates": 1},
+        {**valid, "complete": False},
+        {**valid, "complete": 1},
+    ]
+    for sample in cases:
+        assert bj._ledger_observer_coverage_complete(sample) is egr.ledger_observer_coverage_complete(
+            sample
+        ), sample
+        assert bj._ledger_observer_coverage_problems(sample) == egr.ledger_observer_coverage_problems(
+            sample
+        ), sample
+
+    # Prove runtime delegation to evidence_general_read for both runner helpers
+    # and that ledger_observer_coverage_problems delegates to contract_problems.
+    calls: list[tuple[str, Any, Any]] = []
+    orig_contract = egr.ledger_observer_coverage_contract_problems
+    orig_problems = egr.ledger_observer_coverage_problems
+    orig_complete = egr.ledger_observer_coverage_complete
+
+    def spy_contract(coverage: Any, *, label: str = "ledger") -> list[str]:
+        calls.append(("contract", coverage, label))
+        return orig_contract(coverage, label=label)
+
+    def spy_problems(coverage: Any, *, label: str = "ledger") -> list[str]:
+        calls.append(("problems", coverage, label))
+        return orig_problems(coverage, label=label)
+
+    def spy_complete(coverage: Any) -> bool:
+        calls.append(("complete", coverage, None))
+        return orig_complete(coverage)
+
+    monkeypatch.setattr(egr, "ledger_observer_coverage_contract_problems", spy_contract)
+    monkeypatch.setattr(egr, "ledger_observer_coverage_problems", spy_problems)
+    monkeypatch.setattr(egr, "ledger_observer_coverage_complete", spy_complete)
+    assert bj._ledger_observer_coverage_problems(valid, label="probe") == []
+    assert bj._ledger_observer_coverage_complete(valid) is True
+    assert calls == [
+        ("problems", valid, "probe"),
+        ("contract", valid, "probe"),
+        ("complete", valid, None),
+        ("problems", valid, "ledger"),
+        ("contract", valid, "ledger"),
+    ]
+
+
+def test_canonical_offline_cross_tenant_probe_uses_valid_foreign_selection_and_rejects_422(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+    from datetime import UTC, datetime, timedelta
+
+    env_parts = _build_offline_canonical_governance_app(
+        tmp_path, monkeypatch, foreign_distinct_period_and_version=True
+    )
+    try:
+        client = env_parts["client"]
+        gov_service = env_parts["gov_service"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        pending_approval = env_parts["pending_approval"]
+        token_for = env_parts["token_for"]
+
+        assert foreign_decision_obj.version != decision_obj.version
+        assert foreign_decision_obj.version > decision_obj.version
+
+        home_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+        )
+        foreign_sources = client.get(
+            "/api/v1/audit/evidence/sources",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+        )
+        assert home_sources.status_code == 200
+        assert foreign_sources.status_code == 200
+        home_src = home_sources.json()["sources"][0]
+        foreign_src = foreign_sources.json()["sources"][0]
+        assert home_src["decision_id"] == decision_obj.decision_id
+        assert foreign_src["decision_id"] == foreign_decision_obj.decision_id
+        assert foreign_src["decision_version"] == foreign_decision_obj.version
+
+        # Home export window covers ONLY home's source period, disjoint from foreign's period.
+        home_from = (
+            datetime.fromisoformat(home_src["period_start"]) - timedelta(days=1)
+        ).astimezone(UTC).isoformat()
+        home_to = (
+            datetime.fromisoformat(home_src["period_end"]) + timedelta(days=1)
+        ).astimezone(UTC).isoformat()
+        assert foreign_src["period_end"] < home_from
+
+        # Obtain home's real preview SHA-256 precondition so the probe must strip it.
+        home_preview = client.post(
+            "/api/v1/audit/evidence/preview",
+            headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+            json={
+                "decision_id": decision_obj.decision_id,
+                "expected_decision_version": decision_obj.version,
+                "sections": ["decision_log", "audit"],
+                "reason": "Offline distinct foreign selection test",
+                "from_time": home_from,
+                "to_time": home_to,
+                "format": "json",
+            },
+        )
+        assert home_preview.status_code == 200
+        home_doc_sha = home_preview.json()["artifact_sha256"]
+
+        def _make_web(*, force_cross_422: bool = False) -> BusinessWeb:
+            class _CrossWeb(BusinessWeb):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.governance = gov_service.snapshot()
+                    self.captured_cross_body: dict[str, Any] | None = None
+                    self.captured_cross_status: int | None = None
+
+                def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+                    bare = urllib.parse.urlsplit(path).path
+                    if (
+                        bare.startswith("/api/v1/operator/governance/")
+                        or bare.startswith("/api/v1/audit/evidence/")
+                        or bare == "/api/v1/audit/events"
+                    ):
+                        headers = {
+                            str(k).lower(): str(v)
+                            for k, v in dict(kwargs.get("headers") or {}).items()
+                        }
+                        cookie = headers.get("cookie", "")
+                        actor = (
+                            cookie.split("odp_session=sess-", 1)[1]
+                            if "odp_session=sess-" in cookie
+                            else ""
+                        )
+                        if actor:
+                            req_headers = {
+                                "authorization": f"Bearer {token_for(actor)}",
+                                "x-correlation-id": headers.get("x-correlation-id", "offline"),
+                            }
+                            if headers.get("x-operator-role"):
+                                req_headers["x-operator-role"] = headers["x-operator-role"]
+                            if headers.get("idempotency-key"):
+                                req_headers["idempotency-key"] = headers["idempotency-key"]
+                            real = client.request(
+                                method,
+                                path,
+                                json=kwargs.get("body") if method == "POST" else None,
+                                headers=req_headers,
+                            )
+                            is_cross = (
+                                method == "POST"
+                                and bare.endswith("/operator/governance/evidence-package")
+                                and actor == "governance.auditor"
+                                and (kwargs.get("body") or {}).get("decisionId")
+                                == foreign_decision_obj.decision_id
+                            )
+                            if is_cross:
+                                self.captured_cross_body = dict(kwargs.get("body") or {})
+                                self.captured_cross_status = real.status_code
+                                if force_cross_422:
+                                    return Resp(
+                                        422, {"detail": "CANONICAL_EVIDENCE_PERIOD_DENIED"}
+                                    )
+                            try:
+                                resp_payload = real.json()
+                            except Exception:
+                                resp_payload = {"detail": real.text}
+                            return Resp(real.status_code, resp_payload)
+                    return super().request(method, path, **kwargs)
+
+            return _CrossWeb()
+
+        scope = scope_document()
+        entry = scope["journeys"]["governance"]
+        entry["actors"]["exporter"] = "governance.auditor"
+        entry["account_ids"]["exporter"] = account_id("governance.auditor")
+        entry["records"]["approval_id"] = pending_approval["id"]
+        entry["records"]["evidence_decision_id"] = decision_obj.decision_id
+        entry["foreign_records"]["evidence_decision_id"] = foreign_decision_obj.decision_id
+        entry["writes"]["decision"] = {
+            "action": "approve",
+            "body": {"action": "approve", "reason": "Offline scoped approval"},
+        }
+        entry["writes"]["export_evidence_package"] = {
+            "action": "export",
+            "body": {
+                "dateFrom": home_from,
+                "dateTo": home_to,
+                "modules": ["SiteScore"],
+                "contents": ["Decision Log", "Audit Trail"],
+                "format": "json",
+                "decisionId": decision_obj.decision_id,
+                "expectedDecisionVersion": decision_obj.version,
+                "reason": "Offline distinct foreign selection test",
+                "expectedDocumentSha256": home_doc_sha,
+            },
+        }
+        env = credential_env()
+        exp_prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+        env[f"{exp_prefix}_USERNAME"] = "governance.auditor"
+        env[f"{exp_prefix}_PASSWORD"] = password_for("governance.auditor")
+
+        web_ok = _make_web(force_cross_422=False)
+        receipt_ok, _, _ = run(web=web_ok, scope=scope, environ=env, selection=["governance"])
+        gov_ok = receipt_ok["journeys"]["governance"]
+        assert gov_ok["status"] == "PASSED", gov_ok["first_failure"]
+        assert gov_ok["negative_probes"]["cross_tenant_export_denied"] is True
+        assert web_ok.captured_cross_status == 404
+        assert web_ok.captured_cross_body is not None
+        assert web_ok.captured_cross_body["decisionId"] == foreign_decision_obj.decision_id
+        assert web_ok.captured_cross_body["expectedDecisionVersion"] == foreign_decision_obj.version
+        assert web_ok.captured_cross_body["expectedDecisionVersion"] != decision_obj.version
+        assert web_ok.captured_cross_body["dateFrom"] == foreign_src["period_start"]
+        assert web_ok.captured_cross_body["dateTo"] == foreign_src["period_end"]
+        assert "expectedDocumentSha256" not in web_ok.captured_cross_body
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], gov_ok) == []
+
+        # Prove the exact probe body is valid for the foreign tenant's own source.
+        foreign_preview_body = bj._audit_export_body_from_operator(
+            web_ok.captured_cross_body, decision_id=foreign_decision_obj.decision_id
+        )
+        foreign_preview = client.post(
+            "/api/v1/audit/evidence/preview",
+            headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+            json=foreign_preview_body,
+        )
+        assert foreign_preview.status_code == 200
+
+        # Generic 422 (e.g. CANONICAL_EVIDENCE_PERIOD_DENIED) with allow audit must FAIL.
+        pending_approval_2 = {
+            "id": "GOV-APR-4002",
+            "module": "Store Ops",
+            "title": "Second pending governance approval",
+            "status": "pending",
+            "entityRef": "ISS-2",
+        }
+        gov_service._state["approvals"].append(pending_approval_2)
+        scope_422 = copy.deepcopy(scope)
+        scope_422["journeys"]["governance"]["records"]["approval_id"] = "GOV-APR-4002"
+        web_422 = _make_web(force_cross_422=True)
+        receipt_422, _, _ = run(web=web_422, scope=scope_422, environ=env, selection=["governance"])
+        gov_422 = receipt_422["journeys"]["governance"]
+        assert gov_422["status"] == "FAILED"
+        assert blockers(receipt_422, "governance") == {
+            "negative:cross_tenant_export_denied": "tenant-isolation"
+        }
+        assert gov_422["negative_probes"]["cross_tenant_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], gov_422)
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize("probe", ["canonical_403", "cross_404"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "confidential_under_authorized",
+        "candidate_restricted_under_authorized",
+        "full_authorized_indeterminate_refused",
+    ],
+)
+def test_canonical_offline_restricted_indeterminate_zero_oracle_and_full_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: str,
+    mode: str,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.audit.integrity import canonical_json, sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        boundary = env_parts["boundary"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        observer_auth = f"Bearer {token_for('governance.auditor')}"
+        injected = False
+        checked = False
+        refusal_corr = ""
+        export_id = f"evd-indet-cov-{probe}-{mode}"
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected, checked, refusal_corr
+            bare = urllib.parse.urlsplit(path).path
+            is_target_refusal = (
+                (
+                    probe == "canonical_403"
+                    and method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "cross_404"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 404
+                    and body.get("decisionId") == foreign_decision_obj.decision_id
+                )
+            )
+            if is_target_refusal and not injected:
+                injected = True
+                refusal_corr = headers["x-correlation-id"]
+                mapping = boundary._config.principal_mappings[account_id("governance.auditor")]
+                prev_scope = dict(mapping["scope"])
+                before_resp = None
+                if mode == "confidential_under_authorized":
+                    mapping["scope"] = {"tenant_id": TENANT, "clearance": "CONFIDENTIAL"}
+                elif mode == "candidate_restricted_under_authorized":
+                    mapping["scope"] = {
+                        "tenant_id": TENANT,
+                        "clearance": "HIGHLY_RESTRICTED",
+                        "store_ids": ["not-this-candidate"],
+                    }
+                try:
+                    if mode != "full_authorized_indeterminate_refused":
+                        before_resp = client.get(
+                            "/api/v1/audit/evidence/ledger",
+                            params={"correlation_id": refusal_corr},
+                            headers={"authorization": observer_auth},
+                        )
+                        assert before_resp.status_code == 200
+                        assert before_resp.json()["observer_coverage"]["complete"] is False
+                finally:
+                    mapping["scope"] = prev_scope
+
+                now = datetime.now(UTC)
+                checksum = sha256_hex({"export_id": export_id, "corr": refusal_corr})
+                evidence_store.save(
+                    RetainedEvidence(
+                        export_id=export_id,
+                        program_id=decision_obj.decision_id,
+                        purpose="injected restricted indeterminate export",
+                        requested_by="other.privileged.subject",
+                        audit_event_id="",
+                        bundle_checksum=checksum,
+                        data_classification="restricted",
+                        sensitive=True,
+                        export_scope="decision_log",
+                        retention_class="confidential_5y",
+                        retain_until=now + timedelta(days=365),
+                        generated_at=now,
+                        period_start=now - timedelta(days=1),
+                        period_end=now,
+                        correlation_id=refusal_corr,
+                        bundle={
+                            "identity_boundary": {
+                                "tenant_id": FOREIGN_TENANT,
+                                "subject_id": "other.privileged.subject",
+                            },
+                            "export_governance": {
+                                "identity_boundary": "http-principal:"
+                                + canonical_json(
+                                    {
+                                        "subject_id": "other.privileged.subject",
+                                        "tenant_id": TENANT,
+                                    }
+                                )
+                            },
+                            "bundle_checksum": checksum,
+                        },
+                    )
+                )
+
+                # Store baseline for the ledger call hook below.
+                if before_resp is not None:
+                    env_parts["_indet_before"] = before_resp.json()
+                return None
+
+            if (
+                injected
+                and not checked
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/ledger"
+                and headers.get("authorization") == observer_auth
+                and urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get(
+                    "correlation_id", [""]
+                )[0]
+                == refusal_corr
+            ):
+                checked = True
+                if mode == "full_authorized_indeterminate_refused":
+                    assert real.status_code == 503
+                    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in real.text
+                    assert export_id not in real.text
+                    assert FOREIGN_TENANT not in real.text
+                    return None
+                mapping = boundary._config.principal_mappings[account_id("governance.auditor")]
+                prev_scope = dict(mapping["scope"])
+                if mode == "confidential_under_authorized":
+                    mapping["scope"] = {"tenant_id": TENANT, "clearance": "CONFIDENTIAL"}
+                else:
+                    mapping["scope"] = {
+                        "tenant_id": TENANT,
+                        "clearance": "HIGHLY_RESTRICTED",
+                        "store_ids": ["not-this-candidate"],
+                    }
+                try:
+                    resp = client.get(path, headers={"authorization": observer_auth})
+                finally:
+                    mapping["scope"] = prev_scope
+                assert resp.status_code == 200
+                assert resp.json() == env_parts["_indet_before"]
+                assert resp.json()["observer_coverage"]["complete"] is False
+                return Resp(resp.status_code, resp.json())
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        assert checked is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (probe, mode, entry["first_failure"])
+        if probe == "cross_404":
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+            assert entry["negative_probes"]["cross_tenant_export_denied"] is False
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+            assert entry["negative_probes"]["decision_role_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize("case_mode", ["ledger_read_exception_503", "foreign_boundary_with_home_intent"])
+def test_canonical_offline_ledger_read_exception_and_foreign_boundary_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_mode: str,
+) -> None:
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        delivery = env_parts["delivery"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        triggered = False
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal triggered
+            bare = urllib.parse.urlsplit(path).path
+            if case_mode == "ledger_read_exception_503":
+                if (
+                    method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                    and not triggered
+                ):
+                    triggered = True
+
+                    def _boom(*args: Any, **kwargs: Any) -> Any:
+                        raise RuntimeError("injected durable ledger read failure")
+
+                    monkeypatch.setattr(evidence_store, "list_all", _boom)
+                    check_resp = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": headers["x-correlation-id"]},
+                        headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+                    )
+                    assert check_resp.status_code == 503
+            else:
+                if (
+                    method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 404
+                    and body.get("decisionId") == env_parts["foreign_decision"].decision_id
+                    and not triggered
+                ):
+                    triggered = True
+                    cross_corr = headers["x-correlation-id"]
+                    foreign_rec = _persist_raw_retained_export(
+                        evidence_store,
+                        export_id="evd-foreign-boundary-home-intent",
+                        decision_id=env_parts["foreign_decision"].decision_id,
+                        tenant_id=FOREIGN_TENANT,
+                        requested_by=account_id("foreign.auditor"),
+                        correlation_id=cross_corr,
+                    )
+                    delivery.store.put(
+                        "audit.retained_evidence_delivery",
+                        foreign_rec.export_id,
+                        {
+                            "tenant_id": TENANT,
+                            "export_id": foreign_rec.export_id,
+                            "bundle_checksum": foreign_rec.bundle_checksum,
+                            "record_hash": foreign_rec.record_hash,
+                        },
+                    )
+                    home_ledger = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": cross_corr},
+                        headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+                    )
+                    assert home_ledger.status_code == 200
+                    assert home_ledger.json()["tenant_retained_count"] == 0
+                    assert home_ledger.json()["correlation_match_count"] == 0
+                    foreign_ledger = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": cross_corr},
+                        headers={"authorization": f"Bearer {token_for('foreign.auditor')}"},
+                    )
+                    assert foreign_ledger.status_code == 200
+                    assert foreign_ledger.json()["tenant_retained_count"] == 1
+                    assert foreign_ledger.json()["correlation_match_count"] == 1
+                    assert foreign_ledger.json()["correlation_export_ids"] == [foreign_rec.export_id]
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert triggered is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (case_mode, entry["first_failure"])
+        if case_mode == "ledger_read_exception_503":
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    "probe,direction",
+    [
+        ("cross_404", "foreign_boundary_legacy_home"),
+        ("cross_404", "home_boundary_legacy_foreign"),
+        ("canonical_403", "foreign_boundary_legacy_home"),
+        ("legacy_403", "home_boundary_legacy_foreign"),
+    ],
+)
+def test_canonical_offline_conflicting_bundle_and_legacy_tenant_fails_refusal_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: str,
+    direction: str,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.audit.integrity import canonical_json, sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        injected = False
+        export_id = f"evd-conflict-{probe}-{direction}"
+
+        if direction == "foreign_boundary_legacy_home":
+            explicit_tenant, legacy_tenant = FOREIGN_TENANT, TENANT
+        else:
+            explicit_tenant, legacy_tenant = TENANT, FOREIGN_TENANT
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected
+            bare = urllib.parse.urlsplit(path).path
+            should_inject = (
+                (
+                    probe == "cross_404"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 404
+                    and body.get("decisionId") == foreign_decision_obj.decision_id
+                )
+                or (
+                    probe == "canonical_403"
+                    and method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                )
+                or (
+                    probe == "legacy_403"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 403
+                )
+            )
+            if should_inject and not injected:
+                injected = True
+                refusal_corr = headers["x-correlation-id"]
+                now = datetime.now(UTC)
+                subject_id = account_id(
+                    "governance.auditor" if probe == "cross_404" else "governance.lead"
+                )
+                checksum = sha256_hex({"export_id": export_id, "corr": refusal_corr})
+                evidence_store.save(
+                    RetainedEvidence(
+                        export_id=export_id,
+                        program_id=decision_obj.decision_id,
+                        purpose="injected conflicting bundle and legacy tenant boundary",
+                        requested_by=subject_id,
+                        audit_event_id="",
+                        bundle_checksum=checksum,
+                        data_classification="confidential",
+                        sensitive=False,
+                        export_scope="decision_log",
+                        retention_class="confidential_5y",
+                        retain_until=now + timedelta(days=365),
+                        generated_at=now,
+                        period_start=now - timedelta(days=1),
+                        period_end=now,
+                        correlation_id=refusal_corr,
+                        bundle={
+                            "identity_boundary": {
+                                "tenant_id": explicit_tenant,
+                                "subject_id": subject_id,
+                            },
+                            "export_governance": {
+                                "identity_boundary": "http-principal:"
+                                + canonical_json(
+                                    {"subject_id": subject_id, "tenant_id": legacy_tenant}
+                                )
+                            },
+                            "bundle_checksum": checksum,
+                        },
+                    )
+                )
+                for observer in ("governance.auditor", "foreign.auditor"):
+                    ledger_resp = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": refusal_corr},
+                        headers={"authorization": f"Bearer {token_for(observer)}"},
+                    )
+                    assert ledger_resp.status_code == 503, (
+                        observer,
+                        ledger_resp.status_code,
+                        ledger_resp.text,
+                    )
+                    assert "CANONICAL_EVIDENCE_LEDGER_OWNERSHIP_INDETERMINATE" in ledger_resp.text
+                    assert export_id not in ledger_resp.text
+                    other_tenant = FOREIGN_TENANT if observer == "governance.auditor" else TENANT
+                    assert other_tenant not in ledger_resp.text
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (probe, direction, entry["first_failure"])
+        if probe == "cross_404":
+            assert blockers(receipt, "governance") == {
+                "negative:cross_tenant_export_denied": "tenant-isolation"
+            }
+            assert entry["negative_probes"]["cross_tenant_export_denied"] is False
+        else:
+            assert blockers(receipt, "governance") == {
+                "negative:decision_role_export_denied": "authorization"
+            }
+            assert entry["negative_probes"]["decision_role_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+    finally:
+        env_parts["engine"].close()
+
+
+def test_canonical_offline_unrelated_two_foreign_tenants_conflict_is_unobservable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from shared.audit.integrity import canonical_json, sha256_hex
+    from shared.audit.persistence import RetainedEvidence
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        evidence_store = env_parts["evidence_store"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        injected = False
+        export_id = "evd-unrelated-foreign-a-b-conflict"
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected
+            bare = urllib.parse.urlsplit(path).path
+            if (
+                method == "POST"
+                and bare == "/api/v1/audit/evidence/export"
+                and real.status_code == 403
+                and not injected
+            ):
+                injected = True
+                refusal_corr = headers["x-correlation-id"]
+                now = datetime.now(UTC)
+                checksum = sha256_hex({"export_id": export_id, "corr": refusal_corr})
+                evidence_store.save(
+                    RetainedEvidence(
+                        export_id=export_id,
+                        program_id="other-tenant-decision",
+                        purpose="unrelated conflict between two foreign tenants",
+                        requested_by="other.subject",
+                        audit_event_id="",
+                        bundle_checksum=checksum,
+                        data_classification="confidential",
+                        sensitive=False,
+                        export_scope="decision_log",
+                        retention_class="confidential_5y",
+                        retain_until=now + timedelta(days=365),
+                        generated_at=now,
+                        period_start=now - timedelta(days=1),
+                        period_end=now,
+                        correlation_id=refusal_corr,
+                        bundle={
+                            "identity_boundary": {
+                                "tenant_id": "other-tenant-a",
+                                "subject_id": "other.subject",
+                            },
+                            "export_governance": {
+                                "identity_boundary": "http-principal:"
+                                + canonical_json(
+                                    {"subject_id": "other.subject", "tenant_id": "other-tenant-b"}
+                                )
+                            },
+                            "bundle_checksum": checksum,
+                        },
+                    )
+                )
+                for observer in ("governance.auditor", "foreign.auditor"):
+                    ledger_resp = client.get(
+                        "/api/v1/audit/evidence/ledger",
+                        params={"correlation_id": refusal_corr},
+                        headers={"authorization": f"Bearer {token_for(observer)}"},
+                    )
+                    assert ledger_resp.status_code == 200, (
+                        observer,
+                        ledger_resp.status_code,
+                        ledger_resp.text,
+                    )
+                    assert ledger_resp.json()["correlation_match_count"] == 0
+                    assert ledger_resp.json()["correlation_export_ids"] == []
+                    assert export_id not in ledger_resp.text
+                    assert "other-tenant-a" not in ledger_resp.text
+                    assert "other-tenant-b" not in ledger_resp.text
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "PASSED", entry["first_failure"]
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize("refusal_route", ["canonical_403", "legacy_403"])
+def test_canonical_offline_foreign_export_audit_on_decision_refusal_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal_route: str,
+) -> None:
+    from shared.audit import AuditEvent
+
+    env_parts = _build_offline_canonical_governance_app(tmp_path, monkeypatch)
+    try:
+        audit = env_parts["audit"]
+        client = env_parts["client"]
+        token_for = env_parts["token_for"]
+        injected = False
+
+        def hook(
+            method: str, path: str, body: dict[str, Any], headers: dict[str, str], real: Any
+        ) -> Any:
+            nonlocal injected
+            bare = urllib.parse.urlsplit(path).path
+            should_inject = (
+                (
+                    refusal_route == "canonical_403"
+                    and method == "POST"
+                    and bare == "/api/v1/audit/evidence/export"
+                    and real.status_code == 403
+                )
+                or (
+                    refusal_route == "legacy_403"
+                    and method == "POST"
+                    and bare == "/api/v1/operator/governance/evidence-package"
+                    and real.status_code == 403
+                )
+            )
+            if should_inject and not injected:
+                injected = True
+                refusal_corr = headers["x-correlation-id"]
+                audit.record(
+                    AuditEvent(
+                        event_type="audit.evidence_export.v1",
+                        actor=account_id("foreign.auditor"),
+                        action="export",
+                        resource=f"audit-evidence/evd-foreign-{refusal_route}",
+                        outcome="success",
+                        correlation_id=refusal_corr,
+                        metadata={"tenant_id": FOREIGN_TENANT},
+                    )
+                )
+                home_audit = client.get(
+                    "/api/v1/audit/events",
+                    params={"correlation_id": refusal_corr},
+                    headers={"authorization": f"Bearer {token_for('governance.auditor')}"},
+                )
+                assert home_audit.status_code == 200
+                assert not any(
+                    ev["event_type"] == "audit.evidence_export.v1"
+                    for ev in home_audit.json()["events"]
+                )
+            return None
+
+        web, scope, env = _make_canonical_real_web(env_parts, extra_hook=hook)
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        assert injected is True
+        entry = receipt["journeys"]["governance"]
+        assert entry["status"] == "FAILED", (refusal_route, entry["first_failure"])
+        assert blockers(receipt, "governance") == {
+            "negative:decision_role_export_denied": "authorization"
+        }
+        assert entry["negative_probes"]["decision_role_export_denied"] is False
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+    finally:
+        env_parts["engine"].close()
+
+
+def test_governance_export_role_and_scope_failures_block_before_any_write() -> None:
+    spec = bj.JOURNEYS_BY_ID["governance"]
+    # 1. Missing exporter slot in scope
+    scope = scope_document()
+    scope["journeys"]["governance"]["actors"].pop("exporter")
+    scope["journeys"]["governance"]["account_ids"].pop("exporter")
+    receipt, web, _ = run(scope=scope, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    _zero_writes(receipt, web, "governance")
+
+    # 2. Missing exporter credentials
+    env = credential_env()
+    exp_prefix = spec.env_prefix("exporter")
+    env.pop(f"{exp_prefix}_PASSWORD")
+    receipt, web, _ = run(environ=env, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    assert "preflight:exporter_credential" in blockers(receipt, "governance")
+    _zero_writes(receipt, web, "governance")
+
+    # 3. Duplicate exporter == primary
+    scope = scope_document()
+    scope["journeys"]["governance"]["actors"]["exporter"] = "governance.lead"
+    scope["journeys"]["governance"]["account_ids"]["exporter"] = account_id("governance.lead")
+    receipt, web, _ = run(scope=scope, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    _zero_writes(receipt, web, "governance")
+
+    # 4. Exporter holding decision role or wrong role or platform_admin
+    for bad_roles in (
+        frozenset({"operations_manager"}),
+        frozenset({"executive"}),
+        frozenset({"operations_manager", "auditor"}),
+        frozenset({"auditor", "platform_admin"}),
+    ):
+        web = BusinessWeb()
+        web.account_roles["governance.auditor"] = bad_roles
+        receipt, web, _ = run(web, selection=["governance"])
+        assert receipt["journeys"]["governance"]["status"] == "BLOCKED", bad_roles
+        assert blockers(receipt, "governance") == {"actor:exporter_authoritative_roles": "business-role"}
+        _zero_writes(receipt, web, "governance")
+
+    # 5. Primary decision actor also holding auditor violates separation
+    web = BusinessWeb()
+    web.account_roles["governance.lead"] = frozenset({"operations_manager", "auditor"})
+    receipt, web, _ = run(web, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    assert blockers(receipt, "governance") == {"actor:primary_authoritative_roles": "business-role"}
+    _zero_writes(receipt, web, "governance")
+
+    # 5b. Missing foreign_exporter in scope, missing credentials, or bound to home tenant
+    scope = scope_document()
+    scope["journeys"]["governance"]["actors"].pop("foreign_exporter")
+    scope["journeys"]["governance"]["account_ids"].pop("foreign_exporter")
+    receipt, web, _ = run(scope=scope, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    _zero_writes(receipt, web, "governance")
+
+    env = credential_env()
+    fexp_prefix = spec.env_prefix("foreign_exporter")
+    env.pop(f"{fexp_prefix}_PASSWORD")
+    receipt, web, _ = run(environ=env, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    assert "preflight:foreign_exporter_credential" in blockers(receipt, "governance")
+    _zero_writes(receipt, web, "governance")
+
+    scope = scope_document()
+    scope["journeys"]["governance"]["actors"]["foreign_exporter"] = "governance.compliance"
+    scope["journeys"]["governance"]["account_ids"]["foreign_exporter"] = account_id(
+        "governance.compliance"
+    )
+    env = credential_env()
+    env[f"{fexp_prefix}_USERNAME"] = "governance.compliance"
+    env[f"{fexp_prefix}_PASSWORD"] = password_for("governance.compliance")
+    receipt, web, _ = run(scope=scope, environ=env, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+    assert blockers(receipt, "governance") == {
+        "actor:foreign_exporter_authoritative_roles": "business-role"
+    }
+    _zero_writes(receipt, web, "governance")
+
+    # 6. Invalid operator export body fields and forbidden authority keys
+    for mutate in (
+        lambda w: w.pop("export_evidence_package"),
+        lambda w: w["export_evidence_package"]["body"].update(
+            dateFrom="2026-08-01T00:00:00+00:00", dateTo="2026-07-01T00:00:00+00:00"
+        ),
+        lambda w: w["export_evidence_package"]["body"].update(modules=["Govern"]),
+        lambda w: w["export_evidence_package"]["body"].update(contents=[]),
+        lambda w: w["export_evidence_package"]["body"].update(contents=["unknown"]),
+        lambda w: w["export_evidence_package"]["body"].update(format="pdf"),
+        lambda w: w["export_evidence_package"]["body"].update(reason="  "),
+        lambda w: w["export_evidence_package"]["body"].update(expectedDecisionVersion=True),
+        lambda w: w["export_evidence_package"]["body"].update(actorName="forged-actor"),
+        lambda w: w["export_evidence_package"]["body"].update(role="platform-admin"),
+        lambda w: w["export_evidence_package"]["body"].update(requested_by="forged-actor"),
+        lambda w: w["export_evidence_package"]["body"].update(data_classification="public"),
+        lambda w: w["export_evidence_package"]["body"].update(retentionPolicy="7d"),
+    ):
+        scope = scope_document()
+        mutate(scope["journeys"]["governance"]["writes"])
+        receipt, web, _ = run(scope=scope, selection=["governance"])
+        assert receipt["journeys"]["governance"]["status"] == "BLOCKED"
+        _zero_writes(receipt, web, "governance")
+
+
+def test_governance_decision_role_export_allowed_or_side_effect_fails_probe() -> None:
+    web = BusinessWeb()
+    web.open_rbac.add("governance_export")
+    receipt, _, _ = run(web, selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "FAILED"
+    assert blockers(receipt, "governance") == {"negative:decision_role_export_denied": "authorization"}
+    assert receipt["journeys"]["governance"]["negative_probes"]["decision_role_export_denied"] is False
+
+    class SideEffectOn403Web(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "POST"
+                and urllib.parse.urlsplit(path).path == "/api/v1/audit/evidence/export"
+                and resp.status == 403
+            ):
+                self.evidence_exports.append(
+                    {
+                        "_requested_by": account_id("governance.auditor"),
+                        "export_id": "EVD-SIDE-EFFECT",
+                        "decision_id": "sitescore-decision-7001",
+                        "reason": "unauthorized side effect",
+                        "generated_at": "2026-10-08T07:00:00+00:00",
+                        "period_start": "2026-06-01T00:00:00+00:00",
+                        "period_end": "2026-07-03T23:59:59+00:00",
+                        "classification": "confidential",
+                        "masked": True,
+                        "retain_until": "2031-10-08T07:00:00+00:00",
+                        "legal_hold": False,
+                        "purged_at": None,
+                        "delivery_status": "pending",
+                        "external_acknowledged": False,
+                        "download_ready": False,
+                    }
+                )
+            return resp
+
+    receipt2, _, _ = run(SideEffectOn403Web(), selection=["governance"])
+    assert receipt2["journeys"]["governance"]["status"] == "FAILED"
+    assert blockers(receipt2, "governance") == {"negative:decision_role_export_denied": "authorization"}
+
+
+def test_governance_cross_tenant_export_allowed_or_side_effect_fails_probe() -> None:
+    class LeakForeignExportWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            body = kwargs.get("body") or {}
+            if (
+                method == "POST"
+                and urllib.parse.urlsplit(path).path == "/api/v1/operator/governance/evidence-package"
+                and body.get("decisionId") == "sitescore-decision-foreign-9001"
+            ):
+                return Resp(200, {"package": {"id": "leaked-foreign-export"}, "export": {"export_id": "leaked-foreign-export"}})
+            return super().request(method, path, **kwargs)
+
+    receipt, _, _ = run(LeakForeignExportWeb(), selection=["governance"])
+    assert receipt["journeys"]["governance"]["status"] == "FAILED"
+    assert blockers(receipt, "governance") == {
+        "negative:cross_tenant_export_denied": "tenant-isolation"
+    }
+    assert receipt["journeys"]["governance"]["negative_probes"]["cross_tenant_export_denied"] is False
+
+
+@pytest.mark.parametrize(
+    "probe,fault",
+    [
+        ("decision_role", "retained_export_refused_actor"),
+        ("decision_role", "retained_export_exporter"),
+        ("decision_role", "retained_export_unrelated_corr"),
+        ("decision_role", "success_export_audit_canonical"),
+        ("decision_role", "success_export_audit_legacy"),
+        ("decision_role", "missing_authz_audit_canonical"),
+        ("decision_role", "missing_authz_audit_legacy"),
+        ("decision_role", "audit_events_500"),
+        ("decision_role", "sources_500"),
+        ("decision_role", "exporter_exports_403"),
+        ("decision_role", "ledger_403"),
+        ("decision_role", "foreign_export_audit_canonical"),
+        ("decision_role", "foreign_export_audit_legacy"),
+        ("decision_role", "foreign_audit_403"),
+        ("cross_tenant", "retained_export_foreign"),
+        ("cross_tenant", "retained_export_foreign_tenant"),
+        ("cross_tenant", "foreign_export_audit_event"),
+        ("cross_tenant", "success_export_audit_cross_tenant"),
+        ("cross_tenant", "missing_authz_audit_cross_tenant"),
+        ("cross_tenant", "audit_events_500"),
+        ("cross_tenant", "sources_500"),
+        ("cross_tenant", "foreign_ledger_403"),
+        ("cross_tenant", "foreign_audit_403"),
+        ("cross_tenant", "foreign_exports_403"),
+    ],
+)
+def test_governance_export_refusal_side_effect_audit_and_missing_evidence_fail(
+    probe: str, fault: str
+) -> None:
+    def _retained_row(
+        owner: str,
+        export_id: str,
+        decision_id: str,
+        *,
+        tenant_id: str = TENANT,
+        correlation_id: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "_requested_by": owner,
+            "_tenant_id": tenant_id,
+            "_correlation_id": correlation_id,
+            "_record_hash": hashlib.sha256(export_id.encode()).hexdigest(),
+            "export_id": export_id,
+            "decision_id": decision_id,
+            "reason": "injected refusal side effect",
+            "generated_at": "2026-10-08T07:00:00+00:00",
+            "period_start": "2026-06-01T00:00:00+00:00",
+            "period_end": "2026-07-03T23:59:59+00:00",
+            "classification": "confidential",
+            "masked": True,
+            "retain_until": "2031-10-08T07:00:00+00:00",
+            "legal_hold": False,
+            "purged_at": None,
+            "delivery_status": "pending",
+            "external_acknowledged": False,
+            "download_ready": False,
+        }
+
+    class FaultyRefusalWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refusal_corrs: set[str] = set()
+            self.cross_corr: str | None = None
+            self.after_decision_probe = False
+            self.after_cross_probe = False
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            headers = {str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()}
+            cookie = headers.get("cookie", "")
+            actor = cookie.split("odp_session=sess-", 1)[1] if "odp_session=sess-" in cookie else ""
+            if method == "GET":
+                if (
+                    fault == "exporter_exports_403"
+                    and probe == "decision_role"
+                    and self.after_decision_probe
+                    and bare == "/api/v1/audit/evidence/exports"
+                    and actor == "governance.auditor"
+                ):
+                    return Resp(403, {"detail": "forbidden"})
+                if (
+                    fault == "ledger_403"
+                    and probe == "decision_role"
+                    and self.after_decision_probe
+                    and bare == "/api/v1/audit/evidence/ledger"
+                    and actor == "governance.auditor"
+                ):
+                    return Resp(403, {"detail": "forbidden"})
+                if (
+                    fault == "foreign_ledger_403"
+                    and probe == "cross_tenant"
+                    and self.after_cross_probe
+                    and bare == "/api/v1/audit/evidence/ledger"
+                    and actor == "foreign.auditor"
+                ):
+                    return Resp(403, {"detail": "forbidden"})
+                if (
+                    fault == "foreign_audit_403"
+                    and probe == "decision_role"
+                    and self.after_decision_probe
+                    and bare == "/api/v1/audit/events"
+                    and actor == "foreign.auditor"
+                ):
+                    return Resp(403, {"detail": "forbidden"})
+                if (
+                    fault == "foreign_audit_403"
+                    and probe == "cross_tenant"
+                    and self.after_cross_probe
+                    and bare == "/api/v1/audit/events"
+                    and actor == "foreign.auditor"
+                ):
+                    return Resp(403, {"detail": "forbidden"})
+                if (
+                    fault == "foreign_exports_403"
+                    and probe == "cross_tenant"
+                    and self.after_cross_probe
+                    and bare == "/api/v1/audit/evidence/exports"
+                    and actor == "foreign.auditor"
+                ):
+                    return Resp(403, {"detail": "forbidden"})
+            resp = super().request(method, path, **kwargs)
+            corr = headers.get("x-correlation-id", "")
+            body = kwargs.get("body") or {}
+            is_canonical_decision_403 = (
+                method == "POST" and bare == "/api/v1/audit/evidence/export" and resp.status == 403
+            )
+            is_legacy_decision_403 = (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 403
+            )
+            is_cross_404 = (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 404
+                and body.get("decisionId") == "sitescore-decision-foreign-9001"
+            )
+            if is_canonical_decision_403 or is_legacy_decision_403:
+                self.after_decision_probe = True
+                self.refusal_corrs.add(corr)
+                if fault == "retained_export_refused_actor" and is_canonical_decision_403:
+                    # Owned by refused account only; exporter's visible history stays empty.
+                    self.evidence_exports.append(
+                        _retained_row(
+                            account_id("governance.lead"),
+                            "EVD-REFUSED-ACTOR-SIDE-EFFECT",
+                            "sitescore-decision-7001",
+                            correlation_id=corr,
+                        )
+                    )
+                elif fault == "retained_export_exporter" and is_canonical_decision_403:
+                    self.evidence_exports.append(
+                        _retained_row(
+                            account_id("governance.auditor"),
+                            "EVD-EXPORTER-SIDE-EFFECT",
+                            "sitescore-decision-7001",
+                            correlation_id=corr,
+                        )
+                    )
+                elif fault == "retained_export_unrelated_corr" and is_canonical_decision_403:
+                    self.evidence_exports.append(
+                        _retained_row(
+                            account_id("governance.lead"),
+                            "EVD-UNRELATED-CORR-SIDE-EFFECT",
+                            "sitescore-decision-7001",
+                            correlation_id="corr-unrelated",
+                        )
+                    )
+                elif fault == "success_export_audit_canonical" and is_canonical_decision_403:
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-canonical-export-success",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("governance.lead"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": TENANT},
+                        }
+                    )
+                elif fault == "success_export_audit_legacy" and is_legacy_decision_403:
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-legacy-export-success",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("governance.lead"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED-LEGACY",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": TENANT},
+                        }
+                    )
+                elif fault == "foreign_export_audit_canonical" and is_canonical_decision_403:
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-canonical-foreign-export",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("foreign.auditor"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED-CANONICAL-FOREIGN",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": FOREIGN_TENANT},
+                        }
+                    )
+                elif fault == "foreign_export_audit_legacy" and is_legacy_decision_403:
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-legacy-foreign-export",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("foreign.auditor"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED-LEGACY-FOREIGN",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": FOREIGN_TENANT},
+                        }
+                    )
+                elif fault == "missing_authz_audit_canonical" and is_canonical_decision_403:
+                    self.audit = [
+                        e
+                        for e in self.audit
+                        if not (e.get("event_type") == "security.authorization" and e.get("correlation_id") == corr)
+                    ]
+                elif fault == "missing_authz_audit_legacy" and is_legacy_decision_403:
+                    self.audit = [
+                        e
+                        for e in self.audit
+                        if not (e.get("event_type") == "security.authorization" and e.get("correlation_id") == corr)
+                    ]
+            elif is_cross_404:
+                self.after_cross_probe = True
+                self.cross_corr = corr
+                if fault == "retained_export_foreign":
+                    self.evidence_exports.append(
+                        _retained_row(
+                            account_id("governance.auditor"),
+                            "EVD-FOREIGN-SIDE-EFFECT",
+                            "sitescore-decision-foreign-9001",
+                            correlation_id=corr,
+                        )
+                    )
+                elif fault == "retained_export_foreign_tenant":
+                    self.evidence_exports.append(
+                        _retained_row(
+                            account_id("foreign.auditor"),
+                            "EVD-FOREIGN-TENANT-SIDE-EFFECT",
+                            "sitescore-decision-foreign-9001",
+                            tenant_id=FOREIGN_TENANT,
+                            correlation_id=corr,
+                        )
+                    )
+                elif fault == "foreign_export_audit_event":
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-foreign-export-success",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("foreign.auditor"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED-FOREIGN-TENANT",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": FOREIGN_TENANT},
+                        }
+                    )
+                elif fault == "success_export_audit_cross_tenant":
+                    self.audit.append(
+                        {
+                            "event_id": "evt-injected-cross-export-success",
+                            "event_type": "audit.evidence_export.v1",
+                            "actor": account_id("governance.auditor"),
+                            "action": "export",
+                            "resource": "audit-evidence/EVD-INJECTED-FOREIGN",
+                            "outcome": "success",
+                            "correlation_id": corr,
+                            "metadata": {"tenant_id": TENANT},
+                        }
+                    )
+                elif fault == "missing_authz_audit_cross_tenant":
+                    self.audit = [
+                        e
+                        for e in self.audit
+                        if not (e.get("event_type") == "security.authorization" and e.get("correlation_id") == corr)
+                    ]
+            elif fault == "audit_events_500" and method == "GET" and bare == "/api/v1/audit/events":
+                query_corr = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query)).get("correlation_id")
+                if probe == "decision_role" and query_corr in self.refusal_corrs:
+                    return Resp(500, {"error": "audit_unavailable"})
+                if probe == "cross_tenant" and query_corr == self.cross_corr:
+                    return Resp(500, {"error": "audit_unavailable"})
+            elif fault == "sources_500" and method == "GET" and bare == "/api/v1/audit/evidence/sources":
+                if probe == "decision_role" and self.after_decision_probe:
+                    return Resp(500, {"error": "sources_unavailable"})
+                if probe == "cross_tenant" and self.after_cross_probe:
+                    return Resp(500, {"error": "sources_unavailable"})
+            return resp
+
+    receipt, _, _ = run(FaultyRefusalWeb(), selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (probe, fault, entry["first_failure"])
+    if probe == "decision_role":
+        assert blockers(receipt, "governance") == {
+            "negative:decision_role_export_denied": "authorization"
+        }
+        assert entry["negative_probes"]["decision_role_export_denied"] is False
+    else:
+        assert blockers(receipt, "governance") == {
+            "negative:cross_tenant_export_denied": "tenant-isolation"
+        }
+        assert entry["negative_probes"]["cross_tenant_export_denied"] is False
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "non_durable_export",
+        "drop_export_audit",
+        "foreign_tenant_exports",
+        "foreign_tenant_export_resp",
+        "tamper_export_audit_sha256",
+        "tamper_export_audit_decision_id",
+        "missing_source_decision",
+        "version_mismatch_source",
+    ],
+)
+def test_governance_export_readback_tenant_and_audit_defects_fail(fault: str) -> None:
+    class FaultyWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            if fault == "foreign_tenant_exports" and method == "GET" and bare == "/api/v1/audit/evidence/exports":
+                resp.payload["tenant_id"] = FOREIGN_TENANT
+            elif fault == "foreign_tenant_export_resp" and method == "POST" and bare == "/api/v1/operator/governance/evidence-package" and resp.status == 200:
+                resp.payload["tenant_id"] = FOREIGN_TENANT
+            elif fault == "tamper_export_audit_sha256" and method == "POST" and bare == "/api/v1/operator/governance/evidence-package" and resp.status == 200:
+                next(e for e in reversed(self.audit) if e["event_type"] == "audit.evidence_export.v1")["metadata"]["artifact_sha256"] = "0" * 64
+            elif fault == "tamper_export_audit_decision_id" and method == "POST" and bare == "/api/v1/operator/governance/evidence-package" and resp.status == 200:
+                next(e for e in reversed(self.audit) if e["event_type"] == "audit.evidence_export.v1")["metadata"]["decision_id"] = "other-decision"
+            elif fault == "missing_source_decision" and method == "GET" and bare == "/api/v1/audit/evidence/sources":
+                resp.payload["sources"] = []
+            elif fault == "version_mismatch_source" and method == "GET" and bare == "/api/v1/audit/evidence/sources":
+                resp.payload["sources"][0]["decision_version"] = 99
+            return resp
+
+    web = FaultyWeb()
+    if fault == "non_durable_export":
+        web.non_durable.add("governance_export")
+    elif fault == "drop_export_audit":
+        web.drop_audit.add("governance_export")
+    receipt, _, _ = run(web, selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    if fault in {"missing_source_decision", "version_mismatch_source"}:
+        assert entry["status"] == "BLOCKED", (fault, entry["first_failure"])
+        assert "read:governance_history" in blockers(receipt, "governance")
+        return
+    assert entry["status"] == "FAILED", (fault, entry["first_failure"])
+    if fault == "foreign_tenant_exports":
+        assert "tenant-isolation" in blockers(receipt, "governance").values()
+    elif fault == "foreign_tenant_export_resp":
+        assert blockers(receipt, "governance") == {
+            "write:export_evidence_package:metadata": "tenant-isolation"
+        }
+    elif fault == "non_durable_export":
+        assert "readback:exporter_evidence_exports" in blockers(receipt, "governance")
+    else:
+        assert "audit:export_evidence_package" in blockers(receipt, "governance")
 
 
 @pytest.mark.parametrize("fault", ["status", "replacement", "finalDecision", "reason", "actor", "approvalId", "auditActor", "auditAction", "auditReason", "auditTarget", "auditCorrelation"])
@@ -4739,6 +8278,8 @@ def simulated_six_journey_inputs() -> tuple[dict[str, Any], dict[str, str], bj.I
         **SIMULATED_SEVEN_ACTORS,
         "sim-marketing-mgr": (["marketing_manager"], []),
         "sim-exec-planner": (["executive"], ["RB-801"]),
+        "sim-auditor": (["auditor"], []),
+        "sim-foreign-auditor": (["auditor"], []),
     }
     users: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
@@ -4765,7 +8306,12 @@ def simulated_six_journey_inputs() -> tuple[dict[str, Any], dict[str, str], bj.I
             "approver": "sim-exec-approver",
             "denied": "sim-pricing-mgr",
         },
-        "governance": {"primary": "sim-ops-mgr", "denied": "sim-expansion-user"},
+        "governance": {
+            "primary": "sim-ops-mgr",
+            "exporter": "sim-auditor",
+            "foreign_exporter": "sim-foreign-auditor",
+            "denied": "sim-expansion-user",
+        },
         "franchise": {"primary": "sim-franchisee-s1", "denied": "sim-ops-mgr"},
         "intake": {"primary": "sim-site-reviewer", "denied": "sim-pricing-mgr"},
     }
@@ -4877,6 +8423,31 @@ def test_simulated_six_journeys_verify_spec_actors_with_supplemental_slot_fixtur
         assert row["requests"]["worker_or_provider_triggers"] == 0
         assert row["requests"]["auth_requests"] == 0
         assert row["requests"]["reads"] == 0
+        if jid == "governance":
+            assert blockers(receipt, jid) == {
+                "preflight:simulated_isolation": "release",
+                "preflight:simulated_tenant": "scope-authorization",
+                "actor:exporter_invitation_provenance": "business-role",
+                "actor:exporter_store_scope": "scope-authorization",
+                "actor:foreign_exporter_invitation_provenance": "business-role",
+                "actor:foreign_exporter_store_scope": "scope-authorization",
+                "preflight:business_invitation": "business-role",
+                "preflight:business_store_scope": "scope-authorization",
+            }
+            checks = {c["name"]: c for c in row["checks"]}
+            inv_map = row["actor"]["invitation_provenance"]
+            assert set(inv_map) == set(spec.actors)
+            for slot in ("primary", "denied"):
+                assert checks[f"actor:{slot}_invitation_provenance"]["ok"] is True
+                assert checks[f"actor:{slot}_store_scope"]["ok"] is True
+                assert inv_map[slot]["status"] == "VERIFIED"
+            for slot in ("exporter", "foreign_exporter"):
+                assert checks[f"actor:{slot}_invitation_provenance"]["ok"] is False
+                assert checks[f"actor:{slot}_store_scope"]["ok"] is False
+                assert "disallowed_business_role" in inv_map[slot]["failures"]
+                assert inv_map[slot]["status"] == "FAILED"
+            assert checks["preflight:business_store_scope"]["ok"] is False
+            continue
         assert blockers(receipt, jid) == {
             "preflight:simulated_isolation": "release",
             "preflight:simulated_tenant": "scope-authorization",
@@ -5241,3 +8812,4335 @@ def test_expansion_enforces_trusted_production_solver_version_with_consistent_ou
         assert "business_journey:expansion" in failing_checks(receipt)
         assert report["full_acceptance"]["status"] == "BLOCKED"
         assert report["release_profile"]["full_product_acceptance_claimed"] is False
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "post_missing_audit_event_id",
+        "post_blank_audit_event_id",
+        "history_missing_audit_event_id",
+        "history_mismatch_audit_event_id",
+        "audit_events_mismatch_event_id_same_corr",
+    ],
+)
+def test_governance_export_enforces_exact_audit_event_id_across_post_history_and_audit(
+    fault: str,
+) -> None:
+    class BadExportAuditIdWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            if (
+                fault == "post_missing_audit_event_id"
+                and method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                resp.payload["package"].pop("auditEventId", None)
+            elif (
+                fault == "post_blank_audit_event_id"
+                and method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                resp.payload["package"]["auditEventId"] = "   "
+            elif (
+                fault == "history_missing_audit_event_id"
+                and method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and resp.status == 200
+            ):
+                for item in resp.payload.get("items", []):
+                    item.pop("auditEventId", None)
+            elif (
+                fault == "history_mismatch_audit_event_id"
+                and method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and resp.status == 200
+            ):
+                for item in resp.payload.get("items", []):
+                    item["auditEventId"] = "evt-other-export-history"
+            elif (
+                fault == "audit_events_mismatch_event_id_same_corr"
+                and method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                ev = next(
+                    e
+                    for e in reversed(self.audit)
+                    if e["event_type"] == "audit.evidence_export.v1"
+                )
+                ev["event_id"] = "evt-other-audit-same-corr"
+            return resp
+
+    web = BadExportAuditIdWeb()
+    receipt, _, _ = run(web, selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (fault, entry["first_failure"])
+    failure_map = blockers(receipt, "governance")
+    if fault in {"post_missing_audit_event_id", "post_blank_audit_event_id"}:
+        assert (
+            "write:export_evidence_package" in failure_map
+            or "write:export_evidence_package:metadata" in failure_map
+            or "write:export_evidence_package:capture:evidence_export_audit_event_id"
+            in failure_map
+        ), failure_map
+    elif fault in {"history_missing_audit_event_id", "history_mismatch_audit_event_id"}:
+        assert "readback:exporter_served_decision" in failure_map, failure_map
+    else:
+        assert "audit:export_evidence_package" in failure_map, failure_map
+
+
+@pytest.mark.parametrize("status", [403, 404, 422, 503, 200])
+def test_cross_tenant_export_probe_routes_through_runner_send(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    recorded_sends: list[dict[str, Any]] = []
+    orig_send = bj.JourneyRunner.send
+
+    def spy_send(
+        self: bj.JourneyRunner,
+        step: bj.Step,
+        *,
+        actor: str | None = None,
+        label: str = "",
+        body_override: Any = None,
+    ) -> tuple[bj.Response, str]:
+        if label == "cross-tenant-export":
+            recorded_sends.append(
+                {
+                    "step": step.name,
+                    "actor": actor,
+                    "label": label,
+                    "body_override": deepcopy(body_override),
+                }
+            )
+        return orig_send(self, step, actor=actor, label=label, body_override=body_override)
+
+    monkeypatch.setattr(bj.JourneyRunner, "send", spy_send)
+
+    class ProbeStatusWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            body = kwargs.get("body") or {}
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and body.get("decisionId") == self.foreign_evidence_source["decision_id"]
+            ):
+                base_resp = super().request(method, path, **kwargs)
+                if status == 200:
+                    return Resp(200, {"export": {"export_id": "leaked"}})
+                return Resp(status, {"detail": f"forced-{status}"}, base_resp.headers)
+            return super().request(method, path, **kwargs)
+
+    web = ProbeStatusWeb()
+    receipt, _, _ = run(web, selection=["governance"])
+    assert len(recorded_sends) == 1
+    sent = recorded_sends[0]
+    assert sent["step"] == "export_evidence_package"
+    assert sent["actor"] == "exporter"
+    body = sent["body_override"]
+    assert body["decisionId"] == web.foreign_evidence_source["decision_id"]
+    assert type(body["expectedDecisionVersion"]) is int
+    assert body["expectedDecisionVersion"] == web.foreign_evidence_source["decision_version"]
+    assert body["dateFrom"] == web.foreign_evidence_source["period_start"]
+    assert body["dateTo"] == web.foreign_evidence_source["period_end"]
+    assert "expectedDocumentSha256" not in body
+
+    entry = receipt["journeys"]["governance"]
+    if status in {403, 404}:
+        assert entry["status"] == "PASSED", entry["first_failure"]
+        assert entry["negative_probes"]["cross_tenant_export_denied"] is True
+    else:
+        assert entry["status"] == "FAILED", (status, entry["first_failure"])
+        assert entry["negative_probes"]["cross_tenant_export_denied"] is False
+        assert "negative:cross_tenant_export_denied" in blockers(receipt, "governance")
+
+
+def test_canonical_governance_journey_passes_with_worker_delivery_and_legacy_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from apps.worker.oday_worker.handlers import build_default_registry
+    from modules.opsboard.audit.application.evidence_export import AuditEvidenceExportService
+    from modules.opsboard.audit.domain.evidence import DecisionCard, EvidenceExportRequest
+    from shared.audit.integrity import canonical_json
+
+    env_parts = _build_offline_canonical_governance_app(
+        tmp_path, monkeypatch, foreign_distinct_period_and_version=True
+    )
+    try:
+        client = env_parts["client"]
+        gov_service = env_parts["gov_service"]
+        engine = env_parts["engine"]
+        queue = env_parts["queue"]
+        evidence_store = env_parts["evidence_store"]
+        audit = env_parts["audit"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        pending_approval = env_parts["pending_approval"]
+        token_for = env_parts["token_for"]
+
+        # 1. Seed formal legacy exports (home + foreign) into the SAME shared store & audit log.
+        legacy_svc = AuditEvidenceExportService(audit_log=audit, evidence_store=evidence_store)
+        now = datetime.now(UTC)
+        for prog_id, tid, sid, corr_id in (
+            ("legacy-shared-home-1", TENANT, account_id("governance.auditor"), "corr-leg-shared-h"),
+            ("legacy-shared-foreign-1", FOREIGN_TENANT, account_id("foreign.auditor"), "corr-leg-shared-f"),
+        ):
+            req = EvidenceExportRequest(
+                program_id=prog_id,
+                purpose=f"Legacy export {prog_id}",
+                requested_by=sid,
+                from_time=now - timedelta(days=2),
+                to_time=now,
+                correlation_ids=(corr_id,),
+                export_scope="decision_cards",
+                data_classification="confidential",
+                sensitive=False,
+                masking_profile="masked",
+                identity_boundary="http-principal:"
+                + canonical_json({"subject_id": sid, "tenant_id": tid}),
+            )
+            card = DecisionCard(
+                decision_id=f"card-{prog_id}",
+                decision_type="program_review",
+                module="opsboard",
+                title="Legacy Decision Card",
+                subject_ref=prog_id,
+                outcome="approved",
+                owner=sid,
+                decided_at=now - timedelta(days=1),
+                rationale="Shared legacy export rationale",
+                input_snapshot_id=f"snap-{prog_id}",
+                subsidy_requirements=("DECISION",),
+                approval_ref=f"apr-{prog_id}",
+            )
+            legacy_svc.export(req, decision_cards=(card,), generated_at=now)
+
+        # 2. Seed pre-existing pending canonical SiteScore exports (home + foreign).
+        def _seed_prior_canonical(actor_name: str, dec_obj: Any, idem_key: str, corr_id: str) -> str:
+            decided_at = dec_obj.history[-1].at
+            resp = client.post(
+                "/api/v1/operator/governance/evidence-package",
+                json={
+                    "dateFrom": (decided_at - timedelta(days=2)).isoformat(),
+                    "dateTo": (decided_at + timedelta(days=2)).isoformat(),
+                    "modules": ["SiteScore"],
+                    "contents": ["Decision Log", "Audit Trail"],
+                    "format": "json",
+                    "decisionId": dec_obj.decision_id,
+                    "expectedDecisionVersion": dec_obj.version,
+                    "reason": f"Prior pending canonical export {idem_key}",
+                },
+                headers={
+                    "authorization": f"Bearer {token_for(actor_name)}",
+                    "idempotency-key": idem_key,
+                    "x-correlation-id": corr_id,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()["export"]["export_id"]
+
+        prior_home_export_id = _seed_prior_canonical(
+            "governance.auditor", decision_obj, "prior-home-export-key", "corr-prior-home-export"
+        )
+        prior_foreign_export_id = _seed_prior_canonical(
+            "foreign.auditor",
+            foreign_decision_obj,
+            "prior-foreign-export-key",
+            "corr-prior-foreign-export",
+        )
+
+        # Real retained-evidence-delivery worker handler from default registry.
+        worker_registry = build_default_registry()
+        delivery_handler = worker_registry.get("retained-evidence-delivery")
+        persistence = SimpleNamespace(
+            engine=engine,
+            job_queue=queue,
+            evidence_store=evidence_store,
+            audit_log=audit,
+        )
+
+        def _deliver_export(tenant_id: str, export_id: str) -> None:
+            job = queue.get_by_idempotency_key(f"retained-evidence:{tenant_id}:{export_id}")
+            assert job is not None, (tenant_id, export_id)
+            delivery_handler(job, persistence)
+
+        delivered_events: list[str] = []
+        prior_delivered = False
+
+        class DeliveringCanonicalGovernanceWeb(BusinessWeb):
+            def __init__(self) -> None:
+                super().__init__()
+                self.governance = gov_service.snapshot()
+
+            def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+                nonlocal prior_delivered
+                bare = urllib.parse.urlsplit(path).path
+                if (
+                    bare.startswith("/api/v1/operator/governance/")
+                    or bare.startswith("/api/v1/audit/evidence/")
+                    or bare == "/api/v1/audit/events"
+                ):
+                    headers = {
+                        str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+                    }
+                    cookie = headers.get("cookie", "")
+                    actor = (
+                        cookie.split("odp_session=sess-", 1)[1]
+                        if "odp_session=sess-" in cookie
+                        else ""
+                    )
+                    # Deliver both pre-existing pending exports BEFORE refusal probe reads.
+                    if (
+                        not prior_delivered
+                        and method == "POST"
+                        and bare == "/api/v1/audit/evidence/export"
+                        and actor == "governance.lead"
+                    ):
+                        _deliver_export(TENANT, prior_home_export_id)
+                        _deliver_export(FOREIGN_TENANT, prior_foreign_export_id)
+                        prior_delivered = True
+                        delivered_events.append("priors")
+                    if actor:
+                        req_headers = {
+                            "authorization": f"Bearer {token_for(actor)}",
+                            "x-correlation-id": headers.get("x-correlation-id", "offline"),
+                        }
+                        if headers.get("x-operator-role"):
+                            req_headers["x-operator-role"] = headers["x-operator-role"]
+                        if headers.get("idempotency-key"):
+                            req_headers["idempotency-key"] = headers["idempotency-key"]
+                        real = client.request(
+                            method,
+                            path,
+                            json=kwargs.get("body") if method == "POST" else None,
+                            headers=req_headers,
+                        )
+                        try:
+                            resp_payload = real.json()
+                        except Exception:
+                            resp_payload = {"detail": real.text}
+                        # Deliver the newly created journey export BETWEEN POST and GET readback.
+                        if (
+                            method == "POST"
+                            and bare == "/api/v1/operator/governance/evidence-package"
+                            and real.status_code == 200
+                            and actor == "governance.auditor"
+                        ):
+                            new_export_id = resp_payload["export"]["export_id"]
+                            assert resp_payload["export"]["delivery_status"] == "pending"
+                            assert resp_payload["export"]["external_acknowledged"] is False
+                            assert resp_payload["export"]["download_ready"] is False
+                            _deliver_export(TENANT, new_export_id)
+                            delivered_events.append(f"new:{new_export_id}")
+                        return Resp(real.status_code, resp_payload)
+                return super().request(method, path, **kwargs)
+
+        decided_at = decision_obj.history[-1].at
+        tz_plus8 = timezone(timedelta(hours=8))
+        from_time = (decided_at - timedelta(days=2)).astimezone(tz_plus8).isoformat()
+        to_time = (decided_at + timedelta(days=2)).astimezone(tz_plus8).isoformat()
+
+        scope = scope_document()
+        entry = scope["journeys"]["governance"]
+        entry["actors"]["exporter"] = "governance.auditor"
+        entry["account_ids"]["exporter"] = account_id("governance.auditor")
+        entry["records"]["approval_id"] = pending_approval["id"]
+        entry["records"]["evidence_decision_id"] = decision_obj.decision_id
+        entry["foreign_records"]["evidence_decision_id"] = foreign_decision_obj.decision_id
+        entry["writes"]["decision"] = {
+            "action": "approve",
+            "body": {"action": "approve", "reason": "Offline scoped approval with worker delivery"},
+        }
+        entry["writes"]["export_evidence_package"] = {
+            "action": "export",
+            "body": {
+                "dateFrom": from_time,
+                "dateTo": to_time,
+                "modules": ["SiteScore"],
+                "contents": ["Decision Log", "Audit Trail"],
+                "format": "json",
+                "decisionId": decision_obj.decision_id,
+                "expectedDecisionVersion": decision_obj.version,
+                "reason": "Offline canonical governance export with worker delivery",
+            },
+        }
+        env = credential_env()
+        exp_prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+        env[f"{exp_prefix}_USERNAME"] = "governance.auditor"
+        env[f"{exp_prefix}_PASSWORD"] = password_for("governance.auditor")
+        web = DeliveringCanonicalGovernanceWeb()
+        receipt, _, _ = run(web=web, scope=scope, environ=env, selection=["governance"])
+        result = receipt["journeys"]["governance"]
+        assert prior_delivered is True
+        assert result["status"] == "PASSED", result["first_failure"]
+        assert result["negative_probes"]["decision_role_export_denied"] is True
+        assert result["negative_probes"]["cross_tenant_export_denied"] is True
+
+        export_id = result["captured"]["evidence_export_id"]
+        assert f"new:{export_id}" in delivered_events
+
+        # Prior rows started pending and finished delivered; new row finished delivered.
+        before_home_row = next(
+            r for r in result["captured"]["exporter_read"]["exports"]
+            if r["export_id"] == prior_home_export_id
+        )
+        after_home_prior_row = next(
+            r for r in result["captured"]["exporter_readback"]["exports"]
+            if r["export_id"] == prior_home_export_id
+        )
+        after_home_new_row = next(
+            r for r in result["captured"]["exporter_readback"]["exports"]
+            if r["export_id"] == export_id
+        )
+        assert before_home_row["delivery_status"] == "pending"
+        assert after_home_prior_row["delivery_status"] == "delivered"
+        assert after_home_prior_row["external_acknowledged"] is True
+        assert after_home_prior_row["download_ready"] is True
+        assert after_home_new_row["delivery_status"] == "delivered"
+        assert after_home_new_row["external_acknowledged"] is True
+        assert after_home_new_row["download_ready"] is True
+
+        after_op_new_row = next(
+            r for r in result["captured"]["exporter_readback"]["operator_packages"]
+            if r["id"] == export_id
+        )
+        assert after_op_new_row["deliveryStatus"] == "delivered"
+        assert after_op_new_row["externalAcknowledged"] is True
+        assert after_op_new_row["downloadReady"] is True
+        assert after_op_new_row["auditEventId"] == result["captured"]["evidence_export_audit_event_id"]
+
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], result) == []
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    "bad_state",
+    [
+        ("delivered", False, False),
+        ("delivered", True, False),
+        ("delivered", False, True),
+        ("pending", True, False),
+        ("pending", False, True),
+        ("pending", True, True),
+    ],
+)
+def test_governance_export_readback_rejects_inconsistent_delivery_states(
+    bad_state: tuple[str, bool, bool],
+) -> None:
+    status_val, ack_val, ready_val = bad_state
+
+    class BadDeliveryStateWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            if (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and resp.status == 200
+            ):
+                for item in resp.payload.get("items", []):
+                    item["deliveryStatus"] = status_val
+                    item["externalAcknowledged"] = ack_val
+                    item["downloadReady"] = ready_val
+            return resp
+
+    receipt, _, _ = run(BadDeliveryStateWeb(), selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (bad_state, entry["first_failure"])
+    assert "readback:exporter_served_decision" in blockers(receipt, "governance")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["revert_delivered_to_pending", "mutate_reason_during_delivery", "inject_new_row_on_refusal"],
+)
+def test_governance_refusal_probe_rejects_illegal_prior_row_updates(mutation: str) -> None:
+    prior_status = "delivered" if mutation == "revert_delivered_to_pending" else "pending"
+    prior = {
+        "_requested_by": account_id("governance.auditor"),
+        "export_id": "evd-prior-delivery-check",
+        "decision_id": "sitescore-decision-prior-check",
+        "reason": "Prior canonical retained export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": prior_status,
+        "external_acknowledged": prior_status == "delivered",
+        "download_ready": prior_status == "delivered",
+    }
+
+    class MutatingPriorWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "POST"
+                and bare == "/api/v1/audit/evidence/export"
+                and resp.status == 403
+            ):
+                if mutation == "revert_delivered_to_pending":
+                    self.evidence_exports[0]["delivery_status"] = "pending"
+                    self.evidence_exports[0]["external_acknowledged"] = False
+                    self.evidence_exports[0]["download_ready"] = False
+                elif mutation == "mutate_reason_during_delivery":
+                    self.evidence_exports[0]["delivery_status"] = "delivered"
+                    self.evidence_exports[0]["external_acknowledged"] = True
+                    self.evidence_exports[0]["download_ready"] = True
+                    self.evidence_exports[0]["reason"] = "tampered reason"
+                elif mutation == "inject_new_row_on_refusal":
+                    extra = deepcopy(self.evidence_exports[0])
+                    extra["export_id"] = "evd-injected-during-refusal"
+                    self.evidence_exports.append(extra)
+            return resp
+
+    web = MutatingPriorWeb()
+    web.evidence_exports = [deepcopy(prior)]
+    receipt, _, _ = run(web, selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (mutation, entry["first_failure"])
+    assert "negative:decision_role_export_denied" in blockers(receipt, "governance")
+
+
+def test_canonical_governance_worker_delivers_between_canonical_and_operator_readbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real worker completes pending -> delivered BETWEEN canonical GET and operator GET."""
+    from datetime import UTC, datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from apps.worker.oday_worker.handlers import build_default_registry
+    from modules.opsboard.audit.application.evidence_export import AuditEvidenceExportService
+    from modules.opsboard.audit.domain.evidence import DecisionCard, EvidenceExportRequest
+    from shared.audit.integrity import canonical_json
+    from shared.audit.persistence import GovernedEvidenceOperation, tombstone_retained_evidence
+
+    env_parts = _build_offline_canonical_governance_app(
+        tmp_path, monkeypatch, foreign_distinct_period_and_version=True
+    )
+    try:
+        client = env_parts["client"]
+        gov_service = env_parts["gov_service"]
+        engine = env_parts["engine"]
+        queue = env_parts["queue"]
+        evidence_store = env_parts["evidence_store"]
+        audit = env_parts["audit"]
+        decision_obj = env_parts["decision"]
+        foreign_decision_obj = env_parts["foreign_decision"]
+        pending_approval = env_parts["pending_approval"]
+        token_for = env_parts["token_for"]
+
+        # Seed formal legacy exports (active home, purged home, active foreign) whose
+        # program_id matches the canonical SiteScore decision_id string.
+        legacy_svc = AuditEvidenceExportService(audit_log=audit, evidence_store=evidence_store)
+        now = datetime.now(UTC)
+        for idx, (tid, sid, corr_id, should_purge) in enumerate(
+            (
+                (TENANT, account_id("governance.auditor"), "corr-leg-seq-h", False),
+                (TENANT, account_id("governance.auditor"), "corr-leg-seq-hp", True),
+                (FOREIGN_TENANT, account_id("foreign.auditor"), "corr-leg-seq-f", False),
+            )
+        ):
+            req = EvidenceExportRequest(
+                program_id=decision_obj.decision_id,
+                purpose=f"Legacy same-id export {idx}",
+                requested_by=sid,
+                from_time=now - timedelta(days=2),
+                to_time=now,
+                correlation_ids=(corr_id,),
+                export_scope="decision_cards",
+                data_classification="confidential",
+                sensitive=False,
+                masking_profile="masked",
+                identity_boundary="http-principal:"
+                + canonical_json({"subject_id": sid, "tenant_id": tid}),
+            )
+            card = DecisionCard(
+                decision_id=f"card-seq-{idx}",
+                decision_type="program_review",
+                module="opsboard",
+                title="Legacy Decision Card",
+                subject_ref=decision_obj.decision_id,
+                outcome="approved",
+                owner=sid,
+                decided_at=now - timedelta(days=1),
+                rationale="Shared legacy export rationale",
+                input_snapshot_id=f"snap-seq-{idx}",
+                subsidy_requirements=("DECISION",),
+                approval_ref=f"apr-seq-{idx}",
+            )
+            bundle = legacy_svc.export(req, decision_cards=(card,), generated_at=now)
+            if should_purge:
+                rec = evidence_store.get(bundle.export_id)
+                assert rec is not None
+                tomb = tombstone_retained_evidence(
+                    rec,
+                    context=GovernedEvidenceOperation(
+                        actor="retention.bot",
+                        role="retention_manager",
+                        reason="expired",
+                        correlation_id=f"corr-purge-{bundle.export_id}",
+                        requested_at=now,
+                    ),
+                )
+                engine.execute(
+                    "UPDATE durable_evidence_bundles SET bundle_json = ?, purged_at = ?, "
+                    "tombstone_hash = ?, governance_log_json = ?, governance_hash = ? "
+                    "WHERE export_id = ?",
+                    (
+                        json.dumps(tomb.bundle),
+                        tomb.purged_at.isoformat(),
+                        tomb.tombstone_hash,
+                        json.dumps(list(tomb.governance_log)),
+                        tomb.governance_hash,
+                        bundle.export_id,
+                    ),
+                )
+
+        worker_registry = build_default_registry()
+        delivery_handler = worker_registry.get("retained-evidence-delivery")
+        persistence = SimpleNamespace(
+            engine=engine,
+            job_queue=queue,
+            evidence_store=evidence_store,
+            audit_log=audit,
+        )
+
+        created_export_id: list[str] = []
+        delivered_between_reads: list[str] = []
+
+        class BetweenReadsDeliveryWeb(BusinessWeb):
+            def __init__(self) -> None:
+                super().__init__()
+                self.governance = gov_service.snapshot()
+
+            def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+                bare = urllib.parse.urlsplit(path).path
+                if (
+                    bare.startswith("/api/v1/operator/governance/")
+                    or bare.startswith("/api/v1/audit/evidence/")
+                    or bare == "/api/v1/audit/events"
+                ):
+                    headers = {
+                        str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+                    }
+                    cookie = headers.get("cookie", "")
+                    actor = (
+                        cookie.split("odp_session=sess-", 1)[1]
+                        if "odp_session=sess-" in cookie
+                        else ""
+                    )
+                    if actor:
+                        req_headers = {
+                            "authorization": f"Bearer {token_for(actor)}",
+                            "x-correlation-id": headers.get("x-correlation-id", "offline"),
+                        }
+                        if headers.get("x-operator-role"):
+                            req_headers["x-operator-role"] = headers["x-operator-role"]
+                        if headers.get("idempotency-key"):
+                            req_headers["idempotency-key"] = headers["idempotency-key"]
+                        real = client.request(
+                            method,
+                            path,
+                            json=kwargs.get("body") if method == "POST" else None,
+                            headers=req_headers,
+                        )
+                        try:
+                            resp_payload = real.json()
+                        except Exception:
+                            resp_payload = {"detail": real.text}
+                        if (
+                            method == "POST"
+                            and bare == "/api/v1/operator/governance/evidence-package"
+                            and real.status_code == 200
+                            and actor == "governance.auditor"
+                        ):
+                            created_export_id.append(resp_payload["export"]["export_id"])
+                        # Immediately AFTER canonical GET readback returns pending, run the
+                        # real delivery worker so the subsequent operator GET returns delivered.
+                        if (
+                            method == "GET"
+                            and bare == "/api/v1/audit/evidence/exports"
+                            and actor == "governance.auditor"
+                            and created_export_id
+                            and not delivered_between_reads
+                        ):
+                            eid = created_export_id[0]
+                            row = next(r for r in resp_payload["exports"] if r["export_id"] == eid)
+                            assert row["delivery_status"] == "pending"
+                            job = queue.get_by_idempotency_key(f"retained-evidence:{TENANT}:{eid}")
+                            assert job is not None
+                            delivery_handler(job, persistence)
+                            delivered_between_reads.append(eid)
+                        return Resp(real.status_code, resp_payload)
+                return super().request(method, path, **kwargs)
+
+        decided_at = decision_obj.history[-1].at
+        tz_plus8 = timezone(timedelta(hours=8))
+        scope = scope_document()
+        entry = scope["journeys"]["governance"]
+        entry["actors"]["exporter"] = "governance.auditor"
+        entry["account_ids"]["exporter"] = account_id("governance.auditor")
+        entry["records"]["approval_id"] = pending_approval["id"]
+        entry["records"]["evidence_decision_id"] = decision_obj.decision_id
+        entry["foreign_records"]["evidence_decision_id"] = foreign_decision_obj.decision_id
+        entry["writes"]["decision"] = {
+            "action": "approve",
+            "body": {"action": "approve", "reason": "Offline approval for sequential delivery test"},
+        }
+        entry["writes"]["export_evidence_package"] = {
+            "action": "export",
+            "body": {
+                "dateFrom": (decided_at - timedelta(days=2)).astimezone(tz_plus8).isoformat(),
+                "dateTo": (decided_at + timedelta(days=2)).astimezone(tz_plus8).isoformat(),
+                "modules": ["SiteScore"],
+                "contents": ["Decision Log", "Audit Trail"],
+                "format": "json",
+                "decisionId": decision_obj.decision_id,
+                "expectedDecisionVersion": decision_obj.version,
+                "reason": "Offline export delivered between canonical and operator GET",
+            },
+        }
+        env = credential_env()
+        exp_prefix = bj.JOURNEYS_BY_ID["governance"].env_prefix("exporter")
+        env[f"{exp_prefix}_USERNAME"] = "governance.auditor"
+        env[f"{exp_prefix}_PASSWORD"] = password_for("governance.auditor")
+        receipt, _, _ = run(
+            web=BetweenReadsDeliveryWeb(), scope=scope, environ=env, selection=["governance"]
+        )
+        result = receipt["journeys"]["governance"]
+        assert result["status"] == "PASSED", result["first_failure"]
+        eid = result["captured"]["evidence_export_id"]
+        assert delivered_between_reads == [eid]
+        canonical_row = next(
+            r for r in result["captured"]["exporter_readback"]["exports"] if r["export_id"] == eid
+        )
+        operator_row = next(
+            r for r in result["captured"]["exporter_readback"]["operator_packages"] if r["id"] == eid
+        )
+        assert canonical_row["delivery_status"] == "pending"
+        assert canonical_row["external_acknowledged"] is False
+        assert canonical_row["download_ready"] is False
+        assert operator_row["deliveryStatus"] == "delivered"
+        assert operator_row["externalAcknowledged"] is True
+        assert operator_row["downloadReady"] is True
+        assert operator_row["auditEventId"] == result["captured"]["evidence_export_audit_event_id"]
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], result) == []
+    finally:
+        env_parts["engine"].close()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_blocker"),
+    [
+        ("new_export_delivered_then_pending", "readback:exporter_served_decision"),
+        ("prior_export_delivered_then_pending_readback", "readback:exporter_served_decision"),
+        ("prior_export_delivered_then_pending_preflight", "read:governance_history"),
+        ("prior_export_delivered_then_pending_refusal", "negative:decision_role_export_denied"),
+        ("codex_h4_delivered_then_h5_pending", "negative:cross_tenant_export_denied"),
+        ("cross_probe_h5_delivered_then_h6_pending", "negative:cross_tenant_export_denied"),
+        ("cross_probe_f2_delivered_then_f3_pending", "negative:cross_tenant_export_denied"),
+        ("cross_probe_f3_delivered_then_f4_pending", "negative:cross_tenant_export_denied"),
+        ("cross_probe_h6_delivered_then_h7_pending", "readback:exporter_evidence_exports"),
+        ("wrong_audit_event_id_on_operator_readback", "readback:exporter_served_decision"),
+    ],
+)
+def test_governance_runner_rejects_sequential_delivery_regressions_and_wrong_audit_id(
+    scenario: str,
+    expected_blocker: str,
+) -> None:
+    prior = {
+        "_requested_by": account_id("governance.auditor"),
+        "export_id": "evd-prior-seq-check",
+        "decision_id": "sitescore-decision-prior-seq",
+        "reason": "Prior canonical retained export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": (
+            "delivered" if scenario == "prior_export_delivered_then_pending_preflight" else "pending"
+        ),
+        "external_acknowledged": scenario == "prior_export_delivered_then_pending_preflight",
+        "download_ready": scenario == "prior_export_delivered_then_pending_preflight",
+    }
+    foreign_prior = {
+        **deepcopy(prior),
+        "_requested_by": account_id("foreign.auditor"),
+        "_tenant_id": FOREIGN_TENANT,
+        "export_id": "evd-foreign-prior-seq-check",
+        "decision_id": "sitescore-decision-foreign-prior-seq",
+        "reason": "Prior foreign canonical retained export",
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+
+    class SequentialRegressionWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._canonical_gets = 0
+            self._operator_gets = 0
+            self._foreign_canonical_gets = 0
+            self._foreign_operator_gets = 0
+            self._created_id: str | None = None
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            cookie = headers.get("cookie", "")
+            is_home_exporter = "odp_session=sess-governance.auditor" in cookie
+            is_foreign_exporter = "odp_session=sess-foreign.auditor" in cookie
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and is_home_exporter
+                and resp.status == 200
+            ):
+                self._created_id = resp.payload["export"]["export_id"]
+                if scenario == "new_export_delivered_then_pending":
+                    target = next(r for r in self.evidence_exports if r["export_id"] == self._created_id)
+                    target["delivery_status"] = "delivered"
+                    target["external_acknowledged"] = True
+                    target["download_ready"] = True
+            elif (
+                method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_home_exporter
+                and resp.status == 200
+            ):
+                self._canonical_gets += 1
+                if (
+                    scenario == "prior_export_delivered_then_pending_refusal"
+                    and self._canonical_gets == 2
+                ) or (
+                    scenario == "cross_probe_h5_delivered_then_h6_pending"
+                    and self._canonical_gets == 3
+                ) or (
+                    scenario == "prior_export_delivered_then_pending_readback"
+                    and self._created_id is not None
+                ):
+                    for row in resp.payload["exports"]:
+                        if row["export_id"] == prior["export_id"]:
+                            row["delivery_status"] = "delivered"
+                            row["external_acknowledged"] = True
+                            row["download_ready"] = True
+            elif (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and is_home_exporter
+                and resp.status == 200
+            ):
+                self._operator_gets += 1
+                if (
+                    scenario == "codex_h4_delivered_then_h5_pending"
+                    and self._operator_gets == 2
+                ) or (
+                    scenario == "cross_probe_h6_delivered_then_h7_pending"
+                    and self._operator_gets == 3
+                ):
+                    for item in resp.payload["items"]:
+                        if item["id"] == prior["export_id"]:
+                            item["deliveryStatus"] = "delivered"
+                            item["externalAcknowledged"] = True
+                            item["downloadReady"] = True
+                elif (
+                    scenario == "prior_export_delivered_then_pending_preflight"
+                    and self._operator_gets == 1
+                ) or (
+                    scenario == "prior_export_delivered_then_pending_refusal"
+                    and self._operator_gets == 2
+                ) or (
+                    scenario == "cross_probe_h5_delivered_then_h6_pending"
+                    and self._operator_gets == 3
+                ):
+                    for item in resp.payload["items"]:
+                        if item["id"] == prior["export_id"]:
+                            item["deliveryStatus"] = "pending"
+                            item["externalAcknowledged"] = False
+                            item["downloadReady"] = False
+                elif self._created_id is not None:
+                    for item in resp.payload["items"]:
+                        if (
+                            scenario == "new_export_delivered_then_pending"
+                            and item["id"] == self._created_id
+                        ):
+                            item["deliveryStatus"] = "pending"
+                            item["externalAcknowledged"] = False
+                            item["downloadReady"] = False
+                        elif (
+                            scenario == "prior_export_delivered_then_pending_readback"
+                            and item["id"] == prior["export_id"]
+                        ):
+                            item["deliveryStatus"] = "pending"
+                            item["externalAcknowledged"] = False
+                            item["downloadReady"] = False
+                        elif (
+                            scenario == "wrong_audit_event_id_on_operator_readback"
+                            and item["id"] == self._created_id
+                        ):
+                            item["auditEventId"] = "evt-wrong-audit-id"
+            elif (
+                method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_foreign_exporter
+                and resp.status == 200
+            ):
+                self._foreign_canonical_gets += 1
+                if (
+                    scenario == "cross_probe_f3_delivered_then_f4_pending"
+                    and self._foreign_canonical_gets == 2
+                ):
+                    for row in resp.payload["exports"]:
+                        if row["export_id"] == foreign_prior["export_id"]:
+                            row["delivery_status"] = "delivered"
+                            row["external_acknowledged"] = True
+                            row["download_ready"] = True
+            elif (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and is_foreign_exporter
+                and resp.status == 200
+            ):
+                self._foreign_operator_gets += 1
+                if (
+                    scenario == "cross_probe_f2_delivered_then_f3_pending"
+                    and self._foreign_operator_gets == 1
+                ):
+                    for item in resp.payload["items"]:
+                        if item["id"] == foreign_prior["export_id"]:
+                            item["deliveryStatus"] = "delivered"
+                            item["externalAcknowledged"] = True
+                            item["downloadReady"] = True
+            return resp
+
+    web = SequentialRegressionWeb()
+    web.evidence_exports = [deepcopy(prior), deepcopy(foreign_prior)]
+    receipt, _, _ = run(web, selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    expected_status = (
+        "BLOCKED" if scenario == "prior_export_delivered_then_pending_preflight" else "FAILED"
+    )
+    assert entry["status"] == expected_status, (scenario, entry["first_failure"])
+    assert expected_blocker in blockers(receipt, "governance"), (
+        scenario,
+        blockers(receipt, "governance"),
+    )
+
+
+def test_governance_runner_and_receipt_accept_mid_probe_delivery_completion_home_and_foreign() -> None:
+    """Valid pending -> delivered completion mid-probe passes runner and full receipt chain."""
+    prior = {
+        "_requested_by": account_id("governance.auditor"),
+        "export_id": "evd-prior-mid-probe-home",
+        "decision_id": "sitescore-decision-prior-mid-home",
+        "reason": "Prior home canonical retained export",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+    foreign_prior = {
+        **deepcopy(prior),
+        "_requested_by": account_id("foreign.auditor"),
+        "_tenant_id": FOREIGN_TENANT,
+        "export_id": "evd-prior-mid-probe-foreign",
+        "decision_id": "sitescore-decision-prior-mid-foreign",
+        "reason": "Prior foreign canonical retained export",
+    }
+
+    class MidProbeDeliveryWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._home_canonical_gets = 0
+            self._foreign_operator_gets = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            cookie = headers.get("cookie", "")
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            is_foreign = "odp_session=sess-foreign.auditor" in cookie
+            resp = super().request(method, path, **kwargs)
+            if (
+                method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_home
+                and resp.status == 200
+            ):
+                self._home_canonical_gets += 1
+                # Complete home prior export delivery between H3 (decision probe canonical)
+                # and H4 (decision probe operator).
+                if self._home_canonical_gets == 2:
+                    self.evidence_exports[0].update(
+                        delivery_status="delivered",
+                        external_acknowledged=True,
+                        download_ready=True,
+                    )
+            elif (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and is_foreign
+                and resp.status == 200
+            ):
+                self._foreign_operator_gets += 1
+                # Complete foreign prior export delivery between F2 (preflight operator)
+                # and F3 (cross-tenant probe canonical).
+                if self._foreign_operator_gets == 1:
+                    self.evidence_exports[1].update(
+                        delivery_status="delivered",
+                        external_acknowledged=True,
+                        download_ready=True,
+                    )
+            return resp
+
+    web = MidProbeDeliveryWeb()
+    web.evidence_exports = [deepcopy(prior), deepcopy(foreign_prior)]
+    receipt, _, _ = run(web, selection=["governance"])
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "PASSED", entry["first_failure"]
+    cap = entry["captured"]
+    assert cap["exporter_read"]["exports"][0]["delivery_status"] == "pending"
+    assert cap["exporter_read"]["operator_packages"][0]["deliveryStatus"] == "pending"
+    assert cap["decision_role_export_denied"]["exporter_exports"][0]["delivery_status"] == "pending"
+    assert (
+        cap["decision_role_export_denied"]["exporter_operator_packages"][0]["deliveryStatus"]
+        == "delivered"
+    )
+    assert cap["cross_tenant_export_denied"]["exporter_exports"][0]["delivery_status"] == "delivered"
+    assert (
+        cap["cross_tenant_export_denied"]["exporter_operator_packages"][0]["deliveryStatus"]
+        == "delivered"
+    )
+    assert cap["foreign_exporter_read"]["exports"][0]["delivery_status"] == "pending"
+    assert cap["foreign_exporter_read"]["operator_packages"][0]["deliveryStatus"] == "pending"
+    assert cap["cross_tenant_export_denied"]["foreign_exports"][0]["delivery_status"] == "delivered"
+    assert (
+        cap["cross_tenant_export_denied"]["foreign_operator_packages"][0]["deliveryStatus"]
+        == "delivered"
+    )
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_blocker", "cap_key", "field", "count_field"),
+    [
+        (
+            "decision_canonical",
+            "negative:decision_role_export_denied",
+            "decision_role_export_denied",
+            "exporter_exports",
+            "exporter_exports_count",
+        ),
+        (
+            "decision_operator",
+            "negative:decision_role_export_denied",
+            "decision_role_export_denied",
+            "exporter_operator_packages",
+            "exporter_operator_packages_count",
+        ),
+        (
+            "cross_home_canonical",
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "exporter_exports",
+            "exporter_exports_count",
+        ),
+        (
+            "cross_home_operator",
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "exporter_operator_packages",
+            "exporter_operator_packages_count",
+        ),
+        (
+            "cross_foreign_canonical",
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "foreign_exports",
+            "foreign_exports_count",
+        ),
+        (
+            "cross_foreign_operator",
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "foreign_operator_packages",
+            "foreign_operator_packages_count",
+        ),
+        (
+            "readback_operator",
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "operator_packages",
+            "operator_packages_count",
+        ),
+        (
+            "readback_foreign_canonical",
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "foreign_exports",
+            "foreign_exports_count",
+        ),
+        (
+            "readback_foreign_operator",
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "foreign_operator_packages",
+            "foreign_operator_packages_count",
+        ),
+    ],
+)
+def test_cli_failure_receipt_omits_unverified_raw_history_rows(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    expected_blocker: str,
+    cap_key: str,
+    field: str,
+    count_field: str,
+) -> None:
+    """Finding 4: CLI failure receipts must never persist unverified cross-tenant/raw rows."""
+    leaked_id = "evd-leaked-secret-row"
+    leaked_reason = "TOP-SECRET-FOREIGN-ROW"
+
+    class LeakWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._home_canonical_gets = 0
+            self._home_operator_gets = 0
+            self._foreign_canonical_gets = 0
+            self._foreign_operator_gets = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            cookie = headers.get("cookie", "")
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            is_foreign = "odp_session=sess-foreign.auditor" in cookie
+            resp = super().request(method, path, **kwargs)
+            if method != "GET" or resp.status != 200:
+                return resp
+
+            inject_canonical = False
+            inject_operator = False
+            wrong_tenant = FOREIGN_TENANT if is_home else TENANT
+
+            if bare == "/api/v1/audit/evidence/exports" and is_home:
+                self._home_canonical_gets += 1
+                if (target == "decision_canonical" and self._home_canonical_gets == 2) or (
+                    target == "cross_home_canonical" and self._home_canonical_gets == 3
+                ):
+                    inject_canonical = True
+            elif bare == "/api/v1/operator/governance/evidence-packages" and is_home:
+                self._home_operator_gets += 1
+                if (
+                    (target == "decision_operator" and self._home_operator_gets == 2)
+                    or (target == "cross_home_operator" and self._home_operator_gets == 3)
+                    or (target == "readback_operator" and self._home_operator_gets == 4)
+                ):
+                    inject_operator = True
+            elif bare == "/api/v1/audit/evidence/exports" and is_foreign:
+                self._foreign_canonical_gets += 1
+                if (target == "cross_foreign_canonical" and self._foreign_canonical_gets == 2) or (
+                    target == "readback_foreign_canonical" and self._foreign_canonical_gets == 3
+                ):
+                    inject_canonical = True
+            elif bare == "/api/v1/operator/governance/evidence-packages" and is_foreign:
+                self._foreign_operator_gets += 1
+                if (target == "cross_foreign_operator" and self._foreign_operator_gets == 2) or (
+                    target == "readback_foreign_operator" and self._foreign_operator_gets == 3
+                ):
+                    inject_operator = True
+
+            if inject_canonical:
+                payload = deepcopy(resp.payload)
+                payload["exports"].append(
+                    {
+                        "export_id": leaked_id,
+                        "decision_id": "dec-leaked-foreign",
+                        "tenant_id": wrong_tenant,
+                        "reason": leaked_reason,
+                        "generated_at": "2026-06-01T09:00:00+00:00",
+                        "period_start": "2026-05-01T00:00:00+00:00",
+                        "period_end": "2026-05-31T23:59:59+00:00",
+                        "classification": "confidential",
+                        "masked": True,
+                        "retain_until": "2031-06-01T09:00:00+00:00",
+                        "legal_hold": False,
+                        "purged_at": None,
+                        "delivery_status": "pending",
+                        "external_acknowledged": False,
+                        "download_ready": False,
+                    }
+                )
+                return Resp(resp.status, payload, resp.headers)
+            if inject_operator:
+                payload = deepcopy(resp.payload)
+                payload["items"].append(
+                    {
+                        "id": leaked_id,
+                        "decisionId": "dec-leaked-foreign",
+                        "tenantId": wrong_tenant,
+                        "reason": leaked_reason,
+                        "range": "2026-05-01T00:00:00+00:00 – 2026-05-31T23:59:59+00:00",
+                        "t": "2026-06-01T09:00:00+00:00",
+                        "retainUntil": "2031-06-01T09:00:00+00:00",
+                        "legalHold": False,
+                        "purgedAt": None,
+                        "deliveryStatus": "pending",
+                        "externalAcknowledged": False,
+                        "downloadReady": False,
+                    }
+                )
+                return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = LeakWeb()
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"failure-{target}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    exit_code = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    assert exit_code == 1
+    raw_text = output.read_text(encoding="utf-8")
+    receipt = json.loads(raw_text)
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (target, entry["first_failure"])
+    assert expected_blocker in blockers(receipt, "governance"), (
+        target,
+        blockers(receipt, "governance"),
+    )
+    assert leaked_id not in raw_text, target
+    assert leaked_reason not in raw_text, target
+    if cap_key == "exporter_readback":
+        _assert_no_unconfirmed_export_saved(entry)
+    else:
+        assert entry["captured"][cap_key][field] is None, target
+        assert entry["captured"][cap_key][count_field] is None, target
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+@pytest.mark.parametrize(
+    "case_name,expected_blocker,captured_absent",
+    [
+        ("preflight_home_canonical_foreign_decision", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_home_operator_foreign_decision_id", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_home_operator_foreign_entity_ref", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_foreign_canonical_home_decision", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_foreign_operator_home_decision_id", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("preflight_foreign_operator_home_entity_ref", "read:governance_history", ("exporter_read", "foreign_exporter_read")),
+        ("readback_canonical_foreign_decision", "readback:exporter_evidence_exports", ("exporter_readback",)),
+        ("readback_canonical_wrong_tenant", "readback:exporter_evidence_exports", ("exporter_readback",)),
+        ("readback_canonical_new_row_forbidden_token", "readback:exporter_evidence_exports", ("exporter_readback",)),
+        ("readback_canonical_new_row_extra_field", "readback:exporter_evidence_exports", ("exporter_readback",)),
+        ("readback_operator_new_row_forbidden_token", "readback:exporter_served_decision", ()),
+        ("readback_operator_new_row_extra_field", "readback:exporter_served_decision", ()),
+    ],
+)
+def test_cli_failure_receipt_preflight_and_readback_isolation_and_unapproved_fields(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    expected_blocker: str,
+    captured_absent: tuple[str, ...],
+) -> None:
+    """Round-14 Findings 1 & 4: CLI failure receipts must never leak unapproved rows or body fragments."""
+    leaked_id = "evd-r14-leaked-row"
+    leaked_reason = "TOP-SECRET-R14-LEAK-REASON"
+    leaked_token = "SECRET-R14-BEARER-TOK"
+    leaked_extra = "UNAPPROVED-R14-EXTRA-VAL"
+    home_dec = "sitescore-decision-7001"
+    foreign_dec = "sitescore-decision-foreign-9001"
+
+    class R14LeakWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._home_canonical_gets = 0
+            self._home_operator_gets = 0
+            self._foreign_canonical_gets = 0
+            self._foreign_operator_gets = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            cookie = headers.get("cookie", "")
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            is_foreign = "odp_session=sess-foreign.auditor" in cookie
+            resp = super().request(method, path, **kwargs)
+            if method != "GET" or resp.status != 200:
+                return resp
+
+            def _canon_row(dec_id: str, *, extra_tenant: str | None = None) -> dict[str, Any]:
+                row: dict[str, Any] = {
+                    "export_id": leaked_id,
+                    "decision_id": dec_id,
+                    "reason": leaked_reason,
+                    "generated_at": "2026-06-01T09:00:00+00:00",
+                    "period_start": "2026-05-01T00:00:00+00:00",
+                    "period_end": "2026-05-31T23:59:59+00:00",
+                    "classification": "confidential",
+                    "masked": True,
+                    "retain_until": "2031-06-01T09:00:00+00:00",
+                    "legal_hold": False,
+                    "purged_at": None,
+                    "delivery_status": "pending",
+                    "external_acknowledged": False,
+                    "download_ready": False,
+                }
+                if extra_tenant is not None:
+                    row["tenant_id"] = extra_tenant
+                return row
+
+            def _op_row(dec_id: str, entity_ref: str) -> dict[str, Any]:
+                return {
+                    "id": leaked_id,
+                    "decisionId": dec_id,
+                    "entityRef": entity_ref,
+                    "reason": leaked_reason,
+                    "range": "2026-05-01T00:00:00+00:00 – 2026-05-31T23:59:59+00:00",
+                    "t": "2026-06-01T09:00:00+00:00",
+                    "retainUntil": "2031-06-01T09:00:00+00:00",
+                    "legalHold": False,
+                    "purgedAt": None,
+                    "deliveryStatus": "pending",
+                    "externalAcknowledged": False,
+                    "downloadReady": False,
+                }
+
+            if bare == "/api/v1/audit/evidence/exports" and is_home:
+                self._home_canonical_gets += 1
+                payload = deepcopy(resp.payload)
+                if case_name == "preflight_home_canonical_foreign_decision" and self._home_canonical_gets == 1:
+                    payload["exports"].append(_canon_row(foreign_dec))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_canonical_foreign_decision" and self._home_canonical_gets == 4:
+                    payload["exports"].append(_canon_row(foreign_dec))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_canonical_wrong_tenant" and self._home_canonical_gets == 4:
+                    payload["exports"].append(_canon_row(home_dec, extra_tenant=FOREIGN_TENANT))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_canonical_new_row_forbidden_token" and self._home_canonical_gets == 4:
+                    payload["exports"][-1]["token"] = leaked_token
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_canonical_new_row_extra_field" and self._home_canonical_gets == 4:
+                    payload["exports"][-1]["internal_dump"] = leaked_extra
+                    return Resp(resp.status, payload, resp.headers)
+            elif bare == "/api/v1/operator/governance/evidence-packages" and is_home:
+                self._home_operator_gets += 1
+                payload = deepcopy(resp.payload)
+                if case_name == "preflight_home_operator_foreign_decision_id" and self._home_operator_gets == 1:
+                    payload["items"].append(_op_row(foreign_dec, "unrelated-ref"))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "preflight_home_operator_foreign_entity_ref" and self._home_operator_gets == 1:
+                    payload["items"].append(_op_row("unrelated-dec", foreign_dec))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_operator_new_row_forbidden_token" and self._home_operator_gets == 4:
+                    payload["items"][-1]["token"] = leaked_token
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "readback_operator_new_row_extra_field" and self._home_operator_gets == 4:
+                    payload["items"][-1]["internal_dump"] = leaked_extra
+                    return Resp(resp.status, payload, resp.headers)
+            elif bare == "/api/v1/audit/evidence/exports" and is_foreign:
+                self._foreign_canonical_gets += 1
+                if case_name == "preflight_foreign_canonical_home_decision" and self._foreign_canonical_gets == 1:
+                    payload = deepcopy(resp.payload)
+                    payload["exports"].append(_canon_row(home_dec))
+                    return Resp(resp.status, payload, resp.headers)
+            elif bare == "/api/v1/operator/governance/evidence-packages" and is_foreign:
+                self._foreign_operator_gets += 1
+                payload = deepcopy(resp.payload)
+                if case_name == "preflight_foreign_operator_home_decision_id" and self._foreign_operator_gets == 1:
+                    payload["items"].append(_op_row(home_dec, "unrelated-ref"))
+                    return Resp(resp.status, payload, resp.headers)
+                if case_name == "preflight_foreign_operator_home_entity_ref" and self._foreign_operator_gets == 1:
+                    payload["items"].append(_op_row("unrelated-dec", home_dec))
+                    return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = R14LeakWeb()
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"r14-failure-{case_name}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    exit_code = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    assert exit_code == 1
+    raw_text = output.read_text(encoding="utf-8")
+    receipt = json.loads(raw_text)
+    entry = receipt["journeys"]["governance"]
+    assert entry["status"] == "FAILED", (case_name, entry["first_failure"])
+    assert expected_blocker in blockers(receipt, "governance"), (
+        case_name,
+        blockers(receipt, "governance"),
+    )
+    for secret in (leaked_id, leaked_reason, leaked_token, leaked_extra):
+        assert secret not in raw_text, (case_name, secret)
+    assert bj._forbidden_keys(receipt) == [], case_name
+    for absent_key in captured_absent:
+        assert absent_key not in entry["captured"], (case_name, absent_key)
+    if case_name.startswith("readback_"):
+        _assert_no_unconfirmed_export_saved(entry)
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+@pytest.mark.parametrize(
+    "case_name,expected_blocker,expect_pass",
+    [
+        ("prior_program_label_object", "read:governance_history", False),
+        ("prior_entity_ref_missing", "read:governance_history", False),
+        ("prior_entity_ref_mismatch", "read:governance_history", False),
+        ("readback_entity_ref_missing", "readback:exporter_served_decision", False),
+        ("readback_entity_ref_mismatch", "readback:exporter_served_decision", False),
+        ("source_decision_version_object", "read:governance_history", False),
+        ("source_decision_version_string", "read:governance_history", False),
+        ("prior_legal_nullables", None, True),
+    ],
+)
+def test_round15_cli_projection_types_entity_ref_and_source_diagnostics(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    expected_blocker: str | None,
+    expect_pass: bool,
+) -> None:
+    """Round-15 Finding 1: validate projection value types, entityRef==decisionId, and fixed diagnostics."""
+    secret_obj_val = "SECRET-R15-OBJ-VALUE"
+    secret_ver_val = "SECRET-R15-RAW-VER"
+    prior_id = "evd-r15-prior-0001"
+    prior_dec = "sitescore-decision-r15-prior"
+
+    class R15ProjWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            if case_name.startswith("prior_"):
+                row: dict[str, Any] = {
+                    "_requested_by": account_id("governance.auditor"),
+                    "_tenant_id": TENANT,
+                    "_audit_event_id": "evt-r15-prior-0001",
+                    "_correlation_id": "corr-r15-prior-0001",
+                    "_bundle_checksum": "a" * 64,
+                    "_record_hash": "b" * 64,
+                    "_source_digest": None if case_name == "prior_legal_nullables" else "c" * 64,
+                    "_artifact_sha256": None if case_name == "prior_legal_nullables" else "d" * 64,
+                    "_program_label": (
+                        {"nested": secret_obj_val}
+                        if case_name == "prior_program_label_object"
+                        else None
+                    ),
+                    "_decision_version": None if case_name == "prior_legal_nullables" else 1,
+                    "export_id": prior_id,
+                    "decision_id": prior_dec,
+                    "reason": "Prior export for R15 type check",
+                    "generated_at": "2026-06-01T09:00:00+00:00",
+                    "period_start": "2026-05-01T00:00:00+00:00",
+                    "period_end": "2026-05-31T23:59:59+00:00",
+                    "classification": "confidential",
+                    "masked": True,
+                    "retain_until": "2031-06-01T09:00:00+00:00",
+                    "legal_hold": False,
+                    "purged_at": None,
+                    "delivery_status": "pending",
+                    "external_acknowledged": False,
+                    "download_ready": False,
+                }
+                self.evidence_exports = [row]
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            bare = urllib.parse.urlsplit(path).path
+            resp = super().request(method, path, **kwargs)
+            if method != "GET" or resp.status != 200:
+                return resp
+            if bare == "/api/v1/operator/governance/evidence-packages":
+                payload = deepcopy(resp.payload)
+                items = payload.get("items")
+                if isinstance(items, list) and items:
+                    if case_name == "prior_entity_ref_missing":
+                        for item in items:
+                            if item.get("id") == prior_id:
+                                item.pop("entityRef", None)
+                        return Resp(resp.status, payload, resp.headers)
+                    if case_name == "prior_entity_ref_mismatch":
+                        for item in items:
+                            if item.get("id") == prior_id:
+                                item["entityRef"] = "sitescore-decision-other-mismatch"
+                        return Resp(resp.status, payload, resp.headers)
+                    if case_name == "readback_entity_ref_missing":
+                        for item in items:
+                            if item.get("id") != prior_id:
+                                item.pop("entityRef", None)
+                        return Resp(resp.status, payload, resp.headers)
+                    if case_name == "readback_entity_ref_mismatch":
+                        for item in items:
+                            if item.get("id") != prior_id:
+                                item["entityRef"] = "sitescore-decision-other-mismatch"
+                        return Resp(resp.status, payload, resp.headers)
+            elif bare == "/api/v1/audit/evidence/sources":
+                if case_name in {"source_decision_version_object", "source_decision_version_string"}:
+                    payload = deepcopy(resp.payload)
+                    for src in payload.get("sources", []):
+                        if src.get("decision_id") == "sitescore-decision-7001":
+                            src["decision_version"] = (
+                                {"secret": secret_ver_val}
+                                if case_name == "source_decision_version_object"
+                                else secret_ver_val
+                            )
+                    return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = R15ProjWeb()
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"r15-proj-{case_name}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    exit_code = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    raw_text = output.read_text(encoding="utf-8")
+    receipt = json.loads(raw_text)
+    entry = receipt["journeys"]["governance"]
+    if expect_pass:
+        assert exit_code == 0, entry["first_failure"]
+        assert entry["status"] == "PASSED"
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+    else:
+        assert exit_code == 1, case_name
+        assert entry["status"] in {"FAILED", "BLOCKED"}, (case_name, entry["status"])
+        assert expected_blocker in blockers(receipt, "governance"), (
+            case_name,
+            blockers(receipt, "governance"),
+        )
+        assert secret_obj_val not in raw_text, case_name
+        assert secret_ver_val not in raw_text, case_name
+        if case_name.startswith("source_"):
+            assert "source decision_version invalid" in raw_text, case_name
+        if case_name.startswith("prior_"):
+            assert "exporter_read" not in entry["captured"], case_name
+        elif case_name.startswith("readback_"):
+            _assert_no_unconfirmed_export_saved(entry)
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+@pytest.mark.parametrize(
+    "shared_ids,expect_pass",
+    [
+        (True, False),
+        (False, True),
+    ],
+)
+def test_round15_cli_cross_tenant_export_id_disjointness(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shared_ids: bool,
+    expect_pass: bool,
+) -> None:
+    """Round-15 Finding 2: two tenants sharing an export_id for unrelated decisions must fail."""
+    home_export_id = "evd-shared-cross-tenant-id"
+    foreign_export_id = home_export_id if shared_ids else "evd-distinct-foreign-id"
+    unrelated_dec = "sitescore-decision-unrelated-shared"
+
+    def _prior(owner: str, tenant_id: str, export_id: str, dec_id: str) -> dict[str, Any]:
+        return {
+            "_requested_by": owner,
+            "_tenant_id": tenant_id,
+            "_audit_event_id": f"evt-{export_id}-{tenant_id[:6]}",
+            "_correlation_id": f"corr-{export_id}-{tenant_id[:6]}",
+            "_source_digest": "c" * 64,
+            "_artifact_sha256": "d" * 64,
+            "_bundle_checksum": "a" * 64,
+            "_record_hash": "b" * 64,
+            "_program_label": None,
+            "_decision_version": 1,
+            "export_id": export_id,
+            "decision_id": dec_id,
+            "reason": "Prior export for disjointness check",
+            "generated_at": "2026-06-01T09:00:00+00:00",
+            "period_start": "2026-05-01T00:00:00+00:00",
+            "period_end": "2026-05-31T23:59:59+00:00",
+            "classification": "confidential",
+            "masked": True,
+            "retain_until": "2031-06-01T09:00:00+00:00",
+            "legal_hold": False,
+            "purged_at": None,
+            "delivery_status": "pending",
+            "external_acknowledged": False,
+            "download_ready": False,
+        }
+
+    web = BusinessWeb()
+    web.evidence_exports = [
+        _prior(account_id("governance.auditor"), TENANT, home_export_id, unrelated_dec),
+        _prior(account_id("foreign.auditor"), FOREIGN_TENANT, foreign_export_id, unrelated_dec),
+    ]
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / "scope.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"r15-disjoint-{shared_ids}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    exit_code = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    raw_text = output.read_text(encoding="utf-8")
+    receipt = json.loads(raw_text)
+    entry = receipt["journeys"]["governance"]
+    if expect_pass:
+        assert exit_code == 0, entry["first_failure"]
+        assert entry["status"] == "PASSED"
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+    else:
+        assert exit_code == 1
+        assert entry["status"] in {"FAILED", "BLOCKED"}, entry["status"]
+        assert blockers(receipt, "governance") == {"read:governance_history": "tenant-isolation"}
+        assert "exporter_read" not in entry["captured"]
+        assert "foreign_exporter_read" not in entry["captured"]
+        assert home_export_id not in raw_text
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+# ---------------------------------------------------------------------------
+# Round-16: Systematic governance export invariant matrix (24 cells)
+#   tenant (home, foreign)
+#   x projection (canonical, operator)
+#   x timepoint (pre_write, post_denial_probes, post_formal_write)
+#   x checker (runner, gate)
+# ---------------------------------------------------------------------------
+
+def _r16_prior_export_row(
+    owner: str,
+    tenant_id: str,
+    export_id: str,
+    dec_id: str,
+    *,
+    nullable_fields: bool = False,
+) -> dict[str, Any]:
+    return {
+        "_requested_by": owner,
+        "_tenant_id": tenant_id,
+        "_audit_event_id": f"evt-{export_id}",
+        "_correlation_id": f"corr-{export_id}",
+        "_source_digest": None if nullable_fields else "c" * 64,
+        "_artifact_sha256": None if nullable_fields else "d" * 64,
+        "_bundle_checksum": "a" * 64,
+        "_record_hash": "b" * 64,
+        "_program_label": None if nullable_fields else "prior-program",
+        "_decision_version": None if nullable_fields else 1,
+        "export_id": export_id,
+        "decision_id": dec_id,
+        "reason": "Prior export baseline",
+        "generated_at": "2026-06-01T09:00:00+00:00",
+        "period_start": "2026-05-01T00:00:00+00:00",
+        "period_end": "2026-05-31T23:59:59+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-06-01T09:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+
+
+def _r16_extra_canonical_row(export_id: str, dec_id: str, reason: str) -> dict[str, Any]:
+    return {
+        "export_id": export_id,
+        "decision_id": dec_id,
+        "reason": reason,
+        "generated_at": "2026-10-08T08:00:00+00:00",
+        "period_start": "2026-10-01T00:00:00+00:00",
+        "period_end": "2026-10-08T00:00:00+00:00",
+        "classification": "confidential",
+        "masked": True,
+        "retain_until": "2031-10-08T08:00:00+00:00",
+        "legal_hold": False,
+        "purged_at": None,
+        "delivery_status": "pending",
+        "external_acknowledged": False,
+        "download_ready": False,
+    }
+
+
+def _r16_extra_operator_row(export_id: str, dec_id: str, owner: str, reason: str) -> dict[str, Any]:
+    return {
+        "id": export_id,
+        "range": "2026-10-01T00:00:00+00:00 – 2026-10-08T00:00:00+00:00",
+        "mod": "SiteScore",
+        "fmt": "json",
+        "t": "2026-10-08T08:00:00+00:00",
+        "by": owner,
+        "module": "SiteScore",
+        "entityRef": dec_id,
+        "decisionId": dec_id,
+        "decisionVersion": 1,
+        "sections": ["decision_log", "audit"],
+        "reason": reason,
+        "programLabel": None,
+        "auditEventId": f"evt-{export_id}",
+        "correlationId": f"corr-{export_id}",
+        "sourceDigest": "c" * 64,
+        "artifactSha256": "d" * 64,
+        "bundleChecksum": "a" * 64,
+        "recordHash": "b" * 64,
+        "classification": "confidential",
+        "retentionPolicy": bj.OPERATOR_EXPORT_RETENTION_CLASS,
+        "retainUntil": "2031-10-08T08:00:00+00:00",
+        "legalHold": False,
+        "purgedAt": None,
+        "deliveryStatus": "pending",
+        "externalAcknowledged": False,
+        "downloadReady": False,
+    }
+
+
+def _r16_seed_priors(web: BusinessWeb) -> None:
+    web.evidence_exports = [
+        _r16_prior_export_row(
+            account_id("governance.auditor"),
+            TENANT,
+            "evd-r16-home-prior",
+            "sitescore-decision-home-prior",
+            nullable_fields=True,
+        ),
+        _r16_prior_export_row(
+            account_id("foreign.auditor"),
+            FOREIGN_TENANT,
+            "evd-r16-foreign-prior",
+            "sitescore-decision-foreign-prior",
+            nullable_fields=True,
+        ),
+    ]
+
+
+def _r16_run_governance(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    web: BusinessWeb,
+    tag: str,
+) -> tuple[int, str, dict[str, Any]]:
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / f"manifest-{tag}.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / f"scope-{tag}.json"
+    scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+    output = tmp_path / f"receipt-{tag}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    rc = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    raw = output.read_text(encoding="utf-8")
+    return rc, raw, json.loads(raw)
+
+
+_R16_SENTINEL = "R16-SECRET-LEAK-TOKEN"
+_R16_HOME_DEC = "sitescore-decision-7001"
+_R16_FOREIGN_DEC = "sitescore-decision-foreign-9001"
+
+# Each entry: (case_id, tenant, projection, timepoint, checker, expected_pass, mutation)
+GOVERNANCE_EXPORT_INVARIANT_CASES: list[tuple[str, str, str, str, str, bool, str]] = []
+for _tenant in ("home", "foreign"):
+    for _proj in ("canonical", "operator"):
+        for _tp in ("pre_write", "post_denial_probes", "post_formal_write"):
+            for _checker in ("runner", "gate"):
+                GOVERNANCE_EXPORT_INVARIANT_CASES.append(
+                    (
+                        f"pass__{_tenant}__{_proj}__{_tp}__{_checker}",
+                        _tenant,
+                        _proj,
+                        _tp,
+                        _checker,
+                        True,
+                        "none",
+                    )
+                )
+
+_R16_COUNTEREXAMPLES = (
+    # pre_write
+    ("home", "canonical", "pre_write", "foreign_decision_leaked"),
+    ("home", "operator", "pre_write", "program_label_object"),
+    ("foreign", "canonical", "pre_write", "home_decision_leaked"),
+    ("foreign", "operator", "pre_write", "program_label_object"),
+    # post_denial_probes
+    ("home", "canonical", "post_denial_probes", "unexpected_new_export"),
+    ("home", "operator", "post_denial_probes", "unexpected_new_export"),
+    ("foreign", "canonical", "post_denial_probes", "unexpected_new_export"),
+    ("foreign", "operator", "post_denial_probes", "unexpected_new_export"),
+    # post_formal_write
+    ("home", "canonical", "post_formal_write", "extra_unapproved_field"),
+    ("home", "operator", "post_formal_write", "bundle_checksum_mismatch"),
+    ("home", "operator", "post_formal_write", "source_digest_missing"),
+    ("home", "operator", "post_formal_write", "source_digest_mismatch"),
+    ("foreign", "canonical", "post_formal_write", "unexpected_new_export_canonical_only"),
+    ("foreign", "operator", "post_formal_write", "unexpected_new_export_operator_only"),
+)
+for _tenant, _proj, _tp, _mut in _R16_COUNTEREXAMPLES:
+    for _checker in ("runner", "gate"):
+        GOVERNANCE_EXPORT_INVARIANT_CASES.append(
+            (
+                f"fail__{_tenant}__{_proj}__{_tp}__{_checker}__{_mut}",
+                _tenant,
+                _proj,
+                _tp,
+                _checker,
+                False,
+                _mut,
+            )
+        )
+
+
+def _r16_mutate_rows(
+    rows: list[dict[str, Any]],
+    *,
+    tenant: str,
+    projection: str,
+    mutation: str,
+    new_export_id: str | None = None,
+) -> list[dict[str, Any]]:
+    mutated = deepcopy(rows)
+    owner = account_id("governance.auditor" if tenant == "home" else "foreign.auditor")
+    wrong_dec = _R16_FOREIGN_DEC if tenant == "home" else _R16_HOME_DEC
+    prior_dec = "sitescore-decision-home-prior" if tenant == "home" else "sitescore-decision-foreign-prior"
+    if mutation in {"foreign_decision_leaked", "home_decision_leaked"}:
+        mutated[0]["decision_id"] = wrong_dec
+        mutated[0]["reason"] = _R16_SENTINEL
+    elif mutation == "program_label_object":
+        mutated[0]["programLabel"] = {"bad": _R16_SENTINEL}
+    elif mutation in {
+        "unexpected_new_export",
+        "unexpected_new_export_canonical_only",
+        "unexpected_new_export_operator_only",
+    }:
+        extra_id = f"evd-r16-extra-{_R16_SENTINEL}"
+        if projection == "canonical":
+            mutated.append(_r16_extra_canonical_row(extra_id, prior_dec, _R16_SENTINEL))
+        else:
+            mutated.append(_r16_extra_operator_row(extra_id, prior_dec, owner, _R16_SENTINEL))
+    elif mutation == "extra_unapproved_field":
+        target = next(r for r in mutated if r.get("export_id") == new_export_id) if new_export_id else mutated[-1]
+        target["internal_unapproved"] = _R16_SENTINEL
+    elif mutation == "bundle_checksum_mismatch":
+        target = next(r for r in mutated if r.get("id") == new_export_id)
+        target["bundleChecksum"] = "f" * 64
+    elif mutation == "source_digest_missing":
+        target = next(r for r in mutated if r.get("id") == new_export_id)
+        target["sourceDigest"] = None
+    elif mutation == "source_digest_mismatch":
+        target = next(r for r in mutated if r.get("id") == new_export_id)
+        target["sourceDigest"] = "e" * 64
+    else:
+        raise AssertionError(f"unknown mutation: {mutation}")
+    return mutated
+
+
+def _r16_gate_container(
+    cap: dict[str, Any], tenant: str, projection: str, timepoint: str
+) -> tuple[dict[str, Any], str, str]:
+    if timepoint == "pre_write":
+        key = "exporter_read" if tenant == "home" else "foreign_exporter_read"
+        return (
+            (cap[key], "exports", "count")
+            if projection == "canonical"
+            else (cap[key], "operator_packages", "operator_packages_count")
+        )
+    if timepoint == "post_denial_probes":
+        c = cap["cross_tenant_export_denied"]
+        if tenant == "home":
+            return (
+                (c, "exporter_exports", "exporter_exports_count")
+                if projection == "canonical"
+                else (c, "exporter_operator_packages", "exporter_operator_packages_count")
+            )
+        return (
+            (c, "foreign_exports", "foreign_exports_count")
+            if projection == "canonical"
+            else (c, "foreign_operator_packages", "foreign_operator_packages_count")
+        )
+    c = cap["exporter_readback"]
+    if tenant == "home":
+        return (
+            (c, "exports", "count")
+            if projection == "canonical"
+            else (c, "operator_packages", "operator_packages_count")
+        )
+    return (
+        (c, "foreign_exports", "foreign_exports_count")
+        if projection == "canonical"
+        else (c, "foreign_operator_packages", "foreign_operator_packages_count")
+    )
+
+
+@pytest.fixture(scope="module")
+def r16_baseline_governance_entry(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Build one clean passing governance receipt entry (with nullable prior rows) for gate matrix tests."""
+    mp = pytest.MonkeyPatch()
+    try:
+        root = tmp_path_factory.mktemp("r16-gate-base")
+        for k, v in credential_env().items():
+            mp.setenv(k, v)
+        web = BusinessWeb()
+        _r16_seed_priors(web)
+        api = RuntimeApi()
+
+        class _FakeGate:
+            @staticmethod
+            def _normalize_origin(url: str, allow_http: bool = False) -> str:
+                return url
+
+            @staticmethod
+            def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+                return web if base == WEB_ORIGIN else api
+
+        mp.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+        mp.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+        manifest_path = root / "manifest.json"
+        manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+        scope_path = root / "scope.json"
+        scope_path.write_text(json.dumps(scope_document()), encoding="utf-8")
+        output = root / "receipt.json"
+        rc = bj.main(
+            [
+                "--journey",
+                "governance",
+                "--release-manifest",
+                str(manifest_path),
+                "--expected-sha",
+                SHA,
+                "--expected-manifest-digest",
+                DIGEST,
+                "--scope",
+                str(scope_path),
+                "--web-url",
+                WEB_ORIGIN,
+                "--api-url",
+                "https://api.invalid",
+                "--output",
+                str(output),
+            ]
+        )
+        receipt = json.loads(output.read_text(encoding="utf-8"))
+        entry = receipt["journeys"]["governance"]
+        assert rc == 0, entry["first_failure"]
+        assert entry["status"] == "PASSED"
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+        return entry
+    finally:
+        mp.undo()
+
+
+def test_governance_export_invariant_table_covers_all_24_cells() -> None:
+    expected_cells = {
+        (t, p, tp, c)
+        for t in ("home", "foreign")
+        for p in ("canonical", "operator")
+        for tp in ("pre_write", "post_denial_probes", "post_formal_write")
+        for c in ("runner", "gate")
+    }
+    assert len(expected_cells) == 24
+    pass_cells = {
+        (t, p, tp, c)
+        for _cid, t, p, tp, c, ok, _mut in GOVERNANCE_EXPORT_INVARIANT_CASES
+        if ok
+    }
+    fail_cells = {
+        (t, p, tp, c)
+        for _cid, t, p, tp, c, ok, _mut in GOVERNANCE_EXPORT_INVARIANT_CASES
+        if not ok
+    }
+    assert pass_cells == expected_cells
+    assert fail_cells == expected_cells
+
+
+@pytest.mark.parametrize(
+    ("case_id", "tenant", "projection", "timepoint", "checker", "expected_pass", "mutation"),
+    GOVERNANCE_EXPORT_INVARIANT_CASES,
+    ids=[row[0] for row in GOVERNANCE_EXPORT_INVARIANT_CASES],
+)
+def test_governance_export_invariant_matrix(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    r16_baseline_governance_entry: dict[str, Any],
+    case_id: str,
+    tenant: str,
+    projection: str,
+    timepoint: str,
+    checker: str,
+    expected_pass: bool,
+    mutation: str,
+) -> None:
+    if checker == "gate":
+        entry = deepcopy(r16_baseline_governance_entry)
+        if not expected_pass:
+            cap = entry["captured"]
+            container, field, count_field = _r16_gate_container(cap, tenant, projection, timepoint)
+            container[field] = _r16_mutate_rows(
+                container[field],
+                tenant=tenant,
+                projection=projection,
+                mutation=mutation,
+                new_export_id=cap.get("evidence_export_id"),
+            )
+            container[count_field] = len(container[field])
+        problems = bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+        if expected_pass:
+            assert problems == [], (case_id, problems)
+        else:
+            assert problems, f"gate accepted invalid case {case_id}"
+        return
+
+    # runner path
+    class _MutatingWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            _r16_seed_priors(self)
+            self._counts: dict[tuple[str, str], int] = {}
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            if expected_pass or method != "GET" or resp.status != 200:
+                return resp
+            bare = urllib.parse.urlsplit(path).path
+            headers = {str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()}
+            cookie = headers.get("cookie", "")
+            req_tenant = (
+                "home"
+                if "odp_session=sess-governance.auditor" in cookie
+                else ("foreign" if "odp_session=sess-foreign.auditor" in cookie else "")
+            )
+            if req_tenant != tenant:
+                return resp
+            req_proj = (
+                "canonical"
+                if bare == "/api/v1/audit/evidence/exports"
+                else ("operator" if bare == "/api/v1/operator/governance/evidence-packages" else "")
+            )
+            if req_proj != projection:
+                return resp
+            key = (req_tenant, req_proj)
+            self._counts[key] = self._counts.get(key, 0) + 1
+            idx = self._counts[key]
+            target_idx = (
+                1
+                if timepoint == "pre_write"
+                else ((3 if tenant == "home" else 2) if timepoint == "post_denial_probes" else (4 if tenant == "home" else 3))
+            )
+            if idx != target_idx:
+                return resp
+            payload = deepcopy(resp.payload)
+            list_key = "exports" if projection == "canonical" else "items"
+            new_eid = self.evidence_exports[-1]["export_id"] if self.evidence_exports else None
+            payload[list_key] = _r16_mutate_rows(
+                payload[list_key],
+                tenant=tenant,
+                projection=projection,
+                mutation=mutation,
+                new_export_id=new_eid,
+            )
+            return Resp(resp.status, payload, resp.headers)
+
+    web = _MutatingWeb()
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, case_id)
+    entry = receipt["journeys"]["governance"]
+    if expected_pass:
+        assert rc == 0, (case_id, entry["first_failure"])
+        assert entry["status"] == "PASSED", case_id
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+    else:
+        assert rc == 1, (case_id, entry["first_failure"])
+        assert entry["status"] == "FAILED", (case_id, entry["status"])
+        assert _R16_SENTINEL not in raw_text, (case_id, "sentinel leaked into failure receipt")
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+def test_governance_runner_and_gate_call_shared_history_evaluator(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both runner and journey_receipt_problems gate must invoke evaluate_governance_export_history."""
+    calls: list[dict[str, Any]] = []
+    real_eval = bj.evaluate_governance_export_history
+
+    def _spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append({"args": args, "kwargs": kwargs})
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(bj, "evaluate_governance_export_history", _spy)
+    web = BusinessWeb()
+    _r16_seed_priors(web)
+    rc, _raw, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, "shared-spy")
+    entry = receipt["journeys"]["governance"]
+    assert rc == 0, entry["first_failure"]
+    runner_calls = len(calls)
+    # 4 preflight + 2 decision_role_denied + 4 cross_tenant_denied + 4 post_formal_write = 14
+    assert runner_calls == 14, runner_calls
+
+    calls.clear()
+    problems = bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+    assert problems == []
+    gate_calls = len(calls)
+    assert gate_calls == 14, gate_calls
+
+
+_R18_SENTINEL = "SENTINEL-RAW-EXPORT-LEAK-R18"
+_R18_ALL_CAPTURE_KEYS = (
+    "evidence_export_id",
+    "evidence_export_audit_event_id",
+    "evidence_export_source_digest",
+    "evidence_export_bundle_checksum",
+    "evidence_export_artifact_sha256",
+    "evidence_export_record_hash",
+)
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "source_digest_non_hex_sentinel",
+        "source_digest_uppercase_hex",
+        "source_digest_non_string",
+        "source_digest_mismatched_hex64",
+        "bundle_checksum_non_hex_sentinel",
+        "bundle_checksum_uppercase_hex",
+        "bundle_checksum_non_string",
+        "export_id_mismatch_sentinel",
+        "export_id_untrimmed",
+        "audit_event_id_untrimmed_sentinel",
+        "record_hash_non_hex_sentinel",
+        "artifact_sha256_non_hex_sentinel",
+        "program_label_mismatch_sentinel",
+        "response_binding_decision_id_sentinel",
+    ],
+)
+def test_round18_export_metadata_validated_before_capture_and_never_leaks_to_receipt(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+) -> None:
+    """Round-17 Finding 1a: malformed POST export fields fail before captured and never leak."""
+
+    class _BadExportPostWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = path.split("?", 1)[0]
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                payload = deepcopy(resp.payload)
+                pkg = payload["package"]
+                exp = payload["export"]
+                if case_id == "source_digest_non_hex_sentinel":
+                    pkg["sourceDigest"] = _R18_SENTINEL
+                elif case_id == "source_digest_uppercase_hex":
+                    pkg["sourceDigest"] = pkg["sourceDigest"].upper()
+                elif case_id == "source_digest_non_string":
+                    pkg["sourceDigest"] = {"bad": _R18_SENTINEL}
+                elif case_id == "source_digest_mismatched_hex64":
+                    pkg["sourceDigest"] = "f" * 64
+                elif case_id == "bundle_checksum_non_hex_sentinel":
+                    pkg["bundleChecksum"] = _R18_SENTINEL
+                elif case_id == "bundle_checksum_uppercase_hex":
+                    pkg["bundleChecksum"] = pkg["bundleChecksum"].upper()
+                elif case_id == "bundle_checksum_non_string":
+                    pkg["bundleChecksum"] = [_R18_SENTINEL]
+                elif case_id == "export_id_mismatch_sentinel":
+                    pkg["id"] = _R18_SENTINEL
+                elif case_id == "export_id_untrimmed":
+                    exp["export_id"] = f" {exp['export_id']} "
+                elif case_id == "audit_event_id_untrimmed_sentinel":
+                    pkg["auditEventId"] = f" {_R18_SENTINEL} "
+                elif case_id == "record_hash_non_hex_sentinel":
+                    exp["record_hash"] = _R18_SENTINEL
+                elif case_id == "artifact_sha256_non_hex_sentinel":
+                    exp["artifact_sha256"] = _R18_SENTINEL
+                elif case_id == "program_label_mismatch_sentinel":
+                    pkg["programLabel"] = _R18_SENTINEL
+                elif case_id == "response_binding_decision_id_sentinel":
+                    pkg["decisionId"] = _R18_SENTINEL
+                return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = _BadExportPostWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, f"r18-meta-{case_id}")
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (case_id, entry["first_failure"])
+    assert entry["status"] == "FAILED", case_id
+    for key in _R18_ALL_CAPTURE_KEYS:
+        assert key not in entry["captured"], (case_id, key, entry["captured"])
+    assert "export_evidence_package" not in entry["write_readbacks"], case_id
+    assert _R18_SENTINEL not in raw_text, (case_id, "sentinel leaked into serialized receipt")
+    assert "write:export_evidence_package:metadata" in blockers(receipt, "governance")
+
+
+@pytest.mark.parametrize(
+    "surface",
+    [
+        "preflight_canonical",
+        "readback_canonical",
+        "post_export_package",
+        "preflight_home_ledger",
+    ],
+)
+def test_round18_unapproved_raw_key_names_never_leak_into_cli_failure_receipt(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+) -> None:
+    """Round-17 Finding 1b: unapproved raw mapping keys never leak via surrogatePaths."""
+    bad_key = "unapproved_secret_col_r18"
+    bad_val = "mock-value-r18"
+
+    class _BadKeyWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._canon_calls = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = path.split("?", 1)[0]
+            cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            if (
+                surface == "preflight_canonical"
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_home
+                and resp.status == 200
+            ):
+                self._canon_calls += 1
+                if self._canon_calls == 1:
+                    payload = deepcopy(resp.payload)
+                    payload["exports"][0][bad_key] = bad_val
+                    return Resp(resp.status, payload, resp.headers)
+            elif (
+                surface == "readback_canonical"
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/exports"
+                and is_home
+                and resp.status == 200
+            ):
+                self._canon_calls += 1
+                if self._canon_calls == 4:
+                    payload = deepcopy(resp.payload)
+                    payload["exports"][-1][bad_key] = bad_val
+                    return Resp(resp.status, payload, resp.headers)
+            elif (
+                surface == "post_export_package"
+                and method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                payload = deepcopy(resp.payload)
+                payload["package"][bad_key] = bad_val
+                return Resp(resp.status, payload, resp.headers)
+            elif (
+                surface == "preflight_home_ledger"
+                and method == "GET"
+                and bare == "/api/v1/audit/evidence/ledger"
+                and is_home
+                and resp.status == 200
+            ):
+                payload = deepcopy(resp.payload)
+                payload["tenant_retained_digest"] = _R18_SENTINEL
+                payload[bad_key] = bad_val
+                return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = _BadKeyWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, f"r18-key-{surface}")
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1 and entry["status"] == "FAILED"
+    assert bad_key not in raw_text, (surface, "unapproved raw key leaked into receipt")
+    assert bad_val not in raw_text, (surface, "mock value leaked into receipt")
+    assert _R18_SENTINEL not in raw_text, (surface, "sentinel leaked into receipt")
+
+
+@pytest.mark.parametrize("target_tenant", ["home", "foreign"])
+def test_round18_existing_operator_history_actor_bound_to_resolved_exporter(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_tenant: str,
+) -> None:
+    """Round-17 Finding 3: stable prior operator history with wrong 'by' fails runner and gate."""
+    wrong_actor = account_id("governance.compliance")
+
+    class _WrongPriorActorWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = path.split("?", 1)[0]
+            cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            is_foreign = "odp_session=sess-foreign.auditor" in cookie
+            if (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and resp.status == 200
+                and ((target_tenant == "home" and is_home) or (target_tenant == "foreign" and is_foreign))
+            ):
+                payload = deepcopy(resp.payload)
+                payload["items"][0]["by"] = wrong_actor
+                return Resp(resp.status, payload, resp.headers)
+            return resp
+
+    web = _WrongPriorActorWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r18-actor-{target_tenant}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (target_tenant, entry["first_failure"])
+    assert "read:governance_history" in blockers(receipt, "governance")
+    assert "operator_row_actor_mismatch" in str(entry["first_failure"]["detail"])
+    assert wrong_actor not in str(entry["first_failure"]["detail"])
+    assert "exporter_read" not in entry["captured"]
+    assert "foreign_exporter_read" not in entry["captured"]
+    assert raw_text
+
+    # Gate also rejects a resealed valid receipt whose stable prior operator row has a wrong 'by'.
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _raw, good_receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, good_web, f"r18-actor-good-{target_tenant}"
+    )
+    assert good_rc == 0
+    tampered = deepcopy(good_receipt["journeys"]["governance"])
+    cap = tampered["captured"]
+    if target_tenant == "home":
+        for container, key in (
+            (cap["exporter_read"], "operator_packages"),
+            (cap["decision_role_export_denied"], "exporter_operator_packages"),
+            (cap["cross_tenant_export_denied"], "exporter_operator_packages"),
+            (cap["exporter_readback"], "operator_packages"),
+        ):
+            container[key][0]["by"] = wrong_actor
+    else:
+        for container, key in (
+            (cap["foreign_exporter_read"], "operator_packages"),
+            (cap["cross_tenant_export_denied"], "foreign_operator_packages"),
+            (cap["exporter_readback"], "foreign_operator_packages"),
+        ):
+            container[key][0]["by"] = wrong_actor
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "both_responses_same_wrong_bundle_checksum",
+        "audit_event_wrong_source_digest",
+        "audit_event_wrong_bundle_checksum",
+        "audit_event_missing_source_digest",
+        "audit_event_missing_bundle_checksum",
+    ],
+)
+def test_round18_audit_event_binds_source_digest_and_bundle_checksum(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tamper: str,
+) -> None:
+    """Round-17 Finding 4: POST and operator GET agreeing on a wrong digest still fails audit check."""
+    wrong_digest = "e" * 64
+
+    class _AuditDigestWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = path.split("?", 1)[0]
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                if tamper == "both_responses_same_wrong_bundle_checksum":
+                    self.evidence_exports[-1]["_bundle_checksum"] = wrong_digest
+                    payload = deepcopy(resp.payload)
+                    payload["package"]["bundleChecksum"] = wrong_digest
+                    return Resp(resp.status, payload, resp.headers)
+                ev = next(
+                    e
+                    for e in reversed(self.audit)
+                    if e["event_type"] == "audit.evidence_export.v1"
+                )
+                if tamper == "audit_event_wrong_source_digest":
+                    ev["metadata"]["source_digest"] = wrong_digest
+                elif tamper == "audit_event_wrong_bundle_checksum":
+                    ev["metadata"]["bundle_checksum"] = wrong_digest
+                elif tamper == "audit_event_missing_source_digest":
+                    ev["metadata"].pop("source_digest", None)
+                elif tamper == "audit_event_missing_bundle_checksum":
+                    ev["metadata"].pop("bundle_checksum", None)
+            return resp
+
+    web = _AuditDigestWeb()
+    _r16_seed_priors(web)
+    rc, _raw, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r18-audit-dig-{tamper}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (tamper, entry["first_failure"])
+    assert entry["status"] == "FAILED", tamper
+    assert "audit:export_evidence_package" in blockers(receipt, "governance")
+
+
+def test_round18_foreign_readback_correlations_must_be_distinct(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-17 Finding 5: post-write foreign readback cannot reuse an earlier correlation."""
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _raw, good_receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, good_web, "r18-corr-distinct"
+    )
+    assert good_rc == 0
+    base_entry = good_receipt["journeys"]["governance"]
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], base_entry) == []
+
+    for field_name, reused_val in (
+        ("foreign_exports_correlation_id", base_entry["captured"]["foreign_exporter_read"]["correlation_id"]),
+        ("foreign_operator_packages_correlation_id", base_entry["captured"]["foreign_exporter_read"]["operator_packages_correlation_id"]),
+        ("operator_packages_correlation_id", base_entry["captured"]["exporter_read"]["operator_packages_correlation_id"]),
+    ):
+        tampered = deepcopy(base_entry)
+        tampered["captured"]["exporter_readback"][field_name] = reused_val
+        problems = bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+        assert "one audit event or correlation stands for two requests" in problems, (
+            field_name,
+            problems,
+        )
+
+
+_R19_SENTINEL = "SENTINEL-RAW-R19-LEAK-VALUE"
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "body_idempotent_replay_true",
+        "body_idempotent_replay_sentinel",
+        "body_replayed_sentinel",
+        "body_created_false",
+        "body_created_sentinel",
+        "nested_export_replayed_true",
+        "nested_export_replayed_sentinel",
+        "header_true",
+        "header_sentinel",
+        "header_false_comma_sentinel",
+    ],
+)
+def test_round19_export_post_replay_uses_fixed_diagnostics_and_never_leaks(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+) -> None:
+    """Round-18 Finding 1: formal export POST replay fails with fixed diagnostics and zero raw leaks."""
+
+    class _ReplayedExportWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            if (
+                method == "POST"
+                and bare == "/api/v1/operator/governance/evidence-package"
+                and resp.status == 200
+            ):
+                payload = deepcopy(resp.payload)
+                headers = dict(resp.headers)
+                if case_id == "body_idempotent_replay_true":
+                    payload["idempotentReplay"] = True
+                elif case_id == "body_idempotent_replay_sentinel":
+                    payload["idempotentReplay"] = _R19_SENTINEL
+                elif case_id == "body_replayed_sentinel":
+                    payload["replayed"] = _R19_SENTINEL
+                elif case_id == "body_created_false":
+                    payload["created"] = False
+                elif case_id == "body_created_sentinel":
+                    payload["created"] = _R19_SENTINEL
+                elif case_id == "nested_export_replayed_true":
+                    payload["export"]["replayed"] = True
+                elif case_id == "nested_export_replayed_sentinel":
+                    payload["export"]["replayed"] = _R19_SENTINEL
+                elif case_id == "header_true":
+                    headers["Idempotency-Replayed"] = "true"
+                elif case_id == "header_sentinel":
+                    headers["Idempotency-Replayed"] = _R19_SENTINEL
+                elif case_id == "header_false_comma_sentinel":
+                    headers["Idempotency-Replayed"] = f"false, {_R19_SENTINEL}"
+                return Resp(resp.status, payload, headers=headers)
+            return resp
+
+    web = _ReplayedExportWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r19-replay-{case_id}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (case_id, entry["first_failure"])
+    assert entry["status"] == "FAILED", case_id
+    assert "write:export_evidence_package" in blockers(receipt, "governance"), case_id
+    for key in _R18_ALL_CAPTURE_KEYS:
+        assert key not in entry["captured"], (case_id, key)
+    assert "export_evidence_package" not in entry["write_readbacks"], case_id
+    assert _R19_SENTINEL not in raw_text, (case_id, "raw replay value leaked into receipt")
+    detail = str(entry["first_failure"]["detail"])
+    assert ":replayed" in detail, (case_id, detail)
+
+
+def _r19_run_governance_with_scope(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    web: BusinessWeb,
+    tag: str,
+    scope_doc: dict[str, Any],
+) -> tuple[int, str, dict[str, Any]]:
+    api = RuntimeApi()
+
+    class _FakeGate:
+        @staticmethod
+        def _normalize_origin(url: str, allow_http: bool = False) -> str:
+            return url
+
+        @staticmethod
+        def UrllibHttpClient(base: str, **_kwargs: Any) -> Any:
+            return web if base == WEB_ORIGIN else api
+
+    monkeypatch.setattr(bj, "_load_gate_module", lambda: _FakeGate())
+    monkeypatch.setattr(bj, "PlaywrightUiDriver", lambda: OfflineUi())
+
+    manifest_path = tmp_path / f"manifest-{tag}.json"
+    manifest_path.write_text(json.dumps(FULL_MANIFEST), encoding="utf-8")
+    scope_path = tmp_path / f"scope-{tag}.json"
+    scope_path.write_text(json.dumps(scope_doc), encoding="utf-8")
+    output = tmp_path / f"receipt-{tag}.json"
+    for key, value in credential_env().items():
+        clean_env.setenv(key, value)
+
+    rc = bj.main(
+        [
+            "--journey",
+            "governance",
+            "--release-manifest",
+            str(manifest_path),
+            "--expected-sha",
+            SHA,
+            "--expected-manifest-digest",
+            DIGEST,
+            "--scope",
+            str(scope_path),
+            "--web-url",
+            WEB_ORIGIN,
+            "--api-url",
+            "https://api.invalid",
+            "--output",
+            str(output),
+        ]
+    )
+    raw_text = output.read_text(encoding="utf-8")
+    return rc, raw_text, json.loads(raw_text)
+
+
+@pytest.mark.parametrize(
+    ("request_label", "get_label", "expect_pass"),
+    [
+        (None, _R19_SENTINEL, False),
+        ("Q4-Board-Pack", None, False),
+        ("Q4-Board-Pack", _R19_SENTINEL, False),
+        ("Q4-Board-Pack", "Q4-Board-Pack", True),
+    ],
+)
+def test_round19_new_operator_history_row_program_label_must_match_request_or_null(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request_label: str | None,
+    get_label: str | None,
+    expect_pass: bool,
+) -> None:
+    """Round-18 Finding 2: new operator history row must match specified programLabel or null."""
+
+    class _ProgramLabelWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._home_op_gets = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+            is_home = "odp_session=sess-governance.auditor" in cookie
+            if (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and is_home
+                and resp.status == 200
+            ):
+                self._home_op_gets += 1
+                if self._home_op_gets == 4:
+                    payload = deepcopy(resp.payload)
+                    payload["items"][-1]["programLabel"] = get_label
+                    return Resp(resp.status, payload, headers=resp.headers)
+            return resp
+
+    scope_doc = scope_document()
+    if request_label is not None:
+        scope_doc["journeys"]["governance"]["writes"]["export_evidence_package"]["body"][
+            "programLabel"
+        ] = request_label
+    web = _ProgramLabelWeb()
+    _r16_seed_priors(web)
+    tag = f"r19-label-{'none' if request_label is None else 'set'}-{'pass' if expect_pass else ('null' if get_label is None else 'bad')}"
+    rc, raw_text, receipt = _r19_run_governance_with_scope(
+        clean_env, tmp_path, monkeypatch, web, tag, scope_doc
+    )
+    entry = receipt["journeys"]["governance"]
+    if expect_pass:
+        assert rc == 0, entry["first_failure"]
+        assert entry["status"] == "PASSED"
+        assert entry["captured"]["exporter_readback"]["operator_packages"][-1]["programLabel"] == "Q4-Board-Pack"
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+        return
+
+    assert rc == 1, entry
+    assert entry["status"] == "FAILED"
+    assert "readback:exporter_served_decision" in blockers(receipt, "governance")
+    _assert_no_unconfirmed_export_saved(entry)
+    assert _R19_SENTINEL not in raw_text
+
+    # Gate also rejects a resealed valid receipt with mismatched/unexpected programLabel.
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _raw, good_receipt = _r19_run_governance_with_scope(
+        clean_env, tmp_path, monkeypatch, good_web, f"{tag}-good", deepcopy(scope_doc)
+    )
+    assert good_rc == 0
+    tampered = deepcopy(good_receipt["journeys"]["governance"])
+    tampered["captured"]["exporter_readback"]["operator_packages"][-1]["programLabel"] = get_label
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+
+
+@pytest.mark.parametrize(
+    ("stage", "target_tenant", "target_idx", "expected_blocker", "cap_key", "corr_key", "count_key", "rows_key"),
+    [
+        ("preflight_home", "home", 1, "read:governance_history", None, None, None, None),
+        ("preflight_foreign", "foreign", 1, "read:governance_history", None, None, None, None),
+        (
+            "decision_refusal_home",
+            "home",
+            2,
+            "negative:decision_role_export_denied",
+            "decision_role_export_denied",
+            "exporter_operator_packages_correlation_id",
+            "exporter_operator_packages_count",
+            "exporter_operator_packages",
+        ),
+        (
+            "cross_refusal_home",
+            "home",
+            3,
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "exporter_operator_packages_correlation_id",
+            "exporter_operator_packages_count",
+            "exporter_operator_packages",
+        ),
+        (
+            "cross_refusal_foreign",
+            "foreign",
+            2,
+            "negative:cross_tenant_export_denied",
+            "cross_tenant_export_denied",
+            "foreign_operator_packages_correlation_id",
+            "foreign_operator_packages_count",
+            "foreign_operator_packages",
+        ),
+        (
+            "readback_home",
+            "home",
+            4,
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "operator_packages_correlation_id",
+            "operator_packages_count",
+            "operator_packages",
+        ),
+        (
+            "readback_foreign",
+            "foreign",
+            3,
+            "readback:exporter_served_decision",
+            "exporter_readback",
+            "foreign_operator_packages_correlation_id",
+            "foreign_operator_packages_count",
+            "foreign_operator_packages",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "stale_corr",
+        "sentinel_corr",
+        "missing_corr",
+        "untrimmed_corr",
+        "wrong_count",
+        "bool_count",
+        "missing_count",
+        "sentinel_count",
+    ],
+)
+def test_round19_operator_history_verifies_response_correlation_and_count(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    target_tenant: str,
+    target_idx: int,
+    expected_blocker: str,
+    cap_key: str | None,
+    corr_key: str | None,
+    count_key: str | None,
+    rows_key: str | None,
+    fault: str,
+) -> None:
+    """Round-18 Finding 3: operator history responses must match request correlation_id and len(items)."""
+
+    class _BadOperatorEnvelopeWeb(BusinessWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self._op_calls: dict[str, int] = {"home": 0, "foreign": 0}
+            self._earlier_corr: str | None = None
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            bare = urllib.parse.urlsplit(path).path
+            headers = {
+                str(k).lower(): str(v) for k, v in dict(kwargs.get("headers") or {}).items()
+            }
+            cookie = headers.get("cookie", "")
+            req_corr = headers.get("x-correlation-id")
+            if method == "GET" and bare == "/api/v1/audit/evidence/exports" and req_corr:
+                if self._earlier_corr is None:
+                    self._earlier_corr = req_corr
+            req_tenant = (
+                "home"
+                if "odp_session=sess-governance.auditor" in cookie
+                else ("foreign" if "odp_session=sess-foreign.auditor" in cookie else "")
+            )
+            if (
+                method == "GET"
+                and bare == "/api/v1/operator/governance/evidence-packages"
+                and resp.status == 200
+                and req_tenant in self._op_calls
+            ):
+                self._op_calls[req_tenant] += 1
+                if req_tenant == target_tenant and self._op_calls[req_tenant] == target_idx:
+                    payload = deepcopy(resp.payload)
+                    if fault == "stale_corr":
+                        payload["correlation_id"] = self._earlier_corr
+                    elif fault == "sentinel_corr":
+                        payload["correlation_id"] = _R19_SENTINEL
+                    elif fault == "missing_corr":
+                        payload.pop("correlation_id", None)
+                    elif fault == "untrimmed_corr":
+                        payload["correlation_id"] = f" {payload['correlation_id']} "
+                    elif fault == "wrong_count":
+                        payload["count"] = len(payload["items"]) + 1
+                    elif fault == "bool_count":
+                        payload["count"] = True
+                    elif fault == "missing_count":
+                        payload.pop("count", None)
+                    elif fault == "sentinel_count":
+                        payload["count"] = _R19_SENTINEL
+                    return Resp(resp.status, payload, headers=resp.headers)
+                if req_corr and self._earlier_corr is None:
+                    self._earlier_corr = req_corr
+            return resp
+
+    web = _BadOperatorEnvelopeWeb()
+    _r16_seed_priors(web)
+    rc, raw_text, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r19-env-{stage}-{fault}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (stage, fault, entry["first_failure"])
+    assert entry["status"] == "FAILED", (stage, fault, entry["first_failure"])
+    assert expected_blocker in blockers(receipt, "governance"), (stage, fault, blockers(receipt, "governance"))
+    assert _R19_SENTINEL not in raw_text, (stage, fault, "sentinel leaked into receipt")
+    if cap_key is None:
+        assert "exporter_read" not in entry["captured"]
+        assert "foreign_exporter_read" not in entry["captured"]
+    elif cap_key == "exporter_readback":
+        _assert_no_unconfirmed_export_saved(entry)
+    else:
+        assert corr_key is not None and count_key is not None and rows_key is not None
+        assert entry["captured"][cap_key][corr_key] is None, (stage, fault)
+        assert entry["captured"][cap_key][count_key] is None, (stage, fault)
+        assert entry["captured"][cap_key][rows_key] is None, (stage, fault)
+
+
+def test_round19_operator_history_positive_records_verified_distinct_correlations_and_counts(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-18 Finding 3 positive control: all 7 operator reads record distinct verified correlations and counts."""
+    web = BusinessWeb()
+    _r16_seed_priors(web)
+    rc, _raw, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, "r19-env-positive"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 0, entry["first_failure"]
+    cap = entry["captured"]
+    pairs = [
+        (cap["exporter_read"], "operator_packages_correlation_id", "operator_packages_count", "operator_packages"),
+        (cap["foreign_exporter_read"], "operator_packages_correlation_id", "operator_packages_count", "operator_packages"),
+        (cap["decision_role_export_denied"], "exporter_operator_packages_correlation_id", "exporter_operator_packages_count", "exporter_operator_packages"),
+        (cap["cross_tenant_export_denied"], "exporter_operator_packages_correlation_id", "exporter_operator_packages_count", "exporter_operator_packages"),
+        (cap["cross_tenant_export_denied"], "foreign_operator_packages_correlation_id", "foreign_operator_packages_count", "foreign_operator_packages"),
+        (cap["exporter_readback"], "operator_packages_correlation_id", "operator_packages_count", "operator_packages"),
+        (cap["exporter_readback"], "foreign_operator_packages_correlation_id", "foreign_operator_packages_count", "foreign_operator_packages"),
+    ]
+    seen_corrs: set[str] = set()
+    for container, corr_key, count_key, rows_key in pairs:
+        corr = container[corr_key]
+        assert isinstance(corr, str) and corr and corr == corr.strip()
+        assert corr not in seen_corrs
+        seen_corrs.add(corr)
+        assert type(container[count_key]) is int
+        assert container[count_key] == len(container[rows_key])
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+
+
+# -- round 20: single formal export field contract ---------------------------------------
+
+_R20_SENTINEL = "SENTINEL-RAW-R20-CONTRACT-LEAK"
+_R20_OPERATOR_HISTORY_PATH = "/api/v1/operator/governance/evidence-packages"
+_R20_CANONICAL_HISTORY_PATH = "/api/v1/audit/evidence/exports"
+_R20_EXPORT_POST_PATH = "/api/v1/operator/governance/evidence-package"
+_R20_TENANT_COOKIES = {
+    "home": "odp_session=sess-governance.auditor",
+    "foreign": "odp_session=sess-foreign.auditor",
+}
+_R20_PRIOR_IDS = {"home": "evd-r16-home-prior", "foreign": "evd-r16-foreign-prior"}
+
+
+class _R20TamperWeb(BusinessWeb):
+    """Rewrite one served field consistently on every matching response (stable history)."""
+
+    def __init__(
+        self,
+        *,
+        path: str,
+        method: str = "GET",
+        tenant: str | None = None,
+        row_id: str | None = None,
+        section: str | None = None,
+        field_name: str,
+        value: Any,
+    ) -> None:
+        super().__init__()
+        self._t_path = path
+        self._t_method = method
+        self._t_cookie = _R20_TENANT_COOKIES[tenant] if tenant else None
+        self._t_row_id = row_id
+        self._t_section = section
+        self._t_field = field_name
+        self._t_value = value
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+        resp = super().request(method, path, **kwargs)
+        if (
+            method != self._t_method
+            or urllib.parse.urlsplit(path).path != self._t_path
+            or resp.status != 200
+        ):
+            return resp
+        cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+        if self._t_cookie is not None and self._t_cookie not in cookie:
+            return resp
+        payload = deepcopy(resp.payload)
+        if self._t_row_id is not None:
+            rows = payload.get("items") if "items" in payload else payload.get("exports")
+            id_key = "id" if "items" in payload else "export_id"
+            for row in rows or []:
+                if row.get(id_key) == self._t_row_id:
+                    row[self._t_field] = deepcopy(self._t_value)
+        else:
+            payload[self._t_section][self._t_field] = deepcopy(self._t_value)
+        return Resp(resp.status, payload, headers=resp.headers)
+
+
+def _r20_tamper_captured_rows(
+    entry: dict[str, Any], *, row_id: str, operator_format: bool, field_name: str, value: Any
+) -> int:
+    """Rewrite every captured copy of one history row inside a receipt entry."""
+    id_key = "id" if operator_format else "export_id"
+    marker = "operator_packages" if operator_format else "exports"
+    touched = 0
+
+    def walk(node: Any) -> None:
+        nonlocal touched
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if (
+                    isinstance(key, str)
+                    and key.endswith(marker)
+                    and isinstance(child, list)
+                ):
+                    for row in child:
+                        if isinstance(row, dict) and row.get(id_key) == row_id:
+                            row[field_name] = deepcopy(value)
+                            touched += 1
+                else:
+                    walk(child)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+
+    walk(entry["captured"])
+    return touched
+
+
+@pytest.mark.parametrize(
+    ("served_version", "authorized_version", "expect_pass"),
+    [
+        (3, 3, True),
+        (3.0, 3, False),
+        (True, 1, False),
+        (1, 1, True),
+    ],
+)
+def test_round20_export_post_decision_version_must_be_strict_integer(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    served_version: Any,
+    authorized_version: int,
+    expect_pass: bool,
+) -> None:
+    """Round-19 Finding 1: POST package.decisionVersion rejects 3.0 and true before saving."""
+    web = _R20TamperWeb(
+        path=_R20_EXPORT_POST_PATH,
+        method="POST",
+        section="package",
+        field_name="decisionVersion",
+        value=served_version,
+    )
+    _r16_seed_priors(web)
+    web.evidence_source["decision_version"] = authorized_version
+    scope_doc = scope_document()
+    scope_doc["journeys"]["governance"]["writes"]["export_evidence_package"]["body"][
+        "expectedDecisionVersion"
+    ] = authorized_version
+    tag = f"r20-post-version-{type(served_version).__name__}-{authorized_version}"
+    rc, _raw, receipt = _r19_run_governance_with_scope(
+        clean_env, tmp_path, monkeypatch, web, tag, scope_doc
+    )
+    entry = receipt["journeys"]["governance"]
+    if expect_pass:
+        assert rc == 0, entry["first_failure"]
+        assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry) == []
+        saved = entry["write_readbacks"]["export_evidence_package"]["package"]
+        assert type(saved["decisionVersion"]) is int
+        assert saved["decisionVersion"] == authorized_version
+        # ``==`` alone would accept each of these against the authorized integer.
+        for forged in (float(authorized_version), True, str(authorized_version), None):
+            tampered = deepcopy(entry)
+            tampered["write_readbacks"]["export_evidence_package"]["package"][
+                "decisionVersion"
+            ] = forged
+            assert bj.journey_receipt_problems(
+                bj.JOURNEYS_BY_ID["governance"], tampered
+            ), forged
+        return
+    assert rc == 1, entry
+    assert entry["status"] == "FAILED"
+    assert "write:export_evidence_package:metadata" in blockers(receipt, "governance")
+    for key in _R18_ALL_CAPTURE_KEYS:
+        assert key not in entry["captured"], key
+    assert "export_evidence_package" not in entry["write_readbacks"]
+
+
+_R20_DIGEST_FIELDS = ("sourceDigest", "artifactSha256", "bundleChecksum", "recordHash")
+
+
+@pytest.mark.parametrize("tenant", ["home", "foreign"])
+@pytest.mark.parametrize("field_name", _R20_DIGEST_FIELDS)
+@pytest.mark.parametrize(
+    "bad_value",
+    [_R20_SENTINEL, "E" * 64, "f" * 63, "g" * 64],
+    ids=["sentinel", "uppercase", "short", "nonhex"],
+)
+def test_round20_stable_operator_history_digest_must_be_lowercase_hex64(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tenant: str,
+    field_name: str,
+    bad_value: str,
+) -> None:
+    """Round-19 Finding 2: stable non-hex digests in either tenant's history fail runner and gate."""
+    web = _R20TamperWeb(
+        path=_R20_OPERATOR_HISTORY_PATH,
+        tenant=tenant,
+        row_id=_R20_PRIOR_IDS[tenant],
+        field_name=field_name,
+        value=bad_value,
+    )
+    _r16_seed_priors(web)
+    tag = f"r20-digest-{tenant}-{field_name}-{len(bad_value)}-{bad_value[:1]}"
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, tag)
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (tenant, field_name, entry["first_failure"])
+    assert entry["status"] == "FAILED"
+    assert "read:governance_history" in blockers(receipt, "governance")
+    assert bad_value not in raw_text, "raw digest value leaked into receipt"
+
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _good_raw, good_receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, good_web, f"{tag}-good"
+    )
+    assert good_rc == 0
+    tampered = deepcopy(good_receipt["journeys"]["governance"])
+    assert _r20_tamper_captured_rows(
+        tampered,
+        row_id=_R20_PRIOR_IDS[tenant],
+        operator_format=True,
+        field_name=field_name,
+        value=bad_value,
+    )
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered)
+
+
+def _r20_counterexample(rule: Any) -> Any:
+    """One single-field contract violation per kind; strings carry the leak sentinel."""
+    return {
+        "hex64": "E" * 64,
+        "positive_int": 3.0,
+        "bool": 0,
+        "instant": _R20_SENTINEL,
+        "instant_range": _R20_SENTINEL,
+        "enum": _R20_SENTINEL,
+        "text_list": [_R20_SENTINEL, 7],
+        "object": [_R20_SENTINEL],
+        "trimmed_id": f" {_R20_SENTINEL} ",
+        "nonempty_text": "   ",
+        "text": {"leak": _R20_SENTINEL},
+        "uuid": _R20_SENTINEL,
+        "uuid4_text": _R20_SENTINEL,
+    }[rule.kind]
+
+
+def _r20_contract_cases(contract: Any) -> list[Any]:
+    cases = []
+    for name, rule in contract.items():
+        cases.append(pytest.param(name, _r20_counterexample(rule), id=f"{name}-{rule.kind}"))
+        if not rule.nullable:
+            cases.append(pytest.param(name, None, id=f"{name}-null"))
+    return cases
+
+
+def _r20_leak_values(value: Any) -> list[str]:
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    if isinstance(value, (list, dict)):
+        return [_R20_SENTINEL] if _R20_SENTINEL in json.dumps(value) else []
+    return []
+
+
+def _r20_assert_history_tamper_rejected(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    path: str,
+    operator_format: bool,
+    field_name: str,
+    value: Any,
+) -> None:
+    web = _R20TamperWeb(
+        path=path, tenant="home", row_id=_R20_PRIOR_IDS["home"], field_name=field_name, value=value
+    )
+    _r16_seed_priors(web)
+    tag = f"r20-{'op' if operator_format else 'canon'}-{field_name}-{type(value).__name__}"
+    rc, raw_text, receipt = _r16_run_governance(clean_env, tmp_path, monkeypatch, web, tag)
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1, (field_name, entry["first_failure"])
+    assert entry["status"] == "FAILED"
+    assert "read:governance_history" in blockers(receipt, "governance"), blockers(
+        receipt, "governance"
+    )
+    for leaked in _r20_leak_values(value):
+        assert leaked not in raw_text, (field_name, "raw history value leaked into receipt")
+
+    good_web = BusinessWeb()
+    _r16_seed_priors(good_web)
+    good_rc, _good_raw, good_receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, good_web, f"{tag}-good"
+    )
+    assert good_rc == 0
+    tampered = deepcopy(good_receipt["journeys"]["governance"])
+    assert _r20_tamper_captured_rows(
+        tampered,
+        row_id=_R20_PRIOR_IDS["home"],
+        operator_format=operator_format,
+        field_name=field_name,
+        value=value,
+    )
+    assert bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], tampered), field_name
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"), _r20_contract_cases(bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT)
+)
+def test_round20_operator_history_contract_single_field_tamper_rejected(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    value: Any,
+) -> None:
+    """Every operator history contract field: one tamper fails the runner and the gate."""
+    _r20_assert_history_tamper_rejected(
+        clean_env,
+        tmp_path,
+        monkeypatch,
+        path=_R20_OPERATOR_HISTORY_PATH,
+        operator_format=True,
+        field_name=field_name,
+        value=value,
+    )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"), _r20_contract_cases(bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT)
+)
+def test_round20_canonical_history_contract_single_field_tamper_rejected(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    value: Any,
+) -> None:
+    """Every canonical history contract field: one tamper fails the runner and the gate."""
+    _r20_assert_history_tamper_rejected(
+        clean_env,
+        tmp_path,
+        monkeypatch,
+        path=_R20_CANONICAL_HISTORY_PATH,
+        operator_format=False,
+        field_name=field_name,
+        value=value,
+    )
+
+
+# -- round 21: one POST contract, checked on both the served and the saved reply -----------
+
+_R21_MISSING = object()
+#: Correctly formatted, but issued by nothing in these runs.
+_R22_OTHER_UUID = uuid4_like("offline-evidence-never-issued")
+#: Canonically spelled UUIDs that ``uuid4()`` cannot return.
+_R23_NOT_UUID4 = {
+    "nil": "00000000-0000-0000-0000-000000000000",
+    "max": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    "v1": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+    "v5": str(uuid5(NAMESPACE_DNS, "offline-evidence-not-uuid4")),
+    "v4_other_variant": "3f2504e0-4f89-41d3-0a0c-0305e82c3301",
+}
+
+
+def _r22_traceable(value: Any) -> bool:
+    """Whether finding ``value`` in a receipt can only mean that this value leaked."""
+    return isinstance(value, str) and len(value) >= 20
+
+
+def _r21_changed(rule: Any, value: Any) -> Any:
+    """Another value the field's own type and format accept (enums: another value of the type)."""
+    from datetime import datetime, timedelta
+
+    def later(raw: str) -> str:
+        return (datetime.fromisoformat(raw) + timedelta(days=1)).isoformat()
+
+    if rule.kind == "enum":
+        if type(value) is bool:
+            return not value
+        return [f"{value[0]}-other"] if isinstance(value, list) else f"{value}-other"
+    if value is None:
+        return {"positive_int": 7, "hex64": "0" * 64, "instant": "2031-01-01T00:00:00+00:00"}.get(
+            rule.kind, _R20_SENTINEL
+        )
+    if rule.kind == "hex64":
+        return "0" * 64
+    if rule.kind == "positive_int":
+        return value + 1
+    if rule.kind == "bool":
+        return not value
+    if rule.kind == "instant":
+        return later(value)
+    if rule.kind == "instant_range":
+        start, end = value.split(" – ")
+        return f"{start} – {later(end)}"
+    if rule.kind == "text_list":
+        return [*value, _R20_SENTINEL]
+    if rule.kind == "object":
+        return {**value, _R20_SENTINEL: _R20_SENTINEL}
+    if rule.kind == "uuid":
+        return account_id("governance.lead")
+    if rule.kind == "uuid4_text":
+        return _R22_OTHER_UUID
+    return _R20_SENTINEL
+
+
+def _r21_apply(target: dict[str, Any], field_name: str, rule: Any, mode: str) -> Any:
+    """Break one field of ``target`` in place; the value it now carries."""
+    if mode == "missing":
+        del target[field_name]
+        return _R21_MISSING
+    if mode == "null":
+        value: Any = None
+    elif mode == "wrong_type":
+        value = _r20_counterexample(rule)
+    else:
+        assert mode == "changed"
+        value = _r21_changed(rule, target.get(field_name))
+        assert not bj._same_json(value, target.get(field_name)), field_name
+        if rule.kind != "enum":
+            assert bj._export_field_value_ok(rule, value), field_name
+    target[field_name] = value
+    return value
+
+
+def _r21_modes(rule: Any) -> list[str]:
+    modes = ["wrong_type", "changed"]
+    if not rule.optional:
+        modes.append("missing")
+    if not rule.nullable:
+        modes.append("null")
+    return modes
+
+
+def _r21_cases(contract: Any) -> list[Any]:
+    return [(name, mode) for name, rule in contract.items() for mode in _r21_modes(rule)]
+
+
+def _r21_section(payload: dict[str, Any], path: str) -> dict[str, Any]:
+    for part in filter(None, path.split(".")):
+        payload = payload[part]
+    return payload
+
+
+def _r21_problems(entry: dict[str, Any]) -> list[str]:
+    return bj.journey_receipt_problems(bj.JOURNEYS_BY_ID["governance"], entry)
+
+
+def _r21_run(web: BusinessWeb) -> tuple[dict[str, Any], str]:
+    _r16_seed_priors(web)
+    receipt, _, _ = run(web, selection=["governance"])
+    return receipt["journeys"]["governance"], json.dumps(receipt)
+
+
+@pytest.fixture(scope="module")
+def r21_good_entry() -> dict[str, Any]:
+    entry, _ = _r21_run(BusinessWeb())
+    assert entry["status"] == "PASSED", entry["first_failure"]
+    assert _r21_problems(entry) == []
+    return entry
+
+
+class _R21ReplyWeb(BusinessWeb):
+    """Apply ``edit`` to every 200 reply of one route (optionally one tenant's)."""
+
+    def __init__(self, method: str, path: str, edit: Any, *, tenant: str | None = None) -> None:
+        super().__init__()
+        self._match = (method, path)
+        self._edit = edit
+        self._cookie = _R20_TENANT_COOKIES[tenant] if tenant else ""
+        self.edited = 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+        resp = super().request(method, path, **kwargs)
+        cookie = str((kwargs.get("headers") or {}).get("cookie", ""))
+        if (
+            (method, urllib.parse.urlsplit(path).path) != self._match
+            or resp.status != 200
+            or self._cookie not in cookie
+        ):
+            return resp
+        payload = deepcopy(resp.payload)
+        if self._edit(payload):
+            self.edited += 1
+        return Resp(resp.status, payload, headers=resp.headers)
+
+
+def test_round21_receipt_keeps_every_post_contract_field_as_served(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    saved = r21_good_entry["write_readbacks"]["export_evidence_package"]
+    for path, contract in bj.GOVERNANCE_EXPORT_POST_CONTRACT.items():
+        required = {name for name, rule in contract.items() if not rule.optional}
+        assert set(_r21_section(saved, path)) == required, path
+
+
+@pytest.mark.parametrize(
+    ("path", "field_name", "mode"),
+    [
+        pytest.param(path, name, mode, id=f"{path or 'response'}.{name}-{mode}")
+        for path, contract in bj.GOVERNANCE_EXPORT_POST_CONTRACT.items()
+        for name, mode in _r21_cases(contract)
+    ],
+)
+def test_round21_post_contract_field_defect_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any], path: str, field_name: str, mode: str
+) -> None:
+    """Every POST contract field: missing, mistyped or changed is refused on both sides."""
+    rule = bj.GOVERNANCE_EXPORT_POST_CONTRACT[path][field_name]
+    carried: list[Any] = []
+
+    def edit(payload: dict[str, Any]) -> bool:
+        carried.append(_r21_apply(_r21_section(payload, path), field_name, rule, mode))
+        return True
+
+    web = _R21ReplyWeb("POST", _R20_EXPORT_POST_PATH, edit)
+    entry, raw = _r21_run(web)
+    assert web.edited == 1
+    assert entry["status"] == "FAILED"
+    failed = {row["check"] for row in entry["blockers"]}
+    expected_checks = (
+        # Only the persisted history can contradict this value, so it is read back first.
+        {"readback:exporter_evidence_exports", "readback:exporter_served_decision"}
+        if mode == "changed" and rule.binding.startswith(bj.EXPORT_BINDING_HISTORY_PREFIX)
+        else {"write:export_evidence_package", "write:export_evidence_package:metadata"}
+    )
+    assert failed & expected_checks, failed
+    _assert_no_unconfirmed_export_saved(entry)
+    assert _R20_SENTINEL not in raw, "refused POST value leaked into the receipt"
+    (value,) = carried
+    if _r22_traceable(value):
+        assert value not in raw, "refused POST value leaked into the receipt"
+    assert _r21_problems(entry)
+
+    # Gate: the same defect in an otherwise passing receipt, with the derived captures
+    # moved along so that the contract, not capture equality, has to refuse it.
+    tampered = deepcopy(r21_good_entry)
+    saved = tampered["write_readbacks"]["export_evidence_package"]
+    value = _r21_apply(_r21_section(saved, path), field_name, rule, mode)
+    capture = {
+        ("package", "id"): "evidence_export_id",
+        ("package", "auditEventId"): "evidence_export_audit_event_id",
+        ("package", "sourceDigest"): "evidence_export_source_digest",
+        ("package", "bundleChecksum"): "evidence_export_bundle_checksum",
+        ("package", "artifactSha256"): "evidence_export_artifact_sha256",
+        ("package", "recordHash"): "evidence_export_record_hash",
+    }.get((path, field_name))
+    if capture is not None and value is not _R21_MISSING:
+        tampered["captured"][capture] = deepcopy(value)
+    assert _r21_problems(tampered)
+
+
+@pytest.mark.parametrize("target", ["evidence", "package", "scope", "export"])
+def test_round21_gate_refuses_absent_or_extended_post_evidence(
+    r21_good_entry: dict[str, Any], target: str
+) -> None:
+    for drop in (True, False):
+        tampered = deepcopy(r21_good_entry)
+        saved = tampered["write_readbacks"]
+        parent, key = {
+            "evidence": (saved, "export_evidence_package"),
+            "package": (saved["export_evidence_package"], "package"),
+            "scope": (saved["export_evidence_package"]["package"], "scope"),
+            "export": (saved["export_evidence_package"], "export"),
+        }[target]
+        if drop:
+            del parent[key]
+        else:
+            parent[key]["unapproved"] = "value"
+        assert _r21_problems(tampered), (target, drop)
+
+
+@pytest.mark.parametrize("capture", _R18_ALL_CAPTURE_KEYS)
+def test_round21_gate_refuses_captures_that_differ_from_post_evidence(
+    r21_good_entry: dict[str, Any], capture: str
+) -> None:
+    for value in ("0" * 64, r21_good_entry["captured"][capture].upper() + "X", None):
+        tampered = deepcopy(r21_good_entry)
+        tampered["captured"][capture] = value
+        assert _r21_problems(tampered), (capture, value)
+
+
+#: The export a run records after the two seeded priors.
+_R21_NEW_EXPORT_ID = export_uuid("export", 3)
+_R21_READBACK_ROWS = [
+    ("home", True, _R21_NEW_EXPORT_ID),
+    ("home", False, _R21_NEW_EXPORT_ID),
+    ("home", True, "evd-r16-home-prior"),
+    ("home", False, "evd-r16-home-prior"),
+    ("foreign", True, "evd-r16-foreign-prior"),
+    ("foreign", False, "evd-r16-foreign-prior"),
+]
+
+
+@pytest.mark.parametrize(
+    ("tenant", "operator_format", "row_id", "field_name", "mode"),
+    [
+        pytest.param(
+            tenant,
+            operator_format,
+            row_id,
+            name,
+            mode,
+            id=f"{tenant}-{'operator' if operator_format else 'canonical'}-{row_id}-{name}-{mode}",
+        )
+        for tenant, operator_format, row_id in _R21_READBACK_ROWS
+        for name, mode in _r21_cases(
+            bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT
+            if operator_format
+            else bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT
+        )
+    ],
+)
+def test_round21_history_readback_field_defect_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any],
+    tenant: str,
+    operator_format: bool,
+    row_id: str,
+    field_name: str,
+    mode: str,
+) -> None:
+    """GET histories after the export, both tenants: same contract, same refusal on both sides."""
+    contract = (
+        bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT
+        if operator_format
+        else bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT
+    )
+    rule = contract[field_name]
+    list_key, id_key = ("items", "id") if operator_format else ("exports", "export_id")
+
+    def edit(payload: dict[str, Any]) -> bool:
+        if not web.evidence_exports or web.evidence_exports[-1]["export_id"] != _R21_NEW_EXPORT_ID:
+            return False  # before the export: history is served unchanged
+        rows = [row for row in payload[list_key] if row[id_key] == row_id]
+        for row in rows:
+            _r21_apply(row, field_name, rule, mode)
+        return bool(rows)
+
+    web = _R21ReplyWeb(
+        "GET",
+        _R20_OPERATOR_HISTORY_PATH if operator_format else _R20_CANONICAL_HISTORY_PATH,
+        edit,
+        tenant=tenant,
+    )
+    entry, raw = _r21_run(web)
+    assert web.edited
+    assert entry["status"] == "FAILED", (field_name, mode)
+    _assert_no_unconfirmed_export_saved(entry)
+    assert _R20_SENTINEL not in raw
+    assert {row["check"] for row in entry["blockers"]} & {
+        "readback:exporter_evidence_exports",
+        "readback:exporter_served_decision",
+    }
+
+    tampered = deepcopy(r21_good_entry)
+    kept = tampered["captured"]["exporter_readback"][
+        ("foreign_" if tenant == "foreign" else "")
+        + ("operator_packages" if operator_format else "exports")
+    ]
+    (row,) = [row for row in kept if row[id_key] == row_id]
+    _r21_apply(row, field_name, rule, mode)
+    assert _r21_problems(tampered), (field_name, mode)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "mode"), _r21_cases(bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT)
+)
+def test_round21_export_audit_field_defect_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any], field_name: str, mode: str
+) -> None:
+    """Canonical audit readback: the export event's metadata is bound on both sides."""
+    rule = bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT[field_name]
+
+    def edit(payload: dict[str, Any]) -> bool:
+        events = [
+            event
+            for event in payload["events"]
+            if event["event_type"] == "audit.evidence_export.v1"
+        ]
+        for event in events:
+            _r21_apply(event["metadata"], field_name, rule, mode)
+        return bool(events)
+
+    web = _R21ReplyWeb("GET", "/api/v1/audit/events", edit)
+    entry, raw = _r21_run(web)
+    assert web.edited
+    assert entry["status"] == "FAILED"
+    assert "audit:export_evidence_package" in {row["check"] for row in entry["blockers"]}
+    _assert_no_unconfirmed_export_saved(entry)
+    assert _R20_SENTINEL not in raw
+
+    tampered = deepcopy(r21_good_entry)
+    (ref,) = [
+        ref for ref in tampered["audit_refs"] if ref["write"] == "export_evidence_package"
+    ]
+    _r21_apply(ref, field_name, rule, mode)
+    assert _r21_problems(tampered)
+
+
+def test_round21_every_export_contract_field_has_an_enforced_binding() -> None:
+    """No contract field may name a binding that nothing resolves or that points nowhere."""
+    package = bj.GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT
+    operator = bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT
+    structural = {bj.EXPORT_BINDING_CONSTANT, bj.EXPORT_BINDING_NESTED, bj.EXPORT_BINDING_DELIVERY}
+    package_bindings = {f"package.{name}" for name in package} | {
+        f"package.scope.{name}" for name in bj.GOVERNANCE_EXPORT_SCOPE_FIELD_CONTRACT
+    }
+    post_bindings = (
+        package_bindings
+        | {f"export.{name}" for name in bj.GOVERNANCE_EXPORT_RESULT_FIELD_CONTRACT}
+        | {
+            f"authorized.{name}"
+            for name in (*bj.CANONICAL_EVIDENCE_EXPORT_FIELDS, "window")
+        }
+        | {
+            "session.account_id",
+            "session.operator_role",
+            "write.correlation_id",
+            "preflight.source_digest",
+            "derived.file",
+            "derived.size",
+        }
+    )
+    row_bindings = package_bindings | {"new_export.legal_hold", "new_export.purged_at"}
+    for path, contract in bj.GOVERNANCE_EXPORT_POST_CONTRACT.items():
+        for name, rule in contract.items():
+            if rule.binding.startswith(bj.EXPORT_BINDING_HISTORY_PREFIX):
+                row_field = rule.binding.removeprefix(bj.EXPORT_BINDING_HISTORY_PREFIX)
+                assert operator[row_field].binding == f"{path}.{name}", (path, name)
+            else:
+                assert rule.binding in post_bindings | structural, (path, name)
+    for contract in (operator, bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT):
+        for name, rule in contract.items():
+            assert rule.binding in row_bindings | structural, name
+    for name, rule in bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT.items():
+        assert rule.binding in package_bindings | structural | {"scope.tenant_id"}, name
+    for contract in (
+        *bj.GOVERNANCE_EXPORT_POST_CONTRACT.values(),
+        operator,
+        bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT,
+        bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT,
+    ):
+        for name, rule in contract.items():
+            assert (rule.binding == bj.EXPORT_BINDING_CONSTANT) <= (rule.kind == "enum"), name
+
+
+def _r20_formal_projection_inputs(*, metadata: bool, purged: bool) -> tuple[Any, Any]:
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    generated = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    bundle = (
+        {
+            "selection": {
+                "selector": {"sections": ["decision_log", "audit"], "expected_decision_version": 3},
+                "program_label": "Q4-Board-Pack",
+            },
+            "source_digest": "c" * 64,
+            "artifact_sha256": "d" * 64,
+        }
+        if metadata
+        else None
+    )
+    record = SimpleNamespace(
+        export_id=export_uuid("export", 20),
+        period_start=generated - timedelta(days=7),
+        period_end=generated,
+        generated_at=generated,
+        requested_by=account_id("governance.auditor"),
+        program_id="sitescore-decision-r20",
+        purpose="Quarterly audit",
+        audit_event_id=export_uuid("audit", 20),
+        correlation_id="corr-r20-formal",
+        bundle_checksum="a" * 64,
+        record_hash="b" * 64,
+        data_classification="confidential",
+        retention_class=bj.OPERATOR_EXPORT_RETENTION_CLASS,
+        retain_until=generated + timedelta(days=5 * 365),
+        legal_hold=False,
+        purged_at=generated + timedelta(days=1) if purged else None,
+        bundle=bundle,
+        export_scope="decision_log,audit",
+    )
+    return record, SimpleNamespace(metadata={})
+
+
+def _r20_assert_contract_matches_projection(
+    rows: list[dict[str, Any]], contract: Any, label: str
+) -> None:
+    for row in rows:
+        assert set(row) == set(contract), (label, sorted(set(row) ^ set(contract)))
+        assert bj.export_field_contract_violations(row, contract, label=label, exact_keys=True) == ()
+    nulls = {name for row in rows for name, value in row.items() if value is None}
+    nullable = {name for name, rule in contract.items() if rule.nullable}
+    assert nulls == nullable, (label, sorted(nulls ^ nullable))
+    assert all(rule.kind in bj.EXPORT_FIELD_KINDS and rule.source for rule in contract.values())
+
+
+def test_round20_export_field_contract_covers_every_formal_projection_field() -> None:
+    """Completeness: an unregistered or wrongly nullable formal projection field fails."""
+    from modules.opsboard.application.governance import (
+        _canonical_evidence_history_row,
+        _canonical_export_package_record,
+    )
+    from modules.opsboard.audit.application.evidence_general_read import (
+        GeneralSiteScoreRetainedReader,
+    )
+
+    pending = {"delivery_status": "pending", "external_acknowledged": False, "download_ready": False}
+    delivered = {"delivery_status": "delivered", "external_acknowledged": True, "download_ready": False}
+    history_rows = []
+    package_rows = []
+    canonical_rows = []
+    for metadata, purged in ((True, False), (False, True)):
+        record, event = _r20_formal_projection_inputs(metadata=metadata, purged=purged)
+        summary = delivered if purged else pending
+        history_rows.append(_canonical_evidence_history_row(record, event, summary))
+        canonical_rows.append(
+            GeneralSiteScoreRetainedReader._summary(
+                record,
+                {"status": summary["delivery_status"], "receipt": {"id": "r"} if purged else None},
+            )
+        )
+        if not purged:
+            package_rows.append(
+                _canonical_export_package_record(
+                    record,
+                    event,
+                    {
+                        "artifact_bytes": 512,
+                        "artifact_sha256": "d" * 64,
+                        "artifact_media_type": "application/json",
+                        **pending,
+                        "receipt_id": export_uuid("receipt", 20),
+                    },
+                    role="auditor",
+                )
+            )
+    no_meta_record, event = _r20_formal_projection_inputs(metadata=False, purged=False)
+    package_rows.append(
+        _canonical_export_package_record(
+            no_meta_record,
+            event,
+            {
+                "artifact_bytes": 512,
+                "artifact_sha256": "d" * 64,
+                "artifact_media_type": "application/json",
+                **pending,
+                "receipt_id": export_uuid("receipt", 20),
+            },
+            role="auditor",
+        )
+    )
+    _r20_assert_contract_matches_projection(
+        history_rows, bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT, "operator_history"
+    )
+    _r20_assert_contract_matches_projection(
+        canonical_rows, bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT, "canonical_history"
+    )
+    _r20_assert_contract_matches_projection(
+        package_rows, bj.GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT, "package"
+    )
+
+
+# -- round 22: nothing unconfirmed is kept, and every POST field has an outside anchor ------
+
+#: Fields whose only binding is each other (or a value derived from one of them): no history,
+#: audit event, authorization or preflight serves them, so their strict format is the whole
+#: check. A field may join this list only with a format that admits no free text.
+_R22_FORMAT_ONLY_FIELDS = {
+    "package.receiptId": "uuid4_text",
+    "export.receipt_id": "uuid4_text",
+    "package.artifactBytes": "positive_int",
+    "export.artifact_bytes": "positive_int",
+    "package.size": "nonempty_text",  # exactly f"{export.artifact_bytes} B"
+}
+_R22_DERIVED = {"derived.file": "export.export_id", "derived.size": "export.artifact_bytes"}
+#: An authorization may leave this condition out; the reply's own other copy then stands in, so
+#: it neither anchors a field nor breaks up a mutual pair.
+_R23_OPTIONAL_BINDINGS = {"authorized.expected_document_sha256": "package.artifactSha256"}
+_R22_OUTSIDE_PREFIXES = ("authorized.", "session.", "write.", "preflight.")
+
+
+def _r22_post_rules() -> dict[str, Any]:
+    """The POST contract as it applies when the authorization names no optional condition."""
+    return {
+        f"{path or 'response'}.{name}": replace(
+            rule, binding=_R23_OPTIONAL_BINDINGS.get(rule.binding, rule.binding)
+        )
+        for path, contract in bj.GOVERNANCE_EXPORT_POST_CONTRACT.items()
+        for name, rule in contract.items()
+    }
+
+
+def _r22_unanchored(rules: dict[str, Any]) -> set[str]:
+    """POST fields that no value from outside the reply can contradict."""
+    confirmed = {
+        rule.binding
+        for contract in (
+            bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT,
+            bj.CANONICAL_EXPORT_HISTORY_FIELD_CONTRACT,
+            bj.GOVERNANCE_EXPORT_AUDIT_FIELD_CONTRACT,
+        )
+        for rule in contract.values()
+    }
+    anchored = {
+        name
+        for name, rule in rules.items()
+        if name in confirmed
+        or rule.binding in {bj.EXPORT_BINDING_CONSTANT, bj.EXPORT_BINDING_NESTED}
+        or rule.binding.startswith(_R22_OUTSIDE_PREFIXES)
+    }
+    while True:
+        reached = {
+            name
+            for name, rule in rules.items()
+            if _R22_DERIVED.get(rule.binding, rule.binding) in anchored
+        }
+        if reached <= anchored:
+            return set(rules) - anchored
+        anchored |= reached
+
+
+def test_round22_every_post_field_is_anchored_outside_the_reply_or_strictly_typed() -> None:
+    rules = _r22_post_rules()
+    assert {name: rules[name].kind for name in _r22_unanchored(rules)} == _R22_FORMAT_ONLY_FIELDS
+    # A history binding counts only because that history row binds the same field back.
+    for name, rule in rules.items():
+        if rule.binding.startswith(bj.EXPORT_BINDING_HISTORY_PREFIX):
+            row_field = rule.binding.removeprefix(bj.EXPORT_BINDING_HISTORY_PREFIX)
+            assert bj.OPERATOR_EXPORT_HISTORY_FIELD_CONTRACT[row_field].binding == name
+    # Free-form identifiers issued by the export itself are refused by format alone.
+    for name in (
+        "package.id",
+        "package.auditEventId",
+        "package.receiptId",
+        "export.export_id",
+        "export.receipt_id",
+    ):
+        assert rules[name].kind == "uuid4_text", name
+
+
+@pytest.mark.parametrize("binding", ["history.unserved", "export.unserved", "package.unserved"])
+def test_round22_completeness_check_reports_a_new_unanchored_field(binding: str) -> None:
+    rules = _r22_post_rules()
+    rules["package.unregistered"] = bj._export_field("text", "new projection", binding=binding)
+    assert "package.unregistered" in _r22_unanchored(rules)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _R22_OTHER_UUID.upper(),
+        _R22_OTHER_UUID.replace("-", ""),
+        f"{{{_R22_OTHER_UUID}}}",
+        f"urn:uuid:{_R22_OTHER_UUID}",
+        f" {_R22_OTHER_UUID}",
+        _R20_SENTINEL,
+        "",
+        UUID(_R22_OTHER_UUID),
+        7,
+        *_R23_NOT_UUID4.values(),
+    ],
+)
+def test_round22_strict_uuid_kind_accepts_only_the_issued_spelling(value: Any) -> None:
+    rule = bj.GOVERNANCE_EXPORT_PACKAGE_FIELD_CONTRACT["receiptId"]
+    assert bj._export_field_value_ok(rule, _R22_OTHER_UUID)
+    assert not bj._export_field_value_ok(rule, value)
+
+
+def test_round22_same_free_text_in_both_receipt_ids_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    """Nothing else serves the command receipt id, so equality of the two copies proves nothing."""
+
+    def edit(payload: dict[str, Any]) -> bool:
+        payload["package"]["receiptId"] = _R20_SENTINEL
+        payload["export"]["receipt_id"] = _R20_SENTINEL
+        return True
+
+    entry, raw = _r21_run(_R21ReplyWeb("POST", _R20_EXPORT_POST_PATH, edit))
+    assert entry["status"] == "FAILED"
+    assert "write:export_evidence_package:metadata" in {row["check"] for row in entry["blockers"]}
+    assert _R20_SENTINEL not in raw
+    _assert_no_unconfirmed_export_saved(entry)
+
+    tampered = deepcopy(r21_good_entry)
+    assert edit(tampered["write_readbacks"]["export_evidence_package"])
+    assert _r21_problems(tampered)
+
+
+def _r22_mutual_pairs() -> list[tuple[str, str]]:
+    rules = _r22_post_rules()
+    return sorted(
+        (name, rule.binding)
+        for name, rule in rules.items()
+        if name < rule.binding and rule.binding in rules and rules[rule.binding].binding == name
+    )
+
+
+def test_round22_mutual_pairs_come_from_the_contract() -> None:
+    assert _r22_mutual_pairs() == [
+        ("export.artifact_bytes", "package.artifactBytes"),
+        ("export.artifact_sha256", "package.artifactSha256"),
+        ("export.export_id", "package.id"),
+        ("export.receipt_id", "package.receiptId"),
+        ("export.record_hash", "package.recordHash"),
+    ]
+
+
+def _r22_pair_cases() -> list[Any]:
+    cases = []
+    for pair in _r22_mutual_pairs():
+        cases.append(pytest.param(pair, "wrong_type", id=f"{pair[1]}-wrong_type"))
+        if pair[1] not in _R22_FORMAT_ONLY_FIELDS:
+            # Well formed on both sides: only the histories or the audit event can refuse it.
+            cases.append(pytest.param(pair, "changed", id=f"{pair[1]}-changed"))
+    return cases
+
+
+def _r22_replace_pair(reply: dict[str, Any], pair: tuple[str, str], mode: str) -> Any:
+    """Move both sides, and whatever is derived from them, to the same other value."""
+    rules = _r22_post_rules()
+    value: Any = None
+    for name in pair:
+        path, field_name = name.rsplit(".", 1)
+        value = _r21_apply(_r21_section(reply, path), field_name, rules[name], mode)
+    if "package.id" in pair:
+        reply["package"]["file"] = f"{value}.json"
+    if "package.artifactBytes" in pair:
+        reply["package"]["size"] = f"{value} B"
+    return value
+
+
+@pytest.mark.parametrize(("pair", "mode"), _r22_pair_cases())
+def test_round22_replacing_both_sides_of_a_pair_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any], pair: tuple[str, str], mode: str
+) -> None:
+    carried: list[Any] = []
+
+    def edit(payload: dict[str, Any]) -> bool:
+        carried.append(_r22_replace_pair(payload, pair, mode))
+        return True
+
+    web = _R21ReplyWeb("POST", _R20_EXPORT_POST_PATH, edit)
+    entry, raw = _r21_run(web)
+    assert web.edited == 1
+    assert entry["status"] == "FAILED"
+    failed = {row["check"] for row in entry["blockers"]}
+    assert failed & (
+        {"write:export_evidence_package:metadata"}
+        if mode == "wrong_type"
+        else {"readback:exporter_evidence_exports", "readback:exporter_served_decision"}
+    ), failed
+    _assert_no_unconfirmed_export_saved(entry)
+    if _r22_traceable(carried[0]):
+        assert carried[0] not in raw
+    assert _r21_problems(entry)
+
+    tampered = deepcopy(r21_good_entry)
+    saved = tampered["write_readbacks"]["export_evidence_package"]
+    _r22_replace_pair(saved, pair, mode)
+    captures = {
+        "evidence_export_id": saved["package"]["id"],
+        "evidence_export_artifact_sha256": saved["package"]["artifactSha256"],
+        "evidence_export_record_hash": saved["package"]["recordHash"],
+    }
+    tampered["captured"].update(deepcopy(captures))
+    assert _r21_problems(tampered)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("auditEventId", _R20_SENTINEL),
+        ("auditEventId", _R22_OTHER_UUID),
+        ("generatedAt", "2029-03-04T05:06:07+00:00"),
+        ("retainUntil", "2039-03-04T05:06:07+00:00"),
+        ("bundleChecksum", "ab" * 32),
+    ],
+)
+def test_round22_value_only_history_can_refute_never_reaches_the_receipt(
+    clean_env: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    value: str,
+) -> None:
+    web = _R20TamperWeb(
+        path=_R20_EXPORT_POST_PATH,
+        method="POST",
+        section="package",
+        field_name=field_name,
+        value=value,
+    )
+    _r16_seed_priors(web)
+    rc, raw, receipt = _r16_run_governance(
+        clean_env, tmp_path, monkeypatch, web, f"r22-{field_name}-{value[:4]}"
+    )
+    entry = receipt["journeys"]["governance"]
+    assert rc == 1
+    assert entry["status"] == "FAILED"
+    assert value not in raw
+    assert value not in json.dumps([entry["blockers"], entry["checks"], entry["first_failure"]])
+    _assert_no_unconfirmed_export_saved(entry)
+    assert entry["correlation_ids"]["export_evidence_package"]
+
+
+def test_round22_audit_refusal_after_matching_histories_keeps_nothing_of_the_export() -> None:
+    """Reply and both histories agree on an audit id that the audit log contradicts."""
+
+    class _OtherAuditIdWeb(BusinessWeb):
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            if urllib.parse.urlsplit(path).path == "/api/v1/audit/events":
+                payload = deepcopy(resp.payload)
+                for event in payload.get("events", []):
+                    if event["event_type"] == "audit.evidence_export.v1":
+                        event["event_id"] = _R22_OTHER_UUID
+                        event["event_type"] = _R20_SENTINEL
+                        event["actor"] = ""
+                return Resp(resp.status, payload, headers=resp.headers)
+            return resp
+
+    web = _OtherAuditIdWeb()
+    entry, raw = _r21_run(web)
+    assert entry["status"] == "FAILED"
+    assert {row["check"] for row in entry["blockers"]} == {"audit:export_evidence_package"}
+    _assert_no_unconfirmed_export_saved(entry)
+    new_row = web.evidence_exports[-1]
+    for unconfirmed in (
+        _R20_SENTINEL,
+        _R22_OTHER_UUID,
+        new_row["export_id"],
+        new_row["_audit_event_id"],
+        new_row["_record_hash"],
+        new_row["_bundle_checksum"],
+        export_uuid("receipt", 3),
+    ):
+        assert unconfirmed not in raw, unconfirmed
+
+
+def test_round22_confirmed_export_is_committed_once_and_whole(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    captured = r21_good_entry["captured"]
+    package = r21_good_entry["write_readbacks"]["export_evidence_package"]["package"]
+    assert set(EXPORT_CAPTURE_KEYS) <= set(captured)
+    assert captured["evidence_export_id"] == package["id"] == _R21_NEW_EXPORT_ID
+    assert captured["exporter_readback"]["export_id"] == package["id"]
+    (ref,) = [
+        ref for ref in r21_good_entry["audit_refs"] if ref["write"] == "export_evidence_package"
+    ]
+    assert ref["event_id"] == package["auditEventId"] == export_uuid("audit", 3)
+
+
+# -- round 23: distinct audit ids before saving, issued UUIDv4 ids, authorized digest -------
+
+
+class _R23ReusedAuthorizationWeb(BusinessWeb):
+    """The export's allow decision is served under the id of another request's event."""
+
+    def __init__(self, reused_id: str) -> None:
+        super().__init__()
+        self.reused_id = reused_id
+        self.renamed = 0
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+        resp = super().request(method, path, **kwargs)
+        if urllib.parse.urlsplit(path).path != "/api/v1/audit/events" or resp.status != 200:
+            return resp
+        payload = deepcopy(resp.payload)
+        events = payload.get("events", [])
+        if any(event["event_type"] == "audit.evidence_export.v1" for event in events):
+            for event in events:
+                if event["event_type"] == "security.authorization":
+                    event["event_id"] = self.reused_id
+                    self.renamed += 1
+        return Resp(resp.status, payload, headers=resp.headers)
+
+
+def _r23_event_ids(entry: dict[str, Any]) -> dict[str, str]:
+    """Event ids of other requests in a passing run; the double numbers them repeatably."""
+    (decision,) = [ref for ref in entry["audit_refs"] if ref["write"] == "decision"]
+    return {
+        "exporter_readback": entry["captured"]["exporter_readback"]["served_decision"]["event_id"],
+        "exporter_grant": entry["actor"]["verified_grants"]["exporter"]["event_id"],
+        "decision_write": decision["authorization_event_id"],
+    }
+
+
+@pytest.mark.parametrize("other", ["exporter_readback", "exporter_grant", "decision_write"])
+def test_round23_reused_authorization_event_id_keeps_nothing_of_the_export(
+    r21_good_entry: dict[str, Any], other: str
+) -> None:
+    """Reply, histories and export event all match, but one event id proves two requests."""
+    reused = _r23_event_ids(r21_good_entry)[other]
+    web = _R23ReusedAuthorizationWeb(reused)
+    entry, raw = _r21_run(web)
+    assert web.renamed
+    assert reused in {event["event_id"] for event in web.audit}
+    assert entry["status"] == "FAILED"
+    assert {row["check"] for row in entry["blockers"]} == {"audit:distinct_requests"}
+    _assert_no_unconfirmed_export_saved(entry)
+    assert [ref["write"] for ref in entry["audit_refs"]] == ["decision"]
+    assert entry["correlation_ids"]["export_evidence_package"]
+    new_row = web.evidence_exports[-1]
+    for unconfirmed in (
+        new_row["export_id"],
+        new_row["_audit_event_id"],
+        new_row["_record_hash"],
+        new_row["_bundle_checksum"],
+        new_row["_artifact_sha256"],
+        export_uuid("receipt", 3),
+    ):
+        assert unconfirmed not in raw, unconfirmed
+    assert _r21_problems(entry)
+
+    tampered = deepcopy(r21_good_entry)
+    for ref in tampered["audit_refs"]:
+        if ref["write"] == "export_evidence_package":
+            ref["authorization_event_id"] = reused
+    assert _r21_problems(tampered)
+
+
+def test_round23_ids_of_an_unsaved_export_cannot_prove_a_later_journey(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    """The withheld readback is not in the receipt, but its event id is still spent."""
+    reused = _r23_event_ids(r21_good_entry)["exporter_readback"]
+
+    class _ReusedLaterWeb(_R23ReusedAuthorizationWeb):
+        reused_later = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Resp:
+            resp = super().request(method, path, **kwargs)
+            if urllib.parse.urlsplit(path).path != "/api/v1/audit/events" or resp.status != 200:
+                return resp
+            events = resp.payload.get("events", [])
+            franchise_write = any(
+                event["event_type"] != "security.authorization"
+                and event["actor"] == account_id("franchisee.owner")
+                for event in events
+            )
+            for event in events if franchise_write else []:
+                if event["event_type"] == "security.authorization":
+                    event["event_id"] = self.reused_id
+                    self.reused_later += 1
+            return resp
+
+    web = _ReusedLaterWeb(reused)
+    _r16_seed_priors(web)
+    receipt, _, _ = run(web, selection=["governance", "franchise"])
+    assert web.renamed and web.reused_later
+    governance, franchise = (receipt["journeys"][name] for name in ("governance", "franchise"))
+    for entry in (governance, franchise):
+        assert entry["status"] == "FAILED"
+        assert {row["check"] for row in entry["blockers"]} == {"audit:distinct_requests"}
+    _assert_no_unconfirmed_export_saved(governance)
+
+
+@pytest.mark.parametrize("value", _R23_NOT_UUID4.values(), ids=_R23_NOT_UUID4)
+def test_round23_same_non_uuid4_in_both_receipt_ids_fails_runner_and_gate(
+    r21_good_entry: dict[str, Any], value: str
+) -> None:
+    """The command receipt is only ever ``str(uuid4())``; no other source can refute the pair."""
+
+    def edit(payload: dict[str, Any]) -> bool:
+        payload["package"]["receiptId"] = value
+        payload["export"]["receipt_id"] = value
+        return True
+
+    web = _R21ReplyWeb("POST", _R20_EXPORT_POST_PATH, edit)
+    entry, raw = _r21_run(web)
+    assert web.edited == 1
+    assert entry["status"] == "FAILED"
+    assert {row["check"] for row in entry["blockers"]} == {"write:export_evidence_package:metadata"}
+    assert value not in raw
+    _assert_no_unconfirmed_export_saved(entry)
+
+    tampered = deepcopy(r21_good_entry)
+    assert edit(tampered["write_readbacks"]["export_evidence_package"])
+    assert _r21_problems(tampered)
+
+
+def _r23_run_with_digest(web: BusinessWeb, digest: str | None) -> tuple[dict[str, Any], str]:
+    _r16_seed_priors(web)
+    scope = scope_document()
+    body = scope["journeys"]["governance"]["writes"]["export_evidence_package"]["body"]
+    if digest is not None:
+        body["expectedDocumentSha256"] = digest
+    receipt, _, _ = run(web, scope=scope, selection=["governance"])
+    return receipt["journeys"]["governance"], json.dumps(receipt)
+
+
+def test_round23_authorized_document_digest_is_kept_and_compared(
+    r21_good_entry: dict[str, Any],
+) -> None:
+    served = r21_good_entry["captured"]["evidence_export_artifact_sha256"]
+    assert (
+        "expected_document_sha256"
+        not in r21_good_entry["scope"]["authorized_outcomes"]["governance_export"]
+    )
+
+    entry, _ = _r23_run_with_digest(BusinessWeb(), served)
+    assert entry["status"] == "PASSED", entry["first_failure"]
+    outcome = entry["scope"]["authorized_outcomes"]["governance_export"]
+    assert outcome["expected_document_sha256"] == served
+    assert _r21_problems(entry) == []
+
+    # Reply, captures, both histories and the audit ref still agree with each other.
+    for other in ("0" * 64, served.upper(), "", None, 7):
+        tampered = deepcopy(entry)
+        tampered["scope"]["authorized_outcomes"]["governance_export"][
+            "expected_document_sha256"
+        ] = other
+        assert _r21_problems(tampered), other
+
+
+def test_round23_persisted_evidence_of_another_document_fails_the_authorized_digest() -> None:
+    """A mutually consistent reply, history and audit event of a document nobody authorized."""
+    authorized = "e" * 64
+    web = BusinessWeb()
+    entry, raw = _r23_run_with_digest(web, authorized)
+    new_row = web.evidence_exports[-1]
+    assert new_row["_artifact_sha256"] != authorized
+    assert entry["status"] == "FAILED"
+    assert {row["check"] for row in entry["blockers"]} == {"write:export_evidence_package:metadata"}
+    assert (
+        entry["scope"]["authorized_outcomes"]["governance_export"]["expected_document_sha256"]
+        == authorized
+    )
+    assert new_row["_artifact_sha256"] not in raw
+    _assert_no_unconfirmed_export_saved(entry)
+    assert _r21_problems(entry)

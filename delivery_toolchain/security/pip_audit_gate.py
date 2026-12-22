@@ -17,6 +17,11 @@ This gate wraps `pip-audit` to ensure:
 * Every reported vulnerability causes gate failure with exit 1 (VULNERABLE);
   pip-audit's JSON format has no normalized severity, so there is no safe
   high-only equivalent for this gate;
+* The only exception is a finding listed in ``ACCEPTED_RISKS``: a dated risk
+  acceptance the owner decided and that is transcribed in a decision record.
+  It applies only to the exact package, version and advisory ID, only until
+  its Asia/Taipei expiry date, and only when it is the sole finding. A pass
+  that relies on it names the advisory and the expiry date in its verdict;
 * Clean audit reports pass with exit 0 (OK);
 * Transport/database failures never pass: without advisory data the gate stays closed.
 """
@@ -27,10 +32,12 @@ import argparse
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -82,6 +89,91 @@ DEFAULT_INSTALLATION_PATH = get_default_installation_path()
 REPORT = "report"
 UNAVAILABLE = "unavailable"
 
+# Taiwan has observed no daylight saving time since 1979, so a fixed offset
+# gives the Asia/Taipei calendar date without depending on host tzdata.
+TAIPEI = timezone(timedelta(hours=8), "Asia/Taipei")
+
+
+def normalize_package_name(name: str) -> str:
+    """PEP 503 normalization, so ``LightGBM`` and ``lightgbm`` are one package."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+@dataclass(frozen=True)
+class VulnerabilityFinding:
+    """One advisory pip-audit reported against one installed package version."""
+
+    package: str
+    version: str
+    vuln_id: str
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def label(self) -> str:
+        return f"{self.package} {self.version} ({self.vuln_id})".strip()
+
+    def __str__(self) -> str:
+        return self.label
+
+
+@dataclass(frozen=True)
+class AcceptedRisk:
+    """A risk acceptance the owner decided, transcribed in ``decision_record``.
+
+    ``expires_on`` is the last Asia/Taipei calendar date on which the
+    acceptance applies. From the next day the finding blocks again; extending
+    it takes a new owner decision, not an edit by whoever is running the gate.
+    """
+
+    package: str
+    version: str
+    vulnerability_ids: frozenset[str]
+    expires_on: date
+    decision_record: str
+
+    def covers(self, finding: VulnerabilityFinding) -> bool:
+        """True when package, exact version and advisory ID all match."""
+        if normalize_package_name(finding.package) != normalize_package_name(self.package):
+            return False
+        if finding.version != self.version:
+            return False
+        accepted_ids = {vid.upper() for vid in self.vulnerability_ids}
+        return any(vid.upper() in accepted_ids for vid in (finding.vuln_id, *finding.aliases))
+
+    def is_active(self, today: date) -> bool:
+        return today <= self.expires_on
+
+
+# The single place a reported vulnerability may be let through. Each entry is
+# an owner decision with an expiry date; there is no flag, environment variable
+# or file that adds to it.
+ACCEPTED_RISKS: tuple[AcceptedRisk, ...] = (
+    AcceptedRisk(
+        package="lightgbm",
+        version="4.7.0",
+        vulnerability_ids=frozenset({"CVE-2026-92786", "GHSA-fhjh-xqqj-cjf5"}),
+        expires_on=date(2027, 1, 5),
+        decision_record=(
+            "docs/evidence/human-decisions/ODP-HUMAN-DECISION-RECORDS-001/"
+            "2026-12-22-lightgbm-cve-2026-92786-risk-acceptance.md"
+        ),
+    ),
+    AcceptedRisk(
+        package="pillow",
+        version="13.0.0",
+        vulnerability_ids=frozenset({"CVE-2026-137940", "GHSA-rr9w-vmjp-9cg9"}),
+        expires_on=date(2027, 1, 5),
+        decision_record=(
+            "docs/evidence/human-decisions/ODP-HUMAN-DECISION-RECORDS-001/"
+            "2026-12-22-pillow-cve-2026-137940-risk-acceptance.md"
+        ),
+    ),
+)
+
+
+def taipei_today() -> date:
+    return datetime.now(TAIPEI).date()
+
 
 @dataclass(frozen=True)
 class AuditOutcome:
@@ -99,7 +191,7 @@ class AuditOutcome:
     """
 
     kind: str
-    findings: list[str] | None
+    findings: list[VulnerabilityFinding] | None
     detail: str
     total_dependencies: int = 0
     retryable: bool = False
@@ -159,8 +251,8 @@ def classify_dependency_entries(raw_deps: list[object]) -> AuditOutcome:
             "pip-audit returned an empty dependency report; no packages were audited",
         )
 
-    findings: list[str] = []
-    seen_findings: set[str] = set()
+    findings: list[VulnerabilityFinding] = []
+    seen_findings: set[VulnerabilityFinding] = set()
     unique_deps: set[str] = set()
     skipped: list[str] = []
     malformed: list[str] = []
@@ -191,10 +283,16 @@ def classify_dependency_entries(raw_deps: list[object]) -> AuditOutcome:
         unique_deps.add(f"{dep_name}=={dep_ver}")
         for v in vulns:
             vid = v.get("id", "VULN") if isinstance(v, dict) else "VULN"
-            finding_str = f"{dep_name} {dep_ver} ({vid})".strip()
-            if finding_str not in seen_findings:
-                seen_findings.add(finding_str)
-                findings.append(finding_str)
+            raw_aliases = v.get("aliases") if isinstance(v, dict) else None
+            aliases = (
+                tuple(a.strip() for a in raw_aliases if isinstance(a, str) and a.strip())
+                if isinstance(raw_aliases, list)
+                else ()
+            )
+            finding = VulnerabilityFinding(dep_name, dep_ver, str(vid), aliases)
+            if finding not in seen_findings:
+                seen_findings.add(finding)
+                findings.append(finding)
 
     if skipped or malformed:
         parts = [
@@ -206,7 +304,8 @@ def classify_dependency_entries(raw_deps: list[object]) -> AuditOutcome:
             parts.append(f"{len(malformed)} malformed: {_summarize(malformed)}")
         if findings:
             parts.append(
-                f"vulnerabilities already visible in the partial data: {_summarize(findings)}"
+                "vulnerabilities already visible in the partial data: "
+                f"{_summarize([f.label for f in findings])}"
             )
         return AuditOutcome(
             UNAVAILABLE,
@@ -388,11 +487,26 @@ def audit_with_retry(
     return outcome
 
 
+def _accepted_risk_for(
+    finding: VulnerabilityFinding, accepted_risks: tuple[AcceptedRisk, ...]
+) -> AcceptedRisk | None:
+    for risk in accepted_risks:
+        if risk.covers(finding):
+            return risk
+    return None
+
+
 def evaluate(
     outcome: AuditOutcome,
     installation_path: str = DEFAULT_INSTALLATION_PATH,
+    today: date | None = None,
+    accepted_risks: tuple[AcceptedRisk, ...] = ACCEPTED_RISKS,
 ) -> tuple[int, str]:
-    """Map an audit outcome onto an exit code and a human-readable verdict."""
+    """Map an audit outcome onto an exit code and a human-readable verdict.
+
+    ``today`` is the Asia/Taipei date used to judge ``accepted_risks`` expiry;
+    it defaults to the current date and is injectable for tests.
+    """
     if not outcome.has_report:
         return (
             EXIT_AUDIT_UNAVAILABLE,
@@ -402,15 +516,48 @@ def evaluate(
 
     # pip-audit does not provide a normalized severity in its JSON schema.
     # Every advisory is therefore intentionally blocking; treating an unknown
-    # severity as below threshold would turn a real finding into a pass.
-    if outcome.findings:
-        summary = ", ".join(outcome.findings)
-        return (
-            EXIT_VULNERABLE,
+    # severity as below threshold would turn a real finding into a pass. The
+    # only exception is an unexpired owner decision in ``accepted_risks``.
+    as_of = today if today is not None else taipei_today()
+    accepted: list[str] = []
+    blocking: list[str] = []
+    for finding in outcome.findings or []:
+        risk = _accepted_risk_for(finding, accepted_risks)
+        if risk is None:
+            blocking.append(finding.label)
+        elif risk.is_active(as_of):
+            accepted.append(
+                f"{finding.label} accepted until {risk.expires_on.isoformat()} (Asia/Taipei) "
+                f"per {risk.decision_record}"
+            )
+        else:
+            blocking.append(
+                f"{finding.label} [risk acceptance expired after "
+                f"{risk.expires_on.isoformat()} (Asia/Taipei); renewing it needs a new owner "
+                f"decision, see {risk.decision_record}]"
+            )
+
+    if blocking:
+        verdict = (
             "VULNERABILITIES FOUND in Python dependencies (all reported findings are blocking; "
-            f"pip-audit has no normalized severity): {summary}. "
-            "Run 'uv run --with pip-audit pip-audit --path "
-            f"{installation_path}' for details.",
+            f"pip-audit has no normalized severity): {', '.join(blocking)}. "
+        )
+        if accepted:
+            verdict += (
+                "An accepted risk does not let other findings through; also reported: "
+                f"{'; '.join(accepted)}. "
+            )
+        verdict += (
+            f"Run 'uv run --with pip-audit pip-audit --path {installation_path}' for details."
+        )
+        return EXIT_VULNERABLE, verdict
+
+    if accepted:
+        return (
+            EXIT_OK,
+            "PASS WITH ACCEPTED RISK: no unaccepted Python package vulnerabilities "
+            f"({outcome.total_dependencies} dependencies audited, as of "
+            f"{as_of.isoformat()} Asia/Taipei). Accepted: {'; '.join(accepted)}.",
         )
 
     return (

@@ -41,6 +41,7 @@ else:
         ForecastOpsError,
         ForecastOpsNotFoundError,
     )
+    from modules.forecastops.domain.forecasting import ForecastOutput, OperationalDimension
     from modules.forecastops.infrastructure import InMemoryForecastOpsRepository
     from modules.forecastops.runtime import (
         ForecastOpsRuntimeConfigurationError,
@@ -768,6 +769,53 @@ else:
                 active_tenant_id,
                 prediction_run_id,
             )
+            run_outputs: dict[str, list[ForecastOutput]] = {}
+
+            def prediction_payload(p: Any) -> dict[str, Any]:
+                identity = {
+                    "prediction_id": p.prediction_id,
+                    "prediction_run_id": p.prediction_run_id,
+                    "entity_type": p.entity_type,
+                    "entity_id": p.entity_id,
+                    "target_name": p.target_name,
+                }
+                if p.target_name == OperationalDimension.REVENUE.value:
+                    return {
+                        **identity,
+                        "value_kind": "forecast",
+                        "p10_value": p.p10_value,
+                        "p50_value": p.p50_value,
+                        "p90_value": p.p90_value,
+                        "unit": p.unit,
+                    }
+                # An event observation is the window it observed, read from its
+                # retained output; its storage band is never a quantile.
+                if p.entity_id not in run_outputs:
+                    run_outputs[p.entity_id] = [
+                        output
+                        for output in forecast_repository.history(active_tenant_id, p.entity_id)
+                        if output.prediction_run_id == prediction_run_id
+                    ]
+                matches = [
+                    output
+                    for output in run_outputs[p.entity_id]
+                    if output.target_metric == p.target_name
+                ]
+                view = matches[0].observed_window_view() if len(matches) == 1 else None
+                if view is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "OBSERVED_WINDOW_OUTPUT_UNAVAILABLE",
+                            "prediction_id": p.prediction_id,
+                        },
+                    )
+                return {
+                    **identity,
+                    "forecast_output_id": matches[0].forecast_output_id,
+                    **view,
+                }
+
             return {
                 "prediction_run": {
                     "prediction_run_id": run.prediction_run_id,
@@ -777,20 +825,7 @@ else:
                     "prediction_horizon": run.prediction_horizon,
                     "run_status": run.run_status,
                 },
-                "predictions": [
-                    {
-                        "prediction_id": p.prediction_id,
-                        "prediction_run_id": p.prediction_run_id,
-                        "entity_type": p.entity_type,
-                        "entity_id": p.entity_id,
-                        "target_name": p.target_name,
-                        "p10_value": p.p10_value,
-                        "p50_value": p.p50_value,
-                        "p90_value": p.p90_value,
-                        "unit": p.unit,
-                    }
-                    for p in predictions
-                ],
+                "predictions": [prediction_payload(p) for p in predictions],
             }
 
         @router.get(
@@ -806,12 +841,34 @@ else:
             )
             if forecast is None:
                 raise HTTPException(status_code=404, detail="forecast output not found")
-            return {
+            identity = {
                 "forecast_output_id": forecast.forecast_output_id,
                 "store_id": forecast.store_id,
                 "prediction_run_id": forecast.prediction_run_id,
                 "horizon_days": forecast.horizon_days,
                 "target_metric": forecast.target_metric,
+            }
+            if forecast.target_metric != OperationalDimension.REVENUE.value:
+                # Event observations are read from the retained output as the
+                # window they observed; the canonical band columns only store it.
+                retained = [
+                    output
+                    for output in forecast_repository.history(tenant_id(request), forecast.store_id)
+                    if output.forecast_output_id == forecast.forecast_output_id
+                ]
+                view = retained[0].observed_window_view() if len(retained) == 1 else None
+                if view is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "OBSERVED_WINDOW_OUTPUT_UNAVAILABLE",
+                            "forecast_output_id": forecast.forecast_output_id,
+                        },
+                    )
+                return {**identity, **view}
+            return {
+                **identity,
+                "value_kind": "forecast",
                 "p10": forecast.p10,
                 "p50": forecast.p50,
                 "p90": forecast.p90,

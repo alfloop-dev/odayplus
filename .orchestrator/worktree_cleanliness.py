@@ -8,6 +8,7 @@ same question of Git instead of maintaining three subtly different allowlists.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -17,9 +18,10 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 # --- task-scoped protected paths -------------------------------------------
 #
@@ -267,6 +269,12 @@ def install_protected_body_sparse(
     return None
 
 
+#: The one checkout refusal a lease may answer by rebuilding the checkout
+#: (``drifted_checkout_loss_refusal``): the sparse patterns no longer equal the
+#: domain's, so nothing here can be trusted to keep a body out of the next read.
+SPARSE_PATTERN_DRIFT = "protected_body_not_excluded: sparse patterns differ from the protected body domain"
+
+
 def protected_body_checkout_refusal(
     worktree_path: Path | str,
     *,
@@ -332,7 +340,7 @@ def protected_body_checkout_refusal(
         if patterns is None:
             return "unreadable_metadata: sparse patterns"
         if patterns != list(protected_body_sparse_patterns(prefixes, frozen_paths=frozen_paths)):
-            return "protected_body_not_excluded: sparse patterns differ from the protected body domain"
+            return SPARSE_PATTERN_DRIFT
     for path in sorted(set(indexed) | set(tracked)):
         stages = indexed.get(path, [])
         if not stages:
@@ -368,6 +376,437 @@ def protected_body_checkout_refusal(
         if record and in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths):
             return f"protected_body_present: {path} is untracked domain content"
     return None
+
+
+_INDEX_DEBUG_LINES = 5  # ctime, mtime, dev+ino, uid+gid, size+flags: ``ls-files --debug``
+_U32 = 1 << 32
+
+
+def _index_entries_with_stat(cwd: Path) -> list[tuple[str, str, str, str, str, dict[str, int]]] | None:
+    """``(tag, mode, object, stage, path, stat)`` for every index entry; None when unreadable.
+
+    The recorded stat data is what Git itself compares ``lstat`` against
+    before it would ever hash a working file.
+    """
+    proc = _git_metadata(cwd, "ls-files", "-z", "-v", "--stage", "--debug")
+    if proc is None or proc.returncode != 0:
+        return None
+    chunks = proc.stdout.split(b"\0")
+    entries: list[tuple[str, str, str, str, str, dict[str, int]]] = []
+    header = chunks[0]
+    for chunk in chunks[1:]:
+        lines = chunk.split(b"\n", _INDEX_DEBUG_LINES)
+        if len(lines) != _INDEX_DEBUG_LINES + 1:
+            return None
+        meta, _, name = header.partition(b"\t")
+        fields = meta.decode("ascii", "replace").split()
+        if len(fields) != 4 or not name:
+            return None
+        stat_data: dict[str, int] = {}
+        try:
+            for line in lines[:_INDEX_DEBUG_LINES]:
+                for item in line.decode("ascii").strip().split("\t"):
+                    key, _, value = item.partition(": ")
+                    if key in {"ctime", "mtime"}:
+                        seconds, _, nanos = value.partition(":")
+                        stat_data[key] = int(seconds)
+                        stat_data[f"{key}_ns"] = int(nanos)
+                    elif key == "flags":
+                        stat_data[key] = int(value, 16)
+                    else:
+                        stat_data[key] = int(value)
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not {"ctime", "mtime", "ino", "uid", "gid", "size"} <= stat_data.keys():
+            return None
+        entries.append((*fields, os.fsdecode(name), stat_data))  # type: ignore[arg-type]
+        header = lines[_INDEX_DEBUG_LINES]
+    if header:
+        return None
+    return entries
+
+
+def _stat_matches_index(metadata: os.stat_result, mode: str, recorded: dict[str, int], index_mtime_ns: int) -> bool:
+    """Whether ``lstat`` alone proves this working file is what the index recorded.
+
+    A racily clean entry (written no earlier than the index itself) is never
+    proven here: Git would have to hash it, and that is a content read.  Nor
+    is an entry recorded without nanoseconds: whole seconds cannot exclude a
+    same-size change within the second the entry was recorded in.
+    """
+    if mode == "120000":
+        kind_ok = stat.S_ISLNK(metadata.st_mode)
+    else:
+        kind_ok = stat.S_ISREG(metadata.st_mode) and bool(metadata.st_mode & 0o100) == (mode == "100755")
+    if not kind_ok:
+        return False
+    for key, value in (("mtime", metadata.st_mtime_ns), ("ctime", metadata.st_ctime_ns)):
+        if recorded[key] != (value // 1_000_000_000) % _U32:
+            return False
+        # An index written without nanoseconds records 0 for all of them; so
+        # does a file stamped at exactly a whole second, refused alike.
+        if not recorded[f"{key}_ns"] or recorded[f"{key}_ns"] != value % 1_000_000_000:
+            return False
+    if (
+        recorded["size"] != metadata.st_size % _U32
+        or recorded["ino"] != metadata.st_ino % _U32
+        or recorded["uid"] != metadata.st_uid % _U32
+        or recorded["gid"] != metadata.st_gid % _U32
+    ):
+        return False
+    entry_mtime_ns = recorded["mtime"] * 1_000_000_000 + recorded["mtime_ns"]
+    return entry_mtime_ns < index_mtime_ns
+
+
+#: The lock beside the status file (``scripts/ai_status.py``) and the runtime locks in ``.orchestrator/``.
+_RUNTIME_LOCK_NAME = re.compile(r"ai-status\.json\.lock|\.orchestrator/[^/]+\.lock")
+
+#: The ``lstat`` fields a lease records for each seed it wrote (``seed_file_metadata``).
+_SEED_STAT_FIELDS = ("st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+
+
+def seed_file_metadata(metadata: os.stat_result) -> dict[str, int]:
+    """What a lease records of one seed file it just wrote, to know it again unread."""
+    return {field.removeprefix("st_"): int(getattr(metadata, field)) for field in _SEED_STAT_FIELDS}
+
+
+def _seed_entry_proven(
+    root: Path,
+    path: str,
+    metadata: os.stat_result,
+    records: Mapping[str, object] | None,
+    hashes: Mapping[str, str],
+    generated: Mapping[str, bytes],
+) -> bool:
+    """Whether this untracked file is still exactly what the orchestrator wrote there.
+
+    * A lease that records seed metadata names the file with the ``lstat`` it
+      had once written: inode, size, mtime and ctime, to the nanosecond.  Any
+      later write changes ctime, which no writer can set back, so a rewrite
+      in the lease's own second is told apart without reading a byte.  Such a
+      lease proves its seeds this way only: a seed it did not record is unproven.
+    * An older lease recorded only the hash of each seed it wrote
+      (``materialized_source_manifest``); the file must still hash to it.
+    * A generated file holds exactly the bytes the orchestrator generates.
+    """
+    if records is not None and path in records:
+        recorded = records[path]
+        return isinstance(recorded, Mapping) and all(
+            recorded.get(field.removeprefix("st_")) == getattr(metadata, field) for field in _SEED_STAT_FIELDS
+        )
+    try:
+        if records is None and path in hashes:
+            return hashlib.sha256((root / path).read_bytes()).hexdigest() == hashes[path]
+        if path in generated:
+            return metadata.st_size == len(generated[path]) and (root / path).read_bytes() == generated[path]
+    except OSError:
+        return False
+    return False
+
+
+def _rule_file_refusal(path: Path, protected_name) -> str | None:
+    """Why Git may not open the ignore rules at ``path``; None when it may.
+
+    Absent, or a regular file of its own: no symlink, no second hard link,
+    and no trailing part of its real path a name ``protected_name`` refuses,
+    whichever checkout it lies in.  ``lstat`` only.
+    """
+    try:
+        real = path.parent.resolve() / path.name
+        metadata = real.lstat()
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError, ValueError):
+        return "its metadata cannot be read"
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        return "it is not a regular file of its own"
+    parts = real.parts[1:]
+    if any(protected_name("/".join(parts[index:])) for index in range(len(parts))):
+        return "it names protected content"
+    return None
+
+
+def _exclude_sources(root: Path, protected_name) -> tuple[str | None, Path | None]:
+    """``(refusal, excludes file)``: the rule files Git reads besides every ``.gitignore``, judged.
+
+    The repository's ``info/exclude`` and ``core.excludesFile`` (or its XDG
+    default) pass ``_rule_file_refusal`` before Git may open either, and the
+    excludes file judged is the one handed to Git by exact path.
+    """
+    # Not ``--path-format=absolute``: that resolves a symlink, and the link itself is what is judged.
+    exclude = _git_metadata(root, "rev-parse", "--git-path", "info/exclude")
+    configured = _git_metadata(root, "config", "--type=path", "--get", "core.excludesFile")
+    if exclude is None or exclude.returncode != 0 or configured is None or configured.returncode not in {0, 1}:
+        return "rebuild_refused: unreadable_metadata: exclude sources", None
+    sources = [Path(os.path.abspath(root / os.fsdecode(exclude.stdout).strip()))]
+    if configured.returncode == 0:
+        sources.append(Path(os.fsdecode(configured.stdout).strip()))
+    elif os.environ.get("XDG_CONFIG_HOME"):
+        sources.append(Path(os.environ["XDG_CONFIG_HOME"]) / "git" / "ignore")
+    elif os.environ.get("HOME"):
+        sources.append(Path(os.environ["HOME"]) / ".config" / "git" / "ignore")
+    for source in sources:
+        if not source.is_absolute():
+            return f"rebuild_refused: exclude rules {source} cannot be located", None
+        why = _rule_file_refusal(source, protected_name)
+        if why:
+            return f"rebuild_refused: exclude rules {source} may not be read: {why}", None
+    return None, (sources[1] if len(sources) > 1 else None)
+
+
+def _ignored_untracked_entries(
+    root: Path,
+    paths: Iterable[str],
+    tracked: Iterable[str],
+    protected_name,
+) -> tuple[str | None, dict[str, str]]:
+    """``(refusal, {path: the ignored entry it lies in})`` for untracked ``paths``.
+
+    Git's own answer (``check-ignore``), asked one directory level at a time
+    from the top, so a directory Git ignores is one answer for everything in
+    it and the ignore files inside it are never opened.  Every rule file Git
+    may open -- the ``.gitignore`` of each directory asked about, tracked or
+    not, and the repository's and the user's exclude files -- first passes
+    ``_rule_file_refusal``; one that does not refuses the whole question.
+    """
+    tracked = set(tracked)
+    pending = sorted(set(paths))
+    found: dict[str, str] = {}
+    if not pending:
+        return None, found
+    refusal, excludes_file = _exclude_sources(root, protected_name)
+    if refusal:
+        return refusal, {}
+    depth = 0
+    while pending:
+        depth += 1
+        level = sorted({"/".join(path.split("/")[:depth]) for path in pending})
+        for directory in sorted({name.rpartition("/")[0] for name in level}):
+            rules = f"{directory}/.gitignore" if directory else ".gitignore"
+            why = "it names protected content" if protected_name(rules) else None
+            if not why and os.path.lexists(root / rules) and not is_safe_context_destination(root, rules):
+                why = "it is not a regular file of its own"
+            why = why or _rule_file_refusal(root.resolve() / rules, protected_name)
+            if why:
+                return f"rebuild_refused: ignore rules {rules} may not be read: {why}", {}
+        # ``./`` keeps each name the literal path judged above: Git reads a
+        # leading ``:`` as pathspec magic naming some other path and rules.
+        proc = _git_metadata_input(
+            root, b"\0".join(os.fsencode(f"./{name}") for name in level) + b"\0", excludes_file
+        )
+        if proc is None or proc.returncode not in {0, 1}:
+            return "rebuild_refused: unreadable_metadata: ignore rules", {}
+        ignored = {os.fsdecode(name).removeprefix("./") for name in proc.stdout.split(b"\0") if name}
+        remaining = []
+        for path in pending:
+            entry = "/".join(path.split("/")[:depth])
+            if entry in ignored:
+                found[path] = entry
+            elif entry != path:
+                remaining.append(path)
+        pending = remaining
+    return None, found
+
+
+def _git_metadata_input(
+    cwd: Path, names: bytes, excludes_file: Path | None
+) -> subprocess.CompletedProcess[bytes] | None:
+    """Which of these NUL-separated names Git ignores; it opens ignore files only, never the names.
+
+    ``excludes_file`` is the one ``_exclude_sources`` judged, or None for none at all.
+    """
+    pinned = str(excludes_file) if excludes_file is not None else os.devnull
+    try:
+        return subprocess.run(
+            ["git", "-c", f"core.excludesFile={pinned}", "check-ignore", "--no-index", "--stdin", "-z"],
+            cwd=cwd,
+            input=names,
+            capture_output=True,
+            check=False,
+        )
+    except (OSError, ValueError):
+        return None
+
+
+class DriftedCheckoutProof(NamedTuple):
+    """``drifted_checkout_loss_refusal``'s answer."""
+
+    refusal: str | None
+    head: str | None = None
+    #: Each entry Git ignores, with how many files it holds; they go with the old checkout.
+    ignored: dict[str, int] = {}
+
+
+def drifted_checkout_loss_refusal(
+    worktree_path: Path | str,
+    branch: str,
+    *,
+    materialized_paths: Iterable[object] | None = None,
+    seed_records: Mapping[str, object] | None = None,
+    seed_hashes: Mapping[str, str] | None = None,
+    generated: Mapping[str, bytes] | None = None,
+    prefixes: Iterable[str] | None = None,
+    protected_paths: tuple[str, ...] = (),
+    frozen_paths: tuple[str, ...] = (),
+) -> DriftedCheckoutProof:
+    """Why replacing this checkout could lose work, or the HEAD it may be replaced at.
+
+    Asked only of a checkout refused with ``SPARSE_PATTERN_DRIFT``: its sparse
+    patterns are no longer the domain's, so status, diff and every other
+    reader that may hash a working file stay off it.  Everything here is
+    metadata -- refs, the index with its recorded ``lstat`` data, tree
+    objects, untracked names and the ignore rules outside every protected
+    name (and the bytes of an orchestrator seed or generated file, never of a
+    tracked or protected one) -- and the answer is "nothing to lose" only when
+    every question has a positive answer:
+
+    * HEAD is attached to ``branch``, and the branch is exactly the commit
+      last fetched as ``origin/<branch>`` (pushed, nothing local beyond it);
+    * the index is unlocked, fully merged, carries no assume-unchanged entry
+      and records exactly HEAD's tree;
+    * every skip-worktree entry is absent from disk, and every other entry's
+      ``lstat`` equals what the index recorded and is not racily clean.  A
+      mismatch refuses, inside the domain or out: settling it would take
+      reading the file, and no tracked file is opened here;
+    * no untracked entry, ignored or not, is of the domain or of the task's
+      own ``protected_paths``;
+    * every untracked entry the orchestrator writes -- a seed the lease names
+      (``materialized_paths`` or ``seed_records``) or a ``generated`` file --
+      is still what it wrote (``_seed_entry_proven``);
+    * every other untracked entry is ignored by Git, or an empty runtime lock.
+      Nothing is discarded: the replaced checkout is kept whole, so what Git
+      ignores goes with it and is reported in ``ignored``.  What Git does not
+      ignore is a file somebody meant to keep, and refuses.
+
+    Anything unreadable refuses with the question that could not be answered.
+    """
+    prefixes = _domain_prefixes(prefixes)
+    root = Path(worktree_path)
+
+    def in_domain(path: str) -> bool:
+        return in_protected_body_domain(path, prefixes, frozen_paths=frozen_paths)
+
+    attached = _git_metadata(root, "symbolic-ref", "--quiet", "HEAD")
+    if attached is None or attached.returncode != 0:
+        return DriftedCheckoutProof("rebuild_refused: HEAD is not attached to a branch")
+    if attached.stdout.decode("utf-8", "replace").strip() != f"refs/heads/{branch}":
+        return DriftedCheckoutProof(f"rebuild_refused: HEAD is not attached to {branch}")
+    heads: dict[str, str | None] = {}
+    for label, ref in (("HEAD", "HEAD"), ("branch", f"refs/heads/{branch}"), ("pushed", f"refs/remotes/origin/{branch}")):
+        proc = _git_metadata(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        if proc is None or proc.returncode not in {0, 1}:
+            return DriftedCheckoutProof(f"rebuild_refused: unreadable_metadata: {ref}")
+        heads[label] = proc.stdout.decode("ascii", "replace").strip() if proc.returncode == 0 else None
+    head = heads["HEAD"]
+    if not head or heads["branch"] != head:
+        return DriftedCheckoutProof(f"rebuild_refused: {branch} does not resolve to HEAD")
+    if heads["pushed"] is None:
+        return DriftedCheckoutProof(f"rebuild_refused: {branch} at {head} has never been pushed (no origin/{branch})")
+    if heads["pushed"] != head:
+        return DriftedCheckoutProof(f"rebuild_refused: local {branch} {head} is not the pushed origin/{branch} {heads['pushed']}")
+
+    index_path = _git_metadata_path(root, "rev-parse", "--git-path", "index")
+    lock_path = _git_metadata_path(root, "rev-parse", "--git-path", "index.lock")
+    if index_path is None or lock_path is None:
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: index location")
+    if os.path.lexists(lock_path):
+        return DriftedCheckoutProof("rebuild_refused: the index is locked by another Git process")
+    try:
+        index_mtime_ns = index_path.stat().st_mtime_ns
+    except OSError:
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: index")
+    indexed = _index_entries_with_stat(root)
+    if indexed is None:
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: index")
+    tree = _git_metadata(root, "ls-tree", "-r", "-z", "--full-tree", head)
+    if tree is None or tree.returncode != 0:
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: HEAD tree")
+    tracked: dict[str, tuple[str, str]] = {}
+    for record in tree.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition(b"\t")
+        fields = meta.decode("ascii", "replace").split()
+        if len(fields) != 3:
+            return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: HEAD tree")
+        tracked[os.fsdecode(name)] = (fields[0], fields[2])
+
+    seen: set[str] = set()
+    for tag, mode, object_id, stage, path, recorded in indexed:
+        if stage != "0":
+            return DriftedCheckoutProof(f"rebuild_refused: {path} is unmerged in the index")
+        if tag not in {"H", "S"}:
+            return DriftedCheckoutProof(f"rebuild_refused: {path} carries index flag {tag!r}; its state is not proven by metadata")
+        if mode == "160000":
+            return DriftedCheckoutProof(f"rebuild_refused: {path} is a submodule; its checkout is not proven by metadata")
+        if tracked.get(path) != (mode, object_id):
+            return DriftedCheckoutProof(f"rebuild_refused: uncommitted index change at {path}")
+        seen.add(path)
+        try:
+            metadata = (root / path).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            if tag == "S":
+                continue
+            return DriftedCheckoutProof(f"rebuild_refused: tracked {path} is missing from the checkout")
+        except OSError:
+            return DriftedCheckoutProof(f"rebuild_refused: unreadable_metadata: worktree {path}")
+        if tag == "S":
+            return DriftedCheckoutProof(f"rebuild_refused: skip-worktree {path} is present on disk")
+        if _stat_matches_index(metadata, mode, recorded, index_mtime_ns):
+            continue
+        kind = "protected body" if in_domain(path) else "tracked file"
+        return DriftedCheckoutProof(f"rebuild_refused: {kind} {path} cannot be proven unchanged without reading it")
+    if set(tracked) - seen:
+        return DriftedCheckoutProof(f"rebuild_refused: uncommitted removal of {sorted(set(tracked) - seen)[0]}")
+
+    # No --exclude-standard: listing opens no ignore file at all, and every
+    # name is listed, so a domain entry inside an untracked directory is seen.
+    others = _git_metadata(root, "ls-files", "-z", "--others")
+    # Git only warns about a directory it cannot list, so a warning is an unread answer.
+    if others is None or others.returncode != 0 or others.stderr:
+        return DriftedCheckoutProof("rebuild_refused: unreadable_metadata: untracked entries")
+    untracked = [os.fsdecode(record) for record in others.stdout.split(b"\0") if record]
+    for path in untracked:
+        if path.endswith("/"):
+            # A repository of its own: Git lists none of its names, so none can be judged.
+            return DriftedCheckoutProof(f"rebuild_refused: nested repository {path} is not listed name by name")
+        if in_domain(path):
+            return DriftedCheckoutProof(f"rebuild_refused: untracked protected-domain entry {path}")
+        if protected_path_conflict(path, protected_paths):
+            return DriftedCheckoutProof(f"rebuild_refused: untracked protected entry {path}")
+    seeds = normalize_materialized_paths(materialized_paths) | normalize_materialized_paths(seed_records or ())
+    generated = generated or {}
+    written = [path for path in untracked if path in seeds or path in generated]
+    refusal, ignored = _ignored_untracked_entries(
+        root,
+        [path for path in untracked if path not in written],
+        tracked,
+        lambda name: in_domain(name) or bool(protected_path_conflict(name, protected_paths)),
+    )
+    if refusal:
+        return DriftedCheckoutProof(refusal)
+    for path in untracked:
+        if path in ignored:
+            continue
+        # A regular file of its own first: ``is_safe_context_destination``
+        # refuses a symlink on the way and a hard link from ``lstat`` alone,
+        # before any seed is opened.
+        try:
+            metadata = (root / path).lstat() if is_safe_context_destination(root, path, protected_paths) else None
+        except OSError:
+            metadata = None
+        if metadata is None or not stat.S_ISREG(metadata.st_mode):
+            proven = False
+        elif path in written:
+            proven = _seed_entry_proven(root, path, metadata, seed_records, seed_hashes or {}, generated)
+        else:
+            proven = bool(_RUNTIME_LOCK_NAME.fullmatch(path)) and metadata.st_size == 0
+        if not proven:
+            return DriftedCheckoutProof(f"rebuild_refused: untracked content {path}")
+    counts: dict[str, int] = {}
+    for entry in ignored.values():
+        counts[entry] = counts.get(entry, 0) + 1
+    return DriftedCheckoutProof(None, head, dict(sorted(counts.items())))
 
 
 @dataclass(frozen=True)
@@ -857,6 +1296,49 @@ def _registered_worktrees(cwd: Path) -> list[Path]:
     return roots
 
 
+def _relocated_checkouts(directories: Iterable[Path], common_dir: Path) -> list[Path]:
+    """Every directory directly in ``directories`` whose ``.git`` link leads into ``common_dir``'s worktrees.
+
+    Only the link file is read, never anything else of the checkout, and only
+    once ``is_safe_context_destination`` judged it a plain file of its own.  A
+    link that cannot be read, or may share another file's content (a hard
+    link), refuses the launch rather than leave a checkout out.
+    A shared top-level directory (``_UNSHADOWABLE``) is never a managed one
+    and is not searched.
+    """
+    registrations = common_dir / "worktrees"
+    found: list[Path] = []
+    for directory in sorted(set(directories) - _UNSHADOWABLE):
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise ProtectedExecutionUnavailable(f"{directory} cannot be listed: {error}") from None
+        for entry in entries:
+            link = Path(entry.path) / ".git"
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                if not stat.S_ISREG(link.lstat().st_mode):
+                    continue
+                # The rule every seed obeys, judged before the open: a hard
+                # link may share any other file's content, a protected one
+                # included, so it is never opened and the launch is refused.
+                if not is_safe_context_destination(Path(entry.path), ".git"):
+                    raise ProtectedExecutionUnavailable(
+                        f"{link} is not a plain link file (hard-linked or leading elsewhere); it is not opened"
+                    )
+                kind, _, admin = link.read_text(encoding="utf-8").strip().partition(": ")
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except (OSError, UnicodeDecodeError) as error:
+                raise ProtectedExecutionUnavailable(f"{link} cannot be read: {error}") from None
+            if kind == "gitdir" and Path(admin).resolve().parent == registrations:
+                found.append(Path(entry.path).resolve())
+    return found
+
+
 def _shadow_operation(directory: Path) -> tuple:
     """Freeze which entries ``directory`` has; existing entries keep their access."""
     children: list[tuple[str, str, str | None]] = []
@@ -908,17 +1390,30 @@ def plan_protected_execution(
         except (OSError, RuntimeError):
             raise ProtectedExecutionUnavailable(f"alias root {item} cannot be resolved") from None
     roots: list[Path] = [workspace]
-    for root in [*_registered_worktrees(workspace), *aliases]:
+    recorded: set[Path] = {workspace.parent}
+    registered = _registered_worktrees(workspace)
+    for root in [*registered, *aliases]:
         try:
             resolved = Path(root).resolve()
         except (OSError, RuntimeError):
             raise ProtectedExecutionUnavailable(f"registered root {root} cannot be resolved") from None
+        if root in registered:
+            recorded.add(resolved.parent)
         if resolved not in roots and resolved.is_dir():
             roots.append(resolved)
 
     common_dir = _git_metadata_path(workspace, "rev-parse", "--git-common-dir")
     if common_dir is None:
         raise ProtectedExecutionUnavailable("workspace Git common directory cannot be resolved")
+    # A recorded path says where Git last put a checkout, not that it is still
+    # there: a stopped ``git worktree move`` renames the checkout before Git
+    # rewrites its record, and another directory may take the old path.  So
+    # every checkout is also found by its own link file into this repository,
+    # beside each recorded place and this workspace, whether or not the old
+    # path is free; a link that cannot be read refuses the launch.
+    for found in _relocated_checkouts(recorded, common_dir):
+        if found not in roots:
+            roots.append(found)
     required = (workspace, *aliases)
     if runner_root is not None:
         try:
@@ -1003,6 +1498,54 @@ def plan_protected_execution(
         protected_paths=protected, cwd=workspace, operations=tuple(ordered), bwrap=bwrap,
         absent_frozen_paths=tuple(absent_frozen_paths),
     )
+
+
+def _mount_table(raw: bytes) -> dict[Path, bool]:
+    """Mount point -> whether what is mounted there now is a read-only tmpfs."""
+    mounts: dict[Path, bool] = {}
+    for line in raw.splitlines():
+        fields, _, filesystem = line.partition(b" - ")
+        parts = fields.split()
+        point = re.sub(rb"\\([0-7]{3})", lambda octal: bytes([int(octal[1], 8)]), parts[4])
+        mounts[Path(os.fsdecode(point))] = filesystem.split()[:1] == [b"tmpfs"] and b"ro" in parts[5].split(b",")
+    return mounts
+
+
+def unfrozen_protected_launch(directory: Path, checkouts: Iterable[Path]) -> str | None:
+    """A running protected launch that would see a new entry of ``directory``, or None.
+
+    ``plan_protected_execution`` decides once, at launch, what a worker may
+    see; a checkout that appears later is covered only where that launch froze
+    the directory it appears in.  The kernel's own mount tables say so: a
+    process with a mount in one of ``checkouts`` (or in ``directory``) runs
+    under such a plan, and must have the plan's read-only tmpfs on
+    ``directory`` itself.  Anything unreadable is an answer of "unfrozen".
+    """
+    guarded = (directory, *checkouts)
+    try:
+        judged = {Path("/proc/self/mountinfo").read_bytes()}
+        processes = [entry for entry in Path("/proc").iterdir() if entry.name.isdigit()]
+    except OSError:
+        return "the running mount tables are unreadable"
+    for process in processes:
+        try:
+            raw = (process / "mountinfo").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as error:
+            if error.errno == errno.EINVAL:  # exited, not yet reaped: it has no mounts left
+                continue
+            return f"the mount table of pid {process.name} is unreadable"
+        if raw in judged:
+            continue
+        judged.add(raw)
+        try:
+            mounts = _mount_table(raw)
+        except (IndexError, ValueError):
+            return f"the mount table of pid {process.name} is unreadable"
+        if not mounts.get(directory) and any(_is_within(point, root) for point in mounts for root in guarded):
+            return f"protected launch pid {process.name} has not frozen {directory}"
+    return None
 
 
 _PROBE_SOURCE = r"""

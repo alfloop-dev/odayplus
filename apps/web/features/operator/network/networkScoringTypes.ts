@@ -367,6 +367,9 @@ export type NetworkScoringSnapshot = {
   compare: NetworkScoringCompare;
   compareSet: string[];
   counts?: { candidates: number; scored: number; gateBlocked: number };
+  /** The signed-in principal's server-verified grants. A console persona is not
+   * one: an executive may select expansion-manager without sitescore EXECUTE. */
+  commandPermissions?: { execute: boolean };
 };
 
 export function recommendationTone(recommendation: ScoreRecommendation | null): "good" | "watch" | "risk" {

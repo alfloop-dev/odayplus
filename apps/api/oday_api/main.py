@@ -2691,6 +2691,12 @@ else:
                 store_repository=bundle.store_repository,
                 machine_repository=bundle.machine_repository,
                 forecastops_repository=forecast_repository,
+                # The existing Stage C reader over the same bundle owners;
+                # injected route repositories keep the reserved placeholder.
+                diagnostic_evidence_reader_factory=bundle.diagnostic_evidence_reader if (
+                    bundle.is_durable and store_ops_repo is bundle.store_ops_repository
+                    and forecast_repository is bundle.forecastops_repository
+                ) else None,
                 delivery_job_queue=bundle.job_queue,
                 audit_log=audit_log,
                 require_live_data=require_live_data,

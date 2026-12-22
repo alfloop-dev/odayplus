@@ -12,12 +12,19 @@ from datetime import datetime
 from typing import Any
 
 from modules.forecastops.domain.forecasting import (
+    FORECAST_RECOMMENDED_ACTIONS,
+    OBSERVED_WINDOW_VALUE_KIND,
     Alert,
     ForecastBand,
     ForecastOutput,
     InterventionHandoff,
+    OperationalDimension,
     _stable_id,
+    forecast_output_identity,
+    prediction_identity,
+    resolve_operational_dimension,
 )
+from modules.forecastops.domain.root_cause import CAUSE_CATEGORIES, RootCauseAssessment
 from modules.opsboard.application.store_ops import StoreOpsLiveDataUnavailable
 from shared.domain.models import ForecastOutput as CanonicalForecastOutput
 from shared.domain.models import Prediction, PredictionRun
@@ -84,11 +91,50 @@ def _binding(output: ForecastOutput) -> dict[str, Any] | None:
     )}
 
 
+def _is_event_dimension_output(output: ForecastOutput) -> bool:
+    metadata = output.model_metadata
+    return (
+        output.target_metric != OperationalDimension.REVENUE.value
+        and output.engine_name == "operational_event_producer"
+        and isinstance(metadata, dict)
+        and metadata.get("producer_kind") == "operational_event_rule"
+        and metadata.get("dimension") == output.target_metric
+        and metadata.get("model_trained") is False
+        and isinstance(output.source_event_ids, tuple)
+        and len(output.source_event_ids) > 0
+        and all(_text(event_id) for event_id in output.source_event_ids)
+    )
+
+
+def _producer_binding(output: ForecastOutput) -> dict[str, Any] | None:
+    if not _is_event_dimension_output(output):
+        return None
+    return {
+        "producerKind": "operational_event_rule",
+        "engine": output.engine_name,
+        "producerName": output.model_name,
+        "producerVersion": output.model_version,
+        "modelTrained": False,
+        "dataProvenance": output.data_provenance or "SIMULATED",
+        "sourceEventIds": list(output.source_event_ids),
+        "calculationDetails": dict(output.calculation_details),
+    }
+
+
 def _matches_alert(alert: Alert, output: ForecastOutput) -> bool:
     evidence = alert.evidence_json
+    if not isinstance(evidence, dict):
+        return False
+    if "target_metric" in evidence and evidence.get("target_metric") not in {None, ""}:
+        if evidence.get("target_metric") != output.target_metric:
+            return False
+    if "operational_dimension" in evidence and evidence.get("operational_dimension") not in {None, ""}:
+        if evidence.get("operational_dimension") != output.target_metric:
+            return False
+    if output.source_event_ids and evidence.get("source_event_ids") != list(output.source_event_ids):
+        return False
     return (
-        isinstance(evidence, dict)
-        and evidence.get("policy_id") == alert.policy_id
+        evidence.get("policy_id") == alert.policy_id
         and evidence.get("policy_version") == alert.policy_version
         and evidence.get("policy_version_id") == alert.policy_version_id
         and all(evidence.get(key) == getattr(output, field) for key, field in (
@@ -102,9 +148,26 @@ def _matches_alert(alert: Alert, output: ForecastOutput) -> bool:
 
 
 def _joined_output(
-    output: ForecastOutput, canonical: Any, run: Any, predictions: Any,
+    output: ForecastOutput,
+    canonical: Any,
+    run: Any,
+    predictions: Any,
+    *,
+    run_model_versions: set[str] | None = None,
 ) -> bool:
+    spec = resolve_operational_dimension(output.target_metric)
+    if spec is None or spec.dimension.value != output.target_metric:
+        return False
     bands = [getattr(output, f"w{weeks}") for weeks in _WEEKS]
+    is_event_dim = _is_event_dimension_output(output)
+    run_model_matches = isinstance(run, PredictionRun) and (
+        run.model_version_id == output.model_version
+        or (
+            is_event_dim
+            and run_model_versions is not None
+            and run.model_version_id in run_model_versions
+        )
+    )
     if (
         type(output.horizon_days) is not int
         or output.horizon_days not in tuple(weeks * 7 for weeks in _WEEKS)
@@ -131,7 +194,8 @@ def _joined_output(
         ))
         or not isinstance(run, PredictionRun)
         or run.prediction_run_id != output.prediction_run_id
-        or run.model_version_id != output.model_version or run.run_status != "succeeded"
+        or not run_model_matches
+        or run.run_status != "succeeded"
         or run.prediction_origin_time != output.prediction_origin_time
         or not _aware(run.feature_snapshot_time)
         or run.feature_snapshot_time > output.prediction_origin_time
@@ -143,11 +207,12 @@ def _joined_output(
     selected = getattr(output, f"w{output.horizon_days // 7}")
     if (output.p10, output.p50, output.p90) != (selected.p10, selected.p50, selected.p90):
         return False
-    from uuid import NAMESPACE_URL, uuid5
-
-    expected_id = "prediction-" + str(uuid5(
-        NAMESPACE_URL, f"{output.prediction_run_id}:{output.store_id}:w{output.horizon_days // 7}",
-    ))
+    expected_id = prediction_identity(
+        output.prediction_run_id,
+        output.store_id,
+        output.horizon_days // 7,
+        output.target_metric,
+    )
     matches = [row for row in predictions if isinstance(row, Prediction)
                and row.prediction_id == expected_id]
     if len(matches) != 1:
@@ -156,7 +221,8 @@ def _joined_output(
     return (
         prediction.prediction_run_id == output.prediction_run_id
         and prediction.entity_type == "store" and prediction.entity_id == output.store_id
-        and prediction.target_name == "revenue" and prediction.unit == "TWD"
+        and prediction.target_name == output.target_metric
+        and prediction.unit == spec.unit
         and (prediction.p10_value, prediction.p50_value, prediction.p90_value)
         == (output.p10, output.p50, output.p90)
         and prediction.explanation_json == {
@@ -179,6 +245,14 @@ def _quality_at_run(alert: Alert, output: ForecastOutput, run: PredictionRun) ->
         # Match the original producer's saved policy normalization. This reads
         # that exact policy snapshot, not a current registry/default threshold.
         maximum = int(policy_guard["max_staleness_days"])
+        if output.target_metric != OperationalDimension.REVENUE.value and isinstance(parameters, dict):
+            dimensions_cfg = parameters.get("operational_dimensions")
+            dim_cfg = dimensions_cfg.get(output.target_metric) if isinstance(dimensions_cfg, dict) else None
+            raw_dim_max = dim_cfg.get("max_staleness_days") if isinstance(dim_cfg, dict) else None
+            if raw_dim_max is not None:
+                if isinstance(raw_dim_max, bool):
+                    return unavailable
+                maximum = int(raw_dim_max)
         action = str(policy_guard.get("on_violation") or "").strip().upper()
     except (KeyError, TypeError, ValueError, OverflowError):
         return unavailable
@@ -201,11 +275,14 @@ def _quality_at_run(alert: Alert, output: ForecastOutput, run: PredictionRun) ->
         return unavailable
     # Verify internal consistency of this saved decision only. A contradiction
     # is unavailable evidence; never replace it with a newly computed decision.
+    spec = resolve_operational_dimension(output.target_metric)
+    if spec is None or spec.dimension.value != output.target_metric:
+        return unavailable
     threshold = evidence["threshold_alert_level"]
     if guard["violated"] != (guard["staleness_days"] is None or guard["staleness_days"] > maximum):
         return unavailable
     level = threshold
-    reason = "within_expected_band" if threshold == "green" else "sitescore_gap"
+    reason = "within_expected_band" if threshold == "green" else spec.alert_reason_code
     if guard["violated"] and action == "SUPPRESS_ALERT":
         level, reason = "green", "data_quality_stale"
     elif guard["violated"] and action == "SUPPRESS_HIGH_CONFIDENCE" and threshold == "red":
@@ -255,11 +332,7 @@ def _saved_recommendation(handoff: Any, alert: Alert, output: ForecastOutput) ->
     saved = handoff.action_set_json
     actions = saved.get("recommended_actions")
     # Original producer's action vocabulary, not another recommendation rule.
-    vocabulary = (
-        "inspect_machine_uptime", "review_staffing", "open_recovery_plan",
-        "launch_local_promotion", "review_price_packaging",
-        "review_local_demand", "create_intervention_candidate",
-    )
+    vocabulary = FORECAST_RECOMMENDED_ACTIONS
     if (
         saved.get("trigger_alert_level") != getattr(alert.alert_level, "value", None)
         or saved.get("trigger_reason_code") != alert.alert_reason_code
@@ -288,44 +361,140 @@ def current_issue_forecast(
     SQL failures raise through the transaction so an aborted PG transaction is
     rolled back before the route emits its established safe 503 envelope.
     """
-    result = {
-        "status": "unavailable", "reason": "CURRENT_FORECAST_SOURCE_UNAVAILABLE",
-        "issueId": issue.get("id"), "storeId": issue.get("storeId"), "data": None,
-    }
     source = issue.get("sourceRef")
     if (
-        not _text(tenant_id) or not _text(issue.get("storeId"))
+        not _text(issue.get("storeId"))
         or issue.get("source") != "forecastOps" or not isinstance(source, dict)
         or source.get("kind") != "forecastops.alert" or not _text(source.get("id"))
         or issue.get("id") != "ISS-FC-" + source["id"]
+    ):
+        return _unavailable(issue.get("id"), issue.get("storeId"))
+    return recorded_alert_forecast(
+        alert_id=source["id"], store_id=issue["storeId"], tenant_id=tenant_id,
+        repository=repository, engine=engine, issue_id=issue["id"],
+    )
+
+
+_ROOT_CAUSE_UNPRODUCED = {"state": "unavailable", "reason": "ROOT_CAUSE_CANDIDATE_UNPRODUCED",
+                          "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None}
+
+
+def with_root_cause(forecast: dict[str, Any], assessment: Any, *, tenant_id: str) -> dict[str, Any]:
+    """Show the diagnostic reader's Stage C judgement on an issue forecast.
+
+    ``forecast`` is a ``current_issue_forecast`` result; ``assessment`` is
+    the reader's judgement of the same issue, or ``None`` when the reader
+    denied or could not read its sources (ROOT_CAUSE_EVIDENCE_UNAVAILABLE).
+    It is shown only when its judged identity is this exact recorded
+    Forecast. An unrecorded forecast is returned unchanged.
+    """
+    if forecast.get("status") != "recorded":
+        return forecast
+    data = forecast["data"]
+    data["rootCause"] = (
+        {**_ROOT_CAUSE_UNPRODUCED, "reason": "ROOT_CAUSE_EVIDENCE_UNAVAILABLE"}
+        if assessment is None else _root_cause(
+            assessment, tenant_id=tenant_id, store_id=forecast["storeId"],
+            issue_id=forecast["issueId"], data=data,
+        )
+    )
+    return forecast
+
+
+def _root_cause(
+    assessment: Any, *, tenant_id: str, store_id: str, issue_id: str, data: dict[str, Any],
+) -> dict[str, Any]:
+    """Display one Stage C assessment of exactly the Forecast in ``data``.
+
+    No judgement is re-derived or ranked here: each family keeps its state,
+    rule reason, calculation, cited recorded sources and limitations. A
+    judgement of another tenant, store, issue, alert, output or origin is
+    never shown; the reserved candidate stays unproduced instead.
+    """
+    if (
+        type(assessment) is not RootCauseAssessment
+        or (assessment.tenant_id, assessment.store_id, assessment.issue_id,
+            assessment.alert_id, assessment.forecast_output_id)
+        != (tenant_id, store_id, issue_id, data["alertId"], data["forecastOutputId"])
+        or assessment.prediction_origin_time != datetime.fromisoformat(data["predictionOriginTime"])
+        or tuple(row.category for row in assessment.judgements) != CAUSE_CATEGORIES
+    ):
+        return {**_ROOT_CAUSE_UNPRODUCED, "reason": "ROOT_CAUSE_SOURCE_MISMATCH"}
+    return {
+        "state": "assessed", "reason": None,
+        "assessmentId": assessment.assessment_id, "methodId": assessment.method_id,
+        "methodVersion": assessment.method_version, "parameterSha256": assessment.parameter_sha256,
+        "evidenceId": assessment.evidence_id, "sourceSha256": assessment.source_sha256,
+        "predictionOriginTime": assessment.prediction_origin_time.isoformat(),
+        "observationWindow": {"start": assessment.window_start.isoformat(),
+                              "end": assessment.window_end.isoformat()},
+        # Rules over recorded evidence: no causal effect size, no validated accuracy.
+        "causalEffectEstimated": False, "accuracyValidated": False,
+        "judgements": [{
+            "category": row.category, "state": row.state, "reasonCode": row.reason_code,
+            "rationale": row.rationale, "calculation": dict(row.calculation),
+            "evidence": [{
+                "role": ref.role, "sourceKind": ref.source_kind, "sourceId": ref.source_id,
+                "sourceVersion": ref.source_version, "recordedAt": ref.recorded_at.isoformat(),
+                "observedStart": ref.observed_start.isoformat(),
+                "observedEnd": ref.observed_end.isoformat(),
+            } for ref in row.evidence],
+            "limitations": list(row.limitations),
+        } for row in assessment.judgements],
+    }
+
+
+def _unavailable(issue_id: Any, store_id: Any) -> dict[str, Any]:
+    return {
+        "status": "unavailable", "reason": "CURRENT_FORECAST_SOURCE_UNAVAILABLE",
+        "issueId": issue_id, "storeId": store_id, "data": None,
+    }
+
+
+def recorded_alert_forecast(
+    *, alert_id: str, store_id: str, tenant_id: str, repository: Any, engine: Any,
+    issue_id: str | None = None,
+) -> dict[str, Any]:
+    """One saved alert's exact recorded output, joins and saved decision.
+
+    The single verification rule behind an issue's forecast and behind the
+    diagnostic reader's same-store dimension signals. ``issue_id`` is echoed
+    only; the caller owns issue identity and current-scope authorization.
+    """
+    result = _unavailable(issue_id, store_id)
+    if (
+        not _text(tenant_id) or not _text(store_id) or not _text(alert_id)
         or not isinstance(repository, DurableForecastOpsRepository)
         or getattr(getattr(repository, "_store", None), "engine", None) is not engine
         or getattr(getattr(repository, "_store", None), "tenant_id", tenant_id) != tenant_id
     ):
         return result
     try:
-        alert = repository.get_alert(tenant_id, source["id"])
+        alert = repository.get_alert(tenant_id, alert_id)
         if (
-            not isinstance(alert, Alert) or alert.alert_id != source["id"]
-            or alert.tenant_id != tenant_id or alert.store_id != issue["storeId"]
+            not isinstance(alert, Alert) or alert.alert_id != alert_id
+            or alert.tenant_id != tenant_id or alert.store_id != store_id
             or not all(_text(value) for value in (
                 alert.policy_id, alert.policy_version, alert.policy_version_id,
             ))
         ):
             return result
-        history = repository.history(tenant_id, issue["storeId"])
+        history = repository.history(tenant_id, store_id)
         if not isinstance(history, list) or not all(isinstance(row, ForecastOutput) for row in history):
             return result
         candidates = [row for row in history if row.tenant_id == tenant_id
-                      and row.store_id == issue["storeId"]
+                      and row.store_id == store_id
                       and _stable_id("forecast-alert", row.forecast_output_id,
                                      alert.policy_version_id) == alert.alert_id]
         if len(candidates) != 1:
             return result
         output = candidates[0]
-        if type(output.horizon_days) is not int or output.forecast_output_id != _stable_id(
-            "forecast-output", output.prediction_run_id, tenant_id, output.store_id,
-            f"w{output.horizon_days // 7}",
+        if type(output.horizon_days) is not int or output.forecast_output_id != forecast_output_identity(
+            output.prediction_run_id,
+            tenant_id,
+            output.store_id,
+            output.horizon_days // 7,
+            output.target_metric,
         ) or not _matches_alert(alert, output):
             return result
         canonical = repository.get_canonical_forecast(tenant_id, output.forecast_output_id)
@@ -340,22 +509,28 @@ def current_issue_forecast(
         # being returned here or be silently ignored as an orphan.
         related = [row for row in history if row.tenant_id == tenant_id
                    and row.store_id == output.store_id
-                   and row.prediction_run_id == output.prediction_run_id]
+                   and row.prediction_run_id == output.prediction_run_id
+                   and row.target_metric == output.target_metric]
         counterparts = []
-        from uuid import NAMESPACE_URL, uuid5
 
         for weeks in _WEEKS:
-            identity = _stable_id(
-                "forecast-output", output.prediction_run_id, tenant_id, output.store_id,
-                f"w{weeks}",
+            identity = forecast_output_identity(
+                output.prediction_run_id,
+                tenant_id,
+                output.store_id,
+                weeks,
+                output.target_metric,
             )
             domain = [row for row in related if row.horizon_days == weeks * 7]
             if any(row.forecast_output_id != identity for row in domain):
                 return result
             native = canonical if identity == output.forecast_output_id else repository.get_canonical_forecast(tenant_id, identity)
-            prediction_id = "prediction-" + str(uuid5(
-                NAMESPACE_URL, f"{output.prediction_run_id}:{output.store_id}:w{weeks}",
-            ))
+            prediction_id = prediction_identity(
+                output.prediction_run_id,
+                output.store_id,
+                weeks,
+                output.target_metric,
+            )
             matching_predictions = [row for row in predictions if isinstance(row, Prediction)
                                     and row.prediction_id == prediction_id]
             if not domain and native is None and not matching_predictions:
@@ -366,23 +541,35 @@ def current_issue_forecast(
         if any(type(row.horizon_days) is not int
                or row.horizon_days not in tuple(weeks * 7 for weeks in _WEEKS) for row in related):
             return result
+        run_model_versions = {
+            row.model_version
+            for row in history
+            if row.tenant_id == tenant_id
+            and row.store_id == output.store_id
+            and row.prediction_run_id == output.prediction_run_id
+        }
         handoff = repository.get_handoff(
             tenant_id, _stable_id("intervention-handoff", alert.alert_id),
         )
     except Exception as exc:
         raise StoreOpsLiveDataUnavailable("Current ForecastOps source read unavailable") from exc
     try:
-        if not _joined_output(output, canonical, run, predictions):
+        if not _joined_output(
+            output, canonical, run, predictions, run_model_versions=run_model_versions,
+        ):
             return result
         binding = _binding(output)
-        if binding is None:
+        producer_binding = _producer_binding(output) if binding is None else None
+        if binding is None and producer_binding is None:
             result["reason"] = "RECORDED_PRODUCTION_MODEL_BINDING_UNAVAILABLE"
             return result
         for weeks, counterpart, native in counterparts:
             band = getattr(output, f"w{weeks}")
             if (
-                not _joined_output(counterpart, native, run, predictions)
-                or _binding(counterpart) is None
+                not _joined_output(
+                    counterpart, native, run, predictions, run_model_versions=run_model_versions,
+                )
+                or (_binding(counterpart) is None and _producer_binding(counterpart) is None)
                 or (counterpart.p10, counterpart.p50, counterpart.p90)
                 != (band.p10, band.p50, band.p90)
             ):
@@ -391,15 +578,49 @@ def current_issue_forecast(
         # Malformed retained values are not a model result. This contains no
         # database access; SQL failures above still roll back at the route.
         return result
+    spec = resolve_operational_dimension(output.target_metric)
+    if spec is None:
+        return result
+    # An event-rule output is one observed window, not a forecast. Its value
+    # is kept in the NOT NULL band columns for storage integrity only; the read
+    # model never presents it as P10/P50/P90 per 4/8/12/24-week horizon.
+    observed = producer_binding is not None
+    details = output.calculation_details if isinstance(output.calculation_details, dict) else {}
+    window_start = details.get("window_start") if observed else None
+    window_end = details.get("window_end") if observed else None
     result.update(status="recorded", reason=None, data={
         "alertId": alert.alert_id, "forecastOutputId": output.forecast_output_id,
         "predictionRunId": output.prediction_run_id, "forecastVersion": output.forecast_version,
         "targetMetric": output.target_metric,
-        "bands": [{"horizonWeeks": weeks, **getattr(output, f"w{weeks}").to_dict()}
-                  for weeks in _WEEKS],
+        "dimension": spec.to_public_dict(),
+        "valueKind": OBSERVED_WINDOW_VALUE_KIND if observed else "forecast",
+        "observationWindow": {
+            "window": spec.window,
+            "start": window_start if _text(window_start) else None,
+            "end": window_end if _text(window_end) else None,
+        } if observed else None,
+        "bands": [] if observed else [
+            {"horizonWeeks": weeks, **getattr(output, f"w{weeks}").to_dict()}
+            for weeks in _WEEKS
+        ],
         "actualRevenue": output.actual_revenue,
         "siteScoreBaselineP50": output.sitescore_baseline_p50,
         "siteScoreGapRatio": output.sitescore_gap_ratio,
+        "metricValue": (
+            output.metric_value if output.metric_value is not None else output.sitescore_gap_ratio
+        ),
+        "metricNumerator": (
+            output.metric_numerator if output.metric_numerator is not None else output.actual_revenue
+        ),
+        "metricDenominator": (
+            output.metric_denominator
+            if output.metric_denominator is not None
+            else output.sitescore_baseline_p50
+        ),
+        "sourceEventIds": list(output.source_event_ids),
+        "dataProvenance": output.data_provenance,
+        "modelTrained": binding is not None,
+        "calculationDetails": dict(output.calculation_details),
         "trajectoryClass": output.trajectory_class,
         "turningPointProbability": output.turning_point_probability,
         "predictionOriginTime": output.prediction_origin_time.isoformat(),
@@ -411,9 +632,9 @@ def current_issue_forecast(
         "qualityAtRun": _quality_at_run(alert, output, run),
         "alertAtRun": _saved_alert_evidence(alert),
         "recommendationAtAlert": _saved_recommendation(handoff, alert, output),
-        "rootCause": {"state": "unavailable", "reason": "ROOT_CAUSE_CANDIDATE_UNPRODUCED",
-                      "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None},
+        "rootCause": dict(_ROOT_CAUSE_UNPRODUCED),
         "modelBinding": binding,
+        "producerBinding": producer_binding,
         "policy": {"id": alert.policy_id, "version": alert.policy_version,
                    "versionId": alert.policy_version_id},
     })
