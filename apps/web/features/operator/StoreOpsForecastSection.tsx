@@ -20,6 +20,19 @@ type Props = {
 const money = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 2 });
 const amount = (value: number | null) => value === null ? "未提供" : money.format(value);
 const percent = (value: number) => Number.isFinite(value * 100) ? `${amount(value * 100)}%` : `${value}（比例）`;
+// The heuristic index is shown as a plain number, never as a percentage, so it
+// cannot read as a probability; an unobserved value shows its reason, not 0.
+const turningPointText = (forecast: RecordedForecast) => {
+  const index = forecast.turningPointIndex;
+  const probability = forecast.turningPointCalibratedProbability;
+  const indexText = index.value === null ? `未觀測（${index.unobservedReason}）`
+    : `${amount(index.value)}（未校準啟發式指標，不是機率）`;
+  const probabilityText = probability.value === null
+    ? `未提供（${probability.calibrationStatus === "calibrated" ? "已校準" : "未校準"}；${probability.unobservedReason}）`
+    : `${percent(probability.value)}（已校準機率）`;
+  return `轉折啟發式指標：${indexText}；轉折校準機率：${probabilityText}；事件 ${index.eventDefinition.eventVersion}，`
+    + `標籤成熟窗 ${index.labelMaturityWindowDays / 7} 週（成熟於 ${index.labelMaturesAt}）`;
+};
 const quantity = (value: number | null, unit: string) => value === null ? "未提供"
   : unit === "ratio" ? percent(value) : amount(value);
 
@@ -317,10 +330,10 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
           <p>計算方式：{spec.formulaLabel}；來源型態：{dataProvenance}{forecast.modelBinding === null ? "（未訓練模型）" : ""}。</p>
         </> : spec?.key === "unit_cost" ? <>
           <p>實際單位費用：{amount(numerator)} {unit}；基準單位費用：{amount(denominator)} {unit}。</p>
-          <p>相對基準偏離：{percent(metricVal)}；計算方式：{spec.formulaLabel}{forecast.modelBinding !== null ? `；軌跡：${forecast.trajectoryClass}；轉折機率：${percent(forecast.turningPointProbability)}` : `；來源型態：${dataProvenance}（未訓練模型）`}。</p>
+          <p>相對基準偏離：{percent(metricVal)}；計算方式：{spec.formulaLabel}{forecast.modelBinding !== null ? `；軌跡：${forecast.trajectoryClass}；${turningPointText(forecast)}` : `；來源型態：${dataProvenance}（未訓練模型）`}。</p>
         </> : <>
           <p>實際營收：{amount(forecast.actualRevenue)}；SiteScore P50 基準：{amount(forecast.siteScoreBaselineP50)}（{unit}）。</p>
-          <p>軌跡：{forecast.trajectoryClass}；相對基準差距：{percent(forecast.siteScoreGapRatio)}；轉折機率：{percent(forecast.turningPointProbability)}。</p>
+          <p>軌跡：{forecast.trajectoryClass}；相對基準差距：{percent(forecast.siteScoreGapRatio)}；<span data-testid="forecast-turning-point">{turningPointText(forecast)}</span>。</p>
         </>}
         {spec ? <>
           <p role="status">營運維度：{spec.label}（{spec.key}）；觀測量單位：{spec.unit}；比較值單位：{spec.metricValueUnit}；觀測窗：{spec.window}；分母：{spec.denominatorLabel}。</p>
