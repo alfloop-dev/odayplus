@@ -4735,6 +4735,150 @@ class SparseDriftRebuildTests(unittest.TestCase):
         asked, ok, message = self._lease()
         self._assert_kept(worktree, "rebuild_refused: untracked content :(top)pkg/stray", asked, ok, message)
 
+    # --- round 7: Git still at work, links never opened, the last check, ----
+    # --- the canonical task and the registration the lease hands out --------
+
+    def test_reclaim_waits_while_git_may_still_be_working_in_the_creation(self) -> None:
+        """A killed supervisor's Git child may still hold the creation: neither entry reclaims it."""
+        home = Path(self.tmp.name) / "worktrees" / "pantheon" / self.TASK.lower()
+
+        def held_index() -> None:
+            registration = Path(self._out(home, "rev-parse", "--path-format=absolute", "--git-dir"))
+            (registration / "index.lock").write_bytes(b"")
+
+        def working_inside() -> None:
+            process = subprocess.Popen(["sleep", "60"], cwd=home)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+
+        for name, (plant, refusal) in {
+            "Git's index lock is held": (held_index, "a Git operation is under way: index.lock"),
+            "a process works inside it": (working_inside, "still in use"),
+        }.items():
+            with self.subTest(name):
+                self.setUp()
+                self._abandoned_creation(f"orchestrator-creating-{self._dead_pid()}-{'a1' * 16}")
+                plant()
+                locked = self._locks()
+                asked, ok, message = self._lease()
+                self.assertIn(refusal, asked or "")
+                self.assertFalse(ok)
+                self.assertIn(refusal, message or "")
+                self.assertEqual(self._locks(), locked, "nothing reclaimed while Git may be at work")
+                self.assertTrue(os.path.lexists(home / ".git"))
+                self.assertNotIn(self.TASK, (self.state.get("worker_worktrees") or {}).get("leases") or {})
+
+    def test_protected_launch_never_opens_a_hard_linked_git_link(self) -> None:
+        _asked, ok, message = self._lease("GUARD-007")
+        self.assertTrue(ok, message)
+        guard = Path(self.state["worker_worktrees"]["leases"]["GUARD-007"]["path"])
+        secret = Path(self.tmp.name) / "protected-body.txt"
+        secret.write_text("gitdir: protected content\n", encoding="utf-8")
+        linked = guard.with_name("linked-001")
+        linked.mkdir()
+        os.link(secret, linked / ".git")
+        with self._recorded_opens() as opened, self.assertRaises(worktree_cleanliness.ProtectedExecutionUnavailable) as refused:
+            worktree_cleanliness.plan_protected_execution(guard, [self.BODY])
+        self.assertIn("linked-001", str(refused.exception))
+        self.assertNotIn(str(linked / ".git"), opened)
+        self.assertNotIn(str(secret), opened)
+
+    def _refused_by_the_last_protection_check(self):
+        """The final body check refuses exactly the checkout a creation still holds locked by its nonce."""
+        real = worktree_cleanliness.protected_body_checkout_refusal
+
+        def refused(path, *args, **kwargs):
+            registration = worker_workspace._linked_registration(Path(path))
+            try:
+                locked = (registration / "locked").read_text(encoding="utf-8") if registration else ""
+            except OSError:
+                locked = ""
+            if kwargs.get("require_sparse") and locked.startswith("orchestrator-creating-"):
+                return "injected: protected body present"
+            return real(path, *args, **kwargs)
+
+        return mock.patch.object(worker_workspace, "protected_body_checkout_refusal", side_effect=refused)
+
+    def test_rebuilt_checkout_refused_by_the_last_protection_check_puts_the_old_one_back(self) -> None:
+        worktree = self._pushed_task_checkout()
+        head = self._out(worktree, "rev-parse", "HEAD")
+        self._drift(worktree)
+        before = self._footprint(self.TASK)
+        with self._refused_by_the_last_protection_check():
+            _asked, ok, message = self._lease(ask=False)
+        self.assertFalse(ok)
+        self.assertIn("injected: protected body present", message or "")
+        self._assert_put_back(worktree, head, before, message)
+        self.assertEqual(self._locks(), {}, "no registration of the refused rebuild is left")
+        # The original index and commit come back whole; the next round rebuilds once.
+        asked, ok, message = self._lease()
+        self.assertIsNone(asked)
+        self.assertTrue(ok, message)
+        self._assert_rebuilt(worktree, head)
+        self.assertEqual(self._rebuilds(), 1)
+
+    def test_first_creation_refused_by_the_last_protection_check_stays_whole_and_unlocked(self) -> None:
+        home = Path(self.tmp.name) / "worktrees" / "pantheon" / self.TASK.lower()
+        with self._refused_by_the_last_protection_check():
+            _asked, ok, message = self._lease(ask=False)
+        self.assertFalse(ok)
+        self.assertIn("protected_metadata_refused: injected: protected body present", message or "")
+        # The existing contract: left in place, unlocked, never leased.
+        self.assertEqual(self._registrations(self.BRANCH), [str(home)])
+        self.assertEqual(self._locks(), {})
+        self.assertNotIn(self.TASK, (self.state.get("worker_worktrees") or {}).get("leases") or {})
+
+    def test_reclaim_requires_the_canonical_task_for_the_question_and_the_lease(self) -> None:
+        home = self._abandoned_creation(f"orchestrator-creating-{self._dead_pid()}-{'c4' * 16}")
+        refusal = f"canonical task record for {self.TASK} is unavailable"
+        for board in ("{ not json", json.dumps({"tasks": []})):
+            with self.subTest(board):
+                locked = self._locks()
+                # The request still carries a full snapshot of the task.
+                asked, ok, message = self._lease(board=board)
+                self.assertIn(refusal, asked or "")
+                self.assertFalse(ok)
+                self.assertIn(refusal, message or "")
+                self.assertEqual(self._locks(), locked, "nothing reclaimed on a snapshot")
+                self.assertTrue(os.path.lexists(home / ".git"))
+                self.assertNotIn(self.TASK, (self.state.get("worker_worktrees") or {}).get("leases") or {})
+        self._assert_one_lease_next_round(self.TASK, self.BRANCH, {})
+
+    def test_lease_is_revoked_when_its_registration_changed_before_the_release(self) -> None:
+        """A registration swapped in after the identity was read is neither handed out nor removed."""
+        home = Path(self.tmp.name) / "worktrees" / "pantheon" / self.TASK.lower()
+
+        def replace(lock: tuple[str, ...], add: bool):
+            def seeding(*_args, **_kwargs):
+                subprocess.run(["git", "worktree", "remove", "--force", "--force", str(home)], cwd=self.checkout, check=True)
+                if add:
+                    self._git(self.checkout, "worktree", "add", *lock, "-b", "their/LINE", str(home), self.base)
+                    (home / "theirs.txt").write_text("only copy\n", encoding="utf-8")
+                return []
+
+            return mock.patch.object(supervisor, "materialize_worker_context_files", side_effect=seeding)
+
+        for name, (lock, add) in {
+            "another checkout": ((), True),
+            "a checkout a person locked": (("--lock", "--reason", "kept by a person"), True),
+            "nothing at all": ((), False),
+        }.items():
+            with self.subTest(name):
+                self.setUp()
+                self.seeds = ()
+                with replace(lock, add):
+                    _asked, ok, message = self._lease(ask=False)
+                self.seeds = None
+                self.assertFalse(ok)
+                self.assertIn("is no longer the registration this lease created", message or "")
+                self.assertNotIn(self.TASK, (self.state.get("worker_worktrees") or {}).get("leases") or {})
+                if add:
+                    self.assertEqual(self._registrations("their/LINE"), [str(home)])
+                    self.assertEqual((home / "theirs.txt").read_text(encoding="utf-8"), "only copy\n")
+                    self.assertEqual(self._locks(), {str(home): "kept by a person"} if lock else {})
+                else:
+                    self.assertFalse(os.path.lexists(home))
+
 
 if __name__ == "__main__":
     unittest.main()
