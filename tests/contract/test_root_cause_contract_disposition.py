@@ -64,7 +64,9 @@ def test_forecastops_does_not_manufacture_fake_root_cause_producer() -> None:
     # ForecastOutput carries trajectory and turning point, not fake root causes
     field_names = {f.name for f in ForecastOutput.__dataclass_fields__.values()}
     assert "trajectory_class" in field_names
-    assert "turning_point_probability" in field_names
+    assert "turning_point_index" in field_names
+    assert "turning_point_calibrated_probability" in field_names
+    assert "turning_point_probability" not in field_names
     assert "root_cause" not in field_names
     assert "cause_candidate" not in field_names
 

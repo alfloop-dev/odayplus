@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -20,6 +21,10 @@ from modules.forecastops import (
     StoreDayObservation,
     calculate_forecast_precision,
     default_forecast_alert_policy,
+)
+from modules.forecastops.domain.forecasting import (
+    TURNING_POINT_LEGACY_UNRECORDED,
+    ForecastOutput,
 )
 from shared.auth import Role
 from shared.governance import InMemoryDecisionPolicyRepository
@@ -517,3 +522,114 @@ def test_durable_repository_feedback_persistence(tmp_path) -> None:
     all_fb = repo.list_feedbacks(TENANT_ID, store_id="store-durable-001")
     assert len(all_fb) == 1
     assert all_fb[0].feedback_id == fb1.feedback_id
+
+
+@pytest.mark.parametrize(
+    "field_name", ["turning_point_index", "turning_point_calibrated_probability"]
+)
+def test_feedback_cannot_overwrite_turning_point_outputs(field_name: str) -> None:
+    """ODP-BR-GOV-001 also covers both turning-point outputs (W31)."""
+    service = ForecastOpsService(
+        repository=InMemoryForecastOpsRepository(), policy_repository=_policy_repository()
+    )
+    with pytest.raises(ForecastOpsError, match=f"ODP-BR-GOV-001 violation.*{field_name}"):
+        service.submit_feedback(
+            TENANT_ID,
+            store_id="store-001",
+            feedback_type=FeedbackType.CONTEXT_ANNOTATION,
+            reason="attempt to set a turning point directly",
+            actor="attacker",
+            raw_payload={"store_id": "store-001", field_name: {"value": 0.9}},
+        )
+
+
+def test_outcome_correction_reforecast_binds_turning_points_to_its_own_version() -> None:
+    """W31: a corrected re-forecast carries turning points of its own output version.
+
+    The previous version's turning point cannot be attached to the new bands,
+    engine, model and dataset, and the re-forecast never reuses its value.
+    """
+    repository = InMemoryForecastOpsRepository()
+    service = ForecastOpsService(repository=repository, policy_repository=_policy_repository())
+    observations = _create_sample_observations(base_revenue=50_000.0, days=7)
+    service.ingest_timeseries(observations, tenant_id=TENANT_ID)
+    initial = service.forecast(
+        [
+            ForecastInput(
+                tenant_id=TENANT_ID,
+                store_id="store-001",
+                observations=observations,
+                prediction_origin_time=PREDICTION_TIME,
+            )
+        ],
+        scored_at=PREDICTION_TIME,
+    ).forecasts[0]
+    feedback = service.submit_feedback(
+        TENANT_ID,
+        store_id="store-001",
+        feedback_type=FeedbackType.OUTCOME_CORRECTION,
+        target_date_start="2026-06-07",
+        target_date_end="2026-06-07",
+        corrected_revenue=150_000.0,
+        reason="POS terminal missed a settlement batch",
+        actor="ops-manager-bob",
+    )
+    _approved, corrected = service.approve_outcome_correction(
+        TENANT_ID, feedback.feedback_id, actor="data-owner-claire", note="bank statement"
+    )
+    assert corrected is not None
+    assert corrected.forecast_output_id != initial.forecast_output_id
+    for output in (initial, corrected):
+        assert output.turning_point_index.binding == output.output_binding
+        assert output.turning_point_calibrated_probability.binding == output.output_binding
+    # The correction changed the latest revenue, so the index is recomputed.
+    assert corrected.turning_point_index.value != initial.turning_point_index.value
+
+    with pytest.raises(ForecastOpsError, match="different forecast output version"):
+        replace(corrected, turning_point_index=initial.turning_point_index)
+    with pytest.raises(ForecastOpsError, match="different forecast output version"):
+        replace(
+            corrected,
+            turning_point_calibrated_probability=initial.turning_point_calibrated_probability,
+        )
+
+
+def test_durable_forecast_reload_keeps_turning_points_and_drops_legacy_probability(
+    tmp_path,
+) -> None:
+    """Durable reload keeps both bound outputs; a pre-W31 pickle reloads as unobserved."""
+    from shared.infrastructure.persistence.engine import SqliteEngine
+
+    repo = DurableForecastOpsRepository(SqliteDocumentStore(SqliteEngine(tmp_path / "tp.db")))
+    service = ForecastOpsService(repository=repo, policy_repository=_policy_repository())
+    saved = service.forecast(
+        [
+            ForecastInput(
+                tenant_id=TENANT_ID,
+                store_id="store-durable-tp",
+                observations=_create_sample_observations(store_id="store-durable-tp", days=7),
+                prediction_origin_time=PREDICTION_TIME,
+            )
+        ],
+        scored_at=PREDICTION_TIME,
+    ).forecasts[0]
+    (reloaded,) = repo.history(TENANT_ID, "store-durable-tp")
+    assert reloaded == saved
+    assert reloaded.turning_point_index.binding == reloaded.output_binding
+
+    # A payload written before the split holds only the heuristic, named as a
+    # probability, with no event, window, denominator or calibration record.
+    legacy_state = {
+        key: value
+        for key, value in saved.__dict__.items()
+        if key not in ("turning_point_index", "turning_point_calibrated_probability")
+    }
+    legacy_state["turning_point_probability"] = 0.42
+    legacy = ForecastOutput.__new__(ForecastOutput)
+    legacy.__setstate__(legacy_state)
+    assert not hasattr(legacy, "turning_point_probability")
+    for output in (legacy.turning_point_index, legacy.turning_point_calibrated_probability):
+        assert output.value is None
+        assert output.unobserved_reason == TURNING_POINT_LEGACY_UNRECORDED
+        assert output.binding == legacy.output_binding
+    assert "turning_point_probability" not in legacy.to_dict()

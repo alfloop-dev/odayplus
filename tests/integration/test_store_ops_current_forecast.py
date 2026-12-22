@@ -38,6 +38,7 @@ from shared.infrastructure.persistence.repositories import (
     DurableForecastOpsRepository,
     InMemoryStoreRepository,
 )
+from tests.integration._forecast_output_fixtures import rebound_output
 from tests.security.test_feature_flag_admin_authorization import ISSUER, SIGNING_KEY, _headers
 
 TENANT, STORE, OTHER = "forecast-read-tenant", "forecast-read-store", "forecast-other-store"
@@ -284,7 +285,7 @@ def test_malformed_ambiguous_or_unbound_source_stays_unavailable_without_latest_
             "foreign-output": {"tenant_id": "forecast-foreign-tenant"},
             "naive-origin": {"prediction_origin_time": ORIGIN.replace(tzinfo=None)},
         }[fault]
-        case.documents.put(collection, forecast.forecast_output_id, replace(forecast, **changes),
+        case.documents.put(collection, forecast.forecast_output_id, rebound_output(forecast, **changes),
                            group_key=STORE, seq=forecast.forecast_version)
     before, calls = _business_rows(case), case.inference.calls
     response = _read(case)
@@ -296,7 +297,7 @@ def test_malformed_ambiguous_or_unbound_source_stays_unavailable_without_latest_
 
 
 def test_later_unrelated_forecast_does_not_replace_the_exact_alert_run(case):
-    later = replace(case.output, forecast_output_id="unrelated-later-output",
+    later = rebound_output(case.output, forecast_output_id="unrelated-later-output",
                     prediction_run_id="unrelated-later-run", forecast_version=999)
     case.documents.put(case.forecasts._collection(case.forecasts._FORECASTS, TENANT),
                        later.forecast_output_id, later, group_key=STORE, seq=999)

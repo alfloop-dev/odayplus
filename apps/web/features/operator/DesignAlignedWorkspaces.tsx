@@ -19,6 +19,7 @@ import styles from "./designAligned.module.css";
 import { ISSUE_STATUSES, STORE_OPS_LIGHT_DIMENSIONS } from "./types";
 import type { AuditEvent, EvidenceItem, Issue, Severity, Store, StoreLightStatus, OperatorRoleId, StoreHealthAvailability, StoreHealthSlotAvailability, StoreOpsHealthAvailability, StoreOpsLightDimension } from "./types";
 import { STORE_OPS_REFRESH_EVENT, type StoreOpsWorkflowDialogType } from "./storeOpsWorkflowTypes";
+import { STORE_OPS_COMMAND_STATUS_LABELS, UPSTREAM_COMMAND_ACTION_LABELS, storeOpsCommandEntries } from "./storeOpsWorkflowRecords";
 import {
   filterStoreOpsIssues,
   getIssueEvidence,
@@ -81,6 +82,8 @@ type StoreOpsApiState = {
   auditEvents: AuditEvent[];
   fourLightSummary: StoreOpsLightSummary[];
   healthAvailability?: StoreOpsHealthAvailability;
+  /** Server-derived upstream command view per issue id; kept beside the issue rows. */
+  commandLedger?: unknown;
   count: number;
   source?: string;
 };
@@ -189,6 +192,29 @@ export function inspectStoreOpsApiPayload(
     return "empty";
   }
   return "ready";
+}
+
+function StoreOpsCommandLedger({ issueId, ledger }: { issueId: string; ledger: unknown }) {
+  const entries = storeOpsCommandEntries(ledger, issueId);
+  if (entries === null) return <div className={styles.nextStep} data-testid="store-ops-command-ledger" role="status">命令與上游結果資料無法核對，未顯示執行狀態。</div>;
+  if (entries.length === 0) return null;
+  return (
+    <div className={styles.nextStep} data-testid="store-ops-command-ledger">
+      <strong>命令與上游結果</strong>
+      <ul>
+        {entries.map((entry) => (
+          <li data-command-status={entry.status} data-execution-confirmed={entry.executionConfirmed} key={entry.commandId}>
+            {UPSTREAM_COMMAND_ACTION_LABELS[entry.actionType]}：{STORE_OPS_COMMAND_STATUS_LABELS[entry.status]}
+            {entry.status === "timeout" && entry.timeoutSource === "reply_window_elapsed" ? `（回覆期限 ${entry.resultDeadlineAt} 已過）` : null}
+            {entry.latestResult?.receivedAfterDeadline ? "（逾期後才收到回覆）" : null}
+            {entry.latestResult?.upstreamReference ? `；上游參考 ${entry.latestResult.upstreamReference}` : null}
+            {entry.latestResult?.attachments.length ? `；附件 ${entry.latestResult.attachments.map((ref) => `${ref.id}（SHA-256 ${ref.contentSha256.slice(0, 12)}…）`).join("、")}` : null}
+          </li>
+        ))}
+      </ul>
+      <small>結果經營運 API 回填；外部 IoT／客服系統的實際串接未在此驗證。</small>
+    </div>
+  );
 }
 
 function hasStoreOpsRenderData(payload: unknown): payload is StoreOpsApiState {
@@ -1515,6 +1541,7 @@ export function DesignStoreOpsWorkspace({
                 ? "查看下方保存政策建議，確認後再依既有流程建立處置。"
                 : "此告警尚無可核對的保存建議。"
               : getAiRecommendation(issue)}</div>
+            {!fixturePresentation ? <StoreOpsCommandLedger issueId={issue.id} ledger={apiState?.commandLedger} /> : null}
           </section>
 
           <section className={styles.storeStrip}>

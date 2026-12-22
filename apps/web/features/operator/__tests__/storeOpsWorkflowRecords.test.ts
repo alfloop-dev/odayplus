@@ -1,6 +1,6 @@
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { confirmsWorkflowRecord, hasExplicitWorkflowOffset, latestWorkflowRecord, normalizeWorkflowSubmission, type WorkflowRecord } from "../storeOpsWorkflowRecords";
+import { STORE_OPS_COMMAND_STATUS_LABELS, UPSTREAM_COMMAND_ACTION_LABELS, confirmsWorkflowRecord, hasExplicitWorkflowOffset, isUpstreamCommandAction, latestWorkflowRecord, normalizeWorkflowSubmission, storeOpsCommandEntries, type WorkflowRecord } from "../storeOpsWorkflowRecords";
 import { digestRecord, nativeWorkflowRecordCases, reviewIssue, workflowReceiptForRecord } from "./storeOpsPersistedReviews.fixtures";
 describe("actual native seven-action manual record contract", () => {
   beforeEach(() => vi.stubGlobal("crypto", webcrypto)); afterEach(() => vi.unstubAllGlobals());
@@ -60,5 +60,55 @@ describe("actual native seven-action manual record contract", () => {
     expect(hasExplicitWorkflowOffset("2026-10-20 09:00")).toBe(false);
     expect(hasExplicitWorkflowOffset("2026-10-20")).toBe(false);
     expect(hasExplicitWorkflowOffset("2026-10-20T09:00:00+00:00.5")).toBe(true);
+  });
+});
+describe("upstream command ledger: refund and device commands", () => {
+  const sha = "ab".repeat(32);
+  const entry = (actionType: string, status: string, overrides: Record<string, unknown> = {}) => ({
+    commandId: `AUD-${actionType}-${status}`, actionType, requestedAt: "2026-12-22T00:00:00+00:00",
+    resultDeadlineAt: "2026-12-23T00:00:00+00:00", status, executionConfirmed: status === "succeeded",
+    timeoutSource: status === "timeout" ? "upstream_reported" : null,
+    resultRecordIds: ["AUD-R1"], upstreamConnection: "not_verified",
+    latestResult: { id: "AUD-R1", resultStatus: status, reportedAt: "2026-12-22T00:05:00+00:00", recordedAt: "2026-12-22T00:05:01+00:00",
+      upstreamReference: "SIM-1", receivedAfterDeadline: false, attachments: [{ id: "ATT-0001", contentSha256: sha }] },
+    ...overrides,
+  });
+  it("accepts a persisted refund command request, matching the server action contract", () => {
+    const a = nativeWorkflowRecordCases.find(r => r.action === "actions")!;
+    const record = { ...a.record, submission: { ...a.record.submission, actionType: "refund" } } as WorkflowRecord;
+    expect(latestWorkflowRecord({ ...reviewIssue, workflowRecords: [record] }, "actions").latest?.submission).toMatchObject({ actionType: "refund" });
+    expect(isUpstreamCommandAction("refund")).toBe(true);
+    expect(isUpstreamCommandAction("cleaningCheck")).toBe(false);
+    expect(UPSTREAM_COMMAND_ACTION_LABELS.refund).toBe("退款");
+  });
+  it.each(["refund", "iotRestart"].flatMap(actionType => ["succeeded", "timeout", "unknown", "rejected"].map(status => ({ actionType, status }))))(
+    "$actionType $status: only an upstream success reads as executed, the attachment hash reads back",
+    ({ actionType, status }) => {
+      const [parsed] = storeOpsCommandEntries({ "ISS-1": [entry(actionType, status)] }, "ISS-1")!;
+      expect(parsed.executionConfirmed).toBe(status === "succeeded");
+      expect(parsed.latestResult?.attachments).toEqual([{ id: "ATT-0001", contentSha256: sha }]);
+      const label = STORE_OPS_COMMAND_STATUS_LABELS[parsed.status];
+      if (status === "succeeded") expect(label).toContain("執行成功");
+      else expect(label).not.toContain("成功");
+    });
+  it("keeps a requested command apart from an execution and reads an elapsed window as timeout", () => {
+    const requested = entry("refund", "requested", { latestResult: null, resultRecordIds: [] });
+    const elapsed = entry("iotRestart", "timeout", { latestResult: null, resultRecordIds: [], timeoutSource: "reply_window_elapsed" });
+    const parsed = storeOpsCommandEntries({ "ISS-1": [requested, elapsed] }, "ISS-1")!;
+    expect(parsed.map(row => [row.status, row.executionConfirmed])).toEqual([["requested", false], ["timeout", false]]);
+    expect(STORE_OPS_COMMAND_STATUS_LABELS.requested).toContain("尚未確認執行");
+  });
+  it("refuses a ledger that claims success it does not have", () => {
+    for (const forged of [
+      entry("refund", "timeout", { executionConfirmed: true }),
+      entry("refund", "unknown", { latestResult: { ...entry("refund", "unknown").latestResult, resultStatus: "succeeded" } }),
+      entry("iotRestart", "rejected", { latestResult: null }),
+      entry("refund", "succeeded", { latestResult: { ...entry("refund", "succeeded").latestResult, attachments: [{ id: "ATT-0001", contentSha256: "not-a-hash" }] } }),
+      entry("cleaningCheck", "succeeded"),
+    ]) expect(storeOpsCommandEntries({ "ISS-1": [forged] }, "ISS-1")).toBeNull();
+    expect(storeOpsCommandEntries({ "ISS-1": [entry("refund", "unknown"), entry("refund", "unknown")] }, "ISS-1")).toBeNull();
+    expect(storeOpsCommandEntries(undefined, "ISS-1")).toEqual([]);
+    expect(storeOpsCommandEntries({ "ISS-2": [] }, "ISS-1")).toEqual([]);
+    expect(storeOpsCommandEntries([], "ISS-1")).toBeNull();
   });
 });

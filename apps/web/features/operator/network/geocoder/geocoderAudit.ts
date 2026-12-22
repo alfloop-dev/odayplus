@@ -97,3 +97,24 @@ export function buildRejectionAuditEvent(input: {
     riskSummary: input.riskSummary,
   };
 }
+
+/**
+ * Names one adoption independently of the attempt: the same address, source
+ * request and coordinates. Audit timestamps are rebuilt on every confirm, so
+ * they must never decide whether two confirms are the same adoption.
+ */
+export function geocodeAdoptionIdentity(input: {
+  addressRaw: string;
+  provider: string;
+  providerRequestId: string;
+  latitude: number;
+  longitude: number;
+}): string {
+  return JSON.stringify([
+    input.addressRaw.trim(),
+    input.provider,
+    input.providerRequestId,
+    input.latitude,
+    input.longitude,
+  ]);
+}
