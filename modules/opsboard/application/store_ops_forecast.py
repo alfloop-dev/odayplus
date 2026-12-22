@@ -354,15 +354,12 @@ def _saved_recommendation(handoff: Any, alert: Alert, output: ForecastOutput) ->
 
 def current_issue_forecast(
     *, issue: dict[str, Any], tenant_id: str, repository: Any, engine: Any,
-    root_cause: Any = None,
 ) -> dict[str, Any]:
     """Called inside the existing route transaction, after current issue ABAC.
 
     A missing optional forecast leaves the authorized issue workflow usable.
     SQL failures raise through the transaction so an aborted PG transaction is
     rolled back before the route emits its established safe 503 envelope.
-    ``root_cause`` is the diagnostic reader's Stage C judgement of this issue;
-    it is shown only when its judged identity is this exact recorded Forecast.
     """
     source = issue.get("sourceRef")
     if (
@@ -372,20 +369,36 @@ def current_issue_forecast(
         or issue.get("id") != "ISS-FC-" + source["id"]
     ):
         return _unavailable(issue.get("id"), issue.get("storeId"))
-    result = recorded_alert_forecast(
+    return recorded_alert_forecast(
         alert_id=source["id"], store_id=issue["storeId"], tenant_id=tenant_id,
         repository=repository, engine=engine, issue_id=issue["id"],
     )
-    if root_cause is not None and result["status"] == "recorded":
-        result["data"]["rootCause"] = _root_cause(
-            root_cause, tenant_id=tenant_id, store_id=issue["storeId"], issue_id=issue["id"],
-            data=result["data"],
-        )
-    return result
 
 
 _ROOT_CAUSE_UNPRODUCED = {"state": "unavailable", "reason": "ROOT_CAUSE_CANDIDATE_UNPRODUCED",
                           "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None}
+
+
+def with_root_cause(forecast: dict[str, Any], assessment: Any, *, tenant_id: str) -> dict[str, Any]:
+    """Show the diagnostic reader's Stage C judgement on an issue forecast.
+
+    ``forecast`` is a ``current_issue_forecast`` result; ``assessment`` is
+    the reader's judgement of the same issue, or ``None`` when the reader
+    denied or could not read its sources (ROOT_CAUSE_EVIDENCE_UNAVAILABLE).
+    It is shown only when its judged identity is this exact recorded
+    Forecast. An unrecorded forecast is returned unchanged.
+    """
+    if forecast.get("status") != "recorded":
+        return forecast
+    data = forecast["data"]
+    data["rootCause"] = (
+        {**_ROOT_CAUSE_UNPRODUCED, "reason": "ROOT_CAUSE_EVIDENCE_UNAVAILABLE"}
+        if assessment is None else _root_cause(
+            assessment, tenant_id=tenant_id, store_id=forecast["storeId"],
+            issue_id=forecast["issueId"], data=data,
+        )
+    )
+    return forecast
 
 
 def _root_cause(

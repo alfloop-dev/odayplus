@@ -741,7 +741,10 @@ def _issue(case):
 
 
 def test_store_ops_forecast_read_shows_traceable_judgements_of_its_own_forecast(diagnostic):
-    from modules.opsboard.application.store_ops_forecast import current_issue_forecast
+    from modules.opsboard.application.store_ops_forecast import (
+        current_issue_forecast,
+        with_root_cause,
+    )
 
     case, _, _ = diagnostic
     event = _DIMENSION_EVENTS["equipment_downtime"][1]["support"]((ORIGIN - 2 * DAY).date())
@@ -750,8 +753,9 @@ def test_store_ops_forecast_read_shows_traceable_judgements_of_its_own_forecast(
     plain = current_issue_forecast(issue=_issue(case), tenant_id=TENANT,
                                    repository=case.forecasts, engine=case.engine)
     assert plain["data"]["rootCause"]["reason"] == "ROOT_CAUSE_CANDIDATE_UNPRODUCED"
-    shown = current_issue_forecast(issue=_issue(case), tenant_id=TENANT, repository=case.forecasts,
-                                   engine=case.engine, root_cause=assessment)
+    shown = with_root_cause(current_issue_forecast(issue=_issue(case), tenant_id=TENANT,
+                                                   repository=case.forecasts, engine=case.engine),
+                            assessment, tenant_id=TENANT)
     assert {key: value for key, value in shown["data"].items() if key != "rootCause"} == {
         key: value for key, value in plain["data"].items() if key != "rootCause"}
     root = shown["data"]["rootCause"]
@@ -785,15 +789,27 @@ def test_store_ops_forecast_read_shows_traceable_judgements_of_its_own_forecast(
     ("prediction_origin_time", ORIGIN - DAY),
 ])
 def test_store_ops_forecast_read_never_shows_another_forecasts_judgement(diagnostic, field, value):
-    from modules.opsboard.application.store_ops_forecast import current_issue_forecast
+    from modules.opsboard.application.store_ops_forecast import (
+        current_issue_forecast,
+        with_root_cause,
+    )
 
     case, _, _ = diagnostic
     foreign = replace(_assess(diagnostic), **{field: value})
-    shown = current_issue_forecast(issue=_issue(case), tenant_id=TENANT, repository=case.forecasts,
-                                   engine=case.engine, root_cause=foreign)
-    assert shown["data"]["rootCause"] == {
+
+    def shown(assessment):
+        return with_root_cause(current_issue_forecast(
+            issue=_issue(case), tenant_id=TENANT, repository=case.forecasts, engine=case.engine,
+        ), assessment, tenant_id=TENANT)["data"]["rootCause"]
+
+    assert shown(foreign) == {
         "state": "unavailable", "reason": "ROOT_CAUSE_SOURCE_MISMATCH",
         "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None}
-    untyped = current_issue_forecast(issue=_issue(case), tenant_id=TENANT, repository=case.forecasts,
-                                     engine=case.engine, root_cause=_assess(diagnostic).to_dict())
-    assert untyped["data"]["rootCause"]["reason"] == "ROOT_CAUSE_SOURCE_MISMATCH"
+    assert shown(_assess(diagnostic).to_dict())["reason"] == "ROOT_CAUSE_SOURCE_MISMATCH"
+    # The reader denied or could not read: unavailable, never another judgement.
+    assert shown(None) == {
+        "state": "unavailable", "reason": "ROOT_CAUSE_EVIDENCE_UNAVAILABLE",
+        "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None}
+    unrecorded = {"status": "unavailable", "reason": "CURRENT_FORECAST_SOURCE_UNAVAILABLE",
+                  "issueId": case.issue_id, "storeId": STORE, "data": None}
+    assert with_root_cause(dict(unrecorded), _assess(diagnostic), tenant_id=TENANT) == unrecorded

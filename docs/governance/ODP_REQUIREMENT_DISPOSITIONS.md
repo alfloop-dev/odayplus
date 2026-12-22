@@ -348,7 +348,16 @@ stateDiagram-v2
 ### 4.8 `ODP-FR-FCT-004`：ForecastOps 預測特徵與根因契約
 
 #### 成員：`ROOT_CAUSE_CANDIDATE`（根因候選）
-- **處置狀態**：`DECIDED`（正式 Requirement Amendment；`status: absent`；`root_cause` 維持 `RESERVED (unproduced)`，不接假生產者）
+- **處置狀態**：`IMPLEMENTATION_READY`（`status: absent`；前一狀態 `DECIDED`）。2026-12-21 負責人核准 W15 Stage C，符合下方 2026-12-09 裁決的重啟條件。
+- **更新紀錄**: `docs/plans/ODP_OPEN_DECISIONS_2026-09-03.md#fct004-root-cause-stage-c-2026-12-21`
+- **指派 (Assigned To)**: `ForecastOps / 營運分析`（`ODP-FORECAST-ROOT-CAUSE-STAGE-C-261221`，W15）；**目標階段**：ODay Plus 12/20 Backlog Track C。
+- **工程處置 (Stage C)**: 單一版本化規則 `forecast-root-cause-traceable-evidence`／`stage-c-v1` 在讀取時判定十一類原因（`supported`／`contradicted`／`unknown`），只用已記錄、同租戶、預測起點以前的 Forecast facts、W28 四維告警與原始事件、門市開幕日及介入執行紀錄。Store Ops 事件證據路由以既有 `ScopedDiagnosticEvidenceReader` 判定，畫面顯示每類的來源 id／版本／時間、計算、理由與限制。不保存判定，不另建根因 repository 或影子評估器，也不宣稱因果效果或準確度。Seasonality 與 Competitor 沒有已准入的來源，維持 `unknown`。
+- **仍保留**: `WorkOrder.root_cause`、`maintenance_work_order_event.root_cause`、`core.work_orders.root_cause` 與 `RootCauseEvidenceCardContract.causeCandidate`（含 `evidenceStrength`、`dataConfidence`）維持 `RESERVED (unproduced)`。
+- **驗收條件**: 每類原因至少有支持、反例與缺資料情境；模擬停機與促銷可追到具體事件與時間；缺資料維持 `unknown`，同版本重跑可重現；過期、未來與外租戶訊號不成為證據；UI 顯示依據與限制。成員待獨立審查與合併驗證後才可改為 `satisfied`。
+
+以下為 2026-12-09 裁決原文（保留於機器清單 history）：
+
+- **2026-12-09 處置狀態**：`DECIDED`（正式 Requirement Amendment；`status: absent`；`root_cause` 維持 `RESERVED (unproduced)`，不接假生產者）
 - **Formal Decision Ref**: `docs/plans/ODP_OPEN_DECISIONS_2026-09-03.md#fct004-root-cause-amendment-2026-12-09`
 - **權威紀錄 (Decision Record)**: Pantheon canonical task `ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001`，activity note `2026-12-09T12:25:46Z` 第 (1) 項（coordinator 記錄的負責人裁決）；由 `ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209` 寫回本清冊。
 - **裁決者 (Decider)**: `蔡尚志 (負責人 / Owner)`
@@ -365,6 +374,7 @@ stateDiagram-v2
 - **歷史 (History，保留)**:
   - 2026-09-03 `ODP-FCT-ROOT-CAUSE-CONTRACT-001` 登錄為 `absent`／`IMPLEMENTATION_READY`（`ForecastOps / Platform Ops`，`Wave 5+`）。當時 `ODP_OPEN_DECISIONS_2026-09-03.md` §8 仍為 `OPEN`；該紀錄是工程實作準備，不是代替人類治理角色建立 Waiver 或 Requirement Amendment。
   - 2026-12-09 同一次負責人檢視先將本成員重新開啟（`OPEN`），隨即裁定 `DECIDED`；中間沒有另外的 `OPEN` 期間。狀態機不允許 `IMPLEMENTATION_READY` 直接轉 `DECIDED`，故 history 記錄這一步。
+  - 2026-12-21 負責人核准 W15 Stage C 範圍與接線，符合重啟條件；`DECIDED` → `IMPLEMENTATION_READY`（狀態機允許），2026-12-09 裁決欄位移入 history。
 - **回歸測試**: `tests/contract/test_root_cause_contract_disposition.py`、`tests/governance/test_remediation_truth_reconciliation.py`。
 
 ---
