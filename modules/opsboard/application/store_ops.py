@@ -220,6 +220,9 @@ def _alert_opened_at_key(value: Any) -> datetime:
     return datetime.min.replace(tzinfo=UTC)
 
 
+_HEALTH_OBSERVATION_ALERT_STATUSES = frozenset({"open", "acknowledged", "in_progress", "closed"})
+
+
 def project_store_ops_health(
     state: Mapping[str, Any],
     *,
@@ -266,7 +269,11 @@ def project_store_ops_health(
                 if not isinstance(status, str):
                     invalid = True
                     break
-                if status not in {"open", "acknowledged", "in_progress"}:
+                # Health is the latest observation in time, whatever the
+                # workflow did with it: closing (or backfilling) the newest
+                # alert must not let an older green resurface without a new
+                # observation. Issue/task projection still drops closed work.
+                if status not in _HEALTH_OBSERVATION_ALERT_STATUSES:
                     continue
                 spec = resolve_alert_dimension(alert)
                 if spec is None:

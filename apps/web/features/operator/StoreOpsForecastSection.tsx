@@ -5,8 +5,10 @@ import { DataStatusBadge, Table, type TableColumnSpec } from "@oday-plus/ui";
 import { Button, StatusBadge } from "./components";
 import { operatorSecurityHeaders } from "./operatorSecurityHeaders";
 import {
-  isObservedWindow, operationalDimensionSpec, readCurrentForecast, recordedQualityAtRun, visibleForecastCsv,
-  type ForecastBand, type ForecastReadGuardFactory, type ForecastReadResult, type RecordedForecast,
+  isObservedWindow, observedCalculation, operationalDimensionSpec, readCurrentForecast, recordedQualityAtRun,
+  visibleForecastCsv,
+  type ForecastBand, type ForecastReadGuardFactory, type ForecastReadResult, type ObservedCalculation,
+  type ObservedSourceEvent, type RecordedForecast,
 } from "./storeOpsForecastClient";
 import styles from "./designAligned.module.css";
 
@@ -69,6 +71,44 @@ function ForecastBandChart({ forecast }: { forecast: RecordedForecast }) {
       {baselineValue !== null ? <span className={styles.legendItem}><i style={{ background: "var(--tone-accent)" }} />{baselineLegend}</span> : null}
     </div>
   </>;
+}
+
+/** The raw events this observed window summed, read from the same output as the CSV. */
+function ObservedSourceEvents({ calculation }: { calculation: ObservedCalculation }) {
+  if (calculation.state !== "recorded") return <p role="status" data-testid="observed-source-events-unavailable">
+    原始事件明細未提供或與輸出事件無法核對；不以聚合值替代。
+  </p>;
+  const { fields, events, breakdown } = calculation;
+  const columns: TableColumnSpec<ObservedSourceEvent>[] = [
+    { id: "eventId", header: "事件", render: row => row.eventId },
+    { id: "businessDate", header: "營業日", render: row => row.businessDate },
+    ...(events.some(row => row.startedAt !== null) ? [
+      { id: "span", header: "起迄", render: (row: ObservedSourceEvent) =>
+        row.startedAt && row.endedAt ? `${row.startedAt} 至 ${row.endedAt}` : "整日" },
+    ] : []),
+    ...(fields.category ? [{ id: "category", header: fields.category.label,
+      render: (row: ObservedSourceEvent) => row.category ?? "未提供" }] : []),
+    { id: "numerator", header: fields.numerator.label,
+      render: row => `${amount(row.numerator)} ${fields.numerator.unit}`, align: "end" },
+    { id: "denominator", header: fields.denominator.label,
+      render: row => row.denominator === null ? "未提供" : `${amount(row.denominator)} ${fields.denominator.unit}`, align: "end" },
+    ...(fields.baseline ? [{ id: "baseline", header: fields.baseline.label, align: "end" as const,
+      render: (row: ObservedSourceEvent) => row.baseline === null ? "未提供" : `${amount(row.baseline)} ${fields.baseline?.unit ?? ""}`.trim() }] : []),
+    ...(fields.faultCode ? [{ id: "faultCode", header: "故障碼",
+      render: (row: ObservedSourceEvent) => row.faultCode ?? "未提供" }] : []),
+  ];
+  return <div data-testid="observed-source-events">
+    <dl data-testid="observed-calculation-breakdown">
+      {breakdown.totalCost !== null ? <><dt>費用合計</dt><dd>{amount(breakdown.totalCost)} TWD</dd></> : null}
+      {breakdown.serviceUnits !== null ? <><dt>服務量合計</dt><dd>{amount(breakdown.serviceUnits)} 單位</dd></> : null}
+      {breakdown.topicCounts.length ? <><dt>客服主題分布</dt>
+        <dd>{breakdown.topicCounts.map(([topic, count]) => `${topic} ${amount(count)} 件`).join("、")}</dd></> : null}
+      {breakdown.machineIds.length ? <><dt>停機設備</dt><dd>{breakdown.machineIds.join("、")}</dd></> : null}
+      {breakdown.faultCodes.length ? <><dt>故障碼</dt><dd>{breakdown.faultCodes.join("、")}</dd></> : null}
+    </dl>
+    <Table columns={columns} data={events} density="compact" getRowKey={row => row.eventId}
+      summary="此觀測窗實際納入的原始事件；與匯出 CSV 的 source_event 列相同" />
+  </div>;
 }
 
 export function useStoreOpsForecastRead({ scopeKey, issueId, storeId, roleId, createAuthenticatedReadGuard }: Props, enabled = true) {
@@ -234,9 +274,11 @@ export function StoreOpsForecastView({ read, storeId, showQuality = true }: { re
           <p>比率於畫面以百分比呈現，CSV 保留原始比率（0.25 = 25%）；金額與單位費用不轉為百分比。</p>
         </> : null}
         <p role="status">資料品質：{forecast.dataQualityScore ?? "未提供"}；來源距預測日：{forecast.dataStalenessDays === null ? "未提供" : `${forecast.dataStalenessDays} 天`}。</p>
-        {observed ? <Table columns={observationColumns} data={[{ id: "observation" }]} density="compact"
-          getRowKey={row => row.id} summary={`單一觀測窗的${spec?.metricValueLabel ?? "指標"}，非預測週期`} />
-          : <>
+        {observed ? <>
+          <Table columns={observationColumns} data={[{ id: "observation" }]} density="compact"
+            getRowKey={row => row.id} summary={`單一觀測窗的${spec?.metricValueLabel ?? "指標"}，非預測週期`} />
+          <ObservedSourceEvents calculation={observedCalculation(forecast)} />
+        </> : <>
             <ForecastBandChart forecast={forecast} />
             <Table columns={columns} data={forecast.bands} density="compact" getRowKey={row => String(row.horizonWeeks)}
               summary={tableSummary} />

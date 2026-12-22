@@ -1980,6 +1980,33 @@ def _recommended_actions_for_dimension(
     return ["review_local_demand", "create_intervention_candidate"]
 
 
+def _require_event_source_snapshots(event_id: str, source_snapshot_ids: Any) -> None:
+    """Every operational event names the source snapshot it was read from.
+
+    The StoreOps evidence contract refuses an output without source snapshots,
+    so an event lacking one must be refused here, before it can raise an alert
+    whose detail and export could never be read back.
+    """
+
+    if (
+        not isinstance(source_snapshot_ids, tuple)
+        or not source_snapshot_ids
+        or not all(isinstance(value, str) and value.strip() for value in source_snapshot_ids)
+    ):
+        raise ForecastOpsError(
+            f"event {event_id!r} must cite at least one non-empty source_snapshot_id"
+        )
+
+
+def _event_source_snapshot_ids(data: Mapping[str, Any]) -> tuple[str, ...]:
+    raw = data.get("source_snapshot_ids")
+    if raw is None or isinstance(raw, (str, bytes)) or not isinstance(raw, Iterable):
+        raise ForecastOpsError(
+            f"event {data.get('event_id')!r} must cite source_snapshot_ids as a list"
+        )
+    return tuple(str(value) for value in raw)
+
+
 @dataclass(frozen=True)
 class UnitCostEvent:
     event_id: str
@@ -1992,6 +2019,9 @@ class UnitCostEvent:
     source_snapshot_ids: tuple[str, ...] = ()
     data_provenance: str = "SIMULATED"
     data_quality_score: float | None = None
+
+    def __post_init__(self) -> None:
+        _require_event_source_snapshots(self.event_id, self.source_snapshot_ids)
 
     @classmethod
     def from_mapping(
@@ -2019,7 +2049,7 @@ class UnitCostEvent:
             total_cost=float(data["total_cost"]),
             service_units=_optional_float(data.get("service_units")),
             baseline_unit_cost=_optional_float(data.get("baseline_unit_cost")),
-            source_snapshot_ids=tuple(str(value) for value in data.get("source_snapshot_ids", ())),
+            source_snapshot_ids=_event_source_snapshot_ids(data),
             data_provenance=str(data.get("data_provenance") or "SIMULATED"),
             data_quality_score=_optional_bounded_float(data.get("data_quality_score")),
         )
@@ -2052,6 +2082,9 @@ class CustomerServiceTopicEvent:
     data_provenance: str = "SIMULATED"
     data_quality_score: float | None = None
 
+    def __post_init__(self) -> None:
+        _require_event_source_snapshots(self.event_id, self.source_snapshot_ids)
+
     @classmethod
     def from_mapping(
         cls,
@@ -2081,7 +2114,7 @@ class CustomerServiceTopicEvent:
                 int(data["total_service_orders"])
                 if data.get("total_service_orders") is not None else None
             ),
-            source_snapshot_ids=tuple(str(value) for value in data.get("source_snapshot_ids", ())),
+            source_snapshot_ids=_event_source_snapshot_ids(data),
             data_provenance=str(data.get("data_provenance") or "SIMULATED"),
             data_quality_score=_optional_bounded_float(data.get("data_quality_score")),
         )
@@ -2120,6 +2153,7 @@ class EquipmentDowntimeEvent:
     def __post_init__(self) -> None:
         """A timed outage needs both bounds and cannot exceed its own span."""
 
+        _require_event_source_snapshots(self.event_id, self.source_snapshot_ids)
         if (self.started_at is None) != (self.ended_at is None):
             raise ForecastOpsError(
                 f"event {self.event_id!r} must provide both started_at and ended_at, or neither"
@@ -2172,7 +2206,7 @@ class EquipmentDowntimeEvent:
             started_at=_parse_datetime(raw_started) if raw_started not in {None, ""} else None,
             ended_at=_parse_datetime(raw_ended) if raw_ended not in {None, ""} else None,
             fault_code=str(data["fault_code"]) if data.get("fault_code") not in {None, ""} else None,
-            source_snapshot_ids=tuple(str(value) for value in data.get("source_snapshot_ids", ())),
+            source_snapshot_ids=_event_source_snapshot_ids(data),
             data_provenance=str(data.get("data_provenance") or "SIMULATED"),
             data_quality_score=_optional_bounded_float(data.get("data_quality_score")),
         )
@@ -2495,8 +2529,15 @@ def _aggregate_event_dimension(
             raise ForecastOpsError(
                 f"event {event.event_id!r} belongs to store {event.store_id!r}, expected {normalized_store!r}"
             )
-    as_of_date = _utc_datetime(as_of).date()
-    eligible = [event for event in events if event.business_date <= as_of_date]
+    origin = _utc_datetime(as_of)
+    # An event is evidence at ``origin`` only once its whole observed span has
+    # elapsed: a timed outage by its ``ended_at``, a date-only daily bucket by
+    # the end of its business day. A same-day future outage or a still-open
+    # daily bucket cannot move the window past the evaluation time.
+    eligible = [event for event in events if _event_interval(event)[1] <= origin]
+    unobserved_event_ids = sorted(
+        str(event.event_id) for event in events if _event_interval(event)[1] > origin
+    )
     if not eligible:
         return _OperationalEventAggregation(
             observation_count=0,
@@ -2510,15 +2551,19 @@ def _aggregate_event_dimension(
             data_quality_score=None,
             staleness_days=None,
             window_anchor_date=None,
-            extra={},
+            extra=(
+                {"unobserved_event_ids": unobserved_event_ids}
+                if unobserved_event_ids else {}
+            ),
         )
     latest_date = max(event.business_date for event in eligible)
-    staleness_days = max((as_of_date - latest_date).days, 0)
-    # The window is a real time span ending at the latest observed event end:
-    # rolling_7d covers seven business days, rolling_24h the 24 hours before
-    # the last outage ended (crossing midnight when the events do).
+    # The window is a real time span ending at the latest fully observed event
+    # end (never after ``origin``): rolling_7d covers seven days, rolling_24h
+    # the 24 hours before the last outage ended (crossing midnight when the
+    # events do). Lateness is measured from that end to the evaluation time.
     window_end = max(_event_interval(event)[1] for event in eligible)
     window_start = window_end - timedelta(days=spec.window_days)
+    staleness_days = int((origin - window_end) // timedelta(days=1))
     window_events = sorted(
         (
             event
@@ -2559,7 +2604,16 @@ def _aggregate_event_dimension(
         data_quality_score=data_quality_score,
         staleness_days=staleness_days,
         window_anchor_date=latest_date.isoformat(),
-        extra=dict(computed.get("extra") or {}),
+        extra={
+            **dict(computed.get("extra") or {}),
+            # The raw included events, retained with the output so the detail
+            # view and export can verify every summed figure at its source.
+            "source_events": [event.to_dict() for event in window_events],
+            **(
+                {"unobserved_event_ids": unobserved_event_ids}
+                if unobserved_event_ids else {}
+            ),
+        },
         window_start=window_start,
         window_end=window_end,
     )

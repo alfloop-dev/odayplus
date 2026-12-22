@@ -221,6 +221,94 @@ function isObservationWindow(value: unknown, window: string): value is Observati
 
 export const isObservedWindow = (forecast: RecordedForecast) => forecast.valueKind === "observed_window";
 
+type ObservedEventField = { key: string; label: string; unit: string };
+export type ObservedEventFieldSpec = {
+  category: { key: string; label: string } | null;
+  numerator: ObservedEventField; denominator: ObservedEventField;
+  baseline: ObservedEventField | null; faultCode: boolean;
+};
+/** Raw event fields the producer sums; labels follow each dimension's own unit. */
+export const OBSERVED_EVENT_FIELDS: Record<Exclude<OperationalDimensionKey, "revenue">, ObservedEventFieldSpec> = {
+  unit_cost: {
+    category: null,
+    numerator: { key: "total_cost", label: "費用", unit: "TWD" },
+    denominator: { key: "service_units", label: "服務量", unit: "單位" },
+    baseline: { key: "baseline_unit_cost", label: "基準單位費用", unit: "TWD/unit" }, faultCode: false,
+  },
+  cs_topic: {
+    category: { key: "topic", label: "客服主題" },
+    numerator: { key: "topic_case_count", label: "主題客訴案件數", unit: "件" },
+    denominator: { key: "total_service_orders", label: "總服務訂單數", unit: "筆" },
+    baseline: null, faultCode: false,
+  },
+  equipment_downtime: {
+    category: { key: "machine_id", label: "設備" },
+    numerator: { key: "downtime_minutes", label: "停機分鐘數", unit: "分鐘" },
+    denominator: { key: "scheduled_minutes", label: "應稼動分鐘數", unit: "分鐘" },
+    baseline: null, faultCode: true,
+  },
+};
+export type ObservedSourceEvent = {
+  eventId: string; businessDate: string; startedAt: string | null; endedAt: string | null;
+  category: string | null; numerator: number; denominator: number | null;
+  baseline: number | null; faultCode: string | null;
+};
+export type ObservedBreakdown = {
+  totalCost: number | null; serviceUnits: number | null;
+  topicCounts: [string, number][]; machineIds: string[]; faultCodes: string[];
+};
+export type ObservedCalculation =
+  | { state: "recorded"; fields: ObservedEventFieldSpec; events: ObservedSourceEvent[]; breakdown: ObservedBreakdown }
+  | { state: "unavailable"; reason: "OBSERVED_SOURCE_EVENTS_UNAVAILABLE" };
+
+const isoDate = (value: unknown): value is string => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+const nullableAware = (value: unknown) => value === null || value === undefined || awareTime(value);
+
+/**
+ * The included raw events and summed breakdown retained with this output.
+ * They are adopted only when they are exactly the output's own source events
+ * (same identities, same order); otherwise nothing is substituted.
+ */
+export function observedCalculation(forecast: RecordedForecast): ObservedCalculation {
+  const unavailable: ObservedCalculation = { state: "unavailable", reason: "OBSERVED_SOURCE_EVENTS_UNAVAILABLE" };
+  if (!isObservedWindow(forecast) || forecast.targetMetric === "revenue") return unavailable;
+  const fields = OBSERVED_EVENT_FIELDS[forecast.targetMetric];
+  const details: unknown = forecast.calculationDetails ?? forecast.producerBinding?.calculationDetails;
+  const expectedIds = forecast.sourceEventIds ?? forecast.producerBinding?.sourceEventIds ?? [];
+  if (!object(details) || !Array.isArray(details.source_events)) return unavailable;
+  const raw = details.source_events;
+  if (raw.length === 0 || raw.length !== expectedIds.length) return unavailable;
+  const events: ObservedSourceEvent[] = [];
+  for (const [index, item] of raw.entries()) {
+    if (!object(item) || item.event_id !== expectedIds[index] || !text(item.event_id)
+      || !isoDate(item.business_date) || !nullableAware(item.started_at) || !nullableAware(item.ended_at)
+      || !finite(item[fields.numerator.key]) || !nullableFinite(item[fields.denominator.key] ?? null)) return unavailable;
+    const category = fields.category ? item[fields.category.key] : null;
+    if (fields.category && !text(category)) return unavailable;
+    const baseline = fields.baseline ? item[fields.baseline.key] ?? null : null;
+    if (!nullableFinite(baseline)) return unavailable;
+    const fault = fields.faultCode ? item.fault_code ?? null : null;
+    if (!nullableText(fault)) return unavailable;
+    events.push({
+      eventId: item.event_id, businessDate: item.business_date,
+      startedAt: (item.started_at as string | null | undefined) ?? null,
+      endedAt: (item.ended_at as string | null | undefined) ?? null,
+      category: category as string | null, numerator: item[fields.numerator.key] as number,
+      denominator: (item[fields.denominator.key] as number | null | undefined) ?? null,
+      baseline: baseline as number | null, faultCode: fault as string | null,
+    });
+  }
+  const topicCounts = object(details.topic_counts)
+    ? Object.entries(details.topic_counts).filter((entry): entry is [string, number] => finite(entry[1]))
+    : [];
+  const textList = (value: unknown) => Array.isArray(value) ? value.filter(text) : [];
+  return { state: "recorded", fields, events, breakdown: {
+    totalCost: finite(details.total_cost) ? details.total_cost : null,
+    serviceUnits: finite(details.service_units) ? details.service_units : null,
+    topicCounts, machineIds: textList(details.machine_ids), faultCodes: textList(details.fault_codes),
+  } };
+}
+
 function isRecordedForecast(value: unknown): value is RecordedForecast {
   if (!object(value)) return false;
   const spec = operationalDimensionSpec(value.targetMetric);
@@ -421,9 +509,11 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
   const featureSnapshotTime = forecast.featureSnapshotTime && awareTime(forecast.featureSnapshotTime)
     ? forecast.featureSnapshotTime : null;
   if (isObservedWindow(forecast)) {
-    // One observed window, exported as one row: no horizon or P10/P50/P90.
+    // One observed window row (no horizon or P10/P50/P90), followed by one
+    // row per raw source event the window summed, from the same output.
     const window = forecast.observationWindow ?? null;
-    const rows: (string | number | null)[][] = [[
+    const calculation = observedCalculation(forecast);
+    const header = [
       "store_id", "value_kind", "target_metric", "dimension_label", "light_dimension",
       "observation_window", "window_start", "window_end",
       "metric_value", "metric_numerator", "metric_denominator", "metric_value_unit",
@@ -435,25 +525,63 @@ export function visibleForecastCsv(forecast: RecordedForecast, storeId: string):
       "feature_snapshot_time", "quality_guard_state_at_run", "quality_evaluated_at", "quality_max_staleness_days",
       "quality_violated_at_run", "quality_on_violation", "actual_alert_level_at_run",
       "threshold_alert_level_at_run", "alert_reason_code",
-    ], [
-      storeId, "observed_window", forecast.targetMetric, spec?.label ?? null, spec?.lightDimension ?? null,
-      window?.window ?? spec?.window ?? null, window?.start ?? null, window?.end ?? null,
-      forecast.metricValue ?? null, forecast.metricNumerator ?? null, forecast.metricDenominator ?? null,
-      spec?.metricValueUnit ?? null,
-      spec?.numeratorLabel ?? null, spec?.numeratorUnit ?? null,
-      spec?.denominatorLabel ?? null, spec?.denominatorUnit ?? null, spec?.unit ?? null,
-      forecast.forecastOutputId, forecast.predictionRunId, forecast.featureVersion, forecast.policy.versionId,
-      forecast.predictionOriginTime, forecast.scoredAt,
-      forecast.sourceSnapshotIds.join(";"), (forecast.sourceEventIds ?? producer?.sourceEventIds ?? []).join(";"),
-      forecast.dataProvenance ?? producer?.dataProvenance ?? null, "false",
-      forecast.dataQualityScore, forecast.dataStalenessDays,
-      producer?.producerKind ?? null, producer?.producerName ?? null, producer?.producerVersion ?? null,
-      producer?.engine ?? null,
-      featureSnapshotTime,
-      quality.state, saved?.evaluatedAt ?? null, saved?.maxStalenessDays ?? null,
-      saved ? String(saved.violated) : null, saved?.onViolation ?? null, saved?.actualAlertLevel ?? null,
-      saved?.thresholdAlertLevel ?? null, saved?.alertReasonCode ?? null,
-    ]];
+      "row_kind", "source_events_state", "total_cost", "service_units", "topic_counts", "machine_ids", "fault_codes",
+      "event_id", "event_business_date", "event_started_at", "event_ended_at",
+      "event_category_label", "event_category", "event_numerator_label", "event_numerator", "event_numerator_unit",
+      "event_denominator_label", "event_denominator", "event_denominator_unit",
+      "event_baseline_label", "event_baseline", "event_baseline_unit", "event_fault_code",
+    ] as const;
+    type Column = typeof header[number];
+    const toRow = (record: Partial<Record<Column, string | number | null>>) => header.map(key => record[key] ?? null);
+    const identity: Partial<Record<Column, string | number | null>> = {
+      store_id: storeId, value_kind: "observed_window", target_metric: forecast.targetMetric,
+      dimension_label: spec?.label ?? null, light_dimension: spec?.lightDimension ?? null,
+      observation_window: window?.window ?? spec?.window ?? null,
+      window_start: window?.start ?? null, window_end: window?.end ?? null,
+      forecast_output_id: forecast.forecastOutputId, prediction_run_id: forecast.predictionRunId,
+      source_events_state: calculation.state,
+    };
+    const breakdown = calculation.state === "recorded" ? calculation.breakdown : null;
+    const summary = toRow({
+      ...identity,
+      metric_value: forecast.metricValue ?? null, metric_numerator: forecast.metricNumerator ?? null,
+      metric_denominator: forecast.metricDenominator ?? null, metric_value_unit: spec?.metricValueUnit ?? null,
+      numerator_label: spec?.numeratorLabel ?? null, numerator_unit: spec?.numeratorUnit ?? null,
+      denominator_label: spec?.denominatorLabel ?? null, denominator_unit: spec?.denominatorUnit ?? null,
+      observed_unit: spec?.unit ?? null,
+      feature_version: forecast.featureVersion, policy_version_id: forecast.policy.versionId,
+      prediction_origin_time: forecast.predictionOriginTime, scored_at: forecast.scoredAt,
+      source_snapshot_ids: forecast.sourceSnapshotIds.join(";"),
+      source_event_ids: (forecast.sourceEventIds ?? producer?.sourceEventIds ?? []).join(";"),
+      data_provenance: forecast.dataProvenance ?? producer?.dataProvenance ?? null, model_trained: "false",
+      data_quality_score: forecast.dataQualityScore, data_staleness_days: forecast.dataStalenessDays,
+      producer_kind: producer?.producerKind ?? null, producer_name: producer?.producerName ?? null,
+      producer_version: producer?.producerVersion ?? null, producer_engine: producer?.engine ?? null,
+      feature_snapshot_time: featureSnapshotTime,
+      quality_guard_state_at_run: quality.state, quality_evaluated_at: saved?.evaluatedAt ?? null,
+      quality_max_staleness_days: saved?.maxStalenessDays ?? null,
+      quality_violated_at_run: saved ? String(saved.violated) : null, quality_on_violation: saved?.onViolation ?? null,
+      actual_alert_level_at_run: saved?.actualAlertLevel ?? null,
+      threshold_alert_level_at_run: saved?.thresholdAlertLevel ?? null, alert_reason_code: saved?.alertReasonCode ?? null,
+      row_kind: "observed_window",
+      total_cost: breakdown?.totalCost ?? null, service_units: breakdown?.serviceUnits ?? null,
+      topic_counts: breakdown ? breakdown.topicCounts.map(([topic, count]) => `${topic}:${count}`).join(";") : null,
+      machine_ids: breakdown ? breakdown.machineIds.join(";") : null,
+      fault_codes: breakdown ? breakdown.faultCodes.join(";") : null,
+    });
+    const eventRows = calculation.state === "recorded" ? calculation.events.map(event => toRow({
+      ...identity, row_kind: "source_event",
+      event_id: event.eventId, event_business_date: event.businessDate,
+      event_started_at: event.startedAt, event_ended_at: event.endedAt,
+      event_category_label: calculation.fields.category?.label ?? null, event_category: event.category,
+      event_numerator_label: calculation.fields.numerator.label, event_numerator: event.numerator,
+      event_numerator_unit: calculation.fields.numerator.unit,
+      event_denominator_label: calculation.fields.denominator.label, event_denominator: event.denominator,
+      event_denominator_unit: calculation.fields.denominator.unit,
+      event_baseline_label: calculation.fields.baseline?.label ?? null, event_baseline: event.baseline,
+      event_baseline_unit: calculation.fields.baseline?.unit ?? null, event_fault_code: event.faultCode,
+    })) : [];
+    const rows: (string | number | null)[][] = [[...header], summary, ...eventRows];
     return "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
   }
   if (forecast.targetMetric !== "revenue") {

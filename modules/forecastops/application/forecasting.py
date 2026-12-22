@@ -221,19 +221,14 @@ class ForecastOpsService:
                             tzinfo=UTC,
                         )
                     )
-                elif item.operational_events:
-                    eligible_dates = [
-                        event.business_date
-                        for event in item.operational_events
-                        if event.business_date <= origin.date()
-                    ]
-                    if eligible_dates:
-                        candidate_snapshot = datetime.combine(
-                            max(eligible_dates) + timedelta(days=1),
-                            time.min,
-                            tzinfo=UTC,
-                        )
-                        feature_snapshots.append(min(candidate_snapshot, origin))
+            # Event-rule outputs record the end of the events they actually
+            # included (never after origin); that span is their time basis.
+            for forecast in forecasts:
+                if forecast.target_metric == OperationalDimension.REVENUE.value:
+                    continue
+                window_end = (forecast.calculation_details or {}).get("window_end")
+                if isinstance(window_end, str) and window_end:
+                    feature_snapshots.append(datetime.fromisoformat(window_end))
             feature_snapshot_time = max(feature_snapshots, default=origin)
             selected_horizons = sorted(
                 {f"w{item.horizon_days // 7}" for item in normalized_inputs}
@@ -596,28 +591,23 @@ class ForecastOpsService:
         forecast_output_id: str,
     ) -> dict[str, Any]:
         """Evaluate forecast precision, excluding periods with active CONTEXT_ANNOTATION."""
-        canonical = self.repository.get_canonical_forecast(tenant_id, forecast_output_id)
-        if canonical is None:
-            forecasts = [
+        # Look the output up by identity in the store's retained history: a
+        # later same-batch output of another dimension must not hide it.
+        forecast = next(
+            (
                 f
-                for f in self.repository.latest_forecasts(tenant_id)
+                for f in self.repository.history(tenant_id, store_id)
                 if f.forecast_output_id == forecast_output_id
-            ]
-            if not forecasts:
-                raise ForecastOpsNotFoundError(f"forecast {forecast_output_id} not found")
-            forecast = forecasts[0]
-        else:
-            forecast = next(
-                (
-                    f
-                    for f in self.repository.latest_forecasts(tenant_id)
-                    if f.forecast_output_id == forecast_output_id
-                ),
-                None,
-            )
-            if forecast is None:
-                raise ForecastOpsNotFoundError(f"forecast {forecast_output_id} not found")
-
+            ),
+            None,
+        )
+        if forecast is None:
+            if any(
+                f.forecast_output_id == forecast_output_id
+                for f in self.repository.latest_forecasts(tenant_id)
+            ):
+                raise ForecastOpsError("store_id does not match the forecast output")
+            raise ForecastOpsNotFoundError(f"forecast {forecast_output_id} not found")
         if forecast.store_id != store_id:
             raise ForecastOpsError("store_id does not match the forecast output")
         series = self.repository.get_series(tenant_id, store_id)

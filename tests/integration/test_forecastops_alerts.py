@@ -635,23 +635,27 @@ def _eval_dimension_case(dimension: str, scenario: str):
         )
         return outputs[0], alerts[0], (handoffs[0] if handoffs else None)
 
+    # A date-only daily bucket is evidence only once its business day has
+    # ended, so the current-window cases use the last closed day.
+    closed_day = as_of.date() - timedelta(days=1)
+
     if dimension == "unit_cost":
         events = {
             "normal": [
-                UnitCostEvent("ev-uc-n1", TENANT_ID, store_id, as_of.date(), 1020.0, 100.0, 10.0, ("sim-uc-n1",))
+                UnitCostEvent("ev-uc-n1", TENANT_ID, store_id, closed_day, 1020.0, 100.0, 10.0, ("sim-uc-n1",))
             ],
             "abnormal": [
-                UnitCostEvent("ev-uc-a1", TENANT_ID, store_id, as_of.date(), 1450.0, 100.0, 10.0, ("sim-uc-a1",))
+                UnitCostEvent("ev-uc-a1", TENANT_ID, store_id, closed_day, 1450.0, 100.0, 10.0, ("sim-uc-a1",))
             ],
             "missing": [],
             "zero_denominator": [
-                UnitCostEvent("ev-uc-z1", TENANT_ID, store_id, as_of.date(), 500.0, 0.0, 10.0, ("sim-uc-z1",))
+                UnitCostEvent("ev-uc-z1", TENANT_ID, store_id, closed_day, 500.0, 0.0, 10.0, ("sim-uc-z1",))
             ],
             "late": [
                 UnitCostEvent("ev-uc-l1", TENANT_ID, store_id, as_of.date() - timedelta(days=4), 1450.0, 100.0, 10.0, ("sim-uc-l1",))
             ],
             "recovery": [
-                UnitCostEvent("ev-uc-r1", TENANT_ID, store_id, as_of.date(), 1010.0, 100.0, 10.0, ("sim-uc-r1",))
+                UnitCostEvent("ev-uc-r1", TENANT_ID, store_id, closed_day, 1010.0, 100.0, 10.0, ("sim-uc-r1",))
             ],
         }[scenario]
         alert, handoff = evaluate_unit_cost_events(
@@ -662,20 +666,20 @@ def _eval_dimension_case(dimension: str, scenario: str):
     if dimension == "cs_topic":
         events = {
             "normal": [
-                CustomerServiceTopicEvent("ev-cs-n1", TENANT_ID, store_id, as_of.date(), "refund", 1, 100, ("sim-cs-n1",))
+                CustomerServiceTopicEvent("ev-cs-n1", TENANT_ID, store_id, closed_day, "refund", 1, 100, ("sim-cs-n1",))
             ],
             "abnormal": [
-                CustomerServiceTopicEvent("ev-cs-a1", TENANT_ID, store_id, as_of.date(), "machine_stuck", 12, 100, ("sim-cs-a1",))
+                CustomerServiceTopicEvent("ev-cs-a1", TENANT_ID, store_id, closed_day, "machine_stuck", 12, 100, ("sim-cs-a1",))
             ],
             "missing": [],
             "zero_denominator": [
-                CustomerServiceTopicEvent("ev-cs-z1", TENANT_ID, store_id, as_of.date(), "refund", 2, 0, ("sim-cs-z1",))
+                CustomerServiceTopicEvent("ev-cs-z1", TENANT_ID, store_id, closed_day, "refund", 2, 0, ("sim-cs-z1",))
             ],
             "late": [
                 CustomerServiceTopicEvent("ev-cs-l1", TENANT_ID, store_id, as_of.date() - timedelta(days=4), "machine_stuck", 15, 100, ("sim-cs-l1",))
             ],
             "recovery": [
-                CustomerServiceTopicEvent("ev-cs-r1", TENANT_ID, store_id, as_of.date(), "refund", 1, 100, ("sim-cs-r1",))
+                CustomerServiceTopicEvent("ev-cs-r1", TENANT_ID, store_id, closed_day, "refund", 1, 100, ("sim-cs-r1",))
             ],
         }[scenario]
         alert, handoff = evaluate_cs_topic_events(
@@ -686,20 +690,20 @@ def _eval_dimension_case(dimension: str, scenario: str):
     if dimension == "equipment_downtime":
         events = {
             "normal": [
-                EquipmentDowntimeEvent("ev-eq-n1", TENANT_ID, store_id, as_of.date(), "M-1", 10.0, 1000.0, fault_code=None, source_snapshot_ids=("sim-eq-n1",))
+                EquipmentDowntimeEvent("ev-eq-n1", TENANT_ID, store_id, closed_day, "M-1", 10.0, 1000.0, fault_code=None, source_snapshot_ids=("sim-eq-n1",))
             ],
             "abnormal": [
-                EquipmentDowntimeEvent("ev-eq-a1", TENANT_ID, store_id, as_of.date(), "M-1", 250.0, 1000.0, fault_code="E-502", source_snapshot_ids=("sim-eq-a1",))
+                EquipmentDowntimeEvent("ev-eq-a1", TENANT_ID, store_id, closed_day, "M-1", 250.0, 1000.0, fault_code="E-502", source_snapshot_ids=("sim-eq-a1",))
             ],
             "missing": [],
             "zero_denominator": [
-                EquipmentDowntimeEvent("ev-eq-z1", TENANT_ID, store_id, as_of.date(), "M-1", 30.0, 0.0, fault_code="E-502", source_snapshot_ids=("sim-eq-z1",))
+                EquipmentDowntimeEvent("ev-eq-z1", TENANT_ID, store_id, closed_day, "M-1", 30.0, 0.0, fault_code="E-502", source_snapshot_ids=("sim-eq-z1",))
             ],
             "late": [
                 EquipmentDowntimeEvent("ev-eq-l1", TENANT_ID, store_id, as_of.date() - timedelta(days=3), "M-1", 250.0, 1000.0, fault_code="E-502", source_snapshot_ids=("sim-eq-l1",))
             ],
             "recovery": [
-                EquipmentDowntimeEvent("ev-eq-r1", TENANT_ID, store_id, as_of.date(), "M-1", 5.0, 1000.0, fault_code=None, source_snapshot_ids=("sim-eq-r1",))
+                EquipmentDowntimeEvent("ev-eq-r1", TENANT_ID, store_id, closed_day, "M-1", 5.0, 1000.0, fault_code=None, source_snapshot_ids=("sim-eq-r1",))
             ],
         }[scenario]
         alert, handoff = evaluate_equipment_downtime_events(
