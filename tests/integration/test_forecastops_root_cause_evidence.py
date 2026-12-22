@@ -25,7 +25,10 @@ from modules.forecastops.infrastructure.root_cause_repository import (
 from shared.auth import DataClassification, Principal, Role, Scope
 from shared.infrastructure.persistence.document_store import SqliteDocumentStore
 from shared.infrastructure.persistence.engine import SqliteEngine
-from shared.infrastructure.persistence.repositories import DurableStoreRepository
+from shared.infrastructure.persistence.repositories import (
+    DurableInterventionRepository,
+    DurableStoreRepository,
+)
 from tests.integration.test_store_ops_current_forecast import (
     ORIGIN,
     STORE,
@@ -38,6 +41,12 @@ from tests.integration.test_store_ops_current_forecast import (
 
 @pytest.fixture
 def diagnostic(case):
+    # The Store Ops materializer writes only on a PG-dialect owner, so the
+    # shared fixture observes that dialect while it materializes. Every
+    # diagnostic owner then reads the same real SQLite file on its SQLite
+    # path (the intervention owner's SQL keys on the dialect). Real PG is
+    # covered by test_forecastops_diagnostic_evidence_postgresql.py.
+    case.engine.dialect = "sqlite"
     # Exact owned canonical store rows, not a fake/unbound store repository.
     case.engine.execute("INSERT INTO tenants(tenant_id, tenant_name) VALUES (?, ?)", (TENANT, "Engineering"))
     case.engine.execute(
@@ -54,6 +63,7 @@ def diagnostic(case):
     reader = ScopedDiagnosticEvidenceReader(
         engine=case.engine, forecasts=case.forecasts, issues=case.state,
         stores=stores, evidence=evidence, audit=case.audit,
+        interventions=DurableInterventionRepository(case.documents),
     )
     principal = Principal(
         subject_id="engineering-diagnostic-reader", roles=frozenset({Role.OPERATIONS_MANAGER}),
@@ -195,7 +205,7 @@ def test_actual_audit_failure_rolls_back_new_evidence_without_claiming_WORM_ack(
     assert _rows(case) == before
 
 
-@pytest.mark.parametrize("owner", ["forecasts", "issues", "stores", "evidence", "audit"])
+@pytest.mark.parametrize("owner", ["forecasts", "issues", "stores", "evidence", "audit", "interventions"])
 def test_another_engine_cannot_be_composed_as_same_diagnostic_owner(diagnostic, tmp_path, owner):
     case, reader, _ = diagnostic
     other = SqliteEngine(tmp_path / "other-owner.sqlite")
@@ -209,9 +219,11 @@ def test_another_engine_cannot_be_composed_as_same_diagnostic_owner(diagnostic, 
                  "issues": DurableStoreOpsRepository(documents),
                  "stores": DurableStoreRepository(other),
                  "evidence": DurableDiagnosticEvidenceRepository(documents),
-                 "audit": DurableAuditLog(other)}
+                 "audit": DurableAuditLog(other),
+                 "interventions": DurableInterventionRepository(documents)}
         values = {"engine": case.engine, "forecasts": reader.forecasts, "issues": reader.issues,
-                  "stores": reader.stores, "evidence": reader.evidence, "audit": reader.audit}
+                  "stores": reader.stores, "evidence": reader.evidence, "audit": reader.audit,
+                  "interventions": reader.interventions}
         values[owner] = wrong[owner]
         with pytest.raises(DiagnosticEvidenceUnavailable, match="same SQL owner"):
             ScopedDiagnosticEvidenceReader(**values)
@@ -249,6 +261,7 @@ def test_original_factory_wires_actual_SQL_owner_and_memory_does_not_fallback(tm
         assert reader.issues is bundle.store_ops_repository
         assert reader.stores is bundle.store_repository
         assert reader.audit is bundle.audit_log
+        assert reader.interventions is bundle.intervention_repository
     finally:
         bundle.engine.close()
     memory = build_persistence(mode="memory")

@@ -360,36 +360,60 @@ def current_issue_forecast(
     SQL failures raise through the transaction so an aborted PG transaction is
     rolled back before the route emits its established safe 503 envelope.
     """
-    result = {
-        "status": "unavailable", "reason": "CURRENT_FORECAST_SOURCE_UNAVAILABLE",
-        "issueId": issue.get("id"), "storeId": issue.get("storeId"), "data": None,
-    }
     source = issue.get("sourceRef")
     if (
-        not _text(tenant_id) or not _text(issue.get("storeId"))
+        not _text(issue.get("storeId"))
         or issue.get("source") != "forecastOps" or not isinstance(source, dict)
         or source.get("kind") != "forecastops.alert" or not _text(source.get("id"))
         or issue.get("id") != "ISS-FC-" + source["id"]
+    ):
+        return _unavailable(issue.get("id"), issue.get("storeId"))
+    return recorded_alert_forecast(
+        alert_id=source["id"], store_id=issue["storeId"], tenant_id=tenant_id,
+        repository=repository, engine=engine, issue_id=issue["id"],
+    )
+
+
+def _unavailable(issue_id: Any, store_id: Any) -> dict[str, Any]:
+    return {
+        "status": "unavailable", "reason": "CURRENT_FORECAST_SOURCE_UNAVAILABLE",
+        "issueId": issue_id, "storeId": store_id, "data": None,
+    }
+
+
+def recorded_alert_forecast(
+    *, alert_id: str, store_id: str, tenant_id: str, repository: Any, engine: Any,
+    issue_id: str | None = None,
+) -> dict[str, Any]:
+    """One saved alert's exact recorded output, joins and saved decision.
+
+    The single verification rule behind an issue's forecast and behind the
+    diagnostic reader's same-store dimension signals. ``issue_id`` is echoed
+    only; the caller owns issue identity and current-scope authorization.
+    """
+    result = _unavailable(issue_id, store_id)
+    if (
+        not _text(tenant_id) or not _text(store_id) or not _text(alert_id)
         or not isinstance(repository, DurableForecastOpsRepository)
         or getattr(getattr(repository, "_store", None), "engine", None) is not engine
         or getattr(getattr(repository, "_store", None), "tenant_id", tenant_id) != tenant_id
     ):
         return result
     try:
-        alert = repository.get_alert(tenant_id, source["id"])
+        alert = repository.get_alert(tenant_id, alert_id)
         if (
-            not isinstance(alert, Alert) or alert.alert_id != source["id"]
-            or alert.tenant_id != tenant_id or alert.store_id != issue["storeId"]
+            not isinstance(alert, Alert) or alert.alert_id != alert_id
+            or alert.tenant_id != tenant_id or alert.store_id != store_id
             or not all(_text(value) for value in (
                 alert.policy_id, alert.policy_version, alert.policy_version_id,
             ))
         ):
             return result
-        history = repository.history(tenant_id, issue["storeId"])
+        history = repository.history(tenant_id, store_id)
         if not isinstance(history, list) or not all(isinstance(row, ForecastOutput) for row in history):
             return result
         candidates = [row for row in history if row.tenant_id == tenant_id
-                      and row.store_id == issue["storeId"]
+                      and row.store_id == store_id
                       and _stable_id("forecast-alert", row.forecast_output_id,
                                      alert.policy_version_id) == alert.alert_id]
         if len(candidates) != 1:
