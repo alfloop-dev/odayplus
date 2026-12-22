@@ -1299,8 +1299,10 @@ def _registered_worktrees(cwd: Path) -> list[Path]:
 def _relocated_checkouts(directories: Iterable[Path], common_dir: Path) -> list[Path]:
     """Every directory directly in ``directories`` whose ``.git`` link leads into ``common_dir``'s worktrees.
 
-    Only the link file is read, never anything else of the checkout.  A link
-    that cannot be read refuses the launch rather than leave a checkout out.
+    Only the link file is read, never anything else of the checkout, and only
+    once ``is_safe_context_destination`` judged it a plain file of its own.  A
+    link that cannot be read, or may share another file's content (a hard
+    link), refuses the launch rather than leave a checkout out.
     A shared top-level directory (``_UNSHADOWABLE``) is never a managed one
     and is not searched.
     """
@@ -1320,6 +1322,13 @@ def _relocated_checkouts(directories: Iterable[Path], common_dir: Path) -> list[
                     continue
                 if not stat.S_ISREG(link.lstat().st_mode):
                     continue
+                # The rule every seed obeys, judged before the open: a hard
+                # link may share any other file's content, a protected one
+                # included, so it is never opened and the launch is refused.
+                if not is_safe_context_destination(Path(entry.path), ".git"):
+                    raise ProtectedExecutionUnavailable(
+                        f"{link} is not a plain link file (hard-linked or leading elsewhere); it is not opened"
+                    )
                 kind, _, admin = link.read_text(encoding="utf-8").strip().partition(": ")
             except (FileNotFoundError, NotADirectoryError):
                 continue

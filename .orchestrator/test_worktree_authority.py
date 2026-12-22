@@ -4740,7 +4740,6 @@ class SparseDriftRebuildTests(unittest.TestCase):
 
     def test_reclaim_waits_while_git_may_still_be_working_in_the_creation(self) -> None:
         """A killed supervisor's Git child may still hold the creation: neither entry reclaims it."""
-        home = Path(self.tmp.name) / "worktrees" / "pantheon" / self.TASK.lower()
 
         def held_index() -> None:
             registration = Path(self._out(home, "rev-parse", "--path-format=absolute", "--git-dir"))
@@ -4757,7 +4756,7 @@ class SparseDriftRebuildTests(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.setUp()
-                self._abandoned_creation(f"orchestrator-creating-{self._dead_pid()}-{'a1' * 16}")
+                home = self._abandoned_creation(f"orchestrator-creating-{self._dead_pid()}-{'a1' * 16}")
                 plant()
                 locked = self._locks()
                 asked, ok, message = self._lease()
@@ -4846,10 +4845,10 @@ class SparseDriftRebuildTests(unittest.TestCase):
 
     def test_lease_is_revoked_when_its_registration_changed_before_the_release(self) -> None:
         """A registration swapped in after the identity was read is neither handed out nor removed."""
-        home = Path(self.tmp.name) / "worktrees" / "pantheon" / self.TASK.lower()
 
         def replace(lock: tuple[str, ...], add: bool):
             def seeding(*_args, **_kwargs):
+                home = Path(self.tmp.name) / "worktrees" / "pantheon" / self.TASK.lower()
                 subprocess.run(["git", "worktree", "remove", "--force", "--force", str(home)], cwd=self.checkout, check=True)
                 if add:
                     self._git(self.checkout, "worktree", "add", *lock, "-b", "their/LINE", str(home), self.base)
@@ -4865,6 +4864,7 @@ class SparseDriftRebuildTests(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.setUp()
+                home = Path(self.tmp.name) / "worktrees" / "pantheon" / self.TASK.lower()
                 self.seeds = ()
                 with replace(lock, add):
                     _asked, ok, message = self._lease(ask=False)

@@ -708,6 +708,8 @@ class _NewRegistration:
     def __init__(self, repo_root: Path, path: Path) -> None:
         self.repo_root, self.path = repo_root, path
         self.nonce = f"orchestrator-creating-{os.getpid()}-{secrets.token_hex(16)}"
+        #: Discarded (whatever was left) or released: nothing more is this attempt's to hand out.
+        self.settled = False
         _CREATIONS_IN_FLIGHT.add(self.nonce)
 
     def _locked_here(self) -> bool | None:
@@ -738,8 +740,11 @@ class _NewRegistration:
     def discard(self) -> str | None:
         """Remove the registration while Git's record still carries this nonce; why something is left.
 
-        Anything else at ``path`` belongs to whoever put it there and is left untouched.
+        Anything else at ``path`` belongs to whoever put it there and is left
+        untouched.  Either way the attempt is over: nothing of it is released
+        or handed out afterwards.
         """
+        self.settled = True
         try:
             if not os.path.lexists(self.path) and not _worktree_registered_at(self.repo_root, self.path):
                 return None
@@ -766,31 +771,35 @@ class _NewRegistration:
             _CREATIONS_IN_FLIGHT.discard(self.nonce)
 
     def release(self) -> str | None:
-        """Unlock the registration once its lease is recorded; why it may still be locked.
+        """Unlock the registration once its lease is recorded; why the lease must not stand.
 
-        Judged on Git's own lock file, reached through the checkout's link
-        files; one that cannot be read is no answer that it is unlocked.
+        Only the registration Git still records at ``path`` with this nonce,
+        reached through the checkout's own link files (``identity_refusal``),
+        is the checkout this lease hands out.  Another lock reason, no lock,
+        nothing at the path or anything unreadable proves nothing of the
+        kind and is never unlocked: the caller withdraws the lease instead.
+        Once unlocked, the same registration must be read back at ``path``,
+        with no lock.  A discarded attempt has nothing left to release.
         """
-
-        def held() -> bool | None:
-            registration = _linked_registration(self.path)
-            if registration is None:
-                return False if not os.path.lexists(self.path) else None
-            try:
-                return (registration / "locked").read_text(encoding="utf-8").strip() == self.nonce
-            except FileNotFoundError:
-                return False
-            except (OSError, ValueError):
-                return None
-
         try:
-            locked = held()
-            if locked:
-                _git_output(self.repo_root, "worktree", "unlock", str(self.path))
-                locked = held()
-            if locked is None:
-                return f"the lock of {self.path} cannot be read; it may still be locked"
-            return f"{self.path} could not be unlocked" if locked else None
+            if self.settled:
+                return None
+            refusal = self.identity_refusal()
+            if refusal:
+                return f"{self.path} is no longer the registration this lease created: {refusal}"
+            registration = _linked_registration(self.path)
+            _git_output(self.repo_root, "worktree", "unlock", str(self.path))
+            records = _known_worktree_records(self.repo_root)
+            record = _record_at(records, self.path) if records is not None else None
+            if record is None or registration is None or _linked_registration(self.path) != registration:
+                return (
+                    f"{self.path} is no longer the registration this lease created: "
+                    "it cannot be read back once unlocked"
+                )
+            if "locked" in record:
+                return f"{self.path} could not be unlocked"
+            self.settled = True
+            return None
         finally:
             _CREATIONS_IN_FLIGHT.discard(self.nonce)
 
@@ -925,8 +934,12 @@ def _create_worker_worktree(
             path, require_sparse=True, frozen_paths=protected if frozen_base else ()
         )
         if body_refusal:
-            # Left in place, unread and unlocked: every later lease refuses it the same way.
-            mine.release()
+            # Left in place, unread and unlocked: every later lease refuses it
+            # the same way.  A caller holding it (``registered``) unlocks it
+            # once done with it -- a lease after recording its refusal -- or,
+            # as a rebuild's rollback, removes it while it still carries the nonce.
+            if registered is None:
+                mine.release()
             return False, f"Refusing worker worktree {path} for {branch}: protected_metadata_refused: {body_refusal}"
         if registered is None:
             unlocked = mine.release()
@@ -967,12 +980,19 @@ def _abandoned_creation_refusal(
 ) -> str | None:
     """Why the registration ``record``, locked by a creation nonce, is not provably abandoned.
 
-    Abandoned means nothing of it can be anybody's: the creation that locked
-    it is no longer running, no active worker or other task's lease holds it,
-    Git never materialized it (no index, nothing beside its link file) and it
-    is attached to the task branch at exactly ``tip``.  Metadata only.
+    Abandoned means nothing of it can be anybody's: the canonical task names
+    it (a dispatch snapshot never does), the creation that locked it is no
+    longer running, no process works in or names it and Git holds none of
+    its lock files there (a creator killed outright leaves its Git child
+    running), no active worker or other task's lease holds it, Git never
+    materialized it (no index, nothing beside its link file) and it is
+    attached to the task branch at exactly ``tip``.  Metadata only.
     """
     path, nonce = Path(record["worktree"]), record["locked"]
+    if target.canonical_record is None:
+        # Only the canonical task names the branch and holders judged here; a
+        # dispatch snapshot does not, for the lease no more than for the question.
+        return f"canonical task record for {target.workspace_task_id} is unavailable"
     match = _CREATION_NONCE.fullmatch(nonce)
     if match is None:
         return "it is not locked by a creation"
@@ -981,6 +1001,12 @@ def _abandoned_creation_refusal(
     active = {status.lower() for status in active_worker_statuses(config)}
     try:
         place = path.resolve()
+        # A creator killed outright leaves its Git child running (materializing,
+        # holding the index lock) under init: whatever still works in or names
+        # the checkout -- or an unreadable /proc -- is no proof it was abandoned.
+        holder = _processes_in_worktree(place)
+        if holder:
+            return f"still in use ({holder})"
         for worker_id, worker in (state.get("workers") or {}).items():
             claimed = worker.get("workspace_path") if isinstance(worker, dict) else None
             if (
@@ -1000,10 +1026,14 @@ def _abandoned_creation_refusal(
         locked = (registration / "locked").read_text(encoding="utf-8").strip() if registration else None
         entries = sorted(entry.name for entry in os.scandir(path)) if registration else None
         has_index = registration is not None and os.path.lexists(registration / "index")
+        # Git's own lock files, ``index.lock`` first: an operation not finished, or not undone.
+        git_locks = sorted(entry.name for entry in os.scandir(registration) if entry.name.endswith(".lock")) if registration else []
     except OSError as error:
         return f"its files cannot be listed: {type(error).__name__}"
     if registration is None or locked != nonce:
         return "its link files do not lead to this registration"
+    if git_locks:
+        return f"a Git operation is under way: {', '.join(git_locks)}"
     if has_index or entries != [".git"]:
         return "materialized: it has an index or files"
     if _worktree_record_branch(record) != target.branch:
@@ -4314,7 +4344,10 @@ def prepare_worker_workspace(
     lease is recorded.  Whatever ends the call before that -- a supervisor
     stop included -- removes it again while it still carries that nonce, and
     the lease record it may have written goes with it; a refusal leaves it as
-    the whole, unlocked checkout it is.
+    the whole, unlocked checkout it is.  The recorded lease stands only while
+    Git still records that very registration, nonce and all, at its path
+    (``_NewRegistration.release``); otherwise it is withdrawn and whatever
+    holds the path now is left as it is.
     """
     registered: list[_NewRegistration] = []
     worktrees = state.get("worker_worktrees")
@@ -4323,6 +4356,8 @@ def prepare_worker_workspace(
 
     def _abandon() -> None:
         for mine in registered:
+            if mine.settled:
+                continue
             with contextlib.suppress(Exception):
                 mine.discard()
         current = (state.get("worker_worktrees") or {}).get("leases")
@@ -4344,10 +4379,13 @@ def prepare_worker_workspace(
             )
         finally:
             _LEASE_REGISTRATIONS.reset(lease)
+        # The lease stands only for the very registration it was recorded for.
         stuck = next((error for error in [mine.release() for mine in registered] if error), None)
         if stuck:
             _abandon()
-            return False, f"Cannot lease isolated worker worktree: {stuck}"
+            return False, f"{message}; {stuck}" if not leased and message else (
+                f"Cannot lease isolated worker worktree: {stuck}"
+            )
     except BaseException:
         _abandon()
         raise
