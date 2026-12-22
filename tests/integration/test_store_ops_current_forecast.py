@@ -391,6 +391,62 @@ def test_missing_forecast_port_does_not_disable_the_authorized_issue_workflow(ca
     _assert_read_only(case, before, calls)
 
 
+def _route_with_reader_factory(case, factory):
+    app = FastAPI()
+    install_error_handlers(app)
+
+    @app.middleware("http")
+    async def correlation(request: Request, call_next):
+        request.state.correlation_id = request.headers.get("x-correlation-id", "forecast-server-cid")
+        return await call_next(request)
+
+    app.include_router(create_operator_store_ops_router(
+        repository=DurableStoreOpsRepository(case.documents), store_repository=case.stores,
+        forecastops_repository=case.forecasts, diagnostic_evidence_reader_factory=factory,
+        audit_log=case.audit, require_live_data=True,
+    ), prefix="/api/v1")
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def _unavailable_reader():
+    from modules.forecastops.domain.root_cause import DiagnosticEvidenceUnavailable
+
+    raise DiagnosticEvidenceUnavailable("Diagnostic repositories require the same SQL owner")
+
+
+@pytest.mark.parametrize("factory", [_unavailable_reader, lambda: object()],
+                         ids=["incomplete-owners", "not-the-diagnostic-reader"])
+def test_unbuildable_stage_c_reader_is_evidence_unavailable_not_a_failed_issue_read(case, factory):
+    """The Stage C judgement is optional on the authorized issue read."""
+    before, calls = _business_rows(case), case.inference.calls
+    plain = _read(case).json()["forecast"]
+    with _route_with_reader_factory(case, factory) as client:
+        response = client.get(f"{BASE}/issues/{case.issue_id}/evidence",
+                              headers=_headers("ops", correlation_id="forecast-read-ops"))
+    assert response.status_code == 200, response.text
+    forecast = response.json()["forecast"]
+    assert forecast["data"]["rootCause"] == {
+        "state": "unavailable", "reason": "ROOT_CAUSE_EVIDENCE_UNAVAILABLE",
+        "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None}
+    assert {key: value for key, value in forecast["data"].items() if key != "rootCause"} == {
+        key: value for key, value in plain["data"].items() if key != "rootCause"}
+    _assert_read_only(case, before, calls)
+
+
+def test_stage_c_reader_is_not_consulted_without_a_recorded_forecast_or_scope(case, monkeypatch):
+    consulted = []
+    with _route_with_reader_factory(case, lambda: consulted.append(True)) as client:
+        outside = client.get(f"{BASE}/issues/{case.issue_id}/evidence",
+                             headers=_headers("outside-store", correlation_id="forecast-read-outside"))
+        monkeypatch.setattr(case.forecasts, "_store", None)
+        missing = client.get(f"{BASE}/issues/{case.issue_id}/evidence",
+                             headers=_headers("ops", correlation_id="forecast-read-ops"))
+    assert outside.status_code == 404
+    assert "forecast" not in outside.json()
+    assert missing.status_code == 200 and missing.json()["forecast"]["status"] == "unavailable"
+    assert consulted == []
+
+
 class DistinctBindingInference(SyntheticRecordedInference):
     def infer(self, **kwargs):
         result = super().infer(**kwargs)

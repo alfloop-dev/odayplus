@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -25,6 +25,103 @@ GATE2_RECEIPT_SCHEMA_VERSION = 1
 GATE2_RECEIPT_KIND = "sitescore-opening-outcome-gate2-receipt"
 CANONICAL_INVENTORY_VERSION = "candidate-site-view-v2"
 CANONICAL_SOURCE_CONTRACT = f"model_ready.candidate_site_view@{CANONICAL_INVENTORY_VERSION}"
+CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS = (
+    "entity_id",
+    "store_id",
+    "target_format_code",
+    "opened_on",
+    "is_training_eligible",
+    "realized_90d_net_revenue",
+    "label_maturity_time",
+    "label_horizon_days",
+    "data_quality_score",
+    "exclusion_reason",
+)
+# Outcome-backfill columns that candidate_site_view may not expose yet.
+_BACKFILL_VIEW_COLUMNS = (
+    ("realized_180d_net_revenue", "double precision"),
+    ("realized_365d_net_revenue", "double precision"),
+    ("label_covered_days", "integer"),
+    ("m6_days", "integer"),
+    ("m12_days", "integer"),
+    # Age, window and coverage evidence the evaluator can refuse a row on. Coverage flags stay
+    # tri-state: false refuses the horizon, NULL means the source reported nothing.
+    ("90d_days", "integer"),
+    ("store_age_days", "integer"),
+    ("90d_covered", "boolean"),
+    ("m6_covered", "boolean"),
+    ("m12_covered", "boolean"),
+)
+_PREDICTION_COLUMNS = (
+    ("prediction_as_of", "date"),
+    ("model_version", "text"),
+    ("horizon_code", "text"),
+    ("predicted_revenue", "double precision"),
+    ("p10", "double precision"),
+    ("p90", "double precision"),
+    ("p50", "double precision"),
+    ("dataset_snapshot_id", "text"),
+    ("artifact_lineage_id", "text"),
+)
+
+
+def build_discovery_inventory_sql(*, has_predictions_table: bool = False) -> str:
+    """Build the one query used by both the PostgreSQL inventory and the handback contract.
+
+    Backfill columns are read through to_jsonb so the same text runs before and after the view
+    gains them: a missing column reads as NULL and a backfilled one is picked up. A missing table
+    cannot be referenced that way, so predictions are NULL unless the table exists.
+
+    The predictions join returns one row per stored horizon, which is the shape the prediction-source
+    receipt attests row by row. The evaluator verifies that shape, then folds it back to one row per store.
+    """
+    select_cols = [f"c.{col}" for col in CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS]
+    select_cols += [
+        f"(to_jsonb(c) ->> '{col}')::{pg_type} AS " + (col if col.isidentifier() else f'"{col}"')
+        for col, pg_type in _BACKFILL_VIEW_COLUMNS
+    ]
+    join_sql = ""
+    if has_predictions_table:
+        select_cols += [f"p.{col}" for col, _ in _PREDICTION_COLUMNS]
+        join_sql = (
+            " LEFT JOIN model_ready.sitescore_predictions p"
+            " ON (c.entity_id = p.entity_id OR c.store_id = p.store_id)"
+            " AND c.opened_on = p.prediction_as_of"
+            f" AND p.model_version = '{CANONICAL_INVENTORY_VERSION}'"
+        )
+    else:
+        select_cols += [f"NULL::{pg_type} AS {col}" for col, pg_type in _PREDICTION_COLUMNS]
+    return f"SELECT {', '.join(select_cols)} FROM model_ready.candidate_site_view c{join_sql};"
+
+
+CANONICAL_DISCOVERY_INVENTORY_SQL = build_discovery_inventory_sql()
+
+# Observed-day counts: how many days of the store's history a source actually covered.
+# candidate_site_view derives label_covered_days from closed order-day partitions, and
+# get_days_elapsed lets m6_days / m12_days limit, never extend, the observed store age.
+_OBSERVED_WINDOW_FIELDS = ("90d_days", "label_covered_days", "m6_days", "m12_days")
+# Nominal horizon: candidate_site_view emits the constant 90::integer AS label_horizon_days, so it
+# names the label's target window and proves coverage only together with data_quality_score = 1.0.
+# A horizon longer than the store's life is still a contradiction.
+_NOMINAL_WINDOW_FIELD = "label_horizon_days"
+MATURITY_90D_DEFINITION = (
+    "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0 "
+    "AND (label_maturity_time IS NOT PROVIDED OR (observed_at - observable_age_days + 90d <= label_maturity_time <= observed_at)) "
+    "AND observable_age_days >= 90, where observable_age_days comes from opened_on (observed_at - opened_on) "
+    "or store_age_days, at least one is required, and store_age_days must equal observed_at - opened_on when both are provided "
+    "AND every provided window (90d_days, label_covered_days, label_horizon_days, m6_days, m12_days) "
+    "is a finite number in [90, observable_age_days] "
+    "AND complete 90d observation window proven by: "
+    "(90d_days or label_covered_days) "
+    "OR (canonical view data_quality_score == 1.0 AND label_horizon_days "
+    "AND exclusion_reason != 'LABEL_90D_PARTITION_COVERAGE_INCOMPLETE') "
+    "OR (m6_days >= min(180, observable_age_days) or m12_days >= min(365, observable_age_days), "
+    "with neither m6_covered nor m12_covered set to False) "
+    "AND 90d_covered is not False; "
+    "store_age_days or opened_on alone never proves a complete 90d window, and a window alone never proves store age; "
+    "each source row counts once and only a 90d prediction is matched to the 90d label; "
+    "contradictory windows exceeding observable period, invalid bounds, dates, or label_maturity_time reject maturity"
+)
 
 
 def compute_population_aggregate_digest(
@@ -372,6 +469,22 @@ def _to_utc_date(val: Any) -> date | None:
     return None
 
 
+def _to_utc_datetime(val: Any) -> datetime | None:
+    """Convert a timezone-aware datetime or ISO-8601 string to a UTC datetime."""
+    if isinstance(val, _DATETIME_TYPE):
+        return val.astimezone(UTC) if val.tzinfo is not None else None
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = _DATETIME_TYPE.fromisoformat(stripped.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else None
+    return None
+
+
 def _is_missing_opened_on(val: Any) -> bool:
     """Return True when opened_on is absent or canonical empty-string missing."""
     return val is None or (isinstance(val, str) and val == "")
@@ -394,6 +507,139 @@ def _to_calendar_date(val: Any) -> date | None:
     return None
 
 
+def _parse_optional_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_optional_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            return None
+        return int(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _normalize_evidence_number(val: Any, parse: Callable[[Any], Any]) -> Any:
+    """Convert a lossless numeric value, else keep it raw so the evaluator rejects it instead of seeing "missing"."""
+    parsed = parse(val)
+    return parsed if parsed is not None and parsed == val else val
+
+
+def _serialize_maturity_time(val: Any) -> Any:
+    if isinstance(val, _DATETIME_TYPE):
+        if val.tzinfo is not None:
+            return val.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        return val.isoformat()
+    return val
+
+
+def _normalize_amount(val: Any) -> Any:
+    """Convert a finite amount to float unless that would change its decimal value."""
+    parsed = _parse_optional_float(val)
+    if parsed is None or isinstance(val, float):
+        return parsed
+    if isinstance(val, int):
+        return parsed if parsed == val else val
+    return parsed if _to_exact_decimal_fraction(val) == _to_exact_decimal_fraction(parsed) else val
+
+
+# Accepted spellings of each horizon outcome, canonical view column first.
+_M6_OUTCOME_KEYS = ("realized_180d_net_revenue", "realized_m6_net_revenue", "m6_outcome", "realized_m6_revenue")
+_M12_OUTCOME_KEYS = ("realized_365d_net_revenue", "realized_m12_net_revenue", "m12_outcome", "realized_m12_revenue")
+
+
+def normalize_candidate_site_inventory_row(row_map: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a view, handback or caller row without mutating eligibility or synthesizing 90d_days.
+
+    This is the only reading of a source row: the evaluator applies it to every input, so the runner
+    and the receipt verifier cannot interpret the same row differently. It is idempotent.
+    """
+    m6_rev = next((row_map[key] for key in _M6_OUTCOME_KEYS if row_map.get(key) is not None), None)
+    m12_rev = next((row_map[key] for key in _M12_OUTCOME_KEYS if row_map.get(key) is not None), None)
+    opened_on = row_map.get("opened_on")
+    record: dict[str, Any] = {
+        "entity_id": str(row_map["entity_id"]) if row_map.get("entity_id") is not None else "",
+        "store_id": str(row_map["store_id"]) if row_map.get("store_id") is not None else "",
+        "target_format_code": (
+            str(row_map["target_format_code"])
+            if row_map.get("target_format_code") is not None
+            else None
+        ),
+        # A value that is not a date stays raw so it is refused, not read as missing or reparsed.
+        "opened_on": str(opened_on) if isinstance(opened_on, (date, _DATETIME_TYPE)) else opened_on,
+        "realized_90d_net_revenue": _normalize_amount(row_map.get("realized_90d_net_revenue")),
+        "realized_m6_net_revenue": _normalize_amount(m6_rev),
+        "realized_m12_net_revenue": _normalize_amount(m12_rev),
+        "prediction_as_of": (
+            str(row_map["prediction_as_of"])
+            if row_map.get("prediction_as_of") is not None
+            else None
+        ),
+        "model_version": (
+            str(row_map["model_version"])
+            if row_map.get("model_version") is not None
+            else None
+        ),
+        "horizon_code": str(row_map["horizon_code"]) if row_map.get("horizon_code") else "90d",
+        **{
+            key: _normalize_amount(row_map.get(key))
+            for key in ("predicted_revenue", "predicted_m6_revenue", "predicted_m12_revenue", "p10", "p90", "p50")
+        },
+        "dataset_snapshot_id": (
+            str(row_map["dataset_snapshot_id"])
+            if row_map.get("dataset_snapshot_id") is not None
+            else None
+        ),
+        "artifact_lineage_id": (
+            str(row_map["artifact_lineage_id"])
+            if row_map.get("artifact_lineage_id") is not None
+            else None
+        ),
+    }
+    if "is_training_eligible" in row_map:
+        record["is_training_eligible"] = row_map["is_training_eligible"]
+    if "eligible" in row_map:
+        record["eligible"] = row_map["eligible"]
+    if "label_maturity_time" in row_map:
+        record["label_maturity_time"] = _serialize_maturity_time(row_map["label_maturity_time"])
+    if "label_horizon_days" in row_map:
+        record["label_horizon_days"] = _normalize_evidence_number(row_map["label_horizon_days"], _parse_optional_int)
+    if "data_quality_score" in row_map:
+        record["data_quality_score"] = _normalize_evidence_number(row_map["data_quality_score"], _parse_optional_float)
+    if "exclusion_reason" in row_map:
+        record["exclusion_reason"] = (
+            str(row_map["exclusion_reason"])
+            if row_map["exclusion_reason"] is not None
+            else None
+        )
+    for int_key in (*_OBSERVED_WINDOW_FIELDS, "store_age_days"):
+        if row_map.get(int_key) is not None:
+            record[int_key] = _normalize_evidence_number(row_map[int_key], _parse_optional_int)
+    for cov_key in ("90d_covered", "m6_covered", "m12_covered"):
+        if cov_key in row_map and row_map[cov_key] is not None:
+            record[cov_key] = row_map[cov_key]
+    return record
+
+
+def _read_source_rows(
+    records: Sequence[Mapping[str, Any]], prediction_receipt: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Normalize every row, taking a prediction receipt attached to any row when none is given."""
+    if prediction_receipt is None:
+        prediction_receipt = next((r["_prediction_receipt"] for r in records if r.get("_prediction_receipt")), None)
+    return [normalize_candidate_site_inventory_row(r) for r in records], prediction_receipt
+
+
 def _canonical_age_evidence_value(val: Any) -> Any:
     """Keep age evidence JSON-safe without dropping non-finite or unparsed inputs."""
     if val is None or isinstance(val, (bool, int, str)):
@@ -403,50 +649,115 @@ def _canonical_age_evidence_value(val: Any) -> Any:
     return repr(val)
 
 
-def _extract_horizon_outcome(r: dict[str, Any], keys: tuple[str, ...]) -> Any:
-    """Return the first non-None realized horizon outcome across alias keys."""
-    for key in keys:
-        val = r.get(key)
-        if val is not None:
-            return val
-    return None
+_ROW_PREDICTION_FIELDS = (
+    *(column for column, _ in _PREDICTION_COLUMNS), "predicted_m6_revenue", "predicted_m12_revenue",
+)
+_INTERVAL_FIELDS = ("predicted_revenue", "p10", "p90", "p50")
+_90D_HORIZON_CODES = ("90d",)
+_M6_HORIZON_CODES = ("M6", "180d")
+_M12_HORIZON_CODES = ("M12", "365d")
 
 
-_M6_OUTCOME_KEYS = ("realized_m6_net_revenue", "m6_outcome", "realized_180d_net_revenue", "realized_m6_revenue")
-_M12_OUTCOME_KEYS = ("realized_m12_net_revenue", "m12_outcome", "realized_365d_net_revenue", "realized_m12_revenue")
+def _source_row_key(r: Mapping[str, Any], idx: int) -> str:
+    """Identify the source row (one store outcome) that a predictions-join row repeats.
+
+    Rows of one store that differ only in prediction columns are the same source row, repeated once per
+    prediction horizon by the predictions join.
+    """
+    source = {key: val for key, val in r.items() if key not in _ROW_PREDICTION_FIELDS}
+    key = json.dumps(source, sort_keys=True, default=repr)
+    # Without an identity there is nothing to say two equal rows are the same store.
+    return key if r.get("store_id") or r.get("entity_id") else f"{key}#{idx}"
 
 
-def _build_canonical_manifest_record(
-    idx: int, r: dict[str, Any], m6_days: int | None, m12_days: int | None,
-) -> list[Any]:
+def _fold_predictions_by_source_row(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return one row per source row (see _source_row_key), each stored prediction on its own horizon.
+
+    Afterwards predicted_revenue and its interval are the 90d prediction and
+    predicted_m6_revenue / predicted_m12_revenue the longer horizons. Two different predictions for one
+    horizon leave it unmatched, because choosing one would depend on row order. The result is sorted by
+    content, so no later step can depend on row order either.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for idx, r in enumerate(records):
+        groups.setdefault(_source_row_key(r, idx), []).append(r)
+
+    def _only(values: list[Any]) -> Any:
+        present = [val for val in values if val is not None]
+        return present[0] if present and all(val == present[0] for val in present) else None
+
+    folded = []
+    for rows in groups.values():
+        intervals = [
+            tuple(r[field_name] for field_name in _INTERVAL_FIELDS)
+            for r in rows if r["horizon_code"] in _90D_HORIZON_CODES
+        ]
+        interval = _only([values if any(val is not None for val in values) else None for values in intervals])
+        row = dict(rows[0], **dict(zip(_INTERVAL_FIELDS, interval or (None,) * len(_INTERVAL_FIELDS), strict=True)))
+        row["horizon_code"] = "90d"
+        for field_name, codes in (
+            ("predicted_m6_revenue", _M6_HORIZON_CODES), ("predicted_m12_revenue", _M12_HORIZON_CODES),
+        ):
+            row[field_name] = _only(
+                [r[field_name] for r in rows] + [r["predicted_revenue"] for r in rows if r["horizon_code"] in codes]
+            )
+        folded.append(row)
+    return sorted(folded, key=lambda r: json.dumps(r, sort_keys=True, default=repr))
+
+
+def _build_canonical_manifest_record(r: dict[str, Any], m6_days: int | None, m12_days: int | None) -> list[Any]:
     """Canonicalize complete evidence-bearing row schema for dataset manifest integrity."""
-    identity = str(r.get("store_id") or r.get("entity_id") or idx)
+    identity = str(r.get("store_id") or r.get("entity_id") or "")
     eligible = bool(_is_strictly_eligible(r))
     opened_on = str(r.get("opened_on") or "")
-    m6_cov = bool(r.get("m6_covered")) if r.get("m6_covered") is not None else None
-    m12_cov = bool(r.get("m12_covered")) if r.get("m12_covered") is not None else None
+    m6_cov = _canonical_age_evidence_value(r.get("m6_covered"))
+    m12_cov = _canonical_age_evidence_value(r.get("m12_covered"))
 
     r90 = float(r["realized_90d_net_revenue"]) if _is_valid_realized_outcome(r.get("realized_90d_net_revenue")) else None
 
-    m6_val = _extract_horizon_outcome(r, _M6_OUTCOME_KEYS)
+    m6_val = r["realized_m6_net_revenue"]
     rm6 = float(m6_val) if _is_valid_realized_outcome(m6_val) else None
 
-    m12_val = _extract_horizon_outcome(r, _M12_OUTCOME_KEYS)
+    m12_val = r["realized_m12_net_revenue"]
     rm12 = float(m12_val) if _is_valid_realized_outcome(m12_val) else None
 
-    pred = float(r["predicted_revenue"]) if _is_finite_float(r.get("predicted_revenue")) else None
-    p10 = float(r["p10"]) if _is_finite_float(r.get("p10")) else None
-    p90 = float(r["p90"]) if _is_finite_float(r.get("p90")) else None
-    fmt = str(r.get("target_format_code", "UNKNOWN"))
+    pred, p10, p90, pred_m6, pred_m12 = (
+        float(r[key]) if r[key] is not None else None
+        for key in ("predicted_revenue", "p10", "p90", "predicted_m6_revenue", "predicted_m12_revenue")
+    )
+    fmt = str(r["target_format_code"] or "UNKNOWN")
 
     # Keep source bounds as well as effective days: min() must not erase evidence
     # when a different bound caps maturity (or when all bounds are invalid).
     age_evidence = {
         key: _canonical_age_evidence_value(r[key])
-        for key in ("m6_days", "m12_days", "store_age_days")
-        if key in r
+        for key in (*_OBSERVED_WINDOW_FIELDS, "store_age_days")
+        if r.get(key) is not None  # SQL NULL and an absent key are the same missing evidence
     }
-    return [identity, eligible, opened_on, m6_days, m12_days, m6_cov, m12_cov, r90, rm6, rm12, pred, p10, p90, fmt, age_evidence]
+    if "label_maturity_time" in r:
+        maturity_dt = _to_utc_datetime(r["label_maturity_time"])
+        age_evidence["label_maturity_time"] = (
+            maturity_dt.isoformat().replace("+00:00", "Z")
+            if maturity_dt is not None
+            else _canonical_age_evidence_value(r["label_maturity_time"])
+        )
+    if "label_horizon_days" in r and r["label_horizon_days"] is not None:
+        raw_horizon = r["label_horizon_days"]
+        if isinstance(raw_horizon, (int, float)) and _is_finite_float(raw_horizon) and float(raw_horizon).is_integer():
+            age_evidence["label_horizon_days"] = int(raw_horizon)
+        else:
+            age_evidence["label_horizon_days"] = _canonical_age_evidence_value(raw_horizon)
+    if "data_quality_score" in r and r["data_quality_score"] is not None:
+        raw_dqs = r["data_quality_score"]
+        if isinstance(raw_dqs, (int, float)) and _is_finite_float(raw_dqs):
+            age_evidence["data_quality_score"] = float(raw_dqs)
+        else:
+            age_evidence["data_quality_score"] = _canonical_age_evidence_value(raw_dqs)
+    if r.get("exclusion_reason") is not None:
+        age_evidence["exclusion_reason"] = _canonical_age_evidence_value(r["exclusion_reason"])
+    if "90d_covered" in r and r["90d_covered"] is not None:
+        age_evidence["90d_covered"] = _canonical_age_evidence_value(r["90d_covered"])
+    return [identity, eligible, opened_on, m6_days, m12_days, m6_cov, m12_cov, r90, rm6, rm12, pred, p10, p90, pred_m6, pred_m12, fmt, age_evidence]
 
 
 @dataclass(frozen=True)
@@ -684,6 +995,7 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
     segment_metrics: Sequence[dict[str, Any]] = field(default_factory=tuple)
     calibration_summary: dict[str, Any] = field(default_factory=dict)
     observed_at: str | None = None
+    discovery_inventory_query: str = CANONICAL_DISCOVERY_INVENTORY_SQL
     m6_prediction_coverage_ratio: float | None = None
     m12_prediction_coverage_ratio: float | None = None
     m6_normalized_mae: float | None = None
@@ -691,6 +1003,8 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
     _normalized_mae_exact: Fraction | None = field(default=None, repr=False, compare=False)
     _m6_normalized_mae_exact: Fraction | None = field(default=None, repr=False, compare=False)
     _m12_normalized_mae_exact: Fraction | None = field(default=None, repr=False, compare=False)
+    _m6_coverage_ratio_exact: Fraction | None = field(default=None, repr=False, compare=False)
+    _m12_coverage_ratio_exact: Fraction | None = field(default=None, repr=False, compare=False)
     _m6_prediction_coverage_ratio_exact: Fraction | None = field(default=None, repr=False, compare=False)
     _m12_prediction_coverage_ratio_exact: Fraction | None = field(default=None, repr=False, compare=False)
     _matched_mean_y_exact: Fraction | None = field(default=None, repr=False, compare=False)
@@ -765,8 +1079,8 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
             prediction_coverage_ratio=self.prediction_coverage_ratio,
             m6_prediction_coverage_ratio=self._effective_m6_prediction_coverage_ratio,
             m12_prediction_coverage_ratio=self._effective_m12_prediction_coverage_ratio,
-            m6_coverage_ratio=self.m6_coverage_ratio,
-            m12_coverage_ratio=self.m12_coverage_ratio,
+            m6_coverage_ratio=self._m6_coverage_ratio_exact if self._m6_coverage_ratio_exact is not None else self.m6_coverage_ratio,
+            m12_coverage_ratio=self._m12_coverage_ratio_exact if self._m12_coverage_ratio_exact is not None else self.m12_coverage_ratio,
             interval_bounds_coverage_ratio=self.interval_bounds_coverage_ratio,
             p80_coverage=self.p80_coverage,
             normalized_mae=self._effective_normalized_mae,
@@ -884,18 +1198,7 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
                 f"via outcome backfill (ODP-PLAN-SITESCORE-OUTCOME-BACKFILL-001) and prediction-source (ODP-PLAN-SITESCORE-PREDICTION-SOURCE-001) receipts."
             )
 
-        executable_query = (
-            "SELECT c.entity_id, c.store_id, c.target_format_code, c.opened_on, c.is_training_eligible, "
-            "c.realized_90d_net_revenue, c.realized_180d_net_revenue, c.realized_365d_net_revenue, "
-            "(CURRENT_DATE - c.opened_on)::integer AS store_age_days, "
-            "p.prediction_as_of, p.model_version, p.horizon_code, p.predicted_revenue, "
-            "p.p10, p.p90, p.p50, p.dataset_snapshot_id, p.artifact_lineage_id "
-            "FROM model_ready.candidate_site_view c "
-            "LEFT JOIN model_ready.sitescore_predictions p "
-            "ON (c.entity_id = p.entity_id OR c.store_id = p.store_id) "
-            "AND c.opened_on = p.prediction_as_of "
-            "AND p.model_version = 'candidate-site-view-v2';"
-        )
+        executable_query = self.discovery_inventory_query
         return {
             "handback_required": not self.is_gate2_passed,
             "reason_code": self.reason_code,
@@ -941,7 +1244,7 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
                 "freshness_timestamp": "UNVERIFIED",
                 "evidence_owner": "UNVERIFIED",
                 "eligibility_definition": "is_training_eligible IS True or eligible IS True",
-                "maturity_definition": "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0",
+                "maturity_definition": MATURITY_90D_DEFINITION,
                 "m6_maturity_definition": "store_age_days >= 180 AND realized_180d_net_revenue IS NOT NULL AND realized_180d_net_revenue >= 0",
                 "m12_maturity_definition": "store_age_days >= 365 AND realized_365d_net_revenue IS NOT NULL AND realized_365d_net_revenue >= 0",
                 "observed_count": self.observed_count,
@@ -961,6 +1264,13 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
                     "artifact_lineage_id",
                     "evidence_owner",
                     "source_freshness_timestamp",
+                    "maturity_definition",
+                    "opened_on",
+                    "store_age_days",
+                    "90d_days",
+                    "label_covered_days",
+                    "label_maturity_time",
+                    "realized_90d_net_revenue",
                     "m6_maturity_definition",
                     "m12_maturity_definition",
                     "realized_180d_net_revenue",
@@ -1042,7 +1352,9 @@ class SiteScoreOpeningOutcomeBenchmarkResult:
             "segment_metrics": list(self.segment_metrics),
             "observed_at": self.observed_at,
         }
-        if self._exact_mae_evidence is not None and self.mature_label_count > 0:
+        if self._exact_mae_evidence is not None and (
+            self.mature_label_count > 0 or self.m6_mature_count > 0 or self.m12_mature_count > 0
+        ):
             res["exact_mae_evidence"] = self._exact_mae_evidence.to_payload()
         if self.db_error:
             res["db_error"] = self.db_error
@@ -1063,10 +1375,10 @@ def evaluate_sitescore_opening_outcome_benchmark(
     min_coverage: float = MIN_COVERAGE_THRESHOLD,
     max_mae: float = MAX_MAE_THRESHOLD,
     observed_at: str | datetime | None = None,
+    discovery_inventory_query: str = CANONICAL_DISCOVERY_INVENTORY_SQL,
 ) -> SiteScoreOpeningOutcomeBenchmarkResult:
     """Evaluate candidate store records against M6/M12 inventory coverage & calibration thresholds."""
-    if records is None:
-        records = []
+    records, prediction_receipt = _read_source_rows(records or [], prediction_receipt)
 
     if db_error is not None:
         provenance = "unreachable_db"
@@ -1097,14 +1409,6 @@ def evaluate_sitescore_opening_outcome_benchmark(
             auth_records = None
             if prediction_receipt and isinstance(prediction_receipt.get("records"), list):
                 auth_records = prediction_receipt["records"]
-            elif (
-                prediction_receipt is None
-                and records
-                and isinstance(records[0], dict)
-                and isinstance(records[0].get("_prediction_receipt"), dict)
-                and isinstance(records[0]["_prediction_receipt"].get("records"), list)
-            ):
-                auth_records = records[0]["_prediction_receipt"]["records"]
             elif model_registry_evidence:
                 auth_records = (
                     getattr(model_registry_evidence, "prediction_records", None)
@@ -1160,46 +1464,44 @@ def evaluate_sitescore_opening_outcome_benchmark(
                         r_copy["p10"] = None
                         r_copy["p90"] = None
                         r_copy["p50"] = None
-                    bound_records.append(r_copy)
+                    bound_records.append(normalize_candidate_site_inventory_row(r_copy))
                 records = bound_records
 
-                # B1 check: Check bound records for y_pred=y_true substitution
-                outcomes_with_pred_bound = [
-                    r for r in records
-                    if _is_finite_float(r.get("predicted_revenue"))
-                    and _is_finite_float(r.get("realized_90d_net_revenue"))
-                ]
-                if outcomes_with_pred_bound and len(outcomes_with_pred_bound) >= 5:
-                    exact_matches = sum(
-                        1 for r in outcomes_with_pred_bound
-                        if float(r["predicted_revenue"]) == float(r["realized_90d_net_revenue"])
-                    )
-                    if exact_matches == len(outcomes_with_pred_bound):
-                        prediction_source_verified = False
-
+    records = _fold_predictions_by_source_row(records)
+    if prediction_source_verified:
+        # B1 check: 90d predictions that all equal the 90d label are a y_pred=y_true substitution.
+        # Checked per store, so predictions for longer horizons cannot hide it.
+        outcomes_with_pred = [
+            r for r in records if r["predicted_revenue"] is not None and r["realized_90d_net_revenue"] is not None
+        ]
+        if len(outcomes_with_pred) >= 5 and all(
+            float(r["predicted_revenue"]) == float(r["realized_90d_net_revenue"]) for r in outcomes_with_pred
+        ):
+            prediction_source_verified = False
     observed_count = len(records)
 
     eligible_count = sum(1 for r in records if _is_strictly_eligible(r))
 
-    mature_records = [
-        r for r in records
-        if _is_strictly_eligible(r)
-        and _is_valid_realized_outcome(r.get("realized_90d_net_revenue"))
-    ]
-    mature_label_count = len(mature_records)
-
     ref_date: date | None
+    ref_dt: datetime | None
     observed_at_iso: str | None = None
     if isinstance(observed_at, str):
         observed_at_iso = observed_at
         ref_date = _to_utc_date(observed_at)
+        ref_dt = _to_utc_datetime(observed_at)
     elif isinstance(observed_at, _DATETIME_TYPE):
         observed_at_iso = observed_at.isoformat().replace("+00:00", "Z")
         ref_date = _to_utc_date(observed_at)
-    else:
+        ref_dt = _to_utc_datetime(observed_at)
+    elif observed_at is None:
         now = datetime.now(UTC)
         ref_date = now.date()
+        ref_dt = now
         observed_at_iso = now.isoformat().replace("+00:00", "Z")
+    else:
+        # An explicitly invalid as_of must not silently become today's date.
+        ref_date = None
+        ref_dt = None
 
     def get_days_elapsed(r: dict[str, Any], key: str) -> int | None:
         # A reported window can limit observation time but cannot extend store age.
@@ -1220,13 +1522,100 @@ def evaluate_sitescore_opening_outcome_benchmark(
             bounds.append((ref_date - opened_date).days)
         return min(bounds, default=None)
 
-    def has_explicit_m6_outcome(r: dict[str, Any]) -> bool:
-        # Must have explicit realized M6 outcome data AND store age >= 180 days
-        m6_val = _extract_horizon_outcome(r, _M6_OUTCOME_KEYS)
-        if not _is_valid_realized_outcome(m6_val):
+    def _is_label_maturity_satisfied(r: dict[str, Any], store_age_days: int | float) -> bool:
+        if "label_maturity_time" not in r:
+            return True
+        maturity_dt = _to_utc_datetime(r["label_maturity_time"])
+        if maturity_dt is None or ref_date is None or ref_dt is None:
+            return False
+        # The verified store age fixes the opening day whether it came from opened_on, store_age_days or
+        # both, so a label claiming to mature before day 90 contradicts it either way.
+        opened_dt = datetime(ref_date.year, ref_date.month, ref_date.day, tzinfo=UTC) - timedelta(days=store_age_days)
+        return opened_dt + timedelta(days=90) <= maturity_dt <= ref_dt
+
+    def _has_valid_90d_maturity(r: dict[str, Any]) -> bool:
+        if ref_date is None or ref_dt is None:
             return False
 
-        if r.get("m6_covered") is False:
+        ages: set[int | float] = set()
+        opened = r.get("opened_on")
+        if not _is_missing_opened_on(opened):
+            opened_date = _to_calendar_date(opened)
+            if opened_date is None:
+                return False
+            ages.add((ref_date - opened_date).days)
+
+        store_age = r.get("store_age_days")
+        if store_age is not None:
+            if not isinstance(store_age, (int, float)) or not _is_finite_float(store_age):
+                return False
+            ages.add(store_age)
+
+        # The handback query defines store_age_days as CURRENT_DATE - opened_on, the same quantity taken on
+        # the extraction date. A larger value contradicts opened_on. A smaller one could be an earlier
+        # extraction, but no column records that date, so it cannot be reconciled and is refused as well.
+        if len(ages) != 1:
+            return False
+        observable_days = ages.pop()
+        if observable_days < 90:
+            return False
+        if not _is_label_maturity_satisfied(r, observable_days):
+            return False
+
+        if r.get("90d_covered") not in (None, True):
+            return False
+        if r.get("exclusion_reason") == "LABEL_90D_PARTITION_COVERAGE_INCOMPLETE":
+            return False
+        if "data_quality_score" in r and r["data_quality_score"] is not None:
+            dqs = r["data_quality_score"]
+            if not isinstance(dqs, (int, float)) or not _is_finite_float(dqs):
+                return False
+            if float(dqs) != 1.0:
+                return False
+
+        # Validate every provided window before any of them may prove coverage.
+        provided: set[str] = set()
+        for field_name in (*_OBSERVED_WINDOW_FIELDS, _NOMINAL_WINDOW_FIELD):
+            value = r.get(field_name)
+            if value is None:
+                continue
+            if not isinstance(value, (int, float)) or not _is_finite_float(value):
+                return False
+            if not 90 <= value <= observable_days:
+                return False
+            provided.add(field_name)
+
+        if provided & {"90d_days", "label_covered_days"}:
+            return True
+        # The view's nominal horizon needs its completeness score (checked above).
+        if _NOMINAL_WINDOW_FIELD in provided and r.get("data_quality_score") is not None:
+            return True
+        # A longer window covers the first 90 days only when it observed every day the store lived in it
+        # (its full horizon, or the whole store age if younger) and is not marked incomplete; a partial
+        # count could be missing days inside the first 90.
+        if any(r.get(flag) not in (None, True) for flag in ("m6_covered", "m12_covered")):
+            return False
+        return any(
+            field_name in provided and r[field_name] >= min(horizon, observable_days)
+            for field_name, horizon in (("m6_days", 180), ("m12_days", 365))
+        )
+
+    # Build eligible outcome records first so M6/M12 legacy rules remain intact
+    # while the sole 90d mature cohort enforces observation window, age, and cutoff.
+    eligible_outcome_records = [
+        r for r in records
+        if _is_strictly_eligible(r)
+        and _is_valid_realized_outcome(r.get("realized_90d_net_revenue"))
+    ]
+    mature_records = [r for r in eligible_outcome_records if _has_valid_90d_maturity(r)]
+    mature_label_count = len(mature_records)
+
+    def has_explicit_m6_outcome(r: dict[str, Any]) -> bool:
+        # Must have explicit realized M6 outcome data AND store age >= 180 days
+        if not _is_valid_realized_outcome(r["realized_m6_net_revenue"]):
+            return False
+
+        if r.get("m6_covered") not in (None, True):
             return False
 
         days = get_days_elapsed(r, "m6_days")
@@ -1236,11 +1625,10 @@ def evaluate_sitescore_opening_outcome_benchmark(
 
     def has_explicit_m12_outcome(r: dict[str, Any]) -> bool:
         # Must have explicit realized M12 outcome data AND store age >= 365 days
-        m12_val = _extract_horizon_outcome(r, _M12_OUTCOME_KEYS)
-        if not _is_valid_realized_outcome(m12_val):
+        if not _is_valid_realized_outcome(r["realized_m12_net_revenue"]):
             return False
 
-        if r.get("m12_covered") is False:
+        if r.get("m12_covered") not in (None, True):
             return False
 
         days = get_days_elapsed(r, "m12_days")
@@ -1248,16 +1636,12 @@ def evaluate_sitescore_opening_outcome_benchmark(
             return False
         return True
 
-    m6_mature_records = [r for r in mature_records if has_explicit_m6_outcome(r)]
+    m6_mature_records = [r for r in eligible_outcome_records if has_explicit_m6_outcome(r)]
     m6_mature = len(m6_mature_records)
     m6_pairs: list[tuple[Any, Any]] = []
     for r in m6_mature_records:
-        m6_pred = r.get("predicted_m6_revenue")
-        if m6_pred is None and r.get("horizon_code") in ("M6", "180d"):
-            m6_pred = r.get("predicted_revenue")
-        if _is_valid_prediction_value(m6_pred):
-            m6_true_raw = _extract_horizon_outcome(r, _M6_OUTCOME_KEYS)
-            m6_pairs.append((m6_true_raw if m6_true_raw is not None else 0, m6_pred))
+        if _is_valid_prediction_value(r["predicted_m6_revenue"]):
+            m6_pairs.append((r["realized_m6_net_revenue"], r["predicted_m6_revenue"]))
 
     m6_matched_count = len(m6_pairs)
     m6_prediction_coverage_ratio_exact = (
@@ -1268,16 +1652,12 @@ def evaluate_sitescore_opening_outcome_benchmark(
     m6_normalized_mae = m6_metrics.normalized_mae
     m6_normalized_mae_exact = m6_metrics.normalized_mae_exact
 
-    m12_mature_records = [r for r in mature_records if has_explicit_m12_outcome(r)]
+    m12_mature_records = [r for r in eligible_outcome_records if has_explicit_m12_outcome(r)]
     m12_mature = len(m12_mature_records)
     m12_pairs: list[tuple[Any, Any]] = []
     for r in m12_mature_records:
-        m12_pred = r.get("predicted_m12_revenue")
-        if m12_pred is None and r.get("horizon_code") in ("M12", "365d"):
-            m12_pred = r.get("predicted_revenue")
-        if _is_valid_prediction_value(m12_pred):
-            m12_true_raw = _extract_horizon_outcome(r, _M12_OUTCOME_KEYS)
-            m12_pairs.append((m12_true_raw if m12_true_raw is not None else 0, m12_pred))
+        if _is_valid_prediction_value(r["predicted_m12_revenue"]):
+            m12_pairs.append((r["realized_m12_net_revenue"], r["predicted_m12_revenue"]))
 
     m12_matched_count = len(m12_pairs)
     m12_prediction_coverage_ratio_exact = (
@@ -1288,8 +1668,16 @@ def evaluate_sitescore_opening_outcome_benchmark(
     m12_normalized_mae = m12_metrics.normalized_mae
     m12_normalized_mae_exact = m12_metrics.normalized_mae_exact
 
-    m6_coverage_ratio = (m6_mature / mature_label_count) if mature_label_count > 0 else 0.0
-    m12_coverage_ratio = (m12_mature / mature_label_count) if mature_label_count > 0 else 0.0
+    m6_mature_in_90d = sum(1 for r in mature_records if has_explicit_m6_outcome(r))
+    m12_mature_in_90d = sum(1 for r in mature_records if has_explicit_m12_outcome(r))
+    m6_coverage_ratio_exact = (
+        Fraction(m6_mature_in_90d, mature_label_count) if mature_label_count > 0 else Fraction(0)
+    )
+    m12_coverage_ratio_exact = (
+        Fraction(m12_mature_in_90d, mature_label_count) if mature_label_count > 0 else Fraction(0)
+    )
+    m6_coverage_ratio = float(m6_coverage_ratio_exact)
+    m12_coverage_ratio = float(m12_coverage_ratio_exact)
 
     # B2 fix: Matched population contains records that have BOTH valid finite outcome AND valid finite prediction
     matched_records = [
@@ -1355,7 +1743,7 @@ def evaluate_sitescore_opening_outcome_benchmark(
 
     segments: dict[str, list[dict[str, Any]]] = {}
     for r in mature_records:
-        fmt = str(r.get("target_format_code", "UNKNOWN"))
+        fmt = str(r["target_format_code"] or "UNKNOWN")
         segments.setdefault(fmt, []).append(r)
 
     segment_metrics = []
@@ -1399,13 +1787,21 @@ def evaluate_sitescore_opening_outcome_benchmark(
         "mean_realized_revenue": _round_exact_decimal(overall_mean_y_exact, 2),
     }
 
-    if mature_label_count > 0:
-        sorted_mature = sorted(mature_records, key=lambda r: str(r.get("store_id") or r.get("entity_id") or ""))
-        canonical_list = [
-            _build_canonical_manifest_record(idx, r, get_days_elapsed(r, "m6_days"), get_days_elapsed(r, "m12_days"))
-            for idx, r in enumerate(sorted_mature)
-        ]
-        raw_payload = json.dumps(canonical_list, sort_keys=True)
+    # Bind every row behind any mature denominator, so an M6/M12-only population stays tamper-evident.
+    bound_population = [
+        r for r in eligible_outcome_records
+        if _has_valid_90d_maturity(r) or has_explicit_m6_outcome(r) or has_explicit_m12_outcome(r)
+    ]
+    if bound_population:
+        # Sorting by complete content leaves no tie that row order could break.
+        canonical_rows = sorted(
+            json.dumps(
+                _build_canonical_manifest_record(r, get_days_elapsed(r, "m6_days"), get_days_elapsed(r, "m12_days")),
+                sort_keys=True,
+            )
+            for r in bound_population
+        )
+        raw_payload = json.dumps(canonical_rows)
         mature_population_digest = hashlib.sha256(raw_payload.encode("utf-8")).hexdigest()
         population_aggregate_digest = compute_population_aggregate_digest(
             mature_population_digest,
@@ -1453,6 +1849,7 @@ def evaluate_sitescore_opening_outcome_benchmark(
         segment_metrics=tuple(segment_metrics),
         calibration_summary=calibration_summary,
         observed_at=observed_at_iso,
+        discovery_inventory_query=discovery_inventory_query,
         m6_prediction_coverage_ratio=m6_prediction_coverage_ratio,
         m12_prediction_coverage_ratio=m12_prediction_coverage_ratio,
         m6_normalized_mae=m6_normalized_mae,
@@ -1460,6 +1857,8 @@ def evaluate_sitescore_opening_outcome_benchmark(
         _normalized_mae_exact=normalized_mae_exact,
         _m6_normalized_mae_exact=m6_normalized_mae_exact,
         _m12_normalized_mae_exact=m12_normalized_mae_exact,
+        _m6_coverage_ratio_exact=m6_coverage_ratio_exact,
+        _m12_coverage_ratio_exact=m12_coverage_ratio_exact,
         _m6_prediction_coverage_ratio_exact=m6_prediction_coverage_ratio_exact,
         _m12_prediction_coverage_ratio_exact=m12_prediction_coverage_ratio_exact,
         _matched_mean_y_exact=matched_mean_y_exact,
@@ -2060,6 +2459,8 @@ def verify_sitescore_gate2_receipt(
                 errors.append(f"summary.interval_bounds_count ({bounds_cnt}) drifts from authoritative dataset manifest ({exp_bench.interval_bounds_count})")
             if p80_cnt != exp_bench.in_p80_count:
                 errors.append(f"summary.in_p80_count ({p80_cnt}) drifts from authoritative dataset manifest ({exp_bench.in_p80_count})")
+            if summary.get("prediction_source_verified") is not exp_bench.prediction_source_verified:
+                errors.append(f"summary.prediction_source_verified ({summary.get('prediction_source_verified')!r}) drifts from authoritative dataset manifest ({exp_bench.prediction_source_verified})")
 
             exp_monetary = exp_bench._serialized_monetary_aggregates()
             exp_matched_mean_y = exp_monetary["matched_mean_y"]
@@ -2112,19 +2513,20 @@ def verify_sitescore_gate2_receipt(
             else:
                 if mat is not None:
                     errors.extend(exact_evidence.display_drifts(summary, mat))
-        elif mat == 0:
+        elif mat == 0 and m6_mat == 0 and m12_mat == 0:
             # Nothing is matched in an empty population, so every sum is exactly zero.
             no_matches = _ExactMaeMetrics(0, Fraction(0), Fraction(0))
             exact_evidence = _ExactMaeEvidence(no_matches, no_matches, no_matches, Fraction(0), {})
         else:
             errors.append(_INSUFFICIENT_EVIDENCE_ERROR)
 
-        if mat == 0 or (dataset_manifest is None and not lineage_governed):
+        has_mature_population = any(count is not None and count > 0 for count in (mat, m6_mat, m12_mat))
+        if not has_mature_population or (dataset_manifest is None and not lineage_governed):
             if sum_pop_dig != "UNAVAILABLE":
                 errors.append(f"mature_population_digest must be 'UNAVAILABLE' when dataset snapshot is UNVERIFIED and no authoritative dataset manifest is provided (got {sum_pop_dig!r})")
             if sum_agg_dig != "UNAVAILABLE":
                 errors.append(f"population_aggregate_digest must be 'UNAVAILABLE' when dataset snapshot is UNVERIFIED and no authoritative dataset manifest is provided (got {sum_agg_dig!r})")
-        elif mat is not None and mat > 0:
+        elif mat is not None:
             if not isinstance(sum_pop_dig, str) or not re.fullmatch(HEX64_PATTERN, sum_pop_dig):
                 errors.append(f"Invalid mature_population_digest format: {sum_pop_dig!r}")
             if not isinstance(sum_agg_dig, str) or not re.fullmatch(HEX64_PATTERN, sum_agg_dig):
@@ -2367,10 +2769,10 @@ def verify_sitescore_gate2_receipt(
             errors.append(f"Mature label count ({mat}) cannot exceed eligible count ({elg})")
         if mat is not None and match_cnt is not None and match_cnt > mat:
             errors.append(f"Matched prediction count ({match_cnt}) cannot exceed mature label count ({mat})")
-        if mat is not None and m6_mat is not None and m6_mat > mat:
-            errors.append(f"M6 mature count ({m6_mat}) cannot exceed mature label count ({mat})")
-        if mat is not None and m12_mat is not None and m12_mat > mat:
-            errors.append(f"M12 mature count ({m12_mat}) cannot exceed mature label count ({mat})")
+        if elg is not None and m6_mat is not None and m6_mat > elg:
+            errors.append(f"M6 mature count ({m6_mat}) cannot exceed eligible count ({elg})")
+        if elg is not None and m12_mat is not None and m12_mat > elg:
+            errors.append(f"M12 mature count ({m12_mat}) cannot exceed eligible count ({elg})")
         if match_cnt is not None and bounds_cnt is not None and bounds_cnt > match_cnt:
             errors.append(f"Interval bounds count ({bounds_cnt}) cannot exceed matched prediction count ({match_cnt})")
         if mat is not None and bounds_cnt is not None and bounds_cnt > mat:
@@ -2381,11 +2783,33 @@ def verify_sitescore_gate2_receipt(
             errors.append(f"In P80 count ({p80_cnt}) cannot exceed mature label count ({mat})")
 
         # Re-derive ratios from numerators and denominator
+        def _is_rounded_ratio_feasible(h_mat: int, mat_cnt: int, elg_cnt: int, target_cov: float) -> bool:
+            lo = max(0, h_mat - (elg_cnt - mat_cnt))
+            hi = min(h_mat, mat_cnt)
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                val = round(mid / mat_cnt, 4)
+                if val == target_cov:
+                    return True
+                if val < target_cov:
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return False
+
         if mat is not None and mat > 0:
-            if m6_mat is not None and m6_cov is not None and m6_cov != round(m6_mat / mat, 4):
-                errors.append(f"m6_coverage_ratio ({m6_cov}) drifts from re-derived ({round(m6_mat / mat, 4)})")
-            if m12_mat is not None and m12_cov is not None and m12_cov != round(m12_mat / mat, 4):
-                errors.append(f"m12_coverage_ratio ({m12_cov}) drifts from re-derived ({round(m12_mat / mat, 4)})")
+            if m6_mat is not None and m6_cov is not None:
+                if elg is None or elg == mat:
+                    if m6_cov != round(m6_mat / mat, 4):
+                        errors.append(f"m6_coverage_ratio ({m6_cov}) drifts from re-derived ({round(m6_mat / mat, 4)})")
+                elif not _is_rounded_ratio_feasible(m6_mat, mat, elg, m6_cov):
+                    errors.append(f"m6_coverage_ratio ({m6_cov}) is infeasible for m6_mature_count ({m6_mat}), mature_label_count ({mat}), eligible_count ({elg})")
+            if m12_mat is not None and m12_cov is not None:
+                if elg is None or elg == mat:
+                    if m12_cov != round(m12_mat / mat, 4):
+                        errors.append(f"m12_coverage_ratio ({m12_cov}) drifts from re-derived ({round(m12_mat / mat, 4)})")
+                elif not _is_rounded_ratio_feasible(m12_mat, mat, elg, m12_cov):
+                    errors.append(f"m12_coverage_ratio ({m12_cov}) is infeasible for m12_mature_count ({m12_mat}), mature_label_count ({mat}), eligible_count ({elg})")
             if match_cnt is not None and pred_cov is not None and pred_cov != round(match_cnt / mat, 4):
                 errors.append(f"prediction_coverage_ratio ({pred_cov}) drifts from re-derived ({round(match_cnt / mat, 4)})")
             if bounds_cnt is not None and bounds_cov is not None and bounds_cov != round(bounds_cnt / mat, 4):
@@ -2524,9 +2948,14 @@ def verify_sitescore_gate2_receipt(
 
             # B2: Pin and validate authoritative outcome backfill contract definitions
             EXPECTED_ELIGIBILITY_DEF = "is_training_eligible IS True or eligible IS True"
-            EXPECTED_MATURITY_DEF = "realized_90d_net_revenue IS NOT NULL AND realized_90d_net_revenue >= 0"
+            EXPECTED_MATURITY_DEF = MATURITY_90D_DEFINITION
             EXPECTED_M6_MATURITY_DEF = "store_age_days >= 180 AND realized_180d_net_revenue IS NOT NULL AND realized_180d_net_revenue >= 0"
             EXPECTED_M12_MATURITY_DEF = "store_age_days >= 365 AND realized_365d_net_revenue IS NOT NULL AND realized_365d_net_revenue >= 0"
+
+            allowed_queries = {build_discovery_inventory_sql(has_predictions_table=flag) for flag in (False, True)}
+            contract_query = bc.get("discovery_inventory_query")
+            if contract_query not in allowed_queries or handback.get("discovery_inventory_query") != contract_query:
+                errors.append("discovery_inventory_query must match the canonical inventory query in both handback locations")
 
             if bc.get("eligibility_definition") != EXPECTED_ELIGIBILITY_DEF:
                 errors.append(f"outcome_backfill_contract.eligibility_definition mismatch: got {bc.get('eligibility_definition')!r}, expected {EXPECTED_ELIGIBILITY_DEF!r}")
@@ -2540,7 +2969,9 @@ def verify_sitescore_gate2_receipt(
             req_bc_fields = {
                 "authoritative_source_identity", "query_id", "dataset_snapshot_hash",
                 "artifact_lineage_id", "evidence_owner", "source_freshness_timestamp",
-                "m6_maturity_definition", "m12_maturity_definition", "realized_180d_net_revenue",
+                "maturity_definition", "opened_on", "store_age_days", "90d_days",
+                "label_covered_days", "label_maturity_time",
+                "realized_90d_net_revenue", "m6_maturity_definition", "m12_maturity_definition", "realized_180d_net_revenue",
                 "realized_365d_net_revenue", "observed_count", "eligible_count",
                 "m6_mature_count", "m12_mature_count", "matched_prediction_count",
                 "interval_bounds_count", "in_p80_count"
@@ -2948,19 +3379,23 @@ def verify_sitescore_gate2_receipt(
         sum_lin = summary.get("artifact_lineage_id")
 
         if rec_prov in ("authenticated_governed_records", "pg16_query", "pg16_prediction_query", "authenticated_prediction_registry"):
-            if dataset_manifest is not None:
+            if exp_bench is not None and dataset_manifest is not None:
                 from models.sitescore.prediction_source import verify_sitescore_prediction_source
+                source_rows, source_receipt = _read_source_rows(dataset_manifest, receipt.get("prediction_receipt"))
                 verif_res = verify_sitescore_prediction_source(
-                    dataset_manifest,
-                    prediction_receipt=receipt.get("prediction_receipt"),
+                    source_rows,
+                    prediction_receipt=source_receipt,
                     expected_snapshot_id=str(sum_snap) if sum_snap and sum_snap not in ("UNAVAILABLE", "UNVERIFIED") else None,
                     expected_model_version=str(sum_ver) if sum_ver and sum_ver not in ("UNAVAILABLE", "UNVERIFIED") else None,
                     expected_lineage_id=str(sum_lin) if sum_lin and sum_lin not in ("UNAVAILABLE", "UNVERIFIED") else None,
                     provenance=str(rec_prov or "authenticated_governed_records"),
                 )
-                if verif_res.is_valid:
-                    lineage_governed = True
-                else:
+                # The verdict is re-derived from the same evaluation as every other manifest figure.
+                lineage_governed = exp_bench.prediction_source_verified
+                # A receipt that neither carries a prediction source nor claims one reports its absence
+                # truthfully; lineage stays ungoverned, so only a disabled verdict can pass below.
+                claims_source = source_receipt is not None or summary.get("prediction_source_verified") is not False
+                if not verif_res.is_valid and claims_source:
                     for err in verif_res.errors:
                         errors.append(f"Prediction source verification failed: {err}")
             elif summary.get("prediction_source_verified") is True or (summary.get("is_gate2_passed") is True and mc_dict is not None and mc_dict.get("release_status") == "DEV"):
@@ -3056,12 +3491,24 @@ def verify_sitescore_gate2_receipt(
             else None
         )
         exact_m6_cov: float | Fraction | None = (
-            (Fraction(m6_mat, mat) if (mat is not None and mat > 0 and m6_mat is not None) else m6_cov)
+            (
+                exp_bench._m6_coverage_ratio_exact
+                if exp_bench is not None and exp_bench._m6_coverage_ratio_exact is not None
+                else Fraction(m6_mat, mat)
+                if (mat is not None and mat > 0 and m6_mat is not None and (elg is None or elg == mat))
+                else m6_cov
+            )
             if m6_cov is not None
             else None
         )
         exact_m12_cov: float | Fraction | None = (
-            (Fraction(m12_mat, mat) if (mat is not None and mat > 0 and m12_mat is not None) else m12_cov)
+            (
+                exp_bench._m12_coverage_ratio_exact
+                if exp_bench is not None and exp_bench._m12_coverage_ratio_exact is not None
+                else Fraction(m12_mat, mat)
+                if (mat is not None and mat > 0 and m12_mat is not None and (elg is None or elg == mat))
+                else m12_cov
+            )
             if m12_cov is not None
             else None
         )
@@ -3184,8 +3631,12 @@ __all__ = [
     "MAX_MAE_THRESHOLD",
     "GATE2_RECEIPT_SCHEMA_VERSION",
     "GATE2_RECEIPT_KIND",
+    "CANONICAL_CANDIDATE_SITE_VIEW_COLUMNS",
+    "CANONICAL_DISCOVERY_INVENTORY_SQL",
+    "build_discovery_inventory_sql",
     "SiteScoreOpeningOutcomeBenchmarkResult",
     "Gate2ReceiptVerificationResult",
+    "normalize_candidate_site_inventory_row",
     "evaluate_sitescore_opening_outcome_benchmark",
     "build_sitescore_opening_outcome_model_card",
     "build_sitescore_gate2_receipt",

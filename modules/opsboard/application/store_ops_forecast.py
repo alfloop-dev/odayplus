@@ -25,6 +25,7 @@ from modules.forecastops.domain.forecasting import (
     prediction_identity,
     resolve_operational_dimension,
 )
+from modules.forecastops.domain.root_cause import CAUSE_CATEGORIES, RootCauseAssessment
 from modules.opsboard.application.store_ops import StoreOpsLiveDataUnavailable
 from shared.domain.models import ForecastOutput as CanonicalForecastOutput
 from shared.domain.models import Prediction, PredictionRun
@@ -407,36 +408,129 @@ def current_issue_forecast(
     SQL failures raise through the transaction so an aborted PG transaction is
     rolled back before the route emits its established safe 503 envelope.
     """
-    result = {
-        "status": "unavailable", "reason": "CURRENT_FORECAST_SOURCE_UNAVAILABLE",
-        "issueId": issue.get("id"), "storeId": issue.get("storeId"), "data": None,
-    }
     source = issue.get("sourceRef")
     if (
-        not _text(tenant_id) or not _text(issue.get("storeId"))
+        not _text(issue.get("storeId"))
         or issue.get("source") != "forecastOps" or not isinstance(source, dict)
         or source.get("kind") != "forecastops.alert" or not _text(source.get("id"))
         or issue.get("id") != "ISS-FC-" + source["id"]
+    ):
+        return _unavailable(issue.get("id"), issue.get("storeId"))
+    return recorded_alert_forecast(
+        alert_id=source["id"], store_id=issue["storeId"], tenant_id=tenant_id,
+        repository=repository, engine=engine, issue_id=issue["id"],
+    )
+
+
+_ROOT_CAUSE_UNPRODUCED = {"state": "unavailable", "reason": "ROOT_CAUSE_CANDIDATE_UNPRODUCED",
+                          "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None}
+
+
+def with_root_cause(forecast: dict[str, Any], assessment: Any, *, tenant_id: str) -> dict[str, Any]:
+    """Show the diagnostic reader's Stage C judgement on an issue forecast.
+
+    ``forecast`` is a ``current_issue_forecast`` result; ``assessment`` is
+    the reader's judgement of the same issue, or ``None`` when the reader
+    denied or could not read its sources (ROOT_CAUSE_EVIDENCE_UNAVAILABLE).
+    It is shown only when its judged identity is this exact recorded
+    Forecast. An unrecorded forecast is returned unchanged.
+    """
+    if forecast.get("status") != "recorded":
+        return forecast
+    data = forecast["data"]
+    data["rootCause"] = (
+        {**_ROOT_CAUSE_UNPRODUCED, "reason": "ROOT_CAUSE_EVIDENCE_UNAVAILABLE"}
+        if assessment is None else _root_cause(
+            assessment, tenant_id=tenant_id, store_id=forecast["storeId"],
+            issue_id=forecast["issueId"], data=data,
+        )
+    )
+    return forecast
+
+
+def _root_cause(
+    assessment: Any, *, tenant_id: str, store_id: str, issue_id: str, data: dict[str, Any],
+) -> dict[str, Any]:
+    """Display one Stage C assessment of exactly the Forecast in ``data``.
+
+    No judgement is re-derived or ranked here: each family keeps its state,
+    rule reason, calculation, cited recorded sources and limitations. A
+    judgement of another tenant, store, issue, alert, output or origin is
+    never shown; the reserved candidate stays unproduced instead.
+    """
+    if (
+        type(assessment) is not RootCauseAssessment
+        or (assessment.tenant_id, assessment.store_id, assessment.issue_id,
+            assessment.alert_id, assessment.forecast_output_id)
+        != (tenant_id, store_id, issue_id, data["alertId"], data["forecastOutputId"])
+        or assessment.prediction_origin_time != datetime.fromisoformat(data["predictionOriginTime"])
+        or tuple(row.category for row in assessment.judgements) != CAUSE_CATEGORIES
+    ):
+        return {**_ROOT_CAUSE_UNPRODUCED, "reason": "ROOT_CAUSE_SOURCE_MISMATCH"}
+    return {
+        "state": "assessed", "reason": None,
+        "assessmentId": assessment.assessment_id, "methodId": assessment.method_id,
+        "methodVersion": assessment.method_version, "parameterSha256": assessment.parameter_sha256,
+        "evidenceId": assessment.evidence_id, "sourceSha256": assessment.source_sha256,
+        "predictionOriginTime": assessment.prediction_origin_time.isoformat(),
+        "observationWindow": {"start": assessment.window_start.isoformat(),
+                              "end": assessment.window_end.isoformat()},
+        # Rules over recorded evidence: no causal effect size, no validated accuracy.
+        "causalEffectEstimated": False, "accuracyValidated": False,
+        "judgements": [{
+            "category": row.category, "state": row.state, "reasonCode": row.reason_code,
+            "rationale": row.rationale, "calculation": dict(row.calculation),
+            "evidence": [{
+                "role": ref.role, "sourceKind": ref.source_kind, "sourceId": ref.source_id,
+                "sourceVersion": ref.source_version, "recordedAt": ref.recorded_at.isoformat(),
+                "observedStart": ref.observed_start.isoformat(),
+                "observedEnd": ref.observed_end.isoformat(),
+            } for ref in row.evidence],
+            "limitations": list(row.limitations),
+        } for row in assessment.judgements],
+    }
+
+
+def _unavailable(issue_id: Any, store_id: Any) -> dict[str, Any]:
+    return {
+        "status": "unavailable", "reason": "CURRENT_FORECAST_SOURCE_UNAVAILABLE",
+        "issueId": issue_id, "storeId": store_id, "data": None,
+    }
+
+
+def recorded_alert_forecast(
+    *, alert_id: str, store_id: str, tenant_id: str, repository: Any, engine: Any,
+    issue_id: str | None = None,
+) -> dict[str, Any]:
+    """One saved alert's exact recorded output, joins and saved decision.
+
+    The single verification rule behind an issue's forecast and behind the
+    diagnostic reader's same-store dimension signals. ``issue_id`` is echoed
+    only; the caller owns issue identity and current-scope authorization.
+    """
+    result = _unavailable(issue_id, store_id)
+    if (
+        not _text(tenant_id) or not _text(store_id) or not _text(alert_id)
         or not isinstance(repository, DurableForecastOpsRepository)
         or getattr(getattr(repository, "_store", None), "engine", None) is not engine
         or getattr(getattr(repository, "_store", None), "tenant_id", tenant_id) != tenant_id
     ):
         return result
     try:
-        alert = repository.get_alert(tenant_id, source["id"])
+        alert = repository.get_alert(tenant_id, alert_id)
         if (
-            not isinstance(alert, Alert) or alert.alert_id != source["id"]
-            or alert.tenant_id != tenant_id or alert.store_id != issue["storeId"]
+            not isinstance(alert, Alert) or alert.alert_id != alert_id
+            or alert.tenant_id != tenant_id or alert.store_id != store_id
             or not all(_text(value) for value in (
                 alert.policy_id, alert.policy_version, alert.policy_version_id,
             ))
         ):
             return result
-        history = repository.history(tenant_id, issue["storeId"])
+        history = repository.history(tenant_id, store_id)
         if not isinstance(history, list) or not all(isinstance(row, ForecastOutput) for row in history):
             return result
         candidates = [row for row in history if row.tenant_id == tenant_id
-                      and row.store_id == issue["storeId"]
+                      and row.store_id == store_id
                       and _stable_id("forecast-alert", row.forecast_output_id,
                                      alert.policy_version_id) == alert.alert_id]
         if len(candidates) != 1:
@@ -588,8 +682,7 @@ def current_issue_forecast(
         "qualityAtRun": _quality_at_run(alert, output, run),
         "alertAtRun": _saved_alert_evidence(alert),
         "recommendationAtAlert": _saved_recommendation(handoff, alert, output),
-        "rootCause": {"state": "unavailable", "reason": "ROOT_CAUSE_CANDIDATE_UNPRODUCED",
-                      "causeCandidate": None, "evidenceStrength": None, "dataConfidence": None},
+        "rootCause": dict(_ROOT_CAUSE_UNPRODUCED),
         "modelBinding": binding,
         "producerBinding": producer_binding,
         "policy": {"id": alert.policy_id, "version": alert.policy_version,

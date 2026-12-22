@@ -7,8 +7,10 @@ This test module verifies the acceptance criteria of ODP-FCT-ROOT-CAUSE-CONTRACT
    contracts, TypeScript definitions, database migrations, and governance registries.
 
 2026-12-09: the owner decided Open Decisions section 8 as a requirement amendment
-(ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209). The registry member is now DECIDED with
-the statutory fields; the field itself stays RESERVED (unproduced) and absent.
+(ODP-STRUCTURAL-REGISTRY-WRITEBACK-261209), DECIDED with the statutory fields.
+2026-12-21: the owner approved W15 Stage C, which met that ruling's reopen trigger;
+the member is IMPLEMENTATION_READY with the ruling kept in history. The reserved
+fields stay RESERVED (unproduced) and the member stays absent until review/merge.
 """
 
 from __future__ import annotations
@@ -176,41 +178,51 @@ def test_governance_registry_records_fct004_disposition() -> None:
     assert "RESERVED" in root_cause_member["note"]
     assert "Wave 5+" in root_cause_member["note"]
 
-    # 2026-12-09 owner decision (Open Decisions section 8): a formal requirement
-    # amendment keeps the field RESERVED (unproduced). The member stays absent --
-    # the amendment does not claim a producer exists -- and the ruling must carry
-    # every statutory field, signed by the human owner, never by an agent.
+    # 2026-12-21: the owner's W15 Stage C approval met the reopen trigger of the
+    # 2026-12-09 amendment. The member is IMPLEMENTATION_READY, assigned to the
+    # Stage C card, and stays absent until review/merge verifies it.
     disposition = root_cause_member["disposition"]
-    assert disposition["state"] == "DECIDED"
-    assert disposition["previous_state"] == "OPEN"
-    assert disposition["decider"] == "蔡尚志 (負責人 / Owner)"
-    assert not is_ai_decider(disposition["decider"])
-    assert disposition["decision_date"] == "2026-12-09"
-    assert disposition["expiry"] == "2027-12-09"
-    for field in STATUTORY_DECISION_FIELDS:
-        assert str(disposition.get(field, "")).strip(), field
-    assert "ROOT_CAUSE_CANDIDATE only" in disposition["scope"]
-    assert "ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001" in disposition["decision_record"]
-    assert "2026-12-09T12:25:46Z" in disposition["decision_record"]
-    assert "owner confirmation" in disposition["writeback_disclosure"]
+    assert disposition["state"] == "IMPLEMENTATION_READY"
+    assert disposition["previous_state"] == "DECIDED"
+    assert "ODP-FORECAST-ROOT-CAUSE-STAGE-C-261221" in disposition["assigned_to"]
+    assert disposition["target_phase"].strip() and disposition["acceptance_criteria"].strip()
+    # No ruling is carried by the current state; only the owner's ruling in history.
+    assert not any(str(disposition.get(field, "")).strip() for field in STATUTORY_DECISION_FIELDS)
+    assert "RESERVED (unproduced)" in root_cause_member["note"]
+    assert "TraceableEvidenceRootCauseMethod" in root_cause_member["note"]
 
-    # The ruling points at a real anchor in the open-decisions record.
-    ref_path, _, anchor = disposition["formal_decision_ref"].partition("#")
-    assert ref_path == "docs/plans/ODP_OPEN_DECISIONS_2026-09-03.md"
-    decisions = (REPO_ROOT / ref_path).read_text(encoding="utf-8")
-    assert f'<a id="{anchor}"></a>' in decisions
-    ruling = decisions.split(f'<a id="{anchor}"></a>', 1)[1].split("\n### ", 1)[0]
-    assert "RESERVED (unproduced)" in ruling
-    assert "DECIDED" in ruling
-
-    # The 2026-09-03 engineering-readiness record is kept, and the history walks
-    # the state machine lawfully (IMPLEMENTATION_READY cannot jump to DECIDED).
+    # The 2026-09-03 engineering-readiness record and the 2026-12-09 owner ruling
+    # are kept, and the history walks the state machine lawfully.
     history = disposition["history"]
-    assert [h["state"] for h in history] == ["IMPLEMENTATION_READY", "OPEN"]
+    assert [h["state"] for h in history] == ["IMPLEMENTATION_READY", "OPEN", "DECIDED"]
     assert history[0]["assigned_to"] == "ForecastOps / Platform Ops"
     assert history[0]["target_phase"] == "Wave 5+"
     assert not validate_transition("IMPLEMENTATION_READY", "DECIDED")
     assert validate_transition("OPEN", "DECIDED")
+    assert validate_transition("DECIDED", "IMPLEMENTATION_READY")
+    ruling = history[2]
+    assert ruling["decider"] == "蔡尚志 (負責人 / Owner)"
+    assert not is_ai_decider(ruling["decider"])
+    assert (ruling["date"], ruling["decision_date"], ruling["expiry"]) == ("2026-12-09", "2026-12-09", "2027-12-09")
+    for field in STATUTORY_DECISION_FIELDS:
+        assert str(ruling.get(field, "")).strip(), field
+    assert "ROOT_CAUSE_CANDIDATE only" in ruling["scope"]
+    assert "ODP-STRUCTURAL-REMEDIATION-CLOSEOUT-001" in ruling["decision_record"]
+    assert "2026-12-09T12:25:46Z" in ruling["decision_record"]
+    assert "owner confirmation" in ruling["writeback_disclosure"]
+
+    # Both records point at real anchors in the open-decisions record.
+    ref_path, _, anchor = ruling["formal_decision_ref"].partition("#")
+    assert ref_path == "docs/plans/ODP_OPEN_DECISIONS_2026-09-03.md"
+    decisions = (REPO_ROOT / ref_path).read_text(encoding="utf-8")
+    assert f'<a id="{anchor}"></a>' in decisions
+    decided = decisions.split(f'<a id="{anchor}"></a>', 1)[1].split("<a id=", 1)[0]
+    assert "RESERVED (unproduced)" in decided and "DECIDED" in decided
+    update = decisions.split('<a id="fct004-root-cause-stage-c-2026-12-21"></a>', 1)[1].split("\n### ", 1)[0]
+    assert "IMPLEMENTATION_READY" in update and "stage-c-v1" in update
+    assert "RESERVED (unproduced)" in update
+    dispositions = (REPO_ROOT / "docs/governance/ODP_REQUIREMENT_DISPOSITIONS.md").read_text(encoding="utf-8")
+    assert "#fct004-root-cause-stage-c-2026-12-21" in dispositions
 
 
 def test_fct004_amendment_passes_the_checker_and_refuses_shortcuts() -> None:
@@ -238,13 +250,84 @@ def test_fct004_amendment_passes_the_checker_and_refuses_shortcuts() -> None:
         ]
 
     assert member_failures(lambda d: None) == []
-    assert any("AI decider" in p for p in member_failures(lambda d: d.update(decider="Claude")))
-    assert any(
-        "illegal disposition transition" in p
-        for p in member_failures(
-            lambda d: (d["history"].pop(), d.update(previous_state="IMPLEMENTATION_READY"))
-        )
-    )
-    assert any(
-        "decision_date" in p for p in member_failures(lambda d: d.update(decision_date="2026-12-10"))
-    )
+    # A ruling cannot be signed into the implementation state, least of all by an agent.
+    assert member_failures(lambda d: d.update(decider="Claude"))
+    assert any("IMPLEMENTATION_READY disposition missing" in p
+               for p in member_failures(lambda d: d.pop("assigned_to")))
+    assert any("illegal disposition transition" in p
+               for p in member_failures(lambda d: d.update(state="VERIFIED")))
+    assert any("cannot have disposition state 'VERIFIED'" in p
+               for p in member_failures(lambda d: d.update(state="VERIFIED")))
+
+
+def test_stage_c_is_one_versioned_evidence_method_not_a_heuristic_field_producer() -> None:
+    """W15 Stage C judges families on read from retained evidence; it saves nothing.
+
+    The judgement lives only in the versioned method over the diagnostic
+    envelope. ForecastOutput/Alert/WorkOrder still carry no produced cause, the
+    envelope itself still has no candidate, and the families without an
+    admitted source owner (Seasonality, Competitor) cannot be fed a signal.
+    """
+    import inspect
+
+    from modules.forecastops.application import root_cause_evidence
+    from modules.forecastops.domain import root_cause
+
+    method = root_cause.STAGE_C_METHOD
+    assert isinstance(method, root_cause.TraceableEvidenceRootCauseMethod)
+    configuration = method.configuration()
+    assert (configuration.method_id, configuration.method_version) == (
+        "forecast-root-cause-traceable-evidence", "stage-c-v1")
+    assert configuration.parameter_sha256 == method.parameter_sha256
+    assert configuration.evaluation_dataset_id.startswith("unvalidated:")
+    assert configuration.feature_schema_version == root_cause.EVIDENCE_SCHEMA
+    owned = set(root_cause._FAMILY_SOURCES)
+    assert set(root_cause.CAUSE_CATEGORIES) - owned == {"Seasonality", "Competitor"}
+    # No second judgement path, repository or shadow evaluator next to it.
+    methods = [name for name, value in vars(root_cause).items()
+               if inspect.isclass(value) and hasattr(value, "analyze") and name != "VersionedRootCauseMethod"]
+    assert methods == ["TraceableEvidenceRootCauseMethod"]
+    reader_source = inspect.getsource(root_cause_evidence)
+    assert "save" not in inspect.getsource(root_cause_evidence.ScopedDiagnosticEvidenceReader.assess_current)
+    assert "Repository(" not in reader_source
+    assert "causal_effect_estimated" in inspect.getsource(root_cause.RootCauseAssessment.to_dict)
+
+    # The Store Ops route is the one product surface: it asks the same reader
+    # and shows the judgement through the shared projection. Without a reader
+    # the reserved placeholder stays unproduced; the member stays absent until
+    # review and merge verify this surface.
+    from apps.api.app.routes.operator_modules import store_ops as store_ops_route
+    from modules.opsboard.application import store_ops_forecast
+
+    assert "ROOT_CAUSE_CANDIDATE_UNPRODUCED" in inspect.getsource(store_ops_forecast)
+    route_source = inspect.getsource(store_ops_route)
+    assert route_source.count(".assess_current(") == 1 and route_source.count("with_root_cause(") == 1
+    assert "assess_retained" not in route_source and ".capture(" not in route_source
+    manifest = json.loads(
+        (REPO_ROOT / "delivery_toolchain/governance/set_valued_requirements.json").read_text(encoding="utf-8"))
+    fct004 = next(r for r in manifest["requirements"] if r["id"] == "ODP-FR-FCT-004")
+    member = next(m for m in fct004["members"] if m["name"] == "ROOT_CAUSE_CANDIDATE")
+    assert (member["status"], member["disposition"]["state"]) == ("absent", "IMPLEMENTATION_READY")
+
+
+def test_web_client_lists_the_same_families_and_evidence_roles_as_the_server() -> None:
+    """The client refuses an unlisted role or family, hiding all eleven judgements."""
+    import inspect
+    import re
+
+    from modules.forecastops.domain import root_cause
+
+    client = (REPO_ROOT / "apps/web/features/operator/storeOpsForecastClient.ts").read_text(encoding="utf-8")
+
+    def listed(name: str) -> tuple[str, ...]:
+        found = re.search(rf"export const {name}\b[^=]*= \[(.*?)\]", client, re.S)
+        assert found, name
+        return tuple(re.findall(r'"([^"]+)"', found.group(1)))
+
+    assert listed("ROOT_CAUSE_EVIDENCE_ROLES") == root_cause.CAUSE_EVIDENCE_ROLES
+    assert listed("ROOT_CAUSE_CATEGORIES") == root_cause.CAUSE_CATEGORIES
+    # Every role the method writes is declared; the constructor refuses others.
+    source = inspect.getsource(root_cause.TraceableEvidenceRootCauseMethod)
+    written = set(re.findall(r'CauseEvidenceReference\.of\("(\w+)"', source))
+    written |= set(re.findall(r'excluded\.append\(\("(\w+)"', source))
+    assert written == set(root_cause.CAUSE_EVIDENCE_ROLES)

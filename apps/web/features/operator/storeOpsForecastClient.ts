@@ -1,3 +1,4 @@
+import type { RootCauseCategory } from "@oday-plus/domain-types";
 import { payloadContainsSeedData } from "./operatorDataMode";
 import type { OperationalDimensionDefinition, OperationalDimensionKey } from "./types";
 
@@ -129,6 +130,24 @@ export type RecommendationAtAlert = { state: "recorded"; reason: null; data: {
   policy: { id: string; version: string; versionId: string }; createdAt: string;
   handoffStatus: "proposed" | "dispatched"; actionIds: SavedForecastAction[];
 } } | { state: "unavailable"; reason: "RECORDED_RECOMMENDATION_UNAVAILABLE"; data: null };
+/** Stage C: versioned rules over recorded sources; no causal effect size or validated accuracy. */
+export type RootCauseEvidenceRole = (typeof ROOT_CAUSE_EVIDENCE_ROLES)[number];
+export type RootCauseEvidenceRef = {
+  role: RootCauseEvidenceRole; sourceKind: string; sourceId: string; sourceVersion: string;
+  recordedAt: string; observedStart: string; observedEnd: string;
+};
+export type RootCauseJudgement = {
+  category: RootCauseCategory; state: "supported" | "contradicted" | "unknown"; reasonCode: string;
+  rationale: string; calculation: Record<string, unknown>; evidence: RootCauseEvidenceRef[]; limitations: string[];
+};
+export type RootCauseUnavailableReason = "ROOT_CAUSE_CANDIDATE_UNPRODUCED" | "ROOT_CAUSE_EVIDENCE_UNAVAILABLE"
+  | "ROOT_CAUSE_SOURCE_MISMATCH";
+export type RootCauseAtForecast = { state: "unavailable"; reason: RootCauseUnavailableReason;
+  causeCandidate: null; evidenceStrength: null; dataConfidence: null }
+  | { state: "assessed"; reason: null; assessmentId: string; methodId: string; methodVersion: string;
+    parameterSha256: string; evidenceId: string; sourceSha256: string; predictionOriginTime: string;
+    observationWindow: { start: string; end: string }; causalEffectEstimated: false; accuracyValidated: false;
+    judgements: RootCauseJudgement[] };
 export type RecordedProducerBinding = {
   producerKind: "operational_event_rule";
   engine: string;
@@ -181,8 +200,7 @@ export type RecordedForecast = {
   dataQualityScore: number | null; dataStalenessDays: number | null;
   featureSnapshotTime?: string; qualityAtRun?: QualityAtRun;
   alertAtRun?: AlertAtRun; recommendationAtAlert?: RecommendationAtAlert;
-  rootCause?: { state: "unavailable"; reason: "ROOT_CAUSE_CANDIDATE_UNPRODUCED";
-    causeCandidate: null; evidenceStrength: null; dataConfidence: null };
+  rootCause?: RootCauseAtForecast;
   modelBinding: RecordedModelBinding | null;
   producerBinding?: RecordedProducerBinding | null;
   policy: { id: string; version: string; versionId: string };
@@ -529,6 +547,59 @@ export function recordedRecommendationAtAlert(forecast: RecordedForecast): Recom
     predictionRunId: forecast.predictionRunId, policy: forecast.policy, createdAt: data.createdAt,
     handoffStatus: data.handoffStatus, actionIds: data.actionIds,
   } };
+}
+
+/** The judged families, in the server method's order (modules/forecastops/domain/root_cause.py). */
+export const ROOT_CAUSE_CATEGORIES: readonly RootCauseCategory[] = [
+  "Revenue Residual", "Store-age Ramp", "Seasonality", "Equipment Availability", "Cost Unit",
+  "Customer Experience", "Price", "Ad", "Promotion", "Competitor", "External Shock",
+];
+/** The server's CAUSE_EVIDENCE_ROLES; a contract test keeps both lists equal. */
+export const ROOT_CAUSE_EVIDENCE_ROLES = [
+  "supporting", "contradicting", "source_event", "pending_execution", "excluded_unassessed", "excluded_stale",
+] as const;
+const sha256Hex = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
+function isRootCauseEvidence(value: unknown): value is RootCauseEvidenceRef {
+  return object(value) && ROOT_CAUSE_EVIDENCE_ROLES.some(role => role === value.role)
+    && ["sourceKind", "sourceId", "sourceVersion"].every(key => text(value[key]))
+    && ["recordedAt", "observedStart", "observedEnd"].every(key => awareTime(value[key]))
+    && Date.parse(value.observedStart as string) <= Date.parse(value.observedEnd as string);
+}
+
+function isRootCauseJudgement(value: unknown, category: RootCauseCategory): value is RootCauseJudgement {
+  if (!object(value) || value.category !== category || !text(value.reasonCode) || !text(value.rationale)
+    || !object(value.calculation) || !Array.isArray(value.evidence) || !value.evidence.every(isRootCauseEvidence)
+    || !Array.isArray(value.limitations) || !value.limitations.every(text)) return false;
+  const cited = value.evidence.some(ref => ref.role === "supporting" || ref.role === "contradicting");
+  // A supported or contradicted family must cite the recorded source it read.
+  return value.state === "unknown" || ((value.state === "supported" || value.state === "contradicted") && cited);
+}
+
+/** Show a Stage C judgement only of this exact Forecast; never infer one. */
+export function recordedRootCause(forecast: RecordedForecast): RootCauseAtForecast {
+  const unavailable = (reason: RootCauseUnavailableReason): RootCauseAtForecast => ({
+    state: "unavailable", reason, causeCandidate: null, evidenceStrength: null, dataConfidence: null });
+  const wire: unknown = forecast.rootCause;
+  if (!object(wire)) return unavailable("ROOT_CAUSE_CANDIDATE_UNPRODUCED");
+  if (wire.state === "unavailable") {
+    return wire.reason === "ROOT_CAUSE_EVIDENCE_UNAVAILABLE" || wire.reason === "ROOT_CAUSE_SOURCE_MISMATCH"
+      ? unavailable(wire.reason) : unavailable("ROOT_CAUSE_CANDIDATE_UNPRODUCED");
+  }
+  const window = wire.observationWindow;
+  if (wire.state !== "assessed" || wire.reason !== null
+    || !["assessmentId", "methodId", "methodVersion", "evidenceId"].every(key => text(wire[key]))
+    || !sha256Hex(wire.parameterSha256) || !sha256Hex(wire.sourceSha256)
+    || !awareTime(wire.predictionOriginTime)
+    || Date.parse(wire.predictionOriginTime) !== Date.parse(forecast.predictionOriginTime)
+    || !object(window) || !awareTime(window.start) || !awareTime(window.end)
+    || Date.parse(window.start) > Date.parse(window.end)
+    || wire.causalEffectEstimated !== false || wire.accuracyValidated !== false
+    || !Array.isArray(wire.judgements) || wire.judgements.length !== ROOT_CAUSE_CATEGORIES.length
+    || !wire.judgements.every((row, index) => isRootCauseJudgement(row, ROOT_CAUSE_CATEGORIES[index]))) {
+    return unavailable("ROOT_CAUSE_SOURCE_MISMATCH");
+  }
+  return wire as RootCauseAtForecast;
 }
 
 export function parseCurrentForecast(

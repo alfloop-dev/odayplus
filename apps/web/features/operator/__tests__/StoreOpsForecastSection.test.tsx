@@ -3,8 +3,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StoreOpsForecastSection } from "../StoreOpsForecastSection";
 import {
-  observedCalculation, operationalDimensionSpec, parseCurrentForecast, readCurrentForecast, visibleForecastCsv,
-  type ForecastBand, type ForecastReadGuardFactory, type RecordedForecast, type TurningPointOutput,
+  observedCalculation, operationalDimensionSpec, parseCurrentForecast, readCurrentForecast, ROOT_CAUSE_CATEGORIES,
+  ROOT_CAUSE_EVIDENCE_ROLES, visibleForecastCsv, type ForecastBand, type ForecastReadGuardFactory, type RecordedForecast,
+  type TurningPointOutput,
 } from "../storeOpsForecastClient";
 
 const STORE = "store-owned";
@@ -897,5 +898,132 @@ describe("W28 observed window raw source events (detail view and CSV share one r
     render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
     expect(await screen.findByTestId("observed-source-events-unavailable")).toBeVisible();
     expect(screen.queryByTestId("observed-source-events")).not.toBeInTheDocument();
+  });
+});
+
+describe("Stage C root-cause judgements on the recorded Forecast", () => {
+  const ref = (role: string, sourceId: string) => ({
+    role, sourceKind: "recorded_operational_event", sourceId, sourceVersion: `${sourceId}-snap`,
+    recordedAt: "2026-10-14T13:00:00+00:00", observedStart: "2026-10-14T08:00:00+00:00",
+    observedEnd: "2026-10-14T12:10:00+00:00",
+  });
+  type WireJudgement = {
+    category: string; state: string; reasonCode: string; rationale: string;
+    calculation: Record<string, unknown>; evidence: ReturnType<typeof ref>[]; limitations: string[];
+  };
+  function assessed() {
+    return {
+      state: "assessed", reason: null, assessmentId: "assessment-owned",
+      methodId: "forecast-root-cause-traceable-evidence", methodVersion: "stage-c-v1",
+      parameterSha256: "b".repeat(64), evidenceId: "evidence-owned", sourceSha256: "c".repeat(64),
+      predictionOriginTime: "2026-10-15T00:00:00+00:00",
+      observationWindow: { start: "2026-09-17T00:00:00+00:00", end: "2026-10-15T00:00:00+00:00" },
+      causalEffectEstimated: false, accuracyValidated: false,
+      judgements: ROOT_CAUSE_CATEGORIES.map((category): WireJudgement => category === "Equipment Availability" ? {
+        category, state: "supported", reasonCode: "RECORDED_DIMENSION_ABNORMAL",
+        rationale: "Recorded downtime window exceeded its band", calculation: { metric_value: 0.25 },
+        evidence: [ref("supporting", "alert-downtime"), ref("source_event", "sim-eq")],
+        limitations: ["No causal effect size is estimated"],
+      } : category === "Promotion" ? {
+        category, state: "contradicted", reasonCode: "NO_EXECUTED_INTERVENTION_IN_WINDOW",
+        rationale: "Recorded promotion executed outside the window", calculation: {},
+        evidence: [ref("contradicting", "intervention-owned")], limitations: [],
+      } : {
+        category, state: "unknown", reasonCode: "NO_ADMITTED_SOURCE", rationale: "No recorded source",
+        calculation: {}, evidence: [], limitations: ["Missing data stays unknown"],
+      }),
+    };
+  }
+  function withRootCause(rootCause: unknown) {
+    const value = envelope();
+    return { ...value, forecast: { ...value.forecast, data: { ...forecast(), rootCause } as RecordedForecast } };
+  }
+  async function renderWith(rootCause: unknown) {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(withRootCause(rootCause))));
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead"
+      createAuthenticatedReadGuard={ownerLease().capture} />);
+    await screen.findByRole("table", { name: /四個原始預測週期/ });
+  }
+
+  it("shows each family's state, cited source id/version/time, calculation and limits", async () => {
+    await renderWith(assessed());
+    const area = screen.getByTestId("forecast-root-cause-assessed");
+    expect(within(area).getByText(/未估計因果效果，也未驗證準確度/)).toBeVisible();
+    expect(within(area).getByText("forecast-root-cause-traceable-evidence／stage-c-v1")).toBeVisible();
+    const equipment = within(area).getByTestId("root-cause-Equipment Availability");
+    expect(within(equipment).getByText("Equipment Availability：有支持證據")).toBeVisible();
+    expect(within(equipment).getByText(/支持：recorded_operational_event alert-downtime（版本 alert-downtime-snap）；記錄於 2026-10-14T13:00:00\+00:00/)).toBeVisible();
+    expect(within(equipment).getByText(/原始事件：recorded_operational_event sim-eq（版本 sim-eq-snap）.*觀測 2026-10-14T08:00:00\+00:00 至 2026-10-14T12:10:00\+00:00/)).toBeVisible();
+    expect(within(equipment).getByText("限制：No causal effect size is estimated")).toBeVisible();
+    fireEvent.click(within(equipment).getByText("計算"));
+    expect(within(equipment).getByText("metric_value")).toBeVisible();
+    expect(within(equipment).getByText("0.25")).toBeVisible();
+    const promotion = within(area).getByTestId("root-cause-Promotion");
+    expect(within(promotion).getByText("Promotion：有反例證據")).toBeVisible();
+    expect(within(promotion).getByText(/反例：recorded_operational_event intervention-owned/)).toBeVisible();
+    const seasonality = within(area).getByTestId("root-cause-Seasonality");
+    expect(within(seasonality).getByText("Seasonality：未知（證據不足或衝突）")).toBeVisible();
+    expect(within(seasonality).getByText("未引用任何已記錄來源。")).toBeVisible();
+    expect(within(area).getAllByRole("listitem").filter(item => item.dataset.testid?.startsWith("root-cause-")))
+      .toHaveLength(11);
+  });
+
+  it("keeps the assessment shown when a planned promotion has no recorded execution", async () => {
+    const value = assessed();
+    value.judgements[ROOT_CAUSE_CATEGORIES.indexOf("Promotion")] = {
+      category: "Promotion", state: "unknown", reasonCode: "EXECUTION_UNRECORDED",
+      rationale: "A Promotion action was planned in the window but no execution was recorded by the origin.",
+      calculation: {}, evidence: [ref("pending_execution", "intervention-planned")],
+      limitations: ["No causal effect size is estimated"],
+    };
+    await renderWith(value);
+    const area = screen.getByTestId("forecast-root-cause-assessed");
+    const promotion = within(area).getByTestId("root-cause-Promotion");
+    expect(within(promotion).getByText("Promotion：未知（證據不足或衝突）")).toBeVisible();
+    expect(within(promotion).getByText(/EXECUTION_UNRECORDED/)).toBeVisible();
+    expect(within(promotion).getByText(/規劃中（未記錄執行）：recorded_operational_event intervention-planned（版本 intervention-planned-snap）/)).toBeVisible();
+    expect(within(area).getByText("Equipment Availability：有支持證據")).toBeVisible();
+    expect(screen.queryByTestId("forecast-root-cause-unavailable")).not.toBeInTheDocument();
+  });
+
+  it.each(ROOT_CAUSE_EVIDENCE_ROLES)("accepts a cited %s source without hiding the assessment", async role => {
+    const value = assessed();
+    value.judgements[0].evidence = [ref(role, "source-owned")];
+    await renderWith(value);
+    expect(screen.getByTestId("forecast-root-cause-assessed")).toBeVisible();
+  });
+
+  it.each([
+    [undefined, "尚未產生根因判定；不代表沒有原因。"],
+    [{ state: "unavailable", reason: "ROOT_CAUSE_CANDIDATE_UNPRODUCED", causeCandidate: null, evidenceStrength: null, dataConfidence: null },
+      "尚未產生根因判定；不代表沒有原因。"],
+    [{ state: "unavailable", reason: "ROOT_CAUSE_EVIDENCE_UNAVAILABLE", causeCandidate: null, evidenceStrength: null, dataConfidence: null },
+      "根因證據來源目前無法讀取或不在授權範圍；各原因維持未知。"],
+    [{ state: "unavailable", reason: "ROOT_CAUSE_SOURCE_MISMATCH", causeCandidate: null, evidenceStrength: null, dataConfidence: null },
+      "根因判定與目前顯示的預測來源無法核對，因此不顯示。"],
+  ])("keeps an unavailable judgement explicit (%#)", async (rootCause, text) => {
+    await renderWith(rootCause);
+    expect(within(screen.getByTestId("forecast-root-cause-unavailable")).getByText(text)).toBeVisible();
+    expect(screen.queryByTestId("forecast-root-cause-assessed")).not.toBeInTheDocument();
+  });
+
+  const contradictions: [string, (value: ReturnType<typeof assessed>) => void][] = [
+    ["another forecast origin", value => { value.predictionOriginTime = "2026-10-14T00:00:00+00:00"; }],
+    ["a missing family", value => { value.judgements.pop(); }],
+    ["reordered families", value => { value.judgements.reverse(); }],
+    ["an uncited supported family", value => { value.judgements[3].evidence = [ref("source_event", "sim-eq")]; }],
+    ["a claimed causal effect", value => { (value as { causalEffectEstimated: boolean }).causalEffectEstimated = true; }],
+    ["a claimed validated accuracy", value => { (value as { accuracyValidated: boolean }).accuracyValidated = true; }],
+    ["a malformed source hash", value => { value.sourceSha256 = "not-a-hash"; }],
+    ["a naive recorded time", value => { value.judgements[3].evidence[0].recordedAt = "2026-10-14T13:00:00"; }],
+    ["an unknown evidence role", value => { value.judgements[3].evidence.push(ref("guessed", "sim-eq")); }],
+    ["an unknown state", value => { value.judgements[0].state = "likely"; }],
+  ];
+  it.each(contradictions)("does not show a judgement with %s", async (_name, mutate) => {
+    const value = assessed(); mutate(value);
+    await renderWith(value);
+    expect(within(screen.getByTestId("forecast-root-cause-unavailable"))
+      .getByText("根因判定與目前顯示的預測來源無法核對，因此不顯示。")).toBeVisible();
+    expect(screen.queryByText(/有支持證據/)).not.toBeInTheDocument();
   });
 });
