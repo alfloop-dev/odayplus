@@ -999,7 +999,6 @@ def test_alembic_head_creates_lineage_ledger_on_intake_database(intake_blank_db)
                 "SELECT version_num FROM public.oday_plus_alembic_version"
             ).fetchone()[0]
             == _alembic_head()
-            == "0035"
         )
         foreign_tables = {
             row[0]

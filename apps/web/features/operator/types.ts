@@ -177,6 +177,43 @@ export type NavWorkspace = {
   requiredCapability: OperatorCapability;
 };
 
+export const STORE_OPS_LIGHT_DIMENSIONS = ["demand", "operations", "staffing", "margin"] as const;
+export type StoreOpsLightDimension = (typeof STORE_OPS_LIGHT_DIMENSIONS)[number];
+
+export const OPERATIONAL_DIMENSION_KEYS = [
+  "revenue",
+  "unit_cost",
+  "cs_topic",
+  "equipment_downtime",
+] as const;
+export type OperationalDimensionKey = (typeof OPERATIONAL_DIMENSION_KEYS)[number];
+
+export type OperationalDimensionDefinition = {
+  key: OperationalDimensionKey;
+  lightDimension: StoreOpsLightDimension;
+  label: string;
+  unit: string;
+  metricKind?: "deviation" | "ratio";
+  numeratorLabel?: string;
+  numeratorUnit?: string;
+  denominatorLabel: string;
+  denominatorUnit?: string;
+  metricValueLabel?: string;
+  metricValueUnit?: "ratio";
+  formulaLabel?: string;
+  window: string;
+  operator: "<=" | ">=";
+  source: string;
+};
+
+export type IssueSourceRef = {
+  kind: string;
+  id: string;
+  alertLevel?: string;
+  dimension?: OperationalDimensionKey;
+  lightDimension?: StoreOpsLightDimension;
+};
+
 export type StoreLightStatus = "green" | "yellow" | "red";
 export type StoreHealthAvailabilityState = "available" | "degraded" | "unavailable";
 export type StoreHealthSlotAvailability = {
@@ -185,11 +222,15 @@ export type StoreHealthSlotAvailability = {
   reasonCode?: string | null;
   message?: string | null;
   recordIds?: string[];
+  dimension?: OperationalDimensionKey | null;
+  label?: string | null;
+  unit?: string | null;
+  window?: string | null;
 };
 export type StoreHealthAvailability = {
   state: StoreHealthAvailabilityState;
   complete: boolean;
-  lights: Record<"demand" | "operations" | "staffing" | "margin", StoreHealthSlotAvailability>;
+  lights: Record<StoreOpsLightDimension, StoreHealthSlotAvailability>;
   riskScore: StoreHealthSlotAvailability;
 };
 export type StoreOpsHealthAvailability = {
@@ -208,12 +249,7 @@ export type Store = {
   district: string;
   city: string;
   manager: string;
-  lights: {
-    demand: StoreLightStatus | null;
-    operations: StoreLightStatus | null;
-    staffing: StoreLightStatus | null;
-    margin: StoreLightStatus | null;
-  };
+  lights: Record<StoreOpsLightDimension, StoreLightStatus | null>;
   riskScore: number | null;
   healthAvailability?: StoreHealthAvailability;
 };
@@ -240,6 +276,7 @@ export type Issue = {
   workflowRecords?: WorkflowRecord[];
   outcomeReviews?: OutcomeReviewRecord[];
   replyReviews?: ReplyReviewRecord[];
+  sourceRef?: IssueSourceRef;
   summary: string;
 };
 
@@ -253,6 +290,7 @@ export type EvidenceItem = {
   polarity: EvidencePolarity;
   confidence: number | null;
   occurredAt: string;
+  sourceRef?: IssueSourceRef;
   lockedReason?: string;
   /** Saved CameraPurpose fields; a missing lock reason is not an access receipt. */
   purpose?: string;

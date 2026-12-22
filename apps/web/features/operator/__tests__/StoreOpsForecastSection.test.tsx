@@ -3,8 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StoreOpsForecastSection } from "../StoreOpsForecastSection";
 import {
-  parseCurrentForecast, readCurrentForecast, visibleForecastCsv,
-  type ForecastBand, type ForecastReadGuardFactory, type RecordedForecast,
+  observedCalculation, operationalDimensionSpec, parseCurrentForecast, readCurrentForecast, ROOT_CAUSE_CATEGORIES,
+  ROOT_CAUSE_EVIDENCE_ROLES, visibleForecastCsv, type ForecastBand, type ForecastReadGuardFactory, type RecordedForecast,
 } from "../storeOpsForecastClient";
 
 const STORE = "store-owned";
@@ -102,9 +102,9 @@ describe("Store Ops actual Forecast consumer", () => {
     ["missing run", value => { value.forecast.data.predictionRunId = ""; }],
     ["naive origin", value => { value.forecast.data.predictionOriginTime = "2026-10-15T00:00:00"; }],
     ["malformed origin", value => { value.forecast.data.predictionOriginTime = "2026-02-30T00:00:00Z"; }],
-    ["baseline", value => { value.forecast.data.modelBinding.model_engine = "baseline"; }],
-    ["missing model identity", value => { value.forecast.data.modelBinding.model_id = ""; }],
-    ["missing artifact evidence", value => { value.forecast.data.modelBinding.artifact_sha256 = "invalid"; }],
+    ["baseline", value => { value.forecast.data.modelBinding!.model_engine = "baseline"; }],
+    ["missing model identity", value => { value.forecast.data.modelBinding!.model_id = ""; }],
+    ["missing artifact evidence", value => { value.forecast.data.modelBinding!.artifact_sha256 = "invalid"; }],
     ["missing source", value => { value.forecast.data.sourceSnapshotIds = []; }],
   ];
   it.each(malformed)("rejects %s without synthesizing another horizon or source", (_name, mutate) => {
@@ -333,7 +333,7 @@ it.each(malformedQuality)("keeps %s saved-quality evidence unknown while preserv
 });
 
 it("retains unknown quality for an explicit shadow binding without a saved guard or score", async () => {
-  const value = envelope(); value.forecast.data.modelBinding.model_stage = "shadow";
+  const value = envelope(); value.forecast.data.modelBinding!.model_stage = "shadow";
   vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
   const owner = ownerLease();
   render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
@@ -510,4 +510,427 @@ it("masks the saved advice immediately across current workspace owner A-B-A epoc
   expect(screen.queryByText(/建議來源：handoff-owned/)).not.toBeInTheDocument();
   expect(screen.getByText(/handoff-owner-a-fresh/)).toBeVisible();
   expect(evidenceReads).toBe(3);
+});
+
+describe("W28 four operational dimensions in Forecast client, view, and CSV", () => {
+  it("accepts revenue with registered modelBinding and preserves legacy CSV columns", async () => {
+    const data = forecast();
+    data.dataStalenessDays = 1;
+    data.featureSnapshotTime = "2026-10-14T00:00:00+00:00";
+    data.qualityAtRun = { state: "recorded", reason: null, data: {
+      alertId: data.alertId, forecastOutputId: data.forecastOutputId, predictionRunId: data.predictionRunId,
+      policy: data.policy, evaluatedAt: data.scoredAt, featureSnapshotTime: data.featureSnapshotTime,
+      maxStalenessDays: 2, stalenessDays: 1, violated: false,
+      onViolation: "SUPPRESS_HIGH_CONFIDENCE", actualAlertLevel: "red",
+      thresholdAlertLevel: "red", alertReasonCode: "sitescore_gap",
+    } };
+    const value = { ...envelope(), forecast: { ...envelope().forecast, data } };
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    expect(parsed.state).toBe("ready");
+    if (parsed.state !== "ready") throw new Error("Expected revenue payload to parse");
+    const csv = visibleForecastCsv(parsed.forecast, STORE);
+    expect(csv).toContain('"actual_revenue","sitescore_baseline_p50"');
+    expect(csv).toContain('"target_metric","dimension_label","light_dimension","forecast_unit","denominator_label","observation_window","metric_value_unit"');
+    expect(csv).toContain('"revenue","營收","demand","TWD"');
+    const cells = csv.replace(/^\uFEFF/, "").trimEnd().split("\r\n").map(line => line.slice(1, -1).split('\",\"'));
+    const row = Object.fromEntries(cells[0].map((key, index) => [key, cells[1][index]]));
+    expect(row.forecast_unit).toBe("TWD");
+    expect(row.sitescore_gap_ratio).toBe("-1");
+    expect(row.metric_value_unit).toBe("ratio");
+  });
+
+  it.each([
+    ["unit_cost", "margin", "費用單位量", "TWD/unit", "unit_cost_deviation", "review_unit_cost_drivers", 15, 10, 0.5, /實際單位費用：15 TWD\/unit；基準單位費用：10 TWD\/unit/, /相對基準偏離：50%/],
+    ["cs_topic", "staffing", "客服主題", "ratio", "cs_topic_spike", "triage_cs_topic_cluster", 25, 100, 0.25, /客服主題客訴比率：25%（主題客訴案件數：25 件 ／ 總服務訂單數：100 筆）/, /計算方式：主題客訴案件數 \/ 總服務訂單數；來源型態：SIMULATED（未訓練模型）/],
+    ["equipment_downtime", "operations", "設備停機", "ratio", "equipment_downtime_excess", "dispatch_equipment_maintenance", 250, 1000, 0.25, /設備停機比率：25%（設備停機總分鐘數：250 分鐘 ／ 應稼動總分鐘數：1,000 分鐘）/, /計算方式：設備停機總分鐘數 \/ 應稼動總分鐘數；來源型態：SIMULATED（未訓練模型）/],
+  ] as const)("renders %s as one observed window (not a forecast) with exact ratio/numerator/denominator and CSV", async (metric, light, label, unit, reasonCode, actionId, num, den, val, primaryCopy, secondaryCopy) => {
+    const data = forecast();
+    data.targetMetric = metric;
+    data.actualRevenue = num;
+    data.siteScoreBaselineP50 = den;
+    data.siteScoreGapRatio = val;
+    data.metricNumerator = num;
+    data.metricDenominator = den;
+    data.metricValue = val;
+    const window = metric === "equipment_downtime" ? "rolling_24h" : "rolling_7d";
+    const windowStart = metric === "equipment_downtime" ? "2026-10-13T05:00:00+00:00" : "2026-10-08T00:00:00+00:00";
+    const windowEnd = metric === "equipment_downtime" ? "2026-10-14T05:00:00+00:00" : "2026-10-15T00:00:00+00:00";
+    data.valueKind = "observed_window";
+    data.observationWindow = { window, start: windowStart, end: windowEnd };
+    data.bands = [];
+    data.sourceEventIds = [`sim-${metric}-1`];
+    data.dataProvenance = "SIMULATED";
+    data.modelTrained = false;
+    data.modelBinding = null;
+    data.producerBinding = {
+      producerKind: "operational_event_rule",
+      engine: "operational_event_producer",
+      producerName: `operational_dimension_${metric}`,
+      producerVersion: `operational-event-producer-${metric}-v1`,
+      modelTrained: false,
+      dataProvenance: "SIMULATED",
+      sourceEventIds: [`sim-${metric}-1`],
+    };
+    data.dimension = {
+      key: metric, lightDimension: light, label, unit,
+      metricKind: metric === "unit_cost" ? "deviation" : "ratio", metricValueUnit: "ratio",
+      denominatorLabel: "test-denom", window: metric === "equipment_downtime" ? "rolling_24h" : "rolling_7d",
+      operator: ">=", source: `forecastops.alerts.${metric}`,
+    };
+    data.dataStalenessDays = 1;
+    data.featureSnapshotTime = "2026-10-14T00:00:00+00:00";
+    data.qualityAtRun = { state: "recorded", reason: null, data: {
+      alertId: data.alertId, forecastOutputId: data.forecastOutputId, predictionRunId: data.predictionRunId,
+      policy: data.policy, evaluatedAt: data.scoredAt, featureSnapshotTime: data.featureSnapshotTime,
+      maxStalenessDays: metric === "equipment_downtime" ? 1 : 2, stalenessDays: 1, violated: false,
+      onViolation: "SUPPRESS_HIGH_CONFIDENCE", actualAlertLevel: "red",
+      thresholdAlertLevel: "red", alertReasonCode: reasonCode,
+    } };
+    data.alertAtRun = { state: "recorded", reason: null, data: {
+      alertId: data.alertId, level: "red", reasonCode, openedAt: data.scoredAt,
+    } };
+    data.recommendationAtAlert = { state: "recorded", reason: null, data: {
+      handoffId: "handoff-4d", alertId: data.alertId, forecastOutputId: data.forecastOutputId,
+      predictionRunId: data.predictionRunId, policy: data.policy, createdAt: data.scoredAt,
+      handoffStatus: "proposed", actionIds: [actionId],
+    } };
+    const value = { ...envelope(), forecast: { ...envelope().forecast, data } };
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    expect(parsed.state).toBe("ready");
+    if (parsed.state !== "ready") throw new Error("Expected dimension payload to parse");
+
+    const csv = visibleForecastCsv(parsed.forecast, STORE);
+    expect(csv).not.toContain('"actual_revenue"');
+    expect(csv).not.toContain('"sitescore_baseline_p50"');
+    expect(csv).not.toContain('"sitescore_gap_ratio"');
+    expect(csv).toContain('"metric_value","metric_numerator","metric_denominator"');
+    expect(csv).toContain('"source_event_ids","data_provenance","model_trained"');
+    expect(csv).toContain(`"${val}","${num}","${den}"`);
+    expect(csv).toContain(`"sim-${metric}-1","SIMULATED","false"`);
+    const cells = csv.replace(/^\uFEFF/, "").trimEnd().split("\r\n").map(line => line.slice(1, -1).split('\",\"'));
+    expect(cells).toHaveLength(2);
+    expect(cells[0]).not.toContain("horizon_weeks");
+    expect(cells[0]).not.toContain("p50");
+    expect(cells[0]).not.toContain("forecast_unit");
+    const row = Object.fromEntries(cells[0].map((key, index) => [key, cells[1][index]]));
+    expect(row.value_kind).toBe("observed_window");
+    expect(row.metric_value).toBe(String(val));
+    expect(row.metric_value_unit).toBe("ratio");
+    expect(row.observed_unit).toBe(unit);
+    expect(row.numerator_unit).toBe(operationalDimensionSpec(metric)?.numeratorUnit);
+    expect(row.denominator_unit).toBe(operationalDimensionSpec(metric)?.denominatorUnit);
+    expect(row.observation_window).toBe(window);
+    expect(row.window_start).toBe(windowStart);
+    expect(row.window_end).toBe(windowEnd);
+
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    expect(await screen.findByTestId("forecast-quality-at-run")).toBeVisible();
+    expect(screen.getByText(new RegExp(`營運維度：${label}（${metric}）`))).toBeVisible();
+    expect(screen.getByText(primaryCopy)).toBeVisible();
+    expect(screen.getByText(secondaryCopy)).toBeVisible();
+    expect(screen.getByText(/CSV 保留原始比率（0.25 = 25%）/)).toBeVisible();
+    expect(screen.getByRole("heading", { name: `門市${label}指標觀測（非預測）` })).toBeVisible();
+    expect(screen.getByTestId("forecast-observation-window")).toHaveTextContent(
+      `觀測窗 ${window}：${windowStart} 至 ${windowEnd}`);
+    const table = screen.getByRole("table");
+    const observationRows = within(table).getAllByRole("row").slice(1);
+    expect(observationRows).toHaveLength(1);
+    const spec = operationalDimensionSpec(metric)!;
+    expect(within(observationRows[0]).getAllByRole("cell").map(cell => cell.textContent)).toEqual([
+      windowStart, windowEnd,
+      `${num.toLocaleString("zh-TW")} ${spec.numeratorUnit}`,
+      `${den.toLocaleString("zh-TW")} ${spec.denominatorUnit}`,
+      `${val * 100}%`,
+    ]);
+    expect(screen.queryByRole("img", { name: /預測週期/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/P10/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "匯出目前顯示的觀測 CSV" })).toBeVisible();
+    if (metric !== "unit_cost") {
+      expect(screen.queryByText(/相對基準差距/)).not.toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByText("版本與來源"));
+    expect(screen.getByText(`sim-${metric}-1`)).toBeVisible();
+  });
+
+  it.each(["revenue", "unit_cost", "cs_topic", "equipment_downtime"] as const)(
+    "rejects a dimensionally wrong metric value unit for %s", metric => {
+      const value = envelope();
+      const spec = operationalDimensionSpec(metric)!;
+      value.forecast.data.targetMetric = metric;
+      value.forecast.data.dimension = { ...spec };
+      (value.forecast.data.dimension as Record<string, unknown>).metricValueUnit = spec.unit === "ratio" ? "minutes" : spec.unit;
+      expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
+    },
+  );
+
+  it("still rejects revenue when modelBinding is null even with producerBinding", () => {
+    const data = forecast();
+    data.modelBinding = null;
+    data.producerBinding = {
+      producerKind: "operational_event_rule",
+      engine: "operational_event_producer",
+      producerName: "operational_dimension_revenue",
+      producerVersion: "v1",
+      modelTrained: false,
+      dataProvenance: "SIMULATED",
+      sourceEventIds: ["sim-rev-1"],
+    };
+    const value = { ...envelope(), forecast: { ...envelope().forecast, data } };
+    expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
+  });
+
+  it.each([
+    ["an event-rule value presented as forecast horizons", (data: ReturnType<typeof forecast>) => {
+      data.valueKind = "forecast"; data.observationWindow = null;
+    }],
+    ["an observed window that still carries P10/P50/P90 bands", (data: ReturnType<typeof forecast>) => {
+      data.bands = HORIZONS.map(horizonWeeks => ({ horizonWeeks, p10: 0.25, p50: 0.25, p90: 0.25 }));
+    }],
+    ["an observed window whose end precedes its start", (data: ReturnType<typeof forecast>) => {
+      data.observationWindow = { window: "rolling_24h", start: "2026-10-14T05:00:00+00:00", end: "2026-10-13T05:00:00+00:00" };
+    }],
+    ["an observed window labelled with another dimension's window", (data: ReturnType<typeof forecast>) => {
+      data.observationWindow = { window: "rolling_7d", start: null, end: null };
+    }],
+  ] as const)("rejects %s", (_name, patch) => {
+    const data = forecast();
+    data.targetMetric = "equipment_downtime";
+    data.modelBinding = null;
+    data.producerBinding = {
+      producerKind: "operational_event_rule", engine: "operational_event_producer",
+      producerName: "operational_dimension_equipment_downtime",
+      producerVersion: "operational-event-producer-equipment_downtime-v1",
+      modelTrained: false, dataProvenance: "SIMULATED", sourceEventIds: ["sim-eq-1"],
+    };
+    data.valueKind = "observed_window";
+    data.observationWindow = { window: "rolling_24h", start: "2026-10-13T05:00:00+00:00", end: "2026-10-14T05:00:00+00:00" };
+    data.bands = [];
+    const valid = { ...envelope(), forecast: { ...envelope().forecast, data: { ...data } } };
+    expect(parseCurrentForecast(valid, ISSUE, STORE).state).toBe("ready");
+    patch(data);
+    const value = { ...envelope(), forecast: { ...envelope().forecast, data } };
+    expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
+  });
+
+  it("still rejects an unsupported targetMetric", () => {
+    const value = envelope();
+    (value.forecast.data as Record<string, unknown>).targetMetric = "unsupported_metric";
+    expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
+  });
+});
+
+describe("W28 observed window raw source events (detail view and CSV share one read)", () => {
+  const sourceEvents = [
+    { event_id: "eq-a", business_date: "2026-10-13", machine_id: "M-1", downtime_minutes: 200,
+      scheduled_minutes: 600, started_at: "2026-10-13T06:00:00+00:00", ended_at: "2026-10-13T09:20:00+00:00",
+      fault_code: "E-502" },
+    { event_id: "eq-b", business_date: "2026-10-14", machine_id: "M-2", downtime_minutes: 50,
+      scheduled_minutes: 400, started_at: null, ended_at: null, fault_code: null },
+  ];
+  function observedDowntime(details: Record<string, unknown>, ids = ["eq-a", "eq-b"]) {
+    const data = forecast();
+    data.targetMetric = "equipment_downtime";
+    data.dimension = { ...operationalDimensionSpec("equipment_downtime")! };
+    data.modelBinding = null;
+    data.modelTrained = false;
+    data.dataProvenance = "SIMULATED";
+    data.metricNumerator = 250; data.metricDenominator = 1000; data.metricValue = 0.25;
+    data.producerBinding = {
+      producerKind: "operational_event_rule", engine: "operational_event_producer",
+      producerName: "operational_dimension_equipment_downtime",
+      producerVersion: "operational-event-producer-equipment_downtime-v1",
+      modelTrained: false, dataProvenance: "SIMULATED", sourceEventIds: ids,
+    };
+    data.sourceEventIds = ids;
+    data.valueKind = "observed_window";
+    data.observationWindow = { window: "rolling_24h", start: "2026-10-13T05:00:00+00:00", end: "2026-10-14T05:00:00+00:00" };
+    data.bands = [];
+    data.calculationDetails = details;
+    return { ...envelope(), forecast: { ...envelope().forecast, data } };
+  }
+  const recordedDetails = {
+    value_kind: "observed_window", source_events: sourceEvents,
+    machine_ids: ["M-1", "M-2"], fault_codes: ["E-502"],
+  };
+
+  it("shows each included raw event and exports the same rows after the window row", async () => {
+    const value = observedDowntime(recordedDetails);
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    if (parsed.state !== "ready") throw new Error("Expected observed payload to parse");
+    const calculation = observedCalculation(parsed.forecast);
+    expect(calculation.state).toBe("recorded");
+
+    const csv = visibleForecastCsv(parsed.forecast, STORE);
+    const cells = csv.replace(/^\uFEFF/, "").trimEnd().split("\r\n").map(line => line.slice(1, -1).split('","'));
+    const rows = cells.slice(1).map(line => Object.fromEntries(cells[0].map((key, index) => [key, line[index]])));
+    expect(rows.map(row => row.row_kind)).toEqual(["observed_window", "source_event", "source_event"]);
+    expect(rows[0].machine_ids).toBe("M-1;M-2");
+    expect(rows[0].fault_codes).toBe("E-502");
+    expect(rows[0].source_events_state).toBe("recorded");
+    expect(rows.slice(1).map(row => [row.event_id, row.event_category, row.event_numerator, row.event_denominator,
+      row.event_numerator_unit, row.event_fault_code])).toEqual([
+      ["eq-a", "M-1", "200", "600", "分鐘", "E-502"],
+      ["eq-b", "M-2", "50", "400", "分鐘", ""],
+    ]);
+    expect(rows[1].event_started_at).toBe("2026-10-13T06:00:00+00:00");
+    expect(rows.every(row => row.forecast_output_id === parsed.forecast.forecastOutputId)).toBe(true);
+
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    const detail = await screen.findByTestId("observed-source-events");
+    expect(within(detail).getByTestId("observed-calculation-breakdown")).toHaveTextContent("停機設備M-1、M-2");
+    const eventRows = within(within(detail).getByRole("table")).getAllByRole("row").slice(1);
+    expect(eventRows.map(row => within(row).getAllByRole("cell")[0].textContent)).toEqual(["eq-a", "eq-b"]);
+    expect(within(eventRows[0]).getByText("2026-10-13T06:00:00+00:00 至 2026-10-13T09:20:00+00:00")).toBeVisible();
+    expect(within(eventRows[1]).getByText("整日")).toBeVisible();
+  });
+
+  it.each([
+    ["events that are not the output's own source events", { ...recordedDetails, source_events: [sourceEvents[1], sourceEvents[0]] }],
+    ["no retained events", { value_kind: "observed_window" }],
+    ["an event missing its machine", { ...recordedDetails, source_events: [{ ...sourceEvents[0], machine_id: "" }, sourceEvents[1]] }],
+  ] as const)("substitutes nothing for %s", async (_name, details) => {
+    const value = observedDowntime(details as Record<string, unknown>);
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    if (parsed.state !== "ready") throw new Error("Expected observed payload to parse");
+    expect(observedCalculation(parsed.forecast).state).toBe("unavailable");
+    const csv = visibleForecastCsv(parsed.forecast, STORE);
+    expect(csv).not.toContain('"source_event"');
+    expect(csv).toContain('"observed_window"');
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    expect(await screen.findByTestId("observed-source-events-unavailable")).toBeVisible();
+    expect(screen.queryByTestId("observed-source-events")).not.toBeInTheDocument();
+  });
+});
+
+describe("Stage C root-cause judgements on the recorded Forecast", () => {
+  const ref = (role: string, sourceId: string) => ({
+    role, sourceKind: "recorded_operational_event", sourceId, sourceVersion: `${sourceId}-snap`,
+    recordedAt: "2026-10-14T13:00:00+00:00", observedStart: "2026-10-14T08:00:00+00:00",
+    observedEnd: "2026-10-14T12:10:00+00:00",
+  });
+  type WireJudgement = {
+    category: string; state: string; reasonCode: string; rationale: string;
+    calculation: Record<string, unknown>; evidence: ReturnType<typeof ref>[]; limitations: string[];
+  };
+  function assessed() {
+    return {
+      state: "assessed", reason: null, assessmentId: "assessment-owned",
+      methodId: "forecast-root-cause-traceable-evidence", methodVersion: "stage-c-v1",
+      parameterSha256: "b".repeat(64), evidenceId: "evidence-owned", sourceSha256: "c".repeat(64),
+      predictionOriginTime: "2026-10-15T00:00:00+00:00",
+      observationWindow: { start: "2026-09-17T00:00:00+00:00", end: "2026-10-15T00:00:00+00:00" },
+      causalEffectEstimated: false, accuracyValidated: false,
+      judgements: ROOT_CAUSE_CATEGORIES.map((category): WireJudgement => category === "Equipment Availability" ? {
+        category, state: "supported", reasonCode: "RECORDED_DIMENSION_ABNORMAL",
+        rationale: "Recorded downtime window exceeded its band", calculation: { metric_value: 0.25 },
+        evidence: [ref("supporting", "alert-downtime"), ref("source_event", "sim-eq")],
+        limitations: ["No causal effect size is estimated"],
+      } : category === "Promotion" ? {
+        category, state: "contradicted", reasonCode: "NO_EXECUTED_INTERVENTION_IN_WINDOW",
+        rationale: "Recorded promotion executed outside the window", calculation: {},
+        evidence: [ref("contradicting", "intervention-owned")], limitations: [],
+      } : {
+        category, state: "unknown", reasonCode: "NO_ADMITTED_SOURCE", rationale: "No recorded source",
+        calculation: {}, evidence: [], limitations: ["Missing data stays unknown"],
+      }),
+    };
+  }
+  function withRootCause(rootCause: unknown) {
+    const value = envelope();
+    return { ...value, forecast: { ...value.forecast, data: { ...forecast(), rootCause } as RecordedForecast } };
+  }
+  async function renderWith(rootCause: unknown) {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(withRootCause(rootCause))));
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead"
+      createAuthenticatedReadGuard={ownerLease().capture} />);
+    await screen.findByRole("table", { name: /四個原始預測週期/ });
+  }
+
+  it("shows each family's state, cited source id/version/time, calculation and limits", async () => {
+    await renderWith(assessed());
+    const area = screen.getByTestId("forecast-root-cause-assessed");
+    expect(within(area).getByText(/未估計因果效果，也未驗證準確度/)).toBeVisible();
+    expect(within(area).getByText("forecast-root-cause-traceable-evidence／stage-c-v1")).toBeVisible();
+    const equipment = within(area).getByTestId("root-cause-Equipment Availability");
+    expect(within(equipment).getByText("Equipment Availability：有支持證據")).toBeVisible();
+    expect(within(equipment).getByText(/支持：recorded_operational_event alert-downtime（版本 alert-downtime-snap）；記錄於 2026-10-14T13:00:00\+00:00/)).toBeVisible();
+    expect(within(equipment).getByText(/原始事件：recorded_operational_event sim-eq（版本 sim-eq-snap）.*觀測 2026-10-14T08:00:00\+00:00 至 2026-10-14T12:10:00\+00:00/)).toBeVisible();
+    expect(within(equipment).getByText("限制：No causal effect size is estimated")).toBeVisible();
+    fireEvent.click(within(equipment).getByText("計算"));
+    expect(within(equipment).getByText("metric_value")).toBeVisible();
+    expect(within(equipment).getByText("0.25")).toBeVisible();
+    const promotion = within(area).getByTestId("root-cause-Promotion");
+    expect(within(promotion).getByText("Promotion：有反例證據")).toBeVisible();
+    expect(within(promotion).getByText(/反例：recorded_operational_event intervention-owned/)).toBeVisible();
+    const seasonality = within(area).getByTestId("root-cause-Seasonality");
+    expect(within(seasonality).getByText("Seasonality：未知（證據不足或衝突）")).toBeVisible();
+    expect(within(seasonality).getByText("未引用任何已記錄來源。")).toBeVisible();
+    expect(within(area).getAllByRole("listitem").filter(item => item.dataset.testid?.startsWith("root-cause-")))
+      .toHaveLength(11);
+  });
+
+  it("keeps the assessment shown when a planned promotion has no recorded execution", async () => {
+    const value = assessed();
+    value.judgements[ROOT_CAUSE_CATEGORIES.indexOf("Promotion")] = {
+      category: "Promotion", state: "unknown", reasonCode: "EXECUTION_UNRECORDED",
+      rationale: "A Promotion action was planned in the window but no execution was recorded by the origin.",
+      calculation: {}, evidence: [ref("pending_execution", "intervention-planned")],
+      limitations: ["No causal effect size is estimated"],
+    };
+    await renderWith(value);
+    const area = screen.getByTestId("forecast-root-cause-assessed");
+    const promotion = within(area).getByTestId("root-cause-Promotion");
+    expect(within(promotion).getByText("Promotion：未知（證據不足或衝突）")).toBeVisible();
+    expect(within(promotion).getByText(/EXECUTION_UNRECORDED/)).toBeVisible();
+    expect(within(promotion).getByText(/規劃中（未記錄執行）：recorded_operational_event intervention-planned（版本 intervention-planned-snap）/)).toBeVisible();
+    expect(within(area).getByText("Equipment Availability：有支持證據")).toBeVisible();
+    expect(screen.queryByTestId("forecast-root-cause-unavailable")).not.toBeInTheDocument();
+  });
+
+  it.each(ROOT_CAUSE_EVIDENCE_ROLES)("accepts a cited %s source without hiding the assessment", async role => {
+    const value = assessed();
+    value.judgements[0].evidence = [ref(role, "source-owned")];
+    await renderWith(value);
+    expect(screen.getByTestId("forecast-root-cause-assessed")).toBeVisible();
+  });
+
+  it.each([
+    [undefined, "尚未產生根因判定；不代表沒有原因。"],
+    [{ state: "unavailable", reason: "ROOT_CAUSE_CANDIDATE_UNPRODUCED", causeCandidate: null, evidenceStrength: null, dataConfidence: null },
+      "尚未產生根因判定；不代表沒有原因。"],
+    [{ state: "unavailable", reason: "ROOT_CAUSE_EVIDENCE_UNAVAILABLE", causeCandidate: null, evidenceStrength: null, dataConfidence: null },
+      "根因證據來源目前無法讀取或不在授權範圍；各原因維持未知。"],
+    [{ state: "unavailable", reason: "ROOT_CAUSE_SOURCE_MISMATCH", causeCandidate: null, evidenceStrength: null, dataConfidence: null },
+      "根因判定與目前顯示的預測來源無法核對，因此不顯示。"],
+  ])("keeps an unavailable judgement explicit (%#)", async (rootCause, text) => {
+    await renderWith(rootCause);
+    expect(within(screen.getByTestId("forecast-root-cause-unavailable")).getByText(text)).toBeVisible();
+    expect(screen.queryByTestId("forecast-root-cause-assessed")).not.toBeInTheDocument();
+  });
+
+  const contradictions: [string, (value: ReturnType<typeof assessed>) => void][] = [
+    ["another forecast origin", value => { value.predictionOriginTime = "2026-10-14T00:00:00+00:00"; }],
+    ["a missing family", value => { value.judgements.pop(); }],
+    ["reordered families", value => { value.judgements.reverse(); }],
+    ["an uncited supported family", value => { value.judgements[3].evidence = [ref("source_event", "sim-eq")]; }],
+    ["a claimed causal effect", value => { (value as { causalEffectEstimated: boolean }).causalEffectEstimated = true; }],
+    ["a claimed validated accuracy", value => { (value as { accuracyValidated: boolean }).accuracyValidated = true; }],
+    ["a malformed source hash", value => { value.sourceSha256 = "not-a-hash"; }],
+    ["a naive recorded time", value => { value.judgements[3].evidence[0].recordedAt = "2026-10-14T13:00:00"; }],
+    ["an unknown evidence role", value => { value.judgements[3].evidence.push(ref("guessed", "sim-eq")); }],
+    ["an unknown state", value => { value.judgements[0].state = "likely"; }],
+  ];
+  it.each(contradictions)("does not show a judgement with %s", async (_name, mutate) => {
+    const value = assessed(); mutate(value);
+    await renderWith(value);
+    expect(within(screen.getByTestId("forecast-root-cause-unavailable"))
+      .getByText("根因判定與目前顯示的預測來源無法核對，因此不顯示。")).toBeVisible();
+    expect(screen.queryByText(/有支持證據/)).not.toBeInTheDocument();
+  });
 });

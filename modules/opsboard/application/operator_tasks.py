@@ -13,13 +13,16 @@ from enum import Enum
 from hashlib import sha256
 from typing import Any
 
-from modules.forecastops.domain.forecasting import is_green_alert_level
+from modules.forecastops.domain.forecasting import is_non_actionable_alert_outcome
 from modules.intervention.domain.lifecycle import TERMINAL_STATUSES
 from modules.opsboard.application.network_read_scope import (
     candidate_scope_evidence,
     record_in_scope,
 )
-from modules.opsboard.application.operator_live_repository import OperatorLiveRepositoryError
+from modules.opsboard.application.operator_live_repository import (
+    OperatorLiveRepositoryError,
+    _forecast_alert_issue_id,
+)
 from modules.opsboard.application.operator_pending_projection import _restricted, _store_in_scope
 from shared.auth import Principal
 
@@ -177,23 +180,20 @@ def build_task_center_records(sources: dict[str, Any]) -> dict[str, Any]:
         status = _text(_value(row, "status"))
         if identity is None or status is None:
             continue
-        # GREEN records an in-band forecast, not work for anyone to do.
-        if is_green_alert_level(_value(row, "alert_level")):
+        # GREEN and UNKNOWN are scoring outcomes, not retained work items.
+        if is_non_actionable_alert_outcome(row):
+            continue
+        if _forecast_alert_issue_id(row, sources["store_ops_issues"]) is not None:
+            # The materialized Store Ops issue is this alert's one disposition
+            # owner (same join as the active queue): its storeops.issue task
+            # carries triage through outcome and closure. Projecting the alert
+            # as a second work item would leave it open after the formal close.
             continue
         task = _base("forecastops.alert", identity, title=_text(_value(row, "alert_reason_code")) or "Forecast alert",
                      status=status, workspace="store", roles=["ops-lead", "field-lead", "pm-audit"],
                      completed=status.lower() == "closed", created=_value(row, "opened_at"),
                      updated=_value(row, "closed_at") or _value(row, "disposition_set_at") or _value(row, "acknowledged_at"),
                      store_id=_value(row, "store_id"))
-        matches = [issue for issue in sources["store_ops_issues"]
-                   if isinstance(issue, dict) and _text(issue.get("id"))
-                   and issue.get("storeId") == task["storeId"]
-                   and isinstance(issue.get("sourceRef"), dict)
-                   and issue["sourceRef"].get("kind") == "forecastops.alert"
-                   and issue["sourceRef"].get("id") == identity]
-        if len(matches) == 1:
-            task.update(target={"workspace": "store", "tab": "forecastOps", "entityId": matches[0]["id"]},
-                        sourceDetailAvailable=True)
         records.append(task)
     for row in sources["candidates"]:
         candidate = _value(row, "candidate_site")

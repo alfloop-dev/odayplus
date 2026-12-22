@@ -20,7 +20,9 @@ from modules.forecastops.domain.feedback import (
     validate_feedback_payload,
 )
 from modules.forecastops.domain.forecasting import (
+    FORECAST_ALERT_POLICY_KIND,
     Alert,
+    ForecastAlertPolicyError,
     ForecastEngine,
     ForecastInput,
     ForecastOpsError,
@@ -28,9 +30,14 @@ from modules.forecastops.domain.forecasting import (
     ForecastOutput,
     ForecastSeries,
     InterventionHandoff,
+    OperationalDimension,
     StoreDayObservation,
     build_store_timeseries,
     forecast_stores,
+    prediction_identity,
+    require_forecast_alert_policy_coverage,
+    resolve_alert_dimension,
+    resolve_operational_dimension,
 )
 from modules.forecastops.infrastructure.forecast_engines import create_forecast_engine
 from modules.forecastops.infrastructure.repositories import (
@@ -41,7 +48,7 @@ from modules.forecastops.runtime import (
     ForecastOpsRuntimeConfigurationError,
     forecastops_production_required,
 )
-from shared.governance import DecisionPolicyRepository
+from shared.governance import DecisionPolicyRepository, resolve_policy
 
 
 @dataclass(frozen=True)
@@ -117,7 +124,7 @@ class ForecastOpsService:
         policy_repository: DecisionPolicyRepository | None = None,
     ) -> ForecastOpsResult:
         from datetime import UTC
-        from uuid import NAMESPACE_URL, uuid4, uuid5
+        from uuid import uuid4
 
         from shared.domain import ForecastOutput as CanonicalForecastOutput
         from shared.domain import Prediction, PredictionRun
@@ -147,6 +154,28 @@ class ForecastOpsService:
                 "ForecastOps forecast batch requires one prediction origin"
             )
         origin = next(iter(origins))
+        scored_time = _utc_datetime(scored_at or datetime.now(UTC))
+        active_policy_repository = (
+            policy_repository
+            if policy_repository is not None
+            else self.policy_repository
+        )
+        # Resolve the governing policy once and prove it covers every
+        # requested dimension before any scoring or write. A policy without a
+        # dimension's thresholds rejects the whole batch; nothing is defaulted.
+        if active_policy_repository is None:
+            raise ForecastAlertPolicyError(
+                "forecast alert policy_repository is required; refusing to produce alerts"
+            )
+        require_forecast_alert_policy_coverage(
+            resolve_policy(
+                active_policy_repository,
+                policy_kind=FORECAST_ALERT_POLICY_KIND,
+                tenant_id=tenant_id,
+                at=scored_time,
+            ),
+            (item.target_metric for item in normalized_inputs),
+        )
 
         # Feedback annotations are applied at the application boundary so all
         # normal forecast callers, including the worker path, train on the same
@@ -170,15 +199,10 @@ class ForecastOpsService:
             production_required=self.production_required,
         )
         run_id = prediction_run_id or f"pred-run-forecast-{uuid4()}"
-        active_policy_repository = (
-            policy_repository
-            if policy_repository is not None
-            else self.policy_repository
-        )
         forecasts, alerts, handoffs = forecast_stores(
             normalized_inputs,
             prediction_origin_time=origin,
-            scored_at=scored_at,
+            scored_at=scored_time,
             prediction_run_id=run_id,
             engine=selected_engine,
             policy_repository=active_policy_repository,
@@ -186,23 +210,40 @@ class ForecastOpsService:
         saved_forecasts = tuple(self.repository.save_forecast(forecast) for forecast in forecasts)
 
         if saved_forecasts:
-            feature_snapshots = [
-                datetime.combine(
-                    max(item.observations, key=lambda value: value.business_date).business_date
-                    + timedelta(days=1),
-                    time.min,
-                    tzinfo=UTC,
-                )
-                for item in normalized_inputs
-                if item.observations
-            ]
+            feature_snapshots: list[datetime] = []
+            for item in normalized_inputs:
+                if item.observations:
+                    feature_snapshots.append(
+                        datetime.combine(
+                            max(item.observations, key=lambda value: value.business_date).business_date
+                            + timedelta(days=1),
+                            time.min,
+                            tzinfo=UTC,
+                        )
+                    )
+            # Event-rule outputs record the end of the events they actually
+            # included (never after origin); that span is their time basis.
+            for forecast in forecasts:
+                if forecast.target_metric == OperationalDimension.REVENUE.value:
+                    continue
+                window_end = (forecast.calculation_details or {}).get("window_end")
+                if isinstance(window_end, str) and window_end:
+                    feature_snapshots.append(datetime.fromisoformat(window_end))
             feature_snapshot_time = max(feature_snapshots, default=origin)
             selected_horizons = sorted(
                 {f"w{item.horizon_days // 7}" for item in normalized_inputs}
             )
+            run_model_version_id = next(
+                (
+                    forecast.model_version
+                    for forecast in saved_forecasts
+                    if forecast.target_metric == OperationalDimension.REVENUE.value
+                ),
+                saved_forecasts[0].model_version,
+            )
             run = PredictionRun(
                 prediction_run_id=run_id,
-                model_version_id=saved_forecasts[0].model_version,
+                model_version_id=run_model_version_id,
                 feature_snapshot_time=feature_snapshot_time,
                 prediction_origin_time=origin,
                 prediction_horizon=",".join(selected_horizons),
@@ -211,6 +252,11 @@ class ForecastOpsService:
             self.repository.save_prediction_run(tenant_id, run)
 
             for f in saved_forecasts:
+                spec = resolve_operational_dimension(f.target_metric)
+                if spec is None or spec.dimension.value != f.target_metric:
+                    raise ForecastOpsError(
+                        f"Unsupported operational dimension '{f.target_metric}'"
+                    )
                 canonical_forecast = CanonicalForecastOutput(
                     forecast_output_id=f.forecast_output_id,
                     store_id=f.store_id,
@@ -227,18 +273,20 @@ class ForecastOpsService:
                 self.repository.save_canonical_forecast(tenant_id, canonical_forecast)
 
                 pred = Prediction(
-                    prediction_id=(
-                        "prediction-"
-                        f"{uuid5(NAMESPACE_URL, f'{run_id}:{f.store_id}:w{f.horizon_days // 7}')}"
+                    prediction_id=prediction_identity(
+                        run_id,
+                        f.store_id,
+                        f.horizon_days // 7,
+                        f.target_metric,
                     ),
                     prediction_run_id=run_id,
                     entity_type="store",
                     entity_id=f.store_id,
-                    target_name="revenue",
+                    target_name=f.target_metric,
                     p10_value=f.p10,
                     p50_value=f.p50,
                     p90_value=f.p90,
-                    unit="TWD",
+                    unit=spec.unit,
                     explanation_json={
                         "engine_name": f.engine_name,
                         "model_name": f.model_name,
@@ -371,10 +419,9 @@ class ForecastOpsService:
             metadata=metadata,
         )
 
+        alert = self._feedback_alert(feedback)
         if feedback.feedback_type is FeedbackType.ALERT_DISPOSITION:
-            alert = self.repository.get_alert(tenant_id, feedback.alert_id)
-            if alert is None:
-                raise ForecastOpsNotFoundError(f"alert {feedback.alert_id} not found")
+            assert alert is not None  # ForecastFeedback requires alert_id for this path.
             closed_alert = alert.close_with_disposition(
                 disposition=str(feedback.disposition),
                 actor=actor,
@@ -384,6 +431,23 @@ class ForecastOpsService:
             self.repository.save_alert(closed_alert)
 
         return self.repository.save_feedback(feedback)
+
+    def _feedback_alert(self, feedback: ForecastFeedback) -> Alert | None:
+        """Bind feedback to the retained alert before either submission or approval."""
+        if feedback.alert_id is None:
+            return None
+        alert = self.repository.get_alert(feedback.tenant_id, feedback.alert_id)
+        if alert is None:
+            raise ForecastOpsNotFoundError(f"alert {feedback.alert_id} not found")
+        if alert.store_id != feedback.store_id:
+            raise ForecastOpsError("feedback store_id does not match the referenced alert")
+        if feedback.feedback_type is FeedbackType.OUTCOME_CORRECTION:
+            spec = resolve_alert_dimension(alert)
+            if spec is None or spec.dimension is not OperationalDimension.REVENUE:
+                raise ForecastOpsError(
+                    "corrected_revenue cannot correct a non-revenue alert"
+                )
+        return alert
 
     def approve_outcome_correction(
         self,
@@ -407,6 +471,7 @@ class ForecastOpsService:
                 f"feedback {feedback_id} is in status {feedback.status.value} and cannot be approved"
             )
 
+        self._feedback_alert(feedback)
         current_time = now or datetime.now(UTC)
         updated_feedback = replace(
             feedback,
@@ -526,28 +591,21 @@ class ForecastOpsService:
         forecast_output_id: str,
     ) -> dict[str, Any]:
         """Evaluate forecast precision, excluding periods with active CONTEXT_ANNOTATION."""
-        canonical = self.repository.get_canonical_forecast(tenant_id, forecast_output_id)
-        if canonical is None:
-            forecasts = [
+        # Look the output up by identity in the store's retained history: a
+        # later same-batch output of another dimension must not hide it.
+        forecast = next(
+            (
                 f
-                for f in self.repository.latest_forecasts(tenant_id)
+                for f in self.repository.history(tenant_id, store_id)
                 if f.forecast_output_id == forecast_output_id
-            ]
-            if not forecasts:
-                raise ForecastOpsNotFoundError(f"forecast {forecast_output_id} not found")
-            forecast = forecasts[0]
-        else:
-            forecast = next(
-                (
-                    f
-                    for f in self.repository.latest_forecasts(tenant_id)
-                    if f.forecast_output_id == forecast_output_id
-                ),
-                None,
-            )
-            if forecast is None:
-                raise ForecastOpsNotFoundError(f"forecast {forecast_output_id} not found")
-
+            ),
+            None,
+        )
+        if forecast is None:
+            canonical = self.repository.get_canonical_forecast(tenant_id, forecast_output_id)
+            if canonical is not None and canonical.store_id != store_id:
+                raise ForecastOpsError("store_id does not match the forecast output")
+            raise ForecastOpsNotFoundError(f"forecast {forecast_output_id} not found")
         series = self.repository.get_series(tenant_id, store_id)
         observations = series.observations if series is not None else ()
         feedbacks = self.repository.list_feedbacks(tenant_id, store_id=store_id)

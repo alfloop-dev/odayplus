@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 
+import pytest
 from fastapi.testclient import TestClient
 
 from apps.api.oday_api.main import create_app
@@ -238,3 +239,124 @@ def test_api_alert_precision_backfill_maps_policy_and_argument_errors() -> None:
     )
     assert zero_min_observations.status_code == 422
     assert "min_observations" in str(zero_min_observations.json()["detail"])
+
+
+@pytest.mark.parametrize("revenue", [50, 100])
+def test_api_revenue_backfill_never_adjudicates_non_revenue_alerts(revenue) -> None:
+    """Neither falling nor recovered revenue is a CS/cost/downtime outcome."""
+    from dataclasses import replace
+
+    repo = InMemoryForecastOpsRepository()
+    service = ForecastOpsService(repository=repo, policy_repository=_policy_repository())
+    events = {
+        "unit_cost": {"total_cost": 1500, "service_units": 100, "baseline_unit_cost": 10},
+        "cs_topic": {"topic": "refund", "topic_case_count": 25, "total_service_orders": 100},
+        "equipment_downtime": {"machine_id": "M1", "downtime_minutes": 250, "scheduled_minutes": 1000},
+    }
+    results = service.forecast(
+        [
+            {"tenant_id": TENANT_ID, "store_id": "store-precision-dimensions", "target_metric": key,
+             "prediction_origin_time": PREDICTION_TIME.isoformat(),
+             "operational_events": [{**value, "event_id": f"event-{key}", "business_date": "2026-05-31",
+                                     "source_snapshot_ids": [f"sim-{key}"]}]}
+            for key, value in events.items()
+        ] + [
+            {"tenant_id": TENANT_ID, "store_id": "store-precision-dimensions", "target_metric": "cs_topic",
+             "prediction_origin_time": PREDICTION_TIME.isoformat(), "horizon_days": 56}
+        ],
+        scored_at=PREDICTION_TIME,
+    )
+    assert [a.alert_level for a in results.alerts] == [AlertLevel.RED] * 3 + [AlertLevel.UNKNOWN]
+    manual = results.alerts[0].close_with_disposition(
+        disposition="TRUE_POSITIVE", actor="ops-lead", now=PREDICTION_TIME,
+    )
+    repo.save_alert(manual)
+    # An explicit unrecognized dimension is not implicitly revenue either.
+    unrecognized = replace(
+        results.alerts[1], alert_id="unsupported-dimension",
+        evidence_json={"operational_dimension": "unsupported"},
+    )
+    repo.save_alert(unrecognized)
+    service.ingest_timeseries(
+        [{"store_id": "store-precision-dimensions", "business_date": f"2026-06-{day:02d}",
+          "actual_revenue": revenue, "site_score_baseline_p50": 100}
+         for day in range(1, 31)],
+        tenant_id=TENANT_ID,
+    )
+    before = repo.list_alerts(TENANT_ID)
+    client = TestClient(_app(repo), headers=FORECASTOPS_HEADERS)
+    for _ in range(2):
+        response = client.post(
+            "/forecastops/alerts/backfill-precision",
+            json={"as_of": "2026-06-30T00:00:00Z", "evaluation_horizon_days": 28},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["updated_count"] == 0
+        assert repo.list_alerts(TENANT_ID) == before
+        metrics = response.json()["metrics"]
+        assert metrics["total_alerts"] == 4  # UNKNOWN is not work or an alert denominator.
+        assert metrics["true_positive_count"] == 1  # Only the manual adjudication.
+        assert metrics["false_positive_count"] == 0
+        assert metrics["unresolved_count"] == 3
+
+
+@pytest.mark.parametrize("dimension", ["unit_cost", "cs_topic", "equipment_downtime"])
+def test_feedback_rejects_revenue_correction_for_non_revenue_alert(dimension) -> None:
+    from modules.forecastops.domain.forecasting import ForecastOpsError
+
+    repo = InMemoryForecastOpsRepository()
+    service = ForecastOpsService(repository=repo, policy_repository=_policy_repository())
+    result = service.forecast(
+        [{"tenant_id": TENANT_ID, "store_id": "store-feedback-dimension", "target_metric": dimension,
+          "prediction_origin_time": PREDICTION_TIME.isoformat()}],
+        scored_at=PREDICTION_TIME,
+    )
+    alert = result.alerts[0]
+    client = TestClient(_app(repo), headers=FORECASTOPS_HEADERS)
+    response = client.post(
+        "/forecastops/feedbacks",
+        json={"store_id": alert.store_id, "feedback_type": "outcome_correction",
+              "corrected_revenue": 50, "target_date": "2026-06-01",
+              "alert_id": alert.alert_id, "reason": "Revenue is not a dimension result"},
+    )
+    assert response.status_code == 422, response.text
+    assert "non-revenue" in response.json()["detail"]
+    assert repo.list_feedbacks(TENANT_ID) == []
+    assert repo.get_alert(TENANT_ID, alert.alert_id) == alert
+    with pytest.raises(ForecastOpsError, match="non-revenue output"):
+        service.evaluate_precision(TENANT_ID, alert.store_id, result.forecasts[0].forecast_output_id)
+
+
+@pytest.mark.parametrize("marker", ["target_metric", "operational_dimension", "light_dimension"])
+def test_feedback_cannot_label_corrected_revenue_as_another_dimension(marker) -> None:
+    repo = InMemoryForecastOpsRepository()
+    client = TestClient(_app(repo), headers=FORECASTOPS_HEADERS)
+    response = client.post(
+        "/forecastops/feedbacks",
+        json={"store_id": "store-feedback-dimension", "feedback_type": "outcome_correction",
+              "corrected_revenue": 50, "target_date": "2026-06-01", "reason": "wrong dimension",
+              "metadata": {marker: "equipment_downtime"}},
+    )
+    assert response.status_code == 422, response.text
+    assert "revenue dimension" in response.json()["detail"]
+    assert repo.list_feedbacks(TENANT_ID) == []
+
+
+def test_feedback_alert_store_binding_precedes_any_state_change() -> None:
+    repo = InMemoryForecastOpsRepository()
+    service = ForecastOpsService(repository=repo, policy_repository=_policy_repository())
+    alert = service.forecast(
+        [{"tenant_id": TENANT_ID, "store_id": "store-a", "target_metric": "cs_topic",
+          "prediction_origin_time": PREDICTION_TIME.isoformat()}],
+        scored_at=PREDICTION_TIME,
+    ).alerts[0]
+    client = TestClient(_app(repo), headers=FORECASTOPS_HEADERS)
+    response = client.post(
+        "/forecastops/feedbacks",
+        json={"store_id": "store-b", "feedback_type": "alert_disposition", "alert_id": alert.alert_id,
+              "disposition": "FALSE_POSITIVE", "reason": "Wrong store"},
+    )
+    assert response.status_code == 422, response.text
+    assert "store_id" in response.json()["detail"]
+    assert repo.get_alert(TENANT_ID, alert.alert_id) == alert
+    assert repo.list_feedbacks(TENANT_ID) == []

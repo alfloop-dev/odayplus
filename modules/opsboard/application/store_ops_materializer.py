@@ -35,7 +35,11 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
 
-from modules.forecastops.domain.forecasting import is_green_alert_level
+from modules.forecastops.domain.forecasting import (
+    LIGHT_DIMENSION_SPECS,
+    is_non_actionable_alert_outcome,
+    resolve_alert_dimension,
+)
 from modules.opsboard.application.store_ops import (
     _LIGHT_DIMENSIONS,
     _STORE_OPS_WRITE_ATTEMPTS,
@@ -58,12 +62,9 @@ _ALERT_LEVEL_TO_LIGHT = {"red": "red", "orange": "yellow", "yellow": "yellow", "
 _ALERT_LEVEL_TO_SEVERITY = {"red": "critical", "orange": "high", "yellow": "medium"}
 _SEVERITY_SLA_HOURS = {"critical": 4, "high": 8, "medium": 24, "low": 72}
 
-#: Canonical source per four-light dimension; ``None`` = no canonical KPI yet.
+#: Canonical source per four-light operational dimension.
 _LIGHT_SOURCES: dict[str, str | None] = {
-    "demand": "forecastops.alerts",
-    "operations": None,
-    "staffing": None,
-    "margin": None,
+    dimension: LIGHT_DIMENSION_SPECS[dimension].source for dimension in _LIGHT_DIMENSIONS
 }
 
 _ALERT_LEVEL_LABELS = {
@@ -76,6 +77,40 @@ _ALERT_LEVEL_LABELS = {
 _ALERT_TITLES = {
     "sitescore_gap": "預測營收低於選址預期",
     "data_quality_stale": "預測資料過期，告警信心降低",
+    "unit_cost_deviation": "費用單位量高於基準預期",
+    "cs_topic_spike": "客服主題客訴比率異常升高",
+    "equipment_downtime_excess": "設備停機比率超過營運門檻",
+}
+
+_DIMENSION_COPY: dict[str, dict[str, str]] = {
+    "demand": {
+        "light_label": "需求",
+        "stale_title": "預測資料過期，告警信心降低",
+        "evidence_title": "需求四燈告警",
+        "fallback_title": "需求預測告警",
+        "fallback_summary": "已觸發營運預測告警，請檢視預測明細",
+    },
+    "margin": {
+        "light_label": "費用單位量",
+        "stale_title": "費用單位量資料過期，告警信心降低",
+        "evidence_title": "費用單位量告警",
+        "fallback_title": "費用單位量告警",
+        "fallback_summary": "已觸發費用單位量告警，請檢視單位費用明細",
+    },
+    "staffing": {
+        "light_label": "客服主題",
+        "stale_title": "客服主題資料過期，告警信心降低",
+        "evidence_title": "客服主題告警",
+        "fallback_title": "客服主題告警",
+        "fallback_summary": "已觸發客服主題告警，請檢視客訴案件分布",
+    },
+    "operations": {
+        "light_label": "設備停機",
+        "stale_title": "設備停機資料過期，告警信心降低",
+        "evidence_title": "設備停機告警",
+        "fallback_title": "設備停機告警",
+        "fallback_summary": "已觸發設備停機告警，請檢視機台稼動明細",
+    },
 }
 
 
@@ -160,16 +195,36 @@ def _alert_issue(alert: Any, store: Mapping[str, Any]) -> tuple[dict[str, Any], 
         if opened_dt is not None
         else opened_at
     )
+    spec = resolve_alert_dimension(alert)
+    light_dim = spec.light_dimension if spec is not None else "demand"
+    copy_spec = _DIMENSION_COPY[light_dim]
     issue_id = f"{_ISSUE_PREFIX}{alert_id}"
     evidence_id = f"{_EVIDENCE_PREFIX}{alert_id}"
     level_label = _ALERT_LEVEL_LABELS.get(level, "異常")
-    reason_label = _ALERT_TITLES.get(reason)
-    title = reason_label or f"需求預測告警（{level_label}）"
-    summary = (
-        f"需求燈號：{level_label}；原因：{reason_label}"
-        if reason_label
-        else f"需求燈號：{level_label}；已觸發營運預測告警，請檢視預測明細"
+    reason_label = (
+        copy_spec["stale_title"]
+        if reason == "data_quality_stale"
+        else _ALERT_TITLES.get(reason)
     )
+    title = reason_label or f"{copy_spec['fallback_title']}（{level_label}）"
+    summary = (
+        f"{copy_spec['light_label']}燈號：{level_label}；原因：{reason_label}"
+        if reason_label
+        else f"{copy_spec['light_label']}燈號：{level_label}；{copy_spec['fallback_summary']}"
+    )
+    evidence_json = _value(alert, "evidence_json")
+    has_explicit_dimension = isinstance(evidence_json, Mapping) and any(
+        marker in evidence_json and evidence_json[marker] not in {None, ""}
+        for marker in ("light_dimension", "operational_dimension", "target_metric")
+    )
+    source_ref: dict[str, Any] = {
+        "kind": "forecastops.alert",
+        "id": alert_id,
+        "alertLevel": level,
+    }
+    if spec is not None and (has_explicit_dimension or light_dim != "demand"):
+        source_ref["dimension"] = spec.dimension.value
+        source_ref["lightDimension"] = spec.light_dimension
     issue = {
         "id": issue_id,
         "title": title,
@@ -185,19 +240,19 @@ def _alert_issue(alert: Any, store: Mapping[str, Any]) -> tuple[dict[str, Any], 
         "updatedAt": opened_at,
         "evidenceIds": [evidence_id],
         "summary": summary,
-        "sourceRef": {"kind": "forecastops.alert", "id": alert_id, "alertLevel": level},
+        "sourceRef": source_ref,
     }
     evidence = {
         "id": evidence_id,
         "issueId": issue_id,
         "kind": "forecastOps",
-        "title": "需求四燈告警",
+        "title": copy_spec["evidence_title"],
         "sourceLabel": "ForecastOps",
         "summary": summary,
         "polarity": "supporting",
         "confidence": None,
         "occurredAt": opened_at,
-        "sourceRef": {"kind": "forecastops.alert", "id": alert_id, "alertLevel": level},
+        "sourceRef": dict(source_ref),
     }
     return issue, evidence
 
@@ -232,7 +287,9 @@ def project_store_ops_state(
             level = str(_value(alert, "alert_level", "")).lower()
             if level not in _ALERT_LEVEL_TO_LIGHT:
                 continue
-            if is_green_alert_level(level):
+            if is_non_actionable_alert_outcome(alert):
+                continue
+            if resolve_alert_dimension(alert) is None:
                 continue
             issue, item = _alert_issue(alert, projected)
             if issue["id"] not in known_issue_ids:

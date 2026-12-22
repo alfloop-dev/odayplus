@@ -3,11 +3,20 @@ from __future__ import annotations
 """Workspace lifecycle helpers extracted from legacy supervisor."""
 # ruff: noqa: F401,F821,I001
 
+import contextlib
+import contextvars
+import errno
+import glob
+import hashlib
 import os
+import secrets
 import re
 import shutil
+import signal
 import stat
+import subprocess
 import tempfile
+import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,7 +26,7 @@ from capacity_controller import is_capacity_sidecar, parent_sidecar_refusal
 from common import execution_context_files, normalize_agent_id, utc_now
 from dispatch_policy import REASON_HELPER_CLAIM, REASON_OWNED_FINALIZE, REASON_OWNED_IN_PROGRESS, REASON_OWNED_READY, REASON_REVIEW_READY, worker_logical_dispatch_agent_id
 import verification_evidence
-from runtime_state import ACTIVE_WORKER_STATUSES, queue_event_moved_from_worker, worker_queue_record
+from runtime_state import ACTIVE_WORKER_STATUSES, active_worker_statuses, queue_event_moved_from_worker, worker_queue_record
 from task_archive import archive_task_path, load_archived_task
 
 # Compatibility aliases remain exports while Supervisor callers migrate to the
@@ -25,7 +34,12 @@ from task_archive import archive_task_path, load_archived_task
 from worktree_cleanliness import (
     ProtectedPathPolicyError,
     WorktreeInspection,
+    SPARSE_PATTERN_DRIFT,
+    DriftedCheckoutProof,
     context_path_protection_error,
+    drifted_checkout_loss_refusal,
+    is_safe_context_destination,
+    seed_file_metadata,
     in_protected_body_domain,
     inspect_protected_git_metadata,
     install_protected_body_sparse,
@@ -36,6 +50,7 @@ from worktree_cleanliness import (
     frozen_task_upstream_refusal,
     shares_git_common_dir,
     task_protected_paths,
+    unfrozen_protected_launch,
     _git_metadata,
     _tree_entry,
     blocking_dirt_entries as _blocking_dirt_entries,
@@ -377,6 +392,18 @@ def _git_worktree_records(repo_root: Path) -> list[dict[str, str]]:
         records.append(current)
     return records
 
+def _known_worktree_records(repo_root: Path) -> list[dict[str, str]] | None:
+    """The registered worktrees, or None when they cannot be read.
+
+    Git always lists the main checkout, so an empty answer is a failed query,
+    never "nothing is registered".
+    """
+    try:
+        return _git_worktree_records(repo_root) or None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 @_entrypoint
 def _worktree_record_branch(record: dict[str, str]) -> str:
     branch = str(record.get("branch") or "").strip()
@@ -539,9 +566,22 @@ def _plan_worker_worktree_creation(
     *,
     protected_paths: Iterable[str] = (),
     frozen_base: str | None = None,
+    expected_head: str | None = None,
+    reclaimable: frozenset[Path] = frozenset(),
 ) -> _WorktreeCreationPlan:
-    """Judge one task checkout's creation without creating anything."""
-    if path.exists():
+    """Judge one task checkout's creation without creating anything.
+
+    ``expected_head`` is the exact commit the existing local ``branch`` must
+    hold (a rebuild's): the branch tip at this moment is no substitute.
+    ``reclaimable`` names registrations the lease removes first
+    (``_abandoned_creations``); they are judged as already gone.
+    """
+    try:
+        gone = {Path(item).resolve() for item in reclaimable}
+        reclaimed = path.resolve() in gone
+    except (OSError, RuntimeError):
+        return _WorktreeCreationPlan(f"Worker worktree path cannot be resolved: {path}")
+    if path.exists() and not reclaimed:
         if not path.is_dir():
             return _WorktreeCreationPlan(f"Worker worktree path already exists and is not empty: {path}")
         if any(path.iterdir()) and (
@@ -568,6 +608,11 @@ def _plan_worker_worktree_creation(
         command = ("git", "worktree", "add", "--no-checkout", "-b", branch, str(path), expected_sha)
     if not expected_sha:
         return _WorktreeCreationPlan(f"Worker branch {branch} has no resolvable commit")
+    if expected_head is not None and ("-b" in command or expected_sha != expected_head):
+        return _WorktreeCreationPlan(
+            f"Refusing worker worktree {path}: {branch} is at {expected_sha if '-b' not in command else 'no local commit'}, "
+            f"not the proven {expected_head}"
+        )
     refusal = (_branch_creation_refusal(repo_root, branch) if "-b" in command else None) or (
         _held_git_lock(repo_root, ("config",)) if _creation_writes_shared_config(repo_root, command, branch) else None
     )
@@ -575,8 +620,13 @@ def _plan_worker_worktree_creation(
         return _WorktreeCreationPlan(f"Failed to create worker worktree {path} for {branch}: {refusal}")
     # Git refuses to add a path or branch another registration still holds,
     # including one whose directory was deleted without `git worktree prune`.
-    for record in _git_worktree_records(repo_root):
+    records = _known_worktree_records(repo_root)
+    if records is None:
+        return _WorktreeCreationPlan(f"Refusing worker worktree {path}: the registered worktrees cannot be read")
+    for record in records:
         registered = record.get("worktree")
+        if registered and Path(registered).resolve() in gone:
+            continue
         if registered and (_worktree_record_branch(record) == branch or Path(registered).resolve() == path.resolve()):
             return _WorktreeCreationPlan(
                 f"Worker worktree {path} for {branch} is still registered at {registered}"
@@ -594,6 +644,416 @@ def _plan_worker_worktree_creation(
     return _WorktreeCreationPlan(None, expected_sha, command, protected)
 
 
+def _worktree_registered_at(repo_root: Path, path: Path) -> bool:
+    """Whether Git still registers a worktree at ``path``; an unreadable list says yes."""
+    records = _known_worktree_records(repo_root)
+    try:
+        return records is None or any(
+            Path(record["worktree"]).resolve() == path.resolve() for record in records if record.get("worktree")
+        )
+    except (OSError, RuntimeError):
+        return True
+
+
+#: The lock reason ``_create_worker_worktree`` gives the registration it makes, and nothing else does.
+_CREATION_NONCE = re.compile(r"orchestrator-creating-(?P<pid>[0-9]+)-[0-9a-f]{32}")
+
+#: Nonces of this process's creations whose lease is neither recorded nor abandoned yet.
+_CREATIONS_IN_FLIGHT: set[str] = set()
+
+#: The registrations of the lease ``prepare_worker_workspace`` is making, which releases them.
+_LEASE_REGISTRATIONS: contextvars.ContextVar[list[_NewRegistration] | None] = contextvars.ContextVar(
+    "_LEASE_REGISTRATIONS", default=None
+)
+
+
+class _Registration(NamedTuple):
+    """One registration, as the checkout's own link files prove it: the identity every step compares.
+
+    ``admin`` is the real path of the registration directory directly under
+    this repository's ``worktrees``, and ``device``/``inode`` that directory
+    itself: a registration Git makes later under the same name -- Git names
+    it after the checkout's directory -- is another one.  ``checkout_inode``
+    is the checkout directory's; ``recorded`` the checkout path Git's own
+    record names (a stopped ``git worktree move`` renames the checkout before
+    Git rewrites it); ``locked`` the lock reason, None when unlocked.
+    """
+
+    checkout: Path
+    checkout_inode: int
+    admin: Path
+    device: int
+    inode: int
+    recorded: Path
+    locked: str | None
+
+    def same(self, other: _Registration | None) -> bool:
+        """Whether ``other`` is this very registration of this very checkout, whatever its lock."""
+        return other is not None and (self.admin, self.device, self.inode, self.checkout_inode) == (
+            other.admin,
+            other.device,
+            other.inode,
+            other.checkout_inode,
+        )
+
+
+class _LinkProof(NamedTuple):
+    """What a directory's link files prove: ``proven`` (with its registration), ``absent``,
+    ``foreign`` (provably no checkout of this repository) or ``unknown`` (nothing proven)."""
+
+    kind: str
+    detail: str = ""
+    registration: _Registration | None = None
+
+
+def _read_git_file(name: str, directory: int) -> str:
+    """One of Git's small link or lock files in ``directory``, never through a symlink, a hard link or a FIFO."""
+    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        metadata = os.fstat(handle)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise OSError(errno.EINVAL, f"{name} is not a plain file of its own")
+        return os.read(handle, 1 << 16).decode("utf-8").strip()
+    finally:
+        os.close(handle)
+
+
+def _common_dir(repo_root: Path) -> Path | None:
+    """This repository's resolved Git common directory, asked of the registry checkout itself."""
+    returncode, output = _git_output(repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    try:
+        return Path(output).resolve() if returncode == 0 and output else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _proven_registration(common_dir: Path, checkout: Path) -> _LinkProof:
+    """The registration ``checkout``'s own link files prove, before Git or anything else reads through them.
+
+    The link file must first pass the rule every seed obeys
+    (``is_safe_context_destination``: a plain file of its own, no symlink and
+    no hard link that could share protected content).  It must name a
+    directory directly under this repository's ``worktrees``, whose
+    ``gitdir`` names a ``.git`` link back -- this one, or the one where a
+    stopped move left Git's record.  Only these link files and the lock file
+    are read, each without following a symlink; nothing runs Git.  A plain
+    directory without a link file, a repository of its own or a link into
+    another repository is provably not this repository's checkout; anything
+    else unreadable, unsafe or inconsistent proves nothing.
+    """
+    try:
+        metadata = checkout.lstat()
+    except FileNotFoundError:
+        return _LinkProof("absent")
+    except OSError as error:
+        return _LinkProof("unknown", f"{checkout} cannot be examined: {type(error).__name__}")
+    if not stat.S_ISDIR(metadata.st_mode):
+        return _LinkProof("foreign", f"{checkout} is not a directory of its own")
+    link = checkout / ".git"
+    try:
+        kind = stat.S_IFMT(link.lstat().st_mode)
+    except FileNotFoundError:
+        return _LinkProof("foreign", f"{checkout} holds no Git link")
+    except OSError as error:
+        return _LinkProof("unknown", f"{link} cannot be examined: {type(error).__name__}")
+    if kind == stat.S_IFDIR:
+        return _LinkProof("foreign", f"{checkout} is a repository of its own")
+    if kind != stat.S_IFREG or not is_safe_context_destination(checkout, ".git"):
+        return _LinkProof("unknown", f"{link} is not a plain link file of its own; it is not opened")
+    try:
+        directory = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(directory).st_ino != metadata.st_ino:
+                return _LinkProof("unknown", f"{checkout} changed while it was examined")
+            kind_name, _, admin = _read_git_file(".git", directory).partition(": ")
+        finally:
+            os.close(directory)
+    except (OSError, UnicodeDecodeError) as error:
+        return _LinkProof("unknown", f"{link} cannot be read as a link file: {type(error).__name__}")
+    if kind_name != "gitdir" or not admin:
+        return _LinkProof("unknown", f"{link} is not a Git link")
+    # ``worktree.useRelativePaths`` writes both links relative to their own directory.
+    admin_path = Path(os.path.normpath(Path(checkout, admin)))
+    registrations = common_dir / "worktrees"
+    try:
+        if admin_path.parent.resolve() != registrations.resolve():
+            return _LinkProof("foreign", f"{link} leads into another repository")
+        parent = os.open(registrations, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            handle = os.open(admin_path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            found = os.fstat(handle)
+            back = Path(os.path.normpath(Path(registrations.resolve(), admin_path.name, _read_git_file("gitdir", handle))))
+            try:
+                locked: str | None = _read_git_file("locked", handle)
+            except FileNotFoundError:
+                locked = None
+        finally:
+            os.close(handle)
+        if back.name != ".git":
+            return _LinkProof("unknown", f"the registration of {checkout} records no checkout")
+        recorded = back.parent.resolve()
+        place = checkout.resolve()
+    except (OSError, RuntimeError, UnicodeDecodeError, ValueError) as error:
+        return _LinkProof("unknown", f"the registration {checkout} links to cannot be read: {type(error).__name__}")
+    registration = _Registration(
+        place, metadata.st_ino, registrations.resolve() / admin_path.name, found.st_dev, found.st_ino, recorded, locked
+    )
+    return _LinkProof("proven", registration=registration)
+
+
+@contextmanager
+def _registration_handle(registration: _Registration) -> Iterator[int | None]:
+    """The registration directory itself, or None once the name leads to any other directory."""
+    try:
+        handle = os.open(registration.admin, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        yield None
+        return
+    try:
+        found = os.fstat(handle)
+        yield handle if (found.st_dev, found.st_ino) == (registration.device, registration.inode) else None
+    finally:
+        os.close(handle)
+
+
+def _lock_reason(handle: int) -> str | None:
+    """The lock reason in the registration directory ``handle``; None when unlocked."""
+    try:
+        return _read_git_file("locked", handle)
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _stops_held() -> Iterator[None]:
+    """Hold a supervisor stop (SIGTERM, SIGINT, SIGHUP) until every step inside is done.
+
+    Only the main thread runs Python's signal handlers, so only there can a
+    stop land between two steps.
+    """
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def _remove_registration(registration: _Registration, nonce: str) -> str | None:
+    """Remove exactly ``registration`` -- the directory Git keeps it in, then its checkout -- or say why not.
+
+    Bound to the identity, never to a name: the registration directory must
+    still be the proven one, still locked with ``nonce`` -- the creation's
+    own, which nothing else ever writes; a directory or inode number reused
+    for another registration never carries it -- and the checkout must still
+    link to it.  Each directory is renamed to a name only this removal uses
+    and judged by what was renamed (the registration by its lock again):
+    anything else goes straight back.  Git keeps no record once the
+    registration directory is gone, and both renames happen with a stop held,
+    so no stop leaves a registration without its checkout or the other way
+    round.  Only the renamed copies are deleted afterwards.
+    """
+    theirs = f"{registration.checkout} is held by something this attempt did not create, left untouched"
+    token = secrets.token_hex(8)
+    admin_aside = registration.admin.parent.parent / f"{registration.admin.name}.removed-{token}"
+    checkout_aside = registration.checkout.with_name(f".{registration.checkout.name}.removed-{token}")
+    with _registration_handle(registration) as handle:
+        if handle is None:
+            if not os.path.lexists(registration.admin) and not os.path.lexists(registration.checkout):
+                return None  # removed already: nothing of it is left anywhere
+            return theirs
+        try:
+            if _lock_reason(handle) != nonce:
+                return theirs
+        except (OSError, UnicodeDecodeError) as error:
+            return f"the lock of {registration.checkout} cannot be read: {type(error).__name__}"
+    checkout_there = os.path.lexists(registration.checkout)
+    if checkout_there:
+        now = _proven_registration(registration.admin.parent.parent, registration.checkout).registration
+        if not registration.same(now) or now is None or now.locked != nonce:
+            return theirs
+
+    def _ours(moved: Path, inode: int, *, locked: bool) -> bool:
+        found = moved.lstat()
+        if found.st_ino != inode or not stat.S_ISDIR(found.st_mode):
+            return False
+        if not locked:
+            return True
+        handle = os.open(moved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            return _lock_reason(handle) == nonce
+        finally:
+            os.close(handle)
+
+    try:
+        with _stops_held():
+            os.rename(registration.admin, admin_aside)
+            if not _ours(admin_aside, registration.inode, locked=True):
+                os.rename(admin_aside, registration.admin)
+                return theirs
+            if checkout_there:
+                refusal = None
+                try:
+                    os.rename(registration.checkout, checkout_aside)
+                    if not _ours(checkout_aside, registration.checkout_inode, locked=False):
+                        os.rename(checkout_aside, registration.checkout)
+                        refusal = theirs
+                except OSError as error:
+                    refusal = f"{registration.checkout} could not be moved out: {type(error).__name__}: {error}"
+                if refusal:
+                    os.rename(admin_aside, registration.admin)
+                    return refusal
+    except (OSError, UnicodeDecodeError) as error:
+        return f"{registration.checkout} could not be removed: {type(error).__name__}: {error}"
+    shutil.rmtree(checkout_aside, ignore_errors=True)
+    shutil.rmtree(admin_aside, ignore_errors=True)
+    return None
+
+
+class _NewRegistration:
+    """The registration one ``_create_worker_worktree`` call makes, named before Git is asked to make it.
+
+    Git records ``nonce`` as the registration's lock reason in the same step
+    that makes it, and the lock stays until the lease handing the checkout out
+    is recorded (``release``).  Right after Git answers, the checkout's link
+    files must prove a registration carrying ``nonce`` (``identity_refusal``);
+    that ``_Registration`` is the identity every later step compares, and
+    nothing else is ever unlocked, read back or removed as this attempt's.
+    """
+
+    def __init__(self, repo_root: Path, path: Path) -> None:
+        self.repo_root, self.path = repo_root, path
+        self.nonce = f"orchestrator-creating-{os.getpid()}-{secrets.token_hex(16)}"
+        self.identity: _Registration | None = None
+        self.common_dir: Path | None = None
+        #: Discarded (whatever was left) or released: nothing more is this attempt's to hand out.
+        self.settled = False
+        _CREATIONS_IN_FLIGHT.add(self.nonce)
+
+    def _proof(self) -> _LinkProof:
+        if self.common_dir is None:
+            self.common_dir = _common_dir(self.repo_root)
+        if self.common_dir is None:
+            return _LinkProof("unknown", "the repository's common directory cannot be resolved")
+        return _proven_registration(self.common_dir, self.path)
+
+    def identity_refusal(self) -> str | None:
+        """Why the checkout at ``path`` is not the registration Git made locked with this nonce; else its identity is kept."""
+        proof = self._proof()
+        registration = proof.registration
+        if registration is None:
+            return f"{self.path} is not proven to be what this attempt created ({proof.detail or proof.kind}), left untouched"
+        if registration.locked != self.nonce or registration.recorded != registration.checkout:
+            return f"{self.path} is held by something this attempt did not create, left untouched"
+        if self.identity is not None and not self.identity.same(registration):
+            return f"{self.path} is no longer the registration this attempt created, left untouched"
+        self.identity = registration
+        return None
+
+    def discard(self) -> str | None:
+        """Remove this attempt's registration, and only it; why something is left.
+
+        Anything else at ``path`` belongs to whoever put it there and is left
+        untouched.  Either way the attempt is over: nothing of it is released
+        or handed out afterwards.
+        """
+        self.settled = True
+        try:
+            if self.identity is None:
+                if not os.path.lexists(self.path):
+                    # Git removes a registration it failed to finish; one still recorded is not proven gone.
+                    records = _known_worktree_records(self.repo_root)
+                    if records is not None and not any(record.get("locked") == self.nonce for record in records):
+                        return None
+                    return "a registration of this attempt may remain without its checkout, left untouched"
+                refusal = self.identity_refusal()
+                if refusal:
+                    return refusal
+            assert self.identity is not None
+            return _remove_registration(self.identity, self.nonce)
+        except (OSError, UnicodeDecodeError) as error:
+            return f"{type(error).__name__}: {error}"
+        finally:
+            _CREATIONS_IN_FLIGHT.discard(self.nonce)
+
+    def release(self) -> str | None:
+        """Unlock the registration once its lease is recorded; why the lease must not stand.
+
+        The lock file is removed through the registration directory proven at
+        creation, never looked up again by name, and only while it still
+        carries this nonce and the checkout at ``path`` still links to that
+        very directory.  Afterwards the path must read back as the same
+        registration, unlocked.  Anything else is never unlocked and the
+        caller withdraws the lease.  A discarded attempt has nothing left to
+        release.
+        """
+        gone = f"{self.path} is no longer the registration this lease created"
+        try:
+            if self.settled:
+                return None
+            if self.identity is None:
+                return f"{gone}: its identity was never proven"
+            with _registration_handle(self.identity) as handle:
+                if handle is None:
+                    return f"{gone}: its registration directory was replaced"
+                if _lock_reason(handle) != self.nonce:
+                    return f"{gone}: it is no longer locked with this attempt's nonce"
+                refusal = self.identity_refusal()
+                if refusal:
+                    return f"{gone}: {refusal}"
+                try:
+                    os.unlink("locked", dir_fd=handle)
+                except OSError as error:
+                    # Git's own unlock does just this, by name; here only the proven directory is touched.
+                    return f"{gone}: its lock could not be removed from the registration proven: {type(error).__name__}"
+                still = _lock_reason(handle)
+            back = self._proof().registration
+            if still is not None or not self.identity.same(back) or back is None or back.locked is not None:
+                return f"{gone}: it does not read back as the same registration, unlocked"
+            self.settled = True
+            return None
+        except (OSError, UnicodeDecodeError) as error:
+            return f"{gone}: {type(error).__name__}"
+        finally:
+            _CREATIONS_IN_FLIGHT.discard(self.nonce)
+
+
+def _run_git_letting_it_undo(command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run Git; if this process is stopped meanwhile, Git gets to undo its own half-made work.
+
+    ``subprocess.run`` kills the child outright when the caller is interrupted
+    (a supervisor's SIGTERM handler raises ``SystemExit``).  ``git worktree
+    add`` removes a registration it had not finished making when it is
+    terminated, but not when it is killed, so it is terminated and waited for.
+    """
+    with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            stdout, stderr = process.communicate()
+        except BaseException:
+            process.terminate()
+            try:
+                process.wait(timeout=30)
+            except BaseException:
+                process.kill()
+                raise
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def _discard_new_worktree(repo_root: Path, path: Path, mine: _NewRegistration | None) -> str | None:
+    """Remove the checkout this attempt registered (``mine``); why something is still at ``path``."""
+    if mine is not None:
+        return mine.discard()
+    if not os.path.lexists(path) and not _worktree_registered_at(repo_root, path):
+        return None
+    return f"{path} is held by something this attempt did not create, left untouched"
+
+
 @_entrypoint
 def _create_worker_worktree(
     repo_root: Path,
@@ -603,77 +1063,248 @@ def _create_worker_worktree(
     *,
     protected_paths: Iterable[str] = (),
     frozen_base: str | None = None,
+    registered: list[_NewRegistration] | None = None,
+    expected_head: str | None = None,
 ) -> tuple[bool, str | None]:
     """Create a registered task worktree from an immutable base commit.
 
     This is the only creation primitive.  In particular, it must not fall back
     to ``git clone``: a clone has its own common-dir and turns one registry
     repository into a second, competing source authority.
+
+    Git makes the registration locked with a nonce named before it is asked
+    (``_NewRegistration``), and its identity is proven from the link files
+    before anything else happens there.  From Git's answer on, whatever stops
+    this call -- a refusal, an error, a supervisor stop -- removes that very
+    registration only, and a stop is raised again.  A caller passing
+    ``registered`` receives the registration still locked and releases it
+    once it has recorded the lease (or discards it), as does
+    ``prepare_worker_workspace`` for every creation made while it leases
+    (``_LEASE_REGISTRATIONS``); otherwise it is released here.
+    ``expected_head`` pins an existing branch to that exact commit.
     """
+    if registered is None:
+        registered = _LEASE_REGISTRATIONS.get()
     path.parent.mkdir(parents=True, exist_ok=True)
     plan = _plan_worker_worktree_creation(
-        repo_root, path, branch, base_sha, protected_paths=protected_paths, frozen_base=frozen_base
+        repo_root,
+        path,
+        branch,
+        base_sha,
+        protected_paths=protected_paths,
+        frozen_base=frozen_base,
+        expected_head=expected_head,
     )
     if plan.refusal:
         return False, plan.refusal
     expected_sha, protected = plan.expected_sha, plan.protected
-
-    proc = subprocess.run(
-        list(plan.command),
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        details = (proc.stderr or proc.stdout or "").strip()
-        return False, f"Failed to create worker worktree {path} for {branch}: {details}"
+    mine = _NewRegistration(repo_root, path)
+    if registered is not None:
+        registered.append(mine)
 
     def _abandon(reason: str) -> tuple[bool, str]:
-        # Nothing has been materialized and no work can exist yet.
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", str(path)],
-            cwd=repo_root,
+        # Nothing here is anyone's work yet: no lease has handed it out.
+        leftover = mine.discard()
+        left = f"; the new registration could not be removed: {leftover}" if leftover else ""
+        return False, f"Refusing worker worktree {path} for {branch}: {reason}{left}"
+
+    add, rest = list(plan.command[:3]), list(plan.command[3:])
+    try:
+        proc = _run_git_letting_it_undo([*add, "--lock", "--reason", mine.nonce, *rest], repo_root)
+        if proc.returncode != 0:
+            # Git removes a registration it failed to finish on its way out.
+            details = (proc.stderr or proc.stdout or "").strip()
+            leftover = mine.discard()
+            left = f"; {leftover}" if leftover else ""
+            return False, f"Failed to create worker worktree {path} for {branch}: {details}{left}"
+        refusal = mine.identity_refusal()
+        if refusal:
+            # Not proven this attempt's: nothing at the path is touched.
+            mine.settled = True
+            _CREATIONS_IN_FLIGHT.discard(mine.nonce)
+            return False, f"Refusing worker worktree {path} for {branch}: {refusal}"
+        ref_rc, attached = _git_output(path, "symbolic-ref", "--quiet", "HEAD")
+        if ref_rc != 0 or attached != f"refs/heads/{branch}":
+            return _abandon(f"created HEAD is not attached to {branch}")
+        created_sha = _git_commit_oid(path, "HEAD")
+        if created_sha != expected_sha:
+            return _abandon(f"created HEAD {created_sha} is not the validated {expected_sha}")
+        refusal = _protected_commit_refusal(path, created_sha, protected, worktree_path=path, frozen_base=frozen_base)
+        if refusal:
+            return _abandon(refusal)
+        # Nothing is on disk yet: the protected body domain is excluded first, so
+        # neither this read-tree nor any later checkout/merge here writes a body.
+        excluded = (
+            install_protected_body_sparse(path, frozen_paths=protected)
+            if frozen_base is not None else install_protected_body_sparse(path)
+        )
+        if excluded:
+            return _abandon(f"protected_metadata_refused: {excluded}")
+        materialize = subprocess.run(
+            ["git", "read-tree", "--reset", "-u", created_sha],
+            cwd=path,
             capture_output=True,
+            text=True,
             check=False,
         )
-        return False, f"Refusing worker worktree {path} for {branch}: {reason}"
-
-    ref_rc, attached = _git_output(path, "symbolic-ref", "--quiet", "HEAD")
-    if ref_rc != 0 or attached != f"refs/heads/{branch}":
-        return _abandon(f"created HEAD is not attached to {branch}")
-    created_sha = _git_commit_oid(path, "HEAD")
-    if created_sha != expected_sha:
-        return _abandon(f"created HEAD {created_sha} is not the validated {expected_sha}")
-    refusal = _protected_commit_refusal(path, created_sha, protected, worktree_path=path, frozen_base=frozen_base)
-    if refusal:
-        return _abandon(refusal)
-    # Nothing is on disk yet: the protected body domain is excluded first, so
-    # neither this read-tree nor any later checkout/merge here writes a body.
-    excluded = (
-        install_protected_body_sparse(path, frozen_paths=protected)
-        if frozen_base is not None else install_protected_body_sparse(path)
-    )
-    if excluded:
-        return _abandon(f"protected_metadata_refused: {excluded}")
-    materialize = subprocess.run(
-        ["git", "read-tree", "--reset", "-u", created_sha],
-        cwd=path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if materialize.returncode != 0:
-        details = (materialize.stderr or materialize.stdout or "").strip()
-        return _abandon(f"materialization failed: {details}")
-    ref_rc, attached = _git_output(path, "symbolic-ref", "--quiet", "HEAD")
-    if ref_rc != 0 or attached != f"refs/heads/{branch}" or _git_commit_oid(path, "HEAD") != created_sha:
-        return False, f"Worker worktree {path} HEAD drifted from {created_sha} during materialization"
-    body_refusal = protected_body_checkout_refusal(path, require_sparse=True, frozen_paths=protected if frozen_base else ())
-    if body_refusal:
-        # Left in place, unread: every later lease refuses it the same way.
-        return False, f"Refusing worker worktree {path} for {branch}: protected_metadata_refused: {body_refusal}"
+        if materialize.returncode != 0:
+            details = (materialize.stderr or materialize.stdout or "").strip()
+            return _abandon(f"materialization failed: {details}")
+        ref_rc, attached = _git_output(path, "symbolic-ref", "--quiet", "HEAD")
+        if ref_rc != 0 or attached != f"refs/heads/{branch}" or _git_commit_oid(path, "HEAD") != created_sha:
+            return _abandon(f"HEAD drifted from {created_sha} during materialization")
+        body_refusal = protected_body_checkout_refusal(
+            path, require_sparse=True, frozen_paths=protected if frozen_base else ()
+        )
+        if body_refusal:
+            # Left in place, unread and unlocked: every later lease refuses it
+            # the same way.  A caller holding it (``registered``) unlocks it
+            # once done with it -- a lease after recording its refusal -- or,
+            # as a rebuild's rollback, removes it while it is still this identity.
+            if registered is None:
+                mine.release()
+            return False, f"Refusing worker worktree {path} for {branch}: protected_metadata_refused: {body_refusal}"
+        if registered is None:
+            unlocked = mine.release()
+            if unlocked:
+                return _abandon(unlocked)
+    except BaseException as failure:
+        leftover = "it could not be judged"
+        with contextlib.suppress(Exception):
+            leftover = mine.discard()
+        if not isinstance(failure, Exception):
+            raise
+        left = f"; the new registration could not be removed: {leftover}" if leftover else ""
+        return False, f"Refusing worker worktree {path} for {branch}: {type(failure).__name__}: {failure}{left}"
     return True, None
+
+
+#: How the creator of a registration still locked by its nonce stands.
+_CREATOR_EXITED, _CREATOR_RUNNING, _CREATOR_UNKNOWN = "exited", "running", "unknown"
+
+
+def _creator_state(nonce: str, pid: int) -> str:
+    """Whether the creation that locked a registration with ``nonce`` has provably ended."""
+    if nonce in _CREATIONS_IN_FLIGHT:
+        return _CREATOR_RUNNING
+    if pid == os.getpid():
+        return _CREATOR_EXITED  # this process, and none of its creations holds it
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return _CREATOR_EXITED
+    except PermissionError:
+        return _CREATOR_RUNNING  # alive, under another user
+    except OSError:
+        return _CREATOR_UNKNOWN
+    return _CREATOR_RUNNING
+
+
+def _abandoned_creation_refusal(
+    config: dict[str, Any], state: dict[str, Any], target: WorkerLeaseTarget, registration: _Registration
+) -> str | None:
+    """Why ``registration``, locked by a creation nonce, may not be reclaimed: the one three-way verdict.
+
+    Reclaimed only when it is provably this system's -- the canonical task
+    names its path and it is locked by a creation nonce, which nothing else
+    writes and no lease leaves behind -- and both its creator and any Git or
+    other process are provably gone: the creator's pid has exited (ESRCH),
+    no process works in or names the checkout and every process could be
+    read (an unreadable one is not one that has exited) and Git holds none
+    of its lock files.  Held by an active worker or another task's lease, it
+    is provably someone else's; anything else is unknown.  Either way it is
+    kept.  Metadata only.
+    """
+    if target.canonical_record is None:
+        # Only the canonical task names the branch and holders judged here; a
+        # dispatch snapshot does not, for the lease no more than for the question.
+        return f"canonical task record for {target.workspace_task_id} is unavailable"
+    match = _CREATION_NONCE.fullmatch(registration.locked or "")
+    if match is None:
+        return "it is not locked by a creation"
+    creator = _creator_state(match[0], int(match["pid"]))
+    if creator == _CREATOR_RUNNING:
+        return f"still being created (pid {match['pid']})"
+    if creator != _CREATOR_EXITED:
+        return f"whether its creator (pid {match['pid']}) has exited cannot be read"
+    place = registration.checkout
+    active = {status.lower() for status in active_worker_statuses(config)}
+    try:
+        for worker_id, worker in (state.get("workers") or {}).items():
+            claimed = worker.get("workspace_path") if isinstance(worker, dict) else None
+            if (
+                claimed
+                and str(worker.get("status") or "").strip().lower() in active
+                and Path(str(claimed)).resolve() == place
+            ):
+                return f"active worker {worker_id} holds it"
+        for task_id, lease in ((state.get("worker_worktrees") or {}).get("leases") or {}).items():
+            leased = lease.get("path") if isinstance(lease, dict) else None
+            if leased and task_id != target.workspace_task_id and Path(str(leased)).resolve() == place:
+                return f"the lease of {task_id} names it"
+    except (OSError, RuntimeError, ValueError):
+        return "its holders cannot be resolved"
+    # A creator killed outright leaves its Git child running (materializing,
+    # holding the index lock) under init.
+    holder, unknown = _processes_in_worktree(place)
+    if holder:
+        return f"still in use ({holder})"
+    if unknown:
+        return f"its use cannot be read ({unknown})"
+    with _registration_handle(registration) as handle:
+        if handle is None:
+            return "its registration is no longer the one proven"
+        try:
+            # Git's own lock files, ``index.lock`` first: an operation not finished, or not undone.
+            git_locks = sorted(name for name in os.listdir(handle) if name.endswith(".lock"))
+        except OSError as error:
+            return f"its registration cannot be listed: {type(error).__name__}"
+    if git_locks:
+        return f"a Git operation is under way: {', '.join(git_locks)}"
+    return None
+
+
+def _abandoned_creations(
+    config: dict[str, Any], state: dict[str, Any], target: WorkerLeaseTarget, *, reclaim: bool
+) -> tuple[str | None, frozenset[Path]]:
+    """``(refusal, paths)``: a creation stopped before its lease that this dispatch takes back first.
+
+    Only a checkout directory holding a link file at this task's own path
+    can be such a creation, so with none there is nothing to judge.  Its link
+    files are proven (``_proven_registration``) before anything reads
+    through them or runs Git there: a link that proves nothing refuses the
+    dispatch; a provably foreign directory is left to the rest of the lease.
+    A registration locked by a creation nonce then gets the one verdict
+    (``_abandoned_creation_refusal``), the same for the read-only question
+    (``reclaim`` False) and the lease; the lease removes it bound to the
+    identity it was judged as (``_remove_registration``).
+    """
+    path = target.worktree_path
+    if not os.path.lexists(path / ".git"):
+        return None, frozenset()
+    common_dir = _common_dir(target.repo_root)
+    if common_dir is None:
+        return f"registration_unproven: {path}: the repository's common directory cannot be resolved", frozenset()
+    proof = _proven_registration(common_dir, path)
+    if proof.kind in {"absent", "foreign"}:
+        return None, frozenset()
+    if proof.registration is None:
+        return f"registration_unproven: {path}: {proof.detail}", frozenset()
+    registration = proof.registration
+    if not _CREATION_NONCE.fullmatch(registration.locked or ""):
+        return None, frozenset()
+    if registration.recorded != registration.checkout:
+        return f"abandoned_creation_kept: {path}: Git records it at {registration.recorded}", frozenset()
+    refusal = _abandoned_creation_refusal(config, state, target, registration)
+    if refusal:
+        return f"abandoned_creation_kept: {path}: {refusal}", frozenset()
+    if not reclaim:
+        return None, frozenset({registration.checkout})
+    error = _remove_registration(registration, registration.locked or "")
+    if error:
+        return f"abandoned_creation_kept: {path}: {error}", frozenset()
+    return None, frozenset({registration.checkout})
+
 
 def _classify_worktree_dirt(
     porcelain_status: str | bytes,
@@ -2807,6 +3438,49 @@ def _orchestrator_materialized_paths(
     return paths
 
 
+def _seed_file_records(
+    worktree_path: Path,
+    materialized: Iterable[object] | None,
+    manifest: Iterable[object] | None,
+    previous: object,
+    protected_paths: Iterable[str],
+) -> dict[str, dict[str, int]]:
+    """The ``lstat`` of every seed file this lease wrote, as ``drifted_checkout_loss_refusal`` knows it again.
+
+    Taken right after materialization, around a read that must still hash to
+    the manifest's value, so what is recorded is the orchestrator's own bytes.
+    A seed an earlier lease recorded and this one did not rewrite keeps its
+    record while its ``lstat`` is unchanged.  A directory seed is not recorded
+    file by file, so it stays unproven.
+    """
+    hashes = {
+        str(entry.get("relative_path")): str(entry.get("sha256"))
+        for entry in manifest or ()
+        if isinstance(entry, dict) and entry.get("relative_path")
+    }
+    records: dict[str, dict[str, int]] = {}
+    for path, recorded in (previous.items() if isinstance(previous, dict) else ()):
+        try:
+            if recorded == seed_file_metadata((worktree_path / str(path)).lstat()):
+                records[str(path)] = recorded
+        except OSError:
+            continue
+    for path in sorted(_normalize_materialized_paths(materialized)):
+        if path not in hashes or not is_safe_context_destination(worktree_path, path, tuple(protected_paths)):
+            continue
+        try:
+            before = (worktree_path / path).lstat()
+            if not stat.S_ISREG(before.st_mode):
+                continue
+            digest = hashlib.sha256((worktree_path / path).read_bytes()).hexdigest()
+            after = (worktree_path / path).lstat()
+        except OSError:
+            continue
+        if digest == hashes[path] and seed_file_metadata(before) == seed_file_metadata(after):
+            records[path] = seed_file_metadata(after)
+    return records
+
+
 def _capacity_sidecar_authority_refusal(
     config: dict[str, Any],
     task: dict[str, Any] | None,
@@ -2903,6 +3577,9 @@ class WorkerLeaseTarget(NamedTuple):
     canonical_record: dict[str, Any] | None
     task_record: dict[str, Any] | None
     finalizing: bool
+    #: A reviewer's or finalizer's lease: only the canonical submitted or
+    #: approved commit will do, so a missing ``required_head`` is no answer.
+    pinned: bool
     required_head: str | None
     protected_paths: tuple[str, ...]
     frozen_base: str | None
@@ -3036,6 +3713,7 @@ def _resolve_worker_lease_target(
         canonical_record=canonical_record,
         task_record=task_record,
         finalizing=finalizing,
+        pinned=finalizing or reason == REASON_REVIEW_READY,
         required_head=required_head,
         protected_paths=protected_paths,
         frozen_base=frozen_base,
@@ -3131,24 +3809,46 @@ def _reused_worktree_lease_refusal(
     return None
 
 
-def _new_worktree_lease_refusal(target: WorkerLeaseTarget, base_sha: str) -> str | None:
-    """What creating this task's checkout, then refreshing it, would refuse."""
-    refusal, creation_sha = _new_checkout_start(target, base_sha)
-    if refusal:
-        return refusal
-    creation = _plan_worker_worktree_creation(
-        target.repo_root,
-        target.worktree_path,
-        target.branch,
-        creation_sha,
-        protected_paths=target.protected_paths,
-        frozen_base=target.frozen_base,
-    )
-    if creation.refusal or not creation.expected_sha:
-        return creation.refusal or "unresolvable creation commit"
+def _new_worktree_lease_refusal(
+    target: WorkerLeaseTarget,
+    base_sha: str,
+    *,
+    rebuild_head: str | None = None,
+    reclaimable: frozenset[Path] = frozenset(),
+) -> str | None:
+    """What creating this task's checkout, then refreshing it, would refuse.
+
+    ``rebuild_head`` asks it for a drifted checkout ``_drift_rebuild_refusal``
+    cleared: that one moves aside first, then the branch it held is checked
+    out again exactly as it stands.  ``reclaimable`` names abandoned
+    creations (``_abandoned_creations``) the lease removes before it creates.
+    """
+    if rebuild_head is None:
+        refusal, creation_sha = _new_checkout_start(target, base_sha)
+        if refusal:
+            return refusal
+        creation = _plan_worker_worktree_creation(
+            target.repo_root,
+            target.worktree_path,
+            target.branch,
+            creation_sha,
+            protected_paths=target.protected_paths,
+            frozen_base=target.frozen_base,
+            reclaimable=reclaimable,
+        )
+        if creation.refusal or not creation.expected_sha:
+            return creation.refusal or "unresolvable creation commit"
+        expected_sha = creation.expected_sha
+    else:
+        expected_sha = rebuild_head
+        command = ("git", "worktree", "add", "--no-checkout", str(target.worktree_path), target.branch)
+        if _creation_writes_shared_config(target.repo_root, command, target.branch):
+            refusal = _held_git_lock(target.repo_root, ("config",))
+            if refusal:
+                return refusal
     # The new checkout starts attached to the task branch at `expected_sha`.
     plan = _plan_lease_head(
-        target.repo_root, target.repo_root, creation.expected_sha, target.branch, target.branch, target.required_head
+        target.repo_root, target.repo_root, expected_sha, target.branch, target.branch, target.required_head
     )
     if plan.refusal or not plan.target:
         return plan.refusal or "unverifiable_refs: missing lease target"
@@ -3167,6 +3867,519 @@ def _new_worktree_lease_refusal(target: WorkerLeaseTarget, base_sha: str) -> str
     return _protected_commit_refusal(
         target.repo_root, destination, target.protected_paths, frozen_base=target.frozen_base
     )
+
+
+#: How a reused checkout's refresh reports sparse-pattern drift: the one
+#: refusal ``_rebuild_drifted_worker_worktree`` may answer.
+_SPARSE_DRIFT_REFUSAL = f"protected_metadata_refused: {SPARSE_PATTERN_DRIFT}"
+
+
+def _processes_in_worktree(worktree_path: Path) -> tuple[str | None, str | None]:
+    """``(holder, unknown)``: a live process using this checkout, and one whose use could not be read.
+
+    The one shared scan (``_scan_processes``): its command line naming the
+    checkout, or its working directory inside it.  An unreadable ``/proc``
+    is a holder: nothing at all was checked.
+    """
+    scan = _scan_processes(worktree_path, working_directories=True)
+    if scan is None:
+        return "unreadable /proc", None
+    holder = (
+        f"pid {sorted(scan.orphans)[0]}" if scan.orphans
+        else f"{scan.parented} process(es) naming it" if scan.parented
+        else f"pid {scan.inside[0]} working inside it" if scan.inside
+        else None
+    )
+    more = f" and {len(scan.unknown) - 1} more" if len(scan.unknown) > 1 else ""
+    return holder, f"{scan.unknown[0]}{more}" if scan.unknown else None
+
+
+def _drift_rebuild_refusal(
+    config: dict[str, Any], state: dict[str, Any], target: WorkerLeaseTarget, worktree_path: Path, materialized_paths
+) -> DriftedCheckoutProof:
+    """Why a checkout refused for sparse-pattern drift may not be rebuilt, else its HEAD.
+
+    Rebuilding replaces the checkout, so it is allowed only for this task's own
+    managed checkout -- registered exactly at the task's path under the
+    resolved root, or left beside it by an interrupted rebuild -- unlocked,
+    held by no active worker or live process, and only once
+    ``drifted_checkout_loss_refusal`` proved from metadata alone that it
+    holds nothing but the pushed branch tip.  Only the canonical task names the
+    branch and protection that proof is about: a dispatch snapshot never does,
+    for the lease no more than for the read-only question.  Nothing here moves
+    or writes.
+    """
+    if target.canonical_record is None:
+        return DriftedCheckoutProof(
+            f"rebuild_refused: canonical task record for {target.workspace_task_id} is unavailable"
+        )
+    home = target.worktree_path
+    try:
+        path = worktree_path.resolve()
+        # The root is resolved once, from configuration; nothing below it may lead elsewhere.
+        leads_elsewhere = home.resolve() != home
+    except (OSError, RuntimeError, ValueError):
+        return DriftedCheckoutProof("rebuild_refused: the checkout path cannot be resolved")
+    aside = path != home and _interrupted_rebuild_name(home, path)
+    if leads_elsewhere or (path != home and not aside):
+        return DriftedCheckoutProof(f"rebuild_refused: {path} is not this task's managed checkout {home}")
+    if aside and os.path.lexists(home):
+        return DriftedCheckoutProof(f"rebuild_refused: {home} is occupied")
+    records = _known_worktree_records(target.repo_root)
+    if records is None:
+        return DriftedCheckoutProof("rebuild_refused: the registered worktrees cannot be read")
+    refusal = _sole_registration_refusal(target.repo_root, path, home, target.branch, records)
+    if refusal:
+        return DriftedCheckoutProof(f"rebuild_refused: {refusal}")
+    active = {status.lower() for status in active_worker_statuses(config)}
+    for worker_id, worker in (state.get("workers") or {}).items():
+        if not isinstance(worker, dict):
+            continue
+        if str(worker.get("status") or "").strip().lower() not in active:
+            continue
+        claimed = worker.get("workspace_path")
+        try:
+            if claimed and Path(str(claimed)).resolve() in {path, home}:
+                return DriftedCheckoutProof(f"rebuild_refused: active worker {worker_id} holds this checkout")
+        except (OSError, RuntimeError, ValueError):
+            return DriftedCheckoutProof(f"rebuild_refused: active worker {worker_id} holds an unresolvable checkout")
+    # A process that could not be read does not hold the rebuild back: the old
+    # checkout is renamed whole, never deleted, so whatever such a process does
+    # in it stays there.  A process seen at work in it does.
+    holder, _unknown = _processes_in_worktree(path)
+    if holder:
+        return DriftedCheckoutProof(f"rebuild_refused: checkout in use ({holder})")
+    if _git_operation_in_progress(path):
+        return DriftedCheckoutProof("rebuild_refused: unresolved_git_operation")
+    held = _held_git_lock(path, ("HEAD",))
+    if held:
+        return DriftedCheckoutProof(f"rebuild_refused: {held}")
+    if target.protected_paths:
+        # The index, the ancestors and the files of this very checkout, for a
+        # frozen task and any other: names, modes and ``lstat`` only.
+        verdict = inspect_protected_git_metadata(
+            path, "HEAD", target.protected_paths, worktree_path=path, check_index=True
+        )
+        if not verdict.ok:
+            return DriftedCheckoutProof(f"rebuild_refused: {verdict.reason}: {verdict.detail}")
+    lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(target.workspace_task_id)
+    lease = lease if isinstance(lease, dict) else {}
+    records = lease.get("materialized_file_metadata")
+    proof = drifted_checkout_loss_refusal(
+        path,
+        target.branch,
+        materialized_paths=materialized_paths,
+        seed_records=records if isinstance(records, dict) else None,
+        seed_hashes={
+            str(entry.get("relative_path")): str(entry.get("sha256"))
+            for entry in lease.get("materialized_source_manifest") or []
+            if isinstance(entry, dict) and entry.get("relative_path") and entry.get("sha256")
+        },
+        generated={"AI_COLLABORATION_GUIDE.md": _generated_collaboration_guide({}).encode("utf-8")},
+        protected_paths=target.protected_paths,
+        frozen_paths=target.protected_paths if target.frozen_base is not None else (),
+    )
+    if proof.refusal or not proof.head:
+        return DriftedCheckoutProof(proof.refusal or "rebuild_refused: unverifiable HEAD")
+    # What creation will judge before it registers anything.
+    refusal = _protected_commit_refusal(
+        target.repo_root, proof.head, target.protected_paths, frozen_base=target.frozen_base
+    )
+    if refusal:
+        return DriftedCheckoutProof(f"rebuild_refused: {refusal}")
+    return proof
+
+
+#: No task's checkout can be named like this: ``_task_id_slug`` yields neither character.
+_RETAINED_MARK = ".retained_"
+
+#: How a lease reports a checkout an interrupted rebuild left aside, still attached.
+_INTERRUPTED_REBUILD = "interrupted_drift_rebuild: the checkout was moved aside and is still attached"
+
+
+def _retained_worktree_path(path: Path) -> Path:
+    """Where the checkout at ``path`` waits once a rebuild replaced it.
+
+    In the same directory, which every protected launch from a managed checkout
+    freezes: a worker already running never sees the new name.  Housekeeping
+    knows the name and leaves it alone.
+    """
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    return path.with_name(f"{path.name}{_RETAINED_MARK}{stamp}")
+
+
+def _interrupted_rebuild_name(home: Path, path: Path) -> bool:
+    return path.parent == home.parent and path.name.startswith(f"{home.name}{_RETAINED_MARK}")
+
+
+def _interrupted_rebuild_checkout(target: WorkerLeaseTarget) -> tuple[Path | None, str | None]:
+    """``(checkout, refusal)``: a checkout of this task a stopped rebuild left aside, or why none can be judged.
+
+    Every rebuild detaches what it moved aside before it creates anything, and
+    every rollback reattaches only at the checkout's own path, so one still
+    attached to the task branch beside its path is exactly what a stop between
+    the move and the detach leaves behind -- recorded at its new name by Git,
+    or, when the stop came in the middle of the move, still at the old one.
+    Each candidate's link files are proven (``_proven_registration``) before
+    Git runs there or anything reads through them: provably no checkout of
+    this repository (a clone, a plain directory) is passed over, and one that
+    proves nothing refuses both lease entries alike.
+    """
+    home = target.worktree_path
+    try:
+        candidates = sorted(home.parent.glob(f"{glob.escape(home.name)}{_RETAINED_MARK}*"))
+    except OSError as error:
+        return None, f"interrupted_drift_rebuild_unproven: {home.parent} cannot be listed: {type(error).__name__}"
+    if not candidates:
+        return None, None
+    common_dir = _common_dir(target.repo_root)
+    if common_dir is None:
+        return None, "interrupted_drift_rebuild_unproven: the repository's common directory cannot be resolved"
+    try:
+        places = {home.resolve()}
+    except (OSError, RuntimeError):
+        return None, f"interrupted_drift_rebuild_unproven: {home} cannot be resolved"
+    for candidate in candidates:
+        if candidate.is_symlink():
+            continue  # no rebuild leaves a symlink: never a checkout it moved
+        proof = _proven_registration(common_dir, candidate)
+        if proof.kind in {"absent", "foreign"}:
+            continue
+        registration = proof.registration
+        if registration is None:
+            return None, f"interrupted_drift_rebuild_unproven: {candidate}: {proof.detail}"
+        if registration.recorded not in {registration.checkout, *places}:
+            return None, (
+                f"interrupted_drift_rebuild_unproven: {candidate} links to the registration of {registration.recorded}"
+            )
+        if _attached_branch(candidate) == target.branch:
+            return candidate, None
+    return None, None
+
+
+def _recorded_location(repo_root: Path, checkout: Path) -> Path | None:
+    """Where Git's record puts the checkout at ``checkout``, as its proven link files say; None unproven."""
+    common_dir = _common_dir(repo_root)
+    registration = _proven_registration(common_dir, checkout).registration if common_dir is not None else None
+    return registration.recorded if registration is not None else None
+
+
+def _sole_registration_refusal(
+    repo_root: Path, checkout: Path, home: Path, branch: str, records: list[dict[str, str]]
+) -> str | None:
+    """Why ``checkout`` is not this repository's one registration at its place, the only one holding ``branch``.
+
+    Its own link files prove it (``_proven_registration``) before anything
+    else: a clone holding the same branch at the same commit is not this
+    repository's.  Exactly one of Git's records names ``checkout`` or
+    ``home`` -- ``home`` stays in Git's record of a checkout a stopped move
+    renamed before Git rewrote it -- and the link leads to that record.  No
+    other record holds ``branch``, and that one is not locked.  Metadata only.
+    """
+    common_dir = _common_dir(repo_root)
+    proof = _proven_registration(common_dir, checkout) if common_dir is not None else _LinkProof("unknown")
+    registration = proof.registration
+    if registration is None:
+        return f"{checkout} is not a proven worktree of this repository ({proof.detail or proof.kind})"
+    try:
+        places = {checkout.resolve(), home.resolve()}
+        mine = [record for record in records if record.get("worktree") and Path(record["worktree"]).resolve() in places]
+    except (OSError, RuntimeError, ValueError):
+        return f"the registration of {checkout} cannot be resolved"
+    if len(mine) != 1:
+        return f"{len(mine)} registrations name {checkout} or {home}"
+    if Path(mine[0]["worktree"]).resolve() != registration.recorded:
+        return f"{checkout} links to the registration of {registration.recorded}, not of {mine[0]['worktree']}"
+    for record in records:
+        if record is not mine[0] and _worktree_record_branch(record) == branch:
+            return f"{branch} is checked out at {record.get('worktree')}, left untouched"
+    if "locked" in mine[0] or registration.locked is not None:
+        return "the checkout registration is locked"
+    return None
+
+
+def _head_state(checkout: Path) -> str:
+    """What ``checkout``'s HEAD is now, as Git reads it back."""
+    commit = _git_commit_oid(checkout, "HEAD")
+    if not commit:
+        return "with an unreadable HEAD"
+    attached = _attached_branch(checkout)
+    return f"attached to {attached} at {commit}" if attached else f"detached at {commit}"
+
+
+def _branch_state(repo_root: Path, branch: str, head: str) -> str:
+    tip = _git_commit_oid(repo_root, f"refs/heads/{branch}")
+    return f"{branch} kept at {head}" if tip == head else f"{branch} is now at {tip or 'no commit'}"
+
+
+def _drift_rebuild_preflight(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    target: WorkerLeaseTarget,
+    worktree_path: Path,
+    base_sha: str,
+    materialized_paths,
+) -> DriftedCheckoutProof:
+    """Everything that may refuse a rebuild, for the read-only question and the lease alike.
+
+    A refusal, or the HEAD the old checkout is proven to hold nothing beyond
+    once it can be moved aside without any running protected worker seeing it
+    there, and the lease's own commit, ancestry, lock and protection rules
+    accept the checkout that replaces it.  Nothing has been moved or written by then.
+    """
+    if target.pinned and not target.required_head:
+        return DriftedCheckoutProof(
+            "rebuild_refused: review_head_unavailable: the canonical task names no submitted head"
+        )
+    proof = _drift_rebuild_refusal(config, state, target, worktree_path, materialized_paths)
+    if proof.refusal or not proof.head:
+        return DriftedCheckoutProof(proof.refusal or "rebuild_refused: unverifiable HEAD")
+    head, path = proof.head, worktree_path.resolve()
+    destination = _retained_worktree_path(target.worktree_path).parent
+    try:
+        movable = destination.stat().st_dev == path.stat().st_dev and os.access(destination, os.W_OK | os.X_OK)
+    except OSError:
+        movable = False
+    if not movable:
+        return DriftedCheckoutProof(f"rebuild_refused: the old checkout cannot be renamed into {destination}")
+    records = _known_worktree_records(target.repo_root)
+    if records is None:
+        return DriftedCheckoutProof("rebuild_refused: the registered worktrees cannot be read")
+    exposed = unfrozen_protected_launch(
+        destination, [Path(record["worktree"]).resolve() for record in records if record.get("worktree")]
+    )
+    if exposed:
+        return DriftedCheckoutProof(f"rebuild_refused: the old checkout would not stay masked: {exposed}")
+    refusal = _new_worktree_lease_refusal(target, base_sha, rebuild_head=head)
+    if not refusal and target.frozen_evidence:
+        # The lease ends by requiring the frozen base in the checkout's history.
+        ancestries = (
+            _git_output(target.repo_root, "merge-base", "--is-ancestor", *pair)[0]
+            for pair in ((base_sha, head), (head, base_sha))
+        )
+        if 0 not in ancestries:
+            refusal = f"frozen_base_not_ancestor: {base_sha} and {head} have diverged"
+    return DriftedCheckoutProof(f"rebuild_refused: {refusal}") if refusal else proof
+
+
+def _move_registered_worktree(repo_root: Path, source: Path, destination: Path) -> str | None:
+    """Rename one registered checkout whole, with Git's own record of it; why it could not.
+
+    A failure leaves it at ``source``: Git renames the directory before it
+    rewrites its record, so a failure in between is undone by renaming back.
+    A checkout whose record still names ``destination`` (a move stopped in
+    between) is only renamed back.
+    """
+    if os.path.lexists(destination):  # Git would move it *into* a directory there
+        return f"{destination} is occupied"
+    if _recorded_location(repo_root, source) == destination:
+        try:
+            os.rename(source, destination)
+            return None
+        except OSError as failure:
+            return f"{type(failure).__name__}: {failure}"
+    try:
+        proc = subprocess.run(
+            ["git", "worktree", "move", str(source), str(destination)],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        error = None if proc.returncode == 0 else (proc.stderr or proc.stdout or "git worktree move failed").strip()
+    except OSError as failure:
+        error = f"{type(failure).__name__}: {failure}"
+    if error is None:
+        return None
+    if os.path.lexists(destination) and not os.path.lexists(source):
+        try:
+            os.rename(destination, source)
+        except OSError as failure:
+            return f"{error}; its files are at {destination}: {failure}"
+    return error
+
+
+def _reattach_refusal(repo_root: Path, checkout: Path, home: Path, branch: str, head: str) -> str | None:
+    """Attach the detached ``checkout`` to ``branch`` again only where that is proven safe; else why not.
+
+    Its index and files are ``head``'s, so it may hold the branch again only
+    while it is still detached at ``head``, the branch is exactly ``head``
+    and ``checkout`` is this repository's one registration
+    (``_sole_registration_refusal``) with no other holding the branch.  The
+    answer is judged again once it is attached; a branch that moved in
+    between leaves it detached at ``head`` once more, and whatever Git then
+    reads back is what the refusal reports.
+    """
+
+    def why_not() -> str | None:
+        records = _known_worktree_records(repo_root)
+        if records is None:
+            return "the registered worktrees cannot be read"
+        refusal = _sole_registration_refusal(repo_root, checkout, home, branch, records)
+        if refusal:
+            return refusal
+        tip = _git_commit_oid(repo_root, f"refs/heads/{branch}")
+        return None if tip == head else f"{branch} is now at {tip or 'no commit'}"
+
+    state = _head_state(checkout)
+    if state != f"detached at {head}":
+        return f"the old checkout is {state}, not detached at {head}"
+    refusal = why_not()
+    if refusal:
+        return refusal
+    _git_output(checkout, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+    refusal = why_not() or (
+        None if _head_state(checkout) == f"attached to {branch} at {head}" else f"{branch} could not be attached at {head}"
+    )
+    if refusal:
+        _git_output(checkout, "update-ref", "--no-deref", "HEAD", head)
+        state = _head_state(checkout)
+        if state != f"detached at {head}":
+            refusal += f"; it could not be detached again and is {state}"
+    return refusal
+
+
+def _rebuild_drifted_worker_worktree(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    target: WorkerLeaseTarget,
+    worktree_path: Path,
+    base_sha: str,
+    materialized_paths,
+    *,
+    registered: list[_NewRegistration] | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Replace a provably lossless drifted checkout with a fresh one at the same branch and commit.
+
+    Nothing is deleted and the drifted patterns are never rewritten in place.
+    The old checkout is renamed whole, unread, to ``_retained_worktree_path``
+    and detached there, which frees its path and branch and keeps its index,
+    commit and everything Git ignores in it; ``_create_worker_worktree``, the
+    one creation path, then checks the same branch out again at exactly the
+    proven commit under the domain's own sparse exclusion.  ``worktree_path``
+    may be a checkout an interrupted rebuild left aside: it is finished the
+    same way.  Any failure -- a supervisor stop included -- removes the
+    checkout this attempt registered, only while Git's record of it still
+    carries this attempt's creation nonce, and moves the old one back,
+    attached only where ``_reattach_refusal`` allows; if someone else took the
+    path meanwhile, both checkouts stay where they are and are named.  The
+    branch ref is never touched.  The new checkout stays locked by its nonce
+    in ``registered`` until the caller records its lease (released here when
+    no list is given).  Returns ``(rebuilt, message, details)``.
+    """
+    proof = _drift_rebuild_preflight(config, state, target, worktree_path, base_sha, materialized_paths)
+    if proof.refusal or not proof.head:
+        return False, proof.refusal or "rebuild_refused: unverifiable HEAD", {}
+    repo_root, home, branch, head = target.repo_root, target.worktree_path, target.branch, proof.head
+    path = worktree_path.resolve()
+    retained = path if path != home else _retained_worktree_path(home)
+    made: list[_NewRegistration] = registered if registered is not None else []
+    first = len(made)
+
+    def _replacement_error() -> str | None:
+        if path != home and _recorded_location(repo_root, path) == home:
+            # Stopped inside the move: Git's record still names the checkout's
+            # own path, so it goes back there first and is moved aside again.
+            error = _move_registered_worktree(repo_root, path, home)
+            if error:
+                return f"returning the interrupted checkout: {error}"
+        if path == home or _recorded_location(repo_root, retained) is None or not os.path.lexists(retained):
+            error = _move_registered_worktree(repo_root, home, retained)
+            if error:
+                return f"moving the drifted checkout aside: {error}"
+        _git_output(retained, "update-ref", "--no-deref", "HEAD", head)
+        if _attached_branch(retained) is not None or _git_commit_oid(retained, "HEAD") != head:
+            return f"the old checkout could not be detached at {head}"
+        try:
+            created, refused = _create_worker_worktree(
+                repo_root,
+                home,
+                branch,
+                head,
+                registered=made,
+                expected_head=head,
+                **({"protected_paths": target.protected_paths} if target.protected_paths else {}),
+                **({"frozen_base": target.frozen_base} if target.frozen_base is not None else {}),
+            )
+        except Exception as failure:  # whatever it was, the old checkout goes back
+            return f"{type(failure).__name__}: {failure}"
+        if not created:
+            return refused or "creation refused"
+        if _attached_branch(home) != branch or _git_commit_oid(home, "HEAD") != head:
+            return f"rebuilt checkout is not {branch} at {head}"
+        return None
+
+    def _put_back(error: str) -> str:
+        """Undo this attempt as far as what Git reads back allows, and say where everything is."""
+        failed = f"rebuild_failed: {error}"
+        if not os.path.lexists(retained):
+            # Never moved aside, or moved back by the failed move itself.
+            return (
+                f"{failed}; {_branch_state(repo_root, branch, head)}; "
+                f"the old checkout is still at {home}, {_head_state(home)}"
+            )
+        if _attached_branch(retained) is not None:
+            # Never detached, so nothing was created; it goes back only as
+            # exactly what was moved aside, still the branch's one checkout.
+            records = _known_worktree_records(repo_root)
+            refusal = (
+                "the registered worktrees cannot be read" if records is None
+                else _sole_registration_refusal(repo_root, retained, home, branch, records)
+            )
+            if not refusal and _head_state(retained) != f"attached to {branch} at {head}":
+                refusal = f"it is not {branch} at {head}"
+            if not refusal and _git_commit_oid(repo_root, f"refs/heads/{branch}") != head:
+                refusal = _branch_state(repo_root, branch, head)
+            moved = refusal or _move_registered_worktree(repo_root, retained, home)
+            if moved:
+                return (
+                    f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is at {retained}, "
+                    f"{_head_state(retained)}, and could not be moved back: {moved}"
+                )
+            return f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is back in place"
+        stuck = _discard_new_worktree(repo_root, home, made[first] if len(made) > first else None)
+        if stuck:
+            return (
+                f"{failed}; the old checkout is at {retained}, {_head_state(retained)}, "
+                f"and could not be moved back: {stuck}"
+            )
+        # Attached first, where it is: a stop before the move back leaves what the next round finishes.
+        unattached = _reattach_refusal(repo_root, retained, home, branch, head)
+        # It goes back only as Git reads it now: at ``head``, attached or not.
+        state = _head_state(retained)
+        moved = (
+            _move_registered_worktree(repo_root, retained, home)
+            if state in {f"detached at {head}", f"attached to {branch} at {head}"}
+            else f"it is not at {head}"
+        )
+        where = f"at {retained}, {_head_state(retained)}, and could not be moved back: {moved}" if moved else (
+            f"back at {home}, {_head_state(home)}"
+        )
+        if unattached:
+            return f"{failed}; {unattached}; the old checkout is {where}"
+        if moved:
+            return f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is {where}"
+        return f"{failed}; {_branch_state(repo_root, branch, head)}; the old checkout is back in place"
+
+    try:
+        error = _replacement_error()
+    except BaseException:
+        # A supervisor stop (its SIGTERM handler raises SystemExit) lands here
+        # between any two steps; the old checkout goes back before it ends.
+        with contextlib.suppress(Exception):
+            _put_back("stopped")
+        raise
+    if error is not None:
+        return False, _put_back(error), {}
+    if registered is None:
+        for mine in made:
+            mine.release()
+    message = f"rebuilt_at_{head[:12]}; the old checkout is kept at {retained}"
+    if proof.ignored:
+        listed = ", ".join(f"{entry} ({count})" for entry, count in list(proof.ignored.items())[:10])
+        more = f", and {len(proof.ignored) - 10} more" if len(proof.ignored) > 10 else ""
+        message += f" with {sum(proof.ignored.values())} ignored file(s): {listed}{more}"
+    return True, message, {"retained_path": str(retained), "retained_ignored": dict(proof.ignored)}
 
 
 @contextmanager
@@ -3260,13 +4473,30 @@ def _worker_workspace_lease_refusal(
         )
         if refusal:
             return refusal
-    existing = _existing_worktree_for_branch(
+    # Both lease entries judge the same links in the same order: nothing is
+    # reclaimed for a lease an unproven checkout beside the path refuses.
+    aside, refusal = _interrupted_rebuild_checkout(target)
+    if refusal:
+        return refusal
+    refusal, reclaimable = _abandoned_creations(config, state, target, reclaim=False)
+    if refusal:
+        return refusal
+    existing = aside or _existing_worktree_for_branch(
         target.repo_root, target.branch, exclude_root=True, expected_path=target.worktree_path
     )
+    if existing is not None and existing.resolve() in reclaimable:
+        existing = None
     if existing is None:
-        return _new_worktree_lease_refusal(target, base.sha)
+        return _new_worktree_lease_refusal(target, base.sha, reclaimable=reclaimable)
     materialized_paths = _orchestrator_materialized_paths(state, request, target.workspace_task_id)
-    refusal = _reused_worktree_lease_refusal(target, existing, base.sha, materialized_paths)
+    refusal = (
+        _INTERRUPTED_REBUILD if aside else _reused_worktree_lease_refusal(target, existing, base.sha, materialized_paths)
+    )
+    if refusal in {_SPARSE_DRIFT_REFUSAL, _INTERRUPTED_REBUILD}:
+        rebuild_refusal = _drift_rebuild_preflight(
+            config, state, target, existing, base.sha, materialized_paths
+        ).refusal
+        return f"{refusal}; {rebuild_refusal}" if rebuild_refusal else None
     if refusal and _owner_continuation_allowed(
         config,
         state,
@@ -3331,6 +4561,70 @@ def prepare_worker_workspace(
     target_agent: str | None,
     base_cache: dict[str, WorkerBaseResolution | str] | None = None,
 ) -> tuple[bool, str | None]:
+    """Lease the task's isolated checkout, creating or rebuilding it through ``_create_worker_worktree``.
+
+    A checkout this call creates stays locked by its creation nonce until its
+    lease is recorded.  Whatever ends the call before that -- a supervisor
+    stop included -- removes it again while it still carries that nonce, and
+    the lease record it may have written goes with it; a refusal leaves it as
+    the whole, unlocked checkout it is.  The recorded lease stands only while
+    Git still records that very registration, nonce and all, at its path
+    (``_NewRegistration.release``); otherwise it is withdrawn and whatever
+    holds the path now is left as it is.
+    """
+    registered: list[_NewRegistration] = []
+    worktrees = state.get("worker_worktrees")
+    leases = worktrees.get("leases") if isinstance(worktrees, dict) else None
+    before = dict(leases) if isinstance(leases, dict) else {}
+
+    def _abandon() -> None:
+        for mine in registered:
+            if mine.settled:
+                continue
+            with contextlib.suppress(Exception):
+                mine.discard()
+        current = (state.get("worker_worktrees") or {}).get("leases")
+        if registered and isinstance(current, dict):
+            current.clear()
+            current.update(before)
+
+    lease = _LEASE_REGISTRATIONS.set(registered)
+    try:
+        try:
+            leased, message = _lease_worker_workspace(
+                config,
+                state,
+                request,
+                queue_event_id=queue_event_id,
+                target_agent=target_agent,
+                base_cache=base_cache,
+                registered=registered,
+            )
+        finally:
+            _LEASE_REGISTRATIONS.reset(lease)
+        # The lease stands only for the very registration it was recorded for.
+        stuck = next((error for error in [mine.release() for mine in registered] if error), None)
+        if stuck:
+            _abandon()
+            return False, f"{message}; {stuck}" if not leased and message else (
+                f"Cannot lease isolated worker worktree: {stuck}"
+            )
+    except BaseException:
+        _abandon()
+        raise
+    return leased, message
+
+
+def _lease_worker_workspace(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    request: DeliveryRequest,
+    *,
+    queue_event_id: str | None,
+    target_agent: str | None,
+    base_cache: dict[str, WorkerBaseResolution | str] | None,
+    registered: list[_NewRegistration],
+) -> tuple[bool, str | None]:
     settings = worker_worktree_settings(config)
     target, refusal, unresolved_repository = _resolve_worker_lease_target(config, request, settings)
     if target is None:
@@ -3392,6 +4686,53 @@ def prepare_worker_workspace(
         if refusal:
             return False, f"Cannot lease isolated worker worktree for {workspace_task_id}: {refusal}"
 
+    aside, refusal = _interrupted_rebuild_checkout(target)
+    reclaimed: frozenset[Path] = frozenset()
+    if not refusal:
+        refusal, reclaimed = _abandoned_creations(config, state, target, reclaim=True)
+    if reclaimed:
+        write_activity_log(
+            config,
+            {
+                "type": "worker_worktree_abandoned_creation_reclaimed",
+                "task_id": request.task_id,
+                "workspace_task_id": workspace_task_id,
+                "target_agent": target_agent,
+                "queue_event_id": queue_event_id,
+                "workspace_branch": branch,
+                "workspace_path": str(worktree_path),
+            },
+        )
+    if refusal:
+        message = f"Cannot lease isolated worker worktree for {workspace_task_id}: {refusal}"
+        _record_worktree_lease_block(
+            config,
+            state,
+            task_id=str(request.task_id or workspace_task_id),
+            refresh_status=refusal,
+            message=message,
+            worktree_path=worktree_path,
+            materialized_paths=_orchestrator_materialized_paths(state, request, workspace_task_id),
+            # A link that proved nothing is never handed to Git to describe the checkout.
+            **({"worktree_state_identity": refusal.partition(":")[0]} if "_unproven:" in refusal else {}),
+            protected_paths=protected_paths,
+            **({"frozen_base": frozen_base} if frozen_base is not None else {}),
+        )
+        write_activity_log(
+            config,
+            {
+                "type": "dispatch_blocked_worktree_lease",
+                "task_id": request.task_id,
+                "workspace_task_id": workspace_task_id,
+                "target_agent": target_agent,
+                "queue_event_id": queue_event_id,
+                "message": message,
+                "workspace_branch": branch,
+                "workspace_path": str(worktree_path),
+            },
+        )
+        return False, message
+
     reused = False
     base_relation = "created_from_exact_base"
     materialized_paths = _orchestrator_materialized_paths(state, request, workspace_task_id)
@@ -3399,24 +4740,56 @@ def prepare_worker_workspace(
     # A task branch has exactly one registered lease.  `reuse_existing=false`
     # never had a safe meaning for a single branch (Git cannot check it out in
     # two worktrees), so always discover and validate the existing binding.
-    existing = _existing_worktree_for_branch(
+    existing = aside or _existing_worktree_for_branch(
         repo_root, branch, exclude_root=True, expected_path=worktree_path
     )
     if existing:
         worktree_path = existing
         reused = True
         owner_continuation = False
-        refresh_ok, refresh_status = _refresh_reused_worker_worktree(
-            repo_root,
-            worktree_path,
-            base.sha,
-            branch,
-            network_timeout_seconds=float(settings["git_network_timeout_seconds"]),
-            materialized_paths=materialized_paths,
-            required_head=required_head,
-            protected_paths=protected_paths,
-            **({"frozen_base": frozen_base} if frozen_base is not None else {}),
-        )
+
+        def _refresh_existing() -> tuple[bool, str]:
+            return _refresh_reused_worker_worktree(
+                repo_root,
+                worktree_path,
+                base.sha,
+                branch,
+                network_timeout_seconds=float(settings["git_network_timeout_seconds"]),
+                materialized_paths=materialized_paths,
+                required_head=required_head,
+                protected_paths=protected_paths,
+                **({"frozen_base": frozen_base} if frozen_base is not None else {}),
+            )
+
+        # A checkout a stopped rebuild left aside is never refreshed or leased
+        # where it is: the rebuild it was part of is finished first.
+        refresh_ok, refresh_status = (False, _INTERRUPTED_REBUILD) if aside else _refresh_existing()
+        if not refresh_ok and refresh_status in {_SPARSE_DRIFT_REFUSAL, _INTERRUPTED_REBUILD}:
+            # Drifted sparse patterns are never repaired in place; a checkout
+            # proven to hold nothing but its pushed branch tip is rebuilt.
+            rebuilt, rebuild_status, rebuild_details = _rebuild_drifted_worker_worktree(
+                config, state, target, worktree_path, base.sha, materialized_paths, registered=registered
+            )
+            write_activity_log(
+                config,
+                {
+                    "type": "worker_worktree_rebuilt" if rebuilt else "worker_worktree_rebuild_refused",
+                    "task_id": request.task_id,
+                    "workspace_task_id": workspace_task_id,
+                    "target_agent": target_agent,
+                    "queue_event_id": queue_event_id,
+                    "workspace_branch": branch,
+                    "workspace_path": str(worktree_path),
+                    "refresh_status": refresh_status,
+                    "message": rebuild_status,
+                    **rebuild_details,
+                },
+            )
+            if rebuilt:
+                worktree_path = target.worktree_path
+                refresh_ok, refresh_status = _refresh_existing()
+            else:
+                refresh_status = f"{refresh_status}; {rebuild_status}"
         if not refresh_ok:
             allowed, continuation_detail = _owner_continuation_allowed(
                 config,
@@ -3782,6 +5155,14 @@ def prepare_worker_workspace(
         request.metadata["protected_paths"] = list(protected_paths)
     materialized_context_files = materialize_worker_context_files(config, request, worktree_path)
     leases = state.setdefault("worker_worktrees", {}).setdefault("leases", {})
+    previous_lease = leases.get(workspace_task_id)
+    seed_metadata = _seed_file_records(
+        worktree_path,
+        materialized_context_files,
+        request.metadata.get("materialized_source_manifest", []),
+        previous_lease.get("materialized_file_metadata") if isinstance(previous_lease, dict) else None,
+        protected_paths,
+    )
     leases[workspace_task_id] = {
         "task_id": request.task_id,
         "workspace_task_id": workspace_task_id,
@@ -3797,6 +5178,7 @@ def prepare_worker_workspace(
         "last_target_agent": target_agent,
         "last_used_at": utc_now(),
         "materialized_context_files": materialized_context_files,
+        "materialized_file_metadata": seed_metadata,
         "materialized_source_manifest": request.metadata.get("materialized_source_manifest", []),
         "source_manifest": request.metadata.get("source_manifest", []),
     }
@@ -4075,10 +5457,36 @@ def _classify_processes_in_worktree(worktree_path: Path) -> tuple[list[int], int
     days. Reparenting to init is the one signal they could not escape.
 
     A non-zero second element means something still has a living parent, so the
-    worktree is genuinely in use and must not be touched.
+    worktree is genuinely in use and must not be touched.  A process that
+    could not be read (``_scan_processes``) counts there too: it may be one.
     """
-    orphans: list[int] = []
-    still_parented = 0
+    scan = _scan_processes(worktree_path, working_directories=False)
+    if scan is None:
+        return ([], 1)  # Fail closed: unreadable /proc means "assume in use".
+    return (scan.orphans, scan.parented + len(scan.unknown))
+
+
+class _ProcessScan(NamedTuple):
+    """Processes using a checkout, and those that could not be read."""
+
+    orphans: list[int]
+    parented: int
+    inside: list[int]
+    unknown: list[str]
+
+
+#: What reading a process's ``/proc`` entry raises once the process has exited.
+_PROCESS_EXITED = (FileNotFoundError, ProcessLookupError)
+
+
+def _scan_processes(worktree_path: Path, *, working_directories: bool) -> _ProcessScan | None:
+    """Every process naming ``worktree_path`` on its command line (and, asked, working inside it).
+
+    A process whose entries are gone (ENOENT, ESRCH) has exited.  Any other
+    error -- EACCES, EPERM or anything else -- reads nothing about it, so it
+    is listed as unknown, never taken for a process that uses nothing.  None
+    when ``/proc`` itself cannot be listed.
+    """
     wt_str = str(worktree_path)
 
     def references_worktree(cmdline: str) -> bool:
@@ -4101,38 +5509,58 @@ def _classify_processes_in_worktree(worktree_path: Path) -> tuple[list[int], int
             index = cmdline.find(wt_str, index + 1)
         return False
 
+    def unreadable(pid: str, error: Exception, what: str) -> str:
+        code = errno.errorcode.get(getattr(error, "errno", None) or 0) or type(error).__name__
+        return f"pid {pid}: {code} reading its {what}"
+
     try:
         entries = list(Path("/proc").iterdir())
     except OSError:
-        return ([], 1)  # Fail closed: unreadable /proc means "assume in use".
+        return None
     self_pid = os.getpid()
+    scan = _ProcessScan([], 0, [], [])
+    parented = 0
     for entry in entries:
         name = entry.name
         if not name.isdigit() or int(name) == self_pid:
             continue
         try:
             raw = (entry / "cmdline").read_bytes()
-        except OSError:
+        except _PROCESS_EXITED:
             continue
-        if not raw:
+        except OSError as error:
+            scan.unknown.append(unreadable(name, error, "command line"))
             continue
         cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-        if not references_worktree(cmdline):
+        if raw and references_worktree(cmdline):
+            ppid = None
+            try:
+                for line in (entry / "status").read_text(errors="ignore").splitlines():
+                    if line.startswith("PPid:"):
+                        ppid = int(line.split()[1])
+                        break
+            except _PROCESS_EXITED:
+                continue
+            except (OSError, ValueError, IndexError) as error:
+                scan.unknown.append(unreadable(name, error, "status"))  # not evidence of an orphan
+                continue
+            if ppid == 1:
+                scan.orphans.append(int(name))
+            else:
+                parented += 1
             continue
-        ppid = None
+        if not working_directories:
+            continue
         try:
-            for line in (entry / "status").read_text(errors="ignore").splitlines():
-                if line.startswith("PPid:"):
-                    ppid = int(line.split()[1])
-                    break
-        except (OSError, ValueError, IndexError):
-            still_parented += 1  # Unreadable state is not evidence of an orphan.
+            cwd = Path(os.readlink(entry / "cwd"))
+        except _PROCESS_EXITED:
             continue
-        if ppid == 1:
-            orphans.append(int(name))
-        else:
-            still_parented += 1
-    return (orphans, still_parented)
+        except OSError as error:
+            scan.unknown.append(unreadable(name, error, "working directory"))
+            continue
+        if cwd == worktree_path or cwd.is_relative_to(worktree_path):
+            scan.inside.append(int(name))
+    return scan._replace(parented=parented)
 
 
 @_entrypoint
@@ -4314,6 +5742,12 @@ def prune_orphan_worktrees(
             # business, so `examined` counts from here: anything earlier is a
             # foreign checkout, not a reclaim candidate we declined.
             examined += 1
+            if _RETAINED_MARK in wt_path.name:
+                # The checkout a drift rebuild replaced. It is kept for a
+                # person to look at; settled, clean and merged say nothing
+                # about whether anyone did.
+                skipped["retained_after_rebuild"] = skipped.get("retained_after_rebuild", 0) + 1
+                continue
             if capped:
                 # Still counted, deliberately not evaluated: this tick has
                 # spent its removal budget, and saying so is more useful than

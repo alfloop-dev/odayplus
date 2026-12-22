@@ -625,7 +625,9 @@ def test_store_opening_lineage_ddl_is_reachable_with_companion_sql_hash() -> Non
 
     scripts = ScriptDirectory.from_config(Config("infra/db/migrations/alembic.ini"))
     assert scripts.get_revision("0033").down_revision == "0032"
-    assert "0033" in [revision.revision for revision in scripts.iterate_revisions("head", "0032")]
+    # 0033 stays on the single linear chain to head.
+    assert scripts.get_heads() == ["0035"]
+    assert [revision.revision for revision in scripts.iterate_revisions("head", "0032")] == ["0035", "0034", "0033"]
 
 
 def test_native_intake_source_freshness_ddl_is_reachable_with_companion_sql_hash() -> None:

@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from math import isfinite
 from typing import Any
 from uuid import UUID
@@ -28,12 +28,19 @@ from modules.adlift.domain.campaign_authority import (
     NativeBudgetBinding,
     NativeCampaignRound,
     content_digest,
+    is_pre_contextual_matching_output,
     is_pre_store_result_output,
     matches_digest,
     pre_store_result_content,
+    report_canonical_content,
     report_matches_digest,
 )
-from modules.adlift.domain.incrementality import IncrementalityReport, PreTrendStatus
+from modules.adlift.domain.incrementality import (
+    IncrementalityReport,
+    PreTrendStatus,
+    StoreContext,
+    StoreContextEvent,
+)
 from modules.intervention.application.approval_contract import verified_creator_subject
 from modules.intervention.application.lifecycle_command_contract import COMMAND_ACTIONS
 from modules.intervention.domain.lifecycle import InterventionKind, InterventionStatus
@@ -557,7 +564,10 @@ class AdLiftCampaignBudgetAuthority:
                 or actual.report_id == ready.report.report_id
                 or actual.report_version <= ready.report.report_version):
             raise CampaignConflict("CAMPAIGN_POST_EXECUTION_REPORT_CHANGED")
-        if report is not None and content_digest(report.to_dict()) != content_digest(actual.to_dict()):
+        if report is not None and (
+            content_digest(report_canonical_content(report))
+            != content_digest(report_canonical_content(actual))
+        ):
             raise CampaignConflict("CAMPAIGN_NATIVE_CASE_REPORT_CHANGED")
         return actual, ready.declared_data_version
 
@@ -675,6 +685,23 @@ class AdLiftCampaignBudgetAuthority:
             return visible[0] if visible else None
         return visible
 
+    def round_readback(self, tenant: str, campaign_id: str):
+        """The pre-execution report and native round behind an admitted current report.
+
+        Not an authorization: call it only after ``current_reports`` returned
+        this campaign's report to the same principal.
+        """
+        revision = self.campaigns._require(tenant, campaign_id).revision
+        repo = self._repo(tenant)
+        native = repo.native_round(campaign_id, revision)
+        return repo.readiness(campaign_id, revision)[0].report, None if native is None else native[0]
+
+    def authorize_intervention_read(self, principal: Any, intervention: Any, *,
+                                    correlation_id: str) -> None:
+        """Native VIEW and actual store scope, for a read composed outside its router."""
+        self.campaigns._stores(principal, (intervention.store_id,), action=Action.VIEW,
+            resource="intervention", correlation_id=correlation_id)
+
     @staticmethod
     def is_bound_job(payload: Any) -> bool:
         return isinstance(payload, dict) and "_canonical_adlift_bound_job" in payload
@@ -698,10 +725,20 @@ class AdLiftCampaignBudgetAuthority:
         # Older receipts were digested with -0.0, which JSONB then stored as
         # 0.0. The report rows still hold the original content to digest.
         outputs = result.get("reports")
-        if not isinstance(outputs, list) or not all(map(is_pre_store_result_output, outputs)):
+        if not isinstance(outputs, list) or not all(
+            is_pre_store_result_output(o) or is_pre_contextual_matching_output(o) for o in outputs
+        ):
             return False
-        originals = [content for output in outputs for r in self.reports.history(output.get("campaign_id"))
-            if r.report_id == output.get("report_id") and (content := pre_store_result_content(r)) is not None]
+        originals = [
+            report_canonical_content(r)
+            for output in outputs
+            for r in self.reports.history(output.get("campaign_id"))
+            if r.report_id == output.get("report_id")
+            and (
+                pre_store_result_content(r) is not None
+                or is_pre_contextual_matching_output(output)
+            )
+        ]
         return (content_digest(originals) == content_digest(outputs)
             and matches_digest({**result, "reports": originals}, expected))
 
@@ -800,8 +837,7 @@ class AdLiftCampaignBudgetAuthority:
         if (len(rows) != 1 or len(outputs) != 1
                 or (pre_store_result_content(rows[0]) is not None) != predates_ownership
                 or not report_matches_digest(rows[0], selected["report_sha256"])
-                or content_digest(outputs[0]) != content_digest(
-                    pre_store_result_content(rows[0]) or rows[0].to_dict())
+                or content_digest(outputs[0]) != content_digest(report_canonical_content(rows[0]))
                 or rows[0].treatment_store_ids != configuration.treatment_store_ids
                 or (not predates_ownership and (rows[0].campaign_period_start != configuration.period_start
                     or rows[0].campaign_period_end != configuration.period_end))
@@ -847,6 +883,198 @@ class AdLiftCampaignBudgetAuthority:
             self._bind_outcome_job(principal, saved, workflow=intervention_workflow,
                 correlation_id=correlation_id)
             return saved, created
+
+    def _canonical_store_contexts(
+        self,
+        *,
+        actual: Any,
+        store_ids: tuple[str, ...],
+        own_exposures: tuple[tuple[str, str], ...],
+    ) -> tuple[StoreContext, ...]:
+        """Compose PIT store contexts from canonical store and intervention owners."""
+        req_by_store: dict[str, list[StoreContext]] = {}
+        for ctx in actual.store_contexts:
+            req_by_store.setdefault(ctx.store_id, []).append(ctx)
+
+        own_set = set(own_exposures)
+        treatment_set = set(actual.treatment_store_ids)
+        active_planned_statuses = {
+            InterventionStatus.APPROVED,
+            InterventionStatus.EXECUTING,
+            InterventionStatus.OBSERVING,
+            InterventionStatus.EVALUATING,
+            InterventionStatus.COMPLETED,
+            InterventionStatus.CLOSED,
+        }
+        promotion_kinds = {
+            InterventionKind.PROMOTION,
+            InterventionKind.OPENING_CAMPAIGN,
+            InterventionKind.AD_CAMPAIGN,
+            InterventionKind.CRM_RECALL,
+            InterventionKind.PRICE_CHANGE,
+        }
+        downtime_kinds = {
+            InterventionKind.MAINTENANCE,
+            InterventionKind.CLEANING,
+        }
+
+        def _date_of(value: date | datetime) -> date:
+            return value.date() if hasattr(value, "date") else value
+
+        def _utc(value: datetime) -> datetime:
+            return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+        # Matching may only read what was on record when the pre-period closed.
+        cutoff = datetime.combine(actual.pre_period_end + timedelta(days=1), time.min, tzinfo=UTC)
+        never = datetime.max.replace(tzinfo=UTC)
+
+        def _case_window(iv: Any, status: InterventionStatus, as_of: datetime):
+            """The window a case in ``status`` occupied, from facts on record by ``as_of``."""
+            if status in {InterventionStatus.INELIGIBLE, InterventionStatus.REJECTED}:
+                return None
+            exposure = iv.exposure_period()
+            if (exposure is not None and iv.execution is not None
+                    and _utc(iv.execution.executed_at) < as_of):
+                start, end = exposure
+                if status not in {InterventionStatus.STOPPED, InterventionStatus.ROLLED_BACK}:
+                    # A stop recorded after as_of was not yet known then.
+                    end = max(iv.planned_end, iv.observation_window.outcome_window_end)
+                return start, end
+            if status in active_planned_statuses:
+                return iv.planned_start, iv.planned_end
+            return None
+
+        composed: list[StoreContext] = []
+        for store_id in store_ids:
+            store = self.campaigns.store_repository.get_store(store_id)
+            canonical_events: list[StoreContextEvent] = []
+            if store is not None and store.store_status in {"suspended", "closed"}:
+                canonical_events.append(
+                    StoreContextEvent(
+                        event_type="downtime",
+                        start_date=store.closed_on or _date_of(store.effective_from),
+                        end_date=actual.campaign_period_end,
+                        known_at=store.effective_from,
+                        source="canonical:stores",
+                        event_id=f"store-status:{store.store_id}",
+                    )
+                )
+            for iv in self.interventions.list_by_store(store_id):
+                if store_id in treatment_set and (store_id, iv.intervention_id) in own_set:
+                    continue
+                # The status provable at the cutoff is replayed from the case
+                # history; a case without transitions has held its status since
+                # creation. Its window is knowable from that transition's time.
+                # Whatever changed later (approval, start, stop) is known only
+                # from then on, so it reaches contamination and never matching.
+                history = sorted(iv.history, key=lambda t: _utc(t.at))
+                before = [t for t in history if _utc(t.at) < cutoff]
+                after = [t for t in history if _utc(t.at) >= cutoff]
+                windows: list[tuple[Any, Any, datetime]] = []
+                at_cutoff = None
+                if _utc(iv.created_at) < cutoff:
+                    if before:
+                        status_then, known_then = before[-1].to_status, before[-1].at
+                    elif history:
+                        status_then, known_then = history[0].from_status, iv.created_at
+                    else:
+                        status_then, known_then = iv.status, iv.created_at
+                    at_cutoff = _case_window(iv, status_then, cutoff)
+                    if at_cutoff is not None:
+                        windows.append((*at_cutoff, known_then))
+                current = _case_window(iv, iv.status, never)
+                if current is not None and current != at_cutoff:
+                    known_now = after[0].at if after else iv.created_at
+                    windows.append((*current, max(_utc(known_now), cutoff)))
+                if not windows:
+                    continue
+                if iv.kind in promotion_kinds:
+                    ev_type = "promotion"
+                elif iv.kind in downtime_kinds:
+                    ev_type = "downtime"
+                else:
+                    blob = f"{iv.trigger_ref} {iv.action_spec}".lower()
+                    ev_type = (
+                        "construction"
+                        if any(tok in blob for tok in ("construction", "road", "renovation"))
+                        else "downtime"
+                    )
+                canonical_events.extend(
+                    StoreContextEvent(
+                        event_type=ev_type,
+                        start_date=_date_of(iv_start),
+                        end_date=_date_of(iv_end),
+                        known_at=known_at,
+                        source="canonical:interventions",
+                        event_id=iv.intervention_id,
+                    )
+                    for iv_start, iv_end, known_at in windows
+                )
+                if iv.outcome is not None:
+                    for conf in iv.outcome.confounders:
+                        if conf.is_blocking and conf.store_id == store_id:
+                            canonical_events.append(
+                                StoreContextEvent(
+                                    event_type=conf.kind,
+                                    start_date=_date_of(conf.started_at),
+                                    end_date=_date_of(conf.ended_at),
+                                    known_at=iv.outcome.collected_at,
+                                    source="canonical:intervention_outcome",
+                                    event_id=conf.event_id,
+                                )
+                            )
+                if iv.effect is not None:
+                    for conf in iv.effect.confounders:
+                        if conf.is_blocking and conf.store_id == store_id:
+                            canonical_events.append(
+                                StoreContextEvent(
+                                    event_type=conf.kind,
+                                    start_date=_date_of(conf.started_at),
+                                    end_date=_date_of(conf.ended_at),
+                                    known_at=iv.effect.evaluated_at,
+                                    source="canonical:intervention_effect",
+                                    event_id=conf.event_id,
+                                )
+                            )
+
+            # Owner rows say what is on record and since when. An empty result is
+            # not evidence that no promotion, works or outage happened, so these
+            # contexts carry no event_status: only a sourced coverage statement
+            # for the pre-period can call a store clean.
+            master = StoreContext(store_id=store_id)
+            if store is not None:
+                master = StoreContext(
+                    store_id=store_id,
+                    store_type=store.store_format_code or None,
+                    opened_date=store.opened_on,
+                    region=store.region_code or None,
+                    context_as_of=store.effective_from,
+                )
+                composed.append(master)
+            composed.extend(
+                StoreContext(store_id=store_id, events=(event,), context_as_of=event.known_at)
+                for event in canonical_events
+            )
+            master_known = (
+                master.context_as_of is not None
+                and _date_of(master.context_as_of) <= actual.pre_period_end
+            )
+            for requested in req_by_store.get(store_id, []):
+                if requested.event_status == "clean" and not requested.has_source_lineage:
+                    # Same lineage rule as the observations: an unsourced claim
+                    # ([null], blank or unparseable sources included, which the
+                    # domain rejects before conversion) leaves coverage unknown.
+                    requested = replace(requested, event_status="unknown")
+                if master_known:
+                    requested = replace(
+                        requested,
+                        store_type=master.store_type or requested.store_type,
+                        opened_date=master.opened_date or requested.opened_date,
+                        store_age_days=None if master.opened_date else requested.store_age_days,
+                        region=master.region or requested.region,
+                    )
+                composed.append(requested)
+        return tuple(composed)
 
     def run_bound_analysis(self, *, principal: Any, campaigns: list[Any],
                            correlation_id: str, compute: Any):
@@ -950,8 +1178,16 @@ class AdLiftCampaignBudgetAuthority:
                 round_row = self._repo(tenant).native_round(campaign_id, configuration.revision)
                 own = () if round_row is None else round_row[0].cases
                 declared = actual.campaign_intervention_id
-                panels.append(replace(actual, verified_own_exposures=own,
-                    campaign_intervention_id=declared if declared in dict(own).values() else None))
+                panels.append(replace(
+                    actual,
+                    verified_own_exposures=own,
+                    campaign_intervention_id=declared if declared in dict(own).values() else None,
+                    store_contexts=self._canonical_store_contexts(
+                        actual=actual,
+                        store_ids=store_ids,
+                        own_exposures=own,
+                    ),
+                ))
             # The same shipped model/worker computes and stores the real report.
             # Its observed ad_spend remains an input, never the proposed budget.
             result = compute(panels)
