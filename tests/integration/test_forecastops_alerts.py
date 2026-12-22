@@ -792,7 +792,7 @@ def test_dimension_event_producers_reject_cross_tenant_and_cross_store_events() 
         evaluate_unit_cost_events(
             tenant_id=TENANT_ID,
             store_id="store-1",
-            events=[UnitCostEvent("e1", "other-tenant", "store-1", as_of.date(), 100.0, 10.0, 10.0)],
+            events=[UnitCostEvent("e1", "other-tenant", "store-1", as_of.date(), 100.0, 10.0, 10.0, ("sim-e1",))],
             as_of=as_of,
             policy_repository=policy_repo,
         )
@@ -800,7 +800,7 @@ def test_dimension_event_producers_reject_cross_tenant_and_cross_store_events() 
         evaluate_cs_topic_events(
             tenant_id=TENANT_ID,
             store_id="store-1",
-            events=[CustomerServiceTopicEvent("e2", TENANT_ID, "other-store", as_of.date(), "refund", 1, 10)],
+            events=[CustomerServiceTopicEvent("e2", TENANT_ID, "other-store", as_of.date(), "refund", 1, 10, ("sim-e2",))],
             as_of=as_of,
             policy_repository=policy_repo,
         )
@@ -808,7 +808,7 @@ def test_dimension_event_producers_reject_cross_tenant_and_cross_store_events() 
         evaluate_equipment_downtime_events(
             tenant_id=TENANT_ID,
             store_id="store-1",
-            events=[EquipmentDowntimeEvent("e3", TENANT_ID, "other-store", as_of.date(), "M-1", 10.0, 100.0)],
+            events=[EquipmentDowntimeEvent("e3", TENANT_ID, "other-store", as_of.date(), "M-1", 10.0, 100.0, source_snapshot_ids=("sim-e3",))],
             as_of=as_of,
             policy_repository=policy_repo,
         )
@@ -1061,7 +1061,10 @@ def test_missing_event_denominator_is_unknown_without_aborting_other_dimensions(
         "equipment_downtime": {"machine_id": "M1", "downtime_minutes": 250, "scheduled_minutes": 1000},
     }
     for key, event in events.items():
-        event.update(event_id=f"event-{key}", business_date="2026-10-14", data_quality_score=1.0)
+        event.update(
+            event_id=f"event-{key}", business_date="2026-10-14", data_quality_score=1.0,
+            source_snapshot_ids=[f"sim-{key}"],
+        )
     if missing_kind == "absent":
         del events[dimension][denominator]
     else:
@@ -1459,5 +1462,242 @@ def test_downtime_event_bounds_are_validated_at_construction(fields, match) -> N
 
     with pytest.raises(ForecastOpsError, match=match):
         EquipmentDowntimeEvent(
-            "eq-bad", TENANT_ID, "store-1", date(2026, 10, 14), "M-1", 120.0, 1000.0, **fields,
+            "eq-bad", TENANT_ID, "store-1", date(2026, 10, 14), "M-1", 120.0, 1000.0,
+            source_snapshot_ids=("sim-eq-bad",), **fields,
         )
+
+
+# ---------------------------------------------------------------------------
+# W28 round-3 minimal repros: event time bound, per-dimension currency,
+# observed-window read semantics and required event source snapshots
+# ---------------------------------------------------------------------------
+
+ROUND3_AS_OF = datetime(2026, 10, 15, 6, 0, tzinfo=UTC)
+
+
+def _round3_downtime(event_id: str, day: int, start_hour: int, end_hour: int, minutes: float):
+    from modules.forecastops.domain.forecasting import EquipmentDowntimeEvent
+
+    return EquipmentDowntimeEvent(
+        event_id, TENANT_ID, "store-r3", date(2026, 10, day), "M-1", minutes, 1000.0,
+        started_at=datetime(2026, 10, day, start_hour, 0, tzinfo=UTC),
+        ended_at=datetime(2026, 10, day, end_hour, 0, tzinfo=UTC),
+        fault_code="E-502", source_snapshot_ids=(f"sim-{event_id}",),
+    )
+
+
+def test_same_day_future_outage_is_not_evidence_at_an_earlier_evaluation() -> None:
+    from modules.forecastops.domain.forecasting import evaluate_equipment_downtime_events
+
+    future = _round3_downtime("eq-future", 15, 20, 22, 120.0)
+    alone, handoff = evaluate_equipment_downtime_events(
+        tenant_id=TENANT_ID, store_id="store-r3", events=[future], as_of=ROUND3_AS_OF,
+        policy_repository=_policy_repository(),
+    )
+    # 10/15 06:00Z cannot know the 20:00-22:00Z outage: no orange, no handoff.
+    assert alone.alert_level is AlertLevel.UNKNOWN
+    assert alone.alert_reason_code == "missing_data"
+    assert alone.evidence_json["source_event_ids"] == []
+    assert handoff is None
+
+    past = _round3_downtime("eq-past", 14, 20, 22, 30.0)
+    mixed, _ = evaluate_equipment_downtime_events(
+        tenant_id=TENANT_ID, store_id="store-r3", events=[past, future], as_of=ROUND3_AS_OF,
+        policy_repository=_policy_repository(),
+    )
+    assert mixed.evidence_json["source_event_ids"] == ["eq-past"]
+    assert mixed.evidence_json["numerator"] == 30.0
+    assert mixed.evidence_json["window_end"] == "2026-10-14T22:00:00+00:00"
+    assert mixed.evidence_json["window_start"] == "2026-10-13T22:00:00+00:00"
+    assert mixed.alert_level is not AlertLevel.ORANGE
+
+
+@pytest.mark.parametrize("dimension", ["unit_cost", "cs_topic"])
+def test_date_only_daily_bucket_never_moves_the_window_past_the_evaluation(dimension) -> None:
+    from modules.forecastops.domain.forecasting import (
+        CustomerServiceTopicEvent,
+        UnitCostEvent,
+        evaluate_cs_topic_events,
+        evaluate_unit_cost_events,
+    )
+
+    def bucket(event_id: str, day: int):
+        if dimension == "unit_cost":
+            return UnitCostEvent(event_id, TENANT_ID, "store-r3", date(2026, 10, day), 1500.0, 100.0, 10.0,
+                                 (f"sim-{event_id}",))
+        return CustomerServiceTopicEvent(event_id, TENANT_ID, "store-r3", date(2026, 10, day), "refund", 25, 100,
+                                         (f"sim-{event_id}",))
+
+    evaluate = evaluate_unit_cost_events if dimension == "unit_cost" else evaluate_cs_topic_events
+    # The 10/15 bucket is still open at 06:00Z: it is not yet evidence.
+    open_day, _ = evaluate(tenant_id=TENANT_ID, store_id="store-r3", events=[bucket("open", 15)],
+                           as_of=ROUND3_AS_OF, policy_repository=_policy_repository())
+    assert open_day.alert_level is AlertLevel.UNKNOWN
+    assert open_day.evidence_json["source_event_ids"] == []
+    closed, _ = evaluate(tenant_id=TENANT_ID, store_id="store-r3",
+                         events=[bucket("closed", 14), bucket("open", 15)],
+                         as_of=ROUND3_AS_OF, policy_repository=_policy_repository())
+    assert closed.evidence_json["source_event_ids"] == ["closed"]
+    # The closed 10/14 bucket ends at 10/15 00:00Z, never on the next day.
+    assert closed.evidence_json["window_end"] == "2026-10-15T00:00:00+00:00"
+    assert closed.evidence_json["staleness_days"] == 1
+
+
+def _round3_service():
+    repo = InMemoryForecastOpsRepository()
+    return repo, ForecastOpsService(repository=repo, policy_repository=_policy_repository())
+
+
+def _round3_inputs(store_id: str, origin: datetime, downtime_events: list[dict]) -> list[dict]:
+    return [
+        {"tenant_id": TENANT_ID, "store_id": store_id, "target_metric": "revenue",
+         "prediction_origin_time": origin.isoformat(),
+         "observations": [{"business_date": "2026-10-13", "actual_revenue": 60_000,
+                           "site_score_baseline_p50": 100_000, "source_snapshot_ids": ["pos-1013"]}]},
+        {"tenant_id": TENANT_ID, "store_id": store_id, "target_metric": "equipment_downtime",
+         "prediction_origin_time": origin.isoformat(), "operational_events": downtime_events},
+    ]
+
+
+def _downtime_mapping(event_id: str, start: str, end: str, minutes: float) -> dict:
+    return {"event_id": event_id, "business_date": start[:10], "machine_id": "M-1",
+            "downtime_minutes": minutes, "scheduled_minutes": 1000, "started_at": start, "ended_at": end,
+            "fault_code": "E-502", "source_snapshot_ids": [f"sim-{event_id}"], "data_quality_score": 1.0}
+
+
+def test_feature_snapshot_time_is_the_end_of_the_evidence_actually_included() -> None:
+    repo, service = _round3_service()
+    result = service.forecast(
+        _round3_inputs("store-r3", ROUND3_AS_OF, [
+            _downtime_mapping("eq-past", "2026-10-14T20:00:00+00:00", "2026-10-14T22:00:00+00:00", 30),
+            _downtime_mapping("eq-future", "2026-10-15T20:00:00+00:00", "2026-10-15T22:00:00+00:00", 120),
+        ]),
+        prediction_origin_time=ROUND3_AS_OF, prediction_run_id="run-r3-snapshot", scored_at=ROUND3_AS_OF,
+    )
+    observed = next(f for f in result.forecasts if f.target_metric == "equipment_downtime")
+    assert observed.source_event_ids == ("eq-past",)
+    assert observed.calculation_details["unobserved_event_ids"] == ["eq-future"]
+    # The raw included events are retained with the output for detail/export.
+    assert [row["event_id"] for row in observed.calculation_details["source_events"]] == ["eq-past"]
+    run = repo.get_prediction_run(TENANT_ID, "run-r3-snapshot")
+    # Revenue evidence ends 10/14 00:00Z, the outage 10/14 22:00Z; nothing
+    # from after the 06:00Z origin is claimed as known.
+    assert run.feature_snapshot_time == datetime(2026, 10, 14, 22, 0, tzinfo=UTC)
+    assert run.feature_snapshot_time <= ROUND3_AS_OF
+
+
+def _round3_durable_or_memory(kind: str, tmp_path):
+    if kind == "memory":
+        return InMemoryForecastOpsRepository(), None
+    from shared.infrastructure.persistence.document_store import SqliteDocumentStore
+    from shared.infrastructure.persistence.engine import SqliteEngine
+    from shared.infrastructure.persistence.repositories import DurableForecastOpsRepository
+
+    engine = SqliteEngine(tmp_path / "round3.sqlite")
+    return DurableForecastOpsRepository(SqliteDocumentStore(engine)), engine
+
+
+@pytest.mark.parametrize("kind", ["memory", "durable"])
+def test_same_store_revenue_and_observation_are_each_current_per_dimension(kind, tmp_path) -> None:
+    repo, engine = _round3_durable_or_memory(kind, tmp_path)
+    try:
+        service = ForecastOpsService(repository=repo, policy_repository=_policy_repository())
+        events = [_downtime_mapping("eq-past", "2026-10-14T20:00:00+00:00", "2026-10-14T22:00:00+00:00", 30)]
+        first = service.forecast(_round3_inputs("store-r3", ROUND3_AS_OF, events),
+                                 prediction_origin_time=ROUND3_AS_OF, prediction_run_id="run-r3-a",
+                                 scored_at=ROUND3_AS_OF)
+        # Revenue is saved first, the observation last, in the same batch.
+        assert [(f.target_metric, f.forecast_version) for f in first.forecasts] == [
+            ("revenue", 1), ("equipment_downtime", 1),
+        ]
+        latest = {f.target_metric: f for f in repo.latest_forecasts(TENANT_ID)}
+        assert set(latest) == {"revenue", "equipment_downtime"}
+        revenue_id = latest["revenue"].forecast_output_id
+        assert service.evaluate_precision(TENANT_ID, "store-r3", revenue_id)
+        with pytest.raises(ForecastOpsError, match="store_id does not match"):
+            service.evaluate_precision(TENANT_ID, "store-other", revenue_id)
+        with pytest.raises(ForecastOpsNotFoundError):
+            service.evaluate_precision(TENANT_ID, "store-r3", "missing-output")
+
+        later = datetime(2026, 10, 16, 6, 0, tzinfo=UTC)
+        second = service.forecast(_round3_inputs("store-r3", later, events),
+                                  prediction_origin_time=later, prediction_run_id="run-r3-b", scored_at=later)
+        assert [(f.target_metric, f.forecast_version) for f in second.forecasts] == [
+            ("revenue", 2), ("equipment_downtime", 2),
+        ]
+        assert {(f.target_metric, f.prediction_run_id) for f in repo.latest_forecasts(TENANT_ID)} == {
+            ("revenue", "run-r3-b"), ("equipment_downtime", "run-r3-b"),
+        }
+        # The earlier revenue output stays addressable by identity.
+        assert service.evaluate_precision(TENANT_ID, "store-r3", revenue_id)
+    finally:
+        if engine is not None:
+            engine.close()
+
+
+def test_api_lists_every_dimension_and_reads_observations_as_observed_windows() -> None:
+    client = TestClient(_app(), headers=FORECASTOPS_HEADERS)
+    events = [_downtime_mapping("eq-past", "2026-10-14T20:00:00+00:00", "2026-10-14T22:00:00+00:00", 30)]
+    response = client.post("/forecastops/forecast-jobs", json={
+        "inputs": _round3_inputs("store-r3-api", ROUND3_AS_OF, events),
+        "prediction_origin_time": ROUND3_AS_OF.isoformat(),
+    })
+    assert response.status_code == 202, response.text
+    created = {f["target_metric"]: f for f in response.json()["forecasts"]}
+
+    listed = client.get("/forecastops/forecasts").json()["items"]
+    assert {f["target_metric"] for f in listed if f["store_id"] == "store-r3-api"} == {
+        "revenue", "equipment_downtime",
+    }
+
+    observed = client.get(
+        f"/forecastops/forecast-outputs/{created['equipment_downtime']['forecast_output_id']}"
+    )
+    assert observed.status_code == 200, observed.text
+    body = observed.json()
+    assert body["value_kind"] == "observed_window"
+    assert not {"p10", "p50", "p90"} & set(body)
+    assert body["window"] == "rolling_24h"
+    assert body["window_start"] == "2026-10-13T22:00:00+00:00"
+    assert body["window_end"] == "2026-10-14T22:00:00+00:00"
+    assert body["metric_numerator"] == 30.0
+    assert body["metric_value"] == created["equipment_downtime"]["metric_value"]
+    assert body["source_event_ids"] == ["eq-past"]
+    assert body["model_trained"] is False
+
+    revenue = client.get(f"/forecastops/forecast-outputs/{created['revenue']['forecast_output_id']}").json()
+    assert revenue["value_kind"] == "forecast"
+    assert {"p10", "p50", "p90"} <= set(revenue)
+
+    run = client.get(f"/forecastops/prediction-runs/{created['revenue']['prediction_run_id']}").json()
+    by_target = {p["target_name"]: p for p in run["predictions"]}
+    assert by_target["revenue"]["value_kind"] == "forecast"
+    assert by_target["revenue"]["p50_value"] == created["revenue"]["p50"]
+    eq = by_target["equipment_downtime"]
+    assert eq["value_kind"] == "observed_window"
+    assert not {"p10_value", "p50_value", "p90_value"} & set(eq)
+    assert eq["forecast_output_id"] == created["equipment_downtime"]["forecast_output_id"]
+    assert eq["window_end"] == body["window_end"]
+    assert eq["metric_value"] == body["metric_value"]
+
+
+@pytest.mark.parametrize("dimension", ["unit_cost", "cs_topic", "equipment_downtime"])
+@pytest.mark.parametrize("snapshots", ["absent", [], [""], "sim-not-a-list"])
+def test_operational_event_without_source_snapshot_is_refused_before_scoring(dimension, snapshots) -> None:
+    from modules.forecastops.domain.forecasting import coerce_operational_events
+
+    event = {key: value for key, value in _operational_input_events()[dimension].items()
+             if key != "source_snapshot_ids"}
+    if snapshots != "absent":
+        event["source_snapshot_ids"] = snapshots
+    with pytest.raises(ForecastOpsError, match="source_snapshot"):
+        coerce_operational_events(dimension, [event], default_tenant_id=TENANT_ID, default_store_id="store-r3")
+    repo, service = _round3_service()
+    with pytest.raises(ForecastOpsError, match="source_snapshot"):
+        service.forecast(
+            [{"tenant_id": TENANT_ID, "store_id": "store-r3", "target_metric": dimension,
+              "prediction_origin_time": PREDICTION_TIME.isoformat(), "operational_events": [event]}],
+            prediction_origin_time=PREDICTION_TIME, scored_at=PREDICTION_TIME,
+        )
+    assert repo.list_alerts(TENANT_ID) == []
+    assert repo.latest_forecasts(TENANT_ID) == []

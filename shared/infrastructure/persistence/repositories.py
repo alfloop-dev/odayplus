@@ -53,6 +53,7 @@ from modules.forecastops.domain.forecasting import (
     ForecastOutput,
     ForecastSeries,
     InterventionHandoff,
+    latest_forecast_per_store_dimension,
 )
 from modules.heatzone.application.absorption_outcome_recorder import (
     AbsorptionOutcomeConflictError,
@@ -606,7 +607,14 @@ class DurableForecastOpsRepository:
                     "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
                     (f"{collection}:{forecast.store_id}",),
                 )
-            version = self._store.count_in_group(collection, forecast.store_id) + 1
+            # Versions count per store and dimension (the store lock above
+            # serializes both): another dimension's output in the same batch
+            # is not a newer version of this one.
+            version = sum(
+                1
+                for item in self._store.list_by_group(collection, forecast.store_id)
+                if item.target_metric == forecast.target_metric
+            ) + 1
             versioned = forecast.with_version(
                 forecast_version=version,
                 forecast_output_id=forecast.forecast_output_id,
@@ -621,7 +629,10 @@ class DurableForecastOpsRepository:
             return versioned
 
     def latest_forecasts(self, tenant_id: str) -> list[ForecastOutput]:
-        return self._store.latest_per_group(self._collection(self._FORECASTS, tenant_id))
+        """Latest output of each store and dimension, in first-insertion order."""
+        return latest_forecast_per_store_dimension(
+            self._store.list_all(self._collection(self._FORECASTS, tenant_id))
+        )
 
     def history(self, tenant_id: str, store_id: str) -> list[ForecastOutput]:
         return self._store.list_by_group(self._collection(self._FORECASTS, tenant_id), store_id)

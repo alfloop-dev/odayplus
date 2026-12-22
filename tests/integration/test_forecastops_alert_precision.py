@@ -257,7 +257,8 @@ def test_api_revenue_backfill_never_adjudicates_non_revenue_alerts(revenue) -> N
         [
             {"tenant_id": TENANT_ID, "store_id": "store-precision-dimensions", "target_metric": key,
              "prediction_origin_time": PREDICTION_TIME.isoformat(),
-             "operational_events": [{**value, "event_id": f"event-{key}", "business_date": "2026-05-31"}]}
+             "operational_events": [{**value, "event_id": f"event-{key}", "business_date": "2026-05-31",
+                                     "source_snapshot_ids": [f"sim-{key}"]}]}
             for key, value in events.items()
         ] + [
             {"tenant_id": TENANT_ID, "store_id": "store-precision-dimensions", "target_metric": "cs_topic",

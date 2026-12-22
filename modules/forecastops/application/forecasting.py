@@ -602,14 +602,10 @@ class ForecastOpsService:
             None,
         )
         if forecast is None:
-            if any(
-                f.forecast_output_id == forecast_output_id
-                for f in self.repository.latest_forecasts(tenant_id)
-            ):
+            canonical = self.repository.get_canonical_forecast(tenant_id, forecast_output_id)
+            if canonical is not None and canonical.store_id != store_id:
                 raise ForecastOpsError("store_id does not match the forecast output")
             raise ForecastOpsNotFoundError(f"forecast {forecast_output_id} not found")
-        if forecast.store_id != store_id:
-            raise ForecastOpsError("store_id does not match the forecast output")
         series = self.repository.get_series(tenant_id, store_id)
         observations = series.observations if series is not None else ()
         feedbacks = self.repository.list_feedbacks(tenant_id, store_id=store_id)

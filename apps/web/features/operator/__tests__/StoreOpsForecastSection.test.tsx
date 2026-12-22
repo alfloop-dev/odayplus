@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StoreOpsForecastSection } from "../StoreOpsForecastSection";
 import {
-  operationalDimensionSpec, parseCurrentForecast, readCurrentForecast, visibleForecastCsv,
+  observedCalculation, operationalDimensionSpec, parseCurrentForecast, readCurrentForecast, visibleForecastCsv,
   type ForecastBand, type ForecastReadGuardFactory, type RecordedForecast,
 } from "../storeOpsForecastClient";
 
@@ -718,5 +718,92 @@ describe("W28 four operational dimensions in Forecast client, view, and CSV", ()
     const value = envelope();
     (value.forecast.data as Record<string, unknown>).targetMetric = "unsupported_metric";
     expect(parseCurrentForecast(value, ISSUE, STORE).state).toBe("error");
+  });
+});
+
+describe("W28 observed window raw source events (detail view and CSV share one read)", () => {
+  const sourceEvents = [
+    { event_id: "eq-a", business_date: "2026-10-13", machine_id: "M-1", downtime_minutes: 200,
+      scheduled_minutes: 600, started_at: "2026-10-13T06:00:00+00:00", ended_at: "2026-10-13T09:20:00+00:00",
+      fault_code: "E-502" },
+    { event_id: "eq-b", business_date: "2026-10-14", machine_id: "M-2", downtime_minutes: 50,
+      scheduled_minutes: 400, started_at: null, ended_at: null, fault_code: null },
+  ];
+  function observedDowntime(details: Record<string, unknown>, ids = ["eq-a", "eq-b"]) {
+    const data = forecast();
+    data.targetMetric = "equipment_downtime";
+    data.dimension = { ...operationalDimensionSpec("equipment_downtime")! };
+    data.modelBinding = null;
+    data.modelTrained = false;
+    data.dataProvenance = "SIMULATED";
+    data.metricNumerator = 250; data.metricDenominator = 1000; data.metricValue = 0.25;
+    data.producerBinding = {
+      producerKind: "operational_event_rule", engine: "operational_event_producer",
+      producerName: "operational_dimension_equipment_downtime",
+      producerVersion: "operational-event-producer-equipment_downtime-v1",
+      modelTrained: false, dataProvenance: "SIMULATED", sourceEventIds: ids,
+    };
+    data.sourceEventIds = ids;
+    data.valueKind = "observed_window";
+    data.observationWindow = { window: "rolling_24h", start: "2026-10-13T05:00:00+00:00", end: "2026-10-14T05:00:00+00:00" };
+    data.bands = [];
+    data.calculationDetails = details;
+    return { ...envelope(), forecast: { ...envelope().forecast, data } };
+  }
+  const recordedDetails = {
+    value_kind: "observed_window", source_events: sourceEvents,
+    machine_ids: ["M-1", "M-2"], fault_codes: ["E-502"],
+  };
+
+  it("shows each included raw event and exports the same rows after the window row", async () => {
+    const value = observedDowntime(recordedDetails);
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    if (parsed.state !== "ready") throw new Error("Expected observed payload to parse");
+    const calculation = observedCalculation(parsed.forecast);
+    expect(calculation.state).toBe("recorded");
+
+    const csv = visibleForecastCsv(parsed.forecast, STORE);
+    const cells = csv.replace(/^\uFEFF/, "").trimEnd().split("\r\n").map(line => line.slice(1, -1).split('","'));
+    const rows = cells.slice(1).map(line => Object.fromEntries(cells[0].map((key, index) => [key, line[index]])));
+    expect(rows.map(row => row.row_kind)).toEqual(["observed_window", "source_event", "source_event"]);
+    expect(rows[0].machine_ids).toBe("M-1;M-2");
+    expect(rows[0].fault_codes).toBe("E-502");
+    expect(rows[0].source_events_state).toBe("recorded");
+    expect(rows.slice(1).map(row => [row.event_id, row.event_category, row.event_numerator, row.event_denominator,
+      row.event_numerator_unit, row.event_fault_code])).toEqual([
+      ["eq-a", "M-1", "200", "600", "分鐘", "E-502"],
+      ["eq-b", "M-2", "50", "400", "分鐘", ""],
+    ]);
+    expect(rows[1].event_started_at).toBe("2026-10-13T06:00:00+00:00");
+    expect(rows.every(row => row.forecast_output_id === parsed.forecast.forecastOutputId)).toBe(true);
+
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    const detail = await screen.findByTestId("observed-source-events");
+    expect(within(detail).getByTestId("observed-calculation-breakdown")).toHaveTextContent("停機設備M-1、M-2");
+    const eventRows = within(within(detail).getByRole("table")).getAllByRole("row").slice(1);
+    expect(eventRows.map(row => within(row).getAllByRole("cell")[0].textContent)).toEqual(["eq-a", "eq-b"]);
+    expect(within(eventRows[0]).getByText("2026-10-13T06:00:00+00:00 至 2026-10-13T09:20:00+00:00")).toBeVisible();
+    expect(within(eventRows[1]).getByText("整日")).toBeVisible();
+  });
+
+  it.each([
+    ["events that are not the output's own source events", { ...recordedDetails, source_events: [sourceEvents[1], sourceEvents[0]] }],
+    ["no retained events", { value_kind: "observed_window" }],
+    ["an event missing its machine", { ...recordedDetails, source_events: [{ ...sourceEvents[0], machine_id: "" }, sourceEvents[1]] }],
+  ] as const)("substitutes nothing for %s", async (_name, details) => {
+    const value = observedDowntime(details as Record<string, unknown>);
+    const parsed = parseCurrentForecast(value, ISSUE, STORE);
+    if (parsed.state !== "ready") throw new Error("Expected observed payload to parse");
+    expect(observedCalculation(parsed.forecast).state).toBe("unavailable");
+    const csv = visibleForecastCsv(parsed.forecast, STORE);
+    expect(csv).not.toContain('"source_event"');
+    expect(csv).toContain('"observed_window"');
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(reply(value)));
+    const owner = ownerLease();
+    render(<StoreOpsForecastSection scopeKey="owner-a" issueId={ISSUE} storeId={STORE} roleId="ops-lead" createAuthenticatedReadGuard={owner.capture} />);
+    expect(await screen.findByTestId("observed-source-events-unavailable")).toBeVisible();
+    expect(screen.queryByTestId("observed-source-events")).not.toBeInTheDocument();
   });
 });

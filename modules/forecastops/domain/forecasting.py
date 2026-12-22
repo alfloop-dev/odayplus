@@ -801,6 +801,57 @@ class ForecastOutput:
             "data_quality_score": self.data_quality_score,
         }
 
+    def observed_window_view(self) -> dict[str, Any] | None:
+        """This output read as the one event window it observed, else ``None``.
+
+        An event-rule output keeps its value in the NOT NULL band columns for
+        storage only. Every reader that exposes it outside StoreOps uses this
+        view instead of P10/P50/P90, so an observation is never presented as a
+        forecast quantile. Revenue forecasts return ``None``.
+        """
+
+        details = self.calculation_details if isinstance(self.calculation_details, dict) else {}
+        if details.get("value_kind") != OBSERVED_WINDOW_VALUE_KIND:
+            return None
+        spec = resolve_operational_dimension(self.target_metric)
+        unknown_reason = details.get("unknown_reason")
+        return {
+            "value_kind": OBSERVED_WINDOW_VALUE_KIND,
+            "target_metric": self.target_metric,
+            "window": details.get("window"),
+            "window_start": details.get("window_start"),
+            "window_end": details.get("window_end"),
+            "metric_value": None if unknown_reason else self.metric_value,
+            "metric_value_unit": spec.metric_value_unit if spec else None,
+            "metric_numerator": self.metric_numerator,
+            "numerator_unit": spec.numerator_unit if spec else None,
+            "metric_denominator": self.metric_denominator,
+            "denominator_unit": spec.denominator_unit if spec else None,
+            "unknown_reason": unknown_reason,
+            "source_event_ids": list(self.source_event_ids),
+            "source_snapshot_ids": list(self.source_snapshot_ids),
+            "data_provenance": self.data_provenance,
+            "model_trained": False,
+        }
+
+
+def latest_forecast_per_store_dimension(
+    forecasts: Iterable[ForecastOutput],
+) -> list[ForecastOutput]:
+    """The highest version of each (store, dimension), in first-seen order.
+
+    Versions are numbered per store and dimension, so one store's revenue
+    forecast and its event observations are each current at the same time.
+    """
+
+    latest: dict[tuple[str, str], ForecastOutput] = {}
+    for forecast in forecasts:
+        key = (forecast.store_id, forecast.target_metric)
+        current = latest.get(key)
+        if current is None or forecast.forecast_version > current.forecast_version:
+            latest[key] = forecast
+    return list(latest.values())
+
 
 def _evaluate_metric_value(
     *,
@@ -2560,10 +2611,11 @@ def _aggregate_event_dimension(
     # The window is a real time span ending at the latest fully observed event
     # end (never after ``origin``): rolling_7d covers seven days, rolling_24h
     # the 24 hours before the last outage ended (crossing midnight when the
-    # events do). Lateness is measured from that end to the evaluation time.
+    # events do). Lateness stays in business days, as on the revenue path:
+    # the evaluation date minus the latest included business date.
     window_end = max(_event_interval(event)[1] for event in eligible)
     window_start = window_end - timedelta(days=spec.window_days)
-    staleness_days = int((origin - window_end) // timedelta(days=1))
+    staleness_days = max((origin.date() - latest_date).days, 0)
     window_events = sorted(
         (
             event
