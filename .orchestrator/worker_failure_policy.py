@@ -122,6 +122,14 @@ BACKGROUND_TASK_TERMINATED_PATTERN = re.compile(
 )
 
 
+# The local agy admission gate refuses a launch with this one line, before any
+# model runs, and exits 75. It carries no reset time. `family` is the quota group
+# the gate resolved for the requested model; "unknown" means it resolved none, so
+# it is deliberately absent from the pool map below.
+AGY_GATE_QUOTA_PATTERN = re.compile(r"Model quota exhausted for (?P<family>gemini|partner|unknown) group")
+AGY_GATE_FAMILY_POOLS = {"gemini": "gemini", "partner": "claude"}
+
+
 @_entrypoint
 def is_captured_orchestrator_record(payload: dict[str, Any]) -> bool:
     if payload.get("event_id") or payload.get("event_key"):
@@ -402,6 +410,15 @@ def detect_worker_failure(worker: dict[str, Any]) -> str | None:
         return None
 
     provider = worker.get("provider") or worker.get("agent_id")
+    # The gate refuses before a session exists, so its line is the whole log.
+    # Next to any other output the same words are task text, not a refusal.
+    printed = [line.strip() for line in lines if line.strip()]
+    if (
+        len(printed) == 1
+        and AGY_GATE_QUOTA_PATTERN.fullmatch(printed[0])
+        and (worker.get("mode") == "antigravity" or is_antigravity_provider(None, provider))
+    ):
+        return printed[0]
     claude_cli_failure = worker.get("mode") == "claude_cli" or is_claude_provider(None, provider)
     fallback: str | None = None
     for idx in range(len(lines) - 1, -1, -1):
@@ -443,6 +460,18 @@ def is_antigravity_quota_banner(config: dict[str, Any] | None, provider: str | N
     if not reason or not is_antigravity_provider(config, provider):
         return False
     return bool(AGY_QUOTA_SIGNATURE_PATTERN.search(str(reason)))
+
+@_entrypoint
+def antigravity_gate_quota_family(config: dict[str, Any] | None, provider: str | None, reason: str | None) -> str | None:
+    """The quota group named by agy's admission-gate refusal, or None if it is not one.
+
+    Kept out of `is_provider_quota_banner`: that set is trusted from any line of
+    a zero-exit log, while this line counts only as the whole log of a failed run.
+    """
+    if not reason or not is_antigravity_provider(config, provider):
+        return None
+    match = AGY_GATE_QUOTA_PATTERN.fullmatch(str(reason).strip())
+    return match.group("family") if match else None
 
 @_entrypoint
 def is_claude_provider(config: dict[str, Any] | None, provider: str | None) -> bool:
@@ -637,7 +666,7 @@ def classify_worker_failure(config: dict[str, Any], worker: dict[str, Any], reas
         return {"kind": "auth", "transient": False, "label": "auth"}
     if normalized.startswith("agy background lifecycle interrupted:") or BACKGROUND_TASK_TERMINATED_PATTERN.fullmatch(normalized):
         return {"kind": "interrupted", "transient": True, "label": "background task terminated on exit"}
-    if is_provider_quota_banner(config, provider, reason):
+    if is_provider_quota_banner(config, provider, reason) or antigravity_gate_quota_family(config, provider, reason):
         return {"kind": "quota_terminal", "transient": False, "label": "quota terminal"}
     if is_cloud_run_quota_error(reason):
         return {"kind": "terminal", "transient": False, "label": "terminal"}
@@ -1561,7 +1590,15 @@ def mark_provider_dispatch_paused(
     # Letting it rotate would keep dispatching into the exact sub-second failure
     # loop this kind exists to stop -- and on the rotation-enabled antigravity
     # providers that is most of the fleet.
-    if effective_pause_kind not in {"auth", "provider_config", "provider_unavailable"} and model_rotation.rotation_enabled(config, provider_id):
+    #
+    # A gate refusal for an "unknown" group names no pool, so it must not cool
+    # one either: it skips rotation and takes the finite provider pause below.
+    gate_family = antigravity_gate_quota_family(config, provider, reason)
+    if (
+        effective_pause_kind not in {"auth", "provider_config", "provider_unavailable"}
+        and gate_family != "unknown"
+        and model_rotation.rotation_enabled(config, provider_id)
+    ):
         rotate_cooldown = min(int(pause_seconds), ROTATION_PROBE_COOLDOWN_SECONDS)
         # A real agy quota banner carries an authoritative reset countdown.
         # Persist it across task completion/review/reopen so another alias on
@@ -1576,7 +1613,7 @@ def mark_provider_dispatch_paused(
         # be attributed to Claude and falsely hard-pause the provider.
         dispatched_pool = model_rotation.worker_dispatched_pool(
             worker if isinstance(worker, dict) else _lookup_worker_record(state, worker_run_id)
-        )
+        ) or AGY_GATE_FAMILY_POOLS.get(gate_family)
         rotate = model_rotation.record_exhaustion(
             config,
             provider_id,
@@ -4412,7 +4449,21 @@ def fence_account_pool_workers(
     makes each task discover the same failure independently.  We retain each
     task worktree, create its normal durable handoff, and only select a
     replacement outside the fenced pool.
+
+    An agy admission-gate refusal names one model group, not the account, so it
+    leaves siblings known to run on the other model pool alone. An "unknown"
+    group identifies no running sibling and fences none.
     """
+    gate_family = antigravity_gate_quota_family(
+        config, triggering_worker.get("provider") or triggering_worker.get("agent_id"), reason
+    )
+    if gate_family == "unknown":
+        return 0
+    gate_pool = (
+        model_rotation.worker_dispatched_pool(triggering_worker) or AGY_GATE_FAMILY_POOLS[gate_family]
+        if gate_family
+        else None
+    )
     triggering_run_id = str(triggering_worker.get("run_id") or "")
     triggering_identity = worker_logical_dispatch_agent_id(config, triggering_worker)
     pool_id = agent_account_pool_id(config, triggering_identity)
@@ -4429,6 +4480,8 @@ def fence_account_pool_workers(
             continue
         sibling_identity = worker_logical_dispatch_agent_id(config, sibling)
         if agent_account_pool_id(config, sibling_identity) != pool_id:
+            continue
+        if gate_pool and model_rotation.worker_dispatched_pool(sibling) not in {None, gate_pool}:
             continue
         if worker_writers_are_alive(sibling):
             terminate_worker_writers(sibling)

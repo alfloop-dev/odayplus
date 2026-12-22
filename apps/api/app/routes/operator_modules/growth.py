@@ -13,6 +13,8 @@ Routes (all under /operator/growth):
 
 Auth: draft/submit/outcome writes use intervention CREATE; approval decisions
 use APPROVE; lifecycle transitions use EXECUTE. Guards are passed from operator.py.
+A linked AdLift report/job or native intervention additionally needs that owner's
+own VIEW (and, for the intervention, its store scope); a Growth grant is neither.
 Idempotency-Key is handled per-endpoint and passed to the service.
 X-Correlation-Id is read from request.state.correlation_id.
 """
@@ -28,6 +30,7 @@ from apps.api.app.routes.operator_modules.live_service import resolve_service
 from modules.opsboard.application.growth import (
     GrowthCloseoutGateError,
     GrowthConflict,
+    GrowthForbidden,
     GrowthNotFound,
     GrowthPolicyError,
     GrowthService,
@@ -63,6 +66,11 @@ class CreateActionPayload(BaseModel):
     rationale: str = ""
     rollbackPlan: str = ""
     sourceRecommendationId: str | None = None
+    campaignId: str | None = None
+    adliftJobId: str | None = None
+    interventionId: str | None = None
+    adliftReportId: str | None = None
+    adliftReportVersion: int | None = Field(default=None, ge=1)
     actorRoleId: str | None = None
     actorName: str | None = None
 
@@ -116,6 +124,11 @@ class TransitionActionPayload(BaseModel):
     """POST /operator/growth/actions/{id}/transition — lifecycle advance."""
 
     targetStatus: str
+    campaignId: str | None = None
+    adliftJobId: str | None = None
+    interventionId: str | None = None
+    adliftReportId: str | None = None
+    adliftReportVersion: int | None = Field(default=None, ge=1)
     actorRoleId: str | None = None
     actorName: str | None = None
 
@@ -182,6 +195,79 @@ def create_growth_sub_router(
             raise HTTPException(status_code=401, detail="VERIFIED_ROLE_REQUIRED")
         return principal, role
 
+    def adlift_readback_context(request: Request) -> dict[str, Any]:
+        app = request.scope.get("app")
+        state = getattr(app, "state", None)
+        principal = getattr(request.state, "operator_principal", None)
+        tenant_id = getattr(principal, "tenant_id", None) or getattr(
+            getattr(principal, "scope", None), "tenant_id", None
+        )
+        workflow = getattr(state, "intervention_workflow", None)
+        correlation_id = getattr(request.state, "correlation_id", "")
+        # Decided on first use and once per request: an unlinked action asks for
+        # neither owner, and a list does not repeat the same audited decision.
+        granted: dict[str, bool] = {}
+        readable_cases: dict[str, bool] = {}
+
+        def may_view(resource: str) -> bool:
+            if resource not in granted:
+                from apps.api.oday_api.security.dependencies import build_engine, require_permission
+                from shared.auth import Action
+
+                guard = require_permission(
+                    resource, Action.VIEW, engine=build_engine(audit_log=getattr(state, "audit_log", None))
+                )
+                try:
+                    guard(request)
+                    granted[resource] = True
+                except HTTPException as exc:
+                    if exc.status_code not in {401, 403}:
+                        raise
+                    granted[resource] = False
+            return granted[resource]
+
+        def may_view_case(intervention: Any) -> bool:
+            if not may_view("intervention"):
+                return False
+            if intervention is None:
+                return True
+            case_id = intervention.intervention_id
+            if case_id not in readable_cases:
+                readable_cases[case_id] = case_in_scope(intervention)
+            return readable_cases[case_id]
+
+        def case_in_scope(intervention: Any) -> bool:
+            from modules.adlift.domain.campaign import (
+                CampaignForbidden,
+                CampaignNotFound,
+                CampaignUnavailable,
+            )
+
+            authority = getattr(workflow, "campaign_budget_authority", None)
+            if authority is None:
+                # Without the canonical store owner only a local run can answer.
+                return not getattr(state, "require_live_data", False) and principal.scope.permits_store(
+                    intervention.store_id
+                )
+            try:
+                authority.authorize_intervention_read(
+                    principal, intervention, correlation_id=correlation_id
+                )
+            except (CampaignForbidden, CampaignNotFound, CampaignUnavailable):
+                return False
+            return True
+
+        return {
+            "adlift_repository": getattr(state, "adlift_repository", None),
+            "job_queue": getattr(state, "job_queue", None),
+            "intervention_workflow": workflow,
+            "principal": principal,
+            "tenant_id": str(tenant_id) if tenant_id else None,
+            "correlation_id": correlation_id,
+            "authorize_adlift": lambda: may_view("adlift"),
+            "authorize_intervention": may_view_case,
+        }
+
     # Separate business permissions; a CREATE grant is not approval or execution authority.
     read_deps: list[Any] = []
     if require_view_permission_fn is not None:
@@ -236,7 +322,11 @@ def create_growth_sub_router(
         segment_id: str | None = Query(default=None, alias="segment_id"),
         action_status: str | None = Query(default=None, alias="status"),
     ) -> dict[str, Any]:
-        items = read_service(request).list_actions(segment_id=segment_id, status=action_status)
+        items = read_service(request).list_actions(
+            segment_id=segment_id,
+            status=action_status,
+            adlift_context=adlift_readback_context(request),
+        )
         return {
             "items": items,
             "count": len(items),
@@ -246,7 +336,10 @@ def create_growth_sub_router(
     @router.get("/actions/{action_id}", dependencies=read_deps)
     def get_action(action_id: str, request: Request) -> dict[str, Any]:
         try:
-            data = read_service(request).get_action(action_id)
+            data = read_service(request).get_action(
+                action_id,
+                adlift_context=adlift_readback_context(request),
+            )
             data["correlation_id"] = request.state.correlation_id
             return data
         except GrowthNotFound as exc:
@@ -254,7 +347,9 @@ def create_growth_sub_router(
 
     @router.get("/summary", dependencies=read_deps)
     def get_summary(request: Request) -> dict[str, Any]:
-        summary = read_service(request).get_summary()
+        summary = read_service(request).get_summary(
+            adlift_context=adlift_readback_context(request),
+        )
         summary["correlation_id"] = request.state.correlation_id
         return summary
 
@@ -290,14 +385,22 @@ def create_growth_sub_router(
                 rationale=body.rationale,
                 rollback_plan=body.rollbackPlan,
                 source_recommendation_id=body.sourceRecommendationId,
+                campaign_id=body.campaignId,
+                adlift_job_id=body.adliftJobId,
+                intervention_id=body.interventionId,
+                adlift_report_id=body.adliftReportId,
+                adlift_report_version=body.adliftReportVersion,
                 actor_role_id=actor_role,
                 actor_name=principal.subject_id,
                 tenant_id=principal.tenant_id,
                 idempotency_key=idempotency_key,
                 correlation_id=request.state.correlation_id,
+                adlift_context=adlift_readback_context(request),
             )
         except GrowthNotFound as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except GrowthForbidden as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         except GrowthPolicyError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
@@ -319,12 +422,20 @@ def create_growth_sub_router(
             ).transition_action(
                 action_id=action_id,
                 target_status=body.targetStatus,
+                campaign_id=body.campaignId,
+                adlift_job_id=body.adliftJobId,
+                intervention_id=body.interventionId,
+                adlift_report_id=body.adliftReportId,
+                adlift_report_version=body.adliftReportVersion,
                 actor_role_id=actor_role,
                 actor_name=principal.subject_id,
                 tenant_id=principal.tenant_id,
                 idempotency_key=idempotency_key,
                 correlation_id=request.state.correlation_id,
+                adlift_context=adlift_readback_context(request),
             )
+        except GrowthForbidden as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         except GrowthNotFound as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except GrowthCloseoutGateError as exc:
@@ -362,7 +473,10 @@ def create_growth_sub_router(
                 tenant_id=principal.tenant_id,
                 idempotency_key=idempotency_key,
                 correlation_id=request.state.correlation_id,
+                adlift_context=adlift_readback_context(request),
             )
+        except GrowthForbidden as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         except GrowthNotFound as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except GrowthCloseoutGateError as exc:
