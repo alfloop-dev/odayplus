@@ -9712,19 +9712,42 @@ def _matching_review_submission_events(
     """Return `review_submission` log payloads whose recorded submission could have sent `handoff`."""
     if handoff.get("reason"):
         return []
-    return [
-        entry["submission"]
+    # A recovery publication sends no handoff of its own.
+    submitted = [
+        entry
         for entry in logs
         if isinstance(entry, dict)
         and entry.get("type") == "review_submission"
         and entry.get("task_id") == task_id
-        and entry.get("ts") == handoff.get("created_at")
-        and entry.get("agent") == handoff.get("from")
         and isinstance(entry.get("submission"), dict)
-        # A recovery publication sends no handoff of its own.
         and not entry.get("merge_group_recovery_publication")
+    ]
+    sent = [
+        entry["submission"]
+        for entry in submitted
+        if entry.get("ts") == handoff.get("created_at")
+        and entry.get("agent") == handoff.get("from")
         and entry.get("message")
         == f"Submitted PR #{entry['submission'].get('pr_number')} to {handoff.get('to')}: {handoff.get('message')}"
+    ]
+    if sent or handoff.get("handoff_kind") != "review_submission":
+        return sent
+    # `re_review` sends the same candidate again: its own event proves the delivery, the stamp which candidate.
+    if not any(
+        isinstance(entry, dict)
+        and entry.get("type") == "re_review"
+        and entry.get("task_id") == task_id
+        and entry.get("ts") == handoff.get("created_at")
+        and entry.get("agent") in {handoff.get("from"), handoff.get("to")}
+        and entry.get("message") == handoff.get("message")
+        for entry in logs
+    ):
+        return []
+    return [
+        entry["submission"]
+        for entry in submitted
+        if entry["submission"].get("remote_sha") == handoff.get("submission_sha")
+        and entry["submission"].get("pr_number") == handoff.get("pr_number")
     ]
 
 

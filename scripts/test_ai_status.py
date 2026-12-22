@@ -5,7 +5,6 @@ import ast
 import contextlib
 import copy
 import io
-import itertools
 import json
 import os
 import shutil
@@ -287,139 +286,40 @@ def bound_source(head: str, *authors: str, submitted_by: str | None = None) -> d
     }
 
 
-# Frozen native-writer receipts generated with scripts/ai_status.py at
-# ee8c9d1bd7cea3350153d0996cc42dd15fe42986 (not a moving git ref at test time).
-# Only remote PR/source/CI probes were stubbed. assign -> submit_review ->
-# approve -> re_review (both actors) / handoff ran against an isolated board.
-# Common fields are factored here without changing any persisted output shape.
-LEGACY_REVIEW_SUBMISSION = {
-    "pr_number": 1953, "pr_url": "https://example.invalid/pr/1953",
-    "branch": "task/EVENT-1", "base_branch": "dev", "remote_sha": "a" * 40,
-    "source_base": "b" * 40, "source_head": "a" * 40,
-    "source_authors": ["Antigravity"], "verified_at": "2026-12-20T12:00:01Z",
-    "submitted_by": "Antigravity",
-}
-LEGACY_REVIEW_TASK = {
-    "id": "EVENT-1", "title": "Legacy human review", "summary_zh": None,
-    "phase": "Unassigned", "owner": "Antigravity", "reviewer": "Human/Ops",
-    "status": "review", "depends_on": [], "artifacts": [], "acceptance": [],
-    "next": "Candidate ready", "last_update": "2026-12-20T12:00:01Z", "priority": "P2",
-    "review_submission": LEGACY_REVIEW_SUBMISSION,
-    "branch": "task/EVENT-1", "pr_number": 1953, "pr_url": "https://example.invalid/pr/1953",
-}
-LEGACY_REVIEW_SUBMIT_HANDOFF = {
-    "task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
-    "message": "Candidate ready", "status": "pending", "created_at": "2026-12-20T12:00:01Z",
-}
-LEGACY_REVIEW_SUBMIT_LOGS = [
-    {"ts": "2026-12-20T12:00:00Z", "agent": "Orchestrator", "type": "assign",
-     "task_id": "EVENT-1", "message": "Assigned EVENT-1 to Antigravity with reviewer Human/Ops"},
-    {"ts": "2026-12-20T12:00:01Z", "agent": "Antigravity", "type": "review_submission",
-     "task_id": "EVENT-1", "message": "Submitted PR #1953 to Human/Ops: Candidate ready",
-     "submission": LEGACY_REVIEW_SUBMISSION},
-]
-LEGACY_REVIEW_REDELIVERY_HANDOFFS = [
-    {**LEGACY_REVIEW_SUBMIT_HANDOFF, "status": "done", "resolved_at": "2026-12-20T12:00:02Z"},
-    {"task_id": "EVENT-1", "from": "Human/Ops", "to": "Antigravity",
-     "message": "Approved same head", "status": "done", "created_at": "2026-12-20T12:00:02Z",
-     "resolved_at": "2026-12-20T12:00:03Z"},
-    {"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
-     "message": "Inspect same head again", "status": "pending", "created_at": "2026-12-20T12:00:03Z"},
-]
-LEGACY_REVIEW_APPROVE_EVENT = {
-    "ts": "2026-12-20T12:00:02Z", "agent": "Human/Ops", "type": "review_approved",
-    "task_id": "EVENT-1", "message": "Approved same head",
-}
+def submitted_review_record() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Board and log that `assign` -> `submit_review` leave for a Human/Ops reviewer."""
+    submission = {
+        "pr_number": 1953, "pr_url": "https://example.invalid/pr/1953",
+        "branch": "task/EVENT-1", "base_branch": "dev", "remote_sha": "a" * 40,
+        "source_base": "b" * 40, "source_head": "a" * 40,
+        "source_authors": ["Antigravity"], "verified_at": "2026-12-20T12:00:01Z",
+        "submitted_by": "Antigravity",
+    }
+    task = {
+        "id": "EVENT-1", "title": "Human review", "summary_zh": None,
+        "phase": "Unassigned", "owner": "Antigravity", "reviewer": "Human/Ops",
+        "status": "review", "depends_on": [], "artifacts": [], "acceptance": [],
+        "next": "Candidate ready", "last_update": "2026-12-20T12:00:01Z", "priority": "P2",
+        "review_submission": submission,
+        "branch": "task/EVENT-1", "pr_number": 1953, "pr_url": "https://example.invalid/pr/1953",
+    }
+    handoff = {
+        "task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
+        "message": "Candidate ready", "status": "pending", "created_at": "2026-12-20T12:00:01Z",
+        "handoff_kind": "review_submission", "submission_sha": "a" * 40, "pr_number": 1953,
+    }
+    logs = [
+        {"ts": "2026-12-20T12:00:00Z", "agent": "Orchestrator", "type": "assign",
+         "task_id": "EVENT-1", "message": "Assigned EVENT-1 to Antigravity with reviewer Human/Ops"},
+        {"ts": "2026-12-20T12:00:01Z", "agent": "Antigravity", "type": "review_submission",
+         "task_id": "EVENT-1", "message": "Submitted PR #1953 to Human/Ops: Candidate ready",
+         "submission": copy.deepcopy(submission)},
+    ]
+    return {"tasks": [task], "handoffs": [handoff], "blockers": []}, logs
 
 
-def legacy_review_receipt(mode: str, evolution: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Return frozen native output, shared by command and Supervisor regressions.
-
-    Evolution receipts were generated with the native writers at
-    207b29bc0ee9045bc1540ede50dc35e36e56294d: assign -> submit_review ->
-    assign (reviewer/owner) or retarget_branch + fresh submit -> approve ->
-    re_review/handoff. Only remote PR/source/CI/Git probes were stubbed.
-    """
-    task = copy.deepcopy(LEGACY_REVIEW_TASK)
-    if mode == "submit_review":
-        handoffs = [copy.deepcopy(LEGACY_REVIEW_SUBMIT_HANDOFF)]
-        logs = copy.deepcopy(LEGACY_REVIEW_SUBMIT_LOGS)
-    else:
-        task.update(next="Inspect same head again", last_update="2026-12-20T12:00:03Z",
-                    last_approved_head="a" * 40, last_approved_by="Human/Ops")
-        handoffs = copy.deepcopy(LEGACY_REVIEW_REDELIVERY_HANDOFFS)
-        event = {
-            "ts": "2026-12-20T12:00:03Z", "task_id": "EVENT-1",
-            "agent": "Human/Ops" if mode == "re_review_reviewer" else "Antigravity",
-            "type": "handoff" if mode == "handoff" else "re_review",
-            "message": "Handoff to Human/Ops: Inspect same head again" if mode == "handoff" else "Inspect same head again",
-        }
-        logs = copy.deepcopy([*LEGACY_REVIEW_SUBMIT_LOGS, LEGACY_REVIEW_APPROVE_EVENT, event])
-    if evolution:
-        assert mode != "submit_review" and evolution in {"reviewer", "owner", "retarget"}
-        # Factor persisted common fields, not authority absent from the old
-        # writer. Original submitter/source must survive changes to seats.
-        task["last_update"] = logs[-1]["ts"] = handoffs[-1]["created_at"] = "2026-12-20T12:00:05Z"
-        logs[-2]["ts"] = handoffs[1]["created_at"] = "2026-12-20T12:00:04Z"
-        handoffs[1]["resolved_at"] = "2026-12-20T12:00:05Z"
-        handoffs[0]["resolved_at"] = "2026-12-20T12:00:04Z"
-        if evolution in {"reviewer", "owner"}:
-            logs.insert(2, {
-                "ts": "2026-12-20T12:00:02Z", "agent": "Orchestrator", "type": "assign",
-                "task_id": "EVENT-1", "message": "Assigned EVENT-1 to "
-                + ("Pi" if evolution == "owner" else "Antigravity") + " with reviewer Human/Ops",
-            })
-            if evolution == "reviewer":
-                logs[0]["message"] = "Assigned EVENT-1 to Antigravity with reviewer Claude"
-                logs[1]["message"] = "Submitted PR #1953 to Claude: Candidate ready"
-                handoffs[0]["to"] = "Claude"
-                handoffs[0]["resolved_at"] = "2026-12-20T12:00:05Z"
-                if mode == "handoff":
-                    handoffs[0]["status"] = "pending"
-                    handoffs[0].pop("resolved_at")
-                logs[2]["unproven_handoffs"] = [{
-                    "from": "Antigravity", "to": "Claude", "created_at": "2026-12-20T12:00:01Z",
-                    "reason": "its pr_url does not identify a GitHub repository pull request",
-                }]
-            else:
-                task["owner"] = handoffs[-1]["from"] = handoffs[1]["to"] = "Pi"
-                if mode != "re_review_reviewer":
-                    logs[-1]["agent"] = "Pi"
-        else:
-            fresh = {**task["review_submission"], "branch": "task/EVENT-1-new",
-                     "remote_sha": "c" * 40, "source_head": "c" * 40, "pr_number": 1954,
-                     "pr_url": "https://example.invalid/pr/1954", "verified_at": "2026-12-20T12:00:03Z"}
-            task.update(review_submission=fresh, branch=fresh["branch"], pr_number=1954,
-                        pr_url=fresh["pr_url"], last_approved_head="c" * 40)
-            logs[2:2] = [
-                {"ts": "2026-12-20T12:00:02Z", "agent": "Antigravity", "type": "branch_retargeted",
-                 "task_id": "EVENT-1", "message": "Use published replacement branch",
-                 "previous_branch": "task/EVENT-1", "branch": fresh["branch"], "cleared_approved_head": False},
-                {"ts": "2026-12-20T12:00:03Z", "agent": "Antigravity", "type": "review_submission",
-                 "task_id": "EVENT-1", "message": "Submitted PR #1954 to Human/Ops: Replacement candidate ready",
-                 "submission": copy.deepcopy(fresh)},
-            ]
-            handoffs.insert(1, {**handoffs[0], "message": "Replacement candidate ready",
-                                "created_at": "2026-12-20T12:00:03Z"})
-    return {"tasks": [task], "handoffs": handoffs, "blockers": []}, logs
-
-
-LEGACY_FINALIZE_DEFAULT_MESSAGE = "Review approved. Owner must finalize this task to move it from review_approved to done."
-
-
-def legacy_finalize_receipt(
-    *, rerecord_roles: bool = False, optional_pin_correction: bool = False, restored_approval: bool = False,
-    restore_via_start: bool = False, delayed_restore_sync: bool = False,
-    settlement_crosses_second: bool = False, extra_progress: bool = False, restore_rounds: int = 1,
-    adjacent_rounds: bool = False, same_second: bool = False,
-    approval_message: str = "Independent reviewer approved", restore_message: str = "Restore unchanged approved candidate",
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Frozen submit_review -> approve output from dev 0679807da153803da6d0dfcbea967cd03761f1e3.
-
-    scripts/ai_status.py blob c9c77b642e54aacd472a88c4f03843123e0d5b2f;
-    isolated board, fixed clock, only PR/source/CI probes stubbed. No stamps
-    have been removed from a current-writer delivery to simulate an upgrade.
-    """
+def approved_finalize_record() -> dict[str, Any]:
+    """Board that `submit_review` -> independent `approve` leave for a Human/Ops owner."""
     sha = "1111111122222222333333334444444455555555"
     submission = {
         "pr_number": 123, "remote_sha": sha, "branch": "task/REG-002", "base_branch": "dev",
@@ -437,94 +337,13 @@ def legacy_finalize_receipt(
     }
     handoffs = [
         {"task_id": "REG-002", "from": "Human/Ops", "to": "Claude", "message": "Candidate ready",
-         "status": "done", "created_at": "2026-12-20T12:00:01Z", "resolved_at": "2026-12-20T12:00:02Z"},
+         "status": "done", "created_at": "2026-12-20T12:00:01Z", "resolved_at": "2026-12-20T12:00:02Z",
+         "handoff_kind": "review_submission", "submission_sha": sha, "pr_number": 123},
         {"task_id": "REG-002", "from": "Claude", "to": "Human/Ops", "message": "Independent reviewer approved",
-         "status": "pending", "created_at": "2026-12-20T12:00:02Z"},
+         "status": "pending", "created_at": "2026-12-20T12:00:02Z", "handoff_kind": "review_finalize",
+         "review_candidate": {key: submission[key] for key in ai_status._REVIEW_CANDIDATE_FIELDS}},
     ]
-    logs = [
-        {"ts": "2026-12-20T12:00:00Z", "agent": "Orchestrator", "type": "assign", "task_id": "REG-002",
-         "message": "Assigned REG-002 to Human/Ops with reviewer Claude"},
-        {"ts": "2026-12-20T12:00:01Z", "agent": "Human/Ops", "type": "review_submission", "task_id": "REG-002",
-         "message": "Submitted PR #123 to Claude: Candidate ready", "submission": copy.deepcopy(submission)},
-        {"ts": "2026-12-20T12:00:02Z", "agent": "Claude", "type": "review_approved", "task_id": "REG-002",
-         "message": "Independent reviewer approved"},
-    ]
-    task["next"] = logs[-1]["message"] = approval_message
-    handoffs[-1]["message"] = approval_message or LEGACY_FINALIZE_DEFAULT_MESSAGE
-    if optional_pin_correction:
-        # Also captured from blob c9c77b642e54aacd472a88c4f03843123e0d5b2f:
-        # native product assign(pin) -> assign(pin=None) -> submit_review ->
-        # approve. Full pin-removal validator ran with empty isolated native
-        # runtime/queue and a fresh scratch Git checkout; only PR/source/CI
-        # probes were stubbed. Keep its exact serialized assignment and clocks.
-        task.update(summary_zh=None, phase="Unassigned", task_class="product", priority="P2",
-                    last_update="2026-12-20T12:00:03Z")
-        submission["verified_at"] = "2026-12-20T12:00:02Z"
-        logs[1].update(ts="2026-12-20T12:00:02Z", submission=copy.deepcopy(submission))
-        logs[2]["ts"] = "2026-12-20T12:00:03Z"
-        handoffs[0].update(created_at="2026-12-20T12:00:02Z", resolved_at="2026-12-20T12:00:03Z")
-        handoffs[1]["created_at"] = "2026-12-20T12:00:03Z"
-        logs.insert(1, {
-            "ts": "2026-12-20T12:00:01Z", "agent": "Orchestrator", "type": "assign", "task_id": "REG-002",
-            "message": "Assigned REG-002 to Human/Ops with reviewer Claude "
-                       "(cleared erroneous optional pin frozen_evidence_base_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)",
-            "previous_frozen_evidence_base_sha": "a" * 40, "frozen_evidence_base_sha": None,
-            "cleared_optional_pin": "frozen_evidence_base_sha",
-        })
-    if rerecord_roles:
-        # Same pinned writer's native command_assign(..., "Updated title only")
-        # after approval. It preserves both handoffs and all approval fields;
-        # a title/next string does not convey (or revoke) review authority.
-        task.update(title="Updated title only", next="Ownership updated", last_update="2026-12-20T12:00:03Z")
-        logs.append({"ts": "2026-12-20T12:00:03Z", "agent": "Orchestrator", "type": "assign", "task_id": "REG-002",
-                     "message": "Assigned REG-002 to Human/Ops with reviewer Claude"})
-    if restored_approval:
-        # Also captured from origin/dev f74424c9aba9 (same writer blob):
-        # assign -> submit_review -> independent approve -> owner progress OR
-        # start -> restore_approved -> native sync/normalize. The command and
-        # sync clocks are independent: sync may create the delivery a second
-        # later, without changing task.last_update or the restore event's ts.
-        # Restore is the owner's action, NOT a second reviewer signature.
-        assert not rerecord_roles and not optional_pin_correction
-        # f74424c9's commands capture event time before the settlement helper
-        # reads its own clock. An ordinary in_progress update settles nothing;
-        # repeated restores return distinct deliveries, even with equal words.
-        def clock(second: int) -> str:
-            return f"2026-12-20T12:00:{second:02d}Z"
-
-        version = 0
-        returned_second = 3
-        for cycle in range(restore_rounds):
-            second = returned_second if adjacent_rounds and cycle else 3 + cycle * 10
-            if same_second:
-                second = 3
-
-            progress = {"ts": clock(second), "agent": "Human/Ops", "type": "start" if restore_via_start else "progress",
-                        "task_id": "REG-002", "message": "Spurious downgrade"}
-            if not restore_via_start:
-                version += 1
-                progress.update(event_schema_version=1, event_id=f"progress-{version}", event_version=version)
-                task.update(task_event_version=version, last_task_event=copy.deepcopy(progress))
-            logs.append(progress)
-            handoffs[-1].update(status="done", resolved_at=clock(second + int(settlement_crosses_second)))
-            if extra_progress:
-                version += 1
-                ordinary = {"event_schema_version": 1, "event_id": f"progress-{version}", "event_version": version,
-                            "ts": clock(second + 2), "agent": "Human/Ops", "type": "progress",
-                            "task_id": "REG-002", "message": "Ordinary progress"}
-                logs.append(ordinary)
-                task.update(task_event_version=version, last_task_event=copy.deepcopy(ordinary))
-            restore_second = second if same_second or (adjacent_rounds and cycle) else second + (3 if extra_progress else 1)
-            returned_second = restore_second + int(delayed_restore_sync)
-            restored = {"ts": clock(restore_second), "agent": "Human/Ops", "type": "restore_approved",
-                        "task_id": "REG-002", "message": restore_message, "approved_head": sha}
-            task.update(next=restored["message"], last_update=restored["ts"],
-                        review_notes_zh=["Independent reviewer approved"])
-            handoffs.append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
-                             "message": restored["message"] or LEGACY_FINALIZE_DEFAULT_MESSAGE, "status": "pending",
-                             "created_at": clock(returned_second)})
-            logs.append(restored)
-    return {"agents": [], "tasks": [task], "handoffs": handoffs, "blockers": []}, logs
+    return {"agents": [], "tasks": [task], "handoffs": handoffs, "blockers": []}
 
 
 class ReviewApprovedWorkflowTests(unittest.TestCase):
@@ -2880,78 +2699,11 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                     self.assertEqual(by_to["Pi"], "pending")
                     self.assertEqual(by_to["Claude"], "done")
 
-    def test_native_retarget_unapproved_legacy_review_and_first_request_before_submission(self) -> None:
-        for initial in ("legacy_review", "legacy_request", "no_candidate"):
-            for independent in (False, True):
-                for missing_evidence in (False, True):
-                    with self.subTest(initial=initial, independent=independent, missing=missing_evidence), tempfile.TemporaryDirectory() as directory:
-                        board, logs = legacy_review_receipt("submit_review")
-                        board["agents"] = copy.deepcopy(self.state["agents"])
-                        task = board["tasks"][0]
-                        if initial in {"no_candidate", "legacy_request"}:
-                            task.pop("review_submission")
-                            task.update(status="in_progress" if initial == "no_candidate" else "review")
-                            board["handoffs"] = []
-                            logs = logs[:1]
-                            if initial == "legacy_request":
-                                # Pre-stamp native re_review output: no PR was
-                                # ever published; exact roles/event still matter.
-                                board["handoffs"] = [{"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
-                                                      "status": "pending", "message": "Request before publication",
-                                                      "created_at": "2026-12-20T12:00:01Z"}]
-                                if not missing_evidence:
-                                    logs.append({"task_id": "EVENT-1", "agent": "Antigravity", "type": "re_review",
-                                                 "ts": "2026-12-20T12:00:01Z", "message": "Request before publication"})
-                        elif missing_evidence:
-                            logs = logs[:1]
-                        log_file = Path(directory) / "ai-activity-log.jsonl"
-                        log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
-                        with (
-                            mock.patch.object(ai_status, "LOG_FILE", log_file),
-                            mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}),
-                            mock.patch.object(ai_status, "run_git_command", return_value="c" * 40 + "\trefs/heads/task/EVENT-1-new"),
-                            mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)),
-                        ):
-                            if initial == "no_candidate":
-                                ai_status.command_re_review(board, ["EVENT-1", "Review requested before publication"])
-                            elif initial == "legacy_review":
-                                ai_status.command_retarget_branch(board, ["EVENT-1", "task/EVENT-1-new", "Use replacement"])
-                            if independent:
-                                board["handoffs"].append({"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
-                                                          "status": "pending", "message": "Independent approval"})
-                            fresh = {**LEGACY_REVIEW_SUBMISSION, "remote_sha": "c" * 40, "source_head": "c" * 40,
-                                     "branch": task["branch"], "pr_number": 1954, "pr_url": "https://example.invalid/pr/1954"}
-                            with mock.patch.object(ai_status, "review_submission_for_task", return_value=fresh) as verify:
-                                if independent or (initial in {"legacy_review", "legacy_request"} and missing_evidence):
-                                    before = copy.deepcopy(board)
-                                    with self.assertRaises(SystemExit):
-                                        ai_status.command_submit_review(board, ["EVENT-1", "1954", "Published candidate"])
-                                    self.assertEqual(board, before)
-                                    verify.assert_not_called()
-                                else:
-                                    ai_status.command_submit_review(board, ["EVENT-1", "1954", "Published candidate"])
-                                    self.assertEqual(task["review_submission"]["remote_sha"], "c" * 40)
-                                    self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
-                                    if initial == "legacy_review":
-                                        self.assertEqual(board["handoffs"][0]["status"], ai_status.HANDOFF_SUPERSEDED)
-
     def test_human_owner_formal_finalize_handoff_merge_gate_and_done(self) -> None:
-        histories = [False, True, "rerecorded", "pin_corrected", "old_settled_duplicates",
-                     "supervisor_rotated", "writer_rotated", "interleaved_rotated", *(
-            dict(restored_approval=True, restore_via_start=start, delayed_restore_sync=delayed,
-                 settlement_crosses_second=crossed, extra_progress=extra, restore_rounds=rounds)
-            for start in (False, True) for delayed in (False, True) for crossed in (False, True)
-            for extra in (False, True) for rounds in (1, 2)
-        ), *(
-            dict(restored_approval=True, restore_via_start=start, delayed_restore_sync=delayed,
-                 adjacent_rounds=True, same_second=same, restore_rounds=rounds,
-                 approval_message=approved, restore_message=restored)
-            for start in (False, True) for delayed, same in ((False, False), (True, False), (False, True))
-            for rounds in ((2, 3) if delayed else (2,)) for approved in ("Independent reviewer approved", "")
-            for restored in ("Restore unchanged approved candidate", "")
-        ), dict(approval_message="")]
-        for legacy, independent in ((history, independent) for history in histories for independent in (False, True)):
-            with self.subTest(legacy=legacy, independent=independent), tempfile.TemporaryDirectory() as directory:
+        # "retitled": both seats recorded again. "restored": downgraded and restored.
+        for history, independent in ((history, independent) for history in ("direct", "retitled", "restored")
+                                     for independent in (False, True)):
+            with self.subTest(history=history, independent=independent), tempfile.TemporaryDirectory() as directory:
                 board = copy.deepcopy(self.state)
                 task = board["tasks"][0]
                 task.update(owner="Human/Ops", reviewer="Claude", branch="task/REG-002", pr_number=123,
@@ -2962,66 +2714,27 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 # Keep Codex's bound source range and real account independence.
                 board["handoffs"] = []
                 sha = task["review_submission"]["remote_sha"]
-                status_root = Path(directory) / "status"
-                runtime_root = Path(directory) / "runtime"
-                status_root.mkdir()
-                runtime_root.mkdir()
-                log_file = status_root / "ai-activity-log.jsonl"
-                if legacy:
-                    board, logs = legacy_finalize_receipt(**legacy) if isinstance(legacy, dict) else legacy_finalize_receipt(
-                        rerecord_roles=legacy == "rerecorded", optional_pin_correction=legacy == "pin_corrected",
-                        restored_approval=legacy in ("supervisor_rotated", "writer_rotated", "interleaved_rotated"))
-                    if legacy == "old_settled_duplicates":
-                        old = {"task_id": "REG-002", "from": "Claude", "to": "Human/Ops", "status": "done",
-                               "message": "Previously resolved operations", "created_at": "2026-12-19T12:00:00Z",
-                               "resolved_at": "2026-12-19T12:00:01Z"}
-                        board["handoffs"][0:0] = [old, copy.deepcopy(old)]
-                    board["agents"] = copy.deepcopy(self.state["agents"])
-                    task = board["tasks"][0]
-                    log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
-                    if legacy in ("supervisor_rotated", "writer_rotated", "interleaved_rotated"):
-                        log_file.write_text("")
-                        rotate_config = {"paths": {"activity_log": str(log_file), "activity_log_rotate_bytes": 1}}
-                        with (
-                            mock.patch.object(ai_status, "STATUS_ROOT", status_root),
-                            mock.patch.object(ai_status, "ROOT", runtime_root),
-                            mock.patch.object(ai_status, "LOG_FILE", log_file),
-                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
-                            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 2),
-                            mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
-                        ):
-                            for idx, entry in enumerate(logs):
-                                with log_file.open("a") as handle:
-                                    handle.write(json.dumps(entry) + "\n")
-                                if legacy == "writer_rotated" or (legacy == "interleaved_rotated" and idx % 2):
-                                    self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
-                                else:
-                                    ai_status.orchestrator_common._rotate_activity_log_if_needed(rotate_config, log_file)
-                                    log_file.touch()
-                        self.assertFalse(
-                            (runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).exists()
-                        )
+                log_file = Path(directory) / "ai-activity-log.jsonl"
                 with (
                     mock.patch.object(ai_status, "LOG_FILE", log_file),
                     mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
                     mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
                     mock.patch.dict(os.environ, {"AI_NAME": "Claude"}),
                 ):
-                    if not legacy:
-                        ai_status.command_approve(board, ["REG-002", "Independent reviewer approved"])
+                    ai_status.command_approve(board, ["REG-002", "Independent reviewer approved"])
+                    if history == "retitled":
+                        with mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}):
+                            ai_status.command_assign(board, ["REG-002", "Human/Ops", "Claude", "Retitled"])
+                        self.assertEqual(task["title"], "Retitled")
+                    elif history == "restored":
+                        task.setdefault("review_notes_zh", ["Independent reviewer approved"])
+                        with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}):
+                            ai_status.command_progress(board, ["REG-002", "Spurious downgrade"])
+                            self.assertEqual(task["status"], "in_progress")
+                            ai_status.command_restore_approved(board, ["REG-002", "Restore unchanged candidate"])
+                            ai_status.normalize_handoffs(board)
                     formal = board["handoffs"][-1]
                     self.assertEqual(formal["to"], "Human/Ops")
-                    if legacy == "rerecorded":
-                        self.assertEqual(task["title"], "Updated title only")
-                        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
-                        before_handoffs = copy.deepcopy(board["handoffs"])
-                        # The current writer must compose with the old writer's
-                        # role-preserving assignment too, without a new grant.
-                        with mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}), \
-                             mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T12:00:04Z"):
-                            ai_status.command_assign(board, ["REG-002", "Human/Ops", "Claude", "Retitled again"])
-                        self.assertEqual(board["handoffs"], before_handoffs)
-                        self.assertEqual(task["title"], "Retitled again")
                     for _ in range(3):
                         ai_status.normalize_handoffs(board)
                         self.assertEqual([h for h in board["handoffs"] if h["status"] == "pending"], [formal])
@@ -3030,11 +2743,15 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         self.assertEqual(ai_status.task_review_status_payload(task, "review_approved", state=board)["state"], "success")
                     for field in ("remote_sha", "pr_number", "branch", "base_branch", "submitted_by", "source_authors"):
                         altered = copy.deepcopy(board)
-                        if legacy:
-                            altered["tasks"][0]["review_submission"][field] = "unrelated"
-                        else:
-                            altered["handoffs"][-1]["review_candidate"][field] = "unrelated"
+                        altered["handoffs"][-1]["review_candidate"][field] = "unrelated"
                         self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(altered["tasks"][0], state=altered))
+                    # A delivery that does not name its candidate is not recognised by
+                    # its wording: it stays a Human/Ops wait until settled by hand.
+                    unstamped = copy.deepcopy(board)
+                    for key in ("handoff_kind", "review_candidate"):
+                        unstamped["handoffs"][-1].pop(key)
+                    self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(
+                        unstamped["tasks"][0], state=unstamped))
                     if not independent:
                         rereview = copy.deepcopy(board)
                         with mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}), mock.patch.object(ai_status, "append_log"):
@@ -3098,900 +2815,53 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             self.assertEqual(formal["status"], "done")
 
     def test_submit_new_candidate_settles_only_proven_old_finalize_delivery(self) -> None:
-        for legacy in (False, True):
-            for fault in (None, "independent_handoff", "independent_gate", "missing_evidence", "unverified_candidate"):
-                with self.subTest(legacy=legacy, fault=fault), tempfile.TemporaryDirectory() as directory:
-                    board, logs = legacy_finalize_receipt()
-                    board["agents"] = copy.deepcopy(self.state["agents"])
-                    task, formal = board["tasks"][0], board["handoffs"][-1]
-                    old_sha = task["approved_head"]
-                    if not legacy:
-                        formal.update(handoff_kind="review_finalize", review_candidate={
-                            key: task["review_submission"].get(key)
-                            for key in ai_status._LEGACY_REVIEW_SUBMISSION_MATCH_FIELDS
-                        })
-                    if fault == "independent_handoff":
-                        board["handoffs"].append({"task_id": task["id"], "from": "Claude", "to": "Human/Ops",
-                                                  "status": "pending", "message": "Separate operations approval"})
-                    elif fault == "independent_gate":
-                        task["production_gate"] = "pending"
-                    elif fault == "missing_evidence":
-                        if legacy:
-                            logs.pop()
-                        else:
-                            formal["review_candidate"]["remote_sha"] = "c" * 40
-                    log_path = Path(directory) / "activity.jsonl"
-                    log_path.write_text("".join(json.dumps(e) + "\n" for e in logs))
-                    fresh = {**task["review_submission"], "remote_sha": "b" * 40, "source_head": "b" * 40,
-                             "verified_at": "2026-12-20T12:00:03Z"}
-                    with (
-                        mock.patch.object(ai_status, "LOG_FILE", log_path),
-                        mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T12:00:03Z"),
-                        mock.patch.object(ai_status, "review_submission_for_task", return_value=fresh) as verify,
-                        mock.patch.object(ai_status, "resolve_task_sha", return_value="b" * 40),
-                        mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
-                        mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                    ):
-                        if fault == "unverified_candidate":
-                            verify.side_effect = SystemExit("remote candidate not verified")
-                        if fault:
-                            before = copy.deepcopy(board)
-                            with self.assertRaises(SystemExit):
-                                ai_status.command_submit_review(board, [task["id"], "123", "Candidate B"])
-                            self.assertEqual(board, before)
-                            continue
-                        ai_status.command_submit_review(board, [task["id"], "123", "Candidate B"])
-                        self.assertEqual(formal["status"], "done")
-                        self.assertEqual(formal["resolved_at"], "2026-12-20T12:00:03Z")
-                        self.assertEqual(task["review_submission"]["remote_sha"], "b" * 40)
-                        self.assertEqual(task["last_approved_head"], old_sha)
-                        self.assertNotIn("approved_head", task)
-                        self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
-                        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
-                        with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}):
-                            ai_status.command_re_review(board, [task["id"], "Review candidate B"])
-                            ai_status.command_approve(board, [task["id"], "Candidate B independently approved"])
-                        self.assertEqual(task["approved_head"], "b" * 40)
-                        self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
-
-    def test_legacy_finalize_evidence_and_independent_obligations_fail_closed(self) -> None:
-        cases = (
-            "missing_assign", "missing_submission", "missing_approval", "duplicate_approval", "duplicate_handoff",
-            "wrong_approver", "wrong_roles", "wrong_message", "wrong_time", "partial_stamp", "partial_candidate",
-            "event_bound", "source_mismatch", "same_account", "later_re_review", "later_approval", "retargeted",
-            "independent_handoff", "independent_blocker", "explicit_wait", "owner_changed_back", "reviewer_changed_back",
-            "malformed_assign", "incomplete_assign", "later_submission", "branch_changed_back",
-            "pin_missing_marker", "pin_missing_previous", "pin_mismatched_previous", "pin_missing_null",
-            "pin_not_cleared", "pin_mismatched_suffix", "pin_wrong_roles",
-        )
-        for case in cases:
-            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
-                board, logs = legacy_finalize_receipt(optional_pin_correction=case.startswith("pin_"))
+        for fault in (None, "independent_handoff", "independent_gate", "other_candidate", "unstamped", "unverified_candidate"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                board = approved_finalize_record()
                 board["agents"] = copy.deepcopy(self.state["agents"])
                 task, formal = board["tasks"][0], board["handoffs"][-1]
-                if case.startswith("pin_"):
-                    correction = logs[1]
-                    if case == "pin_missing_marker":
-                        correction.pop("cleared_optional_pin")
-                    elif case == "pin_missing_previous":
-                        correction.pop("previous_frozen_evidence_base_sha")
-                    elif case == "pin_mismatched_previous":
-                        correction["previous_frozen_evidence_base_sha"] = "b" * 40
-                    elif case == "pin_missing_null":
-                        correction.pop("frozen_evidence_base_sha")
-                    elif case == "pin_not_cleared":
-                        correction["frozen_evidence_base_sha"] = "a" * 40
-                    elif case == "pin_mismatched_suffix":
-                        correction["message"] += " extra"
-                    else:
-                        correction["message"] = correction["message"].replace("reviewer Claude", "reviewer Gemini")
-                elif case.startswith("missing_"):
-                    logs.pop({"missing_assign": 0, "missing_submission": 1, "missing_approval": 2}[case])
-                elif case == "duplicate_approval":
-                    logs.append(copy.deepcopy(logs[-1]))
-                elif case == "duplicate_handoff":
-                    board["handoffs"].append(copy.deepcopy(formal))
-                elif case == "wrong_approver":
-                    logs[-1]["agent"] = "Codex"
-                elif case == "wrong_roles":
-                    logs[0]["message"] = "Assigned REG-002 to Human/Ops with reviewer Codex"
-                elif case == "wrong_message":
-                    formal["message"] = "Another operation"
-                elif case == "wrong_time":
-                    formal["created_at"] = "2026-12-20T12:00:03Z"
-                elif case == "partial_stamp":
-                    formal["handoff_kind"] = "review_finalize"
-                elif case == "partial_candidate":
-                    formal["review_candidate"] = copy.deepcopy(task["review_submission"])
-                elif case == "event_bound":
-                    formal.update(event_id="separate-event", event_version=1)
-                elif case == "source_mismatch":
-                    logs[1]["submission"]["source_base"] = "c" * 40
-                elif case == "same_account":
-                    task["review_submission"]["source_authors"] = ["Claude2"]
-                    logs[1]["submission"]["source_authors"] = ["Claude2"]
-                elif case in {"later_re_review", "later_approval"}:
-                    logs.append({"task_id": "REG-002", "ts": "2026-12-20T12:00:03Z", "agent": "Claude",
-                                 "type": "re_review" if case == "later_re_review" else "review_approved", "message": "New delivery"})
-                elif case in {"owner_changed_back", "reviewer_changed_back", "malformed_assign", "incomplete_assign"}:
-                    changed = {
-                        "owner_changed_back": "Assigned REG-002 to Codex with reviewer Claude",
-                        "reviewer_changed_back": "Assigned REG-002 to Human/Ops with reviewer Gemini",
-                        "malformed_assign": "Assigned REG-002 to Human/Ops with reviewer Claude extra",
-                        "incomplete_assign": "Assigned REG-002 to Human/Ops",
-                    }[case]
-                    logs.extend([
-                        {"task_id": "REG-002", "ts": "2026-12-20T12:00:03Z", "agent": "Orchestrator",
-                         "type": "assign", "message": changed},
-                        {**logs[0], "ts": "2026-12-20T12:00:04Z"},
-                    ])
-                elif case == "later_submission":
-                    logs.append({**copy.deepcopy(logs[1]), "ts": "2026-12-20T12:00:03Z"})
-                elif case == "branch_changed_back":
-                    logs.extend([
-                        {"task_id": "REG-002", "ts": f"2026-12-20T12:00:0{n}Z", "agent": "Human/Ops",
-                         "type": "branch_retargeted", "branch": branch, "message": "Retarget candidate"}
-                        for n, branch in ((3, "task/REG-002-new"), (4, "task/REG-002"))
-                    ])
-                elif case == "retargeted":
-                    task["branch"] = "task/REG-002-new"
-                elif case == "independent_handoff":
-                    board["handoffs"].append({"task_id": "REG-002", "from": "Claude", "to": "Human/Ops",
-                                              "status": "pending", "message": "Separate approval"})
-                elif case == "independent_blocker":
-                    board["blockers"].append({"task_id": "REG-002", "owner": "Human/Ops", "waiting_for": "Human/Ops", "status": "open"})
-                else:
-                    task["waiting_for"] = "Human/Ops"
-                log_file = Path(directory) / "ai-activity-log.jsonl"
-                log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
-                with (
-                    mock.patch.object(ai_status, "LOG_FILE", log_file),
-                    mock.patch.object(ai_status, "resolve_task_sha", return_value=task["approved_head"]),
-                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"),
-                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
-                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                ):
-                    before = copy.deepcopy(board)
-                    self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
-                    self.assertEqual(ai_status.task_review_status_payload(task, "review_approved", state=board)["state"], "pending")
-                    with self.assertRaises(SystemExit):
-                        ai_status.command_re_review(board, ["REG-002", "Must not clear obligations"])
-                    with self.assertRaises(SystemExit):
-                        ai_status.command_done(board, ["REG-002", "Must not finalize"])
-                    collect.assert_not_called()
-                    self.assertEqual(board, before)
-
-    def test_legacy_restored_finalize_requires_original_independent_signature(self) -> None:
-        cases = (
-            "valid", "same_roles", "missing_approval", "missing_submission", "missing_signer",
-            "wrong_signer", "wrong_approver", "duplicate_approval", "duplicate_restore", "duplicate_handoff",
-            "ambiguous_approval", "ambiguous_restore",
-            "restore_actor_is_reviewer", "restore_actor_is_author", "restore_sha", "restore_message", "restore_time",
-            "same_source", "self_review", "owner_changed_back", "reviewer_changed_back", "branch_changed_back",
-            "later_submission", "source_drift", "candidate_drift", "independent_handoff", "independent_blocker",
-            "explicit_wait", "missing_downgrade", "wrong_downgrade_actor", "missing_settled_delivery",
-            "unsettled_delivery", "wrong_settlement", "wrong_prior_message", "wrong_prior_sender",
-            "wrong_prior_time", "ambiguous_return_time", "duplicate_restore_later", "long_sync_delay",
-        )
-        for case, via_start, delayed in ((case, via_start, delayed) for case in cases
-                                         for via_start in (False, True) for delayed in (False, True)):
-            with self.subTest(case=case, via_start=via_start, delayed=delayed), tempfile.TemporaryDirectory() as directory:
-                board, logs = legacy_finalize_receipt(restored_approval=True, restore_via_start=via_start,
-                                                       delayed_restore_sync=delayed)
-                board["agents"] = copy.deepcopy(self.state["agents"])
-                task, formal = board["tasks"][0], board["handoffs"][-1]
-                if case == "missing_downgrade":
-                    logs.pop(-2)
-                elif case == "wrong_downgrade_actor":
-                    logs[-2]["agent"] = "Codex"
-                elif case == "missing_settled_delivery":
-                    board["handoffs"].pop(-2)
-                elif case == "unsettled_delivery":
-                    board["handoffs"][-2]["status"] = "pending"
-                elif case == "wrong_settlement":
-                    # Settlement belongs between downgrade and restore, not
-                    # necessarily in the downgrade event's second.
-                    board["handoffs"][-2]["resolved_at"] = "2026-12-20T12:00:06Z"
-                elif case == "wrong_prior_message":
-                    board["handoffs"][-2]["message"] = "Other operations approval"
-                elif case == "wrong_prior_sender":
-                    board["handoffs"][-2]["from"] = "Codex"
-                elif case == "wrong_prior_time":
-                    board["handoffs"][-2]["created_at"] = "2026-12-20T12:00:03Z"
-                elif case == "ambiguous_return_time":
-                    board["handoffs"].append({**formal, "created_at": "2026-12-20T12:00:06Z"})
-                elif case == "duplicate_restore_later":
-                    logs.append({**logs[-1], "ts": "2026-12-20T12:00:05Z"})
-                elif case == "long_sync_delay":
-                    # There is no elapsed-time window: the unique native
-                    # transaction receipts, not temporal proximity, bind it.
-                    formal["created_at"] = "2026-12-21T12:00:00Z"
-                elif case.startswith("missing_"):
-                    if case == "missing_signer":
-                        task.pop("last_approved_by")
-                    else:
-                        logs.pop(2 if case == "missing_approval" else 1)
-                elif case == "same_roles":
-                    logs.insert(3, {**logs[0], "ts": "2026-12-20T12:00:03Z"})
-                    logs.append({**logs[0], "ts": "2026-12-20T12:00:05Z"})
-                elif case in {"wrong_signer", "wrong_approver"}:
-                    if case == "wrong_signer":
-                        task["last_approved_by"] = "Codex"
-                    else:
-                        logs[2]["agent"] = "Human/Ops"
-                elif case in {"duplicate_approval", "ambiguous_approval"}:
-                    extra = copy.deepcopy(logs[2])
-                    if case == "ambiguous_approval":
-                        extra["agent"] = "Codex"
-                    logs.insert(2, extra)
-                elif case == "ambiguous_restore":
-                    logs.insert(-1, {**logs[-1], "agent": "Claude"})
-                elif case == "duplicate_restore":
-                    logs.append(copy.deepcopy(logs[-1]))
-                elif case == "duplicate_handoff":
-                    board["handoffs"].append(copy.deepcopy(formal))
-                elif case.startswith("restore_actor"):
-                    logs[-1]["agent"] = "Claude" if case.endswith("reviewer") else "Codex"
-                elif case == "restore_sha":
-                    logs[-1]["approved_head"] = "a" * 40
-                elif case == "restore_message":
-                    logs[-1]["message"] = "Unrelated operation"
-                elif case == "restore_time":
-                    logs[-1]["ts"] = "2026-12-20T12:00:06Z"
-                elif case == "same_source":
-                    task["review_submission"]["source_authors"] = ["Claude2"]
-                    logs[1]["submission"]["source_authors"] = ["Claude2"]
-                elif case == "self_review":
-                    task["reviewer"] = task["last_approved_by"] = formal["from"] = "Human/Ops"
-                    logs[0]["message"] = "Assigned REG-002 to Human/Ops with reviewer Human/Ops"
-                    logs[1]["message"] = "Submitted PR #123 to Human/Ops: Candidate ready"
-                    logs[2]["agent"] = "Human/Ops"
-                elif case in {"owner_changed_back", "reviewer_changed_back", "branch_changed_back"}:
-                    if case == "branch_changed_back":
-                        events = [{"type": "branch_retargeted", "branch": branch} for branch in ("task/other", task["branch"])]
-                    else:
-                        changed = "Assigned REG-002 to Codex with reviewer Claude" if case.startswith("owner") else "Assigned REG-002 to Human/Ops with reviewer Gemini"
-                        events = [{"type": "assign", "message": changed}, {"type": "assign", "message": logs[0]["message"]}]
-                    logs[3:3] = [{"task_id": task["id"], "ts": "2026-12-20T12:00:03Z", "agent": "Orchestrator", **e} for e in events]
-                elif case == "later_submission":
-                    logs.insert(3, {**copy.deepcopy(logs[1]), "ts": "2026-12-20T12:00:03Z"})
-                elif case == "source_drift":
-                    logs[1]["submission"]["source_base"] = "c" * 40
-                elif case == "candidate_drift":
-                    task["approved_head"] = task["last_approved_head"] = "c" * 40
-                elif case == "independent_handoff":
+                old_sha = task["approved_head"]
+                if fault == "independent_handoff":
                     board["handoffs"].append({"task_id": task["id"], "from": "Claude", "to": "Human/Ops",
                                               "status": "pending", "message": "Separate operations approval"})
-                elif case == "independent_blocker":
-                    board["blockers"].append({"task_id": task["id"], "owner": "Human/Ops", "waiting_for": "Claude", "status": "open"})
-                elif case == "explicit_wait":
-                    task["waiting_for"] = "Human/Ops"
-                log_file = Path(directory) / "activity.jsonl"
-                log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                elif fault == "independent_gate":
+                    task["production_gate"] = "pending"
+                elif fault == "other_candidate":
+                    formal["review_candidate"]["remote_sha"] = "c" * 40
+                elif fault == "unstamped":
+                    formal.pop("handoff_kind")
+                log_path = Path(directory) / "activity.jsonl"
+                fresh = {**task["review_submission"], "remote_sha": "b" * 40, "source_head": "b" * 40,
+                         "verified_at": "2026-12-20T12:00:03Z"}
                 with (
-                    mock.patch.object(ai_status, "LOG_FILE", log_file),
-                    mock.patch.object(ai_status, "resolve_task_sha", return_value=task["approved_head"]),
-                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"),
+                    mock.patch.object(ai_status, "LOG_FILE", log_path),
+                    mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T12:00:03Z"),
+                    mock.patch.object(ai_status, "review_submission_for_task", return_value=fresh) as verify,
+                    mock.patch.object(ai_status, "resolve_task_sha", return_value="b" * 40),
+                    mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
                     mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
-                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
                 ):
-                    valid = case in {"valid", "same_roles", "long_sync_delay"}
-                    before = copy.deepcopy(board)
-                    for _ in range(3):
-                        ai_status.normalize_handoffs(board)
-                        self.assertEqual(bool(ai_status.task_review_gate_obligation_hold_reason(task, state=board)), not valid)
-                        self.assertEqual(ai_status.task_review_status_payload(task, "review_approved", state=board)["state"],
-                                         "success" if valid else "pending")
-                    self.assertEqual(board, before)
-                    if not valid:
+                    if fault == "unverified_candidate":
+                        verify.side_effect = SystemExit("remote candidate not verified")
+                    if fault:
+                        before = copy.deepcopy(board)
                         with self.assertRaises(SystemExit):
-                            ai_status.command_re_review(board, [task["id"], "Must preserve obligations"])
-                        with self.assertRaises(SystemExit):
-                            ai_status.command_done(board, [task["id"], "Must not finalize"])
-                        collect.assert_not_called()
+                            ai_status.command_submit_review(board, [task["id"], "123", "Candidate B"])
                         self.assertEqual(board, before)
-
-    def test_legacy_restore_cycles_cannot_borrow_other_transaction_receipts(self) -> None:
-        cases = ("missing_first_return", "missing_last_return", "cross_cycle_return", "late_first_settlement",
-                 "early_second_settlement", "missing_first_downgrade", "missing_second_downgrade",
-                 "duplicate_first_return", "wrong_first_sha", "wrong_second_actor")
-        for case in cases:
-            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
-                board, logs = legacy_finalize_receipt(restored_approval=True, settlement_crosses_second=True,
-                                                     extra_progress=True, restore_rounds=2, delayed_restore_sync=True)
-                task = board["tasks"][0]
-                if case == "missing_first_return":
-                    board["handoffs"].pop(2)
-                elif case == "missing_last_return":
-                    board["handoffs"].pop()
-                    # An unrelated pending human obligation cannot be replaced
-                    # by borrowing the already settled first restore receipt.
-                    board["handoffs"].append({"task_id": task["id"], "from": "Claude", "to": "Human/Ops",
-                                              "status": "pending", "message": "Separate operations decision"})
-                elif case == "cross_cycle_return":
-                    board["handoffs"][2]["created_at"] = board["handoffs"][3]["created_at"]
-                elif case == "late_first_settlement":
-                    board["handoffs"][1]["resolved_at"] = "2026-12-20T12:00:14Z"
-                elif case == "early_second_settlement":
-                    board["handoffs"][2]["resolved_at"] = "2026-12-20T12:00:12Z"
-                elif case in {"missing_first_downgrade", "missing_second_downgrade"}:
-                    logs.pop(3 if case == "missing_first_downgrade" else 6)
-                elif case == "duplicate_first_return":
-                    board["handoffs"].append(copy.deepcopy(board["handoffs"][2]))
-                elif case == "wrong_first_sha":
-                    logs[5]["approved_head"] = "c" * 40
-                else:
-                    logs[-1]["agent"] = "Claude"
-                log_file = Path(directory) / "activity.jsonl"
-                log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
-                with (
-                    mock.patch.object(ai_status, "LOG_FILE", log_file),
-                    mock.patch.object(ai_status, "resolve_task_sha", return_value=task["approved_head"]),
-                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
-                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                ):
-                    before = copy.deepcopy(board)
-                    self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
-                    with self.assertRaises(SystemExit):
-                        ai_status.command_re_review(board, [task["id"], "Do not reuse a prior round"])
-                    with self.assertRaises(SystemExit):
-                        ai_status.command_done(board, [task["id"], "Do not bypass evidence"])
-                    self.assertEqual(board, before)
-                    collect.assert_not_called()
-
-    def test_legacy_adjacent_restores_require_unique_complete_receipts(self) -> None:
-        cases = ("missing_first_return", "missing_last_return", "missing_first_downgrade", "missing_approval",
-                 "duplicate_settled", "duplicate_pending", "reversed_returns", "wrong_signer",
-                 "independent_default_message", "indistinguishable_completed_rounds")
-        for case, via_start, delayed, empty in itertools.product(cases, (False, True), (False, True), (False, True)):
-            with self.subTest(case=case, start=via_start, delayed=delayed, empty=empty), tempfile.TemporaryDirectory() as directory:
-                board, logs = legacy_finalize_receipt(
-                    restored_approval=True, restore_via_start=via_start, adjacent_rounds=True,
-                    delayed_restore_sync=delayed if case != "indistinguishable_completed_rounds" else False,
-                    restore_rounds=3 if case == "indistinguishable_completed_rounds" else 2,
-                    approval_message="" if empty else "Independent reviewer approved",
-                    restore_message="" if empty else "Restore unchanged approved candidate")
-                task = board["tasks"][0]
-                if case == "missing_first_return":
-                    board["handoffs"].pop(2)
-                elif case == "missing_last_return":
-                    board["handoffs"].pop()
-                    board["handoffs"].append({"task_id": task["id"], "from": "Claude", "to": "Human/Ops",
-                                              "status": "pending", "message": LEGACY_FINALIZE_DEFAULT_MESSAGE})
-                elif case == "missing_first_downgrade":
-                    logs.pop(3)
-                elif case == "missing_approval":
-                    logs.pop(2)
-                elif case == "duplicate_settled":
-                    board["handoffs"].append(copy.deepcopy(board["handoffs"][2]))
-                elif case == "duplicate_pending":
-                    board["handoffs"].append(copy.deepcopy(board["handoffs"][-1]))
-                elif case == "reversed_returns":
-                    board["handoffs"][2:4] = reversed(board["handoffs"][2:4])
-                elif case == "wrong_signer":
-                    logs[2]["agent"] = "Human/Ops"
-                elif case == "independent_default_message":
-                    board["handoffs"].append({"task_id": task["id"], "from": "Claude", "to": "Human/Ops",
-                                              "status": "pending", "message": LEGACY_FINALIZE_DEFAULT_MESSAGE,
-                                              "created_at": "2026-12-20T12:00:08Z"})
-                log_file = Path(directory) / "activity.jsonl"
-                log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
-                with (
-                    mock.patch.object(ai_status, "LOG_FILE", log_file),
-                    mock.patch.object(ai_status, "resolve_task_sha", return_value=task["approved_head"]),
-                    mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"),
-                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
-                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                ):
-                    before = copy.deepcopy(board)
-                    for _ in range(3):
-                        ai_status.normalize_handoffs(board)
-                        self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
-                        self.assertEqual(ai_status.task_review_status_payload(task, "review_approved", state=board)["state"], "pending")
-                    with self.assertRaises(SystemExit):
-                        ai_status.command_re_review(board, [task["id"], "Keep independent obligations"])
-                    with self.assertRaises(SystemExit):
-                        ai_status.command_done(board, [task["id"], "Do not finalize incomplete evidence"])
-                    collect.assert_not_called()
-                    self.assertEqual(board, before)
-
-    def test_legacy_finalize_provenance_survives_native_log_rotation(self) -> None:
-        for split_root in (False, True):
-            for keep_lines in (0, 1, 2):
-                for rotations in (("writer",), ("supervisor",), ("writer", "supervisor"), ("supervisor", "writer")):
-                    with (
-                        self.subTest(split_root=split_root, keep_lines=keep_lines, rotations=rotations),
-                        tempfile.TemporaryDirectory() as directory,
-                    ):
-                        board, logs = legacy_finalize_receipt(restored_approval=True)
-                        base = Path(directory)
-                        if split_root:
-                            status_root = base / "status"
-                            runtime_root = base / "runtime"
-                            status_root.mkdir()
-                            runtime_root.mkdir()
-                        else:
-                            status_root = runtime_root = base / "root"
-                            status_root.mkdir()
-                        (status_root / ".orchestrator").mkdir(parents=True)
-                        (status_root / ".orchestrator" / "config.json").write_text(
-                            json.dumps({"paths": {"activity_log": "ai-activity-log.jsonl"}}),
-                            encoding="utf-8",
-                        )
-                        log_file = status_root / "ai-activity-log.jsonl"
-                        log_file.write_text("")
-                        env_patch = {
-                            k: v for k, v in os.environ.items()
-                            if k not in {
-                                ai_status.orchestrator_common.CONFIG_PATH_ENV_VAR,
-                                ai_status.orchestrator_common.LEGACY_CONFIG_PATH_ENV_VAR,
-                            }
-                        }
-                        with (
-                            mock.patch.object(ai_status, "STATUS_ROOT", status_root),
-                            mock.patch.object(ai_status, "ROOT", runtime_root),
-                            mock.patch.object(ai_status, "LOG_FILE", log_file),
-                            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
-                            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep_lines),
-                            mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
-                            mock.patch.object(ai_status.orchestrator_common, "ACTIVITY_LOG_ROTATE_BYTES_DEFAULT", 1),
-                            mock.patch.object(ai_status, "resolve_task_sha", return_value=board["tasks"][0]["approved_head"]),
-                        ):
-                            with mock.patch.dict(os.environ, env_patch, clear=True):
-                                config = ai_status.orchestrator_common.load_config_for_status_root(status_root)
-                            self.assertEqual(Path(config["paths"]["activity_log"]), log_file)
-                            # Each rotator acts on the real active file; writer
-                            # snapshots retain a tail, Supervisor snapshots do not.
-                            for idx, entry in enumerate(logs):
-                                with log_file.open("a") as handle:
-                                    handle.write(json.dumps(entry) + "\n")
-                                if rotations[idx % len(rotations)] == "writer":
-                                    self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
-                                else:
-                                    ai_status.orchestrator_common._rotate_activity_log_if_needed(config, log_file)
-                                    log_file.touch()
-                            if split_root:
-                                self.assertFalse(
-                                    (runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).exists()
-                                )
-                            if "supervisor" in rotations:
-                                canonical_archives = list(
-                                    (status_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob(
-                                        "ai-activity-log-*.jsonl.gz"
-                                    )
-                                )
-                                self.assertTrue(canonical_archives)
-                            self.assertEqual(ai_status.load_logs(include_archives=True), logs)
-                            self.assertIsNone(
-                                ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board)
-                            )
-                            with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
-                                self.assertEqual(
-                                    ai_status.task_review_status_payload(
-                                        board["tasks"][0], "review_approved", state=board
-                                    )["state"],
-                                    "success",
-                                )
-                            with (
-                                mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                                mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value={
-                                    "verified_head": board["tasks"][0]["approved_head"],
-                                    "pull_request": {"head_sha": board["tasks"][0]["approved_head"], "merge_commit": "d" * 40},
-                                }),
-                                mock.patch.object(ai_status, "archive_terminal_task_from_state"),
-                                mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                                mock.patch.object(ai_status, "append_log"),
-                            ):
-                                ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
-                            independent = copy.deepcopy(board)
-                            independent["handoffs"].append({
-                                "task_id": "REG-002", "from": "Codex", "to": "Human/Ops",
-                                "status": "pending", "message": "Independent obligation",
-                            })
-                            self.assertIsNotNone(
-                                ai_status.task_review_gate_obligation_hold_reason(
-                                    independent["tasks"][0], state=independent
-                                )
-                            )
-                            with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
-                                self.assertEqual(
-                                    ai_status.task_review_status_payload(
-                                        independent["tasks"][0], "review_approved", state=independent
-                                    )["state"],
-                                    "pending",
-                                )
-                            with (
-                                mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                                mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
-                                mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                                self.assertRaises(SystemExit),
-                            ):
-                                ai_status.command_done(independent, ["REG-002", "Reject independent obligation"])
-                            collect.assert_not_called()
-
-    def test_split_root_rotation_preserves_existing_archives_and_isolates_runtime_root(self) -> None:
-        import gzip as _gz
-
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            status_root = base / "status"
-            runtime_root = base / "runtime"
-            (status_root / ".orchestrator").mkdir(parents=True)
-            runtime_root.mkdir(parents=True)
-            (status_root / ".orchestrator" / "config.json").write_text(
-                json.dumps({"paths": {"activity_log": "ai-activity-log.jsonl"}}),
-                encoding="utf-8",
-            )
-            board, logs = legacy_finalize_receipt(restored_approval=True)
-            canonical_archive_dir = status_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
-            canonical_archive_dir.mkdir(parents=True, exist_ok=True)
-            existing_archive = canonical_archive_dir / "ai-activity-log-20261219T000000Z.jsonl.gz"
-            with _gz.open(existing_archive, "wt", encoding="utf-8") as handle:
-                handle.write(json.dumps(logs[0]) + "\n")
-            os.utime(existing_archive, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
-            existing_archive_bytes = existing_archive.read_bytes()
-
-            # Seed an unrelated/forged archive inside the code checkout ROOT to
-            # verify split-root reading never trusts archives from runtime_root.
-            runtime_archive_dir = runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
-            runtime_archive_dir.mkdir(parents=True, exist_ok=True)
-            runtime_archive = runtime_archive_dir / "ai-activity-log-20261219T010000Z.jsonl.gz"
-            with _gz.open(runtime_archive, "wt", encoding="utf-8") as handle:
-                for entry in logs:
-                    handle.write(json.dumps(entry) + "\n")
-            runtime_archive_bytes = runtime_archive.read_bytes()
-
-            log_file = status_root / "ai-activity-log.jsonl"
-            log_file.write_text(json.dumps(logs[1]) + "\n", encoding="utf-8")
-            env_patch = {
-                k: v for k, v in os.environ.items()
-                if k not in {
-                    ai_status.orchestrator_common.CONFIG_PATH_ENV_VAR,
-                    ai_status.orchestrator_common.LEGACY_CONFIG_PATH_ENV_VAR,
-                }
-            }
-            with (
-                mock.patch.object(ai_status, "STATUS_ROOT", status_root),
-                mock.patch.object(ai_status, "ROOT", runtime_root),
-                mock.patch.object(ai_status, "LOG_FILE", log_file),
-                mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
-                mock.patch.object(ai_status.orchestrator_common, "ACTIVITY_LOG_ROTATE_BYTES_DEFAULT", 1),
-                mock.patch.object(ai_status, "resolve_task_sha", return_value=board["tasks"][0]["approved_head"]),
-            ):
-                with mock.patch.dict(os.environ, env_patch, clear=True):
-                    config = ai_status.orchestrator_common.load_config_for_status_root(status_root)
-                for entry in logs[2:]:
-                    ai_status.orchestrator_common.write_activity_log(config, entry)
-
-                self.assertEqual(existing_archive.read_bytes(), existing_archive_bytes)
-                self.assertEqual(list(runtime_archive_dir.iterdir()), [runtime_archive])
-                self.assertEqual(runtime_archive.read_bytes(), runtime_archive_bytes)
-                self.assertGreaterEqual(len(list(canonical_archive_dir.glob("ai-activity-log-*.jsonl.gz"))), 2)
-
-                self.assertEqual(ai_status.load_logs(include_archives=True), logs)
-                self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board))
-                with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
-                    self.assertEqual(
-                        ai_status.task_review_status_payload(board["tasks"][0], "review_approved", state=board)["state"],
-                        "success",
-                    )
-                with (
-                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                    mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value={
-                        "verified_head": board["tasks"][0]["approved_head"],
-                        "pull_request": {"head_sha": board["tasks"][0]["approved_head"], "merge_commit": "d" * 40},
-                    }),
-                    mock.patch.object(ai_status, "archive_terminal_task_from_state"),
-                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                    mock.patch.object(ai_status, "append_log"),
-                ):
-                    ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
-
-                independent = copy.deepcopy(board)
-                independent["handoffs"].append({
-                    "task_id": "REG-002", "from": "Codex", "to": "Human/Ops",
-                    "status": "pending", "message": "Independent obligation",
-                })
-                self.assertIsNotNone(
-                    ai_status.task_review_gate_obligation_hold_reason(independent["tasks"][0], state=independent)
-                )
-                with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
-                    self.assertEqual(
-                        ai_status.task_review_status_payload(
-                            independent["tasks"][0], "review_approved", state=independent
-                        )["state"],
-                        "pending",
-                    )
-                with (
-                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
-                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                ):
-                    with self.assertRaises(SystemExit):
-                        ai_status.command_re_review(copy.deepcopy(independent), ["REG-002", "Keep obligation"])
-                    with self.assertRaises(SystemExit):
-                        ai_status.command_done(copy.deepcopy(independent), ["REG-002", "Keep obligation"])
-                    collect.assert_not_called()
-
-            # A status_root without canonical provenance must not gain authority
-            # from an archive sitting in the shared code checkout ROOT.
-            isolated_status = base / "isolated_status"
-            isolated_status.mkdir()
-            isolated_log = isolated_status / "ai-activity-log.jsonl"
-            isolated_log.write_text("", encoding="utf-8")
-            with (
-                mock.patch.object(ai_status, "STATUS_ROOT", isolated_status),
-                mock.patch.object(ai_status, "ROOT", runtime_root),
-                mock.patch.object(ai_status, "LOG_FILE", isolated_log),
-                mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
-                mock.patch.object(ai_status, "resolve_task_sha", return_value=board["tasks"][0]["approved_head"]),
-            ):
-                self.assertEqual(ai_status.load_logs(include_archives=True), [])
-                self.assertIsNotNone(
-                    ai_status.task_review_gate_obligation_hold_reason(board["tasks"][0], state=board)
-                )
-                with mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"):
-                    self.assertEqual(
-                        ai_status.task_review_status_payload(board["tasks"][0], "review_approved", state=board)["state"],
-                        "pending",
-                    )
-                with (
-                    mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                    mock.patch.object(ai_status, "collect_done_delivery_metadata") as collect,
-                    mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                    self.assertRaises(SystemExit),
-                ):
-                    ai_status.command_done(copy.deepcopy(board), ["REG-002", "Must reject runtime archive"])
-                collect.assert_not_called()
-            self.assertEqual(runtime_archive.read_bytes(), runtime_archive_bytes)
-
-    def _legacy_runtime_rotations(self, base: Path, segments: tuple[int, ...], *, writer_first: bool = False,
-                                  keep_lines: int = 0, restored_approval: bool = False,
-                                  ) -> tuple[Path, Path, dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-        """Canonical history rotated by a pre-canonical-archive runtime (origin/dev
-        1e1a353a: Supervisor archives under its own checkout ROOT), split from
-        the canonical status root.  ``segments`` ends each rotated archive."""
-        board, logs = legacy_finalize_receipt(restored_approval=restored_approval)
-        status_root, runtime_root = base / "status", base / "runtime"
-        (status_root / ".orchestrator").mkdir(parents=True)
-        (status_root / "scripts").mkdir()
-        runtime_root.mkdir()
-        (status_root / ".orchestrator" / "config.json").write_text(json.dumps(
-            {"paths": {"activity_log": "ai-activity-log.jsonl", "status_file": "ai-status.json"}}), encoding="utf-8")
-        (status_root / "ai-status.json").write_text(json.dumps(board), encoding="utf-8")
-        log_file = status_root / "ai-activity-log.jsonl"
-        log_file.write_text("")
-        env_patch = {k: v for k, v in os.environ.items() if k not in {
-            ai_status.orchestrator_common.CONFIG_PATH_ENV_VAR, ai_status.orchestrator_common.LEGACY_CONFIG_PATH_ENV_VAR}}
-        with mock.patch.dict(os.environ, env_patch, clear=True):
-            config = ai_status.orchestrator_common.load_config_for_status_root(status_root)
-        legacy_placement = lambda _log_path: runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR  # noqa: E731
-        with (
-            mock.patch.object(ai_status, "LOG_FILE", log_file),
-            mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
-            mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", keep_lines),
-            mock.patch.object(ai_status.orchestrator_common, "ACTIVITY_LOG_ROTATE_BYTES_DEFAULT", 1),
-            mock.patch.object(ai_status.orchestrator_common, "activity_log_archive_dir", legacy_placement),
-        ):
-            for idx, entry in enumerate(logs, start=1):
-                with log_file.open("a") as handle:
-                    handle.write(json.dumps(entry) + "\n")
-                if idx in segments:
-                    if writer_first and idx == segments[0]:
-                        self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
-                    else:
-                        ai_status.orchestrator_common._rotate_activity_log_if_needed(config, log_file)
-                        log_file.touch()
-        return status_root, runtime_root, config, board, logs
-
-    @staticmethod
-    def _rollout() -> Any:
-        scripts_orchestrator = str(Path(__file__).resolve().parent / "orchestrator")
-        if scripts_orchestrator not in sys.path:
-            sys.path.insert(0, scripts_orchestrator)
-        import rollout_supervisor_runtime
-
-        return rollout_supervisor_runtime
-
-    def _switch_from(self, status_root: Path, runtime_root: Path, config: dict[str, Any], *,
-                     launcher: bytes | None = None) -> tuple[list[Path], str]:
-        """The rollout's handover step: prove the previous runtime belongs to this
-        status root through the stable link, then hand its archives over."""
-        rollout = self._rollout()
-        link = status_root.parent / "runtime-current"
-        link.unlink(missing_ok=True)
-        link.symlink_to(runtime_root)
-        launcher_path = status_root / "scripts" / "ai-status.sh"
-        launcher_path.write_bytes(rollout.status_launcher(link) if launcher is None else launcher)
-        refusal = rollout.previous_runtime_binding_refusal(
-            link, link.resolve(), status_root, rollout.snapshot_file(launcher_path))
-        adopted: list[Path] = []
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            rollout.adopt_previous_runtime_archives(
-                config, link.resolve(), status_root.parent / "selected-runtime", refusal, adopted)
-        return adopted, output.getvalue()
-
-    def _assert_legacy_closeout(self, status_root: Path, board: dict[str, Any], logs: list[dict[str, Any]], *,
-                                finalizes: bool) -> None:
-        task = board["tasks"][0]
-        with (
-            mock.patch.object(ai_status, "STATUS_ROOT", status_root),
-            mock.patch.object(ai_status, "LOG_FILE", status_root / "ai-activity-log.jsonl"),
-            mock.patch.object(ai_status, "resolve_task_sha", return_value=task["approved_head"]),
-            mock.patch.object(ai_status, "task_repository_slug_safe", return_value="example/repo"),
-        ):
-            if finalizes:
-                self.assertEqual(ai_status.load_logs(include_archives=True), logs)
-            self.assertEqual(ai_status.task_review_gate_obligation_hold_reason(task, state=board) is None, finalizes)
-            self.assertEqual(ai_status.task_review_status_payload(task, "review_approved", state=board)["state"],
-                             "success" if finalizes else "pending")
-            with (
-                mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}),
-                mock.patch.object(ai_status, "collect_done_delivery_metadata", return_value={
-                    "verified_head": task["approved_head"],
-                    "pull_request": {"head_sha": task["approved_head"], "merge_commit": "d" * 40},
-                }) as collect,
-                mock.patch.object(ai_status, "archive_terminal_task_from_state"),
-                mock.patch.object(ai_status, "guard_cross_repo_delivery_gate"),
-                mock.patch.object(ai_status, "append_log"),
-            ):
-                if finalizes:
-                    ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
-                else:
-                    with self.assertRaises(SystemExit):
-                        ai_status.command_done(copy.deepcopy(board), ["REG-002", "Merged"])
-                    collect.assert_not_called()
-
-    def test_legacy_split_root_supervisor_archives_are_handed_over_whole_for_gate_and_done(self) -> None:
-        # The ordinary native receipt (unversioned assign, review_submission,
-        # review_approved) alone in one archive or across two, then the same
-        # with a writer archive or a still-active tail around it; the restored
-        # approval receipt exercises the versioned events alongside.
-        cases = (
-            ((3,), False, 0, False), ((1, 3), False, 0, False), ((2, 3), False, 0, False),
-            ((1, 3), True, 0, False), ((2,), False, 0, False), ((1, 3), True, 1, False),
-            ((5,), False, 0, True), ((2, 5), True, 0, True), ((2, 4), False, 0, True),
-        )
-        for segments, writer_first, keep_lines, restored in cases:
-            with (
-                self.subTest(segments=segments, writer_first=writer_first, keep_lines=keep_lines, restored=restored),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                status_root, runtime_root, config, board, logs = self._legacy_runtime_rotations(
-                    Path(directory), segments, writer_first=writer_first, keep_lines=keep_lines,
-                    restored_approval=restored)
-                legacy_dir = runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
-                originals = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in legacy_dir.iterdir()}
-                self.assertEqual(len(originals), len(segments) - int(writer_first))
-                # The candidate reads only the canonical archive: refused until handed over.
-                self._assert_legacy_closeout(status_root, board, logs, finalizes=False)
-
-                adopted, output = self._switch_from(status_root, runtime_root, config)
-                self.assertNotIn("legacy_archive_not_adopted", output)
-                canonical_dir = ai_status.orchestrator_common.activity_log_archive_dir(
-                    status_root / "ai-activity-log.jsonl")
-                self.assertEqual(sorted(adopted), sorted(canonical_dir / path.name for path in originals))
-                for original, (content, mtime_ns) in originals.items():
-                    copy_path = canonical_dir / original.name
-                    self.assertEqual((copy_path.read_bytes(), copy_path.stat().st_mtime_ns), (content, mtime_ns))
-                    self.assertEqual((original.read_bytes(), original.stat().st_mtime_ns), (content, mtime_ns))
-                self._assert_legacy_closeout(status_root, board, logs, finalizes=True)
-
-                # A repeated switch copies nothing again and keeps the history single.
-                again, _output = self._switch_from(status_root, runtime_root, config)
-                self.assertEqual(again, [])
-                self.assertEqual(len(list(canonical_dir.iterdir())), len(originals))
-                self._assert_legacy_closeout(status_root, board, logs, finalizes=True)
-
-                independent = copy.deepcopy(board)
-                independent["handoffs"].append({"task_id": "REG-002", "from": "Codex", "to": "Human/Ops",
-                                                "status": "pending", "message": "Independent obligation"})
-                self._assert_legacy_closeout(status_root, independent, logs, finalizes=False)
-
-    def test_legacy_runtime_archives_without_proven_source_stay_unadopted(self) -> None:
-        def other_link(status_root: Path, _runtime_root: Path) -> bytes:
-            return self._rollout().status_launcher(status_root.parent / "other-runtime-link")
-
-        def own_status_root(_status_root: Path, runtime_root: Path) -> None:
-            (runtime_root / ".orchestrator" / "config.json").write_text("{}")
-
-        # Source not provable, or a runtime that may hold another root's log.
-        cases: dict[str, tuple[str, Any]] = {
-            "unbound_launcher": ("status_root_not_bound_to_runtime_link", lambda _s, _r: b"old writer\n"),
-            "missing_launcher": ("status_root_not_bound_to_runtime_link", None),
-            "other_link": ("status_root_not_bound_to_runtime_link", other_link),
-            "own_status_root": ("previous_runtime_has_its_own_status_root", own_status_root),
-        }
-        for name, (reason, prepare) in cases.items():
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
-                status_root, runtime_root, config, board, logs = self._legacy_runtime_rotations(Path(directory), (1, 3))
-                legacy_dir = runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR
-                originals = {path: path.read_bytes() for path in legacy_dir.iterdir()}
-                rollout = self._rollout()
-                link = Path(directory) / "runtime-current"
-                link.symlink_to(runtime_root)
-                launcher = status_root / "scripts" / "ai-status.sh"
-                launcher_bytes = prepare(status_root, runtime_root) if prepare is not None else None
-                if launcher_bytes is None and name != "missing_launcher":
-                    launcher_bytes = rollout.status_launcher(link)
-                if launcher_bytes is not None:
-                    launcher.write_bytes(launcher_bytes)
-                refusal = rollout.previous_runtime_binding_refusal(
-                    link, link.resolve(), status_root, rollout.snapshot_file(launcher))
-                self.assertEqual(refusal, reason)
-                adopted: list[Path] = []
-                output = io.StringIO()
-                with contextlib.redirect_stdout(output):
-                    rollout.adopt_previous_runtime_archives(config, link.resolve(), Path(directory) / "t", refusal, adopted)
-
-                self.assertEqual(adopted, [])
-                self.assertIn(f"legacy_archive_not_adopted={legacy_dir} reason={reason}", output.getvalue())
-                canonical_dir = ai_status.orchestrator_common.activity_log_archive_dir(status_root / "ai-activity-log.jsonl")
-                self.assertFalse(canonical_dir.exists())
-                self.assertEqual({path: path.read_bytes() for path in legacy_dir.iterdir()}, originals)
-                self._assert_legacy_closeout(status_root, board, logs, finalizes=False)
-
-        # A bound runtime still hands over nothing readers could not merge as
-        # one rotation; each refusal leaves the receipts incomplete.
-        def corrupt(path: Path, _canonical: Path) -> None:
-            path.write_bytes(b"not gzip")
-
-        def non_object(path: Path, _canonical: Path) -> None:
-            import gzip as _gz
-
-            with _gz.open(path, "wt", encoding="utf-8") as handle:
-                handle.write("[1]\n")
-
-        archive_cases: dict[str, Any] = {
-            "unreadable:BadGzipFile": corrupt,
-            "non_object_entry": non_object,
-            "name_conflict": lambda path, canonical: (canonical.mkdir(parents=True, exist_ok=True),
-                                                      (canonical / path.name).write_bytes(b"other rotation")),
-            "not_a_regular_file": lambda path, _canonical: (path.rename(path.with_name("elsewhere.gz")),
-                                                            path.symlink_to(path.with_name("elsewhere.gz"))),
-        }
-        for reason, prepare in archive_cases.items():
-            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
-                status_root, runtime_root, config, board, logs = self._legacy_runtime_rotations(Path(directory), (3,))
-                canonical_dir = ai_status.orchestrator_common.activity_log_archive_dir(status_root / "ai-activity-log.jsonl")
-                (legacy,) = (runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).iterdir()
-                prepare(legacy, canonical_dir)
-                before = sorted(canonical_dir.glob("*")) if canonical_dir.exists() else []
-                legacy_bytes = legacy.read_bytes()
-
-                outcome = ai_status.orchestrator_common.adopt_legacy_activity_log_archives(config, runtime_root)
-
-                self.assertEqual(outcome["adopted"], [])
-                self.assertEqual(outcome["unbound"], [(legacy, reason)])
-                self.assertEqual(sorted(canonical_dir.glob("*")) if canonical_dir.exists() else [], before)
-                self.assertEqual(legacy.read_bytes(), legacy_bytes)
-                if reason != "name_conflict":
-                    self._assert_legacy_closeout(status_root, board, logs, finalizes=False)
-
-        with tempfile.TemporaryDirectory() as directory:
-            # Any copy failure removes what the call already copied.
-            status_root, runtime_root, config, board, logs = self._legacy_runtime_rotations(Path(directory), (1, 3))
-            real_link = os.link
-            calls: list[object] = []
-
-            def link_fails_second(source: object, destination: object) -> None:
-                calls.append(destination)
-                if len(calls) == 2:
-                    raise OSError("disk full")
-                real_link(source, destination)
-
-            with mock.patch.object(ai_status.orchestrator_common.os, "link", link_fails_second), \
-                    self.assertRaisesRegex(OSError, "disk full"):
-                self._switch_from(status_root, runtime_root, config)
-            canonical_dir = ai_status.orchestrator_common.activity_log_archive_dir(status_root / "ai-activity-log.jsonl")
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(list(canonical_dir.glob("*")), [])
-            self._assert_legacy_closeout(status_root, board, logs, finalizes=False)
+                        continue
+                    ai_status.command_submit_review(board, [task["id"], "123", "Candidate B"])
+                    self.assertEqual(formal["status"], "done")
+                    self.assertEqual(formal["resolved_at"], "2026-12-20T12:00:03Z")
+                    self.assertEqual(task["review_submission"]["remote_sha"], "b" * 40)
+                    self.assertEqual(task["last_approved_head"], old_sha)
+                    self.assertNotIn("approved_head", task)
+                    self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
+                    self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
+                    with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}):
+                        ai_status.command_re_review(board, [task["id"], "Review candidate B"])
+                        ai_status.command_approve(board, [task["id"], "Candidate B independently approved"])
+                    self.assertEqual(task["approved_head"], "b" * 40)
+                    self.assertIsNone(ai_status.task_review_gate_obligation_hold_reason(task, state=board))
 
     def test_designated_human_ops_reviewer_submission_handoff_scope(self) -> None:
         sha = "a" * 40
@@ -4038,14 +2908,14 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             )
         )
 
-    def test_legacy_human_ops_reviewer_submission_handoff_lifecycle_and_guards(self) -> None:
+    def test_human_ops_reviewer_submission_handoff_lifecycle_and_guards(self) -> None:
         sha = "a" * 40
         new_sha = "c" * 40
         base_sha = "b" * 40
         created_at = "2026-12-19T12:00:00Z"
         msg = "Ready for Human/Ops review"
 
-        def make_legacy_case() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        def make_case() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
             submission = {
                 "pr_number": 77,
                 "pr_url": "https://example.invalid/pr/77",
@@ -4060,7 +2930,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             }
             task = {
                 "id": "REG-002",
-                "title": "Legacy Human/Ops review",
+                "title": "Human/Ops review",
                 "phase": "Supervisor",
                 "status": "review",
                 "owner": "Codex",
@@ -4075,20 +2945,22 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 "artifacts": [],
                 "acceptance": [],
             }
-            # Exact origin/dev:scripts/ai_status.py:9521-9529 handoff shape (no provenance stamp).
-            legacy_handoff = {
+            handoff = {
                 "task_id": "REG-002",
                 "from": "Codex",
                 "to": "Human/Ops",
                 "message": msg,
                 "status": "pending",
                 "created_at": created_at,
+                "handoff_kind": "review_submission",
+                "submission_sha": sha,
+                "pr_number": 77,
             }
             state = {
                 "agents": copy.deepcopy(self.state["agents"]),
                 "tasks": [task],
                 "blockers": [],
-                "handoffs": [legacy_handoff],
+                "handoffs": [handoff],
                 "workload": {},
                 "workload_summary": {},
             }
@@ -4112,7 +2984,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 )
 
             # 1. Default caller without ignore_designated_review_handoff_for still reports hold.
-            state, task, log_entry = make_legacy_case()
+            state, task, log_entry = make_case()
             write_log([log_entry])
             with mock.patch.object(ai_status, "LOG_FILE", log_file):
                 self.assertIsNotNone(
@@ -4124,8 +2996,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                     )
                 )
 
-            # 2. Human/Ops can pre_review (keeps legacy handoff pending) and then approve.
-            state, task, log_entry = make_legacy_case()
+            # 2. Human/Ops can pre_review (keeps the handoff pending) and then approve.
+            state, task, log_entry = make_case()
             write_log([log_entry])
             with (
                 mock.patch.object(ai_status, "LOG_FILE", log_file),
@@ -4158,8 +3030,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 )
             )
 
-            # 3. Human/Ops can reopen (closes legacy handoff and creates reopen handoff to owner).
-            state, task, log_entry = make_legacy_case()
+            # 3. Human/Ops can reopen (closes the handoff and creates reopen handoff to owner).
+            state, task, log_entry = make_case()
             write_log([log_entry])
             with (
                 mock.patch.object(ai_status, "LOG_FILE", log_file),
@@ -4174,8 +3046,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             self.assertEqual(pending_reopen[0]["from"], "Human/Ops")
             self.assertEqual(pending_reopen[0]["to"], "Codex")
 
-            # 4. Same-SHA submit_review upgrades the legacy handoff in place without duplicates.
-            state, task, log_entry = make_legacy_case()
+            # 4. Same-SHA submit_review refreshes the handoff in place without duplicates.
+            state, task, log_entry = make_case()
             write_log([log_entry])
             with (
                 mock.patch.object(ai_status, "LOG_FILE", log_file),
@@ -4199,8 +3071,8 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             ai_status.normalize_handoffs(state)
             self.assertEqual(len([h for h in state["handoffs"] if h["status"] == "pending"]), 1)
 
-            # 5. New-SHA submit_review settles legacy handoff and appends one stamped handoff.
-            state, task, log_entry = make_legacy_case()
+            # 5. New-SHA submit_review settles the old handoff and appends one stamped handoff.
+            state, task, log_entry = make_case()
             write_log([log_entry])
             new_sub = {**task["review_submission"], "remote_sha": new_sha, "source_head": new_sha}
             with (
@@ -4222,7 +3094,7 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
             self.assertEqual(pending_new[0]["pr_number"], 77)
 
             # 6. Coexisting independent pending Human/Ops handoff blocks approve, pre_review, reopen, submit_review.
-            state, task, log_entry = make_legacy_case()
+            state, task, log_entry = make_case()
             state["handoffs"].append(
                 {
                     "task_id": "REG-002",
@@ -4252,24 +3124,11 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                         ai_status.command_submit_review(state, ["REG-002", "77", "Should fail"])
             self.assertEqual(state, before)
 
-            # 7. Fail-closed provenance counterexamples: missing log, mismatched fields, duplicate handoff.
-            state, task, _ = make_legacy_case()
-            write_log([])
-            with mock.patch.object(ai_status, "LOG_FILE", log_file):
-                self.assertIsNotNone(
-                    ai_status.task_review_gate_obligation_hold_reason(
-                        task, state=state, ignore_designated_review_handoff_for="Human/Ops"
-                    )
-                )
-
-            for field, bad_value in (
-                ("remote_sha", "d" * 40),
-                ("pr_number", 88),
-                ("branch", "task/OTHER"),
-            ):
+            # 7. A handoff that does not name this exact candidate is an independent wait.
+            for field, bad_value in (("submission_sha", "d" * 40), ("pr_number", 88), ("handoff_kind", None)):
                 with self.subTest(mismatch_field=field):
-                    state, task, log_entry = make_legacy_case()
-                    log_entry["submission"][field] = bad_value
+                    state, task, log_entry = make_case()
+                    state["handoffs"][0][field] = bad_value
                     write_log([log_entry])
                     with mock.patch.object(ai_status, "LOG_FILE", log_file):
                         self.assertIsNotNone(
@@ -4278,185 +3137,46 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                             )
                         )
 
-            state, task, log_entry = make_legacy_case()
-            state["handoffs"].append(dict(state["handoffs"][0]))
-            write_log([log_entry])
-            with mock.patch.object(ai_status, "LOG_FILE", log_file):
-                self.assertIsNotNone(
-                    ai_status.task_review_gate_obligation_hold_reason(
-                        task, state=state, ignore_designated_review_handoff_for="Human/Ops"
-                    )
-                )
-
-    def test_native_legacy_review_deliveries_and_rotated_evidence(self) -> None:
-        for mode in ("submit_review", "re_review_owner", "re_review_reviewer", "handoff"):
-            for archive_mode in ("active", "archived", "overlapping_tail"):
-                for action in ("approve", "reopen", "submit_review", "handoff", "re_review"):
-                    with self.subTest(mode=mode, archive=archive_mode, action=action), tempfile.TemporaryDirectory() as directory:
-                        board, logs = legacy_review_receipt(mode)
-                        board["agents"] = copy.deepcopy(self.state["agents"])
-                        task = board["tasks"][0]
-                        log_file = Path(directory) / "ai-activity-log.jsonl"
-                        log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
-                        with contextlib.ExitStack() as stack:
-                            stack.enter_context(mock.patch.object(ai_status, "LOG_FILE", log_file))
-                            stack.enter_context(mock.patch.object(ai_status, "resolve_task_sha", return_value="a" * 40))
-                            stack.enter_context(mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None))
-                            stack.enter_context(mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")))
-                            stack.enter_context(mock.patch.object(ai_status, "review_submission_for_task", return_value=copy.deepcopy(task["review_submission"])))
-                            stack.enter_context(mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)))
-                            if archive_mode != "active":
-                                stack.enter_context(mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1))
-                                stack.enter_context(mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0 if archive_mode == "archived" else 2))
-                                self.assertIsNotNone(ai_status.maybe_rotate_activity_log())
-                                # Do not rotate subsequent command writes over the receipt.
-                                stack.enter_context(mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 0))
-                            stack.enter_context(mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops"}))
-                            with mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "pending")):
-                                if mode == "submit_review":
-                                    ai_status.command_pre_review(board, ["EVENT-1", "a" * 40, "Inspect candidate"])
-                                else:
-                                    # A previously signed same head still requires fresh green CI;
-                                    # source recognition must not weaken the pre-review policy.
-                                    with self.assertRaisesRegex(SystemExit, "Pre-review requires"):
-                                        ai_status.command_pre_review(board, ["EVENT-1", "a" * 40, "Inspect candidate"])
-                            self.assertEqual(task["status"], "review")
-                            if action == "approve":
-                                ai_status.command_approve(board, ["EVENT-1", "Approved"])
-                                self.assertEqual(task["approved_head"], "a" * 40)
-                            elif action == "reopen":
-                                ai_status.command_reopen(board, ["EVENT-1", "Finding", "--reason=review_finding"])
-                                self.assertEqual(task["review_reopen_count"], 1)
-                            else:
-                                with mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}):
-                                    if action == "submit_review":
-                                        ai_status.command_submit_review(board, ["EVENT-1", "1953", "Same candidate"])
-                                    elif action == "handoff":
-                                        ai_status.command_handoff(board, ["EVENT-1", "Human/Ops", "Same candidate"])
-                                    else:
-                                        ai_status.command_re_review(board, ["EVENT-1", "Same candidate"])
-                                self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
-                            ai_status.normalize_handoffs(board)
-                            self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 0 if action == "reopen" else 1)
-
-    def test_native_legacy_role_changes_and_retargeted_candidate(self) -> None:
-        for evolution in ("reviewer", "owner", "retarget"):
-            for mode in ("re_review_owner", "re_review_reviewer", "handoff"):
-                for action in ("approve", "reopen", "submit_review", "independent_wait", "missing_change", "missing_submission"):
-                    with self.subTest(evolution=evolution, mode=mode, action=action), tempfile.TemporaryDirectory() as directory:
-                        board, logs = legacy_review_receipt(mode, evolution)
-                        board["agents"] = copy.deepcopy(self.state["agents"])
-                        task = board["tasks"][0]
-                        submission = copy.deepcopy(task["review_submission"])
-                        sha = submission["remote_sha"]
-                        if action == "independent_wait":
-                            board["handoffs"].append({"task_id": "EVENT-1", "from": task["owner"],
-                                "to": "Human/Ops", "message": "Separate sign-off", "status": "pending"})
-                        elif action == "missing_change":
-                            logs.pop(2)
-                        elif action == "missing_submission":
-                            logs = [e for e in logs if e.get("type") != "review_submission"]
-                        log_file = Path(directory) / "ai-activity-log.jsonl"
-                        log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
-                        with (
-                            mock.patch.object(ai_status, "LOG_FILE", log_file),
-                            mock.patch.object(ai_status, "resolve_task_sha", return_value=sha),
-                            mock.patch.object(ai_status, "review_source_independence_block_reason", return_value=None),
-                            mock.patch.object(ai_status, "task_pr_ci_status", return_value=("OPEN", "success")),
-                            mock.patch.object(ai_status, "review_submission_for_task", return_value=copy.deepcopy(submission)),
-                            mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)),
-                            # The frozen owner-transfer receipt names Pi. Declare
-                            # that fixture identity; never borrow a worker env.
-                            mock.patch.dict(os.environ, {"AI_NAME": "Human/Ops", "AI_STATUS_EXTRA_AGENTS": "Pi"}),
-                        ):
-                            # A fresh submission after retarget supplies candidate
-                            # identity even without the retarget audit event; the
-                            # original assignment still proves unchanged roles.
-                            held = action in {"independent_wait", "missing_submission"} or (
-                                action == "missing_change" and evolution != "retarget")
-                            if held:
+    def test_retarget_and_request_before_first_publication_keep_independent_waits(self) -> None:
+        for initial in ("retargeted", "unpublished_request"):
+            for independent in (False, True):
+                with self.subTest(initial=initial, independent=independent), tempfile.TemporaryDirectory() as directory:
+                    board, logs = submitted_review_record()
+                    board["agents"] = copy.deepcopy(self.state["agents"])
+                    task = board["tasks"][0]
+                    submission = copy.deepcopy(task["review_submission"])
+                    log_file = Path(directory) / "ai-activity-log.jsonl"
+                    log_file.write_text("".join(json.dumps(e) + "\n" for e in logs))
+                    with (
+                        mock.patch.object(ai_status, "LOG_FILE", log_file),
+                        mock.patch.dict(os.environ, {"AI_NAME": "Antigravity"}),
+                        mock.patch.object(ai_status, "run_git_command", return_value="c" * 40 + "\trefs/heads/task/EVENT-1-new"),
+                        mock.patch.object(dispatch_policy, "task_review_source_identity", return_value=mock.Mock(error=None)),
+                    ):
+                        if initial == "retargeted":
+                            ai_status.command_retarget_branch(board, ["EVENT-1", "task/EVENT-1-new", "Use replacement"])
+                        else:
+                            task.pop("review_submission")
+                            task["status"] = "in_progress"
+                            board["handoffs"] = []
+                            ai_status.command_re_review(board, ["EVENT-1", "Review requested before publication"])
+                            self.assertEqual(board["handoffs"], [])
+                        if independent:
+                            board["handoffs"].append({"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
+                                                      "status": "pending", "message": "Independent approval"})
+                        fresh = {**submission, "remote_sha": "c" * 40, "source_head": "c" * 40,
+                                 "branch": task["branch"], "pr_number": 1954, "pr_url": "https://example.invalid/pr/1954"}
+                        with mock.patch.object(ai_status, "review_submission_for_task", return_value=fresh) as verify:
+                            if independent:
                                 before = copy.deepcopy(board)
                                 with self.assertRaises(SystemExit):
-                                    ai_status.command_approve(board, ["EVENT-1", "Must remain held"])
+                                    ai_status.command_submit_review(board, ["EVENT-1", "1954", "Published candidate"])
                                 self.assertEqual(board, before)
-                            elif action == "reopen":
-                                ai_status.command_reopen(board, ["EVENT-1", "Finding", "--reason=review_finding"])
-                                self.assertEqual(task["review_reopen_count"], 1)
-                            elif action == "submit_review":
-                                with mock.patch.dict(os.environ, {"AI_NAME": task["owner"]}):
-                                    ai_status.command_submit_review(board, ["EVENT-1", str(task["pr_number"]), "Same candidate"])
-                                self.assertEqual(len([h for h in board["handoffs"]
-                                    if h["status"] == "pending" and h["to"] == "Human/Ops"]), 1)
-                            else:
-                                ai_status.command_approve(board, ["EVENT-1", "Approved updated roles/candidate"])
-                                self.assertEqual(task["approved_head"], sha)
-                            self.assertEqual(task["review_submission"], submission)
-
-    def test_unpublished_request_cannot_cover_a_lost_verified_candidate(self) -> None:
-        for retained_signature in (False, True):
-            with self.subTest(retained_signature=retained_signature), tempfile.TemporaryDirectory() as directory:
-                board, logs = legacy_review_receipt("re_review_owner")
-                task = board["tasks"][0]
-                task.pop("review_submission")
-                # Lost submission evidence is not proof of first publication:
-                # either the native approval event or its retained signature
-                # still proves that a verified candidate existed before it.
-                logs = [entry for entry in logs if entry["type"] != "review_submission"]
-                if retained_signature:
-                    logs = [entry for entry in logs if entry["type"] != "review_approved"]
-                else:
-                    task.pop("last_approved_head", None)
-                    task.pop("last_approved_by", None)
-                log_file = Path(directory) / "ai-activity-log.jsonl"
-                log_file.write_text("".join(json.dumps(entry) + "\n" for entry in logs))
-                with mock.patch.object(ai_status, "LOG_FILE", log_file):
-                    self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(
-                        task, state=board, ignore_designated_review_handoff_for="Human/Ops"))
-
-    def test_legacy_redelivery_requires_unique_candidate_roles_and_event_order(self) -> None:
-        for mode in ("re_review_owner", "re_review_reviewer", "handoff"):
-            for defect in ("missing_assignment", "missing_submission", "missing_delivery", "duplicate_delivery",
-                           "duplicate_submission", "duplicate_handoff", "wrong_actor", "wrong_role", "wrong_sha",
-                           "wrong_pr", "wrong_branch", "wrong_task", "out_of_order", "partial_stamp", "independent_wait",
-                           "retarget_without_submission"):
-                with self.subTest(mode=mode, defect=defect):
-                    board, logs = legacy_review_receipt(mode)
-                    task = board["tasks"][0]
-                    if defect == "missing_assignment":
-                        logs.pop(0)
-                    elif defect == "missing_submission":
-                        logs.pop(1)
-                    elif defect == "missing_delivery":
-                        logs.pop()
-                    elif defect == "duplicate_delivery":
-                        logs.append(copy.deepcopy(logs[-1]))
-                    elif defect == "duplicate_submission":
-                        logs.insert(2, copy.deepcopy(logs[1]))
-                    elif defect == "duplicate_handoff":
-                        board["handoffs"].append(copy.deepcopy(board["handoffs"][-1]))
-                    elif defect == "wrong_actor":
-                        logs[-1]["agent"] = "Claude"
-                    elif defect == "wrong_role":
-                        logs[0]["message"] = "Assigned EVENT-1 to Claude with reviewer Human/Ops"
-                    elif defect in {"wrong_sha", "wrong_pr", "wrong_branch"}:
-                        field, value = {"wrong_sha": ("remote_sha", "c" * 40), "wrong_pr": ("pr_number", 999),
-                                        "wrong_branch": ("branch", "task/OTHER")}[defect]
-                        logs[1]["submission"][field] = value
-                    elif defect == "wrong_task":
-                        logs[-1]["task_id"] = "OTHER"
-                    elif defect == "out_of_order":
-                        logs[1], logs[-1] = logs[-1], logs[1]
-                    elif defect == "partial_stamp":
-                        board["handoffs"][-1]["pr_number"] = 1953
-                    elif defect == "retarget_without_submission":
-                        logs.insert(2, {"ts": "2026-12-20T12:00:02Z", "agent": "Antigravity",
-                            "type": "branch_retargeted", "task_id": "EVENT-1", "branch": "task/OTHER"})
-                    else:
-                        board["handoffs"].append({"task_id": "EVENT-1", "from": "Antigravity", "to": "Human/Ops",
-                                                  "status": "pending", "message": "Separate approval"})
-                    self.assertIsNotNone(ai_status.task_review_gate_obligation_hold_reason(
-                        task, state=board, logs=logs, ignore_designated_review_handoff_for="Human/Ops"
-                    ))
+                                verify.assert_not_called()
+                                continue
+                            ai_status.command_submit_review(board, ["EVENT-1", "1954", "Published candidate"])
+                        self.assertEqual(task["review_submission"]["remote_sha"], "c" * 40)
+                        self.assertEqual(len([h for h in board["handoffs"] if h["status"] == "pending"]), 1)
 
     def test_supersede_closes_legacy_blocker_and_resolves_blocker_entries(self) -> None:
         self.state["tasks"][0]["status"] = "blocked"
@@ -13456,43 +12176,6 @@ class ActivityLogRotationTests(unittest.TestCase):
         log_path.write_text(payload * line_count, encoding="utf-8")
         return log_path
 
-    def test_supervisor_rotation_does_not_deduplicate_distinct_identical_writes(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            status_root = Path(directory) / "status"
-            runtime_root = Path(directory) / "runtime"
-            status_root.mkdir()
-            runtime_root.mkdir()
-            log = status_root / "ai-activity-log.jsonl"
-            event = {"task_id": "REG-002", "agent": "Claude", "type": "approve", "message": "Same payload"}
-            config = {"paths": {"activity_log": str(log), "activity_log_rotate_bytes": 1}}
-            with (
-                mock.patch.object(ai_status, "LOG_FILE", log),
-                mock.patch.object(ai_status.orchestrator_common, "ROOT", runtime_root),
-            ):
-                for _ in range(12):
-                    log.write_text(json.dumps(event) + "\n")
-                    ai_status.orchestrator_common._rotate_activity_log_if_needed(config, log)
-                log.touch()
-                self.assertEqual(ai_status.load_logs(include_archives=True), [event] * 12)
-                self.assertFalse(
-                    (runtime_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).exists()
-                )
-                archives = list((status_root / ai_status.orchestrator_common.ACTIVITY_LOG_ARCHIVE_SUBDIR).glob("*.gz"))
-                # Native numeric collision suffixes still prove the order
-                # within one rotator when filesystem mtimes have coarse resolution.
-                for archive in archives:
-                    os.utime(archive, ns=(1_000_000_000, 1_000_000_000))
-                self.assertEqual(ai_status.load_logs(include_archives=True), [event] * 12)
-                # Across different rotators an unresolvable time tie is truly
-                # ambiguous; do not invent order from identical payloads.
-                log.write_text(json.dumps(event) + "\n")
-                with mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1), mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0):
-                    writer_archive = ai_status.maybe_rotate_activity_log()
-                self.assertIsNotNone(writer_archive)
-                os.utime(writer_archive, ns=(1_000_000_000, 1_000_000_000))
-                with self.assertRaisesRegex(ValueError, "ambiguous.*rotation order"):
-                    ai_status.load_logs(include_archives=True)
-
     def test_does_not_rotate_when_under_threshold(self) -> None:
         log_path = self._make_log(line_count=10)
         with (
@@ -16787,7 +15470,7 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "already been used"):
             self._issue(task)
 
-    def test_approval_binds_task_event_version_and_accepts_legacy_without_it(self) -> None:
+    def test_approval_binds_task_event_version(self) -> None:
         task = self._task(task_event_version=7)
         state = self._state(task)
         with (
@@ -16844,25 +15527,21 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                 )
         self.assertNotIn("human_continuation_approval", malformed_state["tasks"][0])
 
-        # Legacy approvals without task_event_version remain valid if all other gates hold.
-        legacy_approval = dict(approval)
-        legacy_approval.pop("task_event_version")
-        self.assertIsNone(ai_status.continuation_approval_validation_error(task, legacy_approval))
-        self.assertIsNotNone(
-            ai_status.continuation_approval_validation_error(
-                task, dict(legacy_approval, issued_by="Codex2")
-            )
-        )
-        self.assertIsNotNone(
-            ai_status.continuation_approval_validation_error(
-                task, dict(legacy_approval, expires_at="2020-01-01T00:00:00Z")
-            )
-        )
-        self.assertIsNotNone(
-            ai_status.continuation_approval_validation_error(
-                task, dict(legacy_approval, nonce="bad nonce")
-            )
-        )
+        # An approval that does not bind its round and events is not completed by inference.
+        for field in ("task_event_version", "covered_blocker_refs", "covered_reopen_refs"):
+            with self.subTest(unbound=field):
+                unbound = {key: value for key, value in approval.items() if key != field}
+                self.assertIn(
+                    f"does not bind {field}",
+                    ai_status.continuation_approval_validation_error(task, unbound) or "",
+                )
+        for change in (
+            dict(issued_by="Codex2"), dict(expires_at="2020-01-01T00:00:00Z"), dict(nonce="bad nonce"),
+        ):
+            with self.subTest(change=change):
+                self.assertIsNotNone(
+                    ai_status.continuation_approval_validation_error(task, dict(approval, **change))
+                )
 
     def test_version_superseded_and_expired_approvals_retire_on_reissue_keeping_nonce_history(self) -> None:
         for label, note_text in (
@@ -17322,38 +16001,9 @@ class HumanContinuationApprovalTests(unittest.TestCase):
         task["human_continuation_approval_history"] = [consumed]
         task.pop("human_continuation_approval", None)
         cov = ai_status.task_continuation_decision_coverage(task, "ODP-CONT-COV-001", state=state)
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id=reopen_ev["event_id"],
-                event_version=1,
-                is_churn_reopen=True,
-                reopen_count=4,
-                event_at=fixed_ts,
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id=reopen_b["event_id"],
-                event_version=reopen_b["event_version"],
-                is_churn_reopen=True,
-                reopen_count=reopen_b["count"],
-                event_at=fixed_ts,
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="note",
-                event_id=note_b["event_id"],
-                event_version=note_b["event_version"],
-                is_churn_reopen=False,
-                event_at=fixed_ts,
-            )
-        )
+        self.assertNotIn((reopen_ev["event_id"], 1), cov)
+        self.assertNotIn((reopen_b["event_id"], reopen_b["event_version"]), cov)
+        self.assertNotIn((note_b["event_id"], note_b["event_version"]), cov)
         undecided_v1, _ = ai_status._task_undecided_events(state, task, "ODP-CONT-COV-001")
         self.assertIn(("ODP-CONT-COV-001", note_b["event_id"], note_b["event_version"]), undecided_v1)
         self.assertIn(("ODP-CONT-COV-001", reopen_b["event_id"], reopen_b["event_version"]), undecided_v1)
@@ -17461,92 +16111,17 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                 esc_cov = ai_status.task_continuation_decision_coverage(
                     esc_task, "ODP-CONT-COV-002", state=esc_state
                 )
-                self.assertTrue(
-                    ai_status.continuation_decision_covers_event(
-                        esc_cov,
-                        event_kind="reopen",
-                        event_id=reopen_ev["event_id"],
-                        event_version=1,
-                        is_churn_reopen=True,
-                        reopen_count=4,
-                        event_at=fixed_ts,
-                    )
-                )
-                self.assertFalse(
-                    ai_status.continuation_decision_covers_event(
-                        esc_cov,
-                        event_kind="reopen",
-                        event_id=post_reopen["event_id"],
-                        event_version=2,
-                        is_churn_reopen=True,
-                        reopen_count=4,
-                        event_at=post_escalation_ts,
-                    )
-                )
-                self.assertFalse(
-                    ai_status.continuation_decision_covers_event(
-                        esc_cov,
-                        event_kind="note",
-                        event_id="3" * 32,
-                        event_version=2,
-                        is_churn_reopen=False,
-                        event_at=fixed_ts,
-                    )
-                )
+                self.assertIn((reopen_ev["event_id"], 1), esc_cov)
+                self.assertNotIn((post_reopen["event_id"], 2), esc_cov)
+                self.assertNotIn(("3" * 32, 2), esc_cov)
 
-                # Pre-upgrade legacy consumed approval without covered_reopen_refs covers prior
-                # escalated churn reopen, never note B or post-escalation reopen B.
-                esc_task["human_continuation_approval_history"] = [
-                    {
-                        "approval_id": f"apr-legacy-hist-{label}",
-                        "status": "consumed",
-                        "task_id": "ODP-CONT-COV-002",
-                        "task_scope": "ODP-CONT-COV-002",
-                        "scope": {"task_id": "ODP-CONT-COV-002"},
-                        "issued_by": "Human/Ops",
-                        "issued_at": "2026-12-20T05:32:00Z",
-                        "consumed_at": "2026-12-20T05:32:00Z",
-                        "expires_at": "2099-01-01T00:00:00Z",
-                        "nonce": f"nonce-legacy-hist-{label}",
-                        "review_reopen_count": 4,
-                        "review_churn_escalated_at_count": 4,
-                        "review_churn_escalated_at": fixed_ts,
-                    }
-                ]
-                legacy_cov = ai_status.task_continuation_decision_coverage(
-                    esc_task, "ODP-CONT-COV-002", state=esc_state
-                )
-                self.assertTrue(
-                    ai_status.continuation_decision_covers_event(
-                        legacy_cov,
-                        event_kind="reopen",
-                        event_id=reopen_ev["event_id"],
-                        event_version=1,
-                        is_churn_reopen=True,
-                        reopen_count=4,
-                        event_at=fixed_ts,
-                    )
-                )
-                self.assertFalse(
-                    ai_status.continuation_decision_covers_event(
-                        legacy_cov,
-                        event_kind="reopen",
-                        event_id=post_reopen["event_id"],
-                        event_version=2,
-                        is_churn_reopen=True,
-                        reopen_count=4,
-                        event_at=post_escalation_ts,
-                    )
-                )
-                self.assertFalse(
-                    ai_status.continuation_decision_covers_event(
-                        legacy_cov,
-                        event_kind="note",
-                        event_id="3" * 32,
-                        event_version=2,
-                        is_churn_reopen=False,
-                        event_at=fixed_ts,
-                    )
+                # A consumed approval that never recorded what it covers decides nothing.
+                unbound = dict(esc_task["human_continuation_approval_history"][0])
+                unbound.pop("covered_reopen_refs")
+                esc_task["human_continuation_approval_history"] = [unbound]
+                self.assertEqual(
+                    ai_status.task_continuation_decision_coverage(esc_task, "ODP-CONT-COV-002", state=esc_state),
+                    frozenset(),
                 )
 
     def test_command_note_legacy_event_id_binding(self) -> None:
@@ -17946,244 +16521,6 @@ class HumanContinuationApprovalTests(unittest.TestCase):
                 self.assertIsNotNone(ai_status.continuation_approval_gate_error(task, state=state))
         bad_prov = self._task(next="No production deployment is required.", blocker_provenance={"issued_by": "Codex"})
         self.assertIsNotNone(ai_status.continuation_approval_gate_error(bad_prov, state=self._state(bad_prov)))
-
-    def test_same_second_legacy_receipt_coverage_and_ambiguous_legacy_blockers(self) -> None:
-        """P1 #1 & #2 unit: same-second consumption coverage and refusal to batch-close legacy blockers."""
-        t2 = "2026-12-20T02:05:00Z"
-        t2_consumed = "2026-12-20T02:10:00Z"
-        t4 = "2026-12-20T04:05:00Z"
-
-        def _reopen(count: int, owner: str, ts: str, eid_char: str) -> dict[str, Any]:
-            return {
-                "event_schema_version": 1,
-                "event_id": eid_char * 32,
-                "event_version": count,
-                "count": count,
-                "at": ts,
-                "by": "Codex",
-                "owner": owner,
-                "message": f"Round {count} finding",
-                "reason": "review_finding",
-                "category": "substantive_review",
-                "is_churn": True,
-            }
-
-        v1_reopens = [
-            _reopen(1, "Pi", "2026-12-20T01:00:00Z", "1"),
-            _reopen(2, "Pi", t2, "2"),
-            _reopen(3, "Claude", "2026-12-20T03:00:00Z", "3"),
-            _reopen(4, "Claude", t4, "4"),
-        ]
-        consumed_r2 = {
-            "approval_id": "apr-r2",
-            "status": "consumed",
-            "task_id": "ODP-SAME-SEC-001",
-            "task_scope": "ODP-SAME-SEC-001",
-            "scope": {"task_id": "ODP-SAME-SEC-001"},
-            "issued_by": "Human/Ops",
-            "issued_at": t2_consumed,
-            "consumed_at": t2_consumed,
-            "expires_at": "2099-01-01T00:00:00Z",
-            "nonce": "nonce-r2-same-sec",
-            "review_reopen_count": 2,
-            "review_churn_escalated_at_count": 2,
-            "review_churn_escalated_at": t2,
-        }
-        task = self._task(
-            id="ODP-SAME-SEC-001",
-            owner="Claude",
-            reviewer="Codex",
-            task_event_version=4,
-            review_reopen_count=4,
-            review_churn_escalated_at_count=2,
-            review_churn_escalated_at=t2,
-            review_churn_continuation_consumed_at=t2_consumed,
-            human_continuation_approval_history=[consumed_r2],
-            review_churn_reassigned_at_count=4,
-            review_churn_previous_owner="Claude",
-            review_churn_last_reassigned_at=t4,
-            review_reopen_history=copy.deepcopy(v1_reopens),
-            next="No production deployment is required. Fix the regression before review.",
-        )
-        state = self._state(task)
-        legacy_receipt = {
-            "approval_id": "apr-r4-same-sec",
-            "approval_type": "human_ops_continuation",
-            "blocker_authority_digest": ai_status.blocker_authority_digest(task),
-            "blocker_provenance_id": None,
-            "status": "issued",
-            "task_id": "ODP-SAME-SEC-001",
-            "task_scope": "ODP-SAME-SEC-001",
-            "scope": {"task_id": "ODP-SAME-SEC-001"},
-            "reason": "Same-second legacy round 4 continuation",
-            "issued_by": "Human/Ops",
-            "issued_at": t4,
-            "expires_at": "2099-01-01T00:00:00Z",
-            "nonce": "nonce-r4-same-sec",
-            "review_reopen_count": 4,
-            "review_churn_escalated_at_count": 2,
-            "consumed_at": None,
-            "consumed_by": None,
-            "consumption_reason": None,
-        }
-        self.assertIsNone(
-            ai_status.continuation_approval_validation_error(
-                task, legacy_receipt, state=state, now=ai_status.parse_timestamp(t4)
-            )
-        )
-        updates = ai_status.continuation_consumption_coverage_updates(task, legacy_receipt, state=state)
-        self.assertEqual(updates["review_churn_reassigned_at_count"], 4)
-        self.assertEqual(updates["review_churn_last_reassigned_at"], t4)
-        self.assertEqual(updates["review_churn_previous_owner"], "Claude")
-        self.assertEqual(
-            updates["covered_reopen_refs"],
-            [
-                {"event_schema_version": 1, "event_id": r["event_id"], "event_version": r["event_version"]}
-                for r in v1_reopens
-            ],
-        )
-        archived = dict(legacy_receipt, status="consumed", consumed_at=t4, consumed_by="Orchestrator", **updates)
-        task["human_continuation_approval_history"].append(archived)
-        cov = ai_status.task_continuation_decision_coverage(task, "ODP-SAME-SEC-001", state=state)
-        self.assertTrue(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id="4" * 32,
-                event_version=4,
-                is_churn_reopen=True,
-                reopen_count=4,
-                event_at=t4,
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id="5" * 32,
-                event_version=5,
-                is_churn_reopen=True,
-                reopen_count=5,
-                event_at=t4,
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="note",
-                event_id="6" * 32,
-                event_version=5,
-                is_churn_reopen=False,
-                event_at=t4,
-            )
-        )
-
-        # Threshold same-second legacy receipt also persists exact v1 covered_reopen_refs.
-        thr_task = self._task(
-            id="ODP-SAME-SEC-THR-001",
-            owner="Claude",
-            reviewer="Codex",
-            task_event_version=2,
-            review_reopen_count=2,
-            review_churn_escalated_at_count=2,
-            review_churn_escalated_at=t2,
-            review_reopen_history=copy.deepcopy(v1_reopens[:2]),
-        )
-        thr_receipt = {
-            "approval_id": "apr-thr-same-sec",
-            "blocker_authority_digest": ai_status.blocker_authority_digest(thr_task),
-            "blocker_provenance_id": None,
-            "status": "issued",
-            "task_id": thr_task["id"],
-            "task_scope": thr_task["id"],
-            "scope": {"task_id": thr_task["id"]},
-            "issued_by": "Human/Ops",
-            "issued_at": t2,
-            "expires_at": "2099-01-01T00:00:00Z",
-            "nonce": "nonce-thr-same-sec",
-            "review_reopen_count": 2,
-            "review_churn_escalated_at_count": 2,
-        }
-        thr_updates = ai_status.continuation_consumption_coverage_updates(
-            thr_task, thr_receipt, state=self._state(thr_task)
-        )
-        self.assertEqual(thr_updates["review_churn_escalated_at"], t2)
-        self.assertEqual(len(thr_updates["covered_reopen_refs"]), 2)
-        # Un-digested + un-versioned synthetic receipt stays strict on same-second events:
-        # strictly earlier round 1 (< t2) is kept, while same-second round 2 (== t2) is excluded.
-        undigested_receipt = dict(thr_receipt, approval_id="apr-undigested")
-        undigested_receipt.pop("blocker_authority_digest")
-        undigested_updates = ai_status.continuation_consumption_coverage_updates(
-            thr_task, undigested_receipt, state=self._state(thr_task)
-        )
-        self.assertEqual(
-            undigested_updates["covered_reopen_refs"],
-            [{"event_schema_version": 1, "event_id": "1" * 32, "event_version": 1}],
-        )
-
-        # P1 #2: Two open legacy review_churn blockers with no covered_blocker_refs must fail closed.
-        b1 = {
-            "task_id": "ODP-SAME-SEC-001",
-            "owner": "Claude",
-            "waiting_for": "Human/Ops",
-            "kind": "review_churn",
-            "message": "Review churn wait 1",
-            "status": "open",
-            "created_at": t2,
-        }
-        b2 = {
-            "task_id": "ODP-SAME-SEC-001",
-            "owner": "Claude",
-            "waiting_for": "Human/Ops",
-            "kind": "review_churn",
-            "message": "Review churn wait 2",
-            "status": "open",
-            "created_at": t4,
-        }
-        two_blocker_state = self._state(task)
-        two_blocker_state["blockers"] = [copy.deepcopy(b1), copy.deepcopy(b2)]
-        self.assertIn(
-            "multiple open review_churn",
-            ai_status.continuation_approval_validation_error(
-                task, legacy_receipt, state=two_blocker_state, now=ai_status.parse_timestamp(t4)
-            )
-            or "",
-        )
-        self.assertEqual(
-            ai_status.resolve_continuation_covered_blockers(
-                two_blocker_state, task, legacy_receipt, now=t4
-            ),
-            0,
-        )
-        self.assertEqual([b["status"] for b in two_blocker_state["blockers"]], ["open", "open"])
-
-        # Single older round-2 blocker (created_at < no_alt_at) must stay open.
-        older_state = self._state(task)
-        older_state["blockers"] = [copy.deepcopy(b1)]
-        self.assertEqual(
-            ai_status.resolve_continuation_covered_blockers(older_state, task, legacy_receipt, now=t4),
-            0,
-        )
-        self.assertEqual(older_state["blockers"][0]["status"], "open")
-
-        # Single post-issue blocker (created_at > issued_at) must stay open.
-        post_state = self._state(task)
-        post_state["blockers"] = [dict(copy.deepcopy(b2), created_at="2026-12-20T04:05:01Z")]
-        self.assertEqual(
-            ai_status.resolve_continuation_covered_blockers(post_state, task, legacy_receipt, now=t4),
-            0,
-        )
-        self.assertEqual(post_state["blockers"][0]["status"], "open")
-
-        # Single unambiguous matching legacy review_churn blocker resolves cleanly.
-        single_state = self._state(task)
-        single_state["blockers"] = [copy.deepcopy(b2)]
-        self.assertEqual(
-            ai_status.resolve_continuation_covered_blockers(single_state, task, legacy_receipt, now=t4),
-            1,
-        )
-        self.assertEqual(single_state["blockers"][0]["status"], "resolved")
-
 
 class HistoricalClosemergeProvenanceTests(unittest.TestCase):
     """Closeout of work that merged before its evidence was cleaned up.
@@ -20876,7 +19213,7 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
         ev2 = state["tasks"][0]["review_reopen_history"][-1]
         _assert_blocked(state, expected_ver=ev2["event_version"])
 
-    def test_legacy_candidate_exhaustion_continuation_issuance_coverage_and_refusals(self) -> None:
+    def test_candidate_exhaustion_continuation_issuance_coverage_and_refusals(self) -> None:
         """Round-18 P1 #2 unit: exact origin/dev no-alt issuance, scoped coverage, and 8 refusals."""
         v1_r1 = {
             "event_schema_version": 1,
@@ -20986,61 +19323,10 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
         task["human_continuation_approval_history"] = [consumed]
         task.pop("human_continuation_approval", None)
         cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
-        self.assertTrue(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id="a" * 32,
-                event_version=1,
-                is_churn_reopen=True,
-                reopen_count=1,
-                event_at=v1_r1["at"],
-            )
-        )
-        self.assertTrue(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id="b" * 32,
-                event_version=2,
-                is_churn_reopen=True,
-                reopen_count=2,
-                event_at=v1_r2["at"],
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="note",
-                event_id="b" * 32,
-                event_version=2,
-                is_churn_reopen=True,
-                reopen_count=2,
-                event_at=v1_r2["at"],
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id="c" * 32,
-                event_version=3,
-                is_churn_reopen=False,
-                reopen_count=2,
-                event_at="2026-12-20T02:04:00Z",
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id="d" * 32,
-                event_version=3,
-                is_churn_reopen=True,
-                reopen_count=3,
-                event_at="2026-12-20T02:20:00Z",
-            )
-        )
+        self.assertIn(("a" * 32, 1), cov)
+        self.assertIn(("b" * 32, 2), cov)
+        self.assertNotIn(("c" * 32, 3), cov)
+        self.assertNotIn(("d" * 32, 3), cov)
 
         # 8 insufficient-evidence refusals: SystemExit, zero board mutation, zero nonce burn.
         refusals = (
@@ -21212,7 +19498,7 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
             if k not in ai_status._NO_ALT_APPROVAL_FIELDS
         }
         self.assertIn(
-            "settled threshold",
+            "does not match active candidate-exhaustion wait",
             ai_status.continuation_approval_validation_error(task, stale_only, state=state) or "",
         )
         # Partial no-alt binding or bool review_churn_escalated_at_count must be rejected.
@@ -21241,39 +19527,8 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
         task.pop("human_continuation_approval", None)
         cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
         for idx in range(1, 5):
-            self.assertTrue(
-                ai_status.continuation_decision_covers_event(
-                    cov,
-                    event_kind="reopen",
-                    event_id=f"{idx}" * 32,
-                    event_version=idx,
-                    is_churn_reopen=True,
-                    reopen_count=idx,
-                    event_at=f"2026-12-20T0{idx}:00:00Z",
-                )
-            )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id="5" * 32,
-                event_version=5,
-                is_churn_reopen=True,
-                reopen_count=5,
-                event_at="2026-12-20T05:00:00Z",
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="note",
-                event_id="4" * 32,
-                event_version=4,
-                is_churn_reopen=True,
-                reopen_count=4,
-                event_at="2026-12-20T04:00:00Z",
-            )
-        )
+            self.assertIn((f"{idx}" * 32, idx), cov)
+        self.assertNotIn(("5" * 32, 5), cov)
 
         # Insufficient round-4 evidence must refuse issuance even with stale round-2 threshold + rounds 1-2.
         for label, overrides in (
@@ -21302,364 +19557,6 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
                 self.assertEqual(neg_state, before)
                 self.assertNotIn(nonce, neg_state.get("human_continuation_approval_nonce_registry") or {})
                 append_log.assert_not_called()
-
-    def test_preupgrade_overlapping_receipt_validates_covers_and_fails_closed(self) -> None:
-        v1_reopens = [
-            {
-                "event_schema_version": 1,
-                "event_id": f"{idx}" * 32,
-                "event_version": idx,
-                "task_id": "ODP-OBL-001",
-                "count": idx,
-                "at": f"2026-12-20T0{idx}:00:00Z",
-                "by": "Claude",
-                "owner": "Codex",
-                "message": f"Round {idx}",
-                "reason": "review_finding",
-                "category": "substantive_review",
-                "is_churn": True,
-            }
-            for idx in range(1, 5)
-        ]
-        consumed_threshold = {
-            "approval_id": "apr-threshold-r2",
-            "approval_type": "human_ops_continuation",
-            "status": "consumed",
-            "task_id": "ODP-OBL-001",
-            "task_scope": "ODP-OBL-001",
-            "scope": {"task_id": "ODP-OBL-001"},
-            "reason": "Authorized round 2 threshold escalation",
-            "issued_by": "Human/Ops",
-            "issued_at": "2026-12-20T02:06:00Z",
-            "expires_at": "2099-01-01T00:00:00Z",
-            "nonce": "nonce-pre-threshold-r2",
-            "review_reopen_count": 2,
-            "review_churn_escalated_at_count": 2,
-            "task_event_version": 2,
-            "covered_blocker_refs": [],
-            "covered_reopen_refs": [
-                {"event_schema_version": 1, "event_id": "1" * 32, "event_version": 1},
-                {"event_schema_version": 1, "event_id": "2" * 32, "event_version": 2},
-            ],
-            "consumed_at": "2026-12-20T02:10:00Z",
-            "consumed_by": "Orchestrator",
-            "consumed_task_event_version": 2,
-        }
-
-        def _overlap_state(**overrides: Any) -> dict[str, Any]:
-            extra_blockers = overrides.pop("blockers", [])
-            task_overrides = {
-                "owner": "Codex",
-                "reviewer": "Claude",
-                "review_reopen_count": 4,
-                "review_churn_escalated_at_count": 2,
-                "review_churn_escalated_at": "2026-12-20T02:05:00Z",
-                "review_churn_continuation_consumed_at": "2026-12-20T02:10:00Z",
-                "human_continuation_approval_history": [copy.deepcopy(consumed_threshold)],
-                "review_churn_reassigned_at_count": 4,
-                "review_churn_previous_owner": "Codex",
-                "review_churn_last_reassigned_at": "2026-12-20T04:05:00Z",
-                "review_churn_epoch_failed_owners": ["Gemini", "Codex"],
-                "next": "Review churn fail-closed: no viable alternative owner available after 4 reviewer reopens.",
-                "task_event_version": 4,
-                "review_reopen_history": copy.deepcopy(v1_reopens),
-                **overrides,
-            }
-            state = self._base_state(
-                status="blocked",
-                waiting_for="Human/Ops",
-                blockers=extra_blockers,
-                task_overrides=task_overrides,
-            )
-            state["tasks"][0].pop("approved_head", None)
-            state["tasks"][0].pop("merge_route", None)
-            return state
-
-        def _preupgrade_receipt(task: dict[str, Any], **overrides: Any) -> dict[str, Any]:
-            # Exact shape emitted by origin/dev:scripts/ai_status.py:8726-8747.
-            receipt: dict[str, Any] = {
-                "approval_id": "apr-preupgrade-r4",
-                "approval_type": "human_ops_continuation",
-                "blocker_authority_digest": ai_status.blocker_authority_digest(task),
-                "blocker_provenance_id": (task.get("blocker_provenance") or {}).get("record_id"),
-                "status": "issued",
-                "task_id": "ODP-OBL-001",
-                "task_scope": "ODP-OBL-001",
-                "scope": {"task_id": "ODP-OBL-001"},
-                "reason": "Pre-upgrade round 4 continuation",
-                "issued_by": "Human/Ops",
-                "issued_at": "2026-12-20T04:10:00Z",
-                "expires_at": "2099-01-01T00:00:00Z",
-                "nonce": "nonce-preupgrade-unit-r4",
-                "review_reopen_count": 4,
-                "review_churn_escalated_at_count": 2,
-                "consumed_at": None,
-                "consumed_by": None,
-                "consumption_reason": None,
-            }
-            receipt.update(overrides)
-            return receipt
-
-        # Happy path: pre-upgrade receipt validates, resolves to active no_alt wait,
-        # marks wait consumed even without review_churn_continuation_consumed_at, and
-        # covers rounds 1..4 substantive churn reopens only.
-        state = _overlap_state()
-        task = state["tasks"][0]
-        receipt = _preupgrade_receipt(task)
-        self.assertIsNone(ai_status.continuation_approval_validation_error(task, receipt, state=state))
-        self.assertEqual(
-            ai_status._approval_review_churn_wait_bound(task, receipt),
-            ai_status.ReviewChurnWaitBound(
-                mode="no_alt",
-                no_alt_count=4,
-                no_alt_at="2026-12-20T04:05:00Z",
-                no_alt_owner="Codex",
-            ),
-        )
-
-        raw_consumed = dict(
-            receipt,
-            status="consumed",
-            consumed_at="2026-12-20T04:11:00Z",
-            consumed_by="Orchestrator",
-        )
-        task["human_continuation_approval_history"].append(raw_consumed)
-        task.pop("review_churn_continuation_consumed_at", None)
-        wait_after, err_after = ai_status._resolve_active_review_churn_wait(task, state=state)
-        self.assertIsNone(wait_after)
-        self.assertIn("already been consumed", err_after or "")
-
-        cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
-        for idx in range(1, 5):
-            self.assertTrue(
-                ai_status.continuation_decision_covers_event(
-                    cov,
-                    event_kind="reopen",
-                    event_id=f"{idx}" * 32,
-                    event_version=idx,
-                    is_churn_reopen=True,
-                    reopen_count=idx,
-                    event_at=f"2026-12-20T0{idx}:00:00Z",
-                )
-            )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id="5" * 32,
-                event_version=5,
-                is_churn_reopen=True,
-                reopen_count=5,
-                event_at="2026-12-20T05:00:00Z",
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="note",
-                event_id="4" * 32,
-                event_version=4,
-                is_churn_reopen=True,
-                reopen_count=4,
-                event_at="2026-12-20T04:00:00Z",
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov,
-                event_kind="reopen",
-                event_id="4" * 32,
-                event_version=4,
-                is_churn_reopen=False,
-                reopen_count=4,
-                event_at="2026-12-20T04:00:00Z",
-            )
-        )
-
-        # Negative cases: all fail closed.
-        negatives = (
-            (
-                "stale_v2_missing_no_alt",
-                {},
-                {"task_event_version": 4, "covered_reopen_refs": []},
-                "settled threshold",
-            ),
-            (
-                "v2_escalated_zero_missing_no_alt",
-                {
-                    "review_churn_escalated_at_count": 0,
-                    "review_churn_escalated_at": "",
-                    "review_churn_continuation_consumed_at": "",
-                    "human_continuation_approval_history": [],
-                },
-                {"review_churn_escalated_at_count": 0, "task_event_version": 4},
-                "does not match active candidate-exhaustion wait",
-            ),
-            (
-                "missing_review_reopen_count",
-                {},
-                {"__drop__": ("review_reopen_count",)},
-                "missing or malformed",
-            ),
-            (
-                "bool_review_reopen_count",
-                {},
-                {"review_reopen_count": True},
-                "malformed",
-            ),
-            (
-                "wrong_round_2",
-                {},
-                {"review_reopen_count": 2},
-                "does not match the task",
-            ),
-            (
-                "wrong_round_3",
-                {},
-                {"review_reopen_count": 3},
-                "does not match the task",
-            ),
-            (
-                "wrong_escalated_count_1",
-                {},
-                {"review_churn_escalated_at_count": 1},
-                "does not match the task",
-            ),
-            (
-                "wrong_escalated_count_4",
-                {},
-                {"review_churn_escalated_at_count": 4},
-                "does not match the task",
-            ),
-            (
-                "no_alt_round_not_after_threshold",
-                {
-                    "review_reopen_count": 2,
-                    "review_churn_reassigned_at_count": 2,
-                    "review_reopen_history": copy.deepcopy(v1_reopens[:2]),
-                },
-                {"review_reopen_count": 2},
-                "does not follow prior threshold",
-            ),
-            (
-                "issued_before_no_alt_at",
-                {},
-                {"issued_at": "2026-12-20T04:04:59Z"},
-                "predates the active candidate-exhaustion wait",
-            ),
-            (
-                "issued_before_prior_consumption",
-                {},
-                {"issued_at": "2026-12-20T02:06:00Z"},
-                "predates the active candidate-exhaustion wait",
-            ),
-            (
-                "missing_prior_round_2_consumption",
-                {"human_continuation_approval_history": []},
-                {},
-                "already been consumed|lacks verified consumption|settled threshold|review-churn",
-            ),
-            (
-                "missing_round_4_reopen_evidence",
-                {"review_reopen_history": copy.deepcopy(v1_reopens[:3])},
-                {},
-                "same-round v1 review_reopen_history",
-            ),
-            (
-                "mismatched_round_4_owner",
-                {
-                    "review_reopen_history": copy.deepcopy(v1_reopens[:3])
-                    + [dict(v1_reopens[3], owner="Gemini")]
-                },
-                {},
-                "same-round v1 review_reopen_history",
-            ),
-            (
-                "recovery_only_round_4",
-                {
-                    "review_reopen_history": copy.deepcopy(v1_reopens[:3])
-                    + [
-                        dict(
-                            v1_reopens[3],
-                            reason="control_plane_recovery",
-                            category="control_plane_recovery",
-                            is_churn=False,
-                        )
-                    ]
-                },
-                {},
-                "same-round v1 review_reopen_history",
-            ),
-            (
-                "missing_blocker_authority_digest",
-                {},
-                {"__drop__": ("blocker_authority_digest",)},
-                "blocker_authority_digest is missing",
-            ),
-            (
-                "mismatched_blocker_authority_digest",
-                {},
-                {"blocker_authority_digest": "0" * 64},
-                "blocker authority does not match",
-            ),
-            (
-                "wrong_task_id",
-                {},
-                {"task_id": "OTHER-TASK"},
-                "task scope does not match",
-            ),
-            (
-                "wrong_task_scope",
-                {},
-                {"task_scope": "OTHER-TASK"},
-                "task_scope does not match",
-            ),
-            (
-                "wrong_issuer",
-                {},
-                {"issued_by": "Claude"},
-                "issuer is not Human/Ops",
-            ),
-            (
-                "expired_receipt",
-                {},
-                {"expires_at": "2026-12-20T04:15:00Z"},
-                "has expired",
-            ),
-            (
-                "independent_open_human_blocker",
-                {
-                    "blockers": [
-                        {
-                            "task_id": "ODP-OBL-001",
-                            "owner": "Codex",
-                            "waiting_for": "Human/Ops",
-                            "message": "等待客戶書面同意",
-                            "status": "open",
-                        }
-                    ]
-                },
-                {},
-                "verifiable review_churn",
-            ),
-        )
-        for label, task_ov, receipt_ov, pattern in negatives:
-            with self.subTest(case=label):
-                neg_state = _overlap_state(**task_ov)
-                neg_task = neg_state["tasks"][0]
-                drop_keys = receipt_ov.get("__drop__", ())
-                clean_ov = {k: v for k, v in receipt_ov.items() if k != "__drop__"}
-                neg_receipt = _preupgrade_receipt(neg_task, **clean_ov)
-                for key in drop_keys:
-                    neg_receipt.pop(key, None)
-                err = ai_status.continuation_approval_validation_error(
-                    neg_task,
-                    neg_receipt,
-                    state=neg_state,
-                    now=ai_status.parse_timestamp("2026-12-20T04:20:00Z"),
-                )
-                self.assertIsNotNone(err, f"expected refusal for {label}")
-                self.assertRegex(err or "", pattern)
 
     def test_consecutive_orchestrator_decisions_without_tick_and_independent_waits(self) -> None:
         t1 = "2026-12-20T01:00:00Z"
@@ -21907,88 +19804,7 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
         _decide(state, later_note["event_id"], later_note["event_version"], "Decide later note", t4)
         self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
 
-        # 5. Pre-fix settled record without wait_retained_for_undecided:
-        #    deciding earlier v2 (< settled_ver=3) releases; deciding later v4 (> settled_ver=3) fails closed.
-        state, task, notes = _handed_state(extra_notes=1)
-        task["note_history"].append(
-            {
-                "event_schema_version": 1,
-                "event_id": "a" * 32,
-                "event_version": 3,
-                "ts": t3,
-                "agent": "Orchestrator",
-                "type": "note",
-                "task_id": "ODP-OBL-001",
-                "message": "Pre-fix decision on v1",
-                "decided_event": {
-                    "event_schema_version": 1,
-                    "event_id": "1" * 32,
-                    "event_version": 1,
-                    "task_id": "ODP-OBL-001",
-                },
-            }
-        )
-        task["review_churn_decision_event"].update(
-            {
-                "settled_at": t3,
-                "settled_by": "Orchestrator",
-                "settled_by_event_id": "a" * 32,
-                "settled_by_event_version": 3,
-            }
-        )
-        task["task_event_version"] = 3
-        state["blockers"][0]["status"] = "resolved"
-        state["handoffs"][0]["status"] = "done"
-        _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide pre-fix v2", t4)
-        self.assertEqual(task["status"], "in_progress")
-        self.assertNotIn("waiting_for", task)
-
-        state, task, _ = _handed_state(extra_notes=0)
-        task["note_history"].extend(
-            [
-                {
-                    "event_schema_version": 1,
-                    "event_id": "a" * 32,
-                    "event_version": 3,
-                    "ts": t3,
-                    "agent": "Orchestrator",
-                    "type": "note",
-                    "task_id": "ODP-OBL-001",
-                    "message": "Pre-fix decision on v1",
-                    "decided_event": {
-                        "event_schema_version": 1,
-                        "event_id": "1" * 32,
-                        "event_version": 1,
-                        "task_id": "ODP-OBL-001",
-                    },
-                },
-                {
-                    "event_schema_version": 1,
-                    "event_id": "4" * 32,
-                    "event_version": 4,
-                    "ts": t3,
-                    "agent": "Codex",
-                    "type": "note",
-                    "task_id": "ODP-OBL-001",
-                    "message": "Post-settlement note v4",
-                },
-            ]
-        )
-        task["task_event_version"] = 4
-        task["review_churn_decision_event"].update(
-            {
-                "settled_at": t3,
-                "settled_by": "Orchestrator",
-                "settled_by_event_id": "a" * 32,
-                "settled_by_event_version": 3,
-            }
-        )
-        state["blockers"][0]["status"] = "resolved"
-        state["handoffs"][0]["status"] = "done"
-        _decide(state, "4" * 32, 4, "Decide post-settlement v4", t4)
-        self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
-
-        # 6. Manual command_blocker clears wait_retained_for_undecided.
+        # 5. Manual command_blocker clears wait_retained_for_undecided.
         state, task, notes = _handed_state(extra_notes=1)
         _decide(state, "1" * 32, 1, "Decide v1", t3)
         self.assertTrue(task["review_churn_decision_event"]["wait_retained_for_undecided"])
@@ -21999,231 +19815,6 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
         ):
             ai_status.command_blocker(state, ["ODP-OBL-001", "Manual wait", "Human/Ops"])
         self.assertFalse(task["review_churn_decision_event"]["wait_retained_for_undecided"])
-
-    def test_preupgrade_consumed_same_second_threshold_coverage_and_negatives(self) -> None:
-        t1 = "2026-12-20T01:00:00Z"
-        t2 = "2026-12-20T02:00:00Z"
-
-        def _state_with_receipt(
-            *,
-            task_overrides: dict[str, Any] | None = None,
-            receipt_overrides: dict[str, Any] | None = None,
-            drop_receipt_keys: tuple[str, ...] = (),
-            registry: dict[str, Any] | None = None,
-        ) -> tuple[dict[str, Any], dict[str, Any]]:
-            reopens = [
-                {
-                    "event_schema_version": 1,
-                    "event_id": "1" * 32,
-                    "event_version": 1,
-                    "task_id": "ODP-OBL-001",
-                    "count": 1,
-                    "at": t1,
-                    "by": "Claude",
-                    "owner": "Codex",
-                    "message": "Round 1",
-                    "reason": "review_finding",
-                    "category": "substantive_review",
-                    "is_churn": True,
-                },
-                {
-                    "event_schema_version": 1,
-                    "event_id": "2" * 32,
-                    "event_version": 2,
-                    "task_id": "ODP-OBL-001",
-                    "count": 2,
-                    "at": t2,
-                    "by": "Claude",
-                    "owner": "Codex",
-                    "message": "Round 2",
-                    "reason": "review_finding",
-                    "category": "substantive_review",
-                    "is_churn": True,
-                },
-            ]
-            receipt: dict[str, Any] = {
-                "approval_id": "apr-preupgrade-r2-consumed",
-                "approval_type": "human_ops_continuation",
-                "blocker_authority_digest": "a" * 64,
-                "blocker_provenance_id": None,
-                "status": "consumed",
-                "task_id": "ODP-OBL-001",
-                "task_scope": "ODP-OBL-001",
-                "scope": {"task_id": "ODP-OBL-001"},
-                "reason": "Pre-upgrade same-second round 2 continuation",
-                "issued_by": "Human/Ops",
-                "issued_at": t2,
-                "expires_at": "2099-01-01T00:00:00Z",
-                "nonce": "nonce-preupgrade-r2-same-sec",
-                "review_reopen_count": 2,
-                "review_churn_escalated_at_count": 2,
-                "consumed_at": t2,
-                "consumed_by": "Orchestrator",
-                "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
-            }
-            if receipt_overrides:
-                receipt.update(receipt_overrides)
-            for key in drop_receipt_keys:
-                receipt.pop(key, None)
-            ov: dict[str, Any] = {
-                "owner": "Codex",
-                "reviewer": "Claude",
-                "review_reopen_count": 2,
-                "review_churn_escalated_at_count": 2,
-                "review_churn_escalated_at": t2,
-                "review_churn_reassigned_at_count": 2,
-                "review_churn_continuation_consumed_at": t2,
-                "human_continuation_approval_history": [receipt],
-                "review_reopen_history": reopens,
-                "task_event_version": 2,
-            }
-            if task_overrides:
-                ov.update(task_overrides)
-            state = self._base_state(status="todo", waiting_for="", task_overrides=ov)
-            state["tasks"][0].pop("waiting_for", None)
-            state["tasks"][0].pop("approved_head", None)
-            state["tasks"][0].pop("merge_route", None)
-            state["human_continuation_approval_nonce_registry"] = (
-                registry
-                if registry is not None
-                else {
-                    "nonce-preupgrade-r2-same-sec": {
-                        "task_id": "ODP-OBL-001",
-                        "approval_id": "apr-preupgrade-r2-consumed",
-                        "issued_at": t2,
-                    }
-                }
-            )
-            return state, state["tasks"][0]
-
-        # Positive: covers rounds 1 and 2, leaves zero undecided events.
-        state, task = _state_with_receipt()
-        cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
-        self.assertEqual(ai_status.task_undecided_decision_events(task, state=state), [])
-        self.assertTrue(
-            ai_status.continuation_decision_covers_event(
-                cov, event_kind="reopen", event_id="1" * 32, event_version=1,
-                is_churn_reopen=True, reopen_count=1, event_at=t1,
-            )
-        )
-        self.assertTrue(
-            ai_status.continuation_decision_covers_event(
-                cov, event_kind="reopen", event_id="2" * 32, event_version=2,
-                is_churn_reopen=True, reopen_count=2, event_at=t2,
-            )
-        )
-        # Same-second round-3 churn reopen, note, and recovery reopen are NOT covered.
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov, event_kind="reopen", event_id="3" * 32, event_version=3,
-                is_churn_reopen=True, reopen_count=3, event_at=t2,
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov, event_kind="note", event_id="2" * 32, event_version=2,
-                is_churn_reopen=False, reopen_count=2, event_at=t2,
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov, event_kind="reopen", event_id="4" * 32, event_version=3,
-                is_churn_reopen=False, reopen_count=2, event_at=t2,
-            )
-        )
-
-        # Fail-closed negatives: missing any verifiable invariant must NOT cover same-second v2.
-        neg_cases = (
-            ("missing_digest", {}, {}, ("blocker_authority_digest",), None),
-            ("invalid_digest_hex", {}, {"blocker_authority_digest": "z" * 64}, (), None),
-            ("missing_consumed_at", {}, {"consumed_at": None}, (), None),
-            ("non_orchestrator_consumer", {}, {"consumed_by": "Codex"}, (), None),
-            ("unadvanced_checkpoint", {"review_churn_reassigned_at_count": 1}, {}, (), None),
-            ("mismatched_reopen_count", {}, {"review_reopen_count": 1}, (), None),
-            ("missing_escalated_at", {"review_churn_escalated_at": ""}, {}, (), None),
-            ("later_escalated_at", {"review_churn_escalated_at": "2026-12-20T02:00:01Z"}, {}, (), None),
-            (
-                "mismatched_nonce_registry_task",
-                {},
-                {},
-                (),
-                {
-                    "nonce-preupgrade-r2-same-sec": {
-                        "task_id": "OTHER",
-                        "approval_id": "apr-preupgrade-r2-consumed",
-                        "issued_at": t2,
-                    }
-                },
-            ),
-            (
-                "mismatched_nonce_registry_approval",
-                {},
-                {},
-                (),
-                {
-                    "nonce-preupgrade-r2-same-sec": {
-                        "task_id": "ODP-OBL-001",
-                        "approval_id": "wrong-id",
-                        "issued_at": t2,
-                    }
-                },
-            ),
-            (
-                "duplicate_same_count_reopen_at_t2",
-                {
-                    "task_event_version": 3,
-                    "review_reopen_history": [
-                        {
-                            "event_schema_version": 1, "event_id": "1" * 32, "event_version": 1,
-                            "task_id": "ODP-OBL-001", "count": 1, "at": t1, "by": "Claude",
-                            "owner": "Codex", "message": "R1", "reason": "review_finding",
-                            "category": "substantive_review", "is_churn": True,
-                        },
-                        {
-                            "event_schema_version": 1, "event_id": "2" * 32, "event_version": 2,
-                            "task_id": "ODP-OBL-001", "count": 2, "at": t2, "by": "Claude",
-                            "owner": "Codex", "message": "R2a", "reason": "review_finding",
-                            "category": "substantive_review", "is_churn": True,
-                        },
-                        {
-                            "event_schema_version": 1, "event_id": "9" * 32, "event_version": 3,
-                            "task_id": "ODP-OBL-001", "count": 2, "at": t2, "by": "Claude",
-                            "owner": "Codex", "message": "R2b", "reason": "review_finding",
-                            "category": "substantive_review", "is_churn": True,
-                        },
-                    ],
-                },
-                {},
-                (),
-                None,
-            ),
-            # Multi-escalation isolation: round-2 receipt must NOT borrow round-4 escalated_at.
-            (
-                "no_cross_round_escalated_at_borrow",
-                {
-                    "review_churn_escalated_at_count": 4,
-                    "review_churn_escalated_at": "2026-12-20T04:00:00Z",
-                },
-                {},
-                (),
-                None,
-            ),
-        )
-        for label, t_ov, r_ov, drop, reg in neg_cases:
-            with self.subTest(case=label):
-                nstate, ntask = _state_with_receipt(
-                    task_overrides=t_ov,
-                    receipt_overrides=r_ov,
-                    drop_receipt_keys=drop,
-                    registry=reg,
-                )
-                ncov = ai_status.task_continuation_decision_coverage(ntask, "ODP-OBL-001", state=nstate)
-                self.assertFalse(
-                    ai_status.continuation_decision_covers_event(
-                        ncov, event_kind="reopen", event_id="2" * 32, event_version=2,
-                        is_churn_reopen=True, reopen_count=2, event_at=t2,
-                    )
-                )
 
     def test_build_orchestrator_decision_event_and_continuation_consume_settle(self) -> None:
         t1 = "2026-12-20T01:00:00Z"
@@ -22353,273 +19944,6 @@ class IndependentObligationTransitionGuardTests(unittest.TestCase):
         task.pop("review_churn_decision_event", None)
         _decide(state, notes[0]["event_id"], notes[0]["event_version"], "Decide without owner record")
         self.assertEqual((task["status"], task.get("waiting_for")), ("blocked", "Orchestrator"))
-
-    def test_historical_legacy_no_alt_receipt_coverage_survives_reassignment_and_later_rounds(self) -> None:
-        t1 = "2026-12-20T01:00:00Z"
-        t2 = "2026-12-20T02:05:00Z"
-        t2_consumed = "2026-12-20T02:10:00Z"
-        t3 = "2026-12-20T03:00:00Z"
-        t4 = "2026-12-20T04:05:00Z"
-        t5 = "2026-12-20T05:05:00Z"
-
-        def _reopen_entry(count: int, owner: str, ts: str, eid_char: str) -> dict[str, Any]:
-            return {
-                "event_schema_version": 1,
-                "event_id": eid_char * 32,
-                "event_version": count,
-                "task_id": "ODP-OBL-001",
-                "count": count,
-                "at": ts,
-                "by": "Claude",
-                "owner": owner,
-                "message": f"Round {count} finding",
-                "reason": "review_finding",
-                "category": "substantive_review",
-                "is_churn": True,
-            }
-
-        def _build_state(
-            *,
-            include_threshold: bool = True,
-            task_overrides: dict[str, Any] | None = None,
-            receipt_overrides: dict[str, Any] | None = None,
-            drop_receipt_keys: tuple[str, ...] = (),
-            extra_reopens: list[dict[str, Any]] | None = None,
-        ) -> tuple[dict[str, Any], dict[str, Any]]:
-            reopens = [
-                _reopen_entry(1, "Pi", t1, "1"),
-                _reopen_entry(2, "Pi", t2, "2"),
-                _reopen_entry(3, "Antigravity", t3, "3"),
-                _reopen_entry(4, "Antigravity", t4, "4"),
-            ]
-            if extra_reopens:
-                reopens.extend(extra_reopens)
-            history: list[dict[str, Any]] = []
-            if include_threshold:
-                history.append(
-                    {
-                        "approval_id": "apr-r2-consumed",
-                        "status": "consumed",
-                        "task_id": "ODP-OBL-001",
-                        "task_scope": "ODP-OBL-001",
-                        "scope": {"task_id": "ODP-OBL-001"},
-                        "reason": "Round 2 continuation",
-                        "issued_by": "Human/Ops",
-                        "issued_at": t2_consumed,
-                        "consumed_at": t2_consumed,
-                        "expires_at": "2099-01-01T00:00:00Z",
-                        "nonce": "nonce-hist-r2",
-                        "review_reopen_count": 2,
-                        "review_churn_escalated_at_count": 2,
-                        "review_churn_escalated_at": t2,
-                    }
-                )
-            r4_receipt: dict[str, Any] = {
-                "approval_id": "apr-hist-r4-consumed",
-                "approval_type": "human_ops_continuation",
-                "blocker_authority_digest": "b" * 64,
-                "blocker_provenance_id": None,
-                "status": "consumed",
-                "task_id": "ODP-OBL-001",
-                "task_scope": "ODP-OBL-001",
-                "scope": {"task_id": "ODP-OBL-001"},
-                "reason": "Pre-upgrade same-second round 4 continuation",
-                "issued_by": "Human/Ops",
-                "issued_at": t4,
-                "expires_at": "2099-01-01T00:00:00Z",
-                "nonce": "nonce-hist-r4-same-sec",
-                "review_reopen_count": 4,
-                "review_churn_escalated_at_count": 2 if include_threshold else 0,
-                "consumed_at": t4,
-                "consumed_by": "Orchestrator",
-                "consumption_reason": "review-churn continuation resumed through the owner dispatch path",
-            }
-            if receipt_overrides:
-                r4_receipt.update(receipt_overrides)
-            for key in drop_receipt_keys:
-                r4_receipt.pop(key, None)
-            history.append(r4_receipt)
-            ov: dict[str, Any] = {
-                "owner": "Antigravity",
-                "reviewer": "Claude",
-                "review_reopen_count": len(reopens),
-                "review_churn_escalated_at_count": 2 if include_threshold else 0,
-                "review_churn_escalated_at": t2 if include_threshold else "",
-                "review_churn_reassigned_at_count": 4,
-                "review_churn_previous_owner": "Antigravity",
-                "review_churn_last_reassigned_at": t4,
-                "review_churn_continuation_consumed_at": t4,
-                "review_churn_epoch_failed_owners": ["Pi", "Antigravity"],
-                "human_continuation_approval_history": history,
-                "review_reopen_history": reopens,
-                "task_event_version": len(reopens),
-            }
-            if task_overrides:
-                ov.update(task_overrides)
-            state = self._base_state(status="todo", waiting_for="", task_overrides=ov)
-            state["tasks"][0].pop("waiting_for", None)
-            state["tasks"][0].pop("approved_head", None)
-            state["tasks"][0].pop("merge_route", None)
-            state["human_continuation_approval_nonce_registry"] = {
-                "nonce-hist-r4-same-sec": {
-                    "task_id": "ODP-OBL-001",
-                    "approval_id": "apr-hist-r4-consumed",
-                    "issued_at": t4,
-                }
-            }
-            return state, state["tasks"][0]
-
-        def _reassign(state: dict[str, Any], new_owner: str = "Codex", reviewer: str = "Claude") -> None:
-            with (
-                mock.patch.dict(os.environ, {"AI_NAME": "Orchestrator"}, clear=False),
-                mock.patch.object(ai_status, "append_log"),
-                mock.patch.object(ai_status, "iso_now", return_value="2026-12-20T04:10:00Z"),
-            ):
-                ai_status.command_assign(state, ["ODP-OBL-001", new_owner, reviewer])
-
-        # 1. Overlapping threshold (r2) + consumed same-second legacy r4 receipt survives owner reassignment.
-        state, task = _build_state(include_threshold=True)
-        _reassign(state, "Codex", "Claude")
-        self.assertEqual(task["owner"], "Codex")
-        cov = ai_status.task_continuation_decision_coverage(task, "ODP-OBL-001", state=state)
-        for idx, ts in ((1, t1), (2, t2), (3, t3), (4, t4)):
-            self.assertTrue(
-                ai_status.continuation_decision_covers_event(
-                    cov,
-                    event_kind="reopen",
-                    event_id=str(idx) * 32,
-                    event_version=idx,
-                    is_churn_reopen=True,
-                    reopen_count=idx,
-                    event_at=ts,
-                )
-            )
-        self.assertEqual(ai_status.task_undecided_decision_events(task, state=state), [])
-
-        # Subsequent same-second round-5 reopen and subsequent note stay undecided independently.
-        r5_same_sec = _reopen_entry(5, "Codex", t4, "5")
-        task["review_reopen_history"].append(r5_same_sec)
-        task["review_reopen_count"] = 5
-        task["task_event_version"] = 5
-        undecided_r5 = ai_status.task_undecided_decision_events(task, state=state)
-        self.assertEqual([(ev.kind, ev.event_id, ev.version) for ev in undecided_r5], [("reopen", "5" * 32, 5)])
-
-        state_note, task_note = _build_state(include_threshold=True)
-        _reassign(state_note, "Codex", "Claude")
-        task_note["note_history"] = [
-            {
-                "event_schema_version": 1,
-                "event_id": "a" * 32,
-                "event_version": 5,
-                "ts": t4,
-                "agent": "Codex",
-                "type": "note",
-                "task_id": "ODP-OBL-001",
-                "message": "New owner question",
-            }
-        ]
-        task_note["task_event_version"] = 5
-        undecided_note = ai_status.task_undecided_decision_events(task_note, state=state_note)
-        self.assertEqual([(ev.kind, ev.event_id, ev.version) for ev in undecided_note], [("note", "a" * 32, 5)])
-
-        # 2. Multi-round advancement (Case B): later round 5 overwrites single-slot review_churn_* fields.
-        state_b, task_b = _build_state(
-            include_threshold=True,
-            extra_reopens=[_reopen_entry(5, "Codex", t5, "5")],
-            task_overrides={
-                "owner": "Gemini",
-                "review_churn_reassigned_at_count": 5,
-                "review_churn_previous_owner": "Codex",
-                "review_churn_last_reassigned_at": t5,
-            },
-        )
-        cov_b = ai_status.task_continuation_decision_coverage(task_b, "ODP-OBL-001", state=state_b)
-        self.assertTrue(
-            ai_status.continuation_decision_covers_event(
-                cov_b, event_kind="reopen", event_id="4" * 32, event_version=4,
-                is_churn_reopen=True, reopen_count=4, event_at=t4,
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov_b, event_kind="reopen", event_id="5" * 32, event_version=5,
-                is_churn_reopen=True, reopen_count=5, event_at=t5,
-            )
-        )
-        self.assertEqual(
-            [(ev.kind, ev.event_id, ev.version) for ev in ai_status.task_undecided_decision_events(task_b, state=state_b)],
-            [("reopen", "5" * 32, 5)],
-        )
-
-        # 3. Pure legacy no-alt (no prior threshold escalation) survives reassignment for round 4 only.
-        state_pure, task_pure = _build_state(include_threshold=False)
-        _reassign(state_pure, "Codex", "Claude")
-        cov_pure = ai_status.task_continuation_decision_coverage(task_pure, "ODP-OBL-001", state=state_pure)
-        self.assertTrue(
-            ai_status.continuation_decision_covers_event(
-                cov_pure, event_kind="reopen", event_id="4" * 32, event_version=4,
-                is_churn_reopen=True, reopen_count=4, event_at=t4,
-            )
-        )
-        self.assertFalse(
-            ai_status.continuation_decision_covers_event(
-                cov_pure, event_kind="reopen", event_id="5" * 32, event_version=5,
-                is_churn_reopen=True, reopen_count=5, event_at=t4,
-            )
-        )
-        self.assertEqual(ai_status.task_undecided_decision_events(task_pure, state=state_pure), [])
-
-        # 4. Fail-closed negatives after reassignment.
-        # 4a. Unconsumed status="issued" receipt must NOT resolve to historical no-alt bound.
-        state_unconsumed, task_unconsumed = _build_state(include_threshold=True)
-        issued_receipt = dict(task_unconsumed["human_continuation_approval_history"].pop(), status="issued", consumed_at=None, consumed_by=None)
-        _reassign(state_unconsumed, "Codex", "Claude")
-        self.assertNotEqual(
-            ai_status._approval_review_churn_wait_bound(task_unconsumed, issued_receipt).mode,
-            "no_alt",
-        )
-
-        neg_cases = (
-            ("missing_digest", True, {}, {}, ("blocker_authority_digest",), None),
-            ("invalid_digest", True, {}, {"blocker_authority_digest": "z" * 64}, (), None),
-            ("non_orchestrator_consumer", True, {}, {"consumed_by": "Codex"}, (), None),
-            ("issued_before_no_alt_at", True, {}, {"issued_at": "2026-12-20T04:04:59Z"}, (), None),
-            ("mismatched_previous_owner", True, {"review_churn_previous_owner": "Gemini"}, {}, (), None),
-            ("missing_prior_r2_consumption", False, {"review_churn_escalated_at_count": 2, "review_churn_escalated_at": t2}, {"review_churn_escalated_at_count": 2}, (), None),
-            (
-                "duplicate_same_count_reopen_case_b",
-                True,
-                {
-                    "owner": "Gemini",
-                    "review_churn_reassigned_at_count": 5,
-                    "review_churn_previous_owner": "Codex",
-                    "review_churn_last_reassigned_at": t5,
-                    "task_event_version": 6,
-                },
-                {},
-                (),
-                [_reopen_entry(4, "Antigravity", t4, "9"), _reopen_entry(5, "Codex", t5, "5")],
-            ),
-        )
-        for label, inc_thr, t_ov, r_ov, drop, extra in neg_cases:
-            with self.subTest(case=label):
-                nstate, ntask = _build_state(
-                    include_threshold=inc_thr,
-                    task_overrides=t_ov,
-                    receipt_overrides=r_ov,
-                    drop_receipt_keys=drop,
-                    extra_reopens=extra,
-                )
-                if "owner" not in t_ov:
-                    _reassign(nstate, "Codex", "Claude")
-                ncov = ai_status.task_continuation_decision_coverage(ntask, "ODP-OBL-001", state=nstate)
-                self.assertFalse(
-                    ai_status.continuation_decision_covers_event(
-                        ncov, event_kind="reopen", event_id="4" * 32, event_version=4,
-                        is_churn_reopen=True, reopen_count=4, event_at=t4,
-                    )
-                )
-
 
 class TieredAutomatedVerificationTests(unittest.TestCase):
     def _passed_record(self, tier: str = "tier1") -> dict[str, str]:
